@@ -9,7 +9,8 @@ use gpui::{
     Size, StrikethroughStyle, TextRun, black, point, px, size,
 };
 use gpui_duckx::{
-    CanvasGrid, CanvasLabel, CanvasSelection, CanvasShape, CanvasTextAlign, Color, UI_FONT_FAMILY,
+    CanvasGrid, CanvasLabel, CanvasOutline, CanvasOutlinePoint, CanvasSelection, CanvasShape,
+    CanvasTextAlign, Color, UI_FONT_FAMILY,
 };
 
 struct PlacedBox {
@@ -119,6 +120,15 @@ pub fn project(
         } else {
             0.0
         };
+        let outline = match &payload {
+            Payload::Path(path) => Some(path_outline(
+                viewport,
+                object.transform(),
+                path,
+                path.size(),
+            )),
+            Payload::Image(_) | Payload::Text(_) => None,
+        };
         shapes.push(CanvasShape {
             id: object_key(id.index(), id.generation()).into(),
             origin: placed.origin,
@@ -131,6 +141,7 @@ pub fn project(
             stroke_dashed,
             image,
             label,
+            outline,
         });
     }
 
@@ -255,6 +266,54 @@ pub fn text_paint(text: &duckx_core::Text, scale_x: f32, scale_y: f32) -> TextPa
     }
 }
 
+/// Screen-space outline. `pivot` is the local box the transform scales around.
+///
+/// Points may sit outside `0..pivot` while a drag is unnormalized. Pass the
+/// size from gesture start in that case. A committed path uses `path.size()`.
+pub fn path_outline(
+    viewport: Viewport,
+    transform: Transform2D,
+    path: &duckx_core::VectorPath,
+    pivot: Vec2,
+) -> CanvasOutline {
+    CanvasOutline {
+        closed: path.closed,
+        points: path
+            .points
+            .iter()
+            .map(|point| CanvasOutlinePoint {
+                anchor: screen_point(viewport, transform, point.anchor, pivot),
+                handle_in: point.handle_in.map(|offset| {
+                    screen_point(
+                        viewport,
+                        transform,
+                        Vec2::new(point.anchor.x + offset.x, point.anchor.y + offset.y),
+                        pivot,
+                    )
+                }),
+                handle_out: point.handle_out.map(|offset| {
+                    screen_point(
+                        viewport,
+                        transform,
+                        Vec2::new(point.anchor.x + offset.x, point.anchor.y + offset.y),
+                        pivot,
+                    )
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn screen_point(
+    viewport: Viewport,
+    transform: Transform2D,
+    local: Vec2,
+    pivot: Vec2,
+) -> gpui::Point<Pixels> {
+    let screen = viewport.world_to_screen(transform.map_point(local, pivot));
+    point(px(screen.x), px(screen.y))
+}
+
 fn core_color(color: duckx_core::Rgba) -> Color {
     Color {
         r: color.r,
@@ -292,6 +351,32 @@ mod tests {
         assert!((shapes[0].origin.x.as_f32() - 100.0).abs() < 0.01);
         assert!((shapes[0].origin.y.as_f32() - 100.0).abs() < 0.01);
         assert!((shapes[0].size.width.as_f32() - 10.0).abs() < 0.01);
+        let outline = shapes[0].outline.as_ref().unwrap();
+        assert!(outline.closed);
+        assert_eq!(outline.points.len(), 4);
+        assert!(outline.points.iter().all(|point| point.handle_in.is_none()));
+        assert!((outline.points[0].anchor.x.as_f32() - 100.0).abs() < 0.01);
         assert_eq!(selections.len(), 1);
+    }
+
+    #[test]
+    fn an_unnormalized_point_keeps_its_offset_from_the_pivot() {
+        let session = Session::new(Vec2::new(200.0, 200.0));
+        let path = VectorPath::try_new(
+            vec![
+                duckx_core::PathPoint::corner(Vec2::new(-4.0, 0.0)),
+                duckx_core::PathPoint::corner(Vec2::new(10.0, 10.0)),
+            ],
+            false,
+        )
+        .unwrap();
+        let outline = path_outline(
+            session.context().viewport(),
+            Transform2D::IDENTITY,
+            &path,
+            Vec2::new(10.0, 10.0),
+        );
+        assert!((outline.points[0].anchor.x.as_f32() - 96.0).abs() < 0.01);
+        assert!((outline.points[1].anchor.x.as_f32() - 110.0).abs() < 0.01);
     }
 }

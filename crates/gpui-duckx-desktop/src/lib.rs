@@ -17,8 +17,8 @@ pub mod tool_dock;
 pub mod workspace;
 
 pub use canvas::{
-    CanvasGrid, CanvasLabel, CanvasPointer, CanvasShape, CanvasStage, CanvasTextAlign,
-    PointerButton, hit_test_shapes,
+    CanvasGrid, CanvasLabel, CanvasOutline, CanvasOutlinePoint, CanvasPointer, CanvasShape,
+    CanvasStage, CanvasTextAlign, PointerButton, hit_test_shapes,
 };
 pub use context_menu::{ContextMenu, ContextMenuItem};
 pub use modals::{

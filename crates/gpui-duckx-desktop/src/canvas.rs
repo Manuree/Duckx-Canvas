@@ -41,6 +41,25 @@ pub struct CanvasShape {
     pub image: Option<Arc<RenderImage>>,
     /// Glyphs painted inside the box, inset by the label's padding.
     pub label: Option<CanvasLabel>,
+    /// Screen-space cubic outline. When set, fill and stroke follow these points
+    /// instead of the box. Images and text leave this empty.
+    pub outline: Option<CanvasOutline>,
+}
+
+/// One anchor in stage pixels. Handle fields are screen positions, not offsets.
+/// `None` means the handle sits on the anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasOutlinePoint {
+    pub anchor: Point<Pixels>,
+    pub handle_in: Option<Point<Pixels>>,
+    pub handle_out: Option<Point<Pixels>>,
+}
+
+/// Closed or open cubic outline in stage pixels, before the stage origin is added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasOutline {
+    pub points: Vec<CanvasOutlinePoint>,
+    pub closed: bool,
 }
 
 /// Text painted inside a [`CanvasShape`]. Sizes are already in stage pixels.
@@ -539,7 +558,9 @@ impl RenderOnce for CanvasStage {
                             paint_grid(bounds, grid, grid_color, bg_color, window);
                         }
                         for shape in &paint_shapes {
-                            if shape.size.width <= px(0.0) || shape.size.height <= px(0.0) {
+                            let empty_box =
+                                shape.size.width <= px(0.0) || shape.size.height <= px(0.0);
+                            if empty_box && shape.outline.is_none() {
                                 continue;
                             }
                             if let Some(image) = &shape.image {
@@ -729,6 +750,10 @@ fn shape_bounds(stage: Bounds<Pixels>, shape: &CanvasShape) -> Bounds<Pixels> {
 }
 
 fn paint_shape_box(stage: Bounds<Pixels>, shape: &CanvasShape, window: &mut Window) {
+    if let Some(outline) = &shape.outline {
+        paint_outline(stage, shape, outline, window);
+        return;
+    }
     let fill = to_hsla(shape.fill);
     let stroke = to_hsla(shape.stroke);
     let stroke_width = shape.stroke_width.max(px(0.0));
@@ -785,6 +810,70 @@ fn paint_shape_box(stage: Bounds<Pixels>, shape: &CanvasShape, window: &mut Wind
         if let Ok(path) = stroke_path.build() {
             window.paint_path(path, stroke);
         }
+    }
+}
+
+fn stage_px(stage: Bounds<Pixels>, point_in_stage: Point<Pixels>) -> Point<Pixels> {
+    point(
+        stage.origin.x + point_in_stage.x,
+        stage.origin.y + point_in_stage.y,
+    )
+}
+
+fn paint_outline(
+    stage: Bounds<Pixels>,
+    shape: &CanvasShape,
+    outline: &CanvasOutline,
+    window: &mut Window,
+) {
+    if outline.points.is_empty() {
+        return;
+    }
+    let fill = to_hsla(shape.fill);
+    let stroke_color = to_hsla(shape.stroke);
+    let stroke_width = shape.stroke_width.max(px(0.0));
+    let draw_stroke = stroke_width > px(0.0) && shape.stroke.a > 0.001;
+    let mut fill_path = PathBuilder::fill();
+    trace_outline(&mut fill_path, stage, outline);
+    if let Ok(path) = fill_path.build() {
+        window.paint_path(path, fill);
+    }
+    if draw_stroke {
+        let mut stroke_path = PathBuilder::stroke(stroke_width);
+        trace_outline(&mut stroke_path, stage, outline);
+        if let Ok(path) = stroke_path.build() {
+            window.paint_path(path, stroke_color);
+        }
+    }
+}
+
+fn trace_outline(path: &mut PathBuilder, stage: Bounds<Pixels>, outline: &CanvasOutline) {
+    let start = stage_px(stage, outline.points[0].anchor);
+    path.move_to(start);
+    let count = outline.points.len();
+    let segments = if outline.closed {
+        count
+    } else {
+        count.saturating_sub(1)
+    };
+    for index in 0..segments {
+        let current = &outline.points[index];
+        let next = &outline.points[(index + 1) % count];
+        let to = stage_px(stage, next.anchor);
+        if current.handle_out.is_none() && next.handle_in.is_none() {
+            path.line_to(to);
+        } else {
+            let control_out = current.handle_out.unwrap_or(current.anchor);
+            let control_in = next.handle_in.unwrap_or(next.anchor);
+            path.cubic_bezier_to(
+                stage_px(stage, control_out),
+                stage_px(stage, control_in),
+                to,
+            );
+        }
+    }
+    if outline.closed {
+        path.close();
     }
 }
 
@@ -866,6 +955,7 @@ mod tests {
             stroke_dashed: false,
             image: None,
             label: None,
+            outline: None,
         }
     }
 

@@ -3024,6 +3024,7 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
             stroke_dashed: false,
             image: None,
             label: None,
+            outline: None,
         });
         if app.state.canvas_selected.as_ref() == Some(id) {
             selections.push(CanvasSelection {
@@ -3142,6 +3143,7 @@ fn shapes_from_state(app: &StoryApp) -> Vec<CanvasShape> {
             stroke_dashed: false,
             image: None,
             label: None,
+            outline: None,
         })
         .collect()
 }

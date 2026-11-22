@@ -1468,6 +1468,7 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
             stroke_dashed: false,
             image: None,
             label: None,
+            outline: None,
         }])
         .theme(theme.clone())
         .density(app.state.effective_density()),
