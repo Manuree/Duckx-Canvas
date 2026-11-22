@@ -1,0 +1,24 @@
+#!/bin/sh
+# Blocks third-party icon files from being committed.
+# Tabler Icons are fetched with scripts/fetch-icons.ps1 and must never enter the repo.
+# Enable once per clone:  git config core.hooksPath .githooks
+
+allowed_svg='^(Duckx-Logo-Dark\.svg|Duckx-Logo-Light\.svg)$'
+
+blocked=$(git diff --cached --name-only --diff-filter=ACMR | while read -r path; do
+    case "$path" in
+        assets/icons/tabler/*) echo "$path" ;;
+        *.svg|*.SVG)
+            echo "$path" | grep -Eq "$allowed_svg" || echo "$path"
+            ;;
+    esac
+done)
+
+if [ -n "$blocked" ]; then
+    echo "pre-commit: icon/SVG files must not be committed (Tabler Icons are fetched, not vendored):" >&2
+    echo "$blocked" | sed 's/^/  - /' >&2
+    echo "Unstage them with: git restore --staged <file>" >&2
+    exit 1
+fi
+
+exit 0

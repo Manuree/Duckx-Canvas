@@ -1,0 +1,21 @@
+[package]
+name = "gpui-duckx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "GPUI UI kit for Canvas and Floating Island desktop applications"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui-duckx-desktop"]
+
+[dependencies]
+gpui.workspace = true
+log.workspace = true
+gpui-duckx-theme.workspace = true
+gpui-duckx-primitives.workspace = true
+gpui-duckx-desktop = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+name: Repo Guard
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  no-vendored-icons:
+    name: No vendored icons / SVGs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reject tracked icon and SVG files
+        run: |
+          blocked=$(git ls-files \
+            | grep -E '(^assets/icons/tabler/|\.svg$)' \
+            | grep -Ev '^(Duckx-Logo-Dark\.svg|Duckx-Logo-Light\.svg)$' || true)
+          if [ -n "$blocked" ]; then
+            echo "::error::Icon/SVG files must not be committed (Tabler Icons are fetched by scripts/fetch-icons.ps1):"
+            echo "$blocked" | sed 's/^/  - /'
+            exit 1
+          fi
+          echo "OK: no vendored icons."
+
+  fetch-icons:
+    name: Tabler fetch works
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Tabler Icons
+        shell: pwsh
+        run: ./scripts/fetch-icons.ps1

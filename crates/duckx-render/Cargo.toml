@@ -1,0 +1,16 @@
+[package]
+name = "duckx-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Tessellation and image-decode caches for Duckx Canvas. No UI framework."
+
+[dependencies]
+duckx-core.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+lyon_path = "1"
+lyon_tessellation = "1"
+
+[lints]
+workspace = true

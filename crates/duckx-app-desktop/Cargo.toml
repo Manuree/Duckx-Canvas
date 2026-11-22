@@ -1,0 +1,22 @@
+[package]
+name = "duckx-app-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Duckx Canvas desktop app. Wires gpui-duckx to duckx-core."
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-duckx.workspace = true
+duckx-core.workspace = true
+duckx-render.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+smallvec.workspace = true
+log.workspace = true
+env_logger.workspace = true
+unicode-segmentation = "1"
+
+[lints]
+workspace = true

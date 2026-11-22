@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gpui-duckx",
+    "crates/gpui-duckx-theme",
+    "crates/gpui-duckx-primitives",
+    "crates/gpui-duckx-desktop",
+    "crates/gpui-duckx-story",
+    "crates/duckx-core",
+    "crates/duckx-render",
+    "crates/duckx-app-desktop",
+]
+default-members = ["crates/gpui-duckx-story"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+# GPUI is pinned to an exact Zed commit; upgrade deliberately (see ROADMAP Phase 0).
+gpui = { git = "https://github.com/zed-industries/zed", rev = "fac532153ee1514a53ee573052ce977c81ea1183" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "fac532153ee1514a53ee573052ce977c81ea1183" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+log = "0.4"
+env_logger = "0.11"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+
+gpui-duckx = { path = "crates/gpui-duckx" }
+gpui-duckx-theme = { path = "crates/gpui-duckx-theme" }
+gpui-duckx-primitives = { path = "crates/gpui-duckx-primitives" }
+gpui-duckx-desktop = { path = "crates/gpui-duckx-desktop" }
+duckx-core = { path = "crates/duckx-core" }
+duckx-render = { path = "crates/duckx-render" }
+duckx-app-desktop = { path = "crates/duckx-app-desktop" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

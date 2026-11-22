@@ -1,0 +1,782 @@
+//! Document: objects, payloads, and the asset store (ROADMAP 2.2).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use crate::data::asset::AssetStore;
+use crate::data::nodes::Connection;
+use crate::data::object::Object;
+use crate::data::payload::{Image, Payload, Text, VectorPath};
+use crate::data::spatial::SpatialIndex;
+use crate::data::state::ObjectState;
+use crate::id::Arena;
+use crate::math::{Aabb, Transform2D, Vec2};
+use crate::{AssetId, ConnectionId, ObjectId, PayloadId};
+
+/// Failure while editing a [`Document`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentError {
+    /// `parent` is not a live object.
+    MissingParent(ObjectId),
+    /// The object id is stale or was never inserted.
+    MissingObject(ObjectId),
+    /// Parenting would create a cycle.
+    ParentCycle(ObjectId),
+    /// The socket is not declared on that object kind in that direction.
+    UnknownSocket,
+    /// Output and input socket types differ.
+    IncompatibleSockets,
+    /// The input already has its one allowed connection.
+    InputOccupied,
+    /// The wire would cycle back to its source.
+    ConnectionCycle,
+    /// A package tried to reuse a live connection id.
+    DuplicateConnection,
+    /// A path needs at least two points.
+    InvalidPath,
+    /// The image input is fed by a connection, so the stored asset stays put.
+    Driven(ObjectId),
+    /// The object is not an image.
+    NotImage(ObjectId),
+    /// `set_image_asset` was given an id the asset store does not hold.
+    MissingAsset,
+}
+
+impl fmt::Display for DocumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DocumentError::MissingParent(id) => write!(f, "missing parent {id:?}"),
+            DocumentError::MissingObject(id) => write!(f, "missing object {id:?}"),
+            DocumentError::ParentCycle(id) => write!(f, "parent cycle at {id:?}"),
+            DocumentError::UnknownSocket => write!(f, "unknown socket"),
+            DocumentError::IncompatibleSockets => write!(f, "incompatible sockets"),
+            DocumentError::InputOccupied => write!(f, "input already connected"),
+            DocumentError::ConnectionCycle => write!(f, "connection cycle"),
+            DocumentError::InvalidPath => write!(f, "path needs at least two points"),
+            DocumentError::DuplicateConnection => write!(f, "duplicate connection id"),
+            DocumentError::Driven(id) => write!(f, "driven image {id:?}"),
+            DocumentError::NotImage(id) => write!(f, "not an image {id:?}"),
+            DocumentError::MissingAsset => write!(f, "missing asset"),
+        }
+    }
+}
+
+impl std::error::Error for DocumentError {}
+
+/// Headless canvas document.
+#[derive(Debug, Default)]
+pub struct Document {
+    pub(in crate::data) objects: Arena<ObjectId, Object>,
+    pub(in crate::data) payloads: Arena<PayloadId, Payload>,
+    pub(in crate::data) assets: AssetStore,
+    index: SpatialIndex,
+    next_z: i32,
+    pub(in crate::data) connections: Arena<ConnectionId, Connection>,
+    pub(in crate::data) evaluated_images: HashMap<ObjectId, AssetId>,
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub fn object(&self, id: ObjectId) -> Option<&Object> {
+        self.objects.get(id)
+    }
+
+    pub fn iter_objects(&self) -> impl Iterator<Item = (ObjectId, &Object)> {
+        self.objects.iter()
+    }
+
+    pub(crate) fn assets(&self) -> &AssetStore {
+        &self.assets
+    }
+
+    pub(crate) fn stage_asset(&mut self, bytes: &[u8]) -> AssetId {
+        self.assets.stage(bytes)
+    }
+
+    /// Inserts an object loaded from a package at its saved ids.
+    pub(crate) fn insert_loaded(&mut self, id: ObjectId, state: ObjectState) -> bool {
+        let payload = state.payload;
+        let payload_id = state.payload_id;
+        if let Some(asset) = payload.asset_id()
+            && !self.assets.retain(asset)
+        {
+            return false;
+        }
+        if !self.payloads.insert_at(payload_id, payload.clone()) {
+            self.release_payload(payload);
+            return false;
+        }
+        let mut object = Object::new(
+            state.name,
+            state.parent,
+            state.transform,
+            state.z_index,
+            payload_id,
+        );
+        object.set_generation(state.generation);
+        if !self.objects.insert_at(id, object) {
+            self.payloads.remove(payload_id);
+            self.release_payload(payload);
+            return false;
+        }
+        if state.z_index >= self.next_z {
+            self.next_z = state.z_index.saturating_add(1);
+        }
+        self.index_object(id);
+        true
+    }
+
+    pub fn payload(&self, id: PayloadId) -> Option<Payload> {
+        self.payloads.get(id).cloned()
+    }
+
+    pub fn object_payload(&self, id: ObjectId) -> Option<Payload> {
+        let object = self.objects.get(id)?;
+        self.payloads.get(object.payload()).cloned()
+    }
+
+    pub fn world_aabb(&self, id: ObjectId) -> Option<Aabb> {
+        let object = self.objects.get(id)?;
+        let payload = self.payloads.get(object.payload())?;
+        Some(object.transform().world_aabb(payload.size()))
+    }
+
+    /// Objects whose world bounds meet `bounds`, ordered back-to-front.
+    pub fn query_viewport(&self, bounds: Aabb) -> Vec<ObjectId> {
+        self.index.query(bounds)
+    }
+
+    /// Front-most object whose world bounds contain `point`.
+    pub fn hit_test(&self, point: Vec2) -> Option<ObjectId> {
+        self.index.hit_test(point)
+    }
+
+    pub fn asset_bytes(&self, id: AssetId) -> Option<Arc<[u8]>> {
+        self.assets.get(id)
+    }
+
+    pub fn asset_refs(&self, id: AssetId) -> usize {
+        self.assets.ref_count(id)
+    }
+
+    pub fn asset_count(&self) -> usize {
+        self.assets.len()
+    }
+
+    pub fn add_path(
+        &mut self,
+        name: impl Into<String>,
+        path: VectorPath,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        if path.points.len() < 2 {
+            return Err(DocumentError::InvalidPath);
+        }
+        self.insert_object(name.into(), Payload::Path(path), transform, parent)
+    }
+
+    /// Stores `bytes` in the asset store and creates an image object.
+    ///
+    /// `width` and `height` are the local layout size. Decoding those from the
+    /// bytes is a later render slice.
+    pub fn add_image(
+        &mut self,
+        name: impl Into<String>,
+        width: f32,
+        height: f32,
+        bytes: &[u8],
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.require_parent(parent)?;
+        let asset = self.assets.insert(bytes);
+        let payload = Payload::Image(Image {
+            asset,
+            width,
+            height,
+        });
+        match self.insert_object(name.into(), payload, transform, parent) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                self.assets.release(asset);
+                Err(err)
+            }
+        }
+    }
+
+    /// Inserts a text box. The string lives in the payload's [`Arc`](std::sync::Arc).
+    pub fn add_text(
+        &mut self,
+        name: impl Into<String>,
+        text: Text,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::Text(text), transform, parent)
+    }
+
+    /// Replaces the payload record in place and refreshes the spatial index.
+    ///
+    /// Asset retain counts are left alone. Text payloads do not own asset bytes.
+    pub fn replace_payload(&mut self, id: ObjectId, payload: Payload) -> bool {
+        if let Payload::Path(path) = &payload
+            && path.points.len() < 2
+        {
+            return false;
+        }
+        let Some(object) = self.objects.get(id) else {
+            return false;
+        };
+        let payload_id = object.payload();
+        let Some(slot) = self.payloads.get_mut(payload_id) else {
+            return false;
+        };
+        *slot = payload;
+        if let Some(object) = self.objects.get_mut(id) {
+            object.bump_generation();
+        }
+        self.index_object(id);
+        true
+    }
+
+    /// Copies the object record and payload. Image bytes stay in the same `Arc`.
+    pub fn clone_object(&mut self, id: ObjectId) -> Option<ObjectId> {
+        let object = self.objects.get(id)?.clone();
+        let payload = self.payloads.get(object.payload())?.clone();
+        if let Some(asset) = payload.asset_id()
+            && !self.assets.retain(asset)
+        {
+            return None;
+        }
+        let payload_id = self.payloads.insert(payload);
+        let z_index = self.alloc_z();
+        let clone = Object::new(
+            object.name().to_string(),
+            object.parent(),
+            object.transform(),
+            z_index,
+            payload_id,
+        );
+        let id = self.objects.insert(clone);
+        self.index_object(id);
+        Some(id)
+    }
+
+    pub fn remove_object(&mut self, id: ObjectId) -> bool {
+        let (parent, payload_id) = {
+            let Some(object) = self.objects.get(id) else {
+                return false;
+            };
+            (object.parent(), object.payload())
+        };
+        let asset = self
+            .payloads
+            .get(payload_id)
+            .and_then(|payload| payload.asset_id());
+        self.detach_connections(id);
+        self.reparent_children(id, parent);
+        self.objects.remove(id);
+        self.payloads.remove(payload_id);
+        if let Some(asset) = asset {
+            self.assets.release(asset);
+        }
+        self.index.remove(id);
+        true
+    }
+
+    pub(crate) fn snapshot(&self, id: ObjectId) -> Option<ObjectState> {
+        let object = self.objects.get(id)?;
+        let payload = self.payloads.get(object.payload()).cloned()?;
+        Some(ObjectState {
+            name: object.name().to_string(),
+            parent: object.parent(),
+            transform: object.transform(),
+            z_index: object.z_index(),
+            generation: object.generation(),
+            payload_id: object.payload(),
+            payload,
+        })
+    }
+
+    pub(crate) fn children(&self, parent: ObjectId) -> Vec<ObjectId> {
+        self.objects
+            .iter()
+            .filter(|(_, object)| object.parent() == Some(parent))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Inserts `state` at `id` when undo or redo still owns that slot.
+    pub(crate) fn restore_object(&mut self, id: ObjectId, state: &ObjectState) -> bool {
+        if self.objects.contains(id) {
+            return false;
+        }
+        if let Some(asset) = state.payload.asset_id()
+            && !self.assets.retain(asset)
+        {
+            return false;
+        }
+        if !self
+            .payloads
+            .restore(state.payload_id, state.payload.clone())
+        {
+            self.release_payload(state.payload.clone());
+            return false;
+        }
+        let mut object = Object::new(
+            state.name.clone(),
+            state.parent,
+            state.transform,
+            state.z_index,
+            state.payload_id,
+        );
+        object.set_generation(state.generation);
+        if !self.objects.restore(id, object) {
+            self.payloads.remove(state.payload_id);
+            self.release_payload(state.payload.clone());
+            return false;
+        }
+        if state.z_index >= self.next_z {
+            self.next_z = state.z_index.saturating_add(1);
+        }
+        self.index_object(id);
+        true
+    }
+
+    pub(crate) fn retain_payload(&mut self, payload: Payload) {
+        if let Some(asset) = payload.asset_id() {
+            self.assets.retain(asset);
+        }
+    }
+
+    pub(crate) fn release_payload(&mut self, payload: Payload) {
+        if let Some(asset) = payload.asset_id() {
+            self.assets.release(asset);
+        }
+    }
+
+    pub fn set_transform(&mut self, id: ObjectId, transform: Transform2D) -> bool {
+        let updated = match self.objects.get_mut(id) {
+            Some(object) => {
+                object.set_transform(transform);
+                true
+            }
+            None => false,
+        };
+        if updated {
+            self.index_object(id);
+        }
+        updated
+    }
+
+    pub(crate) fn set_z_index(&mut self, id: ObjectId, z_index: i32) -> bool {
+        let Some(object) = self.objects.get_mut(id) else {
+            return false;
+        };
+        object.set_z_index(z_index);
+        if z_index >= self.next_z {
+            self.next_z = z_index.saturating_add(1);
+        }
+        self.index_object(id);
+        true
+    }
+
+    /// Live object ids back-to-front: by `z_index`, then by id for ties.
+    pub fn stack_order(&self) -> Vec<ObjectId> {
+        let mut ids: Vec<(i32, ObjectId)> = self
+            .objects
+            .iter()
+            .map(|(id, object)| (object.z_index(), id))
+            .collect();
+        ids.sort_by_key(|(z, id)| (*z, id.index(), id.generation()));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    pub fn set_parent(
+        &mut self,
+        id: ObjectId,
+        parent: Option<ObjectId>,
+    ) -> Result<(), DocumentError> {
+        if self.objects.get(id).is_none() {
+            return Err(DocumentError::MissingObject(id));
+        }
+        self.require_parent(parent)?;
+        if let Some(parent_id) = parent
+            && self.creates_cycle(id, parent_id)
+        {
+            return Err(DocumentError::ParentCycle(id));
+        }
+        self.objects.get_mut(id).unwrap().set_parent(parent);
+        Ok(())
+    }
+
+    fn insert_object(
+        &mut self,
+        name: String,
+        payload: Payload,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.require_parent(parent)?;
+        let payload_id = self.payloads.insert(payload);
+        let z_index = self.alloc_z();
+        let object = Object::new(name, parent, transform, z_index, payload_id);
+        let id = self.objects.insert(object);
+        self.index_object(id);
+        Ok(id)
+    }
+
+    fn index_object(&mut self, id: ObjectId) {
+        let Some(aabb) = self.world_aabb(id) else {
+            self.index.remove(id);
+            return;
+        };
+        let Some(z) = self.objects.get(id).map(|object| object.z_index()) else {
+            self.index.remove(id);
+            return;
+        };
+        self.index.upsert(id, z, aabb);
+    }
+
+    fn alloc_z(&mut self) -> i32 {
+        let z = self.next_z;
+        self.next_z = self.next_z.saturating_add(1);
+        z
+    }
+
+    fn require_parent(&self, parent: Option<ObjectId>) -> Result<(), DocumentError> {
+        if let Some(parent) = parent
+            && self.objects.get(parent).is_none()
+        {
+            return Err(DocumentError::MissingParent(parent));
+        }
+        Ok(())
+    }
+
+    fn creates_cycle(&self, id: ObjectId, mut parent: ObjectId) -> bool {
+        let mut guard = 0;
+        let limit = self.objects.len().saturating_add(1);
+        loop {
+            if parent == id {
+                return true;
+            }
+            guard += 1;
+            if guard > limit {
+                return true;
+            }
+            match self.objects.get(parent).and_then(|object| object.parent()) {
+                Some(next) => parent = next,
+                None => return false,
+            }
+        }
+    }
+
+    fn reparent_children(&mut self, id: ObjectId, new_parent: Option<ObjectId>) {
+        let children: Vec<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|(_, object)| object.parent() == Some(id))
+            .map(|(child, _)| child)
+            .collect();
+        for child in children {
+            if let Some(object) = self.objects.get_mut(child) {
+                object.set_parent(new_parent);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::math::Vec2;
+
+    fn rect(doc: &mut Document, name: &str) -> ObjectId {
+        doc.add_path(
+            name,
+            VectorPath::rectangle(10.0, 20.0, 0.0),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rectangle_tracks_z_parent_and_world_bounds() {
+        let mut doc = Document::new();
+        let frame = rect(&mut doc, "frame");
+        let child = doc
+            .add_path(
+                "child",
+                VectorPath::rectangle(4.0, 4.0, 0.0),
+                Transform2D {
+                    translation: Vec2::new(3.0, 5.0),
+                    ..Transform2D::IDENTITY
+                },
+                Some(frame),
+            )
+            .unwrap();
+        assert_eq!(doc.object(frame).unwrap().z_index(), 0);
+        assert_eq!(doc.object(child).unwrap().z_index(), 1);
+        assert_eq!(doc.object(child).unwrap().parent(), Some(frame));
+        let aabb = doc.world_aabb(child).unwrap();
+        assert_eq!(aabb.min, Vec2::new(3.0, 5.0));
+        assert_eq!(aabb.max, Vec2::new(7.0, 9.0));
+        assert!(matches!(doc.object_payload(child), Some(Payload::Path(_))));
+    }
+
+    #[test]
+    fn missing_parent_inserts_nothing() {
+        let mut doc = Document::new();
+        let missing = ObjectId::from_parts(9, 1).unwrap();
+        let err = doc
+            .add_path(
+                "x",
+                VectorPath::rectangle(1.0, 1.0, 0.0),
+                Transform2D::IDENTITY,
+                Some(missing),
+            )
+            .unwrap_err();
+        assert_eq!(err, DocumentError::MissingParent(missing));
+        assert_eq!(doc.object_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_image_bytes_share_one_asset() {
+        let mut doc = Document::new();
+        let pixels = b"same-image-bytes";
+        let a = doc
+            .add_image("a", 8.0, 8.0, pixels, Transform2D::IDENTITY, None)
+            .unwrap();
+        let ptr = Arc::as_ptr(&doc.asset_bytes(image_asset(&doc, a)).unwrap());
+        let b = doc
+            .add_image("b", 8.0, 8.0, pixels, Transform2D::IDENTITY, None)
+            .unwrap();
+        let asset_a = image_asset(&doc, a);
+        let asset_b = image_asset(&doc, b);
+        assert_eq!(asset_a, asset_b);
+        assert_eq!(doc.asset_count(), 1);
+        assert_eq!(doc.asset_refs(asset_a), 2);
+        assert_eq!(Arc::as_ptr(&doc.asset_bytes(asset_a).unwrap()), ptr);
+        assert_ne!(
+            doc.object(a).unwrap().payload(),
+            doc.object(b).unwrap().payload()
+        );
+    }
+
+    #[test]
+    fn clone_object_keeps_the_pixel_allocation() {
+        let mut doc = Document::new();
+        let pixels = b"pixel-buffer";
+        let original = doc
+            .add_image("photo", 12.0, 9.0, pixels, Transform2D::IDENTITY, None)
+            .unwrap();
+        let asset = image_asset(&doc, original);
+        let ptr = Arc::as_ptr(&doc.asset_bytes(asset).unwrap());
+        let cloned = doc.clone_object(original).unwrap();
+        assert_ne!(original, cloned);
+        assert_eq!(image_asset(&doc, cloned), asset);
+        assert_ne!(
+            doc.object(original).unwrap().payload(),
+            doc.object(cloned).unwrap().payload()
+        );
+        assert_eq!(doc.asset_refs(asset), 2);
+        assert_eq!(doc.asset_count(), 1);
+        assert_eq!(Arc::as_ptr(&doc.asset_bytes(asset).unwrap()), ptr);
+        assert_eq!(&doc.asset_bytes(asset).unwrap()[..], pixels);
+    }
+
+    #[test]
+    fn removing_the_last_image_frees_the_asset() {
+        let mut doc = Document::new();
+        let id = doc
+            .add_image("photo", 2.0, 2.0, b"pixels", Transform2D::IDENTITY, None)
+            .unwrap();
+        let asset = image_asset(&doc, id);
+        let held = doc.asset_bytes(asset).unwrap();
+        assert!(doc.remove_object(id));
+        assert!(doc.object(id).is_none());
+        assert!(doc.asset_bytes(asset).is_none());
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert!(!doc.remove_object(id));
+    }
+
+    #[test]
+    fn remove_reparents_children_to_the_grandparent() {
+        let mut doc = Document::new();
+        let root = rect(&mut doc, "root");
+        let mid = doc
+            .add_path(
+                "mid",
+                VectorPath::rectangle(1.0, 1.0, 0.0),
+                Transform2D::IDENTITY,
+                Some(root),
+            )
+            .unwrap();
+        let leaf = doc
+            .add_path(
+                "leaf",
+                VectorPath::rectangle(1.0, 1.0, 0.0),
+                Transform2D::IDENTITY,
+                Some(mid),
+            )
+            .unwrap();
+        assert!(doc.remove_object(mid));
+        assert_eq!(doc.object(leaf).unwrap().parent(), Some(root));
+    }
+
+    #[test]
+    fn set_parent_rejects_cycles() {
+        let mut doc = Document::new();
+        let a = rect(&mut doc, "a");
+        let b = doc
+            .add_path(
+                "b",
+                VectorPath::rectangle(1.0, 1.0, 0.0),
+                Transform2D::IDENTITY,
+                Some(a),
+            )
+            .unwrap();
+        assert_eq!(
+            doc.set_parent(a, Some(b)),
+            Err(DocumentError::ParentCycle(a))
+        );
+        assert_eq!(doc.object(a).unwrap().parent(), None);
+    }
+
+    #[test]
+    fn hit_test_picks_the_front_object_and_follows_moves() {
+        let mut doc = Document::new();
+        let back = doc
+            .add_path(
+                "back",
+                VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let front = doc
+            .add_path(
+                "front",
+                VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let aside = doc
+            .add_path(
+                "aside",
+                VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D {
+                    translation: Vec2::new(100.0, 0.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(doc.hit_test(Vec2::new(4.0, 4.0)), Some(front));
+        assert_eq!(doc.hit_test(Vec2::new(104.0, 4.0)), Some(aside));
+        assert_eq!(doc.hit_test(Vec2::new(-1.0, -1.0)), None);
+
+        doc.set_transform(
+            front,
+            Transform2D {
+                translation: Vec2::new(50.0, 50.0),
+                ..Transform2D::IDENTITY
+            },
+        );
+        assert_eq!(doc.hit_test(Vec2::new(4.0, 4.0)), Some(back));
+        assert_eq!(doc.hit_test(Vec2::new(55.0, 55.0)), Some(front));
+        let visible = doc.query_viewport(Aabb {
+            min: Vec2::new(50.0, 50.0),
+            max: Vec2::new(60.0, 60.0),
+        });
+        assert_eq!(visible, vec![front]);
+        assert!(doc.remove_object(front));
+        assert_eq!(doc.hit_test(Vec2::new(55.0, 55.0)), None);
+    }
+
+    #[test]
+    fn viewport_query_on_ten_thousand_objects_returns_the_visible_cells() {
+        let mut doc = Document::new();
+        let mut ids = Vec::with_capacity(10_000);
+        for y in 0..100 {
+            for x in 0..100 {
+                let id = doc
+                    .add_path(
+                        "cell",
+                        VectorPath::rectangle(10.0, 10.0, 0.0),
+                        Transform2D {
+                            translation: Vec2::new(x as f32 * 20.0, y as f32 * 20.0),
+                            ..Transform2D::IDENTITY
+                        },
+                        None,
+                    )
+                    .unwrap();
+                ids.push(id);
+            }
+        }
+        let visible = doc.query_viewport(Aabb {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(25.0, 25.0),
+        });
+        assert_eq!(visible.len(), 4);
+        assert!(visible.len() < ids.len());
+
+        let expected = ids[20 * 100 + 10];
+        let one = doc.query_viewport(Aabb {
+            min: Vec2::new(200.0, 400.0),
+            max: Vec2::new(209.0, 409.0),
+        });
+        assert_eq!(one, vec![expected]);
+        assert_eq!(doc.hit_test(Vec2::new(205.0, 405.0)), Some(expected));
+        assert_eq!(doc.hit_test(Vec2::new(15.0, 15.0)), None);
+    }
+
+    #[test]
+    fn a_path_with_one_point_is_rejected() {
+        let mut doc = Document::new();
+        let err = doc
+            .add_path(
+                "short",
+                VectorPath {
+                    points: vec![crate::PathPoint::corner(Vec2::ZERO)],
+                    closed: false,
+                },
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err, DocumentError::InvalidPath);
+        assert_eq!(doc.object_count(), 0);
+        let id = rect(&mut doc, "box");
+        assert!(!doc.replace_payload(
+            id,
+            Payload::Path(VectorPath {
+                points: vec![crate::PathPoint::corner(Vec2::ZERO)],
+                closed: true,
+            }),
+        ));
+        assert!(
+            matches!(doc.object_payload(id), Some(Payload::Path(path)) if path.points.len() == 4)
+        );
+    }
+
+    fn image_asset(doc: &Document, id: ObjectId) -> AssetId {
+        match doc.object_payload(id) {
+            Some(Payload::Image(image)) => image.asset,
+            other => panic!("expected image payload, got {other:?}"),
+        }
+    }
+}

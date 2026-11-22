@@ -1,0 +1,319 @@
+# DESIGN
+
+> Visual & component system. Source of truth for every UI decision.
+> Summarized from legacy `Duckx-GPUI` (`Design.md`, `PRODUCT.md`, `theme_params.rs`, `render/tokens.rs`,
+> `assets/themes/*.json`, `components/*`) and adapted to the new crate layout in `ARCHITECTURE.md`.
+> Values marked *(TBD)* are open for revision.
+
+## 1. Design Principles
+
+- **Canvas first, chrome second** — the user's work carries the visual weight; UI floats, recedes, and appears only when relevant.
+- **Quiet by default, powerful on demand** — progressive disclosure over permanent density (e.g. hidden node sockets).
+- **Tokens are the source of truth** — color, spacing, radius, elevation, and state come from `gpui-duckx-theme` (re-exported via `gpui-duckx`); no one-off values in components.
+- **Mathematical balance** — one Frame System (§3): nested curves follow `R_outer = R_inner + padding`, and gap always equals the container's padding.
+- **Native speed is a feature** — no decoration that costs frame time.
+
+**Personality:** minimal, focused, quiet, precise.
+**Anti-references:** toolbar-heavy legacy editors (walls of icons/panels), generic SaaS chrome, toy-like visuals, sluggish Electron feel.
+
+## 2. Floating Island Layout
+
+All chrome (tool dock, object bar, panels, menus, modals) floats above the canvas.
+
+| Rule | Value | Notes |
+|------|-------|-------|
+| Window gutter (`chrome.gap`) | `5px` | Island distance from window edge; OS min/max/close buttons excepted |
+| Title bar row | `28px` | Total title bar = `28 + 2 × chrome.gap` |
+| Tool dock width | derived: `2 × (large.padding + medium.padding) + button` = `58px` with `34px` buttons | Vertical Large Frame → Medium tool groups → Small buttons (`Large` button tier; legacy was `52px`) |
+| Top bar / object bar height | derived: `Medium` (`4`) floating shell → transparent `Small` groups → compact `Small` controls (height = `2 × medium.padding` + `Small` control) | Legacy single-layer bar was `36px`; Nested Curves groups + internal horizontal scroll + pinned trailing slot |
+| Context menu width | `180px` | Large Frame (§3) |
+| Translucency | `panel.opacity` + `panel.blur` | Keep text contrast valid on translucent surfaces (§10) |
+
+## 3. Frame System (Radius · Padding · Gap)
+
+**Mandatory.** Every UI surface in the app uses exactly one of the frame tiers below. No component may define its own radius, padding, or gap — all values come from these tokens, which are user-customizable (Settings → Appearance, `gpui-duckx-theme`).
+
+### 3.1 Frame Tiers
+| Tier | Definition | Radius | Padding | Gap (between children) |
+|------|------------|--------|---------|------------------------|
+| **Large Frame** | Outermost frame, directly inside the window | `18` | `8` | `8` |
+| **Medium Frame** | Frame nested inside a Large Frame | `10` | `4` | `4` |
+| **Small Frame** | Innermost frame, always nested inside a Medium Frame | `6` | `0` | `4` (= Medium padding) |
+| **Minimum radius** | Floor for anything smaller than a Small Frame | `2` | — | — |
+
+### 3.2 Rules
+1. **Nested curves:** \( R_{\text{outer}} = R_{\text{inner}} + \text{padding}_{\text{outer}} \)
+   - Large `18` = Medium `10` + `8` ✓
+   - Medium `10` = Small `6` + `4` ✓
+2. **Gap = padding of the frame the content sits in.** Children inside a frame are spaced by that frame's padding, so the distance to the edge and the distance between items are always equal.
+   *Example:* items inside a Large Frame sit `8` from the edge and `8` from each other.
+   Small Frames have no padding; content inside them (icon + label) uses gap `4` (Medium padding).
+3. **No tier skipping:** tiers always nest in order Large → Medium → Small. A Small Frame must be wrapped in a Medium Frame, even when the Medium has no visible background (e.g. tool dock buttons sit in a Medium group inside the dock).
+4. **Below Small:** elements smaller than a Small Frame (transform handles, indicators, color dots, scrollbar thumbs) use `frame.radius_min` (`2`) — never less, never an ad-hoc value.
+5. **Circles are shapes, not frames:** fully round elements (switch knob, slider thumb, node socket dot, avatar) are drawn as full circles (radius = half the size) and are exempt from the tiers.
+6. **Window edge:** the window → Large Frame distance is `chrome.gap` (§2), not part of the frame tiers.
+
+### 3.3 Tier Mapping
+| Tier | Components |
+|------|------------|
+| Large | Tool dock, Context menu, Popovers (Socket picker, Color picker), Modals / Settings, Assets panel, Snackbar |
+| Medium | Object bar (floating shell), Tooltips (default), sections / groups inside a modal, cards, segmented-control track, field groups, list containers, tool groups in the dock / menus (may be transparent) |
+| Small | Object bar groups (transparent rows), Buttons (all layouts), inputs, list rows, menu items, tabs, swatches, chips |
+| Min (`2`) | Transform handles, tab indicator, scrollbar thumb, progress fill, `SocketStack` |
+
+### 3.4 Tokens
+```json
+"frame": {
+  "large":  { "radius": 18, "padding": 8 },
+  "medium": { "radius": 10, "padding": 4 },
+  "small":  { "radius": 6,  "padding": 0 },
+  "radius_min": 2
+}
+```
+- Gap is not a separate token — it is derived from the frame's `padding` (rule 2); inside a Small Frame it is `frame.medium.padding`.
+- Global Frame System controls edit the 4 rule inputs (`small.radius`, `medium.padding`, `large.padding`, `radius_min`) shared app-wide (`FrameRuleInputs`), and `gpui-duckx-theme` auto-derives `medium.radius` and `large.radius` via `R_outer = R_inner + padding` while keeping `FrameTokens::validate()` / `derived_from_small()` for externally loaded JSON files.
+- Components ask for a tier (`Island::large()`, `.frame(FrameTier::Medium)`), never for a number.
+
+> Replaces the legacy radius scale (`rounded_md ≈ 6`, `rounded_xl ≈ 12`, menu padding `6`, gap `3`, etc.), which broke the nested-curve rule.
+
+## 4. Spacing & Sizing
+
+### 4.1 Spacing
+Frame padding and gap come **only** from the Frame System (§3). The tokens below cover spacing that is not frame padding/gap:
+
+| Token | Value | Use |
+|-------|-------|-----|
+| `control.inset_x` | `16px` (`18px` Touch) *(TBD)* | Horizontal text inset inside `Large` buttons (`Pill` / `TabStrip`) |
+| `control.inset_x_medium` | `12px` (`15px` Touch) | Horizontal text inset inside `Medium` buttons (`Pill` / `TabStrip`) |
+| `control.inset_x_compact` | `8px` (`12px` Touch) | Horizontal text inset inside `Small`/compact Small Frames (small buttons, badges, segmented items, inputs/fields, list rows, context-menu & socket-picker rows) |
+| `control.inset_icon` | `8px` (`10px` Touch) | Uniform padding inside `Large` icon-only buttons (`34px` Desktop / `44px` Touch) |
+| `control.inset_icon_medium` | `6px` (`8px` Touch) | Uniform padding inside `Medium` icon-only buttons (`28px` Desktop / `38px` Touch) |
+| `control.inset_icon_compact` | `4px` (`6px` Touch) | Uniform padding inside `Small`/compact icon-only buttons (`22px` Desktop / `32px` Touch, or height < `button_md`) |
+| `modal.viewport_padding` | `40px` | Minimum distance between a modal and the window edge |
+| `modal.edge_grip` | `6px` (`5px` top edge) | Hit-strip thickness along modal edges for pointer resize |
+| `modal.corner_grip` | `14px` (`8px` top corners) | Corner resize hit target (`8px` on top corners clears the close button) |
+| `canvas.bento_gap` | `16px` | Default gap of the Bento auto-layout (document content, not UI) |
+
+### 4.2 Control Sizes (Desktop density)
+| Control | Height | Notes |
+|---------|--------|-------|
+| Button — `Small` (`.small()` / `.compact()`) | `22px` (`32px` Touch) | Shared across all 5 `ButtonLayout`s (`Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`); text `11px` (`Xs`), icon-only inner size `12px` (`inset_icon_compact` = `4px`) |
+| Button — `Medium` (`.medium()`) | `28px` (`38px` Touch) | Shared across all 5 `ButtonLayout`s (matches `WindowTitleBar` controls & `Modal` close button on Desktop); text `12px` (`Md`), icon-only inner size `14px` (`inset_icon_medium` = `6px`) |
+| Button — `Large` (`.large()`, default) | `34px` (`44px` Touch) | Default across all 5 `ButtonLayout`s (`Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`); text `14px` (`Lg`, `13px` `Base` for `ListRow`/`TabStrip`), icon-only inner size `16px` (`inset_icon` = `8px`) |
+| Header / title bar of objects | `36px` | Node, Todo, Copy Files headers |
+| Field row (inside objects) | `22–24px` | |
+| Slider rail / thumb | `6px` / `16px` | |
+| Scrollbar width | `6px` | |
+
+### 4.3 Density Profiles (new)
+| Profile | Min hit target | Use |
+|---------|----------------|-----|
+| `Desktop` | `22px` (`Small`) / `28px` (`Medium`) / `34px` (`Large` default) | Pointer + keyboard |
+| `Touch` | `32px` (`Small`) / `38px` (`Medium`) / `44px` (`Large` default, `min_hit_target`) | Tablet / mobile (Phase 6) |
+
+Components read sizes from the active density profile, never from literals.
+
+## 5. Typography
+
+| Role | Family | Size | Weight |
+|------|--------|------|--------|
+| UI default | `Google Sans` (`UI_FONT_FAMILY`; bundled OFL static weights in `assets/fonts/Google_Sans/`, includes Thai glyphs) | `13–14px` | Regular / Medium |
+| UI small / labels | same | `11–12px` | Regular |
+| Section label | same | `11px` | Medium |
+| Snackbar | same | `12px` | Regular |
+| Monospace (code, ASCII) | `CaskaydiaMono Nerd Font Mono` (`MONO_FONT_FAMILY`) | object-defined (ASCII default `17px`) | Regular |
+
+Text-object font list (user content): system fonts (e.g. Arial, Courier New) plus fonts embedded in `.duckx`.
+
+**Bundled fonts must be OFL/MIT-compatible** — legacy assets: CaskaydiaMono Nerd Font Mono (embedded), Google Sans, Kanit (Thai). Never bundle proprietary fonts (legacy `Courier New.ttf` must not be ported). See `THIRD_PARTY_NOTICES.md`.
+
+Type scale tokens: `text.xs 11 · text.sm 11 · text.md 12 · text.base 13 · text.lg 14 · text.xl 18`.
+
+## 6. Color Tokens
+
+Theme files are JSON (`kind: "duckx-theme"`, `version: 2`), flattened to dotted paths (e.g. `button.hover_bg`).
+Color values are hex; opacity values are separate `*_opacity` numbers `0–1`.
+
+### 6.1 Core
+| Token | Duckx Light | Duckx Dark |
+|-------|-------------|------------|
+| `accent` | `#f7995e` | `#f7995e` |
+| `border` | `#dcdce5` | `#2f2f43` |
+| `canvas.bg` | `#f2f2f7` | `#14141d` |
+| `canvas.grid` | `#d6d6df` | `#252536` |
+| `text.primary` | `#575964` | `#e4e5ec` |
+| `text.secondary` | `#888b97` | `#aeb4c6` |
+| `text.muted` | `#bcbec5` | `#898fa6` |
+| `text.active` | `#f7995e` | `#f7995e` |
+
+### 6.2 Surfaces
+| Token | Light | Dark |
+|-------|-------|------|
+| `panel.bg` / `opacity` / `blur` | `#ffffff` / `0.95` / `20` | `#1c1c29` / `0.9` / `14` |
+| `panel.border` / `border_opacity` | `#dcdce5` / `1.0` | `#2f2f43` / `1.0` |
+| `panel_shadow_opacity` | `0.1` | `0.35` |
+| `modal.bg` / `opacity` | `#ffffff` / `1.0` | `#1f1f2e` / `1.0` |
+| `modal.border` | `#dcdce5` | `#2f2f43` |
+| `toolbar.bg` | `#ffffff` | `#1c1c29` |
+| `floating.opacity` / `border` | `1.0` / `#dcdce5` | `1.0` / `#2f2f43` |
+| `field.bg` / `border` / `hover_bg` | `#efeff5` / `#d4d4df` / `#e4e4ee` | `#13131c` / `#2c2c40` / `#4a4d69` |
+| `snackbar.bg` | `#ffffff` | `#232334` |
+| `overlay.color` / `backdrop_opacity` | `#181a24` / `0.24` | `#05050a` / `0.5` |
+| `titlebar.button_hover_bg` | `#e4e4ee` | `#2f2f43` |
+
+### 6.3 Controls
+| Token | Light | Dark |
+|-------|-------|------|
+| `button.bg` / `bg_opacity` | `#ffffff` / `1.0` | `#262638` / `0.0` |
+| `button.hover_bg` / `hover_bg_opacity` | `#656874` / `0.05` | `#ffffff` / `0.08` |
+| `button.active_bg` / `active_bg_opacity` | `#ffebd8` / `1.0` | `#f7995e` / `0.12` |
+| `button.border_idle` / `border_hover` / `border_active` | `#f2f2f7` / `#d0d0dd` / `#f5c8a4` | `#28283b` / `#3e3e57` / `#5e3c2c` |
+| `button.idle_fg` / `active_fg` | `#656874` / `#50525c` | `#aeb4c6` / `#e4e5ec` |
+| `button.danger_fg` / `danger_border_idle` | `#c81e34` / `#e4a1ac` | `#f27885` / `#632c37` |
+| `button.danger_hover_bg` / `danger_border_hover` | `#d91a34` / `#d91a34` | `#d91f35` / `#d91f35` |
+| `button.danger_active_bg` | `#b8142a` | `#b8172b` |
+| `button.danger_hover_fg` / `danger_active_fg` | `#ffffff` / `#ffffff` | `#ffffff` / `#ffffff` |
+| `button.shadow_opacity` | `0.08` | `0.15` |
+| `slider.active_bg` / `thumb_bg` / `thumb_radius` | `#f7995e` / `#ffffff` / `999` | `#f7995e` / `#ffffff` / `999` |
+| `switch.active_bg` | `#f7995e` | `#f7995e` |
+| `scrollbar.track` / `thumb` / `thumb_hover` | `#efeff5` / `#858997` / `#656874` | `#13131c` / `#5f6480` / `#797f9c` |
+| `vector.x` / `y` / `z` / `w` | `#f38ba8` / `#a6e3a1` / `#89b4fa` / `#cba6f7` | `#f86b77` / `#5dd39e` / `#5ea3f8` / `#c77dff` |
+| `handle.handle_color` / `handle_border` | `#f7995e` / `#ffffff` | `#f7995e` / `#14141d` |
+| `handle.selection_width` | `2` | `2` |
+
+### 6.4 Node System (new) *(TBD)*
+| Token | Purpose |
+|-------|---------|
+| `node.wire` / `node.wire_opacity` | Connection line color |
+| `node.wire_preview` | Wire while dragging |
+| `node.wire_width` | Default stroke width for `WirePreview` (`1.5px`) |
+| `node.socket_stack.bg` / `border` / `active_border` / `width` | Bounding-box `SocketStack` container background, border, active slot outline, and outer width (`11px`) |
+| `node.socket.<type>` | Per-`SocketType` color (Number, Text, Color, Image, Vec2, Bool, Path, Style; defaults use the 8 vivid colors from `ACCENT_PALETTE` §6.5) |
+| `node.driven_fg` | Icon/label tint for a driven property |
+
+### 6.5 Presets & Palette
+- Presets: **Duckx Light**, **Duckx Dark**, **Duckx Dark Deep**, **Catppuccin Mocha**.
+- User color palette (`duckx-palettes.json`): neutrals `#ffffff #40434c #6b6e78 #f2f2f7 #e5e5ea #d8d8dc`, Catppuccin pastels `#f5e0dc … #b4befe`, vivid set `#ff7f6e #ff9f43 #ffbf69 #b8de6f #5dd39e #56cfe1 #5a67d8 #c77dff`.
+
+### 6.6 Token Derivation Rules
+- Final surface = base color × its `*_opacity` (e.g. panel surface = `panel.bg` with alpha `panel.opacity`).
+- Missing tokens fall back in `gpui-duckx-theme` (not in components): `modal.* ← panel.*`, `floating.border ← border`, `button.border_* ← button.*_bg`, `switch.active_bg ← accent`.
+- Accent drives all "active" tints unless overridden.
+
+## 7. Elevation (Shadows)
+
+| Tier | Use | Light (x, y, blur) | Dark (x, y, blur) |
+|------|-----|--------------------|-------------------|
+| `dock` | Tool dock | `2, 0, 12` | `2, 0, 12` |
+| `floating` | Object bar, menus, popovers | `0, 10, 30` | `0, 12, 34` |
+| `modal` | Dialogs, Settings | `0, 16, 48` | `0, 16, 50` |
+
+Shadow alpha = `panel_shadow_opacity`. Buttons get a shadow only when `button.shadow_opacity > 0`.
+
+## 8. Interaction States
+
+| State | Background | Border | Foreground |
+|-------|------------|--------|------------|
+| Idle | `button.bg` | `border_idle` | `idle_fg` |
+| Hover | `hover_bg` | `border_hover` | `text.primary` |
+| Active / Selected | `active_bg` | `border_active` | `active_fg` |
+| Pressed | = Active *(TBD: distinct pressed tint?)* | | |
+| Disabled | Idle, reduced opacity only | | |
+| Danger | `danger_*` set, same mapping | | |
+| Driven (new) | Idle + `node.driven_fg` icon; value read-only | | |
+
+Layout (pill / square / toolbar / row / tab) controls geometry only — never color.
+
+## 9. Components
+
+### 9.1 `gpui-duckx-primitives`
+| Component | Notes |
+|-----------|-------|
+| `Row` / `Column` | Flex wrappers with `gap`, `align`, `justify` |
+| `Frame` / `Island` | Surface for a frame tier (`Large` / `Medium` / `Small`); radius, padding, and child gap come from §3 tokens; `visible` toggle |
+| `Text` | `size`, `weight`, `color` from tokens, `italic` |
+| `Icon` | By name + `variant(Outline | Filled)` + `IconSize` (`.size(px)`, `.fill()`, `.fill_height()`, `.fill_width()`) — Tabler only (§9.4); never raw paths |
+| `Button` | Single button type; layouts `Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`; 3-tier `ButtonSize` (`Large` default `34/44px`, `Medium` `28/38px`, `Small` `22/32px`) via `.size/.large/.medium/.small/.compact`; `.width/.height/.fill/.padding/.icon_fill*`; icon-only buttons default inner icon to `.fill_height()` |
+| `ToggleButton` / `SegmentedControl` | Radio-group style, horizontal or vertical (`ToggleButton` supports `ButtonSize` `.size/.large/.medium/.small`) |
+| `Switch` | Binary state, `switch.active_bg` |
+| `Checkbox` | Binary & indeterminate (`minus` / `check`) checkbox using `Small` frame & contrast-safe icon foreground; supports `Driven` state |
+| `Slider` | All numeric ranges (opacity, blur, size, radius…) |
+| `NumberInput` (draggable) | Type or drag left/right to change value; supports `.integer()`, `.signed(bool)`, `.scrub_speed(f32)`, and `.fill_width()` |
+| `VectorInput` | Multi-axis vector input (`vec2`, `vec3`, `vec4`, `ivec2`) composing `NumberInput` axes with optional `VectorOrientation`, axis color bars (`vector.x/y/z/w` via `.show_axis_colors(bool)` or explicit `.axis_colors(Vec<Color>)`), and proportional ratio lock |
+| `TextInput` | Field tokens |
+| `Dropdown` | Field trigger + floating anchored popover (Large → Medium → Small) with optional search filter, groups/separators, icons/color dots, keyboard nav, auto-flip, compact & driven states |
+| `ColorPicker` | Swatch + popover / inline panel (`Solid` & multi-stop `LinearGradient` with per-stop color + opacity); presets, palette & eyedropper slot |
+| `Divider` | Horizontal / vertical |
+| `Tooltip` | `title` + optional `description` (shortcut), placement `Right | Bottom`, default `Medium` Frame (`.frame_tier(FrameTier)` override) |
+| `Snackbar` | `Success | Warning | Error | Info`, auto-dismiss duration |
+| `ProgressBar` | Async jobs (crop, OCR, save) |
+| `Modal` | `title`, optional `icon` / `subtitle` / `title_actions` / `tab_bar`, `content` slot (any element), `actions`; header close button matches title-bar control size (`28px` Desktop / `44px` Touch). Supports static placement and non-blocking floating mode (`ModalGeometry`): drag title bar to move, 8-way edge/corner resize with `min_size` + viewport clamping, non-blocking canvas backdrop, and shell pointer shielding |
+
+### 9.2 `gpui-duckx-desktop`
+| Component | Notes |
+|-----------|-------|
+| `WindowTitleBar` | Custom title bar, platform window buttons. The canvas drag strip stays transparent and centers the document name as a non-interactive Small frame (same chrome as a Small button, still part of the drag region), with filled-icon Small open/save buttons beside the tool dock |
+| `ToolDock` | Left vertical island: header / scrollable tools / footer (settings) |
+| `ObjectBar` | Context-aware toolbar on a Medium floating frame shell with transparent Small groups (`ObjectBar::new(ObjectBarProps)` preset or composable `ObjectBar::empty()` with `.group()`, `.group_items()`, `.child()`, `.trailing()`, `.max_width()`); internal horizontal scroll + pinned trailing slot; stops click propagation |
+| `ContextMenu` | Items, submenus, separators, shortcuts |
+| `SelectionMarquee` | 1px border regardless of zoom; fill + border from handle tokens (supports `.origin()` / `::from_bounds()`) |
+| `SelectionOverlay` | Borderless canvas `PathBuilder` outline (`handle.selection_width`) + 8 scale handles (`10px`, `frame.radius_min`), `22px` rotation handle, optional 4 corner-radius handles, oriented corners (`::from_corners`) & line mode (`::line`); `CanvasHandle` supports selected (`handle_color` fill + `1px` `handle_border`), unselected (`handle_border` fill + `1px` `handle_color`, e.g. `[]` path anchors), and active (`2px` border) states |
+| `ThemeEditor` | Built-in vs User `ThemeCatalog` manager with swatch previews, duplicate/rename/delete/load/save, live colors/opacity/blur/shadow & Global Frame System editing |
+| `SettingsModal` | Tabs + sections; Appearance hosts `ThemeEditor` (`framed(false)`); supports floating move & resize via `ModalGeometry` |
+| `AssetsPanel` | Right-edge column: Object Info card, then `Assets / SVG / PNG / Emoji`. `AssetsReopenButton` (`scan-cube`) sits on that edge when the column is closed |
+| `FindModal` | `360 × 132` default; supports floating move & resize via `ModalGeometry` |
+| **`SocketStack`** (new) | Connected socket stack using `node.socket_stack.*` tokens (`11px` default width) and `frame.radius_min` (`2px`), growing dynamically in height by connected socket count and hidden when zero sockets are connected on a side; supports `.on_socket_click`, `.on_socket_down`, `.on_socket_up`, and `.on_socket_right_click` |
+| **`NodeSocketOverlay`** (new) | Bounding-box overlay placing input `SocketStack` at center-left and output `SocketStack` at center-right of any canvas object (`new(id, w, h, sockets)` / `from_bounds(id, bounds, sockets)` / `attached(id, sockets)`), with `socket_stack_bounds*` / `socket_wire_anchor*` geometry helpers and `.on_socket_down` / `.on_socket_up` / `.on_socket_right_click` |
+| **`SocketPicker`** (new) | `FrameTier::Medium` floating values-only popover listing sockets (`SocketPicker::new(id, sockets)`, `.width(px)`, `.height(px)`, `.highlight_compatible(bool)`, `.on_pick`, `.on_pick_down`, `.on_pick_up`); filters by compatible `SocketType` and marks connected rows |
+| **`WirePreview`** (new) | Cubic Bézier connection line between socket anchors or cursor (`.dashed(bool)`, `.show_endpoints(bool)` for drag preview dots), with `wire_bezier_controls` / `wire_bezier_point` / `wire_hit_test` / `wire_intersects_segment` helpers; always renders behind canvas objects/nodes (`WirePreview < per-object (Object/Node < own SocketStack) in z-order < SocketPicker`) |
+| **`DrivenBadge`** (new) | Marks a property fed by a connection |
+| **`NodeCard`** (new) | Composable Item-Builder node container (`FrameTier::Medium` shell, `FrameTier::Small` title bar, collapse/bypass states, border-centered `get_socket()` output rail, `NodeSocketOverlay::attached`, and automatic `driven` propagation) |
+| **`NodeField` / `NodeItem`** (new) | 20 Item-Builder node sub-components wrapping primitives across Core Inputs (`button`, `int`, `float`, `string`, `bool`, `dropdown`, `color`, `vec2`/`vec3`/`vec4`/`ivec2`, `segmented`), Extended Inputs (`range`, `file_path`, `matrix`), Display/Feedback (`display`, `preview`, `progress`, `status`), and Layout/Escape Hatch (`section`, `row`, `divider`, `custom`) |
+
+### 9.3 Canvas Visual Rules
+- The canvas paints `canvas.bg`, then a minor/major lattice from `canvas.grid` (base cell 24 world units, major every 10 minors, coarsened when zoomed out). Wheel zooms at the cursor. Middle-drag pans. A Small button at the bottom center shows the zoom percent (`zoom-reset` + label) and asks the parent to return to 100% (also Ctrl/Cmd+0).
+- Shapes / paths / anything rotatable render through vector paths (Lyon), not box styling, so rotation and ellipses are exact.
+- Object content and selection chrome are separate layers: content renderer never draws handles.
+- Selection stroke widths are screen-space (do not scale with zoom).
+
+### 9.4 Icons
+- **Source:** [Tabler Icons](https://github.com/tabler/tabler-icons) **only** (MIT) — no other icon sets, no hand-drawn UI icons. Need an icon Tabler lacks → pick the closest Tabler icon or raise it as a design decision.
+- **Version:** pinned in `scripts/fetch-icons.ps1` (currently `3.52.0`); upgrade deliberately and re-check used names.
+- **Never committed:** icons are downloaded to `assets/icons/tabler/` (`outline/`, `filled/`, `icons.json`, `LICENSE`). The folder is git-ignored and `.githooks/pre-commit` rejects any staged `.svg` except the two Duckx logos.
+- **Setup per clone:** `git config core.hooksPath .githooks` then `powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1`.
+- **Usage:** reference by Tabler name, e.g. `Icon::new("pointer")`, `Icon::new("star").variant(IconVariant::Filled)`. Default variant is `Outline`.
+- **Fill container sizing:** `Icon` supports `IconSize` via `.size(px)` (fixed), `.fill()` (`size_full()`), `.fill_height()` (`h_full().aspect_square()`), and `.fill_width()` (`w_full().aspect_square()`), allowing containers to drive icon scale strictly through padding.
+- **Icon-only button rule:** Any button without text (`IconSquare`, `Toolbar`, `Button::close()`, or a `Button` with an icon and no label/trailing text) defaults its inner icon to `.fill_height()` (`IconSize::FillHeight`) inside token-driven padding (`control.inset_icon` for `Large`, `control.inset_icon_medium` for `Medium`, `control.inset_icon_compact` for `Small`/compact or height < `button_md`, or an explicit `.padding(px)`), yielding proportional `16px` / `14px` / `12px` icons on Desktop across the 3-tier `ButtonSize` scale. Buttons that include text keep fixed density-scaled icon sizes (`icon_small` / `icon_xs`).
+- **Style:** 24×24 grid, stroke `2` scaled to render size; color comes from the `currentColor` → component foreground token.
+- **Distribution:** release builds may embed the icons; ship Tabler's `LICENSE` in third-party notices.
+- **User content:** SVG/emoji placed on the canvas by users is document data stored inside `.duckx`, not part of this rule.
+
+## 10. Accessibility
+
+- **Contrast:** WCAG AA — body ≥ 4.5:1, large/UI text ≥ 3:1. Check translucent islands and `text.muted` against tinted canvases. Every preset must pass independently.
+- **Reduced motion:** honor OS setting; crossfade/instant alternatives.
+- **Keyboard:** menus, dialogs, settings, and tool selection reachable by keyboard; tooltips show shortcuts.
+
+## 11. Motion *(TBD)*
+
+Legacy has no defined motion tokens. Proposal: `motion.fast 120ms` (hover, press), `motion.base 180ms` (popover, menu), `motion.slow 240ms` (modal); ease-out for enter, ease-in for exit.
+
+## 12. Component Rules
+
+1. Every UI unit is a reusable component (builder pattern, `RenderOnce`), exported through `gpui-duckx` and built and verified in `gpui-duckx-story` first.
+2. Components take values via props/builder methods (`.appearance(tokens)`, `.density(...)`); no hard-coded colors, sizes, or icon paths.
+3. Components never own app logic or `cx.listener`; the parent view wires events and dispatches `duckx-core` ops.
+4. Extend an existing component before creating a new one; a genuinely new pattern must be added to this document.
+5. No inline one-off UI in app entry points or top-level views.
+6. Every surface declares a frame tier (§3); radius, padding, and gap are never passed as numbers.
+7. Icon-only buttons (buttons without text) default their inner icon to `.fill_height()` (`IconSize::FillHeight`) inside token padding (`control.inset_icon` / `control.inset_icon_medium` / `control.inset_icon_compact`) so icons remain proportional across `Large` / `Medium` / `Small` buttons (§9.4).
+
+## 13. Open Questions
+
+- ~~Frame System (§3): validate vs. auto-derive Large/Medium radius when users customize tokens.~~ *(Settled in Phase 1.1: Global Frame System controls edit the 4 `FrameRuleInputs` and auto-derive `medium.radius`/`large.radius`, while `FrameTokens::validate()` catches broken externally edited JSON.)*
+
+- Consolidate legacy token naming into a semantic layer (e.g. `surface.*`, `control.*`) or keep legacy paths for theme-file compatibility?
+- ~~Ship a bundled UI font (Google Sans / Kanit) vs. system default?~~ *(Settled: bundled `Google Sans` static OFL weights as `UI_FONT_FAMILY` — includes Thai glyph coverage; `Kanit` remains optional if an alternate Thai display face is desired later.)*
+- ~~Keep Impeccable Light/Dark presets?~~ *(Settled: promoted as the official Duckx Light, Duckx Dark, and Duckx Dark Deep presets.)*
+- Node socket/wire colors and per-type palette.
+- Motion tokens (§11).

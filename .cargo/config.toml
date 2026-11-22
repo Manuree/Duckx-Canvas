@@ -1,0 +1,8 @@
+# GPUI lays out and paints on the OS main thread, whose default stack reserve on
+# Windows is only 1 MB. Deep element trees can overflow it, so reserve 16 MB.
+# Affects only the final binary's PE header (virtual reserve, committed on demand).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-args=/STACK:16777216"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-args=-Wl,--stack,16777216"]

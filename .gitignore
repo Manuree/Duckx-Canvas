@@ -1,0 +1,12 @@
+# Rust
+/target/
+
+# Third-party icons: fetched by scripts/fetch-icons.ps1, never committed
+/assets/icons/tabler/
+*.svg
+!/Duckx-Logo-Dark.svg
+!/Duckx-Logo-Light.svg
+
+# OS / editor
+Thumbs.db
+.DS_Store

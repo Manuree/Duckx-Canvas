@@ -1,0 +1,16 @@
+[package]
+name = "gpui-duckx-primitives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Core GPUI widgets built on gpui-duckx-theme tokens and the Floating Island Frame System"
+
+[dependencies]
+gpui.workspace = true
+gpui-duckx-theme.workspace = true
+image.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

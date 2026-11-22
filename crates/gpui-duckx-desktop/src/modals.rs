@@ -1,0 +1,1080 @@
+//! Desktop modal & panel chrome: `SettingsModal`, `AssetsPanel`, `FindModal` (DESIGN.md §9.2).
+
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, FocusHandle, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
+    SharedString, Size, Styled, Window, div, px, size,
+};
+use gpui_duckx_primitives::{
+    Badge, Button, Frame, Icon, Modal, ModalGeometry, NumberInput, Row, SegmentedControl,
+    SegmentedOption, SurfaceKind, Switch, Text, TextInput, resolve_theme, to_hsla,
+};
+use gpui_duckx_theme::{Color, Density, FrameTier, Theme, TokenValue, layout};
+
+use crate::theme_editor::{ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEventCallback};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Canvas,
+    AiProviders,
+    Shortcuts,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 4] = [
+        SettingsTab::Appearance,
+        SettingsTab::Canvas,
+        SettingsTab::AiProviders,
+        SettingsTab::Shortcuts,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Canvas => "Canvas",
+            SettingsTab::AiProviders => "AI Providers",
+            SettingsTab::Shortcuts => "Shortcuts",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsModalProps {
+    pub active_tab: SettingsTab,
+    pub show_grid: bool,
+    pub snap_to_grid: bool,
+    pub panel_opacity: f32,
+    pub bento_gap: f32,
+    pub ollama_url: SharedString,
+    pub accent_picker_open: bool,
+    pub theme_editor: ThemeEditorProps,
+}
+
+impl Default for SettingsModalProps {
+    fn default() -> Self {
+        Self {
+            active_tab: SettingsTab::Appearance,
+            show_grid: true,
+            snap_to_grid: true,
+            panel_opacity: 0.85,
+            bento_gap: layout::CANVAS_BENTO_GAP,
+            ollama_url: "http://127.0.0.1:11434".into(),
+            accent_picker_open: false,
+            theme_editor: ThemeEditorProps::default(),
+        }
+    }
+}
+
+type SettingsTabCallback = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
+type AssetsTabCallback = Rc<dyn Fn(AssetsTab, &mut Window, &mut App)>;
+type BoolCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type FloatCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
+type ColorCallback = Rc<dyn Fn(Color, &mut Window, &mut App)>;
+type StringCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type SharedStringCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type GeometryCallback = Rc<dyn Fn(ModalGeometry, &mut Window, &mut App)>;
+
+/// Settings dialog with TabStrip navigation and Frame System preview (`DESIGN.md` §9.2).
+#[derive(IntoElement)]
+pub struct SettingsModal {
+    props: SettingsModalProps,
+    width: Option<Pixels>,
+    geometry: Option<ModalGeometry>,
+    draggable: bool,
+    resizable: bool,
+    on_tab: Option<SettingsTabCallback>,
+    on_toggle_grid: Option<BoolCallback>,
+    on_toggle_snap: Option<BoolCallback>,
+    on_panel_opacity: Option<FloatCallback>,
+    on_bento_gap: Option<FloatCallback>,
+    on_accent_change: Option<ColorCallback>,
+    on_toggle_accent_picker: Option<ActionCallback>,
+    on_theme_event: Option<ThemeEventCallback>,
+    on_geometry_change: Option<GeometryCallback>,
+    on_close: Option<ActionCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl SettingsModal {
+    pub fn default_geometry(viewport: Size<Pixels>) -> ModalGeometry {
+        ModalGeometry::centered(
+            viewport,
+            size(px(880.0), px(640.0)),
+            size(px(440.0), px(420.0)),
+        )
+    }
+
+    pub fn new(props: SettingsModalProps) -> Self {
+        Self {
+            props,
+            width: None,
+            geometry: None,
+            draggable: true,
+            resizable: true,
+            on_tab: None,
+            on_toggle_grid: None,
+            on_toggle_snap: None,
+            on_panel_opacity: None,
+            on_bento_gap: None,
+            on_accent_change: None,
+            on_toggle_accent_picker: None,
+            on_theme_event: None,
+            on_geometry_change: None,
+            on_close: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn floating(mut self, geometry: ModalGeometry) -> Self {
+        self.geometry = Some(geometry);
+        self
+    }
+
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
+    }
+
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    pub fn on_geometry_change(
+        mut self,
+        cb: impl Fn(ModalGeometry, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_geometry_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_tab(mut self, cb: impl Fn(SettingsTab, &mut Window, &mut App) + 'static) -> Self {
+        self.on_tab = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_toggle_grid(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle_grid = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_toggle_snap(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle_snap = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_panel_opacity(mut self, cb: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_panel_opacity = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_bento_gap(mut self, cb: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_bento_gap = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_accent_change(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
+        self.on_accent_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_toggle_accent_picker(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle_accent_picker = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_theme_event(
+        mut self,
+        cb: impl Fn(ThemeEditorEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_theme_event = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl RenderOnce for SettingsModal {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let props = self.props;
+
+        let mut tab_row = Frame::medium()
+            .transparent()
+            .row()
+            .fill_width()
+            .theme(theme.clone())
+            .density(density);
+
+        for tab in SettingsTab::ALL {
+            let mut btn = Button::tab_strip(tab.label())
+                .id(SharedString::from(format!("settings-tab-{}", tab.label())))
+                .selected(props.active_tab == tab)
+                .theme(theme.clone())
+                .density(density);
+            if let Some(ref cb) = self.on_tab {
+                let f = cb.clone();
+                btn = btn.on_click(move |w, cx| f(tab, w, cx));
+            }
+            tab_row = tab_row.child(btn);
+        }
+
+        let is_floating = self.geometry.is_some();
+
+        let section: gpui::AnyElement = match props.active_tab {
+            SettingsTab::Appearance => {
+                let mut editor = ThemeEditor::new(props.theme_editor)
+                    .framed(false)
+                    .body_height(px(460.0))
+                    .fill_height(is_floating)
+                    .theme(theme.clone())
+                    .density(density);
+
+                if let Some(cb) = self.on_theme_event {
+                    editor = editor.on_event(move |ev, w, cx| cb(ev, w, cx));
+                } else {
+                    let on_accent = self.on_accent_change;
+                    let on_panel_op = self.on_panel_opacity;
+                    let on_toggle_picker = self.on_toggle_accent_picker;
+                    editor = editor.on_event(move |ev, w, cx| match ev {
+                        ThemeEditorEvent::SetAccent(c) => {
+                            if let Some(ref f) = on_accent {
+                                f(c, w, cx);
+                            }
+                        }
+                        ThemeEditorEvent::SetToken {
+                            path,
+                            value: TokenValue::Number(v),
+                        } if path.as_ref() == "panel.opacity" => {
+                            if let Some(ref f) = on_panel_op {
+                                f(v, w, cx);
+                            }
+                        }
+                        ThemeEditorEvent::ToggleColorPicker(path) if path.as_ref() == "accent" => {
+                            if let Some(ref f) = on_toggle_picker {
+                                f(w, cx);
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+
+                editor.into_any_element()
+            }
+            other_tab => {
+                let inner: gpui::AnyElement = match other_tab {
+                    SettingsTab::Canvas => {
+                        let mut sw_grid = Switch::new("set-grid", props.show_grid)
+                            .label("Show workspace grid")
+                            .theme(theme.clone())
+                            .density(density);
+                        if let Some(cb) = self.on_toggle_grid {
+                            sw_grid = sw_grid.on_toggle(move |v, w, cx| cb(v, w, cx));
+                        }
+
+                        let mut sw_snap = Switch::new("set-snap", props.snap_to_grid)
+                            .label("Snap objects to grid")
+                            .theme(theme.clone())
+                            .density(density);
+                        if let Some(cb) = self.on_toggle_snap {
+                            sw_snap = sw_snap.on_toggle(move |v, w, cx| cb(v, w, cx));
+                        }
+
+                        let mut gap_input =
+                            NumberInput::new("set-bento", props.bento_gap, 0.0..=64.0)
+                                .step(2.0)
+                                .precision(0)
+                                .unit("px")
+                                .theme(theme.clone())
+                                .density(density);
+                        if let Some(cb) = self.on_bento_gap {
+                            gap_input = gap_input.on_change(move |v, w, cx| cb(v, w, cx));
+                        }
+
+                        Frame::medium()
+                            .surface(SurfaceKind::Field)
+                            .bordered(true)
+                            .fill_width()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(sw_grid)
+                            .child(sw_snap)
+                            .child(
+                                Row::new()
+                                    .fill()
+                                    .justify_between()
+                                    .child(
+                                        Text::new("Bento Auto-Layout Gap")
+                                            .md()
+                                            .primary()
+                                            .theme(theme.clone()),
+                                    )
+                                    .child(gap_input),
+                            )
+                            .into_any_element()
+                    }
+                    SettingsTab::AiProviders => Frame::medium()
+                        .surface(SurfaceKind::Field)
+                        .bordered(true)
+                        .fill_width()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Row::new()
+                                .fill()
+                                .justify_between()
+                                .child(
+                                    Text::new("Ollama Local Endpoint")
+                                        .md()
+                                        .medium()
+                                        .theme(theme.clone()),
+                                )
+                                .child(
+                                    Badge::new("Local-First")
+                                        .color(theme.status.success)
+                                        .filled(true)
+                                        .theme(theme.clone())
+                                        .density(density),
+                                ),
+                        )
+                        .child(
+                            TextInput::new("set-ollama-url", props.ollama_url)
+                                .icon("link")
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .into_any_element(),
+                    SettingsTab::Shortcuts => Frame::medium()
+                        .surface(SurfaceKind::Field)
+                        .bordered(true)
+                        .fill_width()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Button::list_row("Select Tool", "V")
+                                .id("sc-v")
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(
+                            Button::list_row("Connect Output Socket", "K")
+                                .id("sc-k")
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(
+                            Button::list_row("Find on Canvas", "Ctrl+F")
+                                .id("sc-f")
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(
+                            Button::list_row("Quick Look", "Space")
+                                .id("sc-space")
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .into_any_element(),
+                    SettingsTab::Appearance => unreachable!(),
+                };
+                if is_floating {
+                    div()
+                        .id("settings-tab-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(inner)
+                        .into_any_element()
+                } else {
+                    inner
+                }
+            }
+        };
+
+        let mut done_btn = Button::new("Done")
+            .id("settings-done")
+            .primary()
+            .theme(theme.clone())
+            .density(density);
+        if let Some(ref cb) = self.on_close {
+            let f = cb.clone();
+            done_btn = done_btn.on_click(move |w, cx| f(w, cx));
+        }
+
+        let mut modal = Modal::new("Settings")
+            .id("settings-modal")
+            .icon("settings")
+            .subtitle("Preferences, Theme Manager & Frame System")
+            .tab_bar(tab_row)
+            .theme(theme)
+            .density(density)
+            .child(section)
+            .action(done_btn);
+
+        if let Some(geom) = self.geometry {
+            modal = modal
+                .floating(geom)
+                .draggable(self.draggable)
+                .resizable(self.resizable);
+            if let Some(cb) = self.on_geometry_change {
+                modal = modal.on_geometry_change(move |g, w, cx| cb(g, w, cx));
+            }
+        } else {
+            let modal_w = self.width.unwrap_or_else(|| match props.active_tab {
+                SettingsTab::Appearance => px(880.0),
+                _ => px(540.0),
+            });
+            modal = modal.width(modal_w);
+        }
+
+        if let Some(cb) = self.on_close {
+            modal = modal.on_close(move |w, cx| cb(w, cx));
+        }
+        modal
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssetsTab {
+    #[default]
+    Assets,
+    Svg,
+    Png,
+    Emoji,
+}
+
+impl AssetsTab {
+    pub const ALL: [AssetsTab; 4] = [
+        AssetsTab::Assets,
+        AssetsTab::Svg,
+        AssetsTab::Png,
+        AssetsTab::Emoji,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AssetsTab::Assets => "Assets",
+            AssetsTab::Svg => "SVG",
+            AssetsTab::Png => "PNG",
+            AssetsTab::Emoji => "Emoji",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            AssetsTab::Assets => 0,
+            AssetsTab::Svg => 1,
+            AssetsTab::Png => 2,
+            AssetsTab::Emoji => 3,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(AssetsTab::Assets)
+    }
+
+    pub fn empty_label(self) -> &'static str {
+        match self {
+            AssetsTab::Assets => "No assets yet",
+            AssetsTab::Svg => "No SVGs found",
+            AssetsTab::Png => "No PNGs found",
+            AssetsTab::Emoji => "No emoji found",
+        }
+    }
+}
+
+/// One row in the Assets tab. The parent owns identity and the click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetEntry {
+    id: SharedString,
+    label: SharedString,
+    icon: SharedString,
+}
+
+impl AssetEntry {
+    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: "photo".into(),
+        }
+    }
+
+    pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
+        self.icon = name.into();
+        self
+    }
+
+    pub fn id(&self) -> &SharedString {
+        &self.id
+    }
+
+    pub fn label(&self) -> &SharedString {
+        &self.label
+    }
+}
+
+/// Right-edge Assets column: Object Info card, then `Assets | SVG | PNG | Emoji` (DESIGN.md §9.2).
+///
+/// The panel lists [`AssetEntry`] rows on the Assets tab and shows an empty hint on the
+/// other tabs. Pass [`.body`](AssetsPanel::body) when a tab owns its own browser.
+#[derive(IntoElement)]
+pub struct AssetsPanel {
+    active_tab: AssetsTab,
+    object_rows: Vec<(SharedString, SharedString)>,
+    items: Vec<AssetEntry>,
+    selected: Option<SharedString>,
+    body: Option<AnyElement>,
+    width: f32,
+    height: Option<Pixels>,
+    on_tab: Option<AssetsTabCallback>,
+    on_close: Option<ActionCallback>,
+    on_select: Option<SharedStringCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl AssetsPanel {
+    pub fn new(active_tab: AssetsTab) -> Self {
+        Self {
+            active_tab,
+            object_rows: Vec::new(),
+            items: Vec::new(),
+            selected: None,
+            body: None,
+            width: layout::ASSETS_PANEL_WIDTH,
+            height: None,
+            on_tab: None,
+            on_close: None,
+            on_select: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn object_rows(
+        mut self,
+        rows: impl IntoIterator<Item = (impl Into<SharedString>, impl Into<SharedString>)>,
+    ) -> Self {
+        self.object_rows = rows
+            .into_iter()
+            .map(|(label, value)| (label.into(), value.into()))
+            .collect();
+        self
+    }
+
+    pub fn items(mut self, items: impl IntoIterator<Item = AssetEntry>) -> Self {
+        self.items = items.into_iter().collect();
+        self
+    }
+
+    pub fn selected(mut self, id: Option<SharedString>) -> Self {
+        self.selected = id;
+        self
+    }
+
+    /// Replaces the tab body. The parent supplies SVG, PNG, or emoji browsers.
+    pub fn body(mut self, body: impl IntoElement) -> Self {
+        self.body = Some(body.into_any_element());
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Fixed height for previews. The canvas column leaves this unset and fills the edge.
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    pub fn on_tab(mut self, cb: impl Fn(AssetsTab, &mut Window, &mut App) + 'static) -> Self {
+        self.on_tab = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_select(mut self, cb: impl Fn(SharedString, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+/// Small icon button that brings the Assets column back (`scan-cube`).
+#[derive(IntoElement)]
+pub struct AssetsReopenButton {
+    on_click: Option<ActionCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl AssetsReopenButton {
+    pub fn new() -> Self {
+        Self {
+            on_click: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn on_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl RenderOnce for AssetsReopenButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let mut button = Button::icon_square("scan-cube")
+            .id("assets-reopen")
+            .small()
+            .tooltip("Assets")
+            .tooltip_shortcut("Imported images and assets")
+            .theme(theme)
+            .density(density);
+        if let Some(cb) = self.on_click {
+            button = button.on_click(move |window, cx| cb(window, cx));
+        }
+        button
+    }
+}
+
+impl RenderOnce for AssetsPanel {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let sizes = density.sizes();
+        let small_r = px(theme.frame.radius(FrameTier::Small));
+        let row_gap = px(theme.frame.gap(FrameTier::Small));
+        let hover_bg = to_hsla(theme.button_hover_bg());
+        let selected_bg = to_hsla(theme.button_active_bg());
+
+        let mut tabs = SegmentedControl::new(
+            "assets-tabs",
+            AssetsTab::ALL
+                .into_iter()
+                .map(|tab| SegmentedOption::new(tab.label()))
+                .collect(),
+            self.active_tab.index(),
+        )
+        .fill(true)
+        .theme(theme.clone())
+        .density(density);
+        if let Some(cb) = self.on_tab {
+            tabs = tabs.on_select(move |ix, window, cx| cb(AssetsTab::from_index(ix), window, cx));
+        }
+
+        let mut close = Button::close()
+            .id("assets-object-close")
+            .small()
+            .tooltip("Close")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_close {
+            close = close.on_click(move |window, cx| cb(window, cx));
+        }
+
+        let mut details = Frame::medium()
+            .transparent()
+            .fill_width()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Text::new("Object Info")
+                            .sm()
+                            .semibold()
+                            .primary()
+                            .theme(theme.clone()),
+                    )
+                    .child(close),
+            );
+        if !self.object_rows.is_empty() {
+            details = details.child(div().w_full().flex().flex_col().gap(row_gap).children(
+                self.object_rows.into_iter().map(|(label, value)| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(row_gap)
+                        .child(Text::new(label).xs().muted().nowrap().theme(theme.clone()))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Text::new(value)
+                                    .xs()
+                                    .primary()
+                                    .truncate()
+                                    .theme(theme.clone()),
+                            ),
+                        )
+                }),
+            ));
+        }
+
+        let body = if let Some(body) = self.body {
+            body
+        } else if self.active_tab == AssetsTab::Assets && !self.items.is_empty() {
+            let on_select = self.on_select;
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(self.items.into_iter().map(|item| {
+                    let selected = self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| id.as_ref() == item.id.as_ref());
+                    let cb = on_select.clone();
+                    let id = item.id.clone();
+                    div()
+                        .id(SharedString::from(format!("asset-row-{}", item.id)))
+                        .h(px(sizes.input))
+                        .px(px(sizes.inset_x_compact))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(row_gap)
+                        .rounded(small_r)
+                        .when(selected, |el| el.bg(selected_bg))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover_bg))
+                        .when_some(cb, |el, f| {
+                            el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                f(id.clone(), window, cx);
+                            })
+                        })
+                        .child(
+                            Icon::new(item.icon.clone())
+                                .size(px(sizes.icon_small))
+                                .color(theme.text.secondary)
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Text::new(item.label.clone())
+                                    .xs()
+                                    .color(if selected {
+                                        theme.button.active_fg
+                                    } else {
+                                        theme.text.primary
+                                    })
+                                    .truncate()
+                                    .theme(theme.clone()),
+                            ),
+                        )
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .h(px(sizes.bar * 2.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Text::new(self.active_tab.empty_label())
+                        .xs()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .into_any_element()
+        };
+
+        let mut shell = div()
+            .id("assets-panel")
+            .w(px(self.width))
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .p(px(layout::CHROME_GAP))
+            .gap(px(layout::CHROME_GAP))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        shell = match self.height {
+            Some(height) => shell.h(height),
+            None => shell.h_full(),
+        };
+
+        shell
+            .child(
+                div().w_full().flex_shrink_0().child(
+                    Frame::floating()
+                        .fill_width()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(details),
+                ),
+            )
+            .child(
+                div().w_full().flex_1().min_h_0().child(
+                    Frame::floating()
+                        .fill_width()
+                        .fill_height()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(tabs)
+                        .child(
+                            div()
+                                .id("assets-panel-body")
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(body),
+                        ),
+                ),
+            )
+    }
+}
+
+/// Find modal (`360 × 132`, DESIGN.md §9.2).
+#[derive(IntoElement)]
+pub struct FindModal {
+    query: SharedString,
+    focus_handle: Option<FocusHandle>,
+    current_match: usize,
+    total_matches: usize,
+    geometry: Option<ModalGeometry>,
+    draggable: bool,
+    resizable: bool,
+    on_query: Option<StringCallback>,
+    on_prev: Option<ActionCallback>,
+    on_next: Option<ActionCallback>,
+    on_geometry_change: Option<GeometryCallback>,
+    on_close: Option<ActionCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl FindModal {
+    pub fn default_geometry(viewport: Size<Pixels>) -> ModalGeometry {
+        let (w, h) = layout::FIND_MODAL;
+        ModalGeometry::centered(viewport, size(px(w), px(h)), size(px(320.0), px(124.0)))
+    }
+
+    pub fn new(query: impl Into<SharedString>, current_match: usize, total_matches: usize) -> Self {
+        Self {
+            query: query.into(),
+            focus_handle: None,
+            current_match,
+            total_matches,
+            geometry: None,
+            draggable: true,
+            resizable: true,
+            on_query: None,
+            on_prev: None,
+            on_next: None,
+            on_geometry_change: None,
+            on_close: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.focus_handle = Some(handle);
+        self
+    }
+
+    pub fn floating(mut self, geometry: ModalGeometry) -> Self {
+        self.geometry = Some(geometry);
+        self
+    }
+
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
+    }
+
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    pub fn on_query(mut self, cb: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        self.on_query = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_prev(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_prev = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_next(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_next = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_geometry_change(
+        mut self,
+        cb: impl Fn(ModalGeometry, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_geometry_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl RenderOnce for FindModal {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let (w, h) = layout::FIND_MODAL;
+
+        let mut input = TextInput::new("find-modal-input", self.query)
+            .icon("search")
+            .placeholder("Find text objects…")
+            .clearable(true)
+            .theme(theme.clone())
+            .density(density);
+        if let Some(fh) = self.focus_handle {
+            input = input.focus_handle(fh);
+        }
+        if let Some(cb) = self.on_query {
+            input = input.on_change(move |s, w, cx| cb(s, w, cx));
+        }
+
+        let count_label = if self.total_matches == 0 {
+            "0 matches".to_string()
+        } else {
+            format!("{} / {}", self.current_match, self.total_matches)
+        };
+
+        let mut prev_btn = Button::icon_square("chevron-up")
+            .id("find-prev")
+            .compact()
+            .tooltip("Previous")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_prev {
+            prev_btn = prev_btn.on_click(move |w, cx| cb(w, cx));
+        }
+
+        let mut next_btn = Button::icon_square("chevron-down")
+            .id("find-next")
+            .compact()
+            .tooltip("Next")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_next {
+            next_btn = next_btn.on_click(move |w, cx| cb(w, cx));
+        }
+
+        let mut modal = Modal::new("Find")
+            .id("find-modal")
+            .icon("search")
+            .compact_header(true)
+            .title_action(
+                Text::new(count_label)
+                    .sm()
+                    .mono()
+                    .muted()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .title_action(prev_btn)
+            .title_action(next_btn)
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Frame::medium()
+                    .transparent()
+                    .fill_width()
+                    .theme(theme)
+                    .density(density)
+                    .child(input),
+            );
+
+        if let Some(cb) = self.on_close {
+            modal = modal.on_close(move |w, cx| cb(w, cx));
+        }
+        if let Some(geom) = self.geometry {
+            modal = modal
+                .floating(geom)
+                .draggable(self.draggable)
+                .resizable(self.resizable);
+            if let Some(cb) = self.on_geometry_change {
+                modal = modal.on_geometry_change(move |g, w, cx| cb(g, w, cx));
+            }
+        } else {
+            modal = modal.width(px(w)).height(px(h));
+        }
+        modal
+    }
+}

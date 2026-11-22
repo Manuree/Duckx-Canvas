@@ -1,0 +1,199 @@
+//! 2D transforms and axis-aligned bounds (ROADMAP 2.2).
+//!
+//! [`Transform2D`] maps a local box into world space. Rotation and scale pivot
+//! on the center of that box. [`Aabb`] is the axis-aligned hull of the mapped
+//! corners. The document spatial index stores one of these per object.
+
+use std::fmt;
+
+/// World or local point, in canvas units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn rotate(self, radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self::new(self.x * cos - self.y * sin, self.x * sin + self.y * cos)
+    }
+}
+
+impl fmt::Display for Vec2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({}, {})", self.x, self.y)
+    }
+}
+
+/// Inclusive axis-aligned bounding box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+impl Aabb {
+    pub fn from_points(points: impl IntoIterator<Item = Vec2>) -> Option<Self> {
+        let mut points = points.into_iter();
+        let first = points.next()?;
+        let mut aabb = Self {
+            min: first,
+            max: first,
+        };
+        for point in points {
+            aabb.min.x = aabb.min.x.min(point.x);
+            aabb.min.y = aabb.min.y.min(point.y);
+            aabb.max.x = aabb.max.x.max(point.x);
+            aabb.max.y = aabb.max.y.max(point.y);
+        }
+        Some(aabb)
+    }
+
+    pub fn width(self) -> f32 {
+        self.max.x - self.min.x
+    }
+
+    pub fn height(self) -> f32 {
+        self.max.y - self.min.y
+    }
+
+    pub fn contains(self, point: Vec2) -> bool {
+        point.x >= self.min.x
+            && point.x <= self.max.x
+            && point.y >= self.min.y
+            && point.y <= self.max.y
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+    }
+}
+
+/// Placement of a local box in world space.
+///
+/// `translation` is added after rotation and scale. The pivot is the center of
+/// the local size passed to [`Transform2D::map_point`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform2D {
+    pub translation: Vec2,
+    pub rotation: f32,
+    pub scale: Vec2,
+}
+
+impl Transform2D {
+    pub const IDENTITY: Self = Self {
+        translation: Vec2::ZERO,
+        rotation: 0.0,
+        scale: Vec2::new(1.0, 1.0),
+    };
+
+    pub fn map_point(self, local: Vec2, size: Vec2) -> Vec2 {
+        let pivot = Vec2::new(size.x * 0.5, size.y * 0.5);
+        let centered = Vec2::new(local.x - pivot.x, local.y - pivot.y);
+        let scaled = Vec2::new(centered.x * self.scale.x, centered.y * self.scale.y);
+        let rotated = scaled.rotate(self.rotation);
+        Vec2::new(
+            rotated.x + pivot.x + self.translation.x,
+            rotated.y + pivot.y + self.translation.y,
+        )
+    }
+
+    pub fn world_aabb(self, size: Vec2) -> Aabb {
+        let corners = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(size.x, 0.0),
+            Vec2::new(size.x, size.y),
+            Vec2::new(0.0, size.y),
+        ];
+        Aabb::from_points(corners.map(|corner| self.map_point(corner, size))).unwrap_or(Aabb {
+            min: self.translation,
+            max: self.translation,
+        })
+    }
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// Axis-aligned map from world units to screen pixels: `screen = world * scale + translation`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine2 {
+    pub scale: Vec2,
+    pub translation: Vec2,
+}
+
+impl Affine2 {
+    pub fn apply(self, point: Vec2) -> Vec2 {
+        Vec2::new(
+            point.x * self.scale.x + self.translation.x,
+            point.y * self.scale.y + self.translation.y,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-4, "{a} != {b}");
+    }
+
+    #[test]
+    fn identity_box_stays_at_the_local_origin() {
+        let aabb = Transform2D::IDENTITY.world_aabb(Vec2::new(10.0, 20.0));
+        assert_eq!(aabb.min, Vec2::new(0.0, 0.0));
+        assert_eq!(aabb.max, Vec2::new(10.0, 20.0));
+    }
+
+    #[test]
+    fn translation_shifts_the_box() {
+        let transform = Transform2D {
+            translation: Vec2::new(5.0, 6.0),
+            ..Transform2D::IDENTITY
+        };
+        let aabb = transform.world_aabb(Vec2::new(10.0, 20.0));
+        assert_eq!(aabb.min, Vec2::new(5.0, 6.0));
+        assert_eq!(aabb.max, Vec2::new(15.0, 26.0));
+        assert!(aabb.contains(Vec2::new(5.0, 6.0)));
+    }
+
+    #[test]
+    fn scale_grows_around_the_center() {
+        let transform = Transform2D {
+            scale: Vec2::new(2.0, 2.0),
+            ..Transform2D::IDENTITY
+        };
+        let aabb = transform.world_aabb(Vec2::new(10.0, 10.0));
+        assert_eq!(aabb.min, Vec2::new(-5.0, -5.0));
+        assert_eq!(aabb.max, Vec2::new(15.0, 15.0));
+    }
+
+    #[test]
+    fn quarter_turn_swaps_width_and_height() {
+        let transform = Transform2D {
+            rotation: std::f32::consts::FRAC_PI_2,
+            ..Transform2D::IDENTITY
+        };
+        let aabb = transform.world_aabb(Vec2::new(2.0, 10.0));
+        near(aabb.min.x, -4.0);
+        near(aabb.min.y, 4.0);
+        near(aabb.max.x, 6.0);
+        near(aabb.max.y, 6.0);
+        near(aabb.width(), 10.0);
+        near(aabb.height(), 2.0);
+    }
+}
