@@ -136,6 +136,7 @@ enum PageCommand {
     SelectTool,
     ImageTool,
     TextTool,
+    RectTool,
     EllipseTool,
     PolygonTool,
     PathTool,
@@ -676,6 +677,12 @@ impl RenderOnce for CanvasWorkspace {
                                 cb("text".into(), window, cx);
                             }
                         }
+                        PageCommand::RectTool => {
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("rect".into(), window, cx);
+                            }
+                        }
                         PageCommand::EllipseTool => {
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
@@ -903,6 +910,9 @@ fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
         }
         if key.eq_ignore_ascii_case("t") {
             return Some(PageCommand::TextTool);
+        }
+        if key.eq_ignore_ascii_case("r") {
+            return Some(PageCommand::RectTool);
         }
         if key.eq_ignore_ascii_case("e") {
             return Some(PageCommand::EllipseTool);

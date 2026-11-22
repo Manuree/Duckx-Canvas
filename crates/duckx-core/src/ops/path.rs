@@ -3,13 +3,15 @@
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{Document, Payload, VectorPath};
+use crate::math::Vec2;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpResult};
 use crate::session::Session;
 
 /// Writes `path` onto `id` and shifts the local box so its bounds minimum is the origin.
 ///
-/// The same shift, scaled and rotated, is added to `translation`. One call is one undo step.
+/// Translation is adjusted so every point keeps the world position it had under the
+/// previous box center, including when scale is not 1. One call is one undo step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetPath {
     pub id: ObjectId,
@@ -35,12 +37,19 @@ impl OneShot for SetPath {
         else {
             return OpResult::Rejected(crate::ops::OpReject::PollFailed);
         };
+        let old_pivot = Vec2::new(before_path.size().x * 0.5, before_path.size().y * 0.5);
         let mut path = self.path;
         let shift = path.shift_to_origin();
+        let new_pivot = Vec2::new(path.size().x * 0.5, path.size().y * 0.5);
+        // `map_point` scales around the box center, then adds `translation`.
+        // Moving the center by `pivot_delta` and the points by `shift` must
+        // cancel, including when scale is not 1.
+        let pivot_delta = Vec2::new(old_pivot.x - new_pivot.x, old_pivot.y - new_pivot.y);
+        let rotated = before_transform
+            .map_vector(Vec2::new(shift.x - pivot_delta.x, shift.y - pivot_delta.y));
         let mut after_transform = before_transform;
-        let delta = before_transform.map_vector(shift);
-        after_transform.translation.x += delta.x;
-        after_transform.translation.y += delta.y;
+        after_transform.translation.x += pivot_delta.x + rotated.x;
+        after_transform.translation.y += pivot_delta.y + rotated.y;
         let after = Payload::Path(path);
         if after == Payload::Path(before_path.clone()) && after_transform == before_transform {
             return OpResult::Done(());
@@ -119,6 +128,47 @@ mod tests {
             panic!("expected a path");
         };
         assert_eq!(path.points[0].anchor, Vec2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn a_scaled_point_keeps_its_world_position_when_bounds_change() {
+        let mut session = Session::new(Vec2::new(200.0, 200.0));
+        let id = match session.exec(AddObject {
+            name: "box".into(),
+            object: NewObject::Path(VectorPath::rectangle(10.0, 10.0, 0.0)),
+            transform: Transform2D {
+                scale: Vec2::new(2.0, 2.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("add failed: {reason:?}"),
+        };
+        let mut path = match session.document().object_payload(id).unwrap() {
+            Payload::Path(path) => path,
+            other => panic!("expected a path, got {other:?}"),
+        };
+        let moved = Vec2::new(-4.0, 1.0);
+        let before = session
+            .document()
+            .object(id)
+            .unwrap()
+            .transform()
+            .map_point(moved, path.size());
+        path.points[0].anchor = moved;
+        assert!(session.exec(SetPath { id, path }).is_done());
+        let object = session.document().object(id).unwrap();
+        let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        let after = object
+            .transform()
+            .map_point(path.points[0].anchor, path.size());
+        assert!((after.x - before.x).abs() < 1e-3);
+        assert!((after.y - before.y).abs() < 1e-3);
+        assert!((after.x + 13.0).abs() < 1e-3);
+        assert!((after.y + 3.0).abs() < 1e-3);
     }
 
     #[test]
