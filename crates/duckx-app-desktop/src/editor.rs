@@ -5,22 +5,24 @@ use std::time::Duration;
 
 use duckx_core::{
     Aabb, AddObject, DeleteObjects, Document, DuplicateObjects, EditorMode, HandleKeys, NewObject,
-    ObjectId, OneShot, OpResult, Payload, ReorderSelection, ResizeHandle, Rgba, Session, SetText,
-    StackMove, Text, TextAlign, ToolKind, Transform2D, Vec2, VectorPath, load_duckx, save_duckx,
+    ObjectId, OneShot, OpResult, PathPoint, Payload, ReorderSelection, ResizeHandle, Rgba, Session,
+    SetPath, SetText, StackMove, Text, TextAlign, ToolKind, Transform2D, Vec2, VectorPath,
+    load_duckx, save_duckx,
 };
 use gpui::{
-    AppContext, Bounds, Context, FocusHandle, IntoElement, ParentElement, PathPromptOptions,
-    Pixels, Point, PromptLevel, Render, SharedString, Size, Styled, Window, div, px, size,
+    AnyElement, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Pixels, Point, PromptLevel,
+    Render, SharedString, Size, Styled, Window, div, point, px, size,
 };
 use gpui_duckx::{
-    AssetEntry, AssetsPanel, AssetsTab, Badge, Button, CanvasGesture, CanvasPointer,
-    CanvasWorkspace, Color, ColorPicker, ContextMenu, ContextMenuItem, Density, GestureKeys,
-    ModalGeometry, NumberInput, ObjectBar, PointerButton, ScaleHandle, SettingsModal, Theme,
-    ThemeEditorEvent, chrome_layout, set_ui_theme, ui_theme,
+    AssetEntry, AssetsPanel, AssetsTab, Badge, Button, CanvasGesture, CanvasHandle, CanvasPointer,
+    CanvasShape, CanvasWorkspace, Color, ColorPicker, ContextMenu, ContextMenuItem, Density,
+    GestureKeys, ModalGeometry, NumberInput, ObjectBar, PointerButton, ScaleHandle, SettingsModal,
+    Theme, ThemeEditorEvent, chrome_layout, set_ui_theme, ui_theme,
 };
 
 use crate::images::{ImageGallery, image_label, image_origins, is_image_path};
-use crate::project::{project, project_bounds, text_paint};
+use crate::project::{path_outline, project, project_bounds, text_paint};
 use crate::text_edit::TextSession;
 use crate::theme_host::{ThemeEffect, ThemeHost};
 
@@ -48,9 +50,45 @@ struct MarqueeDrag {
 enum Drag {
     Move(MoveDrag),
     Marquee(MarqueeDrag),
+    Shape(ShapeDraft),
+    Point(PointDrag),
 }
 
 const MARQUEE_MIN: f32 = 3.0;
+const CLICK_PX: f32 = 4.0;
+const CLOSE_PX: f32 = 8.0;
+
+#[derive(Clone, Copy)]
+enum DraftShape {
+    Rectangle,
+    Ellipse,
+    Polygon,
+}
+
+struct ShapeDraft {
+    kind: DraftShape,
+    origin_screen: Vec2,
+    current_screen: Vec2,
+}
+
+struct PenDraft {
+    points: Vec<PathPoint>,
+}
+
+#[derive(Clone, Copy)]
+enum Grab {
+    Anchor,
+    HandleIn,
+    HandleOut,
+}
+
+struct PointDrag {
+    id: ObjectId,
+    index: usize,
+    grab: Grab,
+    pivot: Vec2,
+    path: VectorPath,
+}
 
 /// The object context menu. `at` is stage-local.
 struct OpenMenu {
@@ -83,6 +121,9 @@ pub struct Editor {
     tool: String,
     images: ImageGallery,
     decode_pump: bool,
+    polygon_sides: u32,
+    pen: Option<PenDraft>,
+    path_point: Option<usize>,
 }
 
 impl Editor {
@@ -107,6 +148,9 @@ impl Editor {
             tool: "select".to_string(),
             images: ImageGallery::new(),
             decode_pump: false,
+            polygon_sides: 6,
+            pen: None,
+            path_point: None,
         }
     }
 
@@ -352,9 +396,19 @@ impl Editor {
             let _ = self.session.modal_cancel();
         }
         self.drag = None;
+        if id != "path" {
+            self.pen = None;
+        }
+        if self.session.context().mode() == EditorMode::EditPath {
+            self.session.set_mode(EditorMode::Object);
+            self.path_point = None;
+        }
         self.tool = id.to_string();
         let tool = match id {
             "rect" => ToolKind::Rectangle,
+            "ellipse" => ToolKind::Ellipse,
+            "polygon" => ToolKind::Polygon,
+            "path" => ToolKind::Path,
             "image" => ToolKind::Image,
             "text" => ToolKind::Text,
             "draw" => ToolKind::Draw,
@@ -379,8 +433,12 @@ impl Editor {
             self.finish_text_edit(window, cx);
         }
         self.session.break_text_burst();
+        let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
         match self.session.context().tool() {
-            ToolKind::Rectangle => self.add_path(world, cx),
+            ToolKind::Rectangle => self.begin_shape(DraftShape::Rectangle, screen, cx),
+            ToolKind::Ellipse => self.begin_shape(DraftShape::Ellipse, screen, cx),
+            ToolKind::Polygon => self.begin_shape(DraftShape::Polygon, screen, cx),
+            ToolKind::Path => self.pen_click(pointer, world, cx),
             ToolKind::Image => self.prompt_image(world, window, cx),
             ToolKind::Text => self.add_text(world, window, cx),
             ToolKind::Select => {
@@ -617,6 +675,11 @@ impl Editor {
     }
 
     fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.context().mode() == EditorMode::EditPath {
+            let _ = self.delete_path_point();
+            cx.notify();
+            return;
+        }
         if self.editing.is_some() {
             self.finish_text_edit(window, cx);
         }
@@ -645,6 +708,21 @@ impl Editor {
         }
         if let Some(Drag::Marquee(marquee)) = self.drag.take() {
             self.session.select_set(marquee.previous);
+            cx.notify();
+            return;
+        }
+        if matches!(self.drag, Some(Drag::Shape(_)) | Some(Drag::Point(_))) {
+            self.drag = None;
+            cx.notify();
+            return;
+        }
+        if self.pen.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.session.context().mode() == EditorMode::EditPath {
+            self.session.set_mode(EditorMode::Object);
+            self.path_point = None;
             cx.notify();
             return;
         }
@@ -683,6 +761,19 @@ impl Editor {
                         self.begin_text_edit(id, false, window, cx);
                         return;
                     }
+                    if click_count >= 2
+                        && matches!(
+                            self.session.document().object_payload(id),
+                            Some(Payload::Path(_))
+                        )
+                    {
+                        self.session.select_only(id);
+                        self.session.set_mode(EditorMode::EditPath);
+                        self.path_point = None;
+                        self.drag = None;
+                        cx.notify();
+                        return;
+                    }
                     self.arm_object_drag(id, shift, Vec2::new(at.x.as_f32(), at.y.as_f32()));
                 }
             }
@@ -716,8 +807,23 @@ impl Editor {
 
     fn on_drag_move(&mut self, at: Point<Pixels>, keys: GestureKeys, cx: &mut Context<Self>) {
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
+        let world = self.session.context().viewport().screen_to_world(screen);
+        let point_transform = match &self.drag {
+            Some(Drag::Point(drag)) => self
+                .session
+                .document()
+                .object(drag.id)
+                .map(|object| object.transform()),
+            _ => None,
+        };
         match self.drag.as_mut() {
             Some(Drag::Marquee(marquee)) => marquee.current = screen,
+            Some(Drag::Shape(draft)) => draft.current_screen = screen,
+            Some(Drag::Point(drag)) => {
+                if let Some(transform) = point_transform {
+                    apply_point(drag, world, transform);
+                }
+            }
             Some(Drag::Move(drag)) => {
                 if !drag.active {
                     let dx = screen.x - drag.origin.x;
@@ -746,23 +852,317 @@ impl Editor {
                 let _ = self.session.modal_confirm();
             }
             Some(Drag::Marquee(marquee)) => self.apply_marquee(marquee),
+            Some(Drag::Shape(mut draft)) => {
+                draft.current_screen = screen;
+                self.commit_shape(draft, cx);
+            }
+            Some(Drag::Point(mut drag)) => {
+                let world = self.session.context().viewport().screen_to_world(screen);
+                if let Some(transform) = self
+                    .session
+                    .document()
+                    .object(drag.id)
+                    .map(|object| object.transform())
+                {
+                    apply_point(&mut drag, world, transform);
+                }
+                let id = drag.id;
+                let path = drag.path;
+                let _ = self.session.exec(SetPath { id, path });
+            }
             _ => {}
         }
         cx.notify();
     }
 
-    fn add_path(&mut self, world: Vec2, cx: &mut Context<Self>) {
-        let name = format!("Rectangle {}", self.session.document().object_count() + 1);
+    fn begin_shape(&mut self, kind: DraftShape, screen: Vec2, cx: &mut Context<Self>) {
+        self.drag = Some(Drag::Shape(ShapeDraft {
+            kind,
+            origin_screen: screen,
+            current_screen: screen,
+        }));
+        cx.notify();
+    }
+
+    fn commit_shape(&mut self, draft: ShapeDraft, cx: &mut Context<Self>) {
+        let viewport = self.session.context().viewport();
+        let origin = viewport.screen_to_world(draft.origin_screen);
+        let current = viewport.screen_to_world(draft.current_screen);
+        let distance = (draft.current_screen.x - draft.origin_screen.x)
+            .hypot(draft.current_screen.y - draft.origin_screen.y);
+        let (default_w, default_h) = match draft.kind {
+            DraftShape::Rectangle => (RECT_W, RECT_H),
+            DraftShape::Ellipse | DraftShape::Polygon => (RECT_W, RECT_W),
+        };
+        let (translation, width, height) =
+            placed_box(origin, current, distance, default_w, default_h);
+        let path = match draft.kind {
+            DraftShape::Rectangle => VectorPath::rectangle(width, height, 0.0),
+            DraftShape::Ellipse => VectorPath::ellipse(width, height),
+            DraftShape::Polygon => VectorPath::polygon(self.polygon_sides, width, height),
+        };
+        let label = match draft.kind {
+            DraftShape::Rectangle => "Rectangle",
+            DraftShape::Ellipse => "Ellipse",
+            DraftShape::Polygon => "Polygon",
+        };
+        let name = format!("{label} {}", self.session.document().object_count() + 1);
         let _ = self.session.exec(AddObject {
             name,
-            object: NewObject::Path(VectorPath::rectangle(RECT_W, RECT_H, 0.0)),
+            object: NewObject::Path(path),
             transform: Transform2D {
-                translation: Vec2::new(world.x - RECT_W * 0.5, world.y - RECT_H * 0.5),
+                translation,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+        self.session.set_mode(EditorMode::Object);
+        self.path_point = None;
+        self.session.set_tool(ToolKind::Select);
+        self.tool = "select".to_string();
+        cx.notify();
+    }
+
+    fn pen_click(&mut self, pointer: CanvasPointer, world: Vec2, cx: &mut Context<Self>) {
+        let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
+        let mut draft = self.pen.take().unwrap_or(PenDraft { points: Vec::new() });
+        if pointer.click_count >= 2 {
+            self.pen = Some(draft);
+            self.commit_pen(false, cx);
+            return;
+        }
+        if draft.points.len() >= 3 {
+            let first = self
+                .session
+                .context()
+                .viewport()
+                .world_to_screen(draft.points[0].anchor);
+            let distance = (first.x - screen.x).hypot(first.y - screen.y);
+            if distance <= CLOSE_PX {
+                self.pen = Some(draft);
+                self.commit_pen(true, cx);
+                return;
+            }
+        }
+        draft.points.push(PathPoint::corner(world));
+        self.pen = Some(draft);
+        cx.notify();
+    }
+
+    fn commit_pen(&mut self, closed: bool, cx: &mut Context<Self>) {
+        let Some(draft) = self.pen.take() else {
+            return;
+        };
+        if draft.points.len() < 2 || (closed && draft.points.len() < 3) {
+            self.pen = Some(draft);
+            return;
+        }
+        let mut path = VectorPath {
+            points: draft.points,
+            closed,
+        };
+        let shift = path.shift_to_origin();
+        let name = format!("Path {}", self.session.document().object_count() + 1);
+        let _ = self.session.exec(AddObject {
+            name,
+            object: NewObject::Path(path),
+            transform: Transform2D {
+                translation: shift,
                 ..Transform2D::IDENTITY
             },
             parent: None,
         });
         cx.notify();
+    }
+
+    fn confirm_pen(&mut self, cx: &mut Context<Self>) {
+        if self.session.context().tool() == ToolKind::Path {
+            self.commit_pen(false, cx);
+        }
+    }
+
+    fn delete_path_point(&mut self) -> bool {
+        let Some(id) = self.session.context().selection().active() else {
+            return false;
+        };
+        let Some(index) = self.path_point else {
+            return false;
+        };
+        let Some(Payload::Path(mut path)) = self.session.document().object_payload(id) else {
+            return false;
+        };
+        let minimum = if path.closed { 3 } else { 2 };
+        if path.points.len() <= minimum || index >= path.points.len() {
+            return true;
+        }
+        path.points.remove(index);
+        self.path_point = Some(index.min(path.points.len().saturating_sub(1)));
+        let _ = self.session.exec(SetPath { id, path });
+        true
+    }
+
+    fn begin_point_drag(&mut self, index: usize, grab: Grab, cx: &mut Context<Self>) {
+        let Some(id) = self.session.context().selection().active() else {
+            return;
+        };
+        let Some(Payload::Path(path)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        self.path_point = Some(index);
+        self.drag = Some(Drag::Point(PointDrag {
+            id,
+            index,
+            grab,
+            pivot: path.size(),
+            path,
+        }));
+        cx.notify();
+    }
+
+    fn push_previews(&self, shapes: &mut Vec<CanvasShape>, fill: Color) {
+        let viewport = self.session.context().viewport();
+        if let Some(Drag::Shape(draft)) = &self.drag {
+            let origin = viewport.screen_to_world(draft.origin_screen);
+            let current = viewport.screen_to_world(draft.current_screen);
+            let distance = (draft.current_screen.x - draft.origin_screen.x)
+                .hypot(draft.current_screen.y - draft.origin_screen.y);
+            let (translation, width, height) = if distance < CLICK_PX {
+                (origin, 1.0, 1.0)
+            } else {
+                placed_box(origin, current, distance, 1.0, 1.0)
+            };
+            let path = draft_path(draft.kind, self.polygon_sides, width, height);
+            shapes.push(outline_shape(
+                "draft",
+                Transform2D {
+                    translation,
+                    ..Transform2D::IDENTITY
+                },
+                &path,
+                path.size(),
+                viewport,
+                fill,
+            ));
+        }
+        if let Some(Drag::Point(drag)) = &self.drag {
+            let key = object_key(drag.id);
+            shapes.retain(|shape| shape.id != key);
+            if let Some(object) = self.session.document().object(drag.id) {
+                shapes.push(outline_shape(
+                    key.as_ref(),
+                    object.transform(),
+                    &drag.path,
+                    drag.pivot,
+                    viewport,
+                    fill,
+                ));
+            }
+        }
+        if let Some(pen) = &self.pen {
+            let mut path = VectorPath {
+                points: pen.points.clone(),
+                closed: false,
+            };
+            let shift = path.shift_to_origin();
+            shapes.push(outline_shape(
+                "pen-draft",
+                Transform2D {
+                    translation: shift,
+                    ..Transform2D::IDENTITY
+                },
+                &path,
+                path.size(),
+                viewport,
+                fill,
+            ));
+        }
+    }
+
+    fn path_edit_overlay(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.session.context().mode() != EditorMode::EditPath {
+            return None;
+        }
+        let id = self.session.context().selection().active()?;
+        let (path, transform, pivot) = if let Some(Drag::Point(drag)) = &self.drag {
+            if drag.id != id {
+                return None;
+            }
+            let transform = self.session.document().object(id)?.transform();
+            (drag.path.clone(), transform, drag.pivot)
+        } else {
+            let Payload::Path(path) = self.session.document().object_payload(id)? else {
+                return None;
+            };
+            let transform = self.session.document().object(id)?.transform();
+            let pivot = path.size();
+            (path, transform, pivot)
+        };
+        let viewport = self.session.context().viewport();
+        let outline = path_outline(viewport, transform, &path, pivot);
+        let selected = self.path_point;
+        let view = cx.entity();
+        let mut layer = div().absolute().top_0().left_0();
+        for (index, point) in outline.points.iter().enumerate() {
+            layer = layer.child(handle_knob(
+                point.anchor,
+                index,
+                Grab::Anchor,
+                selected == Some(index),
+                view.clone(),
+                theme,
+                density,
+            ));
+            if let Some(at) = point.handle_in {
+                layer = layer.child(handle_knob(
+                    at,
+                    index,
+                    Grab::HandleIn,
+                    false,
+                    view.clone(),
+                    theme,
+                    density,
+                ));
+            }
+            if let Some(at) = point.handle_out {
+                layer = layer.child(handle_knob(
+                    at,
+                    index,
+                    Grab::HandleOut,
+                    false,
+                    view.clone(),
+                    theme,
+                    density,
+                ));
+            }
+        }
+        Some(layer.into_any_element())
+    }
+
+    fn polygon_bar(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let view = cx.entity();
+        NumberInput::new("polygon-sides", self.polygon_sides as f32, 3.0..=64.0)
+            .integer()
+            .compact()
+            .label("Sides")
+            .width(px(120.0))
+            .on_change(move |value, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.polygon_sides = value.round().clamp(3.0, 64.0) as u32;
+                    cx.notify();
+                });
+            })
+            .theme(theme.clone())
+            .density(density)
     }
 
     fn prompt_image(&mut self, world: Vec2, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1321,7 +1721,7 @@ fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedString)> {
         return Vec::new();
     };
     let kind = match session.document().payload(object.payload()) {
-        Some(Payload::Path(_)) => "Rectangle",
+        Some(Payload::Path(_)) => "Path",
         Some(Payload::Image(_)) => "Image",
         Some(Payload::Text(_)) => "Text",
         None => "Object",
@@ -1345,6 +1745,119 @@ fn asset_entries(session: &Session) -> Vec<AssetEntry> {
             })
         })
         .collect()
+}
+
+fn placed_box(
+    origin: Vec2,
+    current: Vec2,
+    screen_distance: f32,
+    default_w: f32,
+    default_h: f32,
+) -> (Vec2, f32, f32) {
+    if screen_distance < CLICK_PX {
+        return (
+            Vec2::new(current.x - default_w * 0.5, current.y - default_h * 0.5),
+            default_w,
+            default_h,
+        );
+    }
+    (
+        Vec2::new(origin.x.min(current.x), origin.y.min(current.y)),
+        (origin.x - current.x).abs(),
+        (origin.y - current.y).abs(),
+    )
+}
+
+fn draft_path(kind: DraftShape, sides: u32, width: f32, height: f32) -> VectorPath {
+    match kind {
+        DraftShape::Rectangle => VectorPath::rectangle(width, height, 0.0),
+        DraftShape::Ellipse => VectorPath::ellipse(width, height),
+        DraftShape::Polygon => VectorPath::polygon(sides, width, height),
+    }
+}
+
+fn apply_point(drag: &mut PointDrag, world: Vec2, transform: Transform2D) {
+    if drag.index >= drag.path.points.len() {
+        return;
+    }
+    let local = transform.unmap_point(world, drag.pivot);
+    let point = &mut drag.path.points[drag.index];
+    match drag.grab {
+        Grab::Anchor => point.anchor = local,
+        Grab::HandleIn => point.handle_in = handle_offset(point.anchor, local),
+        Grab::HandleOut => point.handle_out = handle_offset(point.anchor, local),
+    }
+}
+
+fn handle_offset(anchor: Vec2, local: Vec2) -> Option<Vec2> {
+    let offset = Vec2::new(local.x - anchor.x, local.y - anchor.y);
+    if offset.x.abs() < 1e-3 && offset.y.abs() < 1e-3 {
+        None
+    } else {
+        Some(offset)
+    }
+}
+
+fn outline_shape(
+    id: &str,
+    transform: Transform2D,
+    path: &VectorPath,
+    pivot: Vec2,
+    viewport: duckx_core::Viewport,
+    fill: Color,
+) -> CanvasShape {
+    let outline = path_outline(viewport, transform, path, pivot);
+    let zoom = viewport.zoom();
+    let screen_w = (pivot.x * transform.scale.x).abs() * zoom;
+    let screen_h = (pivot.y * transform.scale.y).abs() * zoom;
+    let center = viewport.world_to_screen(Vec2::new(
+        transform.translation.x + pivot.x * 0.5,
+        transform.translation.y + pivot.y * 0.5,
+    ));
+    CanvasShape {
+        id: id.into(),
+        origin: point(px(center.x - screen_w * 0.5), px(center.y - screen_h * 0.5)),
+        size: size(px(screen_w), px(screen_h)),
+        rotation_degrees: transform.rotation.to_degrees(),
+        corner_radius: px(0.0),
+        fill,
+        stroke: fill,
+        stroke_width: px(1.5),
+        stroke_dashed: false,
+        image: None,
+        label: None,
+        outline: Some(outline),
+    }
+}
+
+fn handle_knob(
+    at: Point<Pixels>,
+    index: usize,
+    grab: Grab,
+    selected: bool,
+    view: gpui::Entity<Editor>,
+    theme: &Theme,
+    density: Density,
+) -> impl IntoElement {
+    let handle = if matches!(grab, Grab::Anchor) {
+        CanvasHandle::anchor(selected)
+    } else {
+        CanvasHandle::circle()
+    };
+    div()
+        .absolute()
+        .left(at.x - px(8.0))
+        .top(at.y - px(8.0))
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            view.update(cx, |this, cx| this.begin_point_drag(index, grab, cx));
+        })
+        .child(handle.theme(theme.clone()).density(density))
 }
 
 fn screen_bounds(anchor: Vec2, current: Vec2) -> Bounds<Pixels> {
@@ -1407,13 +1920,14 @@ impl Render for Editor {
         let images = &mut self.images;
         let editing = self.editing;
         let session = &self.session;
-        let (shapes, selections, grid) = project(
+        let (mut shapes, selections, grid) = project(
             session,
             theme.accent,
             theme.node.socket.image,
             editing,
             |asset, degrees| images.frame(window, asset, degrees),
         );
+        self.push_previews(&mut shapes, theme.accent);
         if decoding {
             self.request_decode_pump(cx);
         }
@@ -1471,6 +1985,12 @@ impl Render for Editor {
                 let view = cx.entity();
                 move |window, cx| {
                     view.update(cx, |this, cx| this.escape(window, cx));
+                }
+            })
+            .on_confirm({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| this.confirm_pen(cx));
                 }
             })
             .on_files_dropped({
@@ -1609,8 +2129,12 @@ impl Render for Editor {
             }
         } else if let Some(menu) = &self.menu {
             workspace = workspace.stage_overlay(self.context_menu(menu, &theme, density, cx));
+        } else if let Some(overlay) = self.path_edit_overlay(&theme, density, cx) {
+            workspace = workspace.stage_overlay(overlay);
         }
-        if let Some(id) = self.session.context().selection().active()
+        if self.tool == "polygon" {
+            workspace = workspace.object_bar(self.polygon_bar(&theme, density, cx));
+        } else if let Some(id) = self.session.context().selection().active()
             && let Some(Payload::Text(text)) = self.session.document().object_payload(id)
         {
             workspace = workspace.object_bar(self.text_bar(&text, &theme, density, cx));

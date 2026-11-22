@@ -22,6 +22,8 @@ pub enum CommittedEdit {
     Disconnect,
     /// Text content or style. Consecutive edits of one object can amend this step.
     Text,
+    /// Anchor or handle edit on a path. One drag is one step.
+    Path,
 }
 
 /// One object's before/after record inside a commit.

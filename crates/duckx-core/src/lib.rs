@@ -31,6 +31,6 @@ pub use math::{Aabb, Affine2, Transform2D, Vec2};
 pub use ops::{
     AddObject, CommittedEdit, ConnectSockets, DeleteObjects, DisconnectSockets, DuplicateObjects,
     HandleKeys, History, ModalKind, NewObject, OneShot, OpReject, OpResult, ReorderSelection,
-    ResizeHandle, SetText, StackMove,
+    ResizeHandle, SetPath, SetText, StackMove,
 };
 pub use session::Session;

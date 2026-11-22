@@ -95,6 +95,7 @@ pub struct CanvasWorkspace {
     on_files_dropped: Option<RcFiles>,
     on_delete: Option<RcAction>,
     on_escape: Option<RcAction>,
+    on_confirm: Option<RcAction>,
     #[allow(dead_code)]
     can_undo: bool,
     #[allow(dead_code)]
@@ -135,6 +136,10 @@ enum PageCommand {
     SelectTool,
     ImageTool,
     TextTool,
+    EllipseTool,
+    PolygonTool,
+    PathTool,
+    Confirm,
     Delete,
     Escape,
 }
@@ -200,6 +205,7 @@ impl CanvasWorkspace {
             on_files_dropped: None,
             on_delete: None,
             on_escape: None,
+            on_confirm: None,
             can_undo: false,
             can_redo: false,
             on_undo: None,
@@ -379,6 +385,12 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Enter while the page focus handle is focused. The pen uses this to finish an open path.
+    pub fn on_confirm(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_confirm = Some(std::rc::Rc::new(cb));
+        self
+    }
+
     /// Enables the title-bar undo button. The page does not keep a history of its own.
     pub fn can_undo(mut self, enabled: bool) -> Self {
         self.can_undo = enabled;
@@ -477,7 +489,10 @@ impl RenderOnce for CanvasWorkspace {
             Density::Desktop => layout::title_bar_height(),
             Density::Touch => density.sizes().bar + layout::CHROME_GAP * 2.0,
         };
-        let placing = matches!(self.active_tool.as_ref(), "rect" | "image" | "text");
+        let placing = matches!(
+            self.active_tool.as_ref(),
+            "rect" | "ellipse" | "polygon" | "path" | "image" | "text"
+        );
         let file_drawer = window.use_state(cx, |_, _| true);
         let file_drawer_open = *file_drawer.read(cx);
         let dock_w = layout::tool_dock_width(
@@ -629,6 +644,7 @@ impl RenderOnce for CanvasWorkspace {
             let on_tool = self.on_tool.clone();
             let on_delete = self.on_delete.clone();
             let on_escape = self.on_escape.clone();
+            let on_confirm = self.on_confirm.clone();
             page = page
                 .track_focus(&focus)
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
@@ -660,6 +676,25 @@ impl RenderOnce for CanvasWorkspace {
                                 cb("text".into(), window, cx);
                             }
                         }
+                        PageCommand::EllipseTool => {
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("ellipse".into(), window, cx);
+                            }
+                        }
+                        PageCommand::PolygonTool => {
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("polygon".into(), window, cx);
+                            }
+                        }
+                        PageCommand::PathTool => {
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("path".into(), window, cx);
+                            }
+                        }
+                        PageCommand::Confirm => fire(&on_confirm),
                         PageCommand::Delete => fire(&on_delete),
                         PageCommand::Escape => fire(&on_escape),
                         PageCommand::Undo => fire(&on_undo),
@@ -868,6 +903,18 @@ fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
         }
         if key.eq_ignore_ascii_case("t") {
             return Some(PageCommand::TextTool);
+        }
+        if key.eq_ignore_ascii_case("e") {
+            return Some(PageCommand::EllipseTool);
+        }
+        if key.eq_ignore_ascii_case("h") {
+            return Some(PageCommand::PolygonTool);
+        }
+        if key.eq_ignore_ascii_case("p") {
+            return Some(PageCommand::PathTool);
+        }
+        if key == "enter" {
+            return Some(PageCommand::Confirm);
         }
         if key == "delete" || key == "backspace" {
             return Some(PageCommand::Delete);

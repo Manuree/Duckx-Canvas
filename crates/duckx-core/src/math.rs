@@ -108,6 +108,32 @@ impl Transform2D {
         )
     }
 
+    /// Scale then rotate. Translation is not applied. This is the delta of [`Self::map_point`].
+    pub fn map_vector(self, vector: Vec2) -> Vec2 {
+        Vec2::new(vector.x * self.scale.x, vector.y * self.scale.y).rotate(self.rotation)
+    }
+
+    /// Inverse of [`Self::map_point`]. A local point may lie outside `0..size`.
+    pub fn unmap_point(self, world: Vec2, size: Vec2) -> Vec2 {
+        let pivot = Vec2::new(size.x * 0.5, size.y * 0.5);
+        let shifted = Vec2::new(
+            world.x - self.translation.x - pivot.x,
+            world.y - self.translation.y - pivot.y,
+        );
+        let scaled = shifted.rotate(-self.rotation);
+        let inv_x = if self.scale.x.abs() > 1e-8 {
+            1.0 / self.scale.x
+        } else {
+            0.0
+        };
+        let inv_y = if self.scale.y.abs() > 1e-8 {
+            1.0 / self.scale.y
+        } else {
+            0.0
+        };
+        Vec2::new(scaled.x * inv_x + pivot.x, scaled.y * inv_y + pivot.y)
+    }
+
     pub fn world_aabb(self, size: Vec2) -> Aabb {
         let corners = [
             Vec2::new(0.0, 0.0),
