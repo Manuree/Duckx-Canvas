@@ -499,11 +499,16 @@ mod tests {
             }
             other => panic!("expected path, got {other:?}"),
         }
+        let turned = ObjectId::from_parts(3, 1).unwrap();
         close(
-            doc.world_aabb(ObjectId::from_parts(3, 1).unwrap()).unwrap(),
+            doc.world_aabb(turned).unwrap(),
             Vec2::new(3.0, -3.0),
             Vec2::new(7.0, 7.0),
         );
+        match doc.object_payload(turned) {
+            Some(Payload::Path(path)) => assert_eq!(path.points.len(), 4),
+            other => panic!("expected a sharp path, got {other:?}"),
+        }
         let photo = ObjectId::from_parts(4, 1).unwrap();
         close(
             doc.world_aabb(photo).unwrap(),

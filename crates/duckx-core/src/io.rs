@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::data::{Connection, Document, ObjectState, Payload, Rgba, SocketKey, Text, TextAlign};
+use crate::data::{
+    Connection, Document, ObjectState, PathPoint, Payload, Rgba, SocketKey, Text, TextAlign,
+    VectorPath,
+};
 use crate::math::{Transform2D, Vec2};
 use crate::{AssetId, ConnectionId, ObjectId, PayloadId};
 
@@ -164,10 +167,15 @@ struct FileTransform {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum FilePayload {
+    /// Old packages. Read into [`VectorPath::rectangle`]. New saves write `Path`.
     Rectangle {
         width: f32,
         height: f32,
         corner_radius: f32,
+    },
+    Path {
+        points: Vec<FilePathPoint>,
+        closed: bool,
     },
     Image {
         asset: String,
@@ -204,6 +212,16 @@ enum FilePayload {
 
 fn default_dash() -> f32 {
     6.0
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePathPoint {
+    anchor: [f32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle_in: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle_out: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -294,7 +312,16 @@ impl DuckxFile {
                     width,
                     height,
                     corner_radius,
-                } => Payload::Path(crate::VectorPath::rectangle(width, height, corner_radius)),
+                } => Payload::Path(VectorPath::rectangle(width, height, corner_radius)),
+                FilePayload::Path { points, closed } => {
+                    if points.len() < 2 {
+                        return Err(IoError::Invalid("path needs at least two points"));
+                    }
+                    Payload::Path(VectorPath {
+                        closed,
+                        points: points.into_iter().map(PathPoint::from).collect(),
+                    })
+                }
                 FilePayload::Image {
                     asset,
                     width,
@@ -518,14 +545,10 @@ impl From<FileTransform> for Transform2D {
 impl From<Payload> for FilePayload {
     fn from(payload: Payload) -> Self {
         match payload {
-            Payload::Path(path) => {
-                let size = path.size();
-                FilePayload::Rectangle {
-                    width: size.x,
-                    height: size.y,
-                    corner_radius: 0.0,
-                }
-            }
+            Payload::Path(path) => FilePayload::Path {
+                closed: path.closed,
+                points: path.points.into_iter().map(FilePathPoint::from).collect(),
+            },
             Payload::Image(image) => FilePayload::Image {
                 asset: image.asset.to_string(),
                 width: image.width,
@@ -552,6 +575,30 @@ impl From<Payload> for FilePayload {
                 strikethrough: text.strikethrough,
                 align: text.align.as_str().to_string(),
             },
+        }
+    }
+}
+
+impl From<PathPoint> for FilePathPoint {
+    fn from(point: PathPoint) -> Self {
+        Self {
+            anchor: [point.anchor.x, point.anchor.y],
+            handle_in: point.handle_in.map(|offset| [offset.x, offset.y]),
+            handle_out: point.handle_out.map(|offset| [offset.x, offset.y]),
+        }
+    }
+}
+
+impl From<FilePathPoint> for PathPoint {
+    fn from(point: FilePathPoint) -> Self {
+        Self {
+            anchor: Vec2::new(point.anchor[0], point.anchor[1]),
+            handle_in: point
+                .handle_in
+                .map(|offset| Vec2::new(offset[0], offset[1])),
+            handle_out: point
+                .handle_out
+                .map(|offset| Vec2::new(offset[0], offset[1])),
         }
     }
 }
@@ -638,11 +685,83 @@ mod tests {
             loaded.object(frame).unwrap().transform().translation,
             Vec2::new(5.0, 6.0)
         );
+        assert_eq!(loaded.object_payload(frame), doc.object_payload(frame));
         assert_eq!(loaded.object_payload(image), doc.object_payload(image));
         assert_eq!(&loaded.asset_bytes(asset).unwrap()[..], b"same-pixels");
         assert_eq!(loaded.asset_count(), 1);
         assert_eq!(loaded.hit_test(Vec2::new(10.0, 10.0)), Some(frame));
         assert_eq!(loaded.object_count(), 3);
+    }
+
+    #[test]
+    fn a_path_round_trips_handles_and_the_closed_flag() {
+        let mut doc = Document::new();
+        let path = VectorPath::try_new(
+            vec![
+                PathPoint {
+                    anchor: Vec2::new(1.0, 2.0),
+                    handle_in: None,
+                    handle_out: Some(Vec2::new(3.0, -1.0)),
+                },
+                PathPoint::corner(Vec2::new(8.0, 5.0)),
+                PathPoint {
+                    anchor: Vec2::new(4.0, 9.0),
+                    handle_in: Some(Vec2::new(0.5, 0.25)),
+                    handle_out: None,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        let id = doc
+            .add_path("stroke", path, Transform2D::IDENTITY, None)
+            .unwrap();
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        assert_eq!(loaded.object_payload(id), doc.object_payload(id));
+    }
+
+    #[test]
+    fn an_old_rectangle_record_loads_as_a_path() {
+        let (doc, frame, _) = sample();
+        let sharp = rewrite_json(&save_duckx(&doc).unwrap(), |value| {
+            let payload = value.get_mut("objects").unwrap().as_array_mut().unwrap()[0]
+                .get_mut("payload")
+                .unwrap();
+            *payload = serde_json::json!({
+                "type": "rectangle",
+                "width": 12.0,
+                "height": 8.0,
+                "corner_radius": 0.0
+            });
+        });
+        let loaded = load_duckx(&sharp).unwrap();
+        let Payload::Path(path) = loaded.object_payload(frame).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!(path.closed);
+        assert_eq!(path.points.len(), 4);
+        assert!(
+            path.points
+                .iter()
+                .all(|point| point.handle_in.is_none() && point.handle_out.is_none())
+        );
+
+        let rounded = rewrite_json(&save_duckx(&doc).unwrap(), |value| {
+            let payload = value.get_mut("objects").unwrap().as_array_mut().unwrap()[0]
+                .get_mut("payload")
+                .unwrap();
+            *payload = serde_json::json!({
+                "type": "rectangle",
+                "width": 12.0,
+                "height": 8.0,
+                "corner_radius": 3.0
+            });
+        });
+        let loaded = load_duckx(&rounded).unwrap();
+        let Payload::Path(path) = loaded.object_payload(frame).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!(path.points.len() > 4);
     }
 
     #[test]
