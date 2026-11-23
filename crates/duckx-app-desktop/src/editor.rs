@@ -15,10 +15,10 @@ use gpui::{
     Render, SharedString, Size, Styled, Window, div, point, px, size,
 };
 use gpui_duckx::{
-    AssetEntry, AssetsPanel, AssetsTab, Badge, Button, CanvasGesture, CanvasHandle, CanvasPointer,
-    CanvasShape, CanvasWorkspace, Color, ColorPicker, ContextMenu, ContextMenuItem, Density,
-    GestureKeys, ModalGeometry, NumberInput, ObjectBar, PointerButton, ScaleHandle, SettingsModal,
-    Theme, ThemeEditorEvent, chrome_layout, set_ui_theme, ui_theme,
+    AssetEntry, AssetsPanel, AssetsTab, Badge, Button, CanvasGesture, CanvasHandle, CanvasOutline,
+    CanvasPointer, CanvasShape, CanvasWorkspace, Color, ColorPicker, ContextMenu, ContextMenuItem,
+    Density, GestureKeys, ModalGeometry, NumberInput, ObjectBar, PointerButton, ScaleHandle,
+    SettingsModal, Theme, ThemeEditorEvent, chrome_layout, set_ui_theme, ui_theme,
 };
 
 use crate::images::{ImageGallery, image_label, image_origins, is_image_path};
@@ -81,8 +81,28 @@ struct PolygonPending {
 
 const POLYGON_SIDES: u32 = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PathEditTool {
+    #[default]
+    Select,
+    AddLine,
+    AddPoint,
+    DeletePoint,
+}
+
+struct PenGesture {
+    index: usize,
+    start_screen: Vec2,
+    pulled: bool,
+    closing: bool,
+}
+
 struct PenDraft {
     points: Vec<PathPoint>,
+    cursor: Option<Vec2>,
+    drag: Option<PenGesture>,
+    /// Selected open path that new points are appended to.
+    attach: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +154,7 @@ pub struct Editor {
     polygon_pending: Option<PolygonPending>,
     pen: Option<PenDraft>,
     path_point: Option<usize>,
+    path_edit_tool: PathEditTool,
 }
 
 impl Editor {
@@ -161,6 +182,7 @@ impl Editor {
             polygon_pending: None,
             pen: None,
             path_point: None,
+            path_edit_tool: PathEditTool::Select,
         }
     }
 
@@ -415,6 +437,7 @@ impl Editor {
         if self.session.context().mode() == EditorMode::EditPath {
             self.session.set_mode(EditorMode::Object);
             self.path_point = None;
+            self.path_edit_tool = PathEditTool::Select;
         }
         self.tool = id.to_string();
         let tool = match id {
@@ -456,10 +479,16 @@ impl Editor {
             ToolKind::Rectangle => self.begin_shape(DraftShape::Rectangle, screen, cx),
             ToolKind::Ellipse => self.begin_shape(DraftShape::Ellipse, screen, cx),
             ToolKind::Polygon => self.begin_shape(DraftShape::Polygon, screen, cx),
-            ToolKind::Path => self.pen_click(pointer, world, cx),
+            ToolKind::Path => self.pen_down(pointer, world, cx),
             ToolKind::Image => self.prompt_image(world, window, cx),
             ToolKind::Text => self.add_text(world, window, cx),
             ToolKind::Select => {
+                if self.session.context().mode() == EditorMode::EditPath
+                    && self.path_edit_tool != PathEditTool::Select
+                {
+                    self.pen_edit_click(pointer, world, cx);
+                    return;
+                }
                 if pointer.click_count >= 2
                     && let Some(id) = pointer.hit.as_deref().and_then(parse_object_key)
                     && matches!(
@@ -468,6 +497,17 @@ impl Editor {
                     )
                 {
                     self.begin_text_edit(id, false, window, cx);
+                    return;
+                }
+                if pointer.click_count >= 2
+                    && let Some(id) = pointer.hit.as_deref().and_then(parse_object_key)
+                    && matches!(
+                        self.session.document().object_payload(id),
+                        Some(Payload::Path(_))
+                    )
+                {
+                    self.toggle_path_edit(Some(id));
+                    cx.notify();
                     return;
                 }
                 self.begin_select(pointer, cx);
@@ -746,6 +786,8 @@ impl Editor {
         if self.session.context().mode() == EditorMode::EditPath {
             self.session.set_mode(EditorMode::Object);
             self.path_point = None;
+            self.path_edit_tool = PathEditTool::Select;
+            self.pen = None;
             cx.notify();
             return;
         }
@@ -790,9 +832,7 @@ impl Editor {
                             Some(Payload::Path(_))
                         )
                     {
-                        self.session.select_only(id);
-                        self.session.set_mode(EditorMode::EditPath);
-                        self.path_point = None;
+                        self.toggle_path_edit(Some(id));
                         self.drag = None;
                         cx.notify();
                         return;
@@ -831,6 +871,18 @@ impl Editor {
     fn on_drag_move(&mut self, at: Point<Pixels>, keys: GestureKeys, cx: &mut Context<Self>) {
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         let world = self.session.context().viewport().screen_to_world(screen);
+        if self.update_pen(screen, world, keys) {
+            cx.notify();
+            if self
+                .pen
+                .as_ref()
+                .and_then(|pen| pen.drag.as_ref())
+                .is_some()
+                || self.drag.is_none()
+            {
+                return;
+            }
+        }
         let point_transform = match &self.drag {
             Some(Drag::Point(drag)) => self
                 .session
@@ -869,6 +921,10 @@ impl Editor {
 
     fn on_drag_up(&mut self, at: Point<Pixels>, keys: GestureKeys, cx: &mut Context<Self>) {
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
+        if self.finish_pen_drag(cx) {
+            cx.notify();
+            return;
+        }
         match self.drag.take() {
             Some(Drag::Move(drag)) if drag.active => {
                 let _ = self.session.modal_update_keys(screen, handle_keys(keys));
@@ -951,36 +1007,128 @@ impl Editor {
         cx.notify();
     }
 
-    fn pen_click(&mut self, pointer: CanvasPointer, world: Vec2, cx: &mut Context<Self>) {
+    fn pen_down(&mut self, pointer: CanvasPointer, world: Vec2, cx: &mut Context<Self>) {
         let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
-        let mut draft = self.pen.take().unwrap_or(PenDraft { points: Vec::new() });
-        if pointer.click_count >= 2 {
+        let mut draft = self.pen.take().unwrap_or(PenDraft {
+            points: Vec::new(),
+            cursor: None,
+            drag: None,
+            attach: None,
+        });
+        if pointer.click_count >= 2 && draft.points.len() >= 2 {
             self.pen = Some(draft);
             self.commit_pen(false, cx);
             return;
         }
-        if draft.points.len() >= 3 {
+        let mut at = world;
+        if pointer.shift
+            && let Some(last) = draft.points.last()
+        {
+            at = snap_axis(last.anchor, world);
+        }
+        if draft.points.len() >= 3 && !draft.attach.is_some() {
             let first = self
                 .session
                 .context()
                 .viewport()
                 .world_to_screen(draft.points[0].anchor);
-            let distance = (first.x - screen.x).hypot(first.y - screen.y);
-            if distance <= CLOSE_PX {
+            if (first.x - screen.x).hypot(first.y - screen.y) <= CLOSE_PX {
+                draft.cursor = Some(draft.points[0].anchor);
+                draft.drag = Some(PenGesture {
+                    index: 0,
+                    start_screen: screen,
+                    pulled: false,
+                    closing: true,
+                });
                 self.pen = Some(draft);
-                self.commit_pen(true, cx);
+                cx.notify();
                 return;
             }
         }
-        draft.points.push(PathPoint::corner(world));
+        draft.points.push(PathPoint::corner(at));
+        let index = draft.points.len() - 1;
+        draft.cursor = Some(at);
+        draft.drag = Some(PenGesture {
+            index,
+            start_screen: screen,
+            pulled: false,
+            closing: false,
+        });
         self.pen = Some(draft);
         cx.notify();
+    }
+
+    fn update_pen(&mut self, screen: Vec2, world: Vec2, keys: GestureKeys) -> bool {
+        let Some(pen) = self.pen.as_mut() else {
+            return false;
+        };
+        let dragged = pen
+            .drag
+            .as_ref()
+            .map(|drag| (drag.index, drag.start_screen, drag.pulled, drag.closing));
+        if let Some((index, start, mut pulled, closing)) = dragged {
+            if (screen.x - start.x).abs().max((screen.y - start.y).abs()) >= CLICK_PX {
+                pulled = true;
+            }
+            if let Some(drag) = pen.drag.as_mut() {
+                drag.pulled = pulled;
+            }
+            if pulled && index < pen.points.len() {
+                let anchor = pen.points[index].anchor;
+                let tip = if keys.shift {
+                    snap_axis(anchor, world)
+                } else {
+                    world
+                };
+                let handle = Vec2::new(tip.x - anchor.x, tip.y - anchor.y);
+                let point = &mut pen.points[index];
+                let mirror = Vec2::new(-handle.x, -handle.y);
+                if closing {
+                    point.handle_in = Some(handle);
+                    if !keys.control {
+                        point.handle_out = Some(mirror);
+                    }
+                } else {
+                    point.handle_out = Some(handle);
+                    if index > 0 && !keys.control {
+                        point.handle_in = Some(mirror);
+                    }
+                }
+            }
+            return true;
+        }
+        let cursor = if keys.shift
+            && let Some(last) = pen.points.last()
+        {
+            snap_axis(last.anchor, world)
+        } else {
+            world
+        };
+        pen.cursor = Some(cursor);
+        true
+    }
+
+    fn finish_pen_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let closing = self
+            .pen
+            .as_mut()
+            .and_then(|pen| pen.drag.take())
+            .is_some_and(|drag| drag.closing);
+        if closing {
+            self.commit_pen(true, cx);
+            return true;
+        }
+        self.pen.as_ref().is_some_and(|pen| pen.drag.is_none()) && self.drag.is_none()
     }
 
     fn commit_pen(&mut self, closed: bool, cx: &mut Context<Self>) {
         let Some(draft) = self.pen.take() else {
             return;
         };
+        if let Some(id) = draft.attach {
+            self.append_pen(id, draft, closed, cx);
+            return;
+        }
         if draft.points.len() < 2 || (closed && draft.points.len() < 3) {
             self.pen = Some(draft);
             return;
@@ -1003,8 +1151,137 @@ impl Editor {
         cx.notify();
     }
 
+    fn append_pen(&mut self, id: ObjectId, draft: PenDraft, closed: bool, cx: &mut Context<Self>) {
+        if draft.points.is_empty() {
+            return;
+        }
+        let Some(transform) = self
+            .session
+            .document()
+            .object(id)
+            .map(|object| object.transform())
+        else {
+            return;
+        };
+        let Some(Payload::Path(mut path)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        if path.closed {
+            return;
+        }
+        let pivot = path.size();
+        for point in draft.points {
+            path.points
+                .push(world_point_to_local(point, transform, pivot));
+        }
+        if closed {
+            path.closed = true;
+        }
+        let _ = self.session.exec(SetPath { id, path });
+        self.path_edit_tool = PathEditTool::Select;
+        cx.notify();
+    }
+
+    fn toggle_path_edit(&mut self, id: Option<ObjectId>) {
+        if self.session.context().mode() == EditorMode::EditPath {
+            self.session.set_mode(EditorMode::Object);
+            self.path_point = None;
+            self.path_edit_tool = PathEditTool::Select;
+            self.pen = None;
+            return;
+        }
+        let Some(id) = id.or_else(|| self.session.context().selection().active()) else {
+            return;
+        };
+        if !matches!(
+            self.session.document().object_payload(id),
+            Some(Payload::Path(_))
+        ) {
+            return;
+        }
+        self.session.select_only(id);
+        self.session.set_mode(EditorMode::EditPath);
+        self.session.set_tool(ToolKind::Select);
+        self.tool = "select".to_string();
+        self.path_point = None;
+        self.path_edit_tool = PathEditTool::Select;
+    }
+
+    fn pen_edit_click(&mut self, pointer: CanvasPointer, world: Vec2, cx: &mut Context<Self>) {
+        let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
+        match self.path_edit_tool {
+            PathEditTool::AddLine => {
+                if self.pen.is_none() {
+                    let id = self.session.context().selection().active();
+                    self.pen = Some(PenDraft {
+                        points: Vec::new(),
+                        cursor: None,
+                        drag: None,
+                        attach: id,
+                    });
+                }
+                self.pen_down(pointer, world, cx);
+            }
+            PathEditTool::AddPoint => self.insert_point_at(screen, cx),
+            PathEditTool::DeletePoint => self.delete_point_at(screen, cx),
+            PathEditTool::Select => {}
+        }
+    }
+
+    fn path_endpoint_world(&self, id: ObjectId) -> Option<Vec2> {
+        let object = self.session.document().object(id)?;
+        let Payload::Path(path) = self.session.document().object_payload(id)? else {
+            return None;
+        };
+        let point = path.points.last()?;
+        Some(object.transform().map_point(point.anchor, path.size()))
+    }
+
+    fn selected_path(&self) -> Option<(ObjectId, VectorPath, Transform2D)> {
+        let id = self.session.context().selection().active()?;
+        let transform = self.session.document().object(id)?.transform();
+        let Payload::Path(path) = self.session.document().object_payload(id)? else {
+            return None;
+        };
+        Some((id, path, transform))
+    }
+
+    fn insert_point_at(&mut self, screen: Vec2, cx: &mut Context<Self>) {
+        let Some((id, mut path, transform)) = self.selected_path() else {
+            return;
+        };
+        let viewport = self.session.context().viewport();
+        let outline = path_outline(viewport, transform, &path, path.size());
+        let Some((index, t)) = hit_outline_segment(&outline, screen) else {
+            return;
+        };
+        if path.split_segment(index, t) {
+            let _ = self.session.exec(SetPath { id, path });
+            cx.notify();
+        }
+    }
+
+    fn delete_point_at(&mut self, screen: Vec2, cx: &mut Context<Self>) {
+        let Some((id, mut path, transform)) = self.selected_path() else {
+            return;
+        };
+        let viewport = self.session.context().viewport();
+        let outline = path_outline(viewport, transform, &path, path.size());
+        let Some(index) = hit_outline_anchor(&outline, screen) else {
+            return;
+        };
+        let minimum = if path.closed { 3 } else { 2 };
+        if path.points.len() <= minimum {
+            return;
+        }
+        path.points.remove(index);
+        self.path_point = None;
+        let _ = self.session.exec(SetPath { id, path });
+        cx.notify();
+    }
+
     fn confirm_pen(&mut self, cx: &mut Context<Self>) {
-        if self.session.context().tool() == ToolKind::Path {
+        if self.pen.is_some() {
             self.commit_pen(false, cx);
         }
     }
@@ -1104,23 +1381,41 @@ impl Editor {
             }
         }
         if let Some(pen) = &self.pen {
-            let mut path = VectorPath {
-                points: pen.points.clone(),
-                closed: false,
-            };
-            let shift = path.shift_to_origin();
-            shapes.push(outline_shape(
-                "pen-draft",
-                Transform2D {
-                    translation: shift,
-                    ..Transform2D::IDENTITY
-                },
-                &path,
-                path.size(),
-                viewport,
-                fill,
-                true,
-            ));
+            let mut points = Vec::new();
+            if let Some(id) = pen.attach
+                && let Some(start) = self.path_endpoint_world(id)
+            {
+                points.push(PathPoint::corner(start));
+            }
+            points.extend(pen.points.iter().cloned());
+            let closing = pen.drag.as_ref().is_some_and(|drag| drag.closing);
+            if !closing
+                && let Some(cursor) = pen.cursor
+                && points.last().is_none_or(|point| {
+                    (point.anchor.x - cursor.x).hypot(point.anchor.y - cursor.y) > 0.5
+                })
+            {
+                points.push(PathPoint::corner(cursor));
+            }
+            if points.len() >= 2 {
+                let mut path = VectorPath {
+                    points,
+                    closed: false,
+                };
+                let shift = path.shift_to_origin();
+                shapes.push(outline_shape(
+                    "pen-draft",
+                    Transform2D {
+                        translation: shift,
+                        ..Transform2D::IDENTITY
+                    },
+                    &path,
+                    path.size(),
+                    viewport,
+                    fill,
+                    true,
+                ));
+            }
         }
     }
 
@@ -1453,6 +1748,77 @@ impl Editor {
             return;
         };
         self.begin_text_edit(id, true, window, cx);
+    }
+
+    fn path_bar(&self, theme: &Theme, density: Density, cx: &mut Context<Self>) -> ObjectBar {
+        let view = cx.entity();
+        let editing = self.session.context().mode() == EditorMode::EditPath;
+        let tool = self.path_edit_tool;
+        let mode = Button::icon_square(if editing { "vector-bezier" } else { "box" })
+            .id("path-mode")
+            .small()
+            .selected(editing)
+            .tooltip(if editing { "Edit Mode" } else { "Object Mode" })
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.toggle_path_edit(None);
+                        cx.notify();
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+        let mut bar = ObjectBar::empty().id("canvas-path-bar").group_items([mode]);
+        if editing {
+            let edit_button =
+                |id: &'static str, icon: &'static str, tip: &'static str, kind: PathEditTool| {
+                    let view = view.clone();
+                    let theme = theme.clone();
+                    Button::icon_square(icon)
+                        .id(id)
+                        .small()
+                        .selected(tool == kind)
+                        .tooltip(tip)
+                        .on_click(move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.path_edit_tool = if this.path_edit_tool == kind {
+                                    PathEditTool::Select
+                                } else {
+                                    kind
+                                };
+                                if this.path_edit_tool != PathEditTool::AddLine {
+                                    this.pen = None;
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .theme(theme)
+                        .density(density)
+                };
+            bar = bar.group_items([
+                edit_button(
+                    "path-add-line",
+                    "pointer-bolt",
+                    "Add line",
+                    PathEditTool::AddLine,
+                ),
+                edit_button(
+                    "path-add-point",
+                    "pointer-plus",
+                    "Add point",
+                    PathEditTool::AddPoint,
+                ),
+                edit_button(
+                    "path-delete-point",
+                    "trash",
+                    "Delete point",
+                    PathEditTool::DeletePoint,
+                ),
+            ]);
+        }
+        bar
     }
 
     fn text_bar(
@@ -1886,6 +2252,90 @@ fn handle_offset(anchor: Vec2, local: Vec2) -> Option<Vec2> {
     }
 }
 
+fn snap_axis(origin: Vec2, point: Vec2) -> Vec2 {
+    let dx = point.x - origin.x;
+    let dy = point.y - origin.y;
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return point;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    Vec2::new(
+        origin.x + snapped.cos() * len,
+        origin.y + snapped.sin() * len,
+    )
+}
+
+fn world_point_to_local(point: PathPoint, transform: Transform2D, pivot: Vec2) -> PathPoint {
+    let anchor = transform.unmap_point(point.anchor, pivot);
+    let local_offset = |offset: Option<Vec2>| {
+        offset.map(|offset| {
+            let tip = transform.unmap_point(
+                Vec2::new(point.anchor.x + offset.x, point.anchor.y + offset.y),
+                pivot,
+            );
+            Vec2::new(tip.x - anchor.x, tip.y - anchor.y)
+        })
+    };
+    PathPoint {
+        anchor,
+        handle_in: local_offset(point.handle_in),
+        handle_out: local_offset(point.handle_out),
+    }
+}
+
+fn px_vec(point: Point<Pixels>) -> Vec2 {
+    Vec2::new(point.x.as_f32(), point.y.as_f32())
+}
+
+fn cubic_at(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    Vec2::new(
+        uu * u * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + tt * t * p1.x,
+        uu * u * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + tt * t * p1.y,
+    )
+}
+
+fn hit_outline_anchor(outline: &CanvasOutline, screen: Vec2) -> Option<usize> {
+    outline
+        .points
+        .iter()
+        .enumerate()
+        .find_map(|(index, point)| {
+            let at = px_vec(point.anchor);
+            ((at.x - screen.x).hypot(at.y - screen.y) <= CLOSE_PX).then_some(index)
+        })
+}
+
+fn hit_outline_segment(outline: &CanvasOutline, screen: Vec2) -> Option<(usize, f32)> {
+    let count = outline.points.len();
+    if count < 2 {
+        return None;
+    }
+    let segments = if outline.closed { count } else { count - 1 };
+    let mut best: Option<(usize, f32, f32)> = None;
+    for index in 0..segments {
+        let current = &outline.points[index];
+        let next = &outline.points[(index + 1) % count];
+        let p0 = px_vec(current.anchor);
+        let p1 = px_vec(next.anchor);
+        let c1 = current.handle_out.map(px_vec).unwrap_or(p0);
+        let c2 = next.handle_in.map(px_vec).unwrap_or(p1);
+        for step in 1..24 {
+            let t = step as f32 / 24.0;
+            let at = cubic_at(p0, c1, c2, p1, t);
+            let dist = (at.x - screen.x).hypot(at.y - screen.y);
+            if dist <= CLOSE_PX && best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
+                best = Some((index, t, dist));
+            }
+        }
+    }
+    best.map(|(index, t, _)| (index, t))
+}
+
 fn outline_shape(
     id: &str,
     transform: Transform2D,
@@ -2223,10 +2673,16 @@ impl Render for Editor {
         } else if let Some(overlay) = self.path_edit_overlay(&theme, density, cx) {
             workspace = workspace.stage_overlay(overlay);
         }
-        if let Some(id) = self.session.context().selection().active()
-            && let Some(Payload::Text(text)) = self.session.document().object_payload(id)
-        {
-            workspace = workspace.object_bar(self.text_bar(&text, &theme, density, cx));
+        if let Some(id) = self.session.context().selection().active() {
+            match self.session.document().object_payload(id) {
+                Some(Payload::Text(text)) => {
+                    workspace = workspace.object_bar(self.text_bar(&text, &theme, density, cx));
+                }
+                Some(Payload::Path(_)) if self.session.context().tool() == ToolKind::Select => {
+                    workspace = workspace.object_bar(self.path_bar(&theme, density, cx));
+                }
+                _ => {}
+            }
         }
         workspace = if self.assets_open {
             let tab = self.assets_tab;

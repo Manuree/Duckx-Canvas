@@ -301,6 +301,67 @@ impl VectorPath {
         }
         min
     }
+
+    /// Inserts one anchor that splits segment `index` at `t` and keeps the curve.
+    pub fn split_segment(&mut self, index: usize, t: f32) -> bool {
+        let count = self.points.len();
+        let segments = if self.closed {
+            count
+        } else {
+            count.saturating_sub(1)
+        };
+        if index >= segments || !(0.0..=1.0).contains(&t) {
+            return false;
+        }
+        let next = (index + 1) % count;
+        let start = self.points[index].anchor;
+        let end = self.points[next].anchor;
+        let control_out = self.points[index]
+            .handle_out
+            .map(|offset| Vec2::new(start.x + offset.x, start.y + offset.y))
+            .unwrap_or(start);
+        let control_in = self.points[next]
+            .handle_in
+            .map(|offset| Vec2::new(end.x + offset.x, end.y + offset.y))
+            .unwrap_or(end);
+        let (left_out, point, right_in) = split_cubic(start, control_out, control_in, end, t);
+        self.points[index].handle_out = handle_offset(start, left_out);
+        self.points[next].handle_in = handle_offset(end, right_in);
+        self.points.insert(index + 1, point);
+        true
+    }
+}
+
+fn handle_offset(anchor: Vec2, tip: Vec2) -> Option<Vec2> {
+    let offset = Vec2::new(tip.x - anchor.x, tip.y - anchor.y);
+    if offset.x.hypot(offset.y) < 1e-3 {
+        None
+    } else {
+        Some(offset)
+    }
+}
+
+fn lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// Splits one cubic at `t`. Returns the left control tip, the new anchor, and the right control tip.
+fn split_cubic(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, t: f32) -> (Vec2, PathPoint, Vec2) {
+    let a = lerp(p0, c1, t);
+    let b = lerp(c1, c2, t);
+    let c = lerp(c2, p1, t);
+    let d = lerp(a, b, t);
+    let e = lerp(b, c, t);
+    let at = lerp(d, e, t);
+    (
+        a,
+        PathPoint {
+            anchor: at,
+            handle_in: handle_offset(at, d),
+            handle_out: handle_offset(at, e),
+        },
+        c,
+    )
 }
 
 fn finite_extent(value: f32) -> f32 {
@@ -558,5 +619,30 @@ mod tests {
         assert_eq!(path.points[0].handle_out, Some(Vec2::new(1.0, -2.0)));
         near(path.bounds().min.x, 0.0);
         near(path.bounds().min.y, 0.0);
+    }
+
+    #[test]
+    fn splitting_a_line_keeps_both_halves_straight() {
+        let mut path = VectorPath::try_new(
+            vec![
+                PathPoint::corner(Vec2::ZERO),
+                PathPoint::corner(Vec2::new(10.0, 0.0)),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(path.split_segment(0, 0.5));
+        assert_eq!(path.points.len(), 3);
+        near(path.points[1].anchor.x, 5.0);
+        near(path.points[1].anchor.y, 0.0);
+        for point in &path.points {
+            near(point.anchor.y, 0.0);
+            if let Some(offset) = point.handle_in {
+                near(offset.y, 0.0);
+            }
+            if let Some(offset) = point.handle_out {
+                near(offset.y, 0.0);
+            }
+        }
     }
 }
