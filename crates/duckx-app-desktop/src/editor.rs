@@ -58,7 +58,7 @@ const MARQUEE_MIN: f32 = 3.0;
 const CLICK_PX: f32 = 4.0;
 const CLOSE_PX: f32 = 8.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DraftShape {
     Rectangle,
     Ellipse,
@@ -70,6 +70,16 @@ struct ShapeDraft {
     origin_screen: Vec2,
     current_screen: Vec2,
 }
+
+/// Bounds of a polygon drag, waiting for the side-count popup to close.
+struct PolygonPending {
+    translation: Vec2,
+    width: f32,
+    height: f32,
+    sides: u32,
+}
+
+const POLYGON_SIDES: u32 = 6;
 
 struct PenDraft {
     points: Vec<PathPoint>,
@@ -121,7 +131,7 @@ pub struct Editor {
     tool: String,
     images: ImageGallery,
     decode_pump: bool,
-    polygon_sides: u32,
+    polygon_pending: Option<PolygonPending>,
     pen: Option<PenDraft>,
     path_point: Option<usize>,
 }
@@ -148,7 +158,7 @@ impl Editor {
             tool: "select".to_string(),
             images: ImageGallery::new(),
             decode_pump: false,
-            polygon_sides: 6,
+            polygon_pending: None,
             pen: None,
             path_point: None,
         }
@@ -389,6 +399,9 @@ impl Editor {
     }
 
     fn set_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.polygon_pending.is_some() {
+            self.apply_polygon_pending();
+        }
         if self.editing.is_some() {
             self.finish_text_edit(window, cx);
         }
@@ -433,6 +446,11 @@ impl Editor {
             self.finish_text_edit(window, cx);
         }
         self.session.break_text_burst();
+        if self.polygon_pending.is_some() {
+            self.apply_polygon_pending();
+            cx.notify();
+            return;
+        }
         let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
         match self.session.context().tool() {
             ToolKind::Rectangle => self.begin_shape(DraftShape::Rectangle, screen, cx),
@@ -696,6 +714,11 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.polygon_pending.is_some() {
+            self.apply_polygon_pending();
+            cx.notify();
+            return;
+        }
         if self.editing.is_some() {
             self.finish_text_edit(window, cx);
             return;
@@ -896,15 +919,20 @@ impl Editor {
         };
         let (translation, width, height) =
             placed_box(origin, current, distance, default_w, default_h);
-        let path = match draft.kind {
-            DraftShape::Rectangle => VectorPath::rectangle(width, height, 0.0),
-            DraftShape::Ellipse => VectorPath::ellipse(width, height),
-            DraftShape::Polygon => VectorPath::polygon(self.polygon_sides, width, height),
-        };
-        let label = match draft.kind {
-            DraftShape::Rectangle => "Rectangle",
-            DraftShape::Ellipse => "Ellipse",
-            DraftShape::Polygon => "Polygon",
+        if draft.kind == DraftShape::Polygon {
+            self.polygon_pending = Some(PolygonPending {
+                translation,
+                width,
+                height,
+                sides: POLYGON_SIDES,
+            });
+            cx.notify();
+            return;
+        }
+        let (path, label) = if draft.kind == DraftShape::Ellipse {
+            (VectorPath::ellipse(width, height), "Ellipse")
+        } else {
+            (VectorPath::rectangle(width, height, 0.0), "Rectangle")
         };
         let name = format!("{label} {}", self.session.document().object_count() + 1);
         let _ = self.session.exec(AddObject {
@@ -1031,7 +1059,7 @@ impl Editor {
             } else {
                 placed_box(origin, current, distance, 1.0, 1.0)
             };
-            let path = draft_path(draft.kind, self.polygon_sides, width, height);
+            let path = draft_path(draft.kind, POLYGON_SIDES, width, height);
             shapes.push(outline_shape(
                 "draft",
                 Transform2D {
@@ -1042,6 +1070,22 @@ impl Editor {
                 path.size(),
                 viewport,
                 fill,
+                true,
+            ));
+        }
+        if let Some(pending) = &self.polygon_pending {
+            let path = VectorPath::polygon(pending.sides, pending.width, pending.height);
+            shapes.push(outline_shape(
+                "polygon-pending",
+                Transform2D {
+                    translation: pending.translation,
+                    ..Transform2D::IDENTITY
+                },
+                &path,
+                path.size(),
+                viewport,
+                fill,
+                false,
             ));
         }
         if let Some(Drag::Point(drag)) = &self.drag {
@@ -1055,6 +1099,7 @@ impl Editor {
                     drag.pivot,
                     viewport,
                     fill,
+                    false,
                 ));
             }
         }
@@ -1074,6 +1119,7 @@ impl Editor {
                 path.size(),
                 viewport,
                 fill,
+                true,
             ));
         }
     }
@@ -1143,26 +1189,68 @@ impl Editor {
         Some(layer.into_any_element())
     }
 
-    fn polygon_bar(
+    fn apply_polygon_pending(&mut self) {
+        let Some(pending) = self.polygon_pending.take() else {
+            return;
+        };
+        let name = format!("Polygon {}", self.session.document().object_count() + 1);
+        let _ = self.session.exec(AddObject {
+            name,
+            object: NewObject::Path(VectorPath::polygon(
+                pending.sides,
+                pending.width,
+                pending.height,
+            )),
+            transform: Transform2D {
+                translation: pending.translation,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+        self.session.set_mode(EditorMode::Object);
+        self.path_point = None;
+        self.session.set_tool(ToolKind::Select);
+        self.tool = "select".to_string();
+    }
+
+    fn polygon_popup(
         &self,
         theme: &Theme,
         density: Density,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Option<AnyElement> {
+        let pending = self.polygon_pending.as_ref()?;
+        let corner = self.session.context().viewport().world_to_screen(Vec2::new(
+            pending.translation.x + pending.width,
+            pending.translation.y,
+        ));
+        let sides = pending.sides;
         let view = cx.entity();
-        NumberInput::new("polygon-sides", self.polygon_sides as f32, 3.0..=64.0)
-            .integer()
-            .compact()
-            .label("Sides")
-            .width(px(120.0))
-            .on_change(move |value, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.polygon_sides = value.round().clamp(3.0, 64.0) as u32;
-                    cx.notify();
-                });
-            })
-            .theme(theme.clone())
-            .density(density)
+        Some(
+            div()
+                .absolute()
+                .left(px(corner.x + 8.0))
+                .top(px(corner.y))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    NumberInput::new("polygon-sides", sides as f32, 3.0..=64.0)
+                        .integer()
+                        .compact()
+                        .label("Sides")
+                        .width(px(120.0))
+                        .on_change(move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if let Some(pending) = this.polygon_pending.as_mut() {
+                                    pending.sides = value.round().clamp(3.0, 64.0) as u32;
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .into_any_element(),
+        )
     }
 
     fn prompt_image(&mut self, world: Vec2, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1805,6 +1893,7 @@ fn outline_shape(
     pivot: Vec2,
     viewport: duckx_core::Viewport,
     fill: Color,
+    dashed: bool,
 ) -> CanvasShape {
     let outline = path_outline(viewport, transform, path, pivot);
     let zoom = viewport.zoom();
@@ -1820,10 +1909,10 @@ fn outline_shape(
         size: size(px(screen_w), px(screen_h)),
         rotation_degrees: transform.rotation.to_degrees(),
         corner_radius: px(0.0),
-        fill,
+        fill: if dashed { Color::TRANSPARENT } else { fill },
         stroke: fill,
         stroke_width: px(1.5),
-        stroke_dashed: false,
+        stroke_dashed: dashed,
         image: None,
         label: None,
         outline: Some(outline),
@@ -2129,12 +2218,12 @@ impl Render for Editor {
             }
         } else if let Some(menu) = &self.menu {
             workspace = workspace.stage_overlay(self.context_menu(menu, &theme, density, cx));
+        } else if let Some(popup) = self.polygon_popup(&theme, density, cx) {
+            workspace = workspace.stage_overlay(popup);
         } else if let Some(overlay) = self.path_edit_overlay(&theme, density, cx) {
             workspace = workspace.stage_overlay(overlay);
         }
-        if self.tool == "polygon" {
-            workspace = workspace.object_bar(self.polygon_bar(&theme, density, cx));
-        } else if let Some(id) = self.session.context().selection().active()
+        if let Some(id) = self.session.context().selection().active()
             && let Some(Payload::Text(text)) = self.session.document().object_payload(id)
         {
             workspace = workspace.object_bar(self.text_bar(&text, &theme, density, cx));

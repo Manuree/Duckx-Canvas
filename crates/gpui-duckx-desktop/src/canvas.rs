@@ -833,13 +833,18 @@ fn paint_outline(
     let stroke_color = to_hsla(shape.stroke);
     let stroke_width = shape.stroke_width.max(px(0.0));
     let draw_stroke = stroke_width > px(0.0) && shape.stroke.a > 0.001;
-    let mut fill_path = PathBuilder::fill();
-    trace_outline(&mut fill_path, stage, outline);
-    if let Ok(path) = fill_path.build() {
-        window.paint_path(path, fill);
+    if shape.fill.a > 0.001 {
+        let mut fill_path = PathBuilder::fill();
+        trace_outline(&mut fill_path, stage, outline);
+        if let Ok(path) = fill_path.build() {
+            window.paint_path(path, fill);
+        }
     }
     if draw_stroke {
         let mut stroke_path = PathBuilder::stroke(stroke_width);
+        if shape.stroke_dashed {
+            stroke_path = stroke_path.dash_array(&[px(6.0), px(4.0)]);
+        }
         trace_outline(&mut stroke_path, stage, outline);
         if let Ok(path) = stroke_path.build() {
             window.paint_path(path, stroke_color);
@@ -865,16 +870,27 @@ fn trace_outline(path: &mut PathBuilder, stage: Bounds<Pixels>, outline: &Canvas
         } else {
             let control_out = current.handle_out.unwrap_or(current.anchor);
             let control_in = next.handle_in.unwrap_or(next.anchor);
-            path.cubic_bezier_to(
+            // GPUI takes the end point first. Lyon takes the controls first.
+            let (end, control_a, control_b) = cubic_bezier_args(
+                to,
                 stage_px(stage, control_out),
                 stage_px(stage, control_in),
-                to,
             );
+            path.cubic_bezier_to(end, control_a, control_b);
         }
     }
     if outline.closed {
         path.close();
     }
+}
+
+/// Argument order for [`PathBuilder::cubic_bezier_to`]: end, then the two controls.
+fn cubic_bezier_args(
+    to: Point<Pixels>,
+    control_out: Point<Pixels>,
+    control_in: Point<Pixels>,
+) -> (Point<Pixels>, Point<Pixels>, Point<Pixels>) {
+    (to, control_out, control_in)
 }
 
 fn paint_label(
@@ -1005,5 +1021,16 @@ mod tests {
         assert!((lattice.minor - 20.0).abs() < 0.01);
         assert_eq!(lattice.x0, -2);
         assert!((40.0 + lattice.x0 as f32 * lattice.minor).abs() < 0.01);
+    }
+
+    #[test]
+    fn cubic_bezier_args_put_the_segment_end_first() {
+        let end = point(px(20.0), px(10.0));
+        let control_out = point(px(8.0), px(0.0));
+        let control_in = point(px(20.0), px(4.0));
+        let (to, first, second) = cubic_bezier_args(end, control_out, control_in);
+        assert_eq!(to, end);
+        assert_eq!(first, control_out);
+        assert_eq!(second, control_in);
     }
 }
