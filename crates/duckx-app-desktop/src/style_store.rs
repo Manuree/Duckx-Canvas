@@ -9,7 +9,8 @@ use gpui_duckx::AppConfig;
 const RECENT_STYLES_FILE: &str = "recent_styles.json";
 const STYLE_PRESETS_FILE: &str = "style_presets.json";
 
-fn config_dir() -> PathBuf {
+/// Per-user config folder shared with `AppConfig` (`%APPDATA%\DuckxCanvas` on Windows).
+pub(crate) fn config_dir() -> PathBuf {
     AppConfig::default_path()
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

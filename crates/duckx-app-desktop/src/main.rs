@@ -20,6 +20,7 @@ mod text_edit;
 mod theme_host;
 mod toolbar;
 mod tortoise_svn;
+mod updater;
 
 use std::path::PathBuf;
 
