@@ -1,0 +1,792 @@
+//! Pure editor helper functions: geometry, hit-testing, shape building, and color conversion.
+
+use super::*;
+
+pub(super) fn handle_keys(keys: GestureKeys) -> HandleKeys {
+    HandleKeys {
+        shift: keys.shift,
+        control: keys.control,
+        alt: keys.alt,
+    }
+}
+
+pub(super) fn resize_handle(handle: ScaleHandle) -> ResizeHandle {
+    match handle {
+        ScaleHandle::North => ResizeHandle::North,
+        ScaleHandle::East => ResizeHandle::East,
+        ScaleHandle::South => ResizeHandle::South,
+        ScaleHandle::West => ResizeHandle::West,
+        ScaleHandle::NorthWest => ResizeHandle::NorthWest,
+        ScaleHandle::NorthEast => ResizeHandle::NorthEast,
+        ScaleHandle::SouthEast => ResizeHandle::SouthEast,
+        ScaleHandle::SouthWest => ResizeHandle::SouthWest,
+    }
+}
+
+pub(super) fn line_endpoint(endpoint: CanvasLineEndpoint) -> LineEndpoint {
+    match endpoint {
+        CanvasLineEndpoint::Start => LineEndpoint::Start,
+        CanvasLineEndpoint::End => LineEndpoint::End,
+    }
+}
+
+pub(super) fn object_key(id: ObjectId) -> SharedString {
+    format!("{}:{}", id.index(), id.generation()).into()
+}
+
+pub(super) fn parse_object_key(key: &str) -> Option<ObjectId> {
+    let (index, generation) = key.split_once(':')?;
+    ObjectId::from_parts(index.parse().ok()?, generation.parse().ok()?)
+}
+
+pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedString)> {
+    let Some(id) = session.context().selection().active() else {
+        return Vec::new();
+    };
+    let Some(object) = session.document().object(id) else {
+        return Vec::new();
+    };
+    let kind = match session.document().payload(object.payload()) {
+        Some(Payload::Path(_)) => "Path",
+        Some(Payload::Image(_)) => "Image",
+        Some(Payload::Text(_)) => "Text",
+        Some(Payload::Draw(_)) => "Draw",
+        Some(Payload::Line(line)) => {
+            if line.arrow_start || line.arrow_end {
+                "Arrow"
+            } else {
+                "Line"
+            }
+        }
+        Some(Payload::CodeBlock(_)) => "Code",
+        Some(Payload::Markdown(_)) => "Markdown",
+        Some(Payload::Bookmark(_)) => "Bookmark",
+        Some(Payload::TodoList(_)) => "Todo List",
+        Some(Payload::ScheduledTasks(_)) => "Scheduled Tasks",
+        Some(Payload::AsciiArtboard(_)) => "Ascii Artboard",
+        Some(Payload::ComicGrid(_)) => "Comic Grid",
+        Some(Payload::CopyFiles(_)) => "Copy Files",
+        Some(Payload::Frame(_)) => "Frame",
+        Some(Payload::Node(n)) => n.kind().default_title(),
+        None => "Object",
+    };
+    let display_name = payload_display_name(session.document().payload(object.payload()).as_ref())
+        .unwrap_or_else(|| object.name().to_string());
+    let mut rows = vec![
+        ("Name".into(), display_name.into()),
+        ("Type".into(), kind.into()),
+    ];
+    if let Some((width, height)) = session.document().image_pixel_size(id) {
+        rows.push(("Size".into(), format!("{width} × {height}").into()));
+    }
+    rows
+}
+
+/// Live, user-visible name derived from payload content (title / filename / label).
+/// `None` falls back to the stored object name.
+fn payload_display_name(payload: Option<&Payload>) -> Option<String> {
+    let raw: &str = match payload? {
+        Payload::TodoList(p) => p.title.as_ref(),
+        Payload::ScheduledTasks(p) => p.title.as_ref(),
+        Payload::AsciiArtboard(p) => p.title.as_ref(),
+        Payload::CodeBlock(p) => p.filename.as_ref(),
+        Payload::Markdown(p) => p.filename.as_ref(),
+        Payload::Bookmark(p) => p.label.as_ref(),
+        Payload::CopyFiles(p) => p.label.as_ref(),
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(super) fn is_dropped_text_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "py"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "html"
+            | "css"
+            | "scss"
+            | "sql"
+            | "sh"
+            | "txt"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "java"
+            | "go"
+            | "rb"
+            | "php"
+            | "xml"
+            | "kt"
+            | "swift"
+    )
+}
+
+pub(super) fn placed_box(
+    origin: Vec2,
+    current: Vec2,
+    screen_distance: f32,
+    default_w: f32,
+    default_h: f32,
+) -> (Vec2, f32, f32) {
+    if screen_distance < CLICK_PX {
+        return (
+            Vec2::new(current.x - default_w * 0.5, current.y - default_h * 0.5),
+            default_w,
+            default_h,
+        );
+    }
+    (
+        Vec2::new(origin.x.min(current.x), origin.y.min(current.y)),
+        (origin.x - current.x).abs().max(MIN_BOX_EXTENT),
+        (origin.y - current.y).abs().max(MIN_BOX_EXTENT),
+    )
+}
+
+pub(super) fn has_placement_preview(tool: ToolKind) -> bool {
+    matches!(
+        tool,
+        ToolKind::Bookmark
+            | ToolKind::Code
+            | ToolKind::Markdown
+            | ToolKind::TodoList
+            | ToolKind::ScheduledTasks
+            | ToolKind::AsciiArtboard
+            | ToolKind::ComicGrid
+            | ToolKind::CopyFiles
+            | ToolKind::Node
+    )
+}
+
+pub(super) fn centered_placement_bounds(
+    cursor: Vec2,
+    world_size: Vec2,
+    zoom: f32,
+) -> Bounds<Pixels> {
+    let width = world_size.x * zoom;
+    let height = world_size.y * zoom;
+    Bounds {
+        origin: point(px(cursor.x - width * 0.5), px(cursor.y - height * 0.5)),
+        size: size(px(width), px(height)),
+    }
+}
+
+pub(super) fn object_placement_ghost(
+    label: &str,
+    icon: &str,
+    screen_bounds: Bounds<Pixels>,
+    zoom: f32,
+    corner_radius: f32,
+    theme: &Theme,
+) -> AnyElement {
+    let z = zoom.clamp(0.45, 2.0);
+    let icon_size = (15.0 * z).max(11.0);
+    let label_size = (13.0 * z).max(9.0);
+    let accent = to_hsla(theme.accent);
+    let fill = to_hsla(Color {
+        a: 0.10,
+        ..theme.accent
+    });
+    let text = to_hsla(theme.text.primary);
+
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .absolute()
+                .left(screen_bounds.origin.x)
+                .top(screen_bounds.origin.y)
+                .w(screen_bounds.size.width)
+                .h(screen_bounds.size.height)
+                .rounded(px((corner_radius * zoom).max(0.0)))
+                .border_2()
+                .border_dashed()
+                .border_color(accent)
+                .bg(fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px((6.0 * z).max(3.0)))
+                .px(px(6.0 * z))
+                .overflow_hidden()
+                .font_family(UI_FONT_FAMILY)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(label_size))
+                .text_color(text)
+                .child(
+                    Icon::new(icon.to_owned())
+                        .size(px(icon_size))
+                        .color(theme.accent),
+                )
+                .child(div().whitespace_nowrap().child(label.to_owned())),
+        )
+        .into_any_element()
+}
+
+pub(super) fn draft_path(kind: DraftKind, sides: u32, width: f32, height: f32) -> VectorPath {
+    match kind {
+        DraftKind::Rectangle
+        | DraftKind::Text
+        | DraftKind::Code
+        | DraftKind::Markdown
+        | DraftKind::TodoList
+        | DraftKind::ScheduledTasks
+        | DraftKind::AsciiArtboard
+        | DraftKind::ComicGrid
+        | DraftKind::CopyFiles
+        | DraftKind::Frame => VectorPath::rectangle(width, height, 0.0),
+        DraftKind::Ellipse => VectorPath::ellipse(width, height),
+        DraftKind::Polygon => VectorPath::polygon(sides, width, height),
+    }
+}
+
+pub(super) fn has_pending_gesture(
+    polygon_pending: &Option<PolygonPending>,
+    drag: &Option<Drag>,
+    session: &Session,
+) -> bool {
+    session.active_modal().is_some()
+        || polygon_pending.is_some()
+        || matches!(
+            drag,
+            Some(Drag::BoxDraft(_))
+                | Some(Drag::Ink(_))
+                | Some(Drag::InkErase)
+                | Some(Drag::LineDraft(_))
+                | Some(Drag::TodoTaskReorder(_))
+                | Some(Drag::ScheduledBar(_))
+                | Some(Drag::ScheduledScrollbar(_))
+                | Some(Drag::CopyFilesScroll(_))
+                | Some(Drag::AsciiEdit(_))
+                | Some(Drag::AsciiPan { .. })
+                | Some(Drag::ComicKnife(_))
+                | Some(Drag::ComicSeam(_))
+                | Some(Drag::ComicContent(_))
+                | Some(Drag::WireSocket(_))
+        )
+}
+
+pub(super) fn cancel_pending_draft(
+    polygon_pending: &mut Option<PolygonPending>,
+    drag: &mut Option<Drag>,
+    session: &mut Session,
+) -> bool {
+    if polygon_pending.take().is_some() {
+        return true;
+    }
+    if session.active_modal().is_some() {
+        let _ = session.modal_cancel();
+        *drag = None;
+        return true;
+    }
+    if matches!(
+        drag,
+        Some(Drag::BoxDraft(_))
+            | Some(Drag::Ink(_))
+            | Some(Drag::InkErase)
+            | Some(Drag::LineDraft(_))
+            | Some(Drag::TodoTaskReorder(_))
+            | Some(Drag::ScheduledScrollbar(_))
+            | Some(Drag::CopyFilesScroll(_))
+            | Some(Drag::AsciiEdit(_))
+            | Some(Drag::AsciiPan { .. })
+            | Some(Drag::ComicKnife(_))
+            | Some(Drag::WireSocket(_))
+    ) {
+        *drag = None;
+        return true;
+    }
+    false
+}
+
+pub(super) fn apply_point(
+    drag: &mut PointDrag,
+    world: Vec2,
+    transform: Transform2D,
+    keys: GestureKeys,
+) {
+    if drag.index >= drag.path.points.len() {
+        return;
+    }
+    let local = transform.unmap_point(world, drag.pivot);
+    match drag.grab {
+        Grab::Anchor => {
+            let delta = anchor_delta(drag.start_local, local, keys.shift);
+            for (index, original) in &drag.originals {
+                if let Some(point) = drag.path.points.get_mut(*index) {
+                    point.anchor = Vec2::new(original.x + delta.x, original.y + delta.y);
+                }
+            }
+        }
+        Grab::HandleIn | Grab::HandleOut => {
+            let point = &mut drag.path.points[drag.index];
+            let tip = if keys.shift {
+                snap_axis(point.anchor, local)
+            } else {
+                local
+            };
+            let Some(handle) = handle_offset(point.anchor, tip) else {
+                if matches!(drag.grab, Grab::HandleIn) {
+                    point.handle_in = None;
+                } else {
+                    point.handle_out = None;
+                }
+                return;
+            };
+            set_draft_handle(
+                point,
+                handle,
+                matches!(drag.grab, Grab::HandleIn),
+                !keys.control,
+            );
+        }
+    }
+}
+
+pub(super) fn handle_offset(anchor: Vec2, local: Vec2) -> Option<Vec2> {
+    let offset = Vec2::new(local.x - anchor.x, local.y - anchor.y);
+    if offset.x.abs() < 1e-3 && offset.y.abs() < 1e-3 {
+        None
+    } else {
+        Some(offset)
+    }
+}
+
+pub(super) fn drag_corner(origin: Vec2, current: Vec2, constrain: bool) -> Vec2 {
+    if !constrain {
+        return current;
+    }
+    let dx = current.x - origin.x;
+    let dy = current.y - origin.y;
+    let side = dx.abs().max(dy.abs());
+    Vec2::new(
+        origin.x + if dx < 0.0 { -side } else { side },
+        origin.y + if dy < 0.0 { -side } else { side },
+    )
+}
+
+pub(super) fn set_draft_handle(point: &mut PathPoint, handle: Vec2, inbound: bool, mirror: bool) {
+    let opposite = Vec2::new(-handle.x, -handle.y);
+    if inbound {
+        point.handle_in = Some(handle);
+        if mirror {
+            point.handle_out = Some(opposite);
+        }
+    } else {
+        point.handle_out = Some(handle);
+        if mirror {
+            point.handle_in = Some(opposite);
+        }
+    }
+}
+
+pub(super) fn near_screen(at: Vec2, screen: Vec2, radius: f32) -> bool {
+    (at.x - screen.x).hypot(at.y - screen.y) <= radius
+}
+
+pub(super) fn screen_point(at: Vec2) -> Point<Pixels> {
+    point(px(at.x), px(at.y))
+}
+
+pub(super) fn hit_draft_handle(
+    points: &[PathPoint],
+    screen: Vec2,
+    to_screen: impl Fn(Vec2) -> Vec2,
+) -> Option<(usize, bool)> {
+    for (index, point) in points.iter().enumerate() {
+        for (inbound, handle) in [(false, point.handle_out), (true, point.handle_in)] {
+            let Some(handle) = handle else {
+                continue;
+            };
+            let tip = to_screen(Vec2::new(
+                point.anchor.x + handle.x,
+                point.anchor.y + handle.y,
+            ));
+            if near_screen(tip, screen, HANDLE_HIT) {
+                return Some((index, inbound));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn hit_draft_anchor(
+    points: &[PathPoint],
+    screen: Vec2,
+    to_screen: impl Fn(Vec2) -> Vec2,
+) -> Option<usize> {
+    points.iter().enumerate().find_map(|(index, point)| {
+        near_screen(to_screen(point.anchor), screen, ANCHOR_HIT).then_some(index)
+    })
+}
+
+pub(super) fn snap_axis(origin: Vec2, point: Vec2) -> Vec2 {
+    let dx = point.x - origin.x;
+    let dy = point.y - origin.y;
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return point;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    Vec2::new(
+        origin.x + snapped.cos() * len,
+        origin.y + snapped.sin() * len,
+    )
+}
+
+pub(super) fn world_point_to_local(
+    point: PathPoint,
+    transform: Transform2D,
+    pivot: Vec2,
+) -> PathPoint {
+    let anchor = transform.unmap_point(point.anchor, pivot);
+    let local_offset = |offset: Option<Vec2>| {
+        offset.map(|offset| {
+            let tip = transform.unmap_point(
+                Vec2::new(point.anchor.x + offset.x, point.anchor.y + offset.y),
+                pivot,
+            );
+            Vec2::new(tip.x - anchor.x, tip.y - anchor.y)
+        })
+    };
+    PathPoint {
+        anchor,
+        handle_in: local_offset(point.handle_in),
+        handle_out: local_offset(point.handle_out),
+    }
+}
+
+pub(super) fn px_vec(point: Point<Pixels>) -> Vec2 {
+    Vec2::new(point.x.as_f32(), point.y.as_f32())
+}
+
+pub(super) fn cubic_at(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    Vec2::new(
+        uu * u * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + tt * t * p1.x,
+        uu * u * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + tt * t * p1.y,
+    )
+}
+
+pub(super) fn hit_outline_anchor(
+    outline: &CanvasOutline,
+    screen: Vec2,
+    radius: f32,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (index, point) in outline.points.iter().enumerate() {
+        let at = px_vec(point.anchor);
+        let dist = (at.x - screen.x).hypot(at.y - screen.y);
+        if dist <= radius && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((index, dist));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+pub(super) fn hit_outline_handle(outline: &CanvasOutline, screen: Vec2) -> Option<(usize, bool)> {
+    let mut best: Option<(usize, bool, f32)> = None;
+    for (index, point) in outline.points.iter().enumerate() {
+        for (inbound, at) in [(true, point.handle_in), (false, point.handle_out)] {
+            let Some(at) = at else {
+                continue;
+            };
+            let dist = (at.x.as_f32() - screen.x).hypot(at.y.as_f32() - screen.y);
+            if dist <= ANCHOR_HIT && best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
+                best = Some((index, inbound, dist));
+            }
+        }
+    }
+    best.map(|(index, inbound, _)| (index, inbound))
+}
+
+pub(super) fn edit_point_selection(selected: &mut Vec<usize>, index: usize, extend: bool) {
+    if extend {
+        if let Some(pos) = selected.iter().position(|item| *item == index) {
+            selected.remove(pos);
+        } else {
+            selected.push(index);
+        }
+        return;
+    }
+    if !selected.contains(&index) {
+        selected.clear();
+        selected.push(index);
+    }
+}
+
+pub(super) fn anchor_delta(start: Vec2, current: Vec2, shift: bool) -> Vec2 {
+    let delta = Vec2::new(current.x - start.x, current.y - start.y);
+    if !shift {
+        return delta;
+    }
+    if delta.x.abs() >= delta.y.abs() {
+        Vec2::new(delta.x, 0.0)
+    } else {
+        Vec2::new(0.0, delta.y)
+    }
+}
+
+pub(super) fn hit_outline_segment(outline: &CanvasOutline, screen: Vec2) -> Option<(usize, f32)> {
+    let count = outline.points.len();
+    if count < 2 {
+        return None;
+    }
+    let segments = if outline.closed { count } else { count - 1 };
+    let mut best: Option<(usize, f32, f32)> = None;
+    for index in 0..segments {
+        let current = &outline.points[index];
+        let next = &outline.points[(index + 1) % count];
+        let p0 = px_vec(current.anchor);
+        let p1 = px_vec(next.anchor);
+        let straight = current.handle_out.is_none() && next.handle_in.is_none();
+        let samples = if straight { 1 } else { 32 };
+        let c1 = current.handle_out.map(px_vec).unwrap_or(p0);
+        let c2 = next.handle_in.map(px_vec).unwrap_or(p1);
+        let mut prev = p0;
+        for sample in 1..=samples {
+            let sample_t = sample as f32 / samples as f32;
+            let at = if straight {
+                p1
+            } else {
+                cubic_at(p0, c1, c2, p1, sample_t)
+            };
+            let (dist, local_t) = segment_distance(screen, prev, at);
+            if dist <= 10.0 && best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
+                let t = (((sample - 1) as f32 + local_t) / samples as f32).clamp(0.02, 0.98);
+                best = Some((index, t, dist));
+            }
+            prev = at;
+        }
+    }
+    best.map(|(index, t, _)| (index, t))
+}
+
+pub(super) fn corner_drag_radius(path: &VectorPath, index: usize, distance: f32) -> f32 {
+    let len = path.points.len();
+    if len < 3 || index >= len {
+        return 0.0;
+    }
+    let prev = if index > 0 {
+        Some(index - 1)
+    } else {
+        path.closed.then_some(len - 1)
+    };
+    let next = if index + 1 < len {
+        Some(index + 1)
+    } else {
+        path.closed.then_some(0)
+    };
+    let Some((prev, next)) = prev.zip(next) else {
+        return 0.0;
+    };
+    let corner = path.points[index].anchor;
+    let prev = path.points[prev].anchor;
+    let next = path.points[next].anchor;
+    let ux = prev.x - corner.x;
+    let uy = prev.y - corner.y;
+    let vx = next.x - corner.x;
+    let vy = next.y - corner.y;
+    let u_len = ux.hypot(uy);
+    let v_len = vx.hypot(vy);
+    if u_len <= 0.5 || v_len <= 0.5 {
+        return 0.0;
+    }
+    let dot = ((ux / u_len) * (vx / v_len) + (uy / u_len) * (vy / v_len)).clamp(-0.999, 0.999);
+    let angle = dot.acos();
+    if angle <= 0.08 || angle >= std::f32::consts::PI - 0.08 {
+        return 0.0;
+    }
+    distance.max(0.0) * (angle * 0.5).tan()
+}
+
+pub(crate) fn reveal_stroke(stroke: &mut Rgba, stroke_width: &mut f32) {
+    if stroke.a <= 0.001 {
+        *stroke = DEFAULT_STROKE;
+    }
+    if *stroke_width <= 0.001 {
+        *stroke_width = 2.0;
+    }
+}
+
+pub(super) fn segment_distance(point: Vec2, start: Vec2, end: Vec2) -> (f32, f32) {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let span = dx * dx + dy * dy;
+    let t = if span < 1e-6 {
+        0.0
+    } else {
+        (((point.x - start.x) * dx) + ((point.y - start.y) * dy)) / span
+    };
+    let t = t.clamp(0.0, 1.0);
+    let nearest = Vec2::new(start.x + dx * t, start.y + dy * t);
+    ((point.x - nearest.x).hypot(point.y - nearest.y), t)
+}
+
+pub(super) fn placed_outline_shape(
+    id: &str,
+    transform: Transform2D,
+    path: &VectorPath,
+    pivot: Vec2,
+    viewport: duckx_core::Viewport,
+) -> CanvasShape {
+    let outline = resolved_path_outline(viewport, transform, path, pivot);
+    let zoom = viewport.zoom();
+    let screen_w = (pivot.x * transform.scale.x).abs() * zoom;
+    let screen_h = (pivot.y * transform.scale.y).abs() * zoom;
+    let center = viewport.world_to_screen(Vec2::new(
+        transform.translation.x + pivot.x * 0.5,
+        transform.translation.y + pivot.y * 0.5,
+    ));
+    CanvasShape {
+        id: id.into(),
+        origin: point(px(center.x - screen_w * 0.5), px(center.y - screen_h * 0.5)),
+        size: size(px(screen_w), px(screen_h)),
+        rotation_degrees: transform.rotation.to_degrees(),
+        corner_radius: px(0.0),
+        fill: Color::TRANSPARENT,
+        stroke: Color::TRANSPARENT,
+        stroke_width: px(0.0),
+        stroke_dashed: false,
+        dash_length: px(0.0),
+        dash_gap: px(0.0),
+        image: None,
+        label: None,
+        outline: Some(outline),
+        strokes: Vec::new(),
+        line: None,
+        document: None,
+        todo: None,
+        scheduled_tasks: None,
+        ascii_artboard: None,
+        comic_grid: None,
+        copy_files: None,
+        shadow: false,
+        loading: None,
+    }
+}
+
+pub(super) fn styled_path_shape(
+    id: &str,
+    transform: Transform2D,
+    path: &VectorPath,
+    pivot: Vec2,
+    viewport: duckx_core::Viewport,
+    fallback_fill: Color,
+) -> CanvasShape {
+    let zoom = viewport.zoom();
+    let mut shape = placed_outline_shape(id, transform, path, pivot, viewport);
+    shape.fill = path.fill.map(ui_color).unwrap_or(fallback_fill);
+    shape.stroke = ui_color(path.stroke);
+    shape.stroke_width = px((path.stroke_width * zoom).max(0.0));
+    shape.stroke_dashed = path.border_dashed;
+    shape.dash_length = px((path.border_dash_length * zoom).max(0.0));
+    shape.dash_gap = px((path.border_dash_gap * zoom).max(0.0));
+    shape
+}
+
+pub(super) fn outline_shape(
+    id: &str,
+    transform: Transform2D,
+    path: &VectorPath,
+    pivot: Vec2,
+    viewport: duckx_core::Viewport,
+    fill: Color,
+    dashed: bool,
+) -> CanvasShape {
+    let mut shape = placed_outline_shape(id, transform, path, pivot, viewport);
+    shape.fill = if dashed { Color::TRANSPARENT } else { fill };
+    shape.stroke = fill;
+    shape.stroke_width = px(1.5);
+    shape.stroke_dashed = dashed;
+    shape.dash_length = px(6.0);
+    shape.dash_gap = px(4.0);
+    shape
+}
+
+pub(super) fn handle_knob(
+    at: Point<Pixels>,
+    anchor: bool,
+    selected: bool,
+    theme: &Theme,
+    density: Density,
+) -> impl IntoElement {
+    let handle = if anchor {
+        CanvasHandle::anchor(selected)
+    } else {
+        CanvasHandle::circle()
+    };
+    div()
+        .absolute()
+        .left(at.x - px(8.0))
+        .top(at.y - px(8.0))
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(handle.theme(theme.clone()).density(density))
+}
+
+pub(super) fn screen_bounds(anchor: Vec2, current: Vec2) -> Bounds<Pixels> {
+    Bounds {
+        origin: Point {
+            x: px(anchor.x.min(current.x)),
+            y: px(anchor.y.min(current.y)),
+        },
+        size: Size {
+            width: px((anchor.x - current.x).abs()),
+            height: px((anchor.y - current.y).abs()),
+        },
+    }
+}
+
+pub(crate) fn ui_color(color: Rgba) -> Color {
+    Color {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: color.a,
+    }
+}
+
+pub(crate) fn core_rgba(color: Color) -> Rgba {
+    Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: color.a,
+    }
+}
+
+pub(super) fn fit_edge(width: f32, height: f32, max_edge: f32) -> (f32, f32) {
+    let width = width.max(1.0);
+    let height = height.max(1.0);
+    let scale = (max_edge / width.max(height)).min(1.0);
+    (width * scale, height * scale)
+}
+
+pub(crate) fn read_image(path: &PathBuf) -> Option<(Vec<u8>, f32, f32)> {
+    let bytes = std::fs::read(path).ok()?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes.clone()))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((bytes, width as f32, height as f32))
+}

@@ -151,6 +151,51 @@ impl ControlSizes {
         swatch: 32.0,
         list_row: 44.0,
     };
+
+    /// Returns a proportionally scaled copy of these control metrics (clamped to `0.1..=8.0`).
+    pub fn scaled(self, scale: f32) -> Self {
+        let s = if scale.is_finite() {
+            scale.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        if (s - 1.0).abs() <= f32::EPSILON {
+            return self;
+        }
+        Self {
+            min_hit_target: self.min_hit_target * s,
+            button_sm: self.button_sm * s,
+            button_md: self.button_md * s,
+            button_lg: self.button_lg * s,
+            chip: self.chip * s,
+            pill: self.pill * s,
+            icon_button: self.icon_button * s,
+            icon: self.icon * s,
+            icon_small: self.icon_small * s,
+            icon_xs: self.icon_xs * s,
+            icon_lg: self.icon_lg * s,
+            bar: self.bar * s,
+            tab_strip: self.tab_strip * s,
+            tab_indicator: (self.tab_indicator * s).max(1.0),
+            field_row: self.field_row * s,
+            input: self.input * s,
+            slider_rail: (self.slider_rail * s).max(1.0),
+            slider_thumb: self.slider_thumb * s,
+            color_rail: (self.color_rail * s).max(1.0),
+            switch_width: self.switch_width * s,
+            switch_height: self.switch_height * s,
+            switch_inset: self.switch_inset * s,
+            scrollbar: (self.scrollbar * s).max(1.0),
+            inset_x: self.inset_x * s,
+            inset_x_medium: self.inset_x_medium * s,
+            inset_x_compact: self.inset_x_compact * s,
+            inset_icon: self.inset_icon * s,
+            inset_icon_medium: self.inset_icon_medium * s,
+            inset_icon_compact: self.inset_icon_compact * s,
+            swatch: self.swatch * s,
+            list_row: self.list_row * s,
+        }
+    }
 }
 
 /// Fixed chrome layout rules (DESIGN.md §2, §4.1).
@@ -161,6 +206,8 @@ pub mod layout {
     pub const CHROME_GAP: f32 = 5.0;
     pub const TITLE_BAR_ROW: f32 = 28.0;
     pub const CONTEXT_MENU_WIDTH: f32 = 180.0;
+    pub const SUBMENU_WIDTH: f32 = 220.0;
+    pub const SUBMENU_MAX_HEIGHT: f32 = 320.0;
     pub const MODAL_VIEWPORT_PADDING: f32 = 40.0;
     pub const MODAL_EDGE_GRIP: f32 = 6.0;
     pub const MODAL_TOP_EDGE_GRIP: f32 = 5.0;
@@ -201,6 +248,12 @@ pub mod layout {
 
     /// Max width of the centered document-name pill in the canvas title strip.
     pub const TITLE_PILL_MAX_WIDTH: f32 = 320.0;
+    /// Max recent files shown in the top-bar quick-open strip.
+    pub const TOPBAR_RECENT_FILE_COUNT: usize = 6;
+    /// Default max pill width for a top-bar recent-file button (expands on hover).
+    pub const TOPBAR_RECENT_FILE_MAX_WIDTH: f32 = 116.0;
+    /// Expanded max pill width while hovering a top-bar recent-file button.
+    pub const TOPBAR_RECENT_FILE_HOVER_MAX_WIDTH: f32 = 600.0;
 
     /// Total title bar height = row + 2 × chrome gap.
     pub const fn title_bar_height() -> f32 {
@@ -215,9 +268,16 @@ pub mod layout {
         }
     }
 
-    /// Tool dock width = 2 × (large.padding + medium.padding) + button.
-    pub fn tool_dock_width(large_padding: f32, medium_padding: f32, button: f32) -> f32 {
-        2.0 * (large_padding + medium_padding) + button
+    /// Border thickness of a bordered floating frame (`border_1()` = `1px` per side).
+    const DOCK_BORDER: f32 = 1.0;
+
+    /// Tool dock outer width = `2 × (large.padding + 1px border) + button`.
+    ///
+    /// Tool dock buttons sit directly inside the `Large` Frame (using `Medium` corner radius
+    /// and zero-padding group columns), so inner content width equals `button` (`34px` Desktop
+    /// / `44px` Touch) with symmetric `large.padding` on all four sides (`52px` Desktop / `62px` Touch).
+    pub fn tool_dock_width(large_padding: f32, button: f32) -> f32 {
+        2.0 * (large_padding + DOCK_BORDER) + button
     }
 }
 
@@ -227,7 +287,8 @@ mod tests {
 
     #[test]
     fn dock_width_matches_design() {
-        assert_eq!(layout::tool_dock_width(8.0, 4.0, 34.0), 58.0);
+        assert_eq!(layout::tool_dock_width(8.0, 34.0), 52.0);
+        assert_eq!(layout::tool_dock_width(8.0, 44.0), 62.0);
         assert_eq!(layout::title_bar_height(), 38.0);
         assert_eq!(layout::title_bar_button_size(Density::Desktop), 28.0);
         assert_eq!(
@@ -328,6 +389,12 @@ mod tests {
             assert!(layout::MODAL_CORNER_GRIP > 0.0);
             assert!(layout::MODAL_TOP_EDGE_GRIP <= layout::MODAL_EDGE_GRIP);
             assert!(layout::MODAL_TOP_CORNER_GRIP <= layout::MODAL_CORNER_GRIP);
+            assert!(layout::SUBMENU_WIDTH > 0.0);
+            assert!(layout::SUBMENU_MAX_HEIGHT > 0.0);
+            assert!(layout::TOPBAR_RECENT_FILE_COUNT > 0);
+            assert!(
+                layout::TOPBAR_RECENT_FILE_HOVER_MAX_WIDTH > layout::TOPBAR_RECENT_FILE_MAX_WIDTH
+            );
         }
     }
 
@@ -345,5 +412,15 @@ mod tests {
         assert_eq!(layout::socket_stack_height_for_width(1, 11.0), 11.0);
         assert_eq!(layout::socket_stack_height_for_width(2, 13.0), 24.0);
         assert_eq!(layout::socket_stack_height_for_width(3, 13.0), 35.0);
+    }
+
+    #[test]
+    fn control_sizes_scaled_preserves_identity_and_scales_metrics() {
+        let base = ControlSizes::DESKTOP;
+        assert_eq!(base.scaled(1.0), base);
+        let half = base.scaled(0.5);
+        assert_eq!(half.button_sm, base.button_sm * 0.5);
+        assert_eq!(half.icon, base.icon * 0.5);
+        assert_eq!(half.tab_indicator, 1.0);
     }
 }

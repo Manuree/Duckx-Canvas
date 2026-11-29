@@ -10,3 +10,8 @@
 # OS / editor
 Thumbs.db
 .DS_Store
+
+# Local machine notes (never commit)
+/PATHS.md
+/PLAN.md
+/.herdr-orchestrator/

@@ -10,16 +10,36 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, BorderStyle, Bounds, Corners, CursorStyle, Edges, ExternalPaths, Font, FontFeatures,
-    FontStyle, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathBuilder, Pixels, Point, RenderImage, RenderOnce, ScrollDelta,
-    ScrollWheelEvent, SharedString, Size, StrikethroughStyle, Styled, TextAlign, TextRun, Window,
-    canvas, div, fill, point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, BoxShadow, Corners, CursorStyle, Edges, ExternalPaths, Font,
+    FontFeatures, FontStyle, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, RenderImage, RenderOnce,
+    ScrollDelta, ScrollWheelEvent, SharedString, Size, StrikethroughStyle, StrokeOptions, Styled,
+    TextAlign, TextRun, Window, canvas, div, fill, hsla, point, px, quad, size, transparent_black,
 };
 use gpui_duckx_primitives::{resolve_theme, to_hsla};
 use gpui_duckx_theme::{Color, Density, Theme};
+use lyon_tessellation::{LineCap, LineJoin};
 
+use crate::canvas_ascii::{CanvasAsciiArtboard, render_canvas_ascii_artboard};
+use crate::canvas_comic::{CanvasComicGrid, paint_canvas_comic_grid};
+use crate::canvas_copy_files::{CanvasCopyFiles, render_canvas_copy_files};
+use crate::canvas_document::{CanvasDocument, render_canvas_document};
+use crate::canvas_scheduled_tasks::{CanvasScheduledTasks, render_canvas_scheduled_tasks};
+use crate::canvas_todo::{CanvasTodoList, render_canvas_todo_list};
 use crate::selection::box_corners;
+
+/// Visual loading progress bar painted centered inside an image placeholder [`CanvasShape`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasImageLoading {
+    /// `Some(0.0..=1.0)` for determinate progress; `None` for an indeterminate sliding bar.
+    pub progress: Option<f32>,
+    /// Normalized `0.0..=1.0` animation phase for indeterminate motion.
+    pub phase: f32,
+    /// Background track color for the mini progress bar.
+    pub track_color: Color,
+    /// Active fill color for the mini progress bar.
+    pub fill_color: Color,
+}
 
 /// One painted shape in stage-local pixels. Later entries paint in front.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,15 +55,66 @@ pub struct CanvasShape {
     pub stroke: Color,
     pub stroke_width: Pixels,
     pub stroke_dashed: bool,
+    /// Dash and gap in stage pixels. Used when `stroke_dashed` is set and the
+    /// shape paints from `outline`. Zero falls back to 6 and 4.
+    pub dash_length: Pixels,
+    pub dash_gap: Pixels,
     /// Decoded picture. When rotation is near zero it fills `origin`/`size`.
     /// A rotated shape expects this texture already baked into the axis-aligned
     /// bounds of the rotated box, with transparent corners.
     pub image: Option<Arc<RenderImage>>,
+    /// When `image` is still loading/decoding, paints an inline progress bar on the placeholder.
+    pub loading: Option<CanvasImageLoading>,
     /// Glyphs painted inside the box, inset by the label's padding.
     pub label: Option<CanvasLabel>,
     /// Screen-space cubic outline. When set, fill and stroke follow these points
     /// instead of the box. Images and text leave this empty.
     pub outline: Option<CanvasOutline>,
+    /// Stage-local freehand ink strokes. When non-empty, paints round-capped strokes
+    /// and hit-tests along stroke geometry rather than the bounding box.
+    pub strokes: Vec<CanvasStroke>,
+    /// Stage-local straight line or arrow segment.
+    pub line: Option<CanvasLine>,
+    /// Code block or Markdown document card rendered inside the card frame.
+    pub document: Option<CanvasDocument>,
+    /// Interactive Todo List card rendered inside the card frame.
+    pub todo: Option<CanvasTodoList>,
+    /// Interactive Scheduled Tasks (Gantt timeline) card rendered inside the card frame.
+    pub scheduled_tasks: Option<CanvasScheduledTasks>,
+    /// Interactive Copy Files card rendered inside the card frame.
+    pub copy_files: Option<CanvasCopyFiles>,
+    /// Interactive Ascii Artboard card rendered inside the card frame.
+    pub ascii_artboard: Option<CanvasAsciiArtboard>,
+    /// Comic Grid panels rendered with rounded polygon fills, images, and borders.
+    pub comic_grid: Option<CanvasComicGrid>,
+    /// When `true`, paints a subtle drop shadow behind axis-aligned card frames.
+    pub shadow: bool,
+}
+
+/// One straight line or arrow segment in stage-local pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasLine {
+    pub start: Point<Pixels>,
+    pub end: Point<Pixels>,
+    pub color: Color,
+    pub width: Pixels,
+    pub dashed: bool,
+    pub dash_length: Pixels,
+    pub dash_gap: Pixels,
+    pub arrow_start: bool,
+    pub arrow_end: bool,
+    pub arrow_size_ratio: f32,
+}
+
+/// One freehand ink stroke in stage-local pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasStroke {
+    pub points: Vec<Point<Pixels>>,
+    pub color: Color,
+    pub width: Pixels,
+    pub dashed: bool,
+    pub dash_length: Pixels,
+    pub dash_gap: Pixels,
 }
 
 /// One anchor in stage pixels. Handle fields are screen positions, not offsets.
@@ -62,6 +133,17 @@ pub struct CanvasOutline {
     pub closed: bool,
 }
 
+/// Inline style override covering a UTF-8 byte range `start..end` within [`CanvasLabel::content`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasTextSpan {
+    pub start: usize,
+    pub end: usize,
+    pub color: Option<Color>,
+    pub weight: Option<f32>,
+    pub italic: Option<bool>,
+    pub strikethrough: Option<bool>,
+}
+
 /// Text painted inside a [`CanvasShape`]. Sizes are already in stage pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasLabel {
@@ -76,6 +158,7 @@ pub struct CanvasLabel {
     pub italic: bool,
     pub strikethrough: bool,
     pub align: CanvasTextAlign,
+    pub spans: Vec<CanvasTextSpan>,
 }
 
 /// Horizontal alignment for [`CanvasLabel`].
@@ -118,21 +201,189 @@ pub struct CanvasPointer {
     pub hit: Option<SharedString>,
     /// Shift was held, so a select tool click toggles membership instead of replacing it.
     pub shift: bool,
+    /// Alt was held.
+    pub alt: bool,
     /// Platform click count. `2` is a double-click. Move and up events report `1`.
     pub click_count: usize,
     pub button: PointerButton,
 }
 
-/// Front-most shape whose axis-aligned bounds contain `(x, y)`.
+/// Front-most shape whose bounds (or strokes/line, when present) contain `(x, y)`.
 pub fn hit_test_shapes(x: f32, y: f32, shapes: &[CanvasShape]) -> Option<SharedString> {
     shapes.iter().rev().find_map(|shape| {
-        let corners = shape_corners(shape);
-        if point_in_quad(x, y, corners) {
-            Some(shape.id.clone())
+        if let Some(line) = &shape.line {
+            if hit_test_line(x, y, line) {
+                Some(shape.id.clone())
+            } else {
+                None
+            }
+        } else if !shape.strokes.is_empty() {
+            if hit_test_strokes(x, y, &shape.strokes) {
+                Some(shape.id.clone())
+            } else {
+                None
+            }
         } else {
-            None
+            let corners = shape_corners(shape);
+            if point_in_quad(x, y, corners) {
+                Some(shape.id.clone())
+            } else {
+                None
+            }
         }
     })
+}
+
+fn line_arrow_geometry(line: &CanvasLine) -> Option<(f32, f32, f32, f32)> {
+    let dx = (line.end.x - line.start.x).as_f32();
+    let dy = (line.end.y - line.start.y).as_f32();
+    let len = dx.hypot(dy);
+    if len <= 0.01 {
+        return None;
+    }
+    let half_len = (line.width.as_f32() * line.arrow_size_ratio * 0.5).max(0.0);
+    let half_w = half_len * 2.0 / 3.0_f32.sqrt();
+    Some((dx / len, dy / len, half_len, half_w))
+}
+
+fn arrow_triangle(
+    anchor: Point<Pixels>,
+    out_x: f32,
+    out_y: f32,
+    half_len: f32,
+    half_w: f32,
+) -> [Point<Pixels>; 3] {
+    let tip = point(
+        anchor.x + px(half_len * out_x),
+        anchor.y + px(half_len * out_y),
+    );
+    let base_c = point(
+        anchor.x - px(half_len * out_x),
+        anchor.y - px(half_len * out_y),
+    );
+    let left = point(
+        base_c.x + px(-out_y * half_w),
+        base_c.y + px(out_x * half_w),
+    );
+    let right = point(
+        base_c.x + px(out_y * half_w),
+        base_c.y + px(-out_x * half_w),
+    );
+    [tip, left, right]
+}
+
+fn point_in_triangle(x: f32, y: f32, tri: [Point<Pixels>; 3]) -> bool {
+    let sign = |p1: Point<Pixels>, p2: Point<Pixels>| -> f32 {
+        (x - p2.x.as_f32()) * (p1.y.as_f32() - p2.y.as_f32())
+            - (p1.x.as_f32() - p2.x.as_f32()) * (y - p2.y.as_f32())
+    };
+    let d1 = sign(tri[0], tri[1]);
+    let d2 = sign(tri[1], tri[2]);
+    let d3 = sign(tri[2], tri[0]);
+    let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    !(has_neg && has_pos)
+}
+
+fn hit_test_line(x: f32, y: f32, line: &CanvasLine) -> bool {
+    let threshold = 8.0_f32 + line.width.as_f32().max(0.0) * 0.5;
+    let ax = line.start.x.as_f32();
+    let ay = line.start.y.as_f32();
+    let bx = line.end.x.as_f32();
+    let by = line.end.y.as_f32();
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let dist_sq = if len_sq <= f32::EPSILON {
+        let qx = x - ax;
+        let qy = y - ay;
+        qx * qx + qy * qy
+    } else {
+        let t = (((x - ax) * dx + (y - ay) * dy) / len_sq).clamp(0.0, 1.0);
+        let qx = x - (ax + t * dx);
+        let qy = y - (ay + t * dy);
+        qx * qx + qy * qy
+    };
+    if dist_sq <= threshold * threshold {
+        return true;
+    }
+    if (line.arrow_start || line.arrow_end)
+        && let Some((ux, uy, half_len, half_w)) = line_arrow_geometry(line)
+        && half_len > 0.0
+    {
+        if line.arrow_start
+            && point_in_triangle(x, y, arrow_triangle(line.start, -ux, -uy, half_len, half_w))
+        {
+            return true;
+        }
+        if line.arrow_end
+            && point_in_triangle(x, y, arrow_triangle(line.end, ux, uy, half_len, half_w))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn hit_test_strokes(x: f32, y: f32, strokes: &[CanvasStroke]) -> bool {
+    let base_threshold = 8.0_f32;
+    for stroke in strokes {
+        let t_stroke = base_threshold + stroke.width.as_f32() * 0.5;
+        let t2 = t_stroke * t_stroke;
+        if stroke.points.is_empty() {
+            continue;
+        }
+        if stroke.points.len() == 1 {
+            let p = stroke.points[0];
+            let dx = x - p.x.as_f32();
+            let dy = y - p.y.as_f32();
+            if dx * dx + dy * dy <= t2 {
+                return true;
+            }
+            continue;
+        }
+        let mut stroke_distance = 0.0_f32;
+        for w in stroke.points.windows(2) {
+            let ax = w[0].x.as_f32();
+            let ay = w[0].y.as_f32();
+            let bx = w[1].x.as_f32();
+            let by = w[1].y.as_f32();
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len_sq = dx * dx + dy * dy;
+            if len_sq <= f32::EPSILON {
+                let qx = x - ax;
+                let qy = y - ay;
+                if qx * qx + qy * qy <= t2 {
+                    return true;
+                }
+                continue;
+            }
+            let segment_len = len_sq.sqrt();
+            let t = (((x - ax) * dx + (y - ay) * dy) / len_sq).clamp(0.0, 1.0);
+            let px_proj = ax + t * dx;
+            let py_proj = ay + t * dy;
+            let qx = x - px_proj;
+            let qy = y - py_proj;
+            if qx * qx + qy * qy <= t2 {
+                if !stroke.dashed {
+                    return true;
+                }
+                let dash_length = stroke.dash_length.as_f32().max(1.0);
+                let dash_gap = stroke.dash_gap.as_f32().max(1.0);
+                let dash_period = dash_length + dash_gap;
+                if dash_period <= f32::EPSILON {
+                    return true;
+                }
+                let dash_pos = (stroke_distance + t * segment_len) % dash_period;
+                if dash_pos <= dash_length {
+                    return true;
+                }
+            }
+            stroke_distance += segment_len;
+        }
+    }
+    false
 }
 
 pub(crate) fn shape_corners(shape: &CanvasShape) -> [Point<Pixels>; 4] {
@@ -166,7 +417,9 @@ fn point_in_quad(x: f32, y: f32, corners: [Point<Pixels>; 4]) -> bool {
 type PointerCallback = Rc<dyn Fn(CanvasPointer, &mut Window, &mut App)>;
 type ResizeCallback = Rc<dyn Fn(Size<Pixels>, &mut Window, &mut App)>;
 type ScrollCallback = Rc<dyn Fn(Point<Pixels>, f32, &mut Window, &mut App)>;
+type PanStartCallback = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 type PanCallback = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+type PanEndCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type FilesCallback = Rc<dyn Fn(Point<Pixels>, Vec<PathBuf>, &mut Window, &mut App)>;
 
 /// Screen pixels of one base grid cell before the lattice coarsens.
@@ -204,7 +457,9 @@ pub struct CanvasStage {
     on_pointer_move: Option<PointerCallback>,
     on_pointer_up: Option<PointerCallback>,
     on_scroll: Option<ScrollCallback>,
+    on_pan_start: Option<PanStartCallback>,
     on_pan: Option<PanCallback>,
+    on_pan_end: Option<PanEndCallback>,
     on_resize: Option<ResizeCallback>,
     on_files_dropped: Option<FilesCallback>,
     theme: Option<Theme>,
@@ -226,7 +481,9 @@ impl CanvasStage {
             on_pointer_move: None,
             on_pointer_up: None,
             on_scroll: None,
+            on_pan_start: None,
             on_pan: None,
+            on_pan_end: None,
             on_resize: None,
             on_files_dropped: None,
             theme: None,
@@ -289,9 +546,24 @@ impl CanvasStage {
         self
     }
 
+    /// Middle-button press on the stage. `cursor` is stage-local.
+    pub fn on_pan_start(
+        mut self,
+        cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_pan_start = Some(Rc::new(cb));
+        self
+    }
+
     /// Middle-button drag. `delta` is the screen-pixel movement since the last event.
     pub fn on_pan(mut self, cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static) -> Self {
         self.on_pan = Some(Rc::new(cb));
+        self
+    }
+
+    /// Middle-button release on or outside the stage.
+    pub fn on_pan_end(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_pan_end = Some(Rc::new(cb));
         self
     }
 
@@ -323,7 +595,7 @@ impl CanvasStage {
 pub(crate) fn pointer_at(
     bounds: Bounds<Pixels>,
     position: Point<Pixels>,
-    shift: bool,
+    modifiers: gpui::Modifiers,
     click_count: usize,
     button: PointerButton,
     shapes: &[CanvasShape],
@@ -333,7 +605,8 @@ pub(crate) fn pointer_at(
     CanvasPointer {
         position: local,
         hit,
-        shift,
+        shift: modifiers.shift,
+        alt: modifiers.alt,
         click_count,
         button,
     }
@@ -480,17 +753,21 @@ fn image_paint_bounds(stage: Bounds<Pixels>, shape: &CanvasShape) -> Bounds<Pixe
     }
 }
 
-fn wheel_delta(delta: ScrollDelta) -> f32 {
+fn wheel_delta(delta: ScrollDelta, shift: bool) -> f32 {
     match delta {
         ScrollDelta::Pixels(pixels) => {
-            if pixels.y.abs() >= px(0.01) {
+            if shift && pixels.x.abs() >= px(0.01) {
+                pixels.x.as_f32()
+            } else if pixels.y.abs() >= px(0.01) {
                 pixels.y.as_f32()
             } else {
                 pixels.x.as_f32()
             }
         }
         ScrollDelta::Lines(lines) => {
-            if lines.y.abs() >= 0.01 {
+            if shift && lines.x.abs() >= 0.01 {
+                lines.x * 20.0
+            } else if lines.y.abs() >= 0.01 {
                 lines.y * 20.0
             } else {
                 lines.x * 20.0
@@ -517,6 +794,14 @@ impl RenderOnce for CanvasStage {
         });
         let panning = pan_gesture.read(cx).active;
 
+        let has_cards = paint_shapes.iter().any(|s| {
+            s.document.is_some()
+                || s.todo.is_some()
+                || s.scheduled_tasks.is_some()
+                || s.copy_files.is_some()
+                || s.ascii_artboard.is_some()
+        });
+
         let mut stage = div()
             .id("canvas-stage")
             .size_full()
@@ -524,8 +809,10 @@ impl RenderOnce for CanvasStage {
             .when(panning, |d| d.cursor(CursorStyle::ClosedHand))
             .when(!panning && self.crosshair, |d| {
                 d.cursor(CursorStyle::Crosshair)
-            })
-            .child(
+            });
+
+        if !has_cards {
+            stage = stage.child(
                 canvas(
                     {
                         let bounds_cell = bounds_cell.clone();
@@ -558,37 +845,100 @@ impl RenderOnce for CanvasStage {
                             paint_grid(bounds, grid, grid_color, bg_color, window);
                         }
                         for shape in &paint_shapes {
-                            let empty_box =
-                                shape.size.width <= px(0.0) || shape.size.height <= px(0.0);
-                            if empty_box && shape.outline.is_none() {
-                                continue;
-                            }
-                            if let Some(image) = &shape.image {
-                                let _ = window.paint_image(
-                                    image_paint_bounds(bounds, shape),
-                                    Corners::all(px(0.0)),
-                                    Arc::clone(image),
-                                    0,
-                                    false,
-                                );
-                                continue;
-                            }
-                            paint_shape_box(bounds, shape, window);
-                            if let Some(label) = &shape.label {
-                                paint_label(bounds, shape, label, window, cx);
-                            }
+                            paint_canvas_shape(bounds, shape, window, cx);
                         }
                     },
                 )
                 .absolute()
                 .inset_0(),
             );
+        } else {
+            stage = stage.child(
+                canvas(
+                    {
+                        let bounds_cell = bounds_cell.clone();
+                        let track_bounds = self.track_bounds.clone();
+                        move |bounds, _, _| {
+                            bounds_cell.set(Some(bounds));
+                            if let Some(track) = &track_bounds {
+                                track.set(Some(bounds));
+                            }
+                            bounds
+                        }
+                    },
+                    move |bounds, _, window, cx| {
+                        if let Some(cb) = on_resize.as_ref() {
+                            let dw = (bounds.size.width - reported.width).as_f32().abs();
+                            let dh = (bounds.size.height - reported.height).as_f32().abs();
+                            if dw > 0.5 || dh > 0.5 {
+                                cb(bounds.size, window, cx);
+                            }
+                        }
+                        window.paint_quad(quad(
+                            bounds,
+                            px(0.0),
+                            bg,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                        if let Some(grid) = grid {
+                            paint_grid(bounds, grid, grid_color, bg_color, window);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+            let mut run: Vec<CanvasShape> = Vec::new();
+            let flush_run = |stage: gpui::Stateful<gpui::Div>, run: &mut Vec<CanvasShape>| {
+                if run.is_empty() {
+                    return stage;
+                }
+                let batch = std::mem::take(run);
+                stage.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            for shape in &batch {
+                                paint_canvas_shape(bounds, shape, window, cx);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            };
+            for shape in &paint_shapes {
+                if let Some(doc) = &shape.document {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_canvas_document(shape, doc));
+                } else if let Some(todo) = &shape.todo {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_canvas_todo_list(shape, todo, &theme));
+                } else if let Some(scheduled) = &shape.scheduled_tasks {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_canvas_scheduled_tasks(shape, scheduled, &theme));
+                } else if let Some(copy_files) = &shape.copy_files {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_canvas_copy_files(shape, copy_files, &theme));
+                } else if let Some(ascii) = &shape.ascii_artboard {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_canvas_ascii_artboard(shape, ascii, &theme));
+                } else {
+                    run.push(shape.clone());
+                }
+            }
+            stage = flush_run(stage, &mut run);
+        }
 
         let down = self.on_pointer_down;
         let move_cb = self.on_pointer_move;
         let up = self.on_pointer_up;
         let on_scroll = self.on_scroll;
+        let on_pan_start = self.on_pan_start;
         let on_pan = self.on_pan;
+        let on_pan_end = self.on_pan_end;
         let shapes_down = shapes.clone();
         let shapes_move = shapes.clone();
         let shapes_up = shapes;
@@ -604,7 +954,7 @@ impl RenderOnce for CanvasStage {
                         pointer_at(
                             bounds,
                             ev.position,
-                            ev.modifiers.shift,
+                            ev.modifiers,
                             ev.click_count,
                             PointerButton::Primary,
                             &shapes_down,
@@ -624,7 +974,7 @@ impl RenderOnce for CanvasStage {
                     pointer_at(
                         bounds,
                         ev.position,
-                        ev.modifiers.shift,
+                        ev.modifiers,
                         1,
                         PointerButton::Primary,
                         &shapes_move,
@@ -644,7 +994,7 @@ impl RenderOnce for CanvasStage {
                     pointer_at(
                         bounds,
                         ev.position,
-                        ev.modifiers.shift,
+                        ev.modifiers,
                         1,
                         PointerButton::Primary,
                         &shapes_up,
@@ -660,7 +1010,7 @@ impl RenderOnce for CanvasStage {
                 let Some(bounds) = bounds_cell.get() else {
                     return;
                 };
-                let delta = wheel_delta(ev.delta);
+                let delta = wheel_delta(ev.delta, ev.modifiers.shift);
                 if delta.abs() < 0.01 {
                     return;
                 }
@@ -674,69 +1024,209 @@ impl RenderOnce for CanvasStage {
         }
         if let Some(cb) = self.on_files_dropped {
             let bounds_cell = bounds_cell.clone();
-            stage = stage.on_drop(move |paths: &ExternalPaths, window, cx| {
-                let Some(bounds) = bounds_cell.get() else {
-                    return;
-                };
-                let cursor = window.mouse_position();
-                cb(
-                    point(cursor.x - bounds.origin.x, cursor.y - bounds.origin.y),
-                    paths.paths().to_vec(),
-                    window,
-                    cx,
-                );
-            });
+            let drop_border = to_hsla(theme.accent);
+            let drop_bg = to_hsla(theme.accent.with_alpha(0.06));
+            stage = stage
+                .drag_over(move |style, _paths: &ExternalPaths, _window, _cx| {
+                    style.border_2().border_color(drop_border).bg(drop_bg)
+                })
+                .on_drop(move |paths: &ExternalPaths, window, cx| {
+                    let Some(bounds) = bounds_cell.get() else {
+                        return;
+                    };
+                    let cursor = window.mouse_position();
+                    cb(
+                        point(cursor.x - bounds.origin.x, cursor.y - bounds.origin.y),
+                        paths.paths().to_vec(),
+                        window,
+                        cx,
+                    );
+                });
         }
-        if let Some(cb) = on_pan {
+        if on_pan.is_some() || on_pan_start.is_some() || on_pan_end.is_some() {
             let gesture = pan_gesture.clone();
+            let bounds_cell_pan = bounds_cell.clone();
             stage = stage.on_mouse_down(MouseButton::Middle, {
                 let gesture = gesture.clone();
-                move |ev: &MouseDownEvent, _, cx| {
+                let on_pan_start = on_pan_start.clone();
+                move |ev: &MouseDownEvent, window, cx| {
                     gesture.update(cx, |state, cx| {
                         state.active = true;
                         state.last = ev.position;
                         cx.notify();
                     });
+                    if let Some(cb) = &on_pan_start
+                        && let Some(bounds) = bounds_cell_pan.get()
+                    {
+                        let local = point(
+                            ev.position.x - bounds.origin.x,
+                            ev.position.y - bounds.origin.y,
+                        );
+                        cb(local, window, cx);
+                    }
                     cx.stop_propagation();
                 }
             });
-            stage = stage.on_mouse_move({
-                let gesture = gesture.clone();
-                move |ev: &MouseMoveEvent, window, cx| {
-                    if ev.pressed_button != Some(MouseButton::Middle) {
-                        return;
-                    }
-                    let delta = gesture.update(cx, |state, cx| {
-                        if !state.active {
-                            state.active = true;
-                            state.last = ev.position;
-                            cx.notify();
-                            return point(px(0.0), px(0.0));
+            if let Some(cb) = on_pan {
+                stage = stage.on_mouse_move({
+                    let gesture = gesture.clone();
+                    move |ev: &MouseMoveEvent, window, cx| {
+                        if ev.pressed_button != Some(MouseButton::Middle) {
+                            return;
                         }
-                        let delta =
-                            point(ev.position.x - state.last.x, ev.position.y - state.last.y);
-                        state.last = ev.position;
-                        delta
-                    });
-                    if delta.x == px(0.0) && delta.y == px(0.0) {
-                        return;
+                        let delta = gesture.update(cx, |state, cx| {
+                            if !state.active {
+                                state.active = true;
+                                state.last = ev.position;
+                                cx.notify();
+                                return point(px(0.0), px(0.0));
+                            }
+                            let delta =
+                                point(ev.position.x - state.last.x, ev.position.y - state.last.y);
+                            state.last = ev.position;
+                            delta
+                        });
+                        if delta.x == px(0.0) && delta.y == px(0.0) {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        cb(delta, window, cx);
                     }
-                    cx.stop_propagation();
-                    cb(delta, window, cx);
-                }
-            });
-            stage = stage.on_mouse_up(MouseButton::Middle, move |_, _, cx| {
-                gesture.update(cx, |state, cx| {
-                    if state.active {
+                });
+            }
+            let gesture_up = gesture.clone();
+            let on_pan_end_up = on_pan_end.clone();
+            stage = stage.on_mouse_up(MouseButton::Middle, move |_, window, cx| {
+                let was_active = gesture_up.update(cx, |state, cx| {
+                    let active = state.active;
+                    if active {
                         state.active = false;
                         cx.notify();
                     }
+                    active
                 });
+                if was_active && let Some(cb) = &on_pan_end_up {
+                    cb(window, cx);
+                }
+            });
+            stage = stage.on_mouse_up_out(MouseButton::Middle, move |_, window, cx| {
+                let was_active = gesture.update(cx, |state, cx| {
+                    let active = state.active;
+                    if active {
+                        state.active = false;
+                        cx.notify();
+                    }
+                    active
+                });
+                if was_active && let Some(cb) = &on_pan_end {
+                    cb(window, cx);
+                }
             });
         }
 
         stage
     }
+}
+
+fn paint_canvas_shape(
+    bounds: Bounds<Pixels>,
+    shape: &CanvasShape,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let empty_box = shape.size.width <= px(0.0) || shape.size.height <= px(0.0);
+    if empty_box && shape.outline.is_none() && shape.strokes.is_empty() && shape.line.is_none() {
+        return;
+    }
+    if let Some(line) = &shape.line {
+        paint_line(bounds, line, window);
+        return;
+    }
+    if !shape.strokes.is_empty() {
+        paint_strokes(bounds, &shape.strokes, window);
+        return;
+    }
+    if let Some(comic) = &shape.comic_grid {
+        paint_canvas_comic_grid(bounds, comic, window);
+        return;
+    }
+    if let Some(image) = &shape.image {
+        let _ = window.paint_image(
+            image_paint_bounds(bounds, shape),
+            Corners::all(px(0.0)),
+            Arc::clone(image),
+            0,
+            false,
+        );
+        return;
+    }
+    paint_shape_box(bounds, shape, window);
+    if let Some(loading) = shape.loading {
+        paint_image_loading_bar(bounds, shape, loading, window);
+    }
+    if let Some(label) = &shape.label {
+        paint_label(bounds, shape, label, window, cx);
+    }
+}
+
+fn paint_image_loading_bar(
+    stage: Bounds<Pixels>,
+    shape: &CanvasShape,
+    loading: CanvasImageLoading,
+    window: &mut Window,
+) {
+    let w = shape.size.width.as_f32();
+    let h = shape.size.height.as_f32();
+    if w < 28.0 || h < 16.0 {
+        return;
+    }
+    let bar_w = (w * 0.56).clamp(20.0, 120.0).min((w - 8.0).max(8.0));
+    let bar_h = 4.0_f32;
+    let bar_x = stage.origin.x + shape.origin.x + px((w - bar_w) * 0.5);
+    let bar_y = stage.origin.y + shape.origin.y + px((h - bar_h) * 0.5);
+    let radius = px(bar_h * 0.5);
+
+    window.paint_quad(quad(
+        Bounds {
+            origin: point(bar_x, bar_y),
+            size: size(px(bar_w), px(bar_h)),
+        },
+        radius,
+        to_hsla(loading.track_color),
+        Edges::default(),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+
+    let (fill_x, fill_w) = if let Some(progress) = loading.progress {
+        let p = if progress.is_finite() {
+            progress.clamp(0.08, 1.0)
+        } else {
+            0.08
+        };
+        (bar_x, (bar_w * p).min(bar_w))
+    } else {
+        let seg_w = (bar_w * 0.36).max(8.0).min(bar_w);
+        let t = if loading.phase.is_finite() {
+            loading.phase.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        let ping_pong = 1.0 - (2.0 * t - 1.0).abs();
+        (bar_x + px((bar_w - seg_w) * ping_pong), seg_w)
+    };
+
+    window.paint_quad(quad(
+        Bounds {
+            origin: point(fill_x, bar_y),
+            size: size(px(fill_w), px(bar_h)),
+        },
+        radius,
+        to_hsla(loading.fill_color),
+        Edges::default(),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
 }
 
 fn shape_bounds(stage: Bounds<Pixels>, shape: &CanvasShape) -> Bounds<Pixels> {
@@ -774,8 +1264,21 @@ fn paint_shape_box(stage: Bounds<Pixels>, shape: &CanvasShape, window: &mut Wind
         BorderStyle::Solid
     };
     if shape.rotation_degrees.abs() < 0.05 {
+        let bounds = shape_bounds(stage, shape);
+        if shape.shadow {
+            window.paint_shadows(
+                bounds,
+                Corners::all(shape.corner_radius),
+                &[BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.12),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(14.0),
+                    spread_radius: px(-6.0),
+                }],
+            );
+        }
         window.paint_quad(quad(
-            shape_bounds(stage, shape),
+            bounds,
             shape.corner_radius,
             fill,
             border_width,
@@ -820,6 +1323,112 @@ fn stage_px(stage: Bounds<Pixels>, point_in_stage: Point<Pixels>) -> Point<Pixel
     )
 }
 
+fn paint_strokes(stage: Bounds<Pixels>, strokes: &[CanvasStroke], window: &mut Window) {
+    for stroke in strokes {
+        if stroke.points.is_empty() || stroke.width <= px(0.0) || stroke.color.a <= 0.001 {
+            continue;
+        }
+        let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(
+            StrokeOptions::default()
+                .with_line_width(stroke.width.as_f32())
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round),
+        ));
+        if stroke.dashed {
+            let dash = if stroke.dash_length > px(0.0) {
+                stroke.dash_length
+            } else {
+                px(6.0)
+            };
+            let gap = if stroke.dash_gap > px(0.0) {
+                stroke.dash_gap
+            } else {
+                px(6.0)
+            };
+            builder = builder.dash_array(&[dash.max(px(1.0)), gap.max(px(1.0))]);
+        }
+        let first = stage_px(stage, stroke.points[0]);
+        builder.move_to(first);
+        if stroke.points.len() == 1 {
+            builder.line_to(point(first.x + px(0.01), first.y));
+        } else {
+            let mut moved = false;
+            for pt in stroke.points.iter().skip(1) {
+                let p = stage_px(stage, *pt);
+                if (p.x - first.x).as_f32().hypot((p.y - first.y).as_f32()) > 1e-3 {
+                    moved = true;
+                }
+                builder.line_to(p);
+            }
+            if !moved {
+                builder.line_to(point(first.x + px(0.01), first.y));
+            }
+        }
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, to_hsla(stroke.color));
+        }
+    }
+}
+
+fn paint_line(stage: Bounds<Pixels>, line: &CanvasLine, window: &mut Window) {
+    if line.width <= px(0.0) || line.color.a <= 0.001 {
+        return;
+    }
+    let color = to_hsla(line.color);
+    let start = stage_px(stage, line.start);
+    let end = stage_px(stage, line.end);
+    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(
+        StrokeOptions::default()
+            .with_line_width(line.width.as_f32())
+            .with_line_cap(LineCap::Round)
+            .with_line_join(LineJoin::Round),
+    ));
+    if line.dashed {
+        let dash = if line.dash_length > px(0.0) {
+            line.dash_length
+        } else {
+            px(6.0)
+        };
+        let gap = if line.dash_gap > px(0.0) {
+            line.dash_gap
+        } else {
+            px(6.0)
+        };
+        builder = builder.dash_array(&[dash.max(px(1.0)), gap.max(px(1.0))]);
+    }
+    builder.move_to(start);
+    if (end.x - start.x).as_f32().hypot((end.y - start.y).as_f32()) <= 1e-3 {
+        builder.line_to(point(start.x + px(0.01), start.y));
+    } else {
+        builder.line_to(end);
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+
+    if (line.arrow_start || line.arrow_end)
+        && let Some((ux, uy, half_len, half_w)) = line_arrow_geometry(line)
+        && half_len > 0.0
+    {
+        let mut paint_tri = |tri: [Point<Pixels>; 3]| {
+            let mut arrow = PathBuilder::fill();
+            arrow.move_to(tri[0]);
+            arrow.line_to(tri[1]);
+            arrow.line_to(tri[2]);
+            arrow.close();
+            if let Ok(path) = arrow.build() {
+                window.paint_path(path, color);
+            }
+        };
+        if line.arrow_start {
+            paint_tri(arrow_triangle(start, -ux, -uy, half_len, half_w));
+        }
+        if line.arrow_end {
+            paint_tri(arrow_triangle(end, ux, uy, half_len, half_w));
+        }
+    }
+}
+
 fn paint_outline(
     stage: Bounds<Pixels>,
     shape: &CanvasShape,
@@ -843,7 +1452,17 @@ fn paint_outline(
     if draw_stroke {
         let mut stroke_path = PathBuilder::stroke(stroke_width);
         if shape.stroke_dashed {
-            stroke_path = stroke_path.dash_array(&[px(6.0), px(4.0)]);
+            let dash = if shape.dash_length > px(0.0) {
+                shape.dash_length
+            } else {
+                px(6.0)
+            };
+            let gap = if shape.dash_gap > px(0.0) {
+                shape.dash_gap
+            } else {
+                px(4.0)
+            };
+            stroke_path = stroke_path.dash_array(&[dash, gap]);
         }
         trace_outline(&mut stroke_path, stage, outline);
         if let Ok(path) = stroke_path.build() {
@@ -893,6 +1512,134 @@ fn cubic_bezier_args(
     (to, control_out, control_in)
 }
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn label_run(
+    label: &CanvasLabel,
+    len: usize,
+    color: Color,
+    weight: f32,
+    italic: bool,
+    strikethrough: bool,
+) -> TextRun {
+    let hsla = to_hsla(color);
+    TextRun {
+        len,
+        font: Font {
+            family: label.font_family.clone(),
+            weight: FontWeight(weight),
+            style: if italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            features: FontFeatures::default(),
+            fallbacks: None,
+        },
+        color: hsla,
+        background_color: None,
+        underline: None,
+        strikethrough: strikethrough.then_some(StrikethroughStyle {
+            thickness: px(1.0).max(label.font_size * 0.06),
+            color: Some(hsla),
+        }),
+    }
+}
+
+fn label_text_runs(label: &CanvasLabel) -> Vec<TextRun> {
+    let content = label.content.as_ref();
+    let len = content.len();
+    if len == 0 || label.spans.is_empty() {
+        return vec![label_run(
+            label,
+            len,
+            label.color,
+            label.weight,
+            label.italic,
+            label.strikethrough,
+        )];
+    }
+    let clamped: Vec<(usize, usize, &CanvasTextSpan)> = label
+        .spans
+        .iter()
+        .filter_map(|span| {
+            let start = floor_char_boundary(content, span.start);
+            let end = ceil_char_boundary(content, span.end).max(start);
+            (start < end).then_some((start, end, span))
+        })
+        .collect();
+    if clamped.is_empty() {
+        return vec![label_run(
+            label,
+            len,
+            label.color,
+            label.weight,
+            label.italic,
+            label.strikethrough,
+        )];
+    }
+    let mut cuts = Vec::with_capacity(clamped.len() * 2 + 2);
+    cuts.push(0);
+    cuts.push(len);
+    for (start, end, _) in &clamped {
+        cuts.push(*start);
+        cuts.push(*end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut runs = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        let mut color = label.color;
+        let mut weight = label.weight;
+        let mut italic = label.italic;
+        let mut strikethrough = label.strikethrough;
+        for (start, end, span) in &clamped {
+            if *start <= a && b <= *end {
+                if let Some(c) = span.color {
+                    color = c;
+                }
+                if let Some(w) = span.weight {
+                    weight = w;
+                }
+                if let Some(i) = span.italic {
+                    italic = i;
+                }
+                if let Some(s) = span.strikethrough {
+                    strikethrough = s;
+                }
+            }
+        }
+        runs.push(label_run(
+            label,
+            b - a,
+            color,
+            weight,
+            italic,
+            strikethrough,
+        ));
+    }
+    runs
+}
+
 fn paint_label(
     stage: Bounds<Pixels>,
     shape: &CanvasShape,
@@ -907,33 +1654,11 @@ fn paint_label(
     let pad_x = label.padding_x.max(px(0.0));
     let pad_y = label.padding_y.max(px(0.0));
     let wrap = (box_bounds.size.width - pad_x * 2.0).max(px(1.0));
-    let color = to_hsla(label.color);
-    let strikethrough = label.strikethrough.then_some(StrikethroughStyle {
-        thickness: px(1.0).max(label.font_size * 0.06),
-        color: Some(color),
-    });
-    let run = TextRun {
-        len: label.content.len(),
-        font: Font {
-            family: label.font_family.clone(),
-            weight: FontWeight(label.weight),
-            style: if label.italic {
-                FontStyle::Italic
-            } else {
-                FontStyle::Normal
-            },
-            features: FontFeatures::default(),
-            fallbacks: None,
-        },
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough,
-    };
+    let runs = label_text_runs(label);
     let Ok(lines) = window.text_system().shape_text(
         label.content.clone(),
         label.font_size,
-        &[run],
+        &runs,
         Some(wrap),
         None,
     ) else {
@@ -969,10 +1694,118 @@ mod tests {
             stroke: Color::TRANSPARENT,
             stroke_width: px(0.0),
             stroke_dashed: false,
+            dash_length: px(0.0),
+            dash_gap: px(0.0),
             image: None,
+            loading: None,
             label: None,
             outline: None,
+            strokes: Vec::new(),
+            line: None,
+            document: None,
+            todo: None,
+            scheduled_tasks: None,
+            copy_files: None,
+            ascii_artboard: None,
+            comic_grid: None,
+            shadow: false,
         }
+    }
+
+    #[test]
+    fn line_hit_test_matches_segment_and_arrowheads_and_skips_diagonal_aabb() {
+        let mut horiz = shape("horiz", 0.0, 10.0, 100.0, 0.0);
+        horiz.line = Some(CanvasLine {
+            start: point(px(0.0), px(10.0)),
+            end: point(px(100.0), px(10.0)),
+            color: Color::hex(0x111111),
+            width: px(2.0),
+            dashed: false,
+            dash_length: px(6.0),
+            dash_gap: px(6.0),
+            arrow_start: false,
+            arrow_end: false,
+            arrow_size_ratio: 6.0,
+        });
+        assert_eq!(
+            hit_test_shapes(50.0, 10.0, &[horiz.clone()]).as_deref(),
+            Some("horiz")
+        );
+        assert!(hit_test_shapes(50.0, 30.0, &[horiz]).is_none());
+
+        let mut diag_arrow = shape("arrow", 0.0, 0.0, 100.0, 100.0);
+        diag_arrow.line = Some(CanvasLine {
+            start: point(px(0.0), px(0.0)),
+            end: point(px(100.0), px(100.0)),
+            color: Color::hex(0x111111),
+            width: px(4.0),
+            dashed: false,
+            dash_length: px(6.0),
+            dash_gap: px(6.0),
+            arrow_start: false,
+            arrow_end: true,
+            arrow_size_ratio: 6.0,
+        });
+        // On diagonal shaft
+        assert_eq!(
+            hit_test_shapes(50.0, 50.0, &[diag_arrow.clone()]).as_deref(),
+            Some("arrow")
+        );
+        // Inside AABB (0, 90) far from diagonal -> miss
+        assert!(hit_test_shapes(0.0, 90.0, &[diag_arrow.clone()]).is_none());
+        // Slightly past the end tip inside the arrowhead tip (ux=uy=1/sqrt(2), half_len=12 -> tip ~ 108.48, 108.48)
+        assert_eq!(
+            hit_test_shapes(106.0, 106.0, &[diag_arrow]).as_deref(),
+            Some("arrow")
+        );
+    }
+
+    #[test]
+    fn stroke_hit_test_matches_ink_and_skips_empty_bbox_and_dash_gaps() {
+        let mut draw = shape("draw", 0.0, 0.0, 100.0, 100.0);
+        draw.strokes.push(CanvasStroke {
+            points: vec![point(px(0.0), px(0.0)), point(px(100.0), px(0.0))],
+            color: Color::hex(0x111111),
+            width: px(4.0),
+            dashed: false,
+            dash_length: px(6.0),
+            dash_gap: px(6.0),
+        });
+        // Directly on the stroke
+        assert_eq!(
+            hit_test_shapes(50.0, 2.0, &[draw.clone()]).as_deref(),
+            Some("draw")
+        );
+        // Inside bounding box (50, 50) but far from the stroke -> miss
+        assert!(hit_test_shapes(50.0, 50.0, &[draw]).is_none());
+
+        // Dashed stroke hits on dash [0..10] and misses in gap [15..25]
+        let mut dashed = shape("dashed", 0.0, 0.0, 100.0, 20.0);
+        dashed.strokes.push(CanvasStroke {
+            points: vec![point(px(0.0), px(0.0)), point(px(100.0), px(0.0))],
+            color: Color::hex(0x111111),
+            width: px(2.0),
+            dashed: true,
+            dash_length: px(10.0),
+            dash_gap: px(20.0),
+        });
+        assert_eq!(
+            hit_test_shapes(5.0, 0.0, &[dashed.clone()]).as_deref(),
+            Some("dashed")
+        );
+        assert!(hit_test_shapes(20.0, 0.0, &[dashed]).is_none());
+
+        // Single-point dot hit
+        let mut dot = shape("dot", 0.0, 0.0, 10.0, 10.0);
+        dot.strokes.push(CanvasStroke {
+            points: vec![point(px(5.0), px(5.0))],
+            color: Color::hex(0x111111),
+            width: px(4.0),
+            dashed: false,
+            dash_length: px(6.0),
+            dash_gap: px(6.0),
+        });
+        assert_eq!(hit_test_shapes(7.0, 5.0, &[dot]).as_deref(), Some("dot"));
     }
 
     #[test]
@@ -1032,5 +1865,57 @@ mod tests {
         assert_eq!(to, end);
         assert_eq!(first, control_out);
         assert_eq!(second, control_in);
+    }
+
+    #[test]
+    fn label_text_runs_split_spans_safely_and_tint_strikethrough() {
+        let base = Color::hex(0x111111);
+        let red = Color::hex(0xff0000);
+        let content = "hi สวัสดี!";
+        let thai_start = "hi ".len();
+        let thai_end = "hi สวัสดี".len();
+        let label = CanvasLabel {
+            content: content.into(),
+            font_family: "Google Sans".into(),
+            font_size: px(24.0),
+            line_height: px(30.0),
+            color: base,
+            padding_x: px(2.0),
+            padding_y: px(1.2),
+            weight: 500.0,
+            italic: false,
+            strikethrough: false,
+            align: CanvasTextAlign::Left,
+            spans: vec![
+                CanvasTextSpan {
+                    start: thai_start,
+                    end: thai_end,
+                    color: Some(red),
+                    weight: Some(700.0),
+                    italic: Some(true),
+                    strikethrough: Some(true),
+                },
+                CanvasTextSpan {
+                    start: thai_end,
+                    end: 999,
+                    color: None,
+                    weight: None,
+                    italic: None,
+                    strikethrough: None,
+                },
+            ],
+        };
+        let runs = label_text_runs(&label);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), content.len());
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].color, to_hsla(base));
+        assert_eq!(runs[1].color, to_hsla(red));
+        assert_eq!(runs[1].font.weight, FontWeight(700.0));
+        assert_eq!(runs[1].font.style, FontStyle::Italic);
+        assert_eq!(
+            runs[1].strikethrough.as_ref().and_then(|s| s.color),
+            Some(to_hsla(red))
+        );
+        assert_eq!(runs[2].color, to_hsla(base));
     }
 }

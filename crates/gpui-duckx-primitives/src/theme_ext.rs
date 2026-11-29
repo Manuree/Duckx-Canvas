@@ -221,12 +221,15 @@ impl AssetSource for FilesystemAssets {
 /// Default asset directory containing the bundled Google Sans UI font faces.
 pub const UI_FONT_DIR: &str = "assets/fonts/Google_Sans";
 
+/// Default asset directory containing the bundled monospace font faces (CaskaydiaMono Nerd Font Mono).
+pub const MONO_FONT_DIR: &str = "assets/fonts/CaskaydiaMono";
+
 struct UiFontsLoaded;
 
 impl Global for UiFontsLoaded {}
 
 fn collect_font_bytes(source: &dyn AssetSource, dir: &str) -> Result<Vec<Cow<'static, [u8]>>> {
-    let mut paths = source.list(dir)?;
+    let mut paths = source.list(dir).unwrap_or_default();
     paths.sort();
     paths.dedup();
     let mut fonts = Vec::new();
@@ -241,7 +244,8 @@ fn collect_font_bytes(source: &dyn AssetSource, dir: &str) -> Result<Vec<Cow<'st
     Ok(fonts)
 }
 
-/// Loads bundled UI font faces (`Google Sans`) into GPUI's text system once per `App`.
+/// Loads bundled UI (`Google Sans`) and monospace (`CaskaydiaMono Nerd Font Mono`) font faces
+/// into GPUI's text system once per `App`.
 ///
 /// Queries `cx.asset_source()` first and falls back to [`FilesystemAssets::discover()`]
 /// if no fonts are found in the app asset source. Returns the number of registered faces
@@ -255,6 +259,12 @@ pub fn load_ui_fonts(cx: &mut App) -> Result<usize> {
         let fs = FilesystemAssets::discover();
         fonts = collect_font_bytes(&fs, UI_FONT_DIR)?;
     }
+    let mut mono_fonts = collect_font_bytes(cx.asset_source().as_ref(), MONO_FONT_DIR)?;
+    if mono_fonts.is_empty() {
+        let fs = FilesystemAssets::discover();
+        mono_fonts = collect_font_bytes(&fs, MONO_FONT_DIR)?;
+    }
+    fonts.extend(mono_fonts);
     let count = fonts.len();
     if count > 0 {
         cx.text_system().add_fonts(fonts)?;
@@ -268,7 +278,7 @@ mod tests {
     use gpui::AssetSource;
     use gpui_duckx_theme::{Density, Theme};
 
-    use super::{FilesystemAssets, UI_FONT_DIR, UiTheme};
+    use super::{FilesystemAssets, MONO_FONT_DIR, UI_FONT_DIR, UiTheme};
 
     #[test]
     fn ui_theme_defaults_to_duckx_light_desktop() {
@@ -310,5 +320,29 @@ mod tests {
             .expect("load GoogleSans-Regular.ttf")
             .expect("GoogleSans-Regular.ttf present");
         assert!(!regular.is_empty());
+    }
+
+    #[test]
+    fn filesystem_assets_discovers_caskaydia_mono_font() {
+        let assets = FilesystemAssets::discover();
+        let listed = assets
+            .list(MONO_FONT_DIR)
+            .expect("list CaskaydiaMono assets");
+        let font_path = format!("{MONO_FONT_DIR}/CaskaydiaMonoNerdFontMono-Regular.ttf");
+        assert!(
+            listed.iter().any(|p| p.as_ref() == font_path),
+            "missing {font_path} in {listed:?}"
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|p| p.as_ref() == format!("{MONO_FONT_DIR}/OFL.txt")),
+            "missing OFL.txt in {listed:?}"
+        );
+        let bytes = assets
+            .load(&font_path)
+            .expect("load CaskaydiaMonoNerdFontMono-Regular.ttf")
+            .expect("CaskaydiaMonoNerdFontMono-Regular.ttf present");
+        assert!(!bytes.is_empty());
     }
 }

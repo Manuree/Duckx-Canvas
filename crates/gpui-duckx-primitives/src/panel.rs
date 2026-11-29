@@ -35,9 +35,12 @@ pub enum Axis {
 pub struct Frame {
     tier: FrameTier,
     surface: SurfaceKind,
+    surface_explicit: bool,
     elevation: Option<Elevation>,
+    elevation_explicit: bool,
     visible: bool,
     bordered: bool,
+    bordered_explicit: bool,
     axis: Axis,
     wrap: bool,
     overflow_hidden: bool,
@@ -72,9 +75,12 @@ impl Frame {
                 FrameTier::Large => SurfaceKind::Panel,
                 FrameTier::Medium | FrameTier::Small => SurfaceKind::Transparent,
             },
+            surface_explicit: false,
             elevation: None,
+            elevation_explicit: false,
             visible: true,
             bordered: matches!(tier, FrameTier::Large),
+            bordered_explicit: false,
             axis: Axis::Column,
             wrap: false,
             overflow_hidden: false,
@@ -117,6 +123,7 @@ impl Frame {
         Self::large()
             .surface(SurfaceKind::Floating)
             .elevation(Elevation::Floating)
+            .bordered(true)
     }
 
     /// Tool dock island preset: Large tier with Panel surface and Dock shadow.
@@ -124,6 +131,7 @@ impl Frame {
         Self::large()
             .surface(SurfaceKind::Panel)
             .elevation(Elevation::Dock)
+            .bordered(true)
     }
 
     /// Modal island preset: Large tier with Modal surface and Modal shadow.
@@ -131,21 +139,26 @@ impl Frame {
         Self::large()
             .surface(SurfaceKind::Modal)
             .elevation(Elevation::Modal)
+            .bordered(true)
     }
 
     pub fn surface(mut self, surface: SurfaceKind) -> Self {
         self.surface = surface;
+        self.surface_explicit = true;
         self
     }
 
     pub fn transparent(mut self) -> Self {
         self.surface = SurfaceKind::Transparent;
+        self.surface_explicit = true;
         self.bordered = false;
+        self.bordered_explicit = true;
         self
     }
 
     pub fn elevation(mut self, elevation: Elevation) -> Self {
         self.elevation = Some(elevation);
+        self.elevation_explicit = true;
         self
     }
 
@@ -157,6 +170,7 @@ impl Frame {
 
     pub fn bordered(mut self, bordered: bool) -> Self {
         self.bordered = bordered;
+        self.bordered_explicit = true;
         self
     }
 
@@ -170,6 +184,7 @@ impl Frame {
     pub fn border_color(mut self, color: Color) -> Self {
         self.border_color = Some(color);
         self.bordered = true;
+        self.bordered_explicit = true;
         self
     }
 
@@ -287,6 +302,86 @@ impl Frame {
             self.children.push(c.into_any_element());
         }
         self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn into_popover_frame(
+        mut self,
+        surface: Option<SurfaceKind>,
+        elevation: Option<Elevation>,
+        bordered: Option<bool>,
+        axis: Option<Axis>,
+        align_center: bool,
+        justify_between: bool,
+        width: Option<Pixels>,
+        height: Option<Pixels>,
+        min_width: Option<Pixels>,
+        max_width: Option<Pixels>,
+        theme: Theme,
+        density: Density,
+    ) -> Self {
+        if let Some(s) = surface {
+            self.surface = s;
+            self.surface_explicit = true;
+        } else if !self.surface_explicit {
+            self.surface = SurfaceKind::Floating;
+        }
+
+        if let Some(e) = elevation {
+            self.elevation = Some(e);
+            self.elevation_explicit = true;
+        } else if !self.elevation_explicit && self.surface != SurfaceKind::Transparent {
+            self.elevation = Some(Elevation::Floating);
+        }
+
+        if let Some(b) = bordered {
+            self.bordered = b;
+            self.bordered_explicit = true;
+        } else if !self.bordered_explicit {
+            self.bordered = self.surface != SurfaceKind::Transparent;
+        }
+
+        if let Some(a) = axis {
+            self.axis = a;
+        }
+        if align_center {
+            self.align_center = true;
+        }
+        if justify_between {
+            self.justify_between = true;
+        }
+        if let Some(w) = width {
+            self.width = Some(w);
+        }
+        if let Some(h) = height {
+            self.height = Some(h);
+        }
+        if let Some(mw) = min_width {
+            self.min_width = Some(mw);
+        }
+        if let Some(mw) = max_width {
+            self.max_width = Some(mw);
+        }
+        if self.theme.is_none() {
+            self.theme = Some(theme);
+        }
+        if self.density.is_none() {
+            self.density = Some(density);
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popover_debug_spec(
+        &self,
+    ) -> (FrameTier, SurfaceKind, Option<Elevation>, bool, Axis) {
+        (
+            self.tier,
+            self.surface,
+            self.elevation,
+            self.bordered,
+            self.axis,
+        )
     }
 }
 

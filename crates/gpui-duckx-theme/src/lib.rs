@@ -8,7 +8,7 @@
 //! - [`Density`] / [`ControlSizes`] — Desktop vs Touch control geometry
 //! - [`io`] — `duckx-theme` v2 JSON load/save with fallbacks
 //! - [`catalog`] — built-in vs user theme discovery, duplicate, rename, delete, save/reload
-//! - [`presets`] — bundled Duckx Light / Duckx Dark / Duckx Dark Deep / Catppuccin Mocha
+//! - [`presets`] — built-in themes from `assets/themes/*.json`, with an embedded fallback
 
 pub mod catalog;
 pub mod color;
@@ -31,7 +31,7 @@ pub use gradient::{
 pub use io::{
     LoadWarning, ThemeLoad, load_theme_file, parse_theme, save_theme_file, to_json_string,
 };
-pub use presets::{ACCENT_PALETTE, accent_palette, builtin_presets};
+pub use presets::{ACCENT_PALETTE, accent_palette, builtin_presets, builtin_themes_dir};
 pub use scale::{ControlSizes, Density, layout};
 pub use tokens::{
     Appearance, Elevation, NodeTokens, ShadowSpec, SocketColors, SocketStackTokens, TOKENS,

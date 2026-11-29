@@ -1,0 +1,426 @@
+//! Canvas clipboard (copy/cut/paste/duplicate), image clipboard, and Bento arrange.
+
+use super::*;
+
+/// Tabler icon for every Copy Image control. The object bar and the context menu
+/// both call [`Editor::copy_image_to_system_clipboard`], so they share this icon.
+pub(crate) const COPY_IMAGE_ICON: &str = "copy";
+
+impl Editor {
+    pub(super) fn prompt_image(
+        &mut self,
+        world: Vec2,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some("Place images".into()),
+                })
+            });
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.place_image_files(world, &paths, cx));
+        })
+        .detach();
+    }
+
+    pub(super) fn can_dispatch_canvas_clipboard(&self) -> bool {
+        self.inline_edit.target.is_none()
+            && self.doc_io.file_op.is_none()
+            && !self.chrome.settings_open
+            && !self.chrome.new_doc_modal_open
+            && !self.chrome.open_doc_modal_open
+            && self.copy_files.modal.is_none()
+            && !self.crop.is_open()
+            && self.session.active_modal().is_none()
+            && self.session.context().mode() != EditorMode::EditAscii
+    }
+
+    pub(super) fn resolve_paste_anchor(&mut self, token: &str, base_anchor: Vec2) -> Vec2 {
+        if let Some((prev_token, prev_base, count)) = &self.last_paste
+            && prev_token == token
+            && (prev_base.x - base_anchor.x).hypot(prev_base.y - base_anchor.y) <= 2.0
+        {
+            let next_count = count + 1;
+            let offset = next_count as f32 * 24.0;
+            self.last_paste = Some((token.to_string(), base_anchor, next_count));
+            Vec2::new(base_anchor.x + offset, base_anchor.y + offset)
+        } else {
+            self.last_paste = Some((token.to_string(), base_anchor, 0));
+            base_anchor
+        }
+    }
+
+    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_dispatch_canvas_clipboard() {
+            return false;
+        }
+        match self
+            .session
+            .copy_selection_to_host(&mut GpuiClipboardHost(&mut *cx))
+        {
+            Ok(true) => {
+                self.show_toast(SnackbarKind::Info, "Copied", cx);
+                true
+            }
+            Ok(false) => {
+                self.show_toast(SnackbarKind::Info, "Nothing to copy", cx);
+                false
+            }
+            Err(err) => {
+                log::warn!("Clipboard copy failed: {err}");
+                self.show_toast(SnackbarKind::Error, "Failed to copy to clipboard", cx);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn cut_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.can_dispatch_canvas_clipboard() {
+            return false;
+        }
+        match self
+            .session
+            .copy_selection_to_host(&mut GpuiClipboardHost(&mut *cx))
+        {
+            Ok(true) => {
+                self.bento.popover_open = false;
+                self.bento.session = None;
+                let selected: Vec<_> = self.session.selection().iter().collect();
+                let expanded = expand_frame_members(self.session.document(), &selected);
+                let _ = self.session.exec(DeleteObjectIds { ids: expanded });
+                self.show_toast(SnackbarKind::Info, "Cut", cx);
+                true
+            }
+            Ok(false) => {
+                self.show_toast(SnackbarKind::Info, "Nothing to cut", cx);
+                false
+            }
+            Err(err) => {
+                log::warn!("Clipboard cut failed: {err}");
+                self.show_toast(SnackbarKind::Error, "Failed to cut to clipboard", cx);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn paste_at(
+        &mut self,
+        anchor_world: Option<Vec2>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_dispatch_canvas_clipboard() {
+            return false;
+        }
+        let viewport = self.session.context().viewport();
+        let base_anchor = anchor_world.unwrap_or_else(|| {
+            self.last_cursor_screen
+                .map(|screen| viewport.screen_to_world(screen))
+                .unwrap_or_else(|| viewport.pan())
+        });
+
+        match clipboard::read_clipboard_action(cx) {
+            ClipboardPasteAction::Bundle { token, bundle } => {
+                let anchor_center = self.resolve_paste_anchor(&token, base_anchor);
+                let OpResult::Done(_) = self.session.exec(PasteObjects {
+                    bundle,
+                    anchor_center,
+                }) else {
+                    self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+                    return false;
+                };
+                self.bento.popover_open = false;
+                self.bento.session = None;
+                self.session.set_tool(ToolKind::Select);
+                self.sync_copy_files_after_document_mutation();
+                self.focus.focus(window, cx);
+                cx.notify();
+                true
+            }
+            ClipboardPasteAction::ExternalFiles(paths) => {
+                self.place_files_at(base_anchor, &paths, false, Some(window), cx)
+            }
+            ClipboardPasteAction::ExternalImage {
+                bytes,
+                width,
+                height,
+                hash_token,
+            } => {
+                let anchor = self.resolve_paste_anchor(&hash_token, base_anchor);
+                let (w, h) = fit_edge(width, height, IMAGE_MAX);
+                let translation = Vec2::new(anchor.x - w * 0.5, anchor.y - h * 0.5);
+                let name = format!("Image {}", self.session.document().object_count() + 1);
+                if self
+                    .session
+                    .exec(AddObject {
+                        name,
+                        object: NewObject::Image {
+                            width: w,
+                            height: h,
+                            bytes,
+                        },
+                        transform: Transform2D {
+                            translation,
+                            ..Transform2D::IDENTITY
+                        },
+                        parent: None,
+                    })
+                    .is_done()
+                {
+                    self.bento.popover_open = false;
+                    self.bento.session = None;
+                    self.session.set_tool(ToolKind::Select);
+                    self.focus.focus(window, cx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            ClipboardPasteAction::ExternalText { text, hash_token } => {
+                let anchor = self.resolve_paste_anchor(&hash_token, base_anchor);
+                let mut text_obj = Text::new(text);
+                self.styles.recent.apply_to_text(&mut text_obj);
+                let max_chars = text_obj
+                    .content
+                    .lines()
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(12);
+                let approx_w =
+                    (max_chars as f32 * text_obj.font_size * 0.56 + text_obj.padding * 2.0 + 16.0)
+                        .clamp(Text::DEFAULT_WIDTH, 480.0);
+                text_obj.width = approx_w;
+                text_obj.ensure_height_for_content();
+                let translation = Vec2::new(
+                    anchor.x - text_obj.width * 0.5,
+                    anchor.y - text_obj.height * 0.5,
+                );
+                let name = format!("Text {}", self.session.document().object_count() + 1);
+                if self
+                    .session
+                    .exec(AddObject {
+                        name,
+                        object: NewObject::Text(text_obj),
+                        transform: Transform2D {
+                            translation,
+                            ..Transform2D::IDENTITY
+                        },
+                        parent: None,
+                    })
+                    .is_done()
+                {
+                    self.bento.popover_open = false;
+                    self.bento.session = None;
+                    self.session.set_tool(ToolKind::Select);
+                    self.focus.focus(window, cx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            ClipboardPasteAction::Empty => {
+                self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn duplicate_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_dispatch_canvas_clipboard() {
+            return;
+        }
+        if self.session.exec(DuplicateObjects).is_done() {
+            self.bento.popover_open = false;
+            self.bento.session = None;
+            self.sync_copy_files_after_document_mutation();
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_image_to_system_clipboard(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        let Some(Payload::Image(img)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let Some(bytes) = self.session.document().asset_bytes(img.asset) else {
+            self.show_toast(SnackbarKind::Error, "Image data missing", cx);
+            return;
+        };
+        match clipboard::copy_image_bytes_to_system_clipboard(&bytes, cx) {
+            Ok(()) => self.show_toast(SnackbarKind::Info, "Copied image to clipboard", cx),
+            Err(err) => self.show_toast(SnackbarKind::Error, err, cx),
+        }
+    }
+
+    pub(crate) fn selected_image_ids_for_bento(&self) -> Vec<ObjectId> {
+        let mut entries: Vec<(ObjectId, f32, f32)> = self
+            .session
+            .selection()
+            .iter()
+            .filter_map(|id| {
+                let Payload::Image(_) = self.session.document().object_payload(id)? else {
+                    return None;
+                };
+                let aabb = self.session.document().world_aabb(id)?;
+                Some((id, aabb.min.y, aabb.min.x))
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        entries.into_iter().map(|(id, _, _)| id).collect()
+    }
+
+    pub(crate) fn open_bento_arrange_popover(&mut self, cx: &mut Context<Self>) {
+        if self.selected_image_ids_for_bento().len() < 2 {
+            self.show_toast(
+                SnackbarKind::Warning,
+                "Select at least 2 images to arrange",
+                cx,
+            );
+            return;
+        }
+        self.picker = None;
+        self.stroke_dash_open = None;
+        self.styles.presets_open = false;
+        self.styles.preset_context_menu = None;
+        self.cancel_rectangle_from_bounds();
+        self.bento.session = None;
+        self.bento.popover_open = true;
+        self.apply_bento_arrange(false, cx);
+    }
+
+    pub(crate) fn close_bento_arrange_popover(&mut self, cx: &mut Context<Self>) {
+        if self.bento.popover_open || self.bento.session.is_some() {
+            self.bento.popover_open = false;
+            self.bento.session = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn bento_gap(&self) -> f32 {
+        self.themes.bento_gap
+    }
+
+    pub(crate) fn bento_pattern(&self) -> BentoPattern {
+        self.bento.pattern
+    }
+
+    pub(crate) fn set_bento_gap(&mut self, gap: f32, cx: &mut Context<Self>) {
+        self.themes.bento_gap = gap.clamp(0.0, 512.0);
+        if self.bento.popover_open {
+            self.apply_bento_arrange(true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_bento_pattern(&mut self, pattern: BentoPattern, cx: &mut Context<Self>) {
+        if self.bento.pattern == pattern && !self.bento.popover_open {
+            return;
+        }
+        self.bento.pattern = pattern;
+        if self.bento.popover_open {
+            self.apply_bento_arrange(true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_bento_arrange(&mut self, coalesce: bool, cx: &mut Context<Self>) {
+        let image_ids = self.selected_image_ids_for_bento();
+        if image_ids.len() < 2 {
+            return;
+        }
+
+        let (origin, items) = if let Some(session) = &self.bento.session {
+            (session.origin, session.items.clone())
+        } else {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut items = Vec::with_capacity(image_ids.len());
+            for id in &image_ids {
+                let Some(object) = self.session.document().object(*id) else {
+                    continue;
+                };
+                let Some(Payload::Image(img)) = self.session.document().object_payload(*id) else {
+                    continue;
+                };
+                let Some(aabb) = self.session.document().world_aabb(*id) else {
+                    continue;
+                };
+                min_x = min_x.min(aabb.min.x);
+                min_y = min_y.min(aabb.min.y);
+                let scale = object.transform().scale;
+                let w = (img.width * scale.x).abs().max(1.0);
+                let h = (img.height * scale.y).abs().max(1.0);
+                items.push(BentoItem {
+                    id: *id,
+                    aspect: w / h,
+                    area: w * h,
+                });
+            }
+            if items.len() < 2 {
+                return;
+            }
+            let origin = Vec2::new(min_x, min_y);
+            self.bento.session = Some(BentoArrangeSession {
+                origin,
+                items: items.clone(),
+            });
+            (origin, items)
+        };
+
+        let placements =
+            compute_bento_layout_with(&items, self.themes.bento_gap, self.bento.pattern);
+        if placements.is_empty() {
+            return;
+        }
+
+        let mut updates = Vec::with_capacity(placements.len());
+        for placement in placements {
+            let Some(object) = self.session.document().object(placement.id) else {
+                continue;
+            };
+            let Some(Payload::Image(img)) = self.session.document().object_payload(placement.id)
+            else {
+                continue;
+            };
+            let target_origin =
+                Vec2::new(origin.x + placement.origin.x, origin.y + placement.origin.y);
+            let next_transform = bento_transform_for_box(
+                Vec2::new(img.width, img.height),
+                object.transform().scale,
+                target_origin,
+                placement.size,
+            );
+            updates.push((placement.id, next_transform));
+        }
+
+        if updates.is_empty() {
+            return;
+        }
+        let _ = self.session.exec(ApplyTransforms { updates, coalesce });
+        cx.notify();
+    }
+
+    pub(super) fn place_image_files(
+        &mut self,
+        world: Vec2,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.place_files_at(world, paths, false, None, cx);
+    }
+}

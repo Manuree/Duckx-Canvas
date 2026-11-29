@@ -1,15 +1,18 @@
 //! Dedicated stories for `gpui-duckx-primitives` input & feedback components:
 //! `ToggleButton`, `SegmentedControl`, `Switch`, `Slider`, `NumberInput`, `TextInput`,
-//! `ColorPicker`, `Tooltip`, `Badge`, `Snackbar`, `ProgressBar`, `Modal`.
+//! `Dropdown`, `Combobox`, `ColorPicker`, `Tooltip`, `Badge`, `Snackbar`, `ProgressBar`, `Modal`.
 
 use gpui::prelude::FluentBuilder;
-use gpui::{AnyElement, Context, ParentElement, SharedString, Styled, Window, div, px, size};
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px, size,
+};
 use gpui_duckx::{
-    Badge, Button, Checkbox, Color, ColorFill, ColorPicker, Column, Divider, Dropdown,
+    Badge, Button, Checkbox, Color, ColorFill, ColorPicker, Column, Combobox, Divider, Dropdown,
     DropdownItem, DropdownOption, FillPreview, Frame, FrameTier, GradientStop, InteractionState,
-    LinearGradient, Modal, ModalGeometry, NumberInput, ProgressBar, Row, SegmentedControl,
-    SegmentedOption, Slider, Snackbar, SnackbarKind, SurfaceKind, Switch, Text, TextInput,
-    ToggleButton, Tooltip, TooltipPlacement, VectorInput, VectorOrientation, to_hsla,
+    LinearGradient, Modal, ModalGeometry, NumberInput, ObjectBar, ObjectBarItem, Popover,
+    PopoverPlacement, ProgressBar, Row, SegmentedControl, SegmentedOption, Slider, Snackbar,
+    SnackbarKind, Submenu, SubmenuItem, SurfaceKind, Switch, Text, TextInput, ToggleButton,
+    Tooltip, TooltipPlacement, VectorInput, VectorOrientation, to_hsla,
 };
 
 use crate::state::{FloatingOverlayKind, StoryId, StoryState};
@@ -1502,6 +1505,178 @@ pub fn render_dropdown(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyEle
     ]
 }
 
+pub fn render_combobox(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
+    let theme = &app.state.theme;
+    let density = app.state.effective_density();
+    let dis = app.state.story_disabled;
+    let drv = app.state.story_driven;
+
+    let node_items = vec![
+        DropdownItem::group("Image Processing"),
+        DropdownItem::from(
+            DropdownOption::new("invert", "Invert")
+                .icon("contrast-2")
+                .description("Invert RGB channels"),
+        ),
+        DropdownItem::from(
+            DropdownOption::new("levels", "Levels")
+                .icon("adjustments")
+                .description("Black, white, and gamma"),
+        ),
+        DropdownItem::separator(),
+        DropdownItem::group("Math"),
+        DropdownItem::from(
+            DropdownOption::new("math", "Math")
+                .icon("cpu")
+                .description("Add, subtract, multiply, divide"),
+        ),
+        DropdownItem::from(
+            DropdownOption::new("sum", "Sum")
+                .icon("sum")
+                .description("Add a list of numbers")
+                .disabled(true),
+        ),
+    ];
+
+    let interactive = Row::new()
+        .wrap()
+        .gap_large()
+        .theme(theme.clone())
+        .child(
+            Column::new()
+                .gap_small()
+                .theme(theme.clone())
+                .child(
+                    Text::new("Field mode")
+                        .xs()
+                        .semibold()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Combobox::from_items(
+                        "combo-live",
+                        node_items.clone(),
+                        app.state.ctrl_combobox.clone(),
+                    )
+                    .placeholder("Search nodes…")
+                    .empty_text("No matching nodes")
+                    .width(px(240.0))
+                    .disabled(dis)
+                    .driven(drv)
+                    .on_select(bind(cx, |this, val, _, cx| {
+                        this.state.ctrl_combobox = Some(val);
+                        cx.notify();
+                    }))
+                    .theme(theme.clone())
+                    .density(density),
+                ),
+        )
+        .child(
+            Column::new()
+                .gap_small()
+                .theme(theme.clone())
+                .child(
+                    Text::new("Expanded panel")
+                        .xs()
+                        .semibold()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Combobox::from_items("combo-expanded", node_items, None)
+                        .placeholder("Search nodes…")
+                        .empty_text("No nodes accept this socket")
+                        .width(px(280.0))
+                        .max_menu_height(px(220.0))
+                        .expanded(true)
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+        );
+
+    let matrix = Row::new()
+        .wrap()
+        .gap_medium()
+        .theme(theme.clone())
+        .children(INPUT_STATES.into_iter().map(|state| {
+            let label = match state {
+                InteractionState::Idle => "Idle",
+                InteractionState::Hover => "Hover",
+                InteractionState::Active => "Active",
+                InteractionState::Disabled => "Disabled",
+                InteractionState::Driven => "Driven",
+                InteractionState::Danger => "Danger",
+            };
+            Column::new()
+                .gap_small()
+                .theme(theme.clone())
+                .child(
+                    Text::new(label)
+                        .xs()
+                        .semibold()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Combobox::new(
+                        format!("combo-state-{label}"),
+                        vec![
+                            DropdownOption::new("invert", "Invert").icon("contrast-2"),
+                            DropdownOption::new("levels", "Levels").icon("adjustments"),
+                        ],
+                        Some("invert".into()),
+                    )
+                    .width(px(180.0))
+                    .invalid(state == InteractionState::Danger)
+                    .force_state(Some(state))
+                    .theme(theme.clone())
+                    .density(density)
+                    .into_any_element(),
+                )
+                .into_any_element()
+        }))
+        .child(
+            Column::new()
+                .gap_small()
+                .theme(theme.clone())
+                .child(
+                    Text::new("Empty")
+                        .xs()
+                        .semibold()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Combobox::new("combo-empty", Vec::new(), None)
+                        .placeholder("Search nodes…")
+                        .empty_text("No nodes accept this socket")
+                        .width(px(220.0))
+                        .expanded(true)
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+        );
+
+    vec![
+        component_header_card(StoryId::Combobox, app, cx),
+        section_card_controls(
+            "Search field and expanded panel",
+            "Type to filter · Up/Down/Home/End · Enter selects · Esc closes the field popup",
+            theme,
+            density,
+            interactive,
+        ),
+        section_card_controls(
+            "State matrix",
+            "Idle · Hover · Active · Disabled · Driven · empty list",
+            theme,
+            density,
+            matrix,
+        ),
+    ]
+}
+
 pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
     let theme = &app.state.theme;
     let density = app.state.effective_density();
@@ -1914,20 +2089,61 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
         .theme(theme.clone())
         .children(
             [
-                ("showcase-cp-swatch-solid", false, false, None),
-                ("showcase-cp-swatch-fill", true, false, None),
-                ("showcase-cp-swatch-compact", false, true, None),
-                ("showcase-cp-swatch-label", false, false, Some("Fill")),
+                (
+                    "showcase-cp-swatch-solid",
+                    false,
+                    false,
+                    false,
+                    None,
+                    Some("Fill"),
+                ),
+                (
+                    "showcase-cp-swatch-outline",
+                    false,
+                    false,
+                    true,
+                    None,
+                    Some("Stroke"),
+                ),
+                ("showcase-cp-swatch-fill", true, false, false, None, None),
+                (
+                    "showcase-cp-swatch-compact",
+                    false,
+                    true,
+                    false,
+                    None,
+                    Some("Fill"),
+                ),
+                (
+                    "showcase-cp-swatch-outline-compact",
+                    false,
+                    true,
+                    true,
+                    None,
+                    Some("Stroke"),
+                ),
+                (
+                    "showcase-cp-swatch-label",
+                    false,
+                    false,
+                    false,
+                    Some("Fill"),
+                    None,
+                ),
                 (
                     "showcase-cp-swatch-grad-label",
                     true,
                     false,
+                    false,
                     Some("Gradient"),
+                    None,
                 ),
             ]
             .into_iter()
-            .map(|(key, is_fill, compact, label)| {
-                build_trigger_demo(key, is_fill, false, compact, label, app, cx)
+            .map(|(key, is_fill, compact, outline, label, tooltip)| {
+                build_trigger_demo(
+                    key, is_fill, false, compact, outline, label, tooltip, app, cx,
+                )
             }),
         )
         .child(
@@ -1945,14 +2161,23 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
 
     let hex_triggers = Row::new().wrap().gap_large().theme(theme.clone()).children(
         [
-            ("showcase-cp-hex-solid", false, false, None),
-            ("showcase-cp-hex-label", false, false, Some("Fill")),
-            ("showcase-cp-hex-fill", true, false, None),
-            ("showcase-cp-hex-compact", false, true, None),
+            ("showcase-cp-hex-solid", false, false, false, None, None),
+            (
+                "showcase-cp-hex-label",
+                false,
+                false,
+                false,
+                Some("Fill"),
+                None,
+            ),
+            ("showcase-cp-hex-fill", true, false, false, None, None),
+            ("showcase-cp-hex-compact", false, true, false, None, None),
         ]
         .into_iter()
-        .map(|(key, is_fill, compact, label)| {
-            build_trigger_demo(key, is_fill, true, compact, label, app, cx)
+        .map(|(key, is_fill, compact, outline, label, tooltip)| {
+            build_trigger_demo(
+                key, is_fill, true, compact, outline, label, tooltip, app, cx,
+            )
         }),
     );
 
@@ -1997,12 +2222,15 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_trigger_demo(
     key: &'static str,
     is_fill: bool,
     show_hex: bool,
     compact: bool,
+    outline: bool,
     label: Option<&'static str>,
+    tooltip: Option<&'static str>,
     app: &StoryApp,
     cx: &mut Context<StoryApp>,
 ) -> ColorPicker {
@@ -2038,8 +2266,14 @@ fn build_trigger_demo(
     if compact {
         picker = picker.compact();
     }
+    if outline {
+        picker = picker.outline(true);
+    }
     if let Some(lbl) = label {
         picker = picker.label(lbl);
+    }
+    if let Some(tip) = tooltip {
+        picker = picker.tooltip(tip);
     }
 
     picker
@@ -2067,6 +2301,710 @@ fn build_trigger_demo(
         }))
         .theme(theme.clone())
         .density(density)
+}
+
+pub fn render_popover(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
+    let theme = &app.state.theme;
+    let density = app.state.effective_density();
+    let dis = app.state.story_disabled;
+    let sizes = density.sizes();
+
+    let playground_placements = [
+        PopoverPlacement::TopLeft,
+        PopoverPlacement::TopCenter,
+        PopoverPlacement::TopRight,
+        PopoverPlacement::BottomLeft,
+        PopoverPlacement::BottomCenter,
+        PopoverPlacement::BottomRight,
+        PopoverPlacement::LeftCenter,
+        PopoverPlacement::RightCenter,
+    ];
+
+    let mut placement_pills = Row::new().wrap().gap_small().theme(theme.clone());
+    for pl in playground_placements {
+        let selected = app.state.ctrl_popover_placement == pl;
+        placement_pills = placement_pills.child(
+            Button::new(pl.label())
+                .id(SharedString::from(format!("pop-place-{}", pl.label())))
+                .compact()
+                .selected(selected)
+                .on_click(bind0(cx, move |this, _, cx| {
+                    this.state.ctrl_popover_placement = pl;
+                    this.state.ctrl_popover_open = true;
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density),
+        );
+    }
+
+    let tier_ix = match app.state.ctrl_popover_tier {
+        FrameTier::Small => 0,
+        FrameTier::Medium => 1,
+        FrameTier::Large => 2,
+    };
+    let tier_picker = SegmentedControl::new(
+        "pop-tier-seg",
+        vec![
+            SegmentedOption::new("Small Frame"),
+            SegmentedOption::new("Medium Frame"),
+            SegmentedOption::new("Large Frame"),
+        ],
+        tier_ix,
+    )
+    .on_select(bind(cx, |this, ix, _, cx| {
+        this.state.ctrl_popover_tier = match ix {
+            0 => FrameTier::Small,
+            2 => FrameTier::Large,
+            _ => FrameTier::Medium,
+        };
+        this.state.ctrl_popover_open = true;
+        cx.notify();
+    }))
+    .theme(theme.clone())
+    .density(density);
+
+    let trigger_btn = Button::new(if app.state.ctrl_popover_open {
+        "Close Popover"
+    } else {
+        "Open Popover"
+    })
+    .id("pop-playground-trigger")
+    .icon("anchor")
+    .selected(app.state.ctrl_popover_open)
+    .disabled(dis)
+    .on_click(bind0(cx, |this, _, cx| {
+        this.state.ctrl_popover_open = !this.state.ctrl_popover_open;
+        cx.notify();
+    }))
+    .theme(theme.clone())
+    .density(density);
+
+    let tier_label = match app.state.ctrl_popover_tier {
+        FrameTier::Small => "Small Frame",
+        FrameTier::Medium => "Medium Frame",
+        FrameTier::Large => "Large Frame",
+    };
+
+    let playground_body: AnyElement = match app.state.ctrl_popover_tier {
+        FrameTier::Large => Frame::medium()
+            .transparent()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new(format!(
+                    "{} · {}",
+                    app.state.ctrl_popover_placement.label(),
+                    tier_label
+                ))
+                .md()
+                .semibold()
+                .primary()
+                .nowrap()
+                .theme(theme.clone()),
+            )
+            .child(
+                Text::new("Large Popover wraps content in Frame::medium() -> Small controls.")
+                    .xs()
+                    .secondary()
+                    .theme(theme.clone()),
+            )
+            .into_any_element(),
+        FrameTier::Medium => Frame::small()
+            .transparent()
+            .row()
+            .align_center()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new(app.state.ctrl_popover_placement.label())
+                    .xs()
+                    .secondary()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .child(
+                Badge::new(tier_label)
+                    .filled(true)
+                    .theme(theme.clone())
+                    .density(density),
+            )
+            .into_any_element(),
+        FrameTier::Small => div()
+            .px(px(sizes.inset_x_compact))
+            .h(px(sizes.chip))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme.frame.gap(FrameTier::Small)))
+            .child(
+                Text::new(app.state.ctrl_popover_placement.label())
+                    .xs()
+                    .primary()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .child(
+                Text::new("Small")
+                    .xs()
+                    .mono()
+                    .muted()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .into_any_element(),
+    };
+
+    let playground_popover = Popover::new("story-pop-playground")
+        .trigger(trigger_btn)
+        .open(app.state.ctrl_popover_open && !dis)
+        .placement(app.state.ctrl_popover_placement)
+        .frame_tier(app.state.ctrl_popover_tier)
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.ctrl_popover_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density)
+        .child(playground_body);
+
+    let playground_stage = Column::new()
+        .fill()
+        .gap_large()
+        .theme(theme.clone())
+        .child(
+            Row::new()
+                .fill()
+                .wrap()
+                .justify_between()
+                .gap_large()
+                .theme(theme.clone())
+                .child(placement_pills)
+                .child(tier_picker),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(220.0))
+                .rounded(px(theme.frame.radius(FrameTier::Medium)))
+                .bg(to_hsla(theme.canvas.bg))
+                .border_1()
+                .border_color(to_hsla(theme.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(playground_popover),
+        );
+
+    // 2. Path Edit Mode ObjectBar Showcase (the exact pattern refactored from toolbar.rs)
+    let radius_val = app.state.ctrl_popover_radius;
+    let on_radius_change = bind(cx, |this, value: f32, _, cx| {
+        this.state.ctrl_popover_radius = value.max(0.0);
+        cx.notify();
+    });
+    let on_round_toggle = bind0(cx, |this, _, cx| {
+        this.state.ctrl_popover_toolbar_open = !this.state.ctrl_popover_toolbar_open;
+        cx.notify();
+    });
+    let on_round_close = bind0(cx, |this, _, cx| {
+        this.state.ctrl_popover_toolbar_open = false;
+        cx.notify();
+    });
+    let path_bar_preview = ObjectBar::empty()
+        .id("story-pop-path-bar")
+        .section([
+            ObjectBarItem::icon_button("story-pop-mode", "vector-bezier")
+                .selected(true)
+                .tooltip("Edit Mode"),
+        ])
+        .section_with(move |g| {
+            g.item(
+                ObjectBarItem::icon_button("story-pop-corner", "stroke-dynamic")
+                    .tooltip("Corner point"),
+            )
+            .item(
+                ObjectBarItem::icon_button("story-pop-curve", "stroke-curved")
+                    .tooltip("Curved point"),
+            )
+            .item(
+                ObjectBarItem::popover("story-pop-round-btn", "border-corner-rounded")
+                    .selected(app.state.ctrl_popover_toolbar_open)
+                    .disabled(dis)
+                    .tooltip("Round corner")
+                    .open(app.state.ctrl_popover_toolbar_open && !dis)
+                    .placement(PopoverPlacement::BottomLeft)
+                    .frame(Frame::medium().row().align_center())
+                    .on_click(on_round_toggle)
+                    .on_close(on_round_close)
+                    .content(move |theme, density| {
+                        Frame::small()
+                            .transparent()
+                            .row()
+                            .align_center()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(
+                                Text::new("Radius")
+                                    .xs()
+                                    .secondary()
+                                    .nowrap()
+                                    .theme(theme.clone()),
+                            )
+                            .child(
+                                NumberInput::new("story-pop-radius", radius_val, 0.0..=512.0)
+                                    .integer()
+                                    .compact()
+                                    .show_steppers(false)
+                                    .show_label(false)
+                                    .width(NumberInput::compact_digits_width(3, theme, density))
+                                    .on_change(on_radius_change)
+                                    .theme(theme.clone())
+                                    .density(density),
+                            )
+                            .into_any_element()
+                    }),
+            )
+        })
+        .section([ObjectBarItem::badge(format!("Radius {:.0}", radius_val)).mono()])
+        .theme(theme.clone())
+        .density(density);
+
+    let toolbar_stage = div()
+        .w_full()
+        .pt(px(12.0))
+        .pb(px(56.0))
+        .flex()
+        .justify_center()
+        .child(path_bar_preview);
+
+    // 3. Custom Frame & Content Presets
+    let custom_large_open = app.state.ctrl_popover_custom_open.as_deref() == Some("large") && !dis;
+    let custom_small_open = app.state.ctrl_popover_custom_open.as_deref() == Some("small") && !dis;
+    let custom_top_open = app.state.ctrl_popover_custom_open.as_deref() == Some("top") && !dis;
+
+    let custom_row = Row::new()
+        .wrap()
+        .gap_large()
+        .theme(theme.clone())
+        .child(
+            Popover::new("story-pop-custom-large")
+                .trigger(
+                    Button::new("Custom Floating Card (TopCenter)")
+                        .id("story-pop-custom-large-btn")
+                        .compact()
+                        .selected(custom_large_open)
+                        .disabled(dis)
+                        .on_click(bind0(cx, |this, _, cx| {
+                            this.state.ctrl_popover_custom_open = if this
+                                .state
+                                .ctrl_popover_custom_open
+                                .as_deref()
+                                == Some("large")
+                            {
+                                None
+                            } else {
+                                Some("large".into())
+                            };
+                            cx.notify();
+                        }))
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .open(custom_large_open)
+                .placement(PopoverPlacement::TopCenter)
+                .frame(Frame::floating().width(px(240.0)))
+                .on_close(bind0(cx, |this, _, cx| {
+                    this.state.ctrl_popover_custom_open = None;
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Frame::medium()
+                        .surface(SurfaceKind::Field)
+                        .bordered(true)
+                        .fill_width()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Text::new("Custom Frame::floating()")
+                                .sm()
+                                .semibold()
+                                .primary()
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            Text::new("Caller-supplied card layout anchored at TopCenter.")
+                                .xs()
+                                .secondary()
+                                .theme(theme.clone()),
+                        ),
+                )
+                .child(
+                    Frame::medium()
+                        .transparent()
+                        .row()
+                        .justify_between()
+                        .fill_width()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Badge::new("Large · 18px")
+                                .mono()
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(
+                            Button::new("Done")
+                                .id("story-pop-custom-done")
+                                .compact()
+                                .primary()
+                                .on_click(bind0(cx, |this, _, cx| {
+                                    this.state.ctrl_popover_custom_open = None;
+                                    cx.notify();
+                                }))
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                ),
+        )
+        .child(
+            Popover::new("story-pop-custom-small")
+                .trigger(
+                    Button::new("Small Frame (BottomCenter)")
+                        .id("story-pop-custom-small-btn")
+                        .compact()
+                        .selected(custom_small_open)
+                        .disabled(dis)
+                        .on_click(bind0(cx, |this, _, cx| {
+                            this.state.ctrl_popover_custom_open = if this
+                                .state
+                                .ctrl_popover_custom_open
+                                .as_deref()
+                                == Some("small")
+                            {
+                                None
+                            } else {
+                                Some("small".into())
+                            };
+                            cx.notify();
+                        }))
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .open(custom_small_open)
+                .placement(PopoverPlacement::BottomCenter)
+                .frame(Frame::small().row().align_center())
+                .on_close(bind0(cx, |this, _, cx| {
+                    this.state.ctrl_popover_custom_open = None;
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    div()
+                        .px(px(sizes.inset_x_compact))
+                        .h(px(sizes.chip))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Text::new("Compact Small Popover")
+                                .xs()
+                                .primary()
+                                .nowrap()
+                                .theme(theme.clone()),
+                        ),
+                ),
+        )
+        .child(
+            Popover::new("story-pop-custom-top")
+                .trigger(
+                    Button::new("TopLeft Anchor")
+                        .id("story-pop-custom-top-btn")
+                        .compact()
+                        .selected(custom_top_open)
+                        .disabled(dis)
+                        .on_click(bind0(cx, |this, _, cx| {
+                            this.state.ctrl_popover_custom_open =
+                                if this.state.ctrl_popover_custom_open.as_deref() == Some("top") {
+                                    None
+                                } else {
+                                    Some("top".into())
+                                };
+                            cx.notify();
+                        }))
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .open(custom_top_open)
+                .placement(PopoverPlacement::TopLeft)
+                .frame(Frame::medium().row().align_center())
+                .on_close(bind0(cx, |this, _, cx| {
+                    this.state.ctrl_popover_custom_open = None;
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Frame::small()
+                        .transparent()
+                        .row()
+                        .align_center()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Text::new("TopLeft")
+                                .xs()
+                                .primary()
+                                .nowrap()
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            Badge::new("auto-flip")
+                                .mono()
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                ),
+        );
+
+    vec![
+        component_header_card(StoryId::Popover, app, cx),
+        section_card(
+            "Placement & Frame Tier Playground",
+            "TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, BottomRight, LeftCenter, RightCenter × Small/Medium/Large",
+            theme,
+            density,
+            playground_stage,
+        ),
+        section_card(
+            "Path Edit Mode ObjectBar Showcase",
+            "Round Corner button in ObjectBar opening a BottomLeft Medium-Frame Radius popover",
+            theme,
+            density,
+            toolbar_stage,
+        ),
+        section_card_controls(
+            "Custom Frame & Content Presets",
+            "Caller-supplied Frame::floating(), Frame::small(), and custom placement triggers",
+            theme,
+            density,
+            custom_row,
+        ),
+    ]
+}
+
+pub fn render_submenu(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
+    let theme = &app.state.theme;
+    let density = app.state.effective_density();
+    let dis = app.state.story_disabled;
+
+    let shape_items = vec![
+        SubmenuItem::action("rect", "Rectangle")
+            .icon("square")
+            .shortcut("R"),
+        SubmenuItem::action("ellipse", "Ellipse")
+            .icon("circle")
+            .shortcut("E"),
+        SubmenuItem::action("polygon", "Polygon")
+            .icon("hexagon")
+            .shortcut("H"),
+    ];
+
+    let active_shape_icon = match app.state.submenu_selected_shape.as_ref() {
+        "rect" => "square",
+        "ellipse" => "circle",
+        "polygon" => "hexagon",
+        _ => "circle-square",
+    };
+
+    let shapes_trigger = Button::toolbar_icon("circle-square")
+        .id("story-sub-shapes-btn")
+        .frame_tier(FrameTier::Medium)
+        .selected(app.state.submenu_shapes_open)
+        .disabled(dis)
+        .on_click(bind0(cx, |this, _, cx| {
+            this.state.submenu_shapes_open = !this.state.submenu_shapes_open;
+            this.state.submenu_bookmarks_open = false;
+            this.state.submenu_empty_open = false;
+            this.state.submenu_variants_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let shapes_submenu = Submenu::new("story-sub-shapes", shape_items)
+        .trigger(shapes_trigger)
+        .open(app.state.submenu_shapes_open && !dis)
+        .active_id(Some(app.state.submenu_selected_shape.clone()))
+        .placement(PopoverPlacement::RightTop)
+        .on_select(bind(cx, |this, id: SharedString, _, cx| {
+            this.state.submenu_selected_shape = id.clone();
+            this.state.submenu_last_action = SharedString::from(format!("Shape: {id}"));
+            cx.notify();
+        }))
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.submenu_shapes_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let bookmark_items: Vec<SubmenuItem> = (1..=10)
+        .map(|ix| {
+            SubmenuItem::action(
+                SharedString::from(format!("bookmark-{ix}")),
+                SharedString::from(format!("Bookmark Section {ix}")),
+            )
+            .icon("bookmark")
+        })
+        .collect();
+
+    let bookmarks_trigger = Button::toolbar_icon("bookmark")
+        .id("story-sub-bookmarks-btn")
+        .frame_tier(FrameTier::Medium)
+        .selected(app.state.submenu_bookmarks_open)
+        .disabled(dis)
+        .on_click(bind0(cx, |this, _, cx| {
+            this.state.submenu_bookmarks_open = !this.state.submenu_bookmarks_open;
+            this.state.submenu_shapes_open = false;
+            this.state.submenu_empty_open = false;
+            this.state.submenu_variants_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let bookmarks_submenu = Submenu::new("story-sub-bookmarks", bookmark_items)
+        .trigger(bookmarks_trigger)
+        .open(app.state.submenu_bookmarks_open && !dis)
+        .placement(PopoverPlacement::RightTop)
+        .width(px(260.0))
+        .max_height(px(220.0))
+        .close_on_select(false)
+        .on_select(bind(cx, |this, id, _, cx| {
+            this.state.submenu_last_action = SharedString::from(format!("Jump: {id}"));
+            cx.notify();
+        }))
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.submenu_bookmarks_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let empty_trigger = Button::new("Empty State")
+        .id("story-sub-empty-btn")
+        .compact()
+        .icon("bookmark-off")
+        .selected(app.state.submenu_empty_open)
+        .disabled(dis)
+        .on_click(bind0(cx, |this, _, cx| {
+            this.state.submenu_empty_open = !this.state.submenu_empty_open;
+            this.state.submenu_shapes_open = false;
+            this.state.submenu_bookmarks_open = false;
+            this.state.submenu_variants_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let empty_submenu = Submenu::new("story-sub-empty", Vec::new())
+        .trigger(empty_trigger)
+        .open(app.state.submenu_empty_open && !dis)
+        .placement(PopoverPlacement::BottomLeft)
+        .empty_text("No bookmarks")
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.submenu_empty_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let variant_items = vec![
+        SubmenuItem::section("Utility Tools"),
+        SubmenuItem::action("frame", "Frame")
+            .icon("frame")
+            .description("Container artboard"),
+        SubmenuItem::action("todo", "Todo List")
+            .icon("list-check")
+            .description("Checklist card"),
+        SubmenuItem::separator(),
+        SubmenuItem::action("table", "Table (Disabled)")
+            .icon("table")
+            .disabled(true),
+        SubmenuItem::action("reset", "Clear Tools")
+            .icon("trash")
+            .shortcut("Del")
+            .danger(true),
+    ];
+
+    let variants_trigger = Button::new("Sections & States (Large)")
+        .id("story-sub-variants-btn")
+        .compact()
+        .icon("tools")
+        .selected(app.state.submenu_variants_open)
+        .disabled(dis)
+        .on_click(bind0(cx, |this, _, cx| {
+            this.state.submenu_variants_open = !this.state.submenu_variants_open;
+            this.state.submenu_shapes_open = false;
+            this.state.submenu_bookmarks_open = false;
+            this.state.submenu_empty_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let variants_submenu = Submenu::new("story-sub-variants", variant_items)
+        .trigger(variants_trigger)
+        .open(app.state.submenu_variants_open && !dis)
+        .placement(PopoverPlacement::BottomLeft)
+        .frame_tier(FrameTier::Large)
+        .compact()
+        .width(px(250.0))
+        .on_select(bind(cx, |this, id, _, cx| {
+            this.state.submenu_last_action = SharedString::from(format!("Action: {id}"));
+            cx.notify();
+        }))
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.submenu_variants_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let playground = Row::new()
+        .wrap()
+        .gap_large()
+        .theme(theme.clone())
+        .child(shapes_submenu)
+        .child(bookmarks_submenu)
+        .child(empty_submenu)
+        .child(variants_submenu)
+        .child(
+            Badge::new(format!("Selected: {}", app.state.submenu_selected_shape))
+                .icon(active_shape_icon)
+                .filled(true)
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            Badge::new(app.state.submenu_last_action.clone())
+                .mono()
+                .theme(theme.clone())
+                .density(density),
+        );
+
+    vec![
+        component_header_card(StoryId::Submenu, app, cx),
+        section_card_controls(
+            "Flyout Submenus (Shapes, Scrollable List, Empty State, Sections)",
+            "Click any trigger to open its anchored Submenu; click outside or press Escape to dismiss",
+            theme,
+            density,
+            playground,
+        ),
+    ]
 }
 
 pub fn render_tooltip(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
@@ -2383,6 +3321,13 @@ pub fn render_progress_bar(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
         .child(
             ProgressBar::new(0.60)
                 .show_percent(false)
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            ProgressBar::indeterminate(0.42)
+                .label("Saving document… (Indeterminate)")
+                .width(px(260.0))
                 .theme(theme.clone())
                 .density(density),
         );

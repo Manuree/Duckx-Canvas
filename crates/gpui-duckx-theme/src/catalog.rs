@@ -1,8 +1,8 @@
 //! Theme catalog & directory discovery (ROADMAP Phase 1.1).
 //!
-//! Separates built-in (read-only) presets from editable user theme JSON files
-//! stored in a user themes folder, with duplicate, rename, delete, import,
-//! save, and reload operations.
+//! Separates built-in (read-only) presets from editable user theme JSON files.
+//! Built-ins are every `assets/themes/*.json` file. User themes live in the
+//! user themes folder, with duplicate, rename, delete, import, save, and reload.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -12,13 +12,13 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::io::{LoadWarning, load_theme_file, parse_theme, save_theme_file};
-use crate::presets::BUILTIN_SOURCES;
+use crate::presets::{embedded_source, load_builtin_themes};
 use crate::tokens::{Appearance, Theme, ThemeSwatches};
 
 /// Origin of a [`ThemeEntry`] in a [`ThemeCatalog`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemeSource {
-    /// Embedded read-only preset (`assets/themes/*.json`).
+    /// Read-only preset loaded from `assets/themes/*.json` (embedded fallback).
     Builtin,
     /// User-editable JSON file inside the discovered user themes folder.
     User,
@@ -176,23 +176,28 @@ fn same_directory(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn load_builtin_entries() -> Vec<ThemeEntry> {
-    BUILTIN_SOURCES
-        .iter()
-        .map(|(stem, src)| {
-            let load = parse_theme(src)
-                .unwrap_or_else(|e| panic!("bundled theme `{stem}` failed to parse: {e}"));
-            ThemeEntry {
-                id: builtin_id(stem),
-                name: load.theme.name.clone(),
-                appearance: load.theme.appearance,
-                source: ThemeSource::Builtin,
-                path: None,
-                theme: load.theme,
-                warnings: load.warnings,
-            }
+fn load_builtin_entries() -> (Vec<ThemeEntry>, Vec<CatalogIssue>) {
+    let (loaded, issues) = load_builtin_themes();
+    let issues = issues
+        .into_iter()
+        .map(|issue| CatalogIssue {
+            path: issue.path,
+            reason: issue.reason,
         })
-        .collect()
+        .collect();
+    let entries = loaded
+        .into_iter()
+        .map(|item| ThemeEntry {
+            id: builtin_id(&item.stem),
+            name: item.theme.name.clone(),
+            appearance: item.theme.appearance,
+            source: ThemeSource::Builtin,
+            path: item.path,
+            theme: item.theme,
+            warnings: item.warnings,
+        })
+        .collect();
+    (entries, issues)
 }
 
 /// Manages built-in read-only presets alongside discovered user theme files.
@@ -207,7 +212,7 @@ impl ThemeCatalog {
     pub fn builtins_only() -> Self {
         Self {
             user_dir: None,
-            entries: load_builtin_entries(),
+            entries: load_builtin_entries().0,
         }
     }
 
@@ -307,8 +312,7 @@ impl ThemeCatalog {
     /// Re-scans built-in presets and `user_dir`, keeping built-ins first and
     /// sorting user themes case-insensitively by name.
     pub fn reload(&mut self) -> Vec<CatalogIssue> {
-        let mut entries = load_builtin_entries();
-        let mut issues = Vec::new();
+        let (mut entries, mut issues) = load_builtin_entries();
         let mut user_entries = Vec::new();
 
         if let Some(dir) = &self.user_dir
@@ -529,12 +533,15 @@ impl ThemeCatalog {
             .with_context(|| format!("unknown theme `{id}`"))?;
 
         if self.entries[idx].source.is_builtin() {
-            let stem = id.strip_prefix("builtin:").unwrap_or(id);
-            let (_, src) = BUILTIN_SOURCES
-                .iter()
-                .find(|(s, _)| *s == stem)
-                .with_context(|| format!("built-in preset `{id}` not found"))?;
-            let load = parse_theme(src)?;
+            let stem = id.strip_prefix("builtin:").unwrap_or(id).to_string();
+            let path = self.entries[idx].path.clone();
+            let load = if let Some(path) = path.as_ref() {
+                load_theme_file(path)?
+            } else {
+                let src = embedded_source(&stem)
+                    .with_context(|| format!("built-in preset `{id}` not found"))?;
+                parse_theme(src)?
+            };
             let entry = &mut self.entries[idx];
             entry.name = load.theme.name.clone();
             entry.appearance = load.theme.appearance;
@@ -714,7 +721,8 @@ mod tests {
         let (catalog, issues) = ThemeCatalog::discover_with_issues(dir.path());
         assert_eq!(issues.len(), 1);
         assert!(issues[0].path.ends_with("broken.json"));
-        assert_eq!(catalog.builtins().count(), BUILTIN_SOURCES.len());
+        assert!(catalog.builtins().count() >= crate::presets::BUILTIN_SOURCES.len());
+        assert!(catalog.get("builtin:duckx-light").unwrap().path.is_some());
         assert_eq!(catalog.user_themes().count(), 1);
         let user = catalog.user_themes().next().unwrap();
         assert_eq!(user.id, "user:alpha");

@@ -28,6 +28,7 @@ pub struct ThemeHost {
     pub settings_tab: SettingsTab,
     pub show_grid: bool,
     pub snap_to_grid: bool,
+    pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
 }
@@ -50,6 +51,7 @@ impl ThemeHost {
             settings_tab: SettingsTab::Appearance,
             show_grid: true,
             snap_to_grid: true,
+            topbar_recent_enabled: config.topbar_recent_enabled,
             panel_opacity: 0.85,
             bento_gap: gpui_duckx::chrome_layout::CANVAS_BENTO_GAP,
         };
@@ -64,12 +66,18 @@ impl ThemeHost {
             active_tab: self.settings_tab,
             show_grid: self.show_grid,
             snap_to_grid: self.snap_to_grid,
+            topbar_recent_enabled: self.topbar_recent_enabled,
             panel_opacity: self.panel_opacity,
             bento_gap: self.bento_gap,
             ollama_url: "http://127.0.0.1:11434".into(),
             accent_picker_open: false,
             theme_editor: self.editor_props(),
         }
+    }
+
+    pub fn set_topbar_recent_enabled(&mut self, enabled: bool) {
+        self.topbar_recent_enabled = enabled;
+        self.remember();
     }
 
     pub fn handle(&mut self, event: ThemeEditorEvent) -> ThemeEffect {
@@ -258,6 +266,7 @@ impl ThemeHost {
     fn remember(&self) {
         let config = AppConfig {
             active_theme_id: self.active_theme_id.clone(),
+            topbar_recent_enabled: self.topbar_recent_enabled,
         };
         if let Err(err) = config.save(AppConfig::default_path()) {
             log::warn!("could not remember the active theme: {err:#}");

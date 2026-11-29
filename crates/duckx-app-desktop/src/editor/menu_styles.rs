@@ -1,0 +1,1002 @@
+//! Context menu, style presets/copy/paste, bookmarks, and toast notifications.
+
+use super::*;
+
+use duckx_core::TextMeasurer;
+
+impl Editor {
+    /// Right-click keeps a selection that already holds the hit object, so a group stays a group.
+    pub(super) fn open_menu(
+        &mut self,
+        pointer: CanvasPointer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.polygon_pending.is_some() {
+            self.apply_polygon_pending();
+        }
+        if self.session.active_modal().is_some() {
+            self.menu = None;
+            cx.notify();
+            return;
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        let hit = pointer
+            .hit
+            .as_deref()
+            .and_then(parse_object_key)
+            .filter(|id| self.session.document().object(*id).is_some());
+        self.picker = None;
+        self.stroke_dash_open = None;
+        self.styles.presets_open = false;
+        self.styles.preset_context_menu = None;
+        self.bento.popover_open = false;
+        self.bento.session = None;
+        self.cancel_rectangle_from_bounds();
+        self.scheduled.view_menu = None;
+        self.scheduled.color_picker = None;
+        if let Some(id) = hit
+            && !self.session.selection().contains(id)
+        {
+            self.session.select_only(id);
+        }
+        self.menu = Some(OpenMenu {
+            target: hit,
+            at: pointer.position,
+            submenu: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fallback_path_fill(&self) -> Rgba {
+        core_rgba(self.themes.theme.accent)
+    }
+
+    pub(crate) fn show_toast(
+        &mut self,
+        kind: SnackbarKind,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.toast_seq = self.chrome.toast_seq.wrapping_add(1);
+        let id = self.chrome.toast_seq;
+        self.chrome.toast = Some(EditorToast {
+            id,
+            kind,
+            message: message.into(),
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .chrome
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.id == id)
+                {
+                    this.chrome.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Selected ids when every selected object matches `pred`.
+    ///
+    /// `None` when the selection is empty or mixes in another payload kind.
+    pub(crate) fn uniform_selected_ids(
+        &self,
+        pred: impl Fn(&Payload) -> bool,
+    ) -> Option<Vec<ObjectId>> {
+        let mut ids = Vec::new();
+        for id in self.session.selection().iter() {
+            let Some(payload) = self.session.document().object_payload(id) else {
+                return None;
+            };
+            if !pred(&payload) {
+                return None;
+            }
+            ids.push(id);
+        }
+        if ids.is_empty() { None } else { Some(ids) }
+    }
+
+    /// True when the selection holds at least one object and all share a payload kind.
+    pub(crate) fn selection_is_one_kind(&self) -> bool {
+        let mut kind = None;
+        for id in self.session.selection().iter() {
+            let Some(payload) = self.session.document().object_payload(id) else {
+                return false;
+            };
+            let next = std::mem::discriminant(&payload);
+            if let Some(prev) = kind {
+                if prev != next {
+                    return false;
+                }
+            } else {
+                kind = Some(next);
+            }
+        }
+        kind.is_some()
+    }
+
+    /// Writes a same-kind style batch as one undo step.
+    pub(crate) fn commit_style_updates(
+        &mut self,
+        updates: Vec<(ObjectId, Payload)>,
+        coalesce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_style_updates_with(updates, Vec::new(), coalesce, cx);
+    }
+
+    pub(crate) fn commit_style_updates_with(
+        &mut self,
+        updates: Vec<(ObjectId, Payload)>,
+        transforms: Vec<(ObjectId, Transform2D)>,
+        coalesce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() && transforms.is_empty() {
+            return;
+        }
+        if self
+            .session
+            .exec(ApplyPayloads {
+                updates,
+                transforms,
+                coalesce,
+            })
+            .is_done()
+        {
+            if let Some(active) = self.session.selection().active() {
+                self.checkpoint_recent_style(active);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn checkpoint_recent_style(&mut self, id: ObjectId) {
+        let Some(payload) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let before = self.styles.recent.clone();
+        self.styles
+            .recent
+            .capture_from_payload(&payload, self.fallback_path_fill());
+        if self.styles.recent != before {
+            style_store::save_recent_styles(&self.styles.recent);
+        }
+    }
+
+    pub(crate) fn save_style_preset_from_selected(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let preset_payload = if let Some(id) = self.session.selection().active()
+            && let Some(payload) = self.session.document().object_payload(id)
+        {
+            let Some(preset_payload) =
+                capture_preset_from_payload(&payload, self.fallback_path_fill())
+            else {
+                self.show_toast(
+                    SnackbarKind::Warning,
+                    "This object type does not support style presets",
+                    cx,
+                );
+                return None;
+            };
+            preset_payload
+        } else if self.session.context().tool() == ToolKind::Draw {
+            StylePresetPayload::DrawLine(self.styles.recent.draw_line.clone())
+        } else {
+            self.show_toast(
+                SnackbarKind::Warning,
+                "Select an object to save its style",
+                cx,
+            );
+            return None;
+        };
+        let new_id = self.styles.presets.add(preset_payload);
+        style_store::save_style_presets(&self.styles.presets);
+        self.show_toast(SnackbarKind::Info, "Style saved to palette", cx);
+        Some(new_id)
+    }
+
+    pub(crate) fn apply_style_preset_to_selected(
+        &mut self,
+        preset_id: &str,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(preset) = self.styles.presets.find(preset_id).cloned() else {
+            return 0;
+        };
+        let mut updates = Vec::new();
+        for id in self.session.selection().iter() {
+            let Some(mut payload) = self.session.document().object_payload(id) else {
+                continue;
+            };
+            if apply_preset_to_payload(&mut payload, &preset.payload) {
+                updates.push((id, payload));
+            }
+        }
+        if updates.is_empty() && self.session.context().tool() == ToolKind::Draw {
+            let applied = match &preset.payload {
+                StylePresetPayload::DrawLine(d) => {
+                    self.styles.recent.draw_line = d.clone();
+                    true
+                }
+                StylePresetPayload::Arrow(a) => {
+                    self.styles.recent.draw_line = RecentDrawLineStyle {
+                        stroke: a.stroke,
+                        stroke_width: a.stroke_width,
+                        stroke_dashed: a.stroke_dashed,
+                        stroke_dash_length: a.stroke_dash_length,
+                        stroke_dash_gap: a.stroke_dash_gap,
+                    };
+                    true
+                }
+                _ => false,
+            };
+            if applied {
+                style_store::save_recent_styles(&self.styles.recent);
+                cx.notify();
+                return 1;
+            }
+            return 0;
+        }
+        let OpResult::Done(count) = self.session.exec(ApplyPayloads {
+            updates,
+            transforms: Vec::new(),
+            coalesce: false,
+        }) else {
+            return 0;
+        };
+        if count > 0 {
+            if let Some(active) = self.session.selection().active() {
+                self.checkpoint_recent_style(active);
+            }
+            cx.notify();
+        }
+        count
+    }
+
+    pub(crate) fn delete_style_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        if self.styles.presets.remove(preset_id) {
+            style_store::save_style_presets(&self.styles.presets);
+        }
+        self.styles.preset_context_menu = None;
+        cx.notify();
+    }
+
+    pub(crate) fn copy_style_from_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.session.selection().active() else {
+            self.show_toast(SnackbarKind::Info, "Nothing to copy", cx);
+            return false;
+        };
+        let Some(payload) = self.session.document().object_payload(id) else {
+            self.show_toast(SnackbarKind::Info, "Nothing to copy", cx);
+            return false;
+        };
+        let Some(clipboard) = copy_style_from(&payload, self.fallback_path_fill()) else {
+            self.show_toast(SnackbarKind::Info, "Nothing to copy", cx);
+            return false;
+        };
+        clipboard::write_style_clipboard(clipboard.clone(), cx);
+        self.styles.clipboard = Some(clipboard);
+        self.show_toast(SnackbarKind::Info, "Style copied", cx);
+        true
+    }
+
+    pub(crate) fn paste_style_to_selected(&mut self, cx: &mut Context<Self>) -> usize {
+        let Some(clipboard) = self
+            .styles
+            .clipboard
+            .clone()
+            .or_else(|| clipboard::read_style_clipboard(cx))
+        else {
+            self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+            return 0;
+        };
+        self.styles.clipboard = Some(clipboard.clone());
+        let source = clipboard.source();
+        let mut updates = Vec::new();
+        for id in self.session.selection().iter() {
+            let Some(mut payload) = self.session.document().object_payload(id) else {
+                continue;
+            };
+            if apply_style_from_payload(&mut payload, source) {
+                updates.push((id, payload));
+            }
+        }
+        let OpResult::Done(count) = self.session.exec(ApplyPayloads {
+            updates,
+            transforms: Vec::new(),
+            coalesce: false,
+        }) else {
+            self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+            return 0;
+        };
+        if count > 0 {
+            if let Some(active) = self.session.selection().active() {
+                self.checkpoint_recent_style(active);
+            }
+            self.show_toast(
+                SnackbarKind::Info,
+                format!("Style pasted to {count} object(s)"),
+                cx,
+            );
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+        }
+        count
+    }
+
+    pub(super) fn select_objects_sharing_style_with(&mut self, target: ObjectId) {
+        let mut ids =
+            objects_sharing_style(self.session.document(), target, self.fallback_path_fill());
+        ids.push(target);
+        self.session.select_set(ids);
+    }
+
+    pub(super) fn focus_object_in_viewport(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(aabb) = self.session.document().world_aabb(id) {
+            let center = Vec2::new(
+                (aabb.min.x + aabb.max.x) * 0.5,
+                (aabb.min.y + aabb.max.y) * 0.5,
+            );
+            self.session.context_mut().viewport_mut().set_pan(center);
+        }
+        self.session.select_only(id);
+        self.set_tool("select", window, cx);
+    }
+
+    pub(super) fn next_bookmark_label(&self) -> String {
+        let existing: Vec<String> = self
+            .session
+            .document()
+            .iter_objects()
+            .filter_map(|(_, object)| {
+                let Payload::Bookmark(bm) = self.session.document().payload(object.payload())?
+                else {
+                    return None;
+                };
+                Some(bm.label.to_string())
+            })
+            .collect();
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("Bookmark {n}");
+            if !existing.iter().any(|label| label == &candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub(super) fn add_bookmark_at(
+        &mut self,
+        world: Vec2,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = self.next_bookmark_label();
+        let mut bookmark = Bookmark::new(
+            label.clone(),
+            core_rgba(self.themes.theme.accent),
+            Bookmark::DEFAULT_TEXT_COLOR,
+        );
+        bookmark.measure_and_apply_width(&mut GpuiTextMeasurer(window));
+        let OpResult::Done(id) = self.session.exec(AddObject {
+            name: label,
+            object: NewObject::Bookmark(bookmark),
+            transform: Transform2D {
+                translation: world,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            return;
+        };
+        self.session.select_only(id);
+        cx.notify();
+    }
+
+    pub(super) fn bookmark_entries(&self) -> Vec<BookmarkEntry> {
+        self.session
+            .document()
+            .iter_objects()
+            .filter_map(|(id, object)| {
+                let Payload::Bookmark(bm) = self.session.document().payload(object.payload())?
+                else {
+                    return None;
+                };
+                let label = bm.label.trim();
+                let label = if label.is_empty() {
+                    let name = object.name().trim();
+                    if name.is_empty() { "Bookmark" } else { name }
+                } else {
+                    label
+                };
+                Some(BookmarkEntry::new(object_key(id), label))
+            })
+            .collect()
+    }
+
+    pub(super) fn jump_to_bookmark(
+        &mut self,
+        id_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = parse_object_key(id_key) else {
+            return;
+        };
+        self.focus_object_in_viewport(id, window, cx);
+    }
+
+    pub(super) fn exec_menu_op(
+        &mut self,
+        op: impl OneShot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        let _ = self.session.exec(op);
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// Shrinks a text box to its shaped hard lines. One undo step.
+    fn fit_text_bounds(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Payload::Text(mut text)) = self.session.document().object_payload(id) else {
+            cx.notify();
+            return;
+        };
+        let sample = if text.content.is_empty() {
+            "Text".to_string()
+        } else {
+            text.content.to_string()
+        };
+        let runs = if text.content.is_empty() {
+            Vec::new()
+        } else {
+            text.resolved_runs()
+        };
+        let measured = GpuiTextMeasurer(window).measure_text_max_line_width(
+            text.font_size,
+            text.font_family.as_deref(),
+            text.weight,
+            text.italic,
+            &sample,
+            &runs,
+        );
+        let before_width = text.width;
+        let before_height = text.height;
+        text.fit_bounds(measured);
+        if (text.width - before_width).abs() < 0.01 && (text.height - before_height).abs() < 0.01 {
+            cx.notify();
+            return;
+        }
+        let _ = self.session.exec(ApplyPayloads {
+            updates: vec![(id, Payload::Text(text))],
+            transforms: Vec::new(),
+            coalesce: false,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn on_menu_select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(match_key) = id.strip_prefix("same_style_focus:") {
+            self.menu = None;
+            if let Some(match_id) = parse_object_key(match_key) {
+                self.focus_object_in_viewport(match_id, window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        let movement = match id {
+            "copy" => {
+                self.menu = None;
+                self.copy_selection(cx);
+                return;
+            }
+            "cut" => {
+                self.menu = None;
+                self.cut_selection(window, cx);
+                return;
+            }
+            "paste" => {
+                let anchor_world = self.menu.take().map(|menu| {
+                    self.session
+                        .context()
+                        .viewport()
+                        .screen_to_world(Vec2::new(menu.at.x.as_f32(), menu.at.y.as_f32()))
+                });
+                self.paste_at(anchor_world, window, cx);
+                return;
+            }
+            "duplicate" => return self.exec_menu_op(DuplicateObjects, window, cx),
+            "bento_grid" => {
+                self.menu = None;
+                self.open_bento_arrange_popover(cx);
+                return;
+            }
+            "copy_image" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.copy_image_to_system_clipboard(target, cx);
+                }
+                cx.notify();
+                return;
+            }
+            "save_image" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.save_image_object(target, window, cx);
+                }
+                return;
+            }
+            "extract_text" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.start_text_extraction(target, window, cx);
+                }
+                return;
+            }
+            "crop_image" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.begin_crop(target, window, cx);
+                }
+                return;
+            }
+            "rectangle_from_bounds" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.start_rectangle_from_bounds(target, cx);
+                }
+                return;
+            }
+            "flip_horizontal" => {
+                let multi = self.session.selection().len() > 1;
+                let target = self.menu.take().and_then(|menu| menu.target);
+                if multi {
+                    self.flip_selected_images_horizontal(window, cx);
+                } else if let Some(target) = target {
+                    self.flip_image_horizontal(target, window, cx);
+                }
+                return;
+            }
+            "flip_vertical" => {
+                let multi = self.session.selection().len() > 1;
+                let target = self.menu.take().and_then(|menu| menu.target);
+                if multi {
+                    self.flip_selected_images_vertical(window, cx);
+                } else if let Some(target) = target {
+                    self.flip_image_vertical(target, window, cx);
+                }
+                return;
+            }
+            "copy_style" => {
+                self.menu = None;
+                self.copy_style_from_selected(cx);
+                return;
+            }
+            "paste_style" => {
+                self.menu = None;
+                self.paste_style_to_selected(cx);
+                return;
+            }
+            "same_style_all" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.select_objects_sharing_style_with(target);
+                }
+                cx.notify();
+                return;
+            }
+            "bounding_fit" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.fit_text_bounds(target, window, cx);
+                }
+                return;
+            }
+            "delete" => {
+                self.menu = None;
+                return self.delete_selection(window, cx);
+            }
+            "copy_files_open" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.open_copy_files_modal(target, window, cx);
+                }
+                return;
+            }
+            "copy_files_start" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.start_copy_files_widget_copy(target, window, cx);
+                }
+                return;
+            }
+            "copy_data" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    if let Some(Payload::TodoList(todo)) =
+                        self.session.document().object_payload(target)
+                    {
+                        let seeds = todo.export_seeds();
+                        clipboard::write_todo_data_clipboard(seeds.clone(), cx);
+                        self.data_clipboard = Some(seeds);
+                        self.show_toast(SnackbarKind::Info, "Data copied", cx);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            "paste_data" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    let seeds = self
+                        .data_clipboard
+                        .clone()
+                        .or_else(|| clipboard::read_todo_data_clipboard(cx));
+                    let count = if let Some(seeds) = seeds
+                        && let Some(Payload::TodoList(mut todo)) =
+                            self.session.document().object_payload(target)
+                    {
+                        let count = todo.append_seeds(&seeds);
+                        if count > 0 {
+                            let _ = self.session.exec(SetTodoList {
+                                id: target,
+                                todo_list: todo,
+                                coalesce: false,
+                            });
+                        }
+                        count
+                    } else {
+                        0
+                    };
+                    if count > 0 {
+                        self.show_toast(SnackbarKind::Info, format!("Pasted {count} task(s)"), cx);
+                    } else {
+                        self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            "bring_to_front" => StackMove::Front,
+            "bring_forward" => StackMove::Forward,
+            "send_backward" => StackMove::Backward,
+            "send_to_back" => StackMove::Back,
+            _ => return,
+        };
+        self.exec_menu_op(ReorderSelection { movement }, window, cx);
+    }
+
+    pub(super) fn menu_items(&self, menu: &OpenMenu, cx: &gpui::App) -> Vec<ContextMenuItem> {
+        let can_paste = clipboard::can_paste_from_clipboard(cx);
+        let Some(target) = menu.target else {
+            return vec![
+                ContextMenuItem::action("paste", "Paste")
+                    .with_icon("clipboard")
+                    .with_shortcut("Ctrl+V")
+                    .disabled(!can_paste),
+            ];
+        };
+
+        let document = self.session.document();
+        let context = self.session.context();
+        let can_raise = ReorderSelection {
+            movement: StackMove::Front,
+        }
+        .poll(document, context);
+        let can_lower = ReorderSelection {
+            movement: StackMove::Back,
+        }
+        .poll(document, context);
+
+        let fallback = self.fallback_path_fill();
+        let payload = document.object_payload(target);
+        let active_has_style = payload
+            .as_ref()
+            .and_then(|p| style_signature(p, fallback))
+            .is_some();
+        let can_paste_style = (self.styles.clipboard.is_some()
+            || clipboard::read_style_clipboard(cx).is_some())
+            && active_has_style;
+        let multi = self.session.selection().len() > 1;
+        let is_single_image = !multi && matches!(payload, Some(Payload::Image(_)));
+        let image_count = self.selected_image_ids_for_bento().len();
+        let bento_image_count = image_count;
+
+        let mut items = Vec::new();
+        if !multi && let Some(Payload::CopyFiles(cf)) = &payload {
+            items.push(
+                ContextMenuItem::action("copy_files_open", "Open Copy Files…")
+                    .with_icon("arrows-maximize"),
+            );
+            items.push(
+                ContextMenuItem::action("copy_files_start", "Start Copy")
+                    .with_icon("player-play")
+                    .disabled(cf.from_path.is_empty() || cf.to_path.is_empty()),
+            );
+            items.push(ContextMenuItem::Separator);
+        }
+        items.extend([
+            ContextMenuItem::action("z_order", "Z-Order")
+                .with_icon("layers-subtract")
+                .with_submenu(vec![
+                    ContextMenuItem::action("bring_to_front", "Bring to Front")
+                        .with_icon("arrow-up-right")
+                        .disabled(!can_raise),
+                    ContextMenuItem::action("bring_forward", "Bring Forward")
+                        .with_icon("chevron-up")
+                        .disabled(!can_raise),
+                    ContextMenuItem::action("send_backward", "Send Backward")
+                        .with_icon("chevron-down")
+                        .disabled(!can_lower),
+                    ContextMenuItem::action("send_to_back", "Send to Back")
+                        .with_icon("arrow-back-up")
+                        .disabled(!can_lower),
+                ]),
+            ContextMenuItem::Separator,
+            ContextMenuItem::action("copy", "Copy")
+                .with_icon("copy")
+                .with_shortcut("Ctrl+C"),
+            ContextMenuItem::action("cut", "Cut")
+                .with_icon("scissors")
+                .with_shortcut("Ctrl+X"),
+            ContextMenuItem::action("paste", "Paste")
+                .with_icon("clipboard")
+                .with_shortcut("Ctrl+V")
+                .disabled(!can_paste),
+            ContextMenuItem::action("duplicate", "Duplicate")
+                .with_icon("copy-plus")
+                .with_shortcut("Ctrl+D"),
+            ContextMenuItem::Separator,
+        ]);
+
+        if bento_image_count >= 2 {
+            items
+                .push(ContextMenuItem::action("bento_grid", "Bento Grid").with_icon("layout-grid"));
+            items.push(ContextMenuItem::Separator);
+        }
+        if is_single_image {
+            items.push(ContextMenuItem::action("crop_image", "Crop Image").with_icon("crop"));
+            items.push(
+                ContextMenuItem::action("copy_image", "Copy Image").with_icon(COPY_IMAGE_ICON),
+            );
+            items.push(
+                ContextMenuItem::action("save_image", "Save To…").with_icon("device-floppy"),
+            );
+            items.push(
+                ContextMenuItem::action("extract_text", "Extract Text")
+                    .with_icon("text-scan-2")
+                    .disabled(self.text_extract_busy(target)),
+            );
+            items.push(
+                ContextMenuItem::action("rectangle_from_bounds", "Rectangle from Bounds")
+                    .with_icon("rectangle"),
+            );
+        }
+        if image_count > 0 {
+            items.push(
+                ContextMenuItem::action("flip_horizontal", "Flip Horizontal")
+                    .with_icon("flip-horizontal"),
+            );
+            items.push(
+                ContextMenuItem::action("flip_vertical", "Flip Vertical")
+                    .with_icon("flip-vertical"),
+            );
+            items.push(ContextMenuItem::Separator);
+        }
+
+        items.extend([
+            ContextMenuItem::action("copy_style", "Copy Style")
+                .with_icon("palette")
+                .with_shortcut("Ctrl+Alt+C")
+                .disabled(!active_has_style),
+            ContextMenuItem::action("paste_style", "Paste Style")
+                .with_icon("clipboard")
+                .with_shortcut("Ctrl+Alt+V")
+                .disabled(!can_paste_style),
+        ]);
+
+        if !multi && active_has_style {
+            let matches = objects_sharing_style(document, target, fallback);
+            let sub_items = if matches.is_empty() {
+                vec![
+                    ContextMenuItem::action("same_style_empty", "No matching objects")
+                        .disabled(true),
+                ]
+            } else {
+                let mut rows = Vec::with_capacity(matches.len() + 2);
+                rows.push(
+                    ContextMenuItem::action(
+                        "same_style_all",
+                        format!("Select all ({})", matches.len()),
+                    )
+                    .with_icon("select-all"),
+                );
+                rows.push(ContextMenuItem::Separator);
+                for match_id in matches {
+                    let Some(object) = document.object(match_id) else {
+                        continue;
+                    };
+                    let Some(payload) = document.object_payload(match_id) else {
+                        continue;
+                    };
+                    let name = if object.name().trim().is_empty() {
+                        "Object".to_string()
+                    } else {
+                        object.name().to_string()
+                    };
+                    let swatch = ui_color(primary_style_fill(&payload, fallback));
+                    rows.push(
+                        ContextMenuItem::action(
+                            format!("same_style_focus:{}", object_key(match_id)),
+                            name,
+                        )
+                        .with_color_swatch(swatch),
+                    );
+                }
+                rows
+            };
+            items.push(
+                ContextMenuItem::action("same_style", "Objects with Same Style")
+                    .with_icon("color-swatch")
+                    .with_submenu(sub_items),
+            );
+        }
+
+        items.push(ContextMenuItem::Separator);
+        let is_text = !multi && matches!(payload, Some(Payload::Text(_)));
+        if is_text {
+            items.push(
+                ContextMenuItem::action("bounding_fit", "Bounding Fit").with_icon("text-resize"),
+            );
+        }
+        let is_todo_list = matches!(payload, Some(Payload::TodoList(_)));
+        if is_todo_list && !multi {
+            let can_paste_data = self
+                .data_clipboard
+                .as_ref()
+                .is_some_and(|seeds| !seeds.is_empty())
+                || clipboard::read_todo_data_clipboard(cx).is_some_and(|seeds| !seeds.is_empty());
+            items.push(ContextMenuItem::action("copy_data", "Copy Data").with_icon("copy"));
+            items.push(
+                ContextMenuItem::action("paste_data", "Paste Data")
+                    .with_icon("clipboard")
+                    .disabled(!can_paste_data),
+            );
+            items.push(ContextMenuItem::Separator);
+        }
+        items.push(
+            ContextMenuItem::action("delete", "Delete")
+                .with_icon("trash")
+                .danger(true),
+        );
+        items
+    }
+
+    pub(super) fn context_menu(
+        &self,
+        menu: &OpenMenu,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let items = self.menu_items(menu, cx);
+        let separators = items
+            .iter()
+            .filter(|item| matches!(item, ContextMenuItem::Separator))
+            .count();
+        let rows = items.len() - separators;
+        let gap_count = (rows + separators).saturating_sub(1) as f32;
+        let height = rows as f32 * density.sizes().list_row
+            + separators as f32
+            + gap_count * theme.frame.gap(FrameTier::Medium)
+            + 2.0 * (theme.frame.medium.padding + 1.0);
+        let screen = self.session.context().viewport().screen_size();
+        let x = menu
+            .at
+            .x
+            .as_f32()
+            .min(screen.x - chrome_layout::CONTEXT_MENU_WIDTH)
+            .max(0.0);
+        let y = menu.at.y.as_f32().min(screen.y - height).max(0.0);
+        let submenu_width = px(220.0);
+        let submenu_on_left = x + chrome_layout::CONTEXT_MENU_WIDTH + 220.0 > screen.x;
+        let view = cx.entity();
+        div().absolute().left(px(x)).top(px(y)).child(
+            ContextMenu::new(items)
+                .submenu_width(submenu_width)
+                .submenu_on_left(submenu_on_left)
+                .open_submenu(menu.submenu.clone())
+                .on_submenu_change({
+                    let view = view.clone();
+                    move |submenu, _, cx| {
+                        view.update(cx, |this, cx| {
+                            if let Some(menu) = this.menu.as_mut() {
+                                menu.submenu = submenu;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .on_select({
+                    let view = view.clone();
+                    move |id, window, cx| {
+                        view.update(cx, |this, cx| this.on_menu_select(id.as_ref(), window, cx));
+                    }
+                })
+                .on_dismiss(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    });
+                })
+                .theme(theme.clone())
+                .density(density),
+        )
+    }
+
+    pub(super) fn style_preset_delete_menu(
+        &self,
+        menu: &StylePresetContextMenu,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_width = px(140.0);
+        let height = density.sizes().list_row + 2.0 * (theme.frame.medium.padding + 1.0);
+        let screen = self.session.context().viewport().screen_size();
+        let x = menu
+            .position
+            .x
+            .as_f32()
+            .min(screen.x - menu_width.as_f32())
+            .max(0.0);
+        let y = menu.position.y.as_f32().min(screen.y - height).max(0.0);
+        let preset_id = menu.preset_id.clone();
+        let view = cx.entity();
+        deferred(
+            div().absolute().left(px(x)).top(px(y)).child(
+                ContextMenu::new(vec![
+                    ContextMenuItem::action("delete_preset", "Delete")
+                        .with_icon("trash")
+                        .danger(true),
+                ])
+                .width(menu_width)
+                .on_select({
+                    let view = view.clone();
+                    move |id, _, cx| {
+                        if id.as_ref() == "delete_preset" {
+                            let preset_id = preset_id.clone();
+                            view.update(cx, |this, cx| {
+                                this.delete_style_preset(&preset_id, cx);
+                            });
+                        }
+                    }
+                })
+                .on_dismiss(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.styles.preset_context_menu = None;
+                        cx.notify();
+                    });
+                })
+                .theme(theme.clone())
+                .density(density),
+            ),
+        )
+        .with_priority(5)
+    }
+}

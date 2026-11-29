@@ -1,0 +1,1878 @@
+//! Node system runtime state, pull-based background evaluation, debounce/cancellation,
+//! `ProcessManager` integration, `get_socket()` wiring, and save-path normalization.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use duckx_core::{
+    AddObject, ConnectSockets, ConnectionId, DisconnectSockets, Document, MathOp, NewObject,
+    NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId, OpResult, OutputSettings, Payload,
+    RewireSocket, ScalarValue, SetNode, SocketDir, SocketKey, SocketType, Transform2D, Vec2,
+    Viewport,
+};
+use duckx_render::{
+    DecodedImage, EvalResolution, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot, NodeJobLane,
+};
+use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Window, point, px, size};
+use gpui_duckx::{
+    CanvasPointer, NodeConnectFlow, NodeFlowTargetAction, NodeWireCut, SnackbarKind, SocketDefUi,
+    SocketDirectionUi, SocketTypeUi, WIRE_HIT_TOLERANCE_PX, wire_hit_test, wire_intersects_segment,
+};
+
+use super::helpers::parse_object_key;
+use super::{Drag, Editor, MoveDrag};
+use crate::images::upload_bgra;
+use crate::tasks::{TaskId, TaskKind};
+
+pub(super) const PROCESS_PROMOTION_MS: u64 = 300;
+const PUMP_INTERVAL_MS: u64 = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NodeToolMode {
+    /// Node tool is active with no pending placement; user browses categories or clicks objects.
+    #[default]
+    Idle,
+    Place(NodeKind),
+    GetSocket,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputPopoverKind {
+    Delay,
+    Resolution,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveSinkJob {
+    pub(crate) job_id: u64,
+    /// Upstream signature captured when this job was submitted.
+    pub(crate) signature: u64,
+    pub(crate) started_at: Instant,
+    pub(crate) task_id: Option<TaskId>,
+    pub(crate) title: String,
+    pub(crate) force_task_manager: bool,
+    pub(crate) cancel_flag: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum SinkEvalUiState {
+    #[default]
+    Idle,
+    Queued,
+    Running {
+        progress: f32,
+        stage: String,
+    },
+    Cancelled,
+    Error(String),
+}
+
+#[derive(Default)]
+pub(crate) struct SinkRuntimeState {
+    pub(crate) last_eval_hash: Option<u64>,
+    pub(crate) dirty: bool,
+    pub(crate) debounce_due: Option<Instant>,
+    pub(crate) debounce_scheduled: bool,
+    pub(crate) eval_state: SinkEvalUiState,
+    pub(crate) preview_image: Option<Arc<RenderImage>>,
+    /// RGBA of the last preview bake. Used when that bake is already full resolution.
+    pub(crate) preview_rgba: Option<Arc<[u8]>>,
+    pub(crate) preview_dims: Option<(u32, u32)>,
+    pub(crate) full_dims: Option<(u32, u32)>,
+    pub(crate) last_elapsed_ms: Option<u64>,
+    pub(crate) last_saved_path: Option<PathBuf>,
+    pub(crate) auto_save_error: Option<String>,
+    pub(crate) active_preview: Option<ActiveSinkJob>,
+    pub(crate) active_save: Option<ActiveSinkJob>,
+    pub(crate) awaiting_initial_eval: bool,
+}
+
+impl SinkRuntimeState {
+    fn has_active_job(&self) -> bool {
+        self.active_preview.is_some() || self.active_save.is_some()
+    }
+}
+
+/// Armed "Place" session for one Output Image sink.
+///
+/// The ghost uses the preview texture. `pixels` is the full-resolution buffer
+/// dropped onto the canvas. `pending_screen` locks the drop point while a full
+/// bake is still running.
+pub(crate) struct OutputImagePlace {
+    pub(crate) sink_id: ObjectId,
+    pub(crate) preview: Arc<RenderImage>,
+    pub(crate) layout_w: f32,
+    pub(crate) layout_h: f32,
+    pub(crate) pixels: Option<DecodedImage>,
+    pub(crate) pending_screen: Option<Vec2>,
+    pub(crate) job: Option<ActiveSinkJob>,
+}
+
+pub(crate) struct NodeRuntimeState {
+    pub(crate) tool_mode: NodeToolMode,
+    pub(crate) open_category: Option<NodeCategory>,
+    pub(crate) engine: NodeEvalEngine,
+    pub(crate) sinks: HashMap<ObjectId, SinkRuntimeState>,
+    pub(crate) output_popover: Option<(ObjectId, OutputPopoverKind)>,
+    pub(crate) output_place: Option<OutputImagePlace>,
+    pub(crate) flow: NodeConnectFlow<ObjectId>,
+    /// Stage-local point where the socket menu was opened.
+    pub(crate) picker_cursor: Option<Point<Pixels>>,
+    /// Front-most object under the pointer during Pull Socket or a carried wire.
+    pub(crate) hover_target: Option<ObjectId>,
+    /// Search panel opened by clicking empty canvas while carrying a wire.
+    pub(crate) place_picker: Option<WirePlacePicker>,
+    pub(crate) place_generation: u64,
+    pub(crate) wire_cut: Option<NodeWireCut>,
+    pub(crate) hovered_wire: Option<ConnectionId>,
+    /// Socket list opened when a moved wire is released on an object with several compatible sockets.
+    pub(crate) wire_move_picker: Option<WireMovePicker>,
+    pub(crate) pump_scheduled: bool,
+}
+
+/// Drop target chooser for a wire whose endpoint is being moved.
+pub(crate) struct WireMovePicker {
+    pub(crate) connection: ConnectionId,
+    pub(crate) end: SocketDir,
+    pub(crate) target: ObjectId,
+    pub(crate) cursor: Point<Pixels>,
+}
+
+/// Click point for the "place a node and connect" combobox.
+pub(crate) struct WirePlacePicker {
+    pub(crate) cursor: Point<Pixels>,
+    pub(crate) world: Vec2,
+    pub(crate) generation: u64,
+}
+
+impl Default for NodeRuntimeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeRuntimeState {
+    pub(crate) fn new() -> Self {
+        Self {
+            tool_mode: NodeToolMode::default(),
+            open_category: None,
+            engine: NodeEvalEngine::new(),
+            sinks: HashMap::new(),
+            output_popover: None,
+            output_place: None,
+            flow: NodeConnectFlow::Idle,
+            picker_cursor: None,
+            hover_target: None,
+            place_picker: None,
+            place_generation: 0,
+            wire_cut: None,
+            hovered_wire: None,
+            wire_move_picker: None,
+            pump_scheduled: false,
+        }
+    }
+
+    pub(crate) fn close_popovers(&mut self) {
+        self.open_category = None;
+        self.output_popover = None;
+        self.flow.cancel();
+        self.picker_cursor = None;
+        self.hover_target = None;
+        self.place_picker = None;
+        self.wire_move_picker = None;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.engine.cancel_all();
+        self.engine.invalidate_cache();
+        self.sinks.clear();
+        self.open_category = None;
+        self.output_popover = None;
+        self.output_place = None;
+        self.flow.cancel();
+        self.picker_cursor = None;
+        self.hover_target = None;
+        self.place_picker = None;
+        self.wire_cut = None;
+        self.hovered_wire = None;
+        self.wire_move_picker = None;
+        self.pump_scheduled = false;
+        self.tool_mode = NodeToolMode::default();
+    }
+}
+
+/// Normalizes an auto-save path relative to `doc_path.parent()` (with forward slashes)
+/// if inside the document folder, or falls back to the cleaned absolute path.
+pub(crate) fn normalize_auto_save_path(chosen: &Path, doc_path: Option<&Path>) -> String {
+    if let Some(doc_file) = doc_path
+        && let Some(doc_dir) = doc_file.parent()
+        && let Ok(rel) = chosen.strip_prefix(doc_dir)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    chosen.to_string_lossy().into_owned()
+}
+
+/// Resolves a stored auto-save path (relative to `.duckx` folder or absolute) and reports
+/// whether its parent directory already exists on disk. Never creates directories.
+pub(crate) fn resolve_auto_save_path(stored: &str, doc_path: Option<&Path>) -> (PathBuf, bool) {
+    let candidate = PathBuf::from(stored);
+    let resolved = if candidate.is_relative() {
+        if let Some(doc_dir) = doc_path.and_then(Path::parent) {
+            doc_dir.join(&candidate)
+        } else {
+            candidate
+        }
+    } else {
+        candidate
+    };
+    let parent_exists = resolved
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir());
+    (resolved, parent_exists)
+}
+
+/// Stable hash covering computation-affecting upstream topology, source assets,
+/// node parameters, and preview resolution (ignoring transform, auto flags, or save path).
+pub(crate) fn upstream_eval_signature(doc: &Document, sink_id: ObjectId) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let subgraph = doc.upstream_subgraph(sink_id);
+    subgraph.len().hash(&mut hasher);
+
+    for obj_id in subgraph {
+        obj_id.index().hash(&mut hasher);
+        obj_id.generation().hash(&mut hasher);
+        if let Some(payload) = doc.object_payload(obj_id) {
+            match payload {
+                Payload::Image(img) => {
+                    1u8.hash(&mut hasher);
+                    img.asset.hash(&mut hasher);
+                }
+                Payload::Node(node) => {
+                    2u8.hash(&mut hasher);
+                    node.params.eval_hash(&mut hasher);
+                    if let NodeParams::ImageInput { source } = &node.params
+                        && let duckx_core::ImageInputSource::Path(path) =
+                            duckx_core::ImageInputSource::parse(source)
+                        && let Ok(meta) = std::fs::metadata(&path)
+                    {
+                        meta.len().hash(&mut hasher);
+                        if let Ok(modified) = meta.modified()
+                            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                        {
+                            dur.as_millis().hash(&mut hasher);
+                        }
+                    }
+                }
+                _ => {
+                    3u8.hash(&mut hasher);
+                    payload.size().x.to_bits().hash(&mut hasher);
+                    payload.size().y.to_bits().hash(&mut hasher);
+                }
+            }
+        }
+        for (_, conn) in doc.connections_to(obj_id) {
+            conn.from_object.index().hash(&mut hasher);
+            conn.from_object.generation().hash(&mut hasher);
+            conn.from_socket.hash(&mut hasher);
+            conn.to_socket.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+pub(crate) fn socket_type_to_ui(ty: SocketType) -> SocketTypeUi {
+    match ty {
+        SocketType::Number => SocketTypeUi::Number,
+        SocketType::Text => SocketTypeUi::Text,
+        SocketType::Color => SocketTypeUi::Color,
+        SocketType::Image => SocketTypeUi::Image,
+        SocketType::Vec2 => SocketTypeUi::Vec2,
+        SocketType::Bool => SocketTypeUi::Bool,
+        SocketType::Path => SocketTypeUi::Path,
+        SocketType::Style => SocketTypeUi::Style,
+    }
+}
+
+pub(crate) fn object_sockets_ui(doc: &Document, id: ObjectId) -> Vec<SocketDefUi> {
+    let mut defs = Vec::new();
+    for def in doc.object_sockets(id) {
+        let connected = match def.dir {
+            SocketDir::In => doc.connection_to_input(id, def.key).is_some(),
+            SocketDir::Out => doc
+                .connections_from(id)
+                .into_iter()
+                .any(|(_, conn)| conn.from_socket == def.key),
+        };
+        let label = def.key.display_label();
+        let mut ui = match def.dir {
+            SocketDir::In => SocketDefUi::input(def.key.as_str(), label, socket_type_to_ui(def.ty)),
+            SocketDir::Out => {
+                SocketDefUi::output(def.key.as_str(), label, socket_type_to_ui(def.ty))
+            }
+        };
+        if connected {
+            ui = ui.connected(true);
+        }
+        if def.mask {
+            ui = ui.also_accepts(SocketTypeUi::Image);
+        }
+        defs.push(ui);
+    }
+    defs
+}
+
+pub(crate) fn driven_sources_ui(doc: &Document, id: ObjectId) -> Vec<(SharedString, SharedString)> {
+    let mut sources = Vec::new();
+    for (_, conn) in doc.connections_to(id) {
+        let from_name = doc
+            .object(conn.from_object)
+            .map(|o| o.name().trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Source");
+        sources.push((
+            SharedString::from(conn.to_socket.as_str()),
+            SharedString::from(format!("{from_name}.{}", conn.from_socket.as_str())),
+        ));
+    }
+    sources
+}
+
+pub(crate) fn object_screen_bounds(
+    doc: &Document,
+    viewport: Viewport,
+    id: ObjectId,
+) -> Option<Bounds<Pixels>> {
+    let obj = doc.object(id)?;
+    let size_world = doc.object_payload(id)?.size();
+    let transform = obj.transform();
+    let zoom = viewport.zoom();
+    let w = (size_world.x * transform.scale.x).abs() * zoom;
+    let h = (size_world.y * transform.scale.y).abs() * zoom;
+    let center = viewport.world_to_screen(Vec2::new(
+        transform.translation.x + size_world.x * 0.5,
+        transform.translation.y + size_world.y * 0.5,
+    ));
+    Some(Bounds {
+        origin: point(px(center.x - w * 0.5), px(center.y - h * 0.5)),
+        size: size(px(w), px(h)),
+    })
+}
+
+pub(crate) fn sink_display_title(doc: &Document, sink_id: ObjectId) -> String {
+    let name = doc
+        .object(sink_id)
+        .map(|o| o.name().trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Output Image");
+    format!("Node: {name}")
+}
+
+pub(crate) fn effective_scalar_input(
+    doc: &Document,
+    node_id: ObjectId,
+    socket: SocketKey,
+    fallback: f32,
+) -> f32 {
+    if let Some((_, conn)) = doc.connection_to_input(node_id, socket)
+        && let Some(val) = doc.eval_lightweight_output(conn.from_object, conn.from_socket)
+    {
+        return match val {
+            ScalarValue::Number(v) => v,
+            ScalarValue::Bool(b) => {
+                if b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            ScalarValue::Text(s) => s.len() as f32,
+            ScalarValue::Vec2(x, _) => x,
+        };
+    }
+    fallback
+}
+
+impl Editor {
+    pub(crate) fn sync_nodes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_wire_hover();
+        // 1. Drain completed/progress worker events first so cancelled jobs never overwrite newer state.
+        let events = self.nodes.engine.poll();
+        let mut save_followups: Vec<ObjectId> = Vec::new();
+        for ev in events {
+            match ev {
+                NodeEvalEvent::Progress {
+                    sink_id,
+                    job_id,
+                    lane,
+                    progress,
+                    stage,
+                } => {
+                    if lane == NodeJobLane::Place {
+                        self.note_output_place_progress(sink_id, job_id, progress, stage);
+                        continue;
+                    }
+                    if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                        let task_id = match lane {
+                            NodeJobLane::Preview => sink
+                                .active_preview
+                                .as_ref()
+                                .filter(|j| j.job_id == job_id)
+                                .and_then(|j| j.task_id),
+                            NodeJobLane::FullSave => sink
+                                .active_save
+                                .as_ref()
+                                .filter(|j| j.job_id == job_id)
+                                .and_then(|j| j.task_id),
+                            NodeJobLane::Place => None,
+                        };
+                        if lane == NodeJobLane::Preview
+                            && sink
+                                .active_preview
+                                .as_ref()
+                                .is_some_and(|j| j.job_id == job_id)
+                        {
+                            sink.eval_state = SinkEvalUiState::Running {
+                                progress,
+                                stage: stage.clone(),
+                            };
+                        }
+                        if let Some(tid) = task_id {
+                            self.tasks.update_progress(tid, Some(progress), Some(stage));
+                        }
+                    }
+                }
+                NodeEvalEvent::Finished {
+                    sink_id,
+                    job_id,
+                    lane,
+                    image,
+                    full_dims,
+                    bgra,
+                    saved_path,
+                    elapsed_ms,
+                } => {
+                    if lane == NodeJobLane::Place {
+                        self.finish_output_place_job(sink_id, job_id, image, cx);
+                        continue;
+                    }
+                    let rendered = bgra.and_then(|buf| upload_bgra(image.width, image.height, buf));
+                    if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                        match lane {
+                            NodeJobLane::Preview => {
+                                let matches = sink
+                                    .active_preview
+                                    .as_ref()
+                                    .is_some_and(|j| j.job_id == job_id);
+                                if !matches {
+                                    continue;
+                                }
+                                if let Some(job) = sink.active_preview.take()
+                                    && let Some(tid) = job.task_id
+                                {
+                                    self.tasks.complete(tid, None);
+                                }
+                                if let Some(img) = rendered {
+                                    sink.preview_rgba = Some(Arc::clone(&image.rgba));
+                                    sink.preview_image = Some(img);
+                                }
+                                sink.preview_dims = Some((image.width, image.height));
+                                sink.full_dims = Some(full_dims);
+                                sink.last_elapsed_ms = Some(elapsed_ms);
+                                sink.dirty = false;
+                                sink.eval_state = SinkEvalUiState::Idle;
+                                if let Some(path) = saved_path {
+                                    sink.last_saved_path = Some(path);
+                                    sink.auto_save_error = None;
+                                } else if let Some(Payload::Node(node)) =
+                                    self.session.document().object_payload(sink_id)
+                                    && let NodeParams::ImageOutput(settings) = &node.params
+                                    && settings.auto_save_enabled
+                                {
+                                    save_followups.push(sink_id);
+                                }
+                            }
+                            NodeJobLane::FullSave => {
+                                let matches = sink
+                                    .active_save
+                                    .as_ref()
+                                    .is_some_and(|j| j.job_id == job_id);
+                                if !matches {
+                                    continue;
+                                }
+                                if let Some(job) = sink.active_save.take()
+                                    && let Some(tid) = job.task_id
+                                {
+                                    let detail = saved_path
+                                        .as_ref()
+                                        .map(|p| format!("Saved {}", p.display()));
+                                    self.tasks.complete(tid, detail);
+                                }
+                                if let Some(path) = saved_path {
+                                    sink.last_saved_path = Some(path);
+                                    sink.auto_save_error = None;
+                                }
+                            }
+                            NodeJobLane::Place => {}
+                        }
+                    }
+                }
+                NodeEvalEvent::Cancelled {
+                    sink_id,
+                    job_id,
+                    lane,
+                } => {
+                    if lane == NodeJobLane::Place {
+                        self.note_output_place_cancelled(sink_id, job_id);
+                        continue;
+                    }
+                    if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                        match lane {
+                            NodeJobLane::Preview => {
+                                if sink
+                                    .active_preview
+                                    .as_ref()
+                                    .is_some_and(|j| j.job_id == job_id)
+                                {
+                                    if let Some(job) = sink.active_preview.take()
+                                        && let Some(tid) = job.task_id
+                                    {
+                                        self.tasks.mark_cancelled(tid, None);
+                                    }
+                                    sink.dirty = true;
+                                    sink.eval_state = SinkEvalUiState::Cancelled;
+                                }
+                            }
+                            NodeJobLane::FullSave => {
+                                if let Some(job) = sink.active_save.take_if(|j| j.job_id == job_id)
+                                    && let Some(tid) = job.task_id
+                                {
+                                    self.tasks.mark_cancelled(tid, None);
+                                }
+                            }
+                            NodeJobLane::Place => {}
+                        }
+                    }
+                }
+                NodeEvalEvent::Failed {
+                    sink_id,
+                    job_id,
+                    lane,
+                    error,
+                } => {
+                    // The edit is already in the document. A job started against the
+                    // previous graph was interrupted by that edit, even when the worker
+                    // returned an error such as "No image connected".
+                    if lane == NodeJobLane::Place {
+                        self.fail_output_place_job(sink_id, job_id, error, cx);
+                        continue;
+                    }
+                    let live_sig = upstream_eval_signature(self.session.document(), sink_id);
+                    if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                        match lane {
+                            NodeJobLane::Preview => {
+                                let superseded = sink.active_preview.as_ref().is_some_and(|job| {
+                                    job.job_id == job_id
+                                        && (job.signature != live_sig
+                                            || job
+                                                .cancel_flag
+                                                .load(std::sync::atomic::Ordering::Relaxed))
+                                });
+                                if sink
+                                    .active_preview
+                                    .as_ref()
+                                    .is_some_and(|j| j.job_id == job_id)
+                                {
+                                    if let Some(job) = sink.active_preview.take()
+                                        && let Some(tid) = job.task_id
+                                    {
+                                        if superseded {
+                                            self.tasks.mark_cancelled(tid, None);
+                                        } else {
+                                            self.tasks.fail(tid, error.clone());
+                                        }
+                                    }
+                                    sink.dirty = true;
+                                    sink.eval_state = if superseded {
+                                        SinkEvalUiState::Idle
+                                    } else {
+                                        SinkEvalUiState::Error(error)
+                                    };
+                                }
+                            }
+                            NodeJobLane::FullSave => {
+                                let superseded = sink.active_save.as_ref().is_some_and(|job| {
+                                    job.job_id == job_id
+                                        && (job.signature != live_sig
+                                            || job
+                                                .cancel_flag
+                                                .load(std::sync::atomic::Ordering::Relaxed))
+                                });
+                                if sink
+                                    .active_save
+                                    .as_ref()
+                                    .is_some_and(|j| j.job_id == job_id)
+                                {
+                                    if let Some(job) = sink.active_save.take()
+                                        && let Some(tid) = job.task_id
+                                    {
+                                        if superseded {
+                                            self.tasks.mark_cancelled(tid, None);
+                                        } else {
+                                            self.tasks.fail(tid, error.clone());
+                                        }
+                                    }
+                                    if !superseded {
+                                        sink.auto_save_error = Some(error);
+                                    }
+                                }
+                            }
+                            NodeJobLane::Place => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        for sink_id in save_followups {
+            self.trigger_sink_full_save(sink_id, window, cx);
+        }
+
+        // 2. Gather live sink nodes and prune stale runtime entries.
+        let mut live_sinks: Vec<(ObjectId, OutputSettings)> = Vec::new();
+        {
+            let doc = self.session.document();
+            for (id, _) in doc.iter_objects() {
+                if let Some(Payload::Node(node)) = doc.object_payload(id)
+                    && let NodeParams::ImageOutput(settings) = &node.params
+                {
+                    live_sinks.push((id, settings.clone()));
+                }
+            }
+        }
+        let live_set: HashSet<ObjectId> = live_sinks.iter().map(|(id, _)| *id).collect();
+        let stale: Vec<ObjectId> = self
+            .nodes
+            .sinks
+            .keys()
+            .copied()
+            .filter(|id| !live_set.contains(id))
+            .collect();
+        for id in stale {
+            self.nodes.engine.cancel_sink(id);
+            if let Some(mut sink) = self.nodes.sinks.remove(&id) {
+                if let Some(job) = sink.active_preview.take()
+                    && let Some(tid) = job.task_id
+                {
+                    self.tasks.mark_cancelled(tid, None);
+                }
+                if let Some(job) = sink.active_save.take()
+                    && let Some(tid) = job.task_id
+                {
+                    self.tasks.mark_cancelled(tid, None);
+                }
+            }
+        }
+        if let Some(hovered) = self.nodes.hovered_wire
+            && self.session.document().connection(hovered).is_none()
+        {
+            self.nodes.hovered_wire = None;
+        }
+        let doc_ref = self.session.document();
+        self.nodes
+            .flow
+            .retain_valid(|id| doc_ref.object(id).is_some());
+        if let Some((oid, _)) = self.nodes.output_popover
+            && self.session.document().object(oid).is_none()
+        {
+            self.nodes.output_popover = None;
+        }
+
+        // 3. Detect signature changes -> immediate cancel + debounce/auto trigger + full-save check.
+        let now = Instant::now();
+        let mut due_sinks: Vec<ObjectId> = Vec::new();
+        let mut soonest_delay: Option<Duration> = None;
+        let mut changed_sinks: Vec<ObjectId> = Vec::new();
+
+        for (sink_id, settings) in &live_sinks {
+            let sig = upstream_eval_signature(self.session.document(), *sink_id);
+            let sink = self.nodes.sinks.entry(*sink_id).or_default();
+
+            // Clear missing-folder warning if folder appeared or path cleared.
+            if let Some(ref stored) = settings.auto_save_path {
+                let (_, parent_ok) = resolve_auto_save_path(stored, self.doc_io.path.as_deref());
+                if !parent_ok {
+                    sink.auto_save_error = Some(
+                        "Save folder does not exist (directories are not created automatically)."
+                            .to_string(),
+                    );
+                } else if sink
+                    .auto_save_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Save folder"))
+                {
+                    sink.auto_save_error = None;
+                }
+            } else {
+                sink.auto_save_error = None;
+            }
+
+            let changed = sink.last_eval_hash != Some(sig);
+            if changed {
+                sink.last_eval_hash = Some(sig);
+                sink.dirty = true;
+                sink.awaiting_initial_eval = false;
+                changed_sinks.push(*sink_id);
+
+                if let Some(job) = sink.active_preview.take() {
+                    self.nodes.engine.cancel_sink(*sink_id);
+                    if let Some(tid) = job.task_id {
+                        self.tasks.mark_cancelled(tid, None);
+                    }
+                }
+                if let Some(job) = sink.active_save.take()
+                    && let Some(tid) = job.task_id
+                {
+                    self.tasks.mark_cancelled(tid, None);
+                }
+
+                // Only schedule automatic evaluation when an upstream image source exists
+                // (or on subsequent edits after having an image), avoiding useless noise on empty nodes.
+                let has_image_input = self
+                    .session
+                    .document()
+                    .connection_to_input(*sink_id, SocketKey::IMAGE)
+                    .is_some();
+                if has_image_input && settings.auto_enabled {
+                    let delay = Duration::from_millis(settings.auto_delay_ms as u64);
+                    sink.debounce_due = Some(now + delay);
+                    sink.debounce_scheduled = false;
+                } else {
+                    sink.debounce_due = None;
+                    if !has_image_input {
+                        sink.preview_image = None;
+                        sink.preview_rgba = None;
+                        sink.preview_dims = None;
+                        sink.full_dims = None;
+                        sink.dirty = false;
+                        sink.eval_state = SinkEvalUiState::Idle;
+                    }
+                }
+            }
+
+            if let Some(due) = sink.debounce_due {
+                if due <= now {
+                    sink.debounce_due = None;
+                    sink.debounce_scheduled = false;
+                    due_sinks.push(*sink_id);
+                } else if !sink.debounce_scheduled {
+                    sink.debounce_scheduled = true;
+                    let wait = due.saturating_duration_since(now);
+                    soonest_delay = Some(soonest_delay.map_or(wait, |cur| cur.min(wait)));
+                }
+            }
+        }
+
+        if let Some(wait) = soonest_delay {
+            self.schedule_node_debounce_wakeup(wait, cx);
+        }
+
+        if self
+            .nodes
+            .output_place
+            .as_ref()
+            .is_some_and(|place| changed_sinks.contains(&place.sink_id))
+        {
+            self.cancel_output_image_place();
+        }
+
+        for sink_id in due_sinks {
+            self.submit_sink_job(sink_id, NodeJobLane::Preview, window, cx);
+        }
+
+        // 4. Promote long-running preview jobs (>= 300ms) or full-res jobs into ProcessManager.
+        for (sink_id, _) in &live_sinks {
+            let Some(sink) = self.nodes.sinks.get_mut(sink_id) else {
+                continue;
+            };
+            if let Some(ref mut job) = sink.active_preview
+                && job.task_id.is_none()
+                && (job.force_task_manager
+                    || now.duration_since(job.started_at)
+                        >= Duration::from_millis(PROCESS_PROMOTION_MS))
+            {
+                let (progress, detail) = match &sink.eval_state {
+                    SinkEvalUiState::Running { progress, stage } => {
+                        (Some(*progress), Some(stage.clone()))
+                    }
+                    _ => (None, None),
+                };
+                let (tid, _) = self.tasks.start_with_icon(
+                    TaskKind::NodeCompute,
+                    "cpu",
+                    job.title.clone(),
+                    detail,
+                    progress,
+                    true,
+                    Arc::clone(&job.cancel_flag),
+                );
+                job.task_id = Some(tid);
+            }
+        }
+        self.promote_output_place_job(now);
+        self.refresh_output_place_preview();
+
+        // 5. Keep 16ms UI poll running while worker pool has active or queued work.
+        let needs_pump = self.nodes.engine.has_pending()
+            || self
+                .nodes
+                .output_place
+                .as_ref()
+                .is_some_and(|place| place.job.is_some())
+            || self
+                .nodes
+                .sinks
+                .values()
+                .any(SinkRuntimeState::has_active_job);
+        if needs_pump {
+            self.ensure_node_eval_pump(window, cx);
+        }
+    }
+
+    fn schedule_node_debounce_wakeup(&self, wait: Duration, cx: &mut Context<Self>) {
+        let clamped = wait.max(Duration::from_millis(10));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(clamped).await;
+            let _ = this.update(cx, |_, cx| {
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_node_eval_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nodes.pump_scheduled {
+            return;
+        }
+        self.nodes.pump_scheduled = true;
+        cx.spawn_in(window, async move |this, async_cx| {
+            loop {
+                async_cx
+                    .background_executor()
+                    .timer(Duration::from_millis(PUMP_INTERVAL_MS))
+                    .await;
+                let keep_going = this
+                    .update(async_cx, |this, cx| {
+                        let active = this.nodes.engine.has_pending()
+                            || this
+                                .nodes
+                                .output_place
+                                .as_ref()
+                                .is_some_and(|place| place.job.is_some())
+                            || this
+                                .nodes
+                                .sinks
+                                .values()
+                                .any(SinkRuntimeState::has_active_job);
+                        cx.notify();
+                        if !active {
+                            this.nodes.pump_scheduled = false;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_sink_process(
+        &mut self,
+        sink_id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+            sink.debounce_due = None;
+            sink.debounce_scheduled = false;
+        }
+        self.submit_sink_job(sink_id, NodeJobLane::Preview, window, cx);
+        cx.notify();
+    }
+
+    fn trigger_sink_full_save(
+        &mut self,
+        sink_id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_sink_job(sink_id, NodeJobLane::FullSave, window, cx);
+    }
+
+    pub(super) fn submit_sink_job(
+        &mut self,
+        sink_id: ObjectId,
+        lane: NodeJobLane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Payload::Node(node)) = self.session.document().object_payload(sink_id) else {
+            return;
+        };
+        let NodeParams::ImageOutput(settings) = &node.params else {
+            return;
+        };
+        if self
+            .session
+            .document()
+            .connection_to_input(sink_id, SocketKey::IMAGE)
+            .is_none()
+        {
+            let sink = self.nodes.sinks.entry(sink_id).or_default();
+            sink.preview_image = None;
+            sink.preview_rgba = None;
+            sink.preview_dims = None;
+            sink.full_dims = None;
+            sink.dirty = false;
+            sink.eval_state = SinkEvalUiState::Idle;
+            return;
+        }
+
+        let (resolution, save_path, force_task_manager) = match lane {
+            NodeJobLane::Preview => {
+                // If preview is 100% AND auto_save is enabled and valid, save directly during this full-res pass
+                // so we don't duplicate a 4K computation twice.
+                let mut direct_save = None;
+                if settings.preview.is_full_res()
+                    && settings.auto_save_enabled
+                    && let Some(ref stored) = settings.auto_save_path
+                {
+                    let (resolved, ok) =
+                        resolve_auto_save_path(stored, self.doc_io.path.as_deref());
+                    if ok {
+                        direct_save = Some(resolved);
+                    }
+                }
+                (
+                    EvalResolution::Preview(settings.preview),
+                    direct_save,
+                    settings.preview.is_full_res(),
+                )
+            }
+            NodeJobLane::FullSave => {
+                let Some(ref stored) = settings.auto_save_path else {
+                    return;
+                };
+                let (resolved, ok) = resolve_auto_save_path(stored, self.doc_io.path.as_deref());
+                if !ok {
+                    let sink = self.nodes.sinks.entry(sink_id).or_default();
+                    sink.auto_save_error = Some(
+                        "Save folder does not exist (directories are not created automatically)."
+                            .to_string(),
+                    );
+                    return;
+                }
+                (EvalResolution::Full, Some(resolved), true)
+            }
+            NodeJobLane::Place => (EvalResolution::Full, None, false),
+        };
+
+        let images = &self.images;
+        let Some(snapshot) = NodeEvalSnapshot::capture(
+            self.session.document(),
+            sink_id,
+            resolution,
+            save_path,
+            |asset| {
+                images.decoded(asset).map(|img| DecodedImage {
+                    width: img.width,
+                    height: img.height,
+                    rgba: Arc::clone(&img.rgba),
+                })
+            },
+        ) else {
+            if lane != NodeJobLane::Place {
+                let sink = self.nodes.sinks.entry(sink_id).or_default();
+                sink.eval_state =
+                    SinkEvalUiState::Error("Missing upstream image source".to_string());
+            }
+            return;
+        };
+
+        let title = match lane {
+            NodeJobLane::Preview => sink_display_title(self.session.document(), sink_id),
+            NodeJobLane::FullSave => {
+                format!(
+                    "Save {}",
+                    sink_display_title(self.session.document(), sink_id)
+                )
+            }
+            NodeJobLane::Place => {
+                format!(
+                    "Place {}",
+                    sink_display_title(self.session.document(), sink_id)
+                )
+            }
+        };
+
+        let (job_id, cancel_flag) = self.nodes.engine.submit(lane, snapshot);
+        let task_id = if force_task_manager {
+            Some(
+                self.tasks
+                    .start_with_icon(
+                        TaskKind::NodeCompute,
+                        "cpu",
+                        title.clone(),
+                        None,
+                        None,
+                        true,
+                        Arc::clone(&cancel_flag),
+                    )
+                    .0,
+            )
+        } else {
+            None
+        };
+
+        let signature = upstream_eval_signature(self.session.document(), sink_id);
+        let active_job = ActiveSinkJob {
+            job_id,
+            signature,
+            started_at: Instant::now(),
+            task_id,
+            title,
+            force_task_manager,
+            cancel_flag,
+        };
+        if lane == NodeJobLane::Place {
+            self.attach_output_place_job(active_job);
+        } else {
+            let sink = self.nodes.sinks.entry(sink_id).or_default();
+            match lane {
+                NodeJobLane::Preview => {
+                    if let Some(old) = sink.active_preview.replace(active_job)
+                        && let Some(old_tid) = old.task_id
+                    {
+                        self.tasks.mark_cancelled(old_tid, None);
+                    }
+                    sink.eval_state = SinkEvalUiState::Queued;
+                }
+                NodeJobLane::FullSave => {
+                    if let Some(old) = sink.active_save.replace(active_job)
+                        && let Some(old_tid) = old.task_id
+                    {
+                        self.tasks.mark_cancelled(old_tid, None);
+                    }
+                }
+                NodeJobLane::Place => {}
+            }
+        }
+        self.ensure_node_eval_pump(window, cx);
+    }
+
+    /// Stops any active job for the Process Manager `task_id`, cancels the sink in the worker pool,
+    /// AND turns `auto_enabled = false` via `Session::exec(SetNode)` so UI stays authoritative.
+    pub(crate) fn cancel_node_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) -> bool {
+        if self
+            .nodes
+            .output_place
+            .as_ref()
+            .and_then(|place| place.job.as_ref())
+            .and_then(|job| job.task_id)
+            == Some(task_id)
+        {
+            self.cancel_output_image_place();
+            cx.notify();
+            return true;
+        }
+        let mut target_sink: Option<ObjectId> = None;
+        for (&sink_id, sink) in &self.nodes.sinks {
+            if sink.active_preview.as_ref().and_then(|j| j.task_id) == Some(task_id)
+                || sink.active_save.as_ref().and_then(|j| j.task_id) == Some(task_id)
+            {
+                target_sink = Some(sink_id);
+                break;
+            }
+        }
+        let Some(sink_id) = target_sink else {
+            return false;
+        };
+        self.cancel_node_sink_and_disable_auto(sink_id, cx);
+        true
+    }
+
+    pub(crate) fn cancel_node_sink_and_disable_auto(
+        &mut self,
+        sink_id: ObjectId,
+        cx: &mut Context<Self>,
+    ) {
+        self.nodes.engine.cancel_sink(sink_id);
+        if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+            sink.debounce_due = None;
+            sink.debounce_scheduled = false;
+            sink.dirty = true;
+            sink.eval_state = SinkEvalUiState::Cancelled;
+            if let Some(job) = sink.active_preview.take()
+                && let Some(tid) = job.task_id
+            {
+                self.tasks
+                    .mark_cancelled(tid, Some("Stopped (Auto disabled)".to_string()));
+            }
+            if let Some(job) = sink.active_save.take()
+                && let Some(tid) = job.task_id
+            {
+                self.tasks
+                    .mark_cancelled(tid, Some("Stopped (Auto disabled)".to_string()));
+            }
+        }
+        if let Some(Payload::Node(mut node)) = self.session.document().object_payload(sink_id)
+            && let NodeParams::ImageOutput(ref mut settings) = node.params
+            && settings.auto_enabled
+        {
+            settings.auto_enabled = false;
+            let _ = self.session.exec(SetNode {
+                id: sink_id,
+                node,
+                coalesce: false,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_node_params(
+        &mut self,
+        id: ObjectId,
+        params: NodeParams,
+        coalesce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Payload::Node(mut node)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        if node.params == params {
+            return;
+        }
+        node.params = params;
+        node.sync_height();
+        let _ = self.session.exec(SetNode { id, node, coalesce });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_node_collapsed(
+        &mut self,
+        id: ObjectId,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Payload::Node(mut node)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        if node.collapsed == collapsed {
+            return;
+        }
+        node.collapsed = collapsed;
+        node.sync_height();
+        let _ = self.session.exec(SetNode {
+            id,
+            node,
+            coalesce: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_node_math_op(&mut self, id: ObjectId, op: MathOp, cx: &mut Context<Self>) {
+        let Some(Payload::Node(node)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        if let NodeParams::Math { a, b, .. } = node.params {
+            self.set_node_params(id, NodeParams::Math { op, a, b }, false, cx);
+        }
+    }
+
+    pub(crate) fn place_node_at(
+        &mut self,
+        kind: NodeKind,
+        world_center: Vec2,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectId> {
+        let node = NodePayload::new(kind);
+        let translation = Vec2::new(
+            world_center.x - node.width * 0.5,
+            world_center.y - node.height * 0.5,
+        );
+        let title = kind.default_title().to_string();
+        let OpResult::Done(id) = self.session.exec(AddObject {
+            name: title,
+            object: NewObject::Node(node),
+            transform: Transform2D {
+                translation,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            return None;
+        };
+        self.session.select_only(id);
+        self.nodes.hovered_wire = None;
+        // Return Node tool to Idle (keep ToolKind::Node active) so user can pick another node or wire.
+        self.nodes.tool_mode = NodeToolMode::Idle;
+        self.nodes.open_category = None;
+        cx.notify();
+        Some(id)
+    }
+
+    pub(crate) fn handle_node_tool_pointer(
+        &mut self,
+        pointer: CanvasPointer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hit_id = pointer.hit.as_deref().and_then(parse_object_key);
+        let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
+        let world = self.session.context().viewport().screen_to_world(screen);
+        match self.nodes.tool_mode {
+            NodeToolMode::Idle => {
+                self.nodes.open_category = None;
+                // Left click selects or marquees. Slash-cutting wires is a right-drag.
+                self.begin_select(pointer, window, cx);
+            }
+            NodeToolMode::GetSocket => {
+                self.nodes.open_category = None;
+                if let Some(id) = hit_id {
+                    self.open_output_picker(id, Some(pointer.position), cx);
+                } else {
+                    self.nodes.flow.cancel();
+                    cx.notify();
+                }
+            }
+            NodeToolMode::Place(kind) => {
+                self.nodes.open_category = None;
+                if let Some(id) = hit_id {
+                    self.nodes.tool_mode = NodeToolMode::Idle;
+                    self.session.select_only(id);
+                    cx.notify();
+                } else if let Some(cid) = self.hit_test_wire(screen) {
+                    // Drop the armed node onto the wire. Compatible sockets
+                    // reconnect; otherwise the wire falls off.
+                    if self.place_node_on_wire(kind, world, cid, cx).is_none() {
+                        self.place_node_at(kind, world, window, cx);
+                    }
+                } else {
+                    self.place_node_at(kind, world, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Opens the output socket picker for `object_id`.
+    ///
+    /// `cursor` is the stage-local click. `None` anchors the menu beside the object,
+    /// which is what an ObjectBar Pull Socket button uses.
+    pub(crate) fn open_output_picker(
+        &mut self,
+        object_id: ObjectId,
+        cursor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let has_outputs = self
+            .session
+            .document()
+            .object_sockets(object_id)
+            .iter()
+            .any(|def| def.dir == SocketDir::Out);
+        if !has_outputs {
+            self.nodes.flow.cancel();
+            self.show_toast(
+                SnackbarKind::Warning,
+                "This object has no exposed output sockets.",
+                cx,
+            );
+            return;
+        }
+        self.nodes.output_popover = None;
+        self.nodes.wire_cut = None;
+        self.nodes.hovered_wire = None;
+        self.nodes.picker_cursor = cursor;
+        self.session.select_only(object_id);
+        self.nodes.flow.open_output(object_id);
+        cx.notify();
+    }
+
+    pub(crate) fn start_carrying_wire(
+        &mut self,
+        source_obj: ObjectId,
+        out_key: SocketKey,
+        cursor_screen: Vec2,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(def) = self
+            .session
+            .document()
+            .get_socket(source_obj, out_key, SocketDir::Out)
+        else {
+            return;
+        };
+        self.nodes.output_popover = None;
+        self.nodes.wire_cut = None;
+        self.nodes.hovered_wire = None;
+        self.nodes.flow.start_carrying(
+            source_obj,
+            out_key.as_str(),
+            out_key.display_label(),
+            socket_type_to_ui(def.ty),
+            point(px(cursor_screen.x), px(cursor_screen.y)),
+        );
+        cx.notify();
+    }
+
+    /// Handles clicking an object while carrying a wire (`CarryingWire` -> `PickingInput` or cancel).
+    pub(crate) fn handle_carrying_wire_click_object(
+        &mut self,
+        target_obj: ObjectId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.nodes.place_picker = None;
+        let has_inputs = self
+            .session
+            .document()
+            .object_sockets(target_obj)
+            .iter()
+            .any(|def| def.dir == SocketDir::In);
+        let carry_cursor = match &self.nodes.flow {
+            NodeConnectFlow::CarryingWire { cursor, .. } => Some(*cursor),
+            _ => None,
+        };
+        match self.nodes.flow.click_target(target_obj, has_inputs) {
+            NodeFlowTargetAction::NotCarrying => false,
+            NodeFlowTargetAction::CancelledSameSource => {
+                self.nodes.wire_cut = None;
+                self.nodes.hovered_wire = None;
+                cx.notify();
+                true
+            }
+            NodeFlowTargetAction::NoInputs => {
+                self.nodes.wire_cut = None;
+                self.nodes.hovered_wire = None;
+                self.show_toast(
+                    SnackbarKind::Warning,
+                    "This object has no input sockets.",
+                    cx,
+                );
+                cx.notify();
+                true
+            }
+            NodeFlowTargetAction::OpenedInputPicker => {
+                self.nodes.picker_cursor = carry_cursor;
+                self.nodes.wire_cut = None;
+                self.nodes.hovered_wire = None;
+                self.session.select_only(target_obj);
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    pub(crate) fn connect_carrying_to_input(
+        &mut self,
+        target_obj: ObjectId,
+        in_key: SocketKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((source_obj, out_key_str, _)) = self.nodes.flow.pending_source() else {
+            return;
+        };
+        let Some(out_key) = SocketKey::parse(out_key_str.as_ref()) else {
+            return;
+        };
+        let compatible = self
+            .session
+            .document()
+            .compatible_inputs(source_obj, out_key, target_obj)
+            .iter()
+            .any(|def| def.key == in_key);
+        if !compatible {
+            self.show_toast(
+                SnackbarKind::Warning,
+                "Incompatible socket type or cycle.",
+                cx,
+            );
+            return;
+        }
+        self.connect_wire(source_obj, out_key, target_obj, in_key, cx);
+    }
+
+    pub(crate) fn start_node_header_drag(
+        &mut self,
+        node_id: ObjectId,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.handle_carrying_wire_click_object(node_id, cx) {
+            return;
+        }
+        self.nodes.output_popover = None;
+        self.nodes.wire_cut = None;
+        self.nodes.hovered_wire = None;
+        self.nodes.flow.cancel();
+        if !self.session.selection().contains(node_id) {
+            self.session.select_only(node_id);
+        }
+        let origin = Vec2::new(pos.x.as_f32(), pos.y.as_f32());
+        if self.session.invoke_translate(origin).is_done() {
+            self.drag = Some(Drag::Move(MoveDrag {
+                origin,
+                active: true,
+                duplicate: window.modifiers().alt,
+            }));
+            self.ensure_drag_poll(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn connect_wire(
+        &mut self,
+        from_object: ObjectId,
+        from_socket: SocketKey,
+        to_object: ObjectId,
+        to_socket: SocketKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_multi = self
+            .session
+            .document()
+            .get_socket(to_object, to_socket, SocketDir::In)
+            .is_some_and(|def| def.multi);
+        let result = if is_multi {
+            self.session.exec(ConnectSockets {
+                from_object,
+                from_socket,
+                to_object,
+                to_socket,
+            })
+        } else {
+            self.session.exec(RewireSocket {
+                from_object,
+                from_socket,
+                to_object,
+                to_socket,
+            })
+        };
+        if result.is_done() {
+            self.nodes.flow.cancel();
+            self.nodes.hovered_wire = None;
+            if self.nodes.tool_mode == NodeToolMode::GetSocket {
+                self.nodes.tool_mode = NodeToolMode::Idle;
+            }
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn disconnect_socket_wires(
+        &mut self,
+        object_id: ObjectId,
+        dir: SocketDir,
+        key: SocketKey,
+        cx: &mut Context<Self>,
+    ) {
+        let doc = self.session.document();
+        let conn_ids: Vec<ConnectionId> = match dir {
+            SocketDir::In => doc
+                .connection_to_input(object_id, key)
+                .map(|(cid, _)| vec![cid])
+                .unwrap_or_default(),
+            SocketDir::Out => doc
+                .connections_from(object_id)
+                .into_iter()
+                .filter_map(|(cid, c)| (c.from_socket == key).then_some(cid))
+                .collect(),
+        };
+        for cid in conn_ids {
+            let _ = self.session.exec(DisconnectSockets { connection: cid });
+            if self.nodes.hovered_wire == Some(cid) {
+                self.nodes.hovered_wire = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn wire_endpoints_screen(
+        &self,
+        conn: duckx_core::Connection,
+    ) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let doc = self.session.document();
+        let viewport = self.session.context().viewport();
+        let stack_width = (self.themes.theme.node.socket_stack.width * viewport.zoom()).max(3.0);
+        let from_bounds = object_screen_bounds(doc, viewport, conn.from_object)?;
+        let to_bounds = object_screen_bounds(doc, viewport, conn.to_object)?;
+        let from_sockets = object_sockets_ui(doc, conn.from_object);
+        let to_sockets = object_sockets_ui(doc, conn.to_object);
+        let from_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+            from_bounds,
+            SocketDirectionUi::Output,
+            &from_sockets,
+            conn.from_socket.as_str(),
+            stack_width,
+        )?;
+        let to_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+            to_bounds,
+            SocketDirectionUi::Input,
+            &to_sockets,
+            conn.to_socket.as_str(),
+            stack_width,
+        )?;
+        Some((from_pt, to_pt))
+    }
+
+    pub(crate) fn hit_test_wire(&self, screen: Vec2) -> Option<ConnectionId> {
+        let doc = self.session.document();
+        let target = point(px(screen.x), px(screen.y));
+        for (cid, conn) in doc.iter_connections() {
+            let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
+                continue;
+            };
+            if wire_hit_test(from_pt, to_pt, target, px(WIRE_HIT_TOLERANCE_PX)) {
+                return Some(cid);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn wires_intersecting_segment(&self, start: Vec2, end: Vec2) -> Vec<ConnectionId> {
+        let doc = self.session.document();
+        let cs = point(px(start.x), px(start.y));
+        let ce = point(px(end.x), px(end.y));
+        let mut hits = Vec::new();
+        for (cid, conn) in doc.iter_connections() {
+            if let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn)
+                && wire_intersects_segment(from_pt, to_pt, cs, ce)
+            {
+                hits.push(cid);
+            }
+        }
+        hits
+    }
+
+    pub(crate) fn update_hovered_wire(&mut self, screen: Vec2, cx: &mut Context<Self>) {
+        let doc = self.session.document();
+        if !self.nodes.flow.is_idle()
+            || self.nodes.wire_cut.is_some()
+            || self.drag.is_some()
+            || doc.connection_count() == 0
+        {
+            if self.nodes.hovered_wire.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let viewport = self.session.context().viewport();
+        let pt = point(px(screen.x), px(screen.y));
+        let over_object = doc
+            .iter_objects()
+            .filter_map(|(id, _)| object_screen_bounds(doc, viewport, id))
+            .any(|b| b.contains(&pt));
+        let next = if over_object {
+            None
+        } else {
+            self.hit_test_wire(screen)
+        };
+        if next != self.nodes.hovered_wire {
+            self.nodes.hovered_wire = next;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cut_wire(&mut self, cid: ConnectionId, cx: &mut Context<Self>) -> bool {
+        if self
+            .session
+            .exec(DisconnectSockets { connection: cid })
+            .is_done()
+        {
+            self.nodes.hovered_wire = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn finish_wire_cut(
+        &mut self,
+        end: Vec2,
+        start_pointer: Option<CanvasPointer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut cut) = self.nodes.wire_cut.take() else {
+            return;
+        };
+        cut.update(point(px(end.x), px(end.y)));
+        if cut.is_slash() {
+            let start = Vec2::new(cut.start.x.as_f32(), cut.start.y.as_f32());
+            let to_remove = self.wires_intersecting_segment(start, end);
+            for cid in to_remove {
+                let _ = self.session.exec(DisconnectSockets { connection: cid });
+            }
+            self.nodes.hovered_wire = None;
+            cx.notify();
+        } else if let Some(cid) =
+            self.hit_test_wire(Vec2::new(cut.start.x.as_f32(), cut.start.y.as_f32()))
+        {
+            self.cut_wire(cid, cx);
+        } else if let Some(ptr) = start_pointer {
+            self.open_menu(ptr, window, cx);
+        } else {
+            self.session.clear_selection();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn prompt_image_input_file(
+        &mut self,
+        node_id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(rx) = cx.update(|_, cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Choose image".into()),
+                })
+            }) else {
+                return;
+            };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(Payload::Node(node)) = this.session.document().object_payload(node_id)
+                else {
+                    return;
+                };
+                if !matches!(node.params, NodeParams::ImageInput { .. }) {
+                    return;
+                }
+                this.set_node_params(
+                    node_id,
+                    NodeParams::ImageInput {
+                        source: path.to_string_lossy().into_owned(),
+                    },
+                    false,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_output_save_path(
+        &mut self,
+        sink_id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = self
+            .doc_io
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = format!(
+            "{}.png",
+            self.session
+                .document()
+                .object(sink_id)
+                .map(|o| o.name().trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("output")
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&start_dir, Some(&suggested)))
+            else {
+                return;
+            };
+            let Ok(Ok(Some(mut chosen))) = rx.await else {
+                return;
+            };
+            if chosen.extension().is_none() {
+                chosen.set_extension("png");
+            }
+            let _ = this.update(cx, |this, cx| {
+                let Some(Payload::Node(mut node)) =
+                    this.session.document().object_payload(sink_id)
+                else {
+                    return;
+                };
+                let NodeParams::ImageOutput(ref mut settings) = node.params else {
+                    return;
+                };
+                let normalized = normalize_auto_save_path(&chosen, this.doc_io.path.as_deref());
+                let (_, parent_ok) =
+                    resolve_auto_save_path(&normalized, this.doc_io.path.as_deref());
+                if !parent_ok {
+                    this.nodes.sinks.entry(sink_id).or_default().auto_save_error = Some(
+                        "Selected folder does not exist (directories are not created automatically)."
+                            .to_string(),
+                    );
+                } else {
+                    this.nodes.sinks.entry(sink_id).or_default().auto_save_error = None;
+                }
+                settings.auto_save_path = Some(normalized);
+                let _ = this.session.exec(SetNode {
+                    id: sink_id,
+                    node,
+                    coalesce: false,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_core::math::Vec2;
+    use duckx_core::{PreviewResolution, Session};
+
+    #[test]
+    fn normalize_and_resolve_save_path_prefers_doc_relative_and_never_creates_dirs() {
+        let temp = std::env::temp_dir().join("duckx_node_path_norm_test");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("exports")).unwrap();
+        let doc_file = temp.join("project.duckx");
+
+        let inside = temp.join("exports").join("out.png");
+        let rel = normalize_auto_save_path(&inside, Some(&doc_file));
+        assert_eq!(rel, "exports/out.png");
+
+        let (resolved_ok, exists_ok) = resolve_auto_save_path(&rel, Some(&doc_file));
+        assert_eq!(resolved_ok, inside);
+        assert!(exists_ok);
+
+        let missing_rel = "does_not_exist/nested/out.png";
+        let (resolved_missing, exists_missing) =
+            resolve_auto_save_path(missing_rel, Some(&doc_file));
+        assert!(!exists_missing);
+        assert!(!resolved_missing.parent().unwrap().exists());
+
+        let outside = std::env::temp_dir().join("other_dir_for_duckx_test.png");
+        let abs = normalize_auto_save_path(&outside, Some(&doc_file));
+        assert_eq!(PathBuf::from(&abs), outside);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn upstream_eval_signature_ignores_auto_flags_and_transform_but_tracks_params_and_wires() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(val_id) = session.exec(AddObject {
+            name: "Val".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Value)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        let OpResult::Done(inv_id) = session.exec(AddObject {
+            name: "Invert".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Invert)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        let OpResult::Done(sink_id) = session.exec(AddObject {
+            name: "Out".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: inv_id,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: sink_id,
+                    to_socket: SocketKey::IMAGE,
+                })
+                .is_done()
+        );
+        let sig0 = upstream_eval_signature(session.document(), sink_id);
+
+        // Changing auto_enabled / auto_delay_ms / auto_save_path must NOT invalidate signature.
+        let Payload::Node(mut sink_node) = session.document().object_payload(sink_id).unwrap()
+        else {
+            panic!();
+        };
+        sink_node.params = NodeParams::ImageOutput(OutputSettings {
+            auto_enabled: false,
+            auto_delay_ms: 900,
+            preview: PreviewResolution::Percent(50),
+            auto_save_enabled: false,
+            auto_save_path: Some("out.png".into()),
+        });
+        assert!(
+            session
+                .exec(SetNode {
+                    id: sink_id,
+                    node: sink_node.clone(),
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        assert_eq!(upstream_eval_signature(session.document(), sink_id), sig0);
+
+        // Changing preview resolution DOES change signature.
+        if let NodeParams::ImageOutput(ref mut s) = sink_node.params {
+            s.preview = PreviewResolution::LongEdge(128);
+        }
+        assert!(
+            session
+                .exec(SetNode {
+                    id: sink_id,
+                    node: sink_node,
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        let sig1 = upstream_eval_signature(session.document(), sink_id);
+        assert_ne!(sig1, sig0);
+
+        // Connecting Val -> Invert.amount changes signature and changing Val changes signature.
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: val_id,
+                    from_socket: SocketKey::VALUE,
+                    to_object: inv_id,
+                    to_socket: SocketKey::AMOUNT,
+                })
+                .is_done()
+        );
+        let sig2 = upstream_eval_signature(session.document(), sink_id);
+        assert_ne!(sig2, sig1);
+    }
+}

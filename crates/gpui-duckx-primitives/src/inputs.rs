@@ -37,6 +37,7 @@ type BoolCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type IndexCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type FloatCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 type VecFloatCallback = Rc<dyn Fn(Vec<f32>, &mut Window, &mut App)>;
+type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Binary toggle switch (`switch.active_bg`, circular knob per DESIGN.md §3.2 rule 5).
 #[derive(IntoElement)]
@@ -106,7 +107,7 @@ impl Switch {
 impl RenderOnce for Switch {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
         let is_active = self.checked || self.force_state == Some(InteractionState::Active);
@@ -272,7 +273,7 @@ impl Checkbox {
 impl RenderOnce for Checkbox {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
         let is_active = self.checked
@@ -482,6 +483,7 @@ impl RenderOnce for ToggleButton {
 pub struct SegmentedOption {
     pub label: SharedString,
     pub icon: Option<SharedString>,
+    pub tooltip: Option<SharedString>,
 }
 
 impl SegmentedOption {
@@ -489,12 +491,31 @@ impl SegmentedOption {
         Self {
             label: label.into(),
             icon: None,
+            tooltip: None,
+        }
+    }
+
+    /// Tabler icon with no text label. The control sizes it with `IconSize::FillHeight`.
+    pub fn icon_only(name: impl Into<SharedString>) -> Self {
+        Self {
+            label: SharedString::default(),
+            icon: Some(name.into()),
+            tooltip: None,
         }
     }
 
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
         self.icon = Some(name.into());
         self
+    }
+
+    pub fn tooltip(mut self, title: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(title.into());
+        self
+    }
+
+    pub fn is_icon_only(&self) -> bool {
+        self.icon.is_some() && self.label.is_empty()
     }
 }
 
@@ -572,7 +593,7 @@ impl SegmentedControl {
 impl RenderOnce for SegmentedControl {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let item_h = (sizes.pill - theme.frame.medium.padding * 2.0).max(sizes.chip);
         let item_radius = px(theme.frame.radius(FrameTier::Small));
         let hover_bg = to_hsla(theme.button_hover_bg());
@@ -595,6 +616,13 @@ impl RenderOnce for SegmentedControl {
         let on_select = self.on_select;
         let disabled = self.disabled;
         let fill_horizontal = self.fill && self.orientation == SegmentedOrientation::Horizontal;
+        let icon_pad = if item_h < sizes.button_md {
+            sizes.inset_icon_compact
+        } else if item_h < sizes.button_lg {
+            sizes.inset_icon_medium
+        } else {
+            sizes.inset_icon
+        };
 
         for (ix, opt) in self.options.into_iter().enumerate() {
             let active = ix == self.selected;
@@ -615,6 +643,7 @@ impl RenderOnce for SegmentedControl {
             };
             let item_id: SharedString = format!("{}-seg-{ix}", self.id).into();
             let cb = on_select.clone();
+            let icon_only = opt.is_icon_only();
             // Filled segments share the track. Without a zero minimum, each
             // option keeps its label width and the last one paints past the border.
             let item_pad = if fill_horizontal {
@@ -626,8 +655,16 @@ impl RenderOnce for SegmentedControl {
             let mut item = div()
                 .id(item_id)
                 .h(px(item_h))
-                .px(px(item_pad))
-                .when(fill_horizontal, |d| d.flex_1().min_w_0().overflow_hidden())
+                .when(!icon_only, |d| d.px(px(item_pad)))
+                .when(icon_only, |d| {
+                    // Icon-only segments use the same padding scale as icon-only
+                    // buttons so the glyph fills the row instead of a fixed pixel size.
+                    d.p(px(icon_pad)).min_h(px(item_h)).min_w(px(item_h))
+                })
+                .when(fill_horizontal && !icon_only, |d| {
+                    d.flex_1().min_w_0().overflow_hidden()
+                })
+                .when(fill_horizontal && icon_only, |d| d.flex_1().flex_shrink_0())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -651,27 +688,39 @@ impl RenderOnce for SegmentedControl {
                 });
 
             if let Some(ic) = opt.icon {
+                let icon = Icon::new(ic).color(fg).theme(theme.clone());
+                let icon = if icon_only {
+                    icon.fill_height()
+                } else {
+                    icon.size(px(sizes.icon_small))
+                };
+                item = item.child(icon);
+            }
+            if !opt.label.is_empty() {
+                let mut label = Text::new(opt.label)
+                    .sm()
+                    .medium()
+                    .color(fg)
+                    .nowrap()
+                    .theme(theme.clone());
+                if fill_horizontal {
+                    label = label.truncate();
+                }
                 item = item.child(
-                    Icon::new(ic)
-                        .size(px(sizes.icon_small))
-                        .color(fg)
-                        .theme(theme.clone()),
+                    div()
+                        .when(fill_horizontal, |d| d.min_w_0().overflow_hidden())
+                        .child(label),
                 );
             }
-            let mut label = Text::new(opt.label)
-                .sm()
-                .medium()
-                .color(fg)
-                .nowrap()
-                .theme(theme.clone());
-            if fill_horizontal {
-                label = label.truncate();
+            if let Some(tip) = opt.tooltip {
+                let tip_theme = theme.clone();
+                item = item.tooltip(move |_, cx| {
+                    Tooltip::new(tip.clone())
+                        .theme(tip_theme.clone())
+                        .density(density)
+                        .into_view(cx)
+                });
             }
-            item = item.child(
-                div()
-                    .when(fill_horizontal, |d| d.min_w_0().overflow_hidden())
-                    .child(label),
-            );
 
             track = track.child(item);
         }
@@ -777,7 +826,7 @@ impl Slider {
 impl RenderOnce for Slider {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let min = *self.range.start();
         let max = *self.range.end();
         let span = (max - min).abs().max(f32::EPSILON);
@@ -1458,10 +1507,12 @@ pub struct NumberInput {
     show_steppers: bool,
     disabled: bool,
     driven: bool,
+    active: bool,
     force_state: Option<InteractionState>,
     tooltip_title: Option<SharedString>,
     tooltip_description: Option<SharedString>,
     on_change: Option<FloatCallback>,
+    on_click: Option<ActionCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -1486,10 +1537,12 @@ impl NumberInput {
             show_steppers: true,
             disabled: false,
             driven: false,
+            active: false,
             force_state: None,
             tooltip_title: None,
             tooltip_description: None,
             on_change: None,
+            on_click: None,
             theme: None,
             density: None,
         }
@@ -1557,6 +1610,17 @@ impl NumberInput {
         self
     }
 
+    /// Returns the outer width for a compact, label-less, stepper-less [`NumberInput`] sized to
+    /// display `digits` monospace characters plus the inline editing caret without clipping,
+    /// derived from `theme.typography.md` and `density.sizes().inset_x_compact`.
+    pub fn compact_digits_width(digits: usize, theme: &Theme, density: Density) -> Pixels {
+        let sizes = theme.control_sizes(density);
+        let font_size = theme.typography.size(TextSize::Md);
+        let chars = digits.max(1) as f32;
+        let content_w = (chars * 0.65 * font_size + 2.0).ceil();
+        px(2.0 + 2.0 * sizes.inset_x_compact + content_w)
+    }
+
     /// Uses compact field-row height (`sizes.field_row`: `24px` Desktop / `36px` Touch).
     pub fn compact(mut self) -> Self {
         self.compact = true;
@@ -1587,6 +1651,13 @@ impl NumberInput {
         self
     }
 
+    /// Highlights the field border with the active accent color while keeping it interactive
+    /// (for example, while an anchored popup is open).
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
     pub fn force_state(mut self, state: Option<InteractionState>) -> Self {
         self.force_state = state;
         self
@@ -1609,6 +1680,12 @@ impl NumberInput {
         self
     }
 
+    /// Fires when the center display region is clicked without initiating a drag-scrub.
+    pub fn on_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(cb));
+        self
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -1623,7 +1700,7 @@ impl NumberInput {
 impl RenderOnce for NumberInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let min = *self.range.start();
         let max = *self.range.end();
         let allow_decimal = self.allow_decimal;
@@ -1636,7 +1713,7 @@ impl RenderOnce for NumberInput {
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
         let is_hover = self.force_state == Some(InteractionState::Hover);
-        let is_active = self.force_state == Some(InteractionState::Active);
+        let is_active = self.active || self.force_state == Some(InteractionState::Active);
         let interactive = !is_disabled && !is_driven && self.force_state.is_none();
         let can_edit = interactive && self.on_change.is_some();
         let visible_label = self.label.filter(|l| self.show_label && !l.is_empty());
@@ -1869,7 +1946,7 @@ impl RenderOnce for NumberInput {
 
         field = field
             .when(self.show_steppers, |d| d.px(px(theme.frame.medium.padding)))
-            .when(interactive, |d| {
+            .when(interactive && !is_active, |d| {
                 d.hover(move |s| s.border_color(hover_border))
             });
 
@@ -1968,12 +2045,26 @@ impl RenderOnce for NumberInput {
                 });
         }
 
+        if interactive && let Some(on_click) = self.on_click {
+            if !(can_edit && self.on_change.is_some()) {
+                center = center.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+            }
+            center = center.on_click(move |_, window, cx| {
+                on_click(window, cx);
+            });
+        }
+
         if self.show_steppers {
             // Minus button
             let dec_btn = div()
                 .id(SharedString::from(format!("{}-dec", self.id)))
                 .w(stepper_side)
                 .h(stepper_side)
+                .min_w(stepper_side)
+                .min_h(stepper_side)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2005,6 +2096,9 @@ impl RenderOnce for NumberInput {
                 .id(SharedString::from(format!("{}-inc", self.id)))
                 .w(stepper_side)
                 .h(stepper_side)
+                .min_w(stepper_side)
+                .min_h(stepper_side)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2363,7 +2457,7 @@ impl VectorInput {
 impl RenderOnce for VectorInput {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let gap = theme.frame.gap(FrameTier::Small);
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
@@ -2659,7 +2753,7 @@ impl TextInput {
 impl RenderOnce for TextInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
         let is_hover = self.force_state == Some(InteractionState::Hover);
@@ -3075,6 +3169,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn segmented_option_icon_only_hides_the_label() {
+        let opt = SegmentedOption::icon_only("plus").tooltip("Add");
+        assert!(opt.is_icon_only());
+        assert!(opt.label.is_empty());
+        assert_eq!(opt.icon.as_deref(), Some("plus"));
+        assert_eq!(opt.tooltip.as_deref(), Some("Add"));
+
+        let labeled = SegmentedOption::new("Add").icon("plus");
+        assert!(!labeled.is_icon_only());
+        assert!(labeled.tooltip.is_none());
+    }
+
+    #[test]
     fn number_draft_formatting_normalizes_negative_zero() {
         assert_eq!(format_number_draft(-0.0, 0), "0");
         assert_eq!(format_number_draft(-0.0, 1), "0.0");
@@ -3210,6 +3317,23 @@ mod tests {
         assert_eq!(format_number_display(0.001, 1, true), "0.0");
         assert_eq!(format_number_display(-4.0, 0, true), "-4");
         assert_eq!(normalize_number_value(12.6, 0.0, 100.0, false), 13.0);
+    }
+
+    #[test]
+    fn number_input_compact_digits_width_scales_with_density_and_typography() {
+        let mut theme = Theme::duckx_light();
+        let w_desktop = NumberInput::compact_digits_width(3, &theme, Density::Desktop);
+        let w_touch = NumberInput::compact_digits_width(3, &theme, Density::Touch);
+        assert_eq!(w_desktop, px(44.0));
+        assert_eq!(w_touch, px(52.0));
+        assert!(
+            NumberInput::compact_digits_width(0, &theme, Density::Desktop)
+                == NumberInput::compact_digits_width(1, &theme, Density::Desktop)
+        );
+
+        theme.typography.md = 14.0;
+        let w_larger_font = NumberInput::compact_digits_width(3, &theme, Density::Desktop);
+        assert!(w_larger_font > w_desktop);
     }
 
     #[test]
@@ -3354,5 +3478,18 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn number_input_supports_active_and_on_click() {
+        let default_num = NumberInput::new("num-default", 4.0, 0.0..=64.0);
+        assert!(!default_num.active);
+        assert!(default_num.on_click.is_none());
+
+        let active_num = NumberInput::new("num-active", 4.0, 0.0..=64.0)
+            .active(true)
+            .on_click(|_, _| {});
+        assert!(active_num.active);
+        assert!(active_num.on_click.is_some());
     }
 }

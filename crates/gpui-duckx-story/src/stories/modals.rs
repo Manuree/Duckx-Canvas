@@ -181,6 +181,10 @@ pub fn build_settings_modal_widget(
             this.state.settings_props.snap_to_grid = on;
             cx.notify();
         }))
+        .on_toggle_topbar_recent(bind(cx, |this, on, _, cx| {
+            this.state.settings_props.topbar_recent_enabled = on;
+            cx.notify();
+        }))
         .on_bento_gap(bind(cx, |this, v: f32, _, cx| {
             this.state.settings_props.bento_gap = v.round();
             cx.notify();

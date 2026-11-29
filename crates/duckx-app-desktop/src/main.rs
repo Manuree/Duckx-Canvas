@@ -2,16 +2,41 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
+mod comic;
+mod copy_files;
+mod copy_files_modal;
+mod copy_files_scan;
 mod editor;
+mod file_ops;
 mod images;
+mod platform_host;
 mod project;
+mod recent_docs;
+mod recovery;
+mod style_store;
+mod tasks;
 mod text_edit;
 mod theme_host;
+mod toolbar;
+mod tortoise_svn;
+
+use std::path::PathBuf;
 
 use editor::Editor;
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_duckx::FilesystemAssets;
 use gpui_platform::application;
+
+fn startup_duckx_path() -> Option<PathBuf> {
+    std::env::args_os().skip(1).map(PathBuf::from).find(|path| {
+        path.is_file()
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("duckx"))
+    })
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -23,13 +48,14 @@ fn main() {
         let _ = std::env::set_current_dir(dir);
     }
 
+    let initial_path = startup_duckx_path();
     let assets = FilesystemAssets::discover();
-    application().with_assets(assets).run(|cx: &mut App| {
+    application().with_assets(assets).run(move |cx: &mut App| {
         text_edit::bind_text_keys(cx);
         if let Err(err) = gpui_duckx::load_ui_fonts(cx) {
             log::warn!("Failed to load UI fonts: {err:#}");
         }
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1024.0), px(768.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -40,7 +66,10 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_window, cx| cx.new(Editor::new),
+            move |window, cx| {
+                let initial = initial_path.clone();
+                cx.new(|cx| Editor::new(initial, window, cx))
+            },
         )
         .expect("failed to open Duckx Canvas");
 

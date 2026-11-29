@@ -111,13 +111,22 @@ impl SpatialIndex {
     }
 
     /// The front-most object whose bounds contain `point`.
+    #[allow(dead_code)]
     pub fn hit_test(&self, point: Vec2) -> Option<ObjectId> {
+        self.hits_at(point).into_iter().next()
+    }
+
+    /// Objects whose bounds contain `point`, front-most first.
+    pub fn hits_at(&self, point: Vec2) -> Vec<ObjectId> {
         let envelope = AABB::from_point([point.x, point.y]);
-        self.tree
+        let mut hits: Vec<Item> = self
+            .tree
             .locate_in_envelope_intersecting(&envelope)
+            .copied()
             .filter(|item| item.aabb().contains(point))
-            .max_by_key(|item| item.rank())
-            .map(|item| item.id)
+            .collect();
+        hits.sort_by(|a, b| b.rank().cmp(&a.rank()));
+        hits.into_iter().map(|item| item.id).collect()
     }
 }
 

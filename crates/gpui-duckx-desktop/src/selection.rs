@@ -417,6 +417,8 @@ type RadiusHandleCallback = Rc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut Ap
 struct HandleSpec {
     kind: SelectionHandle,
     shape: HandleShape,
+    selected: bool,
+    hit_size: Option<f32>,
     pos: Point<Pixels>,
     cursor: CursorStyle,
     on_down: Option<PointCallback>,
@@ -450,6 +452,7 @@ pub struct SelectionOverlay {
     geometry: SelectionGeometry,
     show_outline: bool,
     show_scale_handles: bool,
+    show_corner_handles: bool,
     show_rotation_handle: bool,
     corner_radii: Option<[f32; 4]>,
     active_handle: Option<SelectionHandle>,
@@ -471,6 +474,7 @@ impl SelectionOverlay {
             },
             show_outline: true,
             show_scale_handles: true,
+            show_corner_handles: true,
             show_rotation_handle: true,
             corner_radii: None,
             active_handle: None,
@@ -517,6 +521,13 @@ impl SelectionOverlay {
 
     pub fn show_scale_handles(mut self, show: bool) -> Self {
         self.show_scale_handles = show;
+        self
+    }
+
+    /// When `false`, box overlays omit the four corner scale handles and keep the edge handles.
+    /// Defaults to `true`.
+    pub fn show_corner_handles(mut self, show: bool) -> Self {
+        self.show_corner_handles = show;
         self
     }
 
@@ -626,14 +637,19 @@ impl SelectionOverlay {
     }
 
     fn handle_slot(&self, spec: HandleSpec, theme: &Theme, density: Density) -> gpui::Div {
-        let (is_active, slot_size, slot_half) =
-            self.slot_geometry(spec.kind, layout::SELECTION_HANDLE);
+        let (is_active, slot_size, _) = self.slot_geometry(spec.kind, layout::SELECTION_HANDLE);
+        let box_size = spec.hit_size.unwrap_or(slot_size).max(slot_size);
+        let box_half = box_size * 0.5;
         div()
             .absolute()
-            .left(spec.pos.x - px(slot_half))
-            .top(spec.pos.y - px(slot_half))
-            .w(px(slot_size))
-            .h(px(slot_size))
+            .left(spec.pos.x - px(box_half))
+            .top(spec.pos.y - px(box_half))
+            .w(px(box_size))
+            .h(px(box_size))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(spec.cursor)
             .when_some(spec.on_down, |el, f| {
                 el.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                     cx.stop_propagation();
@@ -644,7 +660,7 @@ impl SelectionOverlay {
                 CanvasHandle::square()
                     .shape(spec.shape)
                     .size(px(slot_size))
-                    .selected(true)
+                    .selected(spec.selected)
                     .active(is_active)
                     .cursor(spec.cursor)
                     .theme(theme.clone())
@@ -748,6 +764,8 @@ impl RenderOnce for SelectionOverlay {
                         HandleSpec {
                             kind: SelectionHandle::Rotate,
                             shape: HandleShape::Circle,
+                            selected: true,
+                            hit_size: None,
                             pos: rot_pt,
                             cursor: CursorStyle::PointingHand,
                             on_down: self.on_rotate_handle_down.clone(),
@@ -766,7 +784,9 @@ impl RenderOnce for SelectionOverlay {
                         root = root.child(self.handle_slot(
                             HandleSpec {
                                 kind: SelectionHandle::Scale(handle),
-                                shape: HandleShape::Square,
+                                shape: HandleShape::Circle,
+                                selected: false,
+                                hit_size: Some(16.0),
                                 pos,
                                 cursor: CursorStyle::PointingHand,
                                 on_down: cb,
@@ -796,6 +816,8 @@ impl SelectionOverlay {
                 HandleSpec {
                     kind: SelectionHandle::Rotate,
                     shape: HandleShape::Circle,
+                    selected: true,
+                    hit_size: None,
                     pos: frame.rot_pt,
                     cursor: CursorStyle::PointingHand,
                     on_down: self.on_rotate_handle_down.clone(),
@@ -817,6 +839,9 @@ impl SelectionOverlay {
                 (ScaleHandle::SouthWest, frame.corners[3]),
             ];
             for (handle, pos) in handle_positions {
+                if handle.is_corner() && !self.show_corner_handles {
+                    continue;
+                }
                 let cb = self.on_scale_handle_down.clone().map(|f| {
                     Rc::new(move |pt, w: &mut Window, cx: &mut App| f(handle, pt, w, cx))
                         as PointCallback
@@ -825,6 +850,8 @@ impl SelectionOverlay {
                     HandleSpec {
                         kind: SelectionHandle::Scale(handle),
                         shape: HandleShape::Square,
+                        selected: true,
+                        hit_size: None,
                         pos,
                         cursor: handle.cursor_rotated(frame.rot_deg),
                         on_down: cb,
@@ -849,6 +876,8 @@ impl SelectionOverlay {
                     HandleSpec {
                         kind: SelectionHandle::CornerRadius(i),
                         shape: HandleShape::Circle,
+                        selected: true,
+                        hit_size: None,
                         pos,
                         cursor: CursorStyle::PointingHand,
                         on_down: cb,
@@ -987,5 +1016,12 @@ mod tests {
             ScaleHandle::NorthWest.cursor_rotated(90.0),
             CursorStyle::ResizeUpRightDownLeft
         );
+    }
+
+    #[test]
+    fn show_corner_handles_defaults_true_and_builder_sets_false() {
+        let overlay = SelectionOverlay::new(px(10.0), px(10.0));
+        assert!(overlay.show_corner_handles);
+        assert!(!overlay.show_corner_handles(false).show_corner_handles);
     }
 }

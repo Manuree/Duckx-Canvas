@@ -1,0 +1,1056 @@
+//! Main GPUI Render implementation for Editor.
+
+use super::*;
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        gpui_duckx::begin_activatable_frame(window, cx);
+        self.register_close_handler(window, cx);
+        self.sync_window_title(window);
+        self.ensure_autosave_timer(window, cx);
+        self.run_startup_file_check(window, cx);
+        if window.focused(cx).is_none() {
+            if let Some(session) = &self.inline_edit.session {
+                let handle = session.read(cx).focus_handle.clone();
+                handle.focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
+        }
+        if self.session.context().mode() == EditorMode::EditAscii
+            && self.active_ascii_id().is_none()
+        {
+            self.exit_ascii_edit_mode();
+        }
+        if self.session.context().mode() == EditorMode::EditComicGrid
+            && self.active_comic_grid_id().is_none()
+        {
+            self.exit_comic_edit_mode();
+        }
+        self.sync_ascii_metrics(window);
+        self.ensure_copy_files_background_scan_poller(window, cx);
+        if self.copy_files.needs_initial_scan {
+            self.copy_files.needs_initial_scan = false;
+            self.refresh_all_copy_files_widget_scans(window, cx);
+        }
+        let copy_files_filters: Vec<(ObjectId, Option<CopyFilesNodeStatus>)> = self
+            .session
+            .document()
+            .iter_objects()
+            .filter_map(|(id, _)| {
+                let Payload::CopyFiles(cf) = self.session.document().object_payload(id)? else {
+                    return None;
+                };
+                Some((id, cf.status_filter))
+            })
+            .collect();
+        for (id, status_filter) in copy_files_filters {
+            let _ = self.ensure_copy_files_widget_tree_cache(id, status_filter);
+        }
+        let (theme, density) = ui_theme(cx);
+        let ascii_edit_id = (self.session.context().mode() == EditorMode::EditAscii)
+            .then(|| self.active_ascii_id())
+            .flatten();
+        let mut visible_assets: HashSet<AssetId> = HashSet::new();
+        {
+            let viewport = self.session.context().viewport();
+            for id in self
+                .session
+                .document()
+                .query_viewport(viewport.world_bounds())
+            {
+                if let Some(payload) = self.session.document().object_payload(id) {
+                    payload.for_each_asset(&mut |asset| {
+                        visible_assets.insert(asset);
+                    });
+                }
+            }
+        }
+        if let Some(asset) = self.quick_look_asset() {
+            visible_assets.insert(asset);
+        }
+        if let Some(asset) = self.crop_asset() {
+            visible_assets.insert(asset);
+        }
+        let decoding = self
+            .images
+            .sync(window, self.session.document(), &visible_assets);
+        let skip_comic_rebuild =
+            matches!(self.drag, Some(Drag::ComicSeam(_) | Drag::ComicKnife(_)));
+        let preview_leaf = match &self.drag {
+            Some(Drag::ComicContent(drag)) => Some((drag.id, drag.leaf_id)),
+            _ => None,
+        };
+        let baking_panels = self.images.sync_comic_panels(
+            window,
+            self.session.document(),
+            skip_comic_rebuild,
+            preview_leaf,
+        );
+        self.sync_image_decode_task();
+        self.sync_nodes(window, cx);
+        self.tasks.prune_expired(Instant::now());
+        let comic_panels = self.images.comic_panel_map();
+        let placeholder_fill = theme.canvas.bg.mix(theme.text.muted, 0.14);
+        let placeholder_border = theme.border;
+        let placeholder_track = theme.scrollbar.track;
+        let placeholder_bar_fill = theme.accent;
+        let loading_phase = self.task_ui.anim_phase;
+        let image_loading_map: HashMap<AssetId, Option<f32>> = visible_assets
+            .iter()
+            .filter_map(|&asset| {
+                self.images
+                    .asset_loading_progress(asset)
+                    .map(|progress| (asset, progress))
+            })
+            .collect();
+        let images = &mut self.images;
+        let doc_view = DocumentViewState {
+            editing_body: self.inline_edit.target.and_then(EditTarget::body_object_id),
+            editing_filename: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::filename_object_id),
+            editing_todo_title: self.inline_edit.target.and_then(EditTarget::todo_title_id),
+            editing_todo_task_label: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::todo_task_label_id),
+            editing_todo_task_detail: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::todo_task_detail_id),
+            dragging_todo_task: match &self.drag {
+                Some(Drag::TodoTaskReorder(drag)) if drag.active => {
+                    Some((drag.list_id, drag.task_id))
+                }
+                _ => None,
+            },
+            editing_scheduled_title: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::scheduled_title_id),
+            editing_scheduled_task_name: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::scheduled_task_name_id),
+            editing_scheduled_bar_name: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::scheduled_bar_name_id),
+            scheduled_view_menu_open: self.scheduled.view_menu,
+            editing_ascii_title: self.inline_edit.target.and_then(EditTarget::ascii_title_id),
+            editing_copy_files_label: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::copy_files_label_id),
+            copy_files_scans: Some(&self.copy_files.widget_scans),
+            ascii_edit_id,
+            ascii_pan_cursor: self.ascii.tool == AsciiEditTool::Pan,
+            ascii_hover_cell: self.ascii.hover_cell,
+            ascii_selection: self.ascii.selection,
+            ascii_text_cursor: self
+                .ascii
+                .text_cursor
+                .map(|(id, col, row, _)| (id, (col, row))),
+            code_scroll: Some(&self.inline_edit.code_scroll),
+            markdown_scroll_line: Some(&self.inline_edit.markdown_scroll_line),
+            markdown_scroll_offset: Some(&self.inline_edit.markdown_scroll_offset),
+            image_loading_phase: loading_phase,
+            image_loading_track: placeholder_track,
+            image_loading_fill: placeholder_bar_fill,
+            image_loading_border: placeholder_border,
+        };
+        self.path_cache.retain_live(self.session.document());
+        let session = &self.session;
+        let (mut shapes, mut selections, grid) = project_with_documents(
+            session,
+            theme.accent,
+            placeholder_fill,
+            doc_view,
+            |asset, degrees| images.frame(window, asset, degrees),
+            |asset| image_loading_map.get(&asset).copied(),
+            |obj_id, leaf_id| comic_panels.get(&(obj_id, leaf_id)).cloned(),
+            Some(&mut self.path_cache),
+        );
+        if matches!(
+            self.session.context().mode(),
+            EditorMode::EditPath | EditorMode::EditAscii | EditorMode::EditComicGrid
+        ) {
+            selections.clear();
+        }
+        self.push_previews(&mut shapes, theme.accent);
+        self.push_rect_from_bounds_preview(&mut shapes, theme.accent);
+        if decoding || baking_panels || self.tasks.has_running() || self.tasks.has_expiring() {
+            self.request_task_pump(cx);
+        }
+        let screen = self.session.context().viewport().screen_size();
+        let dirty = self.session.is_dirty();
+        let subtitle = self
+            .doc_io
+            .status
+            .clone()
+            .unwrap_or_else(|| "Duckx Canvas".to_string());
+        let gesturing = has_pending_gesture(&self.polygon_pending, &self.drag, &self.session);
+        let can_undo = self.session.history().can_undo() || gesturing;
+        let can_redo = self.session.history().can_redo() && !gesturing;
+        let focus = self.focus.clone();
+
+        let mut workspace = CanvasWorkspace::new(self.document_title())
+            .subtitle(subtitle)
+            .dirty(dirty)
+            .settings_open(self.chrome.settings_open)
+            .can_undo(can_undo)
+            .can_redo(can_redo)
+            .focus(focus)
+            .active_tool(self.tool_id())
+            .shapes(shapes)
+            .selections(selections)
+            .bookmarks(self.bookmark_entries())
+            .marquee(self.marquee_bounds())
+            .grid(self.themes.show_grid.then_some(grid))
+            .zoom(self.session.context().viewport().zoom())
+            .on_zoom_reset({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let screen = this.session.context().viewport().screen_size();
+                        this.session
+                            .context_mut()
+                            .viewport_mut()
+                            .zoom_at(Vec2::new(screen.x * 0.5, screen.y * 0.5), 1.0);
+                        cx.notify();
+                    });
+                }
+            })
+            .stage_size(size(px(screen.x), px(screen.y)))
+            .on_tool({
+                let view = cx.entity();
+                move |id, window, cx| {
+                    view.update(cx, |this, cx| this.set_tool(id.as_ref(), window, cx));
+                }
+            })
+            .on_bookmark_select({
+                let view = cx.entity();
+                move |id, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.jump_to_bookmark(id.as_ref(), window, cx);
+                    });
+                }
+            })
+            .on_delete({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.delete_selection(window, cx));
+                }
+            })
+            .on_escape({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.escape(window, cx));
+                }
+            })
+            .on_confirm({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| this.confirm_pen(cx));
+                }
+            })
+            .on_toggle_edit({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.toggle_path_edit(None);
+                        cx.notify();
+                    });
+                }
+            })
+            .on_copy_style({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.copy_style_from_selected(cx);
+                    });
+                }
+            })
+            .on_paste_style({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.paste_style_to_selected(cx);
+                    });
+                }
+            })
+            .on_copy({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.copy_selection(cx);
+                    });
+                }
+            })
+            .on_cut({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.cut_selection(window, cx);
+                    });
+                }
+            })
+            .on_paste({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.paste_at(None, window, cx);
+                    });
+                }
+            })
+            .on_duplicate({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.duplicate_selection(window, cx);
+                    });
+                }
+            })
+            .on_files_dropped({
+                let view = cx.entity();
+                move |at, paths, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(duckx_path) = paths.iter().find(|p| {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("duckx"))
+                        }) {
+                            this.request_document_action(
+                                PendingDocumentAction::OpenPath(duckx_path.clone()),
+                                window,
+                                cx,
+                            );
+                            this.focus.focus(window, cx);
+                            return;
+                        }
+                        let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
+                        this.last_cursor_screen = Some(screen);
+                        let world = this.session.context().viewport().screen_to_world(screen);
+                        let _ = this.place_files_at(world, &paths, true, Some(window), cx);
+                    });
+                }
+            })
+            .on_pointer_down({
+                let view = cx.entity();
+                move |pointer, window, cx| {
+                    view.update(cx, |this, cx| this.on_pointer(pointer, window, cx));
+                }
+            })
+            .on_pointer_move({
+                let view = cx.entity();
+                move |pointer, _, cx| {
+                    view.update(cx, |this, cx| {
+                        let screen =
+                            Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
+                        this.last_cursor_screen = Some(screen);
+                        let placing = this.nodes.output_place.is_some();
+                        if placing
+                            && this
+                                .nodes
+                                .output_place
+                                .as_ref()
+                                .is_some_and(|place| place.pending_screen.is_none())
+                            && this.placement_cursor != Some(screen)
+                        {
+                            this.placement_cursor = Some(screen);
+                            cx.notify();
+                        }
+                        if this.session.context().mode() == EditorMode::EditAscii
+                            && this.drag.is_none()
+                            && this.inline_edit.target.is_none()
+                        {
+                            let next = this.active_ascii_id().and_then(|id| {
+                                let Payload::AsciiArtboard(ascii) =
+                                    this.session.document().object_payload(id)?
+                                else {
+                                    return None;
+                                };
+                                let layout = ascii_artboard_layout_for(&this.session, id, &ascii)?;
+                                layout.cell_at(pointer.position).map(|cell| (id, cell))
+                            });
+                            if next != this.ascii.hover_cell {
+                                this.ascii.hover_cell = next;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if this.session.context().mode() == EditorMode::EditComicGrid
+                            && this.drag.is_none()
+                            && this.inline_edit.target.is_none()
+                        {
+                            this.update_comic_hover(pointer.position, cx);
+                            return;
+                        }
+                        if this.inline_edit.target.is_none()
+                            && this.session.context().mode() == EditorMode::Object
+                        {
+                            if this.nodes.place_picker.is_none() {
+                                if this.nodes.flow.update_cursor(pointer.position) {
+                                    cx.notify();
+                                } else if !this.nodes.flow.is_carrying() {
+                                    this.update_hovered_wire(screen, cx);
+                                }
+                            }
+                            this.update_socket_hover(screen, cx);
+                        }
+                        if !placing
+                            && has_placement_preview(this.session.context().tool())
+                            && this.inline_edit.target.is_none()
+                        {
+                            this.placement_cursor = Some(screen);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_key_down({
+                let view = cx.entity();
+                move |ev, window, cx| {
+                    view.update(cx, |this, cx| this.handle_workspace_key(ev, window, cx))
+                }
+            })
+            .on_gesture_down({
+                let view = cx.entity();
+                move |gesture, window, cx| {
+                    view.update(cx, |this, cx| this.on_gesture(gesture, window, cx));
+                }
+            })
+            .on_gesture_move({
+                let view = cx.entity();
+                move |at, keys, _, cx| {
+                    view.update(cx, |this, cx| this.on_drag_move(at, keys, cx));
+                }
+            })
+            .on_gesture_up({
+                let view = cx.entity();
+                move |at, keys, window, cx| {
+                    view.update(cx, |this, cx| this.on_drag_up(at, keys, window, cx));
+                }
+            })
+            .on_scroll({
+                let view = cx.entity();
+                move |at, delta, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let mods = window.modifiers();
+                        if !mods.control
+                            && !mods.platform
+                            && (this.try_scroll_selected_document(at, delta, cx)
+                                || this
+                                    .try_scroll_selected_scheduled_tasks(at, delta, mods.shift, cx)
+                                || this.try_scroll_selected_copy_files(at, delta, cx)
+                                || this.try_scroll_comic_panel_content(at, delta, cx))
+                        {
+                            return;
+                        }
+                        let zoom = this.session.context().viewport().zoom();
+                        let factor = if delta > 0.0 { 1.1 } else { 0.9 };
+                        this.session
+                            .context_mut()
+                            .viewport_mut()
+                            .zoom_at(Vec2::new(at.x.as_f32(), at.y.as_f32()), zoom * factor);
+                        cx.notify();
+                    });
+                }
+            })
+            .on_pan_start({
+                let view = cx.entity();
+                move |at, _, cx| {
+                    view.update(cx, |this, cx| this.begin_middle_timeline_pan(at, cx));
+                }
+            })
+            .on_pan({
+                let view = cx.entity();
+                move |delta, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.update_middle_timeline_pan(delta, cx) {
+                            return;
+                        }
+                        this.session
+                            .context_mut()
+                            .viewport_mut()
+                            .pan_by_screen(Vec2::new(delta.x.as_f32(), delta.y.as_f32()));
+                        cx.notify();
+                    });
+                }
+            })
+            .on_pan_end({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, _| {
+                        this.scheduled.middle_timeline_pan = None;
+                    });
+                }
+            })
+            .on_new({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.open_new_modal(window, cx));
+                }
+            })
+            .on_open({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.open_open_modal(window, cx));
+                }
+            })
+            .on_open_recent({
+                let view = cx.entity();
+                move |id, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_recent_path(PathBuf::from(id.as_ref()), window, cx);
+                    });
+                }
+            })
+            .on_save({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.save_file(false, window, cx));
+                }
+            })
+            .on_save_as({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.save_file(true, window, cx));
+                }
+            })
+            .on_undo({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.undo(window, cx));
+                }
+            })
+            .on_redo({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.redo(window, cx));
+                }
+            })
+            .on_stage_resize({
+                let view = cx.entity();
+                move |next, _, cx| {
+                    let view = view.clone();
+                    cx.defer(move |cx| {
+                        view.update(cx, |this, cx| this.resize_stage(next, cx));
+                    });
+                }
+            })
+            .on_settings({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.chrome.toggle_settings();
+                        cx.notify();
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+        if self.themes.topbar_recent_enabled {
+            workspace = workspace.recent_files(self.chrome.topbar_recent_entries());
+        }
+        let node_stage_layer = self.node_graph_stage_layer(&theme, density, cx);
+        let mut extra_stage_overlay: Option<AnyElement> = None;
+        if let Some(target) = self.inline_edit.target {
+            let id = target.object_id();
+            let zoom = self.session.context().viewport().zoom();
+            let overlay_spec = project_bounds(&self.session, id).and_then(|bounds| {
+                let payload = self.session.document().object_payload(id)?;
+                match (target, payload) {
+                    (EditTarget::Text(_), Payload::Text(text)) => {
+                        Some((bounds, text_paint(&text, zoom)))
+                    }
+                    (EditTarget::Bookmark(_), Payload::Bookmark(bm)) => {
+                        Some((bounds, bookmark_paint(&bm, zoom)))
+                    }
+                    (EditTarget::CodeBody(_), Payload::CodeBlock(code)) => {
+                        let layout = DocumentHeaderLayout::compute(bounds, zoom, false);
+                        Some((layout.body_bounds, code_body_paint(&code, zoom)))
+                    }
+                    (EditTarget::CodeFilename(_), Payload::CodeBlock(code)) => {
+                        let layout = DocumentHeaderLayout::compute(bounds, zoom, false);
+                        let mut paint = document_filename_paint(code.theme, zoom);
+                        paint.padding_y =
+                            ((layout.filename_bounds.size.height - paint.line_height) * 0.5)
+                                .max(px(0.0));
+                        Some((layout.filename_bounds, paint))
+                    }
+                    (EditTarget::MarkdownBody(_), Payload::Markdown(md)) => {
+                        let layout = DocumentHeaderLayout::compute(bounds, zoom, true);
+                        Some((layout.body_bounds, markdown_body_paint(&md, zoom)))
+                    }
+                    (EditTarget::MarkdownFilename(_), Payload::Markdown(md)) => {
+                        let layout = DocumentHeaderLayout::compute(bounds, zoom, true);
+                        let mut paint = document_filename_paint(md.theme, zoom);
+                        paint.padding_y =
+                            ((layout.filename_bounds.size.height - paint.line_height) * 0.5)
+                                .max(px(0.0));
+                        Some((layout.filename_bounds, paint))
+                    }
+                    (EditTarget::TodoTitle(_), Payload::TodoList(todo)) => {
+                        let layout = todo_list_layout_for(&self.session, id, &todo)?;
+                        let mut paint = todo_title_paint(zoom, theme.text.primary);
+                        paint.padding_y = ((layout.title_bounds.size.height - paint.line_height)
+                            * 0.5)
+                            .max(px(0.0));
+                        Some((layout.title_bounds, paint))
+                    }
+                    (EditTarget::TodoTaskLabel(_, task_id), Payload::TodoList(todo)) => {
+                        let layout = todo_list_layout_for(&self.session, id, &todo)?;
+                        let row = layout.tasks.iter().find(|r| r.task_id == task_id)?;
+                        let completed = todo.task(task_id).is_some_and(|t| t.completed);
+                        let color = if completed {
+                            theme.accent
+                        } else {
+                            theme.text.primary
+                        };
+                        let mut paint = todo_task_label_paint(&todo, zoom, color);
+                        paint.padding_y =
+                            ((row.label_bounds.size.height - paint.line_height) * 0.5).max(px(0.0));
+                        Some((row.label_bounds, paint))
+                    }
+                    (EditTarget::TodoTaskDetail(_, task_id), Payload::TodoList(todo)) => {
+                        let layout = todo_list_layout_for(&self.session, id, &todo)?;
+                        let row = layout.tasks.iter().find(|r| r.task_id == task_id)?;
+                        let detail_bounds = row.detail_bounds?;
+                        Some((
+                            detail_bounds,
+                            todo_task_detail_paint(&todo, zoom, theme.text.secondary),
+                        ))
+                    }
+                    (EditTarget::ScheduledTasksTitle(_), Payload::ScheduledTasks(grid)) => {
+                        let layout = scheduled_tasks_layout_for(&self.session, id, &grid)?;
+                        let mut paint =
+                            scheduled_tasks_title_paint(&grid, zoom, theme.text.primary);
+                        paint.padding_y = ((layout.title_bounds.size.height - paint.line_height)
+                            * 0.5)
+                            .max(px(0.0));
+                        Some((layout.title_bounds, paint))
+                    }
+                    (EditTarget::ScheduledTaskName(_, task_id), Payload::ScheduledTasks(grid)) => {
+                        let layout = scheduled_tasks_layout_for(&self.session, id, &grid)?;
+                        let row = layout.rows.iter().find(|r| r.task_id == task_id)?;
+                        let mut paint =
+                            scheduled_tasks_small_paint(&grid, zoom, theme.text.primary, px(0.0));
+                        paint.padding_y =
+                            ((row.name_bounds.size.height - paint.line_height) * 0.5).max(px(0.0));
+                        Some((row.name_bounds, paint))
+                    }
+                    (
+                        EditTarget::ScheduledBarName(_, task_id, bar_id),
+                        Payload::ScheduledTasks(grid),
+                    ) => {
+                        let layout = scheduled_tasks_layout_for(&self.session, id, &grid)?;
+                        let row = layout.rows.iter().find(|r| r.task_id == task_id)?;
+                        let bar = row.bars.iter().find(|b| b.bar_id == bar_id)?;
+                        let mut paint = scheduled_tasks_small_paint(
+                            &grid,
+                            zoom,
+                            Color::WHITE,
+                            px(6.0 * zoom.max(0.05)),
+                        );
+                        paint.padding_y =
+                            ((bar.bounds.size.height - paint.line_height) * 0.5).max(px(0.0));
+                        Some((bar.bounds, paint))
+                    }
+                    (EditTarget::AsciiTitle(_), Payload::AsciiArtboard(ascii)) => {
+                        let layout = ascii_artboard_layout_for(&self.session, id, &ascii)?;
+                        let mut paint = ascii_title_paint(&ascii, zoom);
+                        paint.padding_y = ((layout.title_bounds.size.height - paint.line_height)
+                            * 0.5)
+                            .max(px(0.0));
+                        Some((layout.title_bounds, paint))
+                    }
+                    (EditTarget::CopyFilesLabel(_), Payload::CopyFiles(cf)) => {
+                        let scan_state = self.copy_files.widget_scans.get(&id);
+                        let layout = copy_files_layout_for(&self.session, id, &cf, scan_state)?;
+                        let mut paint = copy_files_label_paint(&cf, zoom, theme.text.primary);
+                        paint.padding_y = ((layout.label_bounds.size.height - paint.line_height)
+                            * 0.5)
+                            .max(px(0.0));
+                        Some((layout.label_bounds, paint))
+                    }
+                    _ => None,
+                }
+            });
+            if let Some((frame, appearance)) = overlay_spec
+                && let Some(session) = self.inline_edit.session.clone()
+            {
+                session.update(cx, |session, _| {
+                    session.frame = frame;
+                    session.appearance = appearance;
+                });
+                extra_stage_overlay = Some(session.into_any_element());
+            } else {
+                self.drop_text_edit();
+            }
+        } else if let Some(ghost) = self.output_image_place_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
+        } else if self.menu.is_some() {
+            // ContextMenu renders in `workspace.overlay(...)` below so it paints above ObjectBar.
+        } else if let Some(popup) = self.scheduled_view_menu_overlay(&theme, density, cx) {
+            extra_stage_overlay = Some(popup.into_any_element());
+        } else if let Some(popup) = self.scheduled_color_picker_overlay(&theme, density, cx) {
+            extra_stage_overlay = Some(popup.into_any_element());
+        } else if let Some(popup) = self.polygon_popup(&theme, density, cx) {
+            extra_stage_overlay = Some(popup.into_any_element());
+        } else if let Some(overlay) = self.draft_controls(&theme, density, cx) {
+            extra_stage_overlay = Some(overlay.into_any_element());
+        } else if let Some(ghost) = self.placement_preview_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
+        }
+        let place_search =
+            self.place_search_overlay(&theme, density, size(px(screen.x), px(screen.y)), cx);
+        let flip_progress = self.flip_progress_overlay(&theme, density);
+        let text_extract_progress = self.text_extract_progress_overlay(&theme, density);
+        let mut stage_layers = Vec::new();
+        if let Some(nodes) = node_stage_layer {
+            stage_layers.push(nodes);
+        }
+        if let Some(extra) = extra_stage_overlay {
+            stage_layers.push(extra);
+        }
+        if let Some(search) = place_search {
+            stage_layers.push(search);
+        }
+        if let Some(progress) = flip_progress {
+            stage_layers.push(progress);
+        }
+        if let Some(progress) = text_extract_progress {
+            stage_layers.push(progress);
+        }
+        if let Some(layer) = stack_stage_layers(stage_layers) {
+            workspace = workspace.stage_overlay(layer);
+        }
+        if let Some(bar) = self.node_tool_bar(&theme, density, cx) {
+            workspace = workspace.object_bar(bar);
+            // Selected images, text, paths, and other non-node objects keep the
+            // same follow bar they have on the Select tool.
+            if let Some(bar) = self.active_object_bar(&theme, density, cx) {
+                workspace = workspace.follow_object_bar(bar);
+            }
+        } else if let Some(bar) = self.active_object_bar(&theme, density, cx) {
+            workspace = workspace.follow_object_bar(bar);
+        } else if let Some(bar) = self.draw_tool_bar(&theme, density, cx) {
+            workspace = workspace.object_bar(bar);
+        }
+        workspace = if self.chrome.assets_open {
+            let tab = self.chrome.assets_tab;
+            let rows = object_info_rows(&self.session);
+            let items = asset_entries(&self.session);
+            let selected = selected_asset_entry_id(&self.session);
+            workspace.assets_panel(
+                AssetsPanel::new(tab)
+                    .object_rows(rows)
+                    .items(items)
+                    .selected(selected)
+                    .on_tab({
+                        let view = cx.entity();
+                        move |tab, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.assets_tab = tab;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_close({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.assets_open = false;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_select({
+                        let view = cx.entity();
+                        move |id, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.focus_asset_entry(id.as_ref(), window, cx);
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density),
+            )
+        } else {
+            workspace.on_open_assets({
+                let view = cx.entity();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.chrome.assets_open = true;
+                        cx.notify();
+                    });
+                }
+            })
+        };
+        if let Some(toast) = &self.chrome.toast {
+            workspace = workspace.snackbar(
+                Snackbar::new(toast.kind, toast.message.clone())
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        }
+        if self.tasks.has_visible() {
+            let items = self.tasks.to_process_items();
+            workspace = workspace.bottom_right(
+                ProcessManager::new(items)
+                    .expanded(self.task_ui.process_manager_expanded)
+                    .phase(loading_phase)
+                    .on_toggle({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.task_ui.process_manager_expanded =
+                                    !this.task_ui.process_manager_expanded;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_cancel({
+                        let view = cx.entity();
+                        move |item_id, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if let Some(id) = TaskManager::parse_process_id(item_id.as_ref()) {
+                                    this.cancel_task(id, cx);
+                                }
+                            });
+                        }
+                    })
+                    .on_cancel_all({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.cancel_all_tasks(cx);
+                            });
+                        }
+                    })
+                    .on_dismiss({
+                        let view = cx.entity();
+                        move |item_id, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if let Some(id) = TaskManager::parse_process_id(item_id.as_ref()) {
+                                    this.tasks.dismiss(id);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_clear_finished({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.tasks.clear_finished();
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        }
+        if let Some(file_op_modal) = self.file_op_overlay(&theme, density) {
+            workspace = workspace.overlay(file_op_modal);
+        } else if let Some(crop_modal) =
+            self.crop_overlay(window.viewport_size(), &theme, density, window, cx)
+        {
+            workspace = workspace.overlay(crop_modal);
+        } else if self.chrome.new_doc_modal_open {
+            let entries = self.chrome.new_document_entries();
+            workspace = workspace.overlay(
+                NewDocumentModal::new()
+                    .recent(entries)
+                    .scroll_handle(self.chrome.new_doc_recent_scroll.clone())
+                    .on_close({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.new_doc_modal_open = false;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_new({
+                        let view = cx.entity();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.request_new_document(window, cx));
+                        }
+                    })
+                    .on_open_recent({
+                        let view = cx.entity();
+                        move |id, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_recent_or_recovery(id, window, cx);
+                            });
+                        }
+                    })
+                    .theme(theme)
+                    .density(density),
+            );
+        } else if self.chrome.open_doc_modal_open {
+            let entries = self.chrome.recent_modal_entries();
+            workspace = workspace.overlay(
+                OpenDocumentModal::new()
+                    .recent(entries)
+                    .scroll_handle(self.chrome.open_doc_recent_scroll.clone())
+                    .on_close({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.open_doc_modal_open = false;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_open_disk({
+                        let view = cx.entity();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.request_open_from_disk(window, cx));
+                        }
+                    })
+                    .on_open_recent({
+                        let view = cx.entity();
+                        move |id, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_recent_path(PathBuf::from(id.as_ref()), window, cx);
+                            });
+                        }
+                    })
+                    .theme(theme)
+                    .density(density),
+            );
+        } else if self.chrome.settings_open {
+            // Center in the window. The canvas screen size can stay short until the
+            // stage reports a real height, which pins the modal to the top.
+            let viewport = window.viewport_size();
+            let geometry = self
+                .chrome
+                .settings_geometry
+                .clone()
+                .unwrap_or_else(|| SettingsModal::default_geometry(viewport));
+            workspace = workspace.overlay(
+                SettingsModal::new(self.themes.settings_props())
+                    .floating(geometry)
+                    .on_close({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.settings_open = false;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_geometry_change({
+                        let view = cx.entity();
+                        move |geometry, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.settings_geometry = Some(geometry);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_tab({
+                        let view = cx.entity();
+                        move |tab, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.settings_tab = tab;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_toggle_grid({
+                        let view = cx.entity();
+                        move |on, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.show_grid = on;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_toggle_snap({
+                        let view = cx.entity();
+                        move |on, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.snap_to_grid = on;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_toggle_topbar_recent({
+                        let view = cx.entity();
+                        move |on, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.set_topbar_recent_enabled(on);
+                                if on {
+                                    this.chrome.refresh_recent_existence();
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_panel_opacity({
+                        let view = cx.entity();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.panel_opacity = value;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_bento_gap({
+                        let view = cx.entity();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.bento_gap = value.clamp(0.0, 512.0);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_theme_event({
+                        let view = cx.entity();
+                        move |event, _, cx| {
+                            view.update(cx, |this, cx| this.on_theme_event(event, cx));
+                        }
+                    })
+                    .theme(theme)
+                    .density(density),
+            );
+        } else if let Some(copy_files_modal) =
+            self.copy_files_modal_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            workspace = workspace.overlay(copy_files_modal);
+        } else if let Some(quick_look) = self.quick_look_overlay(window, &theme, cx) {
+            workspace = workspace.overlay(quick_look);
+        } else if let Some(menu) = &self.menu {
+            workspace = workspace.overlay(self.context_menu(menu, &theme, density, cx));
+        } else if let Some(preset_menu) = &self.styles.preset_context_menu {
+            workspace =
+                workspace.overlay(self.style_preset_delete_menu(preset_menu, &theme, density, cx));
+        } else if let Some(picker_modal) =
+            self.ascii_char_picker_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            workspace = workspace.overlay(picker_modal);
+        }
+        workspace
+    }
+}
+
+fn stack_stage_layers(layers: Vec<AnyElement>) -> Option<AnyElement> {
+    match layers.len() {
+        0 => None,
+        1 => layers.into_iter().next(),
+        _ => {
+            let mut layer = div().absolute().inset_0();
+            for child in layers {
+                layer = layer.child(child);
+            }
+            Some(layer.into_any_element())
+        }
+    }
+}

@@ -8,35 +8,69 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    RenderOnce, SharedString, Size, Styled, Window, div, point, px, relative,
+    AnyElement, App, Bounds, Edges, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, RenderOnce, ScrollHandle, ScrollWheelEvent, SharedString, Size,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, relative, size,
 };
-use gpui_duckx_primitives::{Button, Frame, IconVariant, resolve_theme, to_hsla};
-use gpui_duckx_theme::{Density, Theme, layout};
+use gpui_duckx_primitives::{
+    Button, Frame, IconVariant, SubmenuItem, Text, Tooltip, resolve_theme, to_hsla,
+};
+use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
 
 use crate::canvas::{
     CanvasGrid, CanvasPointer, CanvasShape, CanvasStage, PointerButton, pointer_at,
 };
-use crate::modals::AssetsReopenButton;
-use crate::selection::{ScaleHandle, SelectionMarquee, SelectionOverlay};
+use crate::modals::{AssetsReopenButton, RecentDocumentEntry};
+use crate::object_bar::ObjectBar;
+use crate::selection::{ScaleHandle, SelectionMarquee, SelectionOverlay, box_corners};
 use crate::title_bar::WindowTitleBar;
 use crate::tool_dock::ToolDock;
 
-/// One selection box in stage-local pixels.
+/// Which endpoint of a selected line was grabbed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanvasLineEndpoint {
+    Start,
+    End,
+}
+
+/// One bookmark row displayed inside the sidebar Bookmark popup list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkEntry {
+    pub id: SharedString,
+    pub label: SharedString,
+}
+
+impl BookmarkEntry {
+    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// One selection box (or line segment) in stage-local pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasSelection {
     pub id: SharedString,
     pub origin: Point<Pixels>,
     pub size: Size<Pixels>,
     pub rotation_degrees: f32,
+    /// When `false`, hides the resize/scale handles on the selection overlay.
+    pub resizable: bool,
+    /// When `false`, hides the rotation handle and stem on the selection overlay.
+    pub rotatable: bool,
+    /// Stage-local endpoints `(start, end)` when this selection is a line/arrow.
+    pub line_endpoints: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 
-/// Shift and Control held during a handle drag. Control is VK_CONTROL, not Command.
+/// Shift, Control, and Alt held during a handle or move drag. Control is VK_CONTROL, not Command.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GestureKeys {
     pub shift: bool,
     pub control: bool,
+    pub alt: bool,
 }
 
 /// A pointer-down on the canvas page. Move and up follow as stage-local points.
@@ -49,6 +83,7 @@ pub enum CanvasGesture {
         id: SharedString,
         at: Point<Pixels>,
         shift: bool,
+        alt: bool,
         /// `2` or more is a double-click on the shape body.
         click_count: usize,
     },
@@ -59,6 +94,20 @@ pub enum CanvasGesture {
     },
     Rotate {
         id: SharedString,
+        at: Point<Pixels>,
+    },
+    LineEndpoint {
+        id: SharedString,
+        endpoint: CanvasLineEndpoint,
+        at: Point<Pixels>,
+    },
+    /// Scale handle drag on the unified multi-selection bounding box (`selections.len() > 1`).
+    GroupScale {
+        handle: ScaleHandle,
+        at: Point<Pixels>,
+    },
+    /// Rotation handle drag on the unified multi-selection bounding box (`selections.len() > 1`).
+    GroupRotate {
         at: Point<Pixels>,
     },
 }
@@ -75,6 +124,8 @@ pub struct CanvasWorkspace {
     active_tool: SharedString,
     shapes: Vec<CanvasShape>,
     selections: Vec<CanvasSelection>,
+    bookmarks: Vec<BookmarkEntry>,
+    recent_files: Vec<RecentDocumentEntry>,
     /// Rubber-band rectangle in stage pixels, painted while the select tool is dragging empty space.
     marquee: Option<Bounds<Pixels>>,
     grid: Option<CanvasGrid>,
@@ -82,12 +133,17 @@ pub struct CanvasWorkspace {
     on_zoom_reset: Option<RcAction>,
     stage_size: Size<Pixels>,
     object_bar: Option<AnyElement>,
+    follow_object_bar: Option<ObjectBar>,
     on_tool: Option<RcTool>,
+    on_bookmark_select: Option<RcTool>,
+    on_open_recent: Option<RcTool>,
     on_pointer_down: Option<RcPointer>,
     on_pointer_move: Option<RcPointer>,
     on_pointer_up: Option<RcPointer>,
     on_scroll: Option<RcScroll>,
+    on_pan_start: Option<RcPointOnly>,
     on_pan: Option<RcPan>,
+    on_pan_end: Option<RcAction>,
     on_gesture_down: Option<RcGesture>,
     on_gesture_move: Option<RcPoint>,
     on_gesture_up: Option<RcPoint>,
@@ -96,18 +152,29 @@ pub struct CanvasWorkspace {
     on_delete: Option<RcAction>,
     on_escape: Option<RcAction>,
     on_confirm: Option<RcAction>,
+    on_toggle_edit: Option<RcAction>,
+    on_copy_style: Option<RcAction>,
+    on_paste_style: Option<RcAction>,
+    on_copy: Option<RcAction>,
+    on_cut: Option<RcAction>,
+    on_paste: Option<RcAction>,
+    on_duplicate: Option<RcAction>,
+    on_key_down: Option<RcKeyDown>,
     #[allow(dead_code)]
     can_undo: bool,
     #[allow(dead_code)]
     can_redo: bool,
     on_undo: Option<RcAction>,
     on_redo: Option<RcAction>,
+    on_new: Option<RcAction>,
     on_open: Option<RcAction>,
     on_save: Option<RcAction>,
     on_save_as: Option<RcAction>,
     on_settings: Option<RcAction>,
     assets: Option<AnyElement>,
     on_open_assets: Option<RcAction>,
+    snackbar: Option<AnyElement>,
+    bottom_right: Option<AnyElement>,
     overlay: Option<AnyElement>,
     /// Stage-local layer painted above shapes and selection chrome.
     stage_overlay: Option<AnyElement>,
@@ -119,16 +186,20 @@ pub struct CanvasWorkspace {
 type RcTool = std::rc::Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type RcPointer = std::rc::Rc<dyn Fn(CanvasPointer, &mut Window, &mut App)>;
 type RcScroll = std::rc::Rc<dyn Fn(Point<Pixels>, f32, &mut Window, &mut App)>;
+type RcPointOnly = std::rc::Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 type RcPan = std::rc::Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 type RcGesture = std::rc::Rc<dyn Fn(CanvasGesture, &mut Window, &mut App)>;
 type RcPoint = std::rc::Rc<dyn Fn(Point<Pixels>, GestureKeys, &mut Window, &mut App)>;
 type RcResize = std::rc::Rc<dyn Fn(Size<Pixels>, &mut Window, &mut App)>;
 type RcFiles = std::rc::Rc<dyn Fn(Point<Pixels>, Vec<std::path::PathBuf>, &mut Window, &mut App)>;
 type RcAction = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+type RcKeyDown = std::rc::Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App) -> bool>;
 
+#[derive(Debug, PartialEq, Eq)]
 enum PageCommand {
     Undo,
     Redo,
+    New,
     Open,
     Save,
     SaveAs,
@@ -140,9 +211,105 @@ enum PageCommand {
     EllipseTool,
     PolygonTool,
     PathTool,
+    DrawTool,
+    LineTool,
+    ArrowTool,
+    CodeTool,
+    MarkdownTool,
+    BookmarkTool,
+    NodeTool,
     Confirm,
     Delete,
     Escape,
+    ToggleEdit,
+    CopyStyle,
+    PasteStyle,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+}
+
+/// Computes the safe viewport insets inside `CanvasWorkspace` clearing `WindowTitleBar`,
+/// `ToolDock`, optional top-docked `ObjectBar`, right-edge `AssetsPanel` / `AssetsReopenButton`,
+/// and the bottom zoom control.
+pub fn canvas_safe_insets(
+    theme: &Theme,
+    density: Density,
+    has_docked_object_bar: bool,
+    has_assets_panel: bool,
+    has_assets_reopen: bool,
+    has_zoom: bool,
+) -> Edges<Pixels> {
+    let gap = layout::CHROME_GAP;
+    let sizes = density.sizes();
+    let dock_w = layout::tool_dock_width(theme.frame.large.padding, sizes.icon_button);
+    let title_h = match density {
+        Density::Desktop => layout::title_bar_height(),
+        Density::Touch => sizes.bar + gap * 2.0,
+    };
+    let top = if has_docked_object_bar {
+        let docked_h = (sizes.button_sm + 2.0 * (theme.frame.medium.padding + 1.0)).max(sizes.bar);
+        px(title_h + docked_h + gap)
+    } else {
+        px(title_h)
+    };
+    let left = px(dock_w + gap * 2.0);
+    let right = if has_assets_panel {
+        px(layout::ASSETS_PANEL_WIDTH)
+    } else if has_assets_reopen {
+        px(gap + sizes.button_sm + gap)
+    } else {
+        px(gap)
+    };
+    let bottom = if has_zoom {
+        px(gap + sizes.button_sm + gap)
+    } else {
+        px(gap)
+    };
+    Edges {
+        top,
+        right,
+        bottom,
+        left,
+    }
+}
+
+fn selection_union_bounds(selections: &[CanvasSelection]) -> Option<Bounds<Pixels>> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for sel in selections {
+        if let Some((a, b)) = sel.line_endpoints {
+            for pt in [a, b] {
+                let x = pt.x.as_f32();
+                let y = pt.y.as_f32();
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                any = true;
+            }
+            continue;
+        }
+        for corner in box_corners(sel.size.width, sel.size.height, sel.rotation_degrees) {
+            let x = (sel.origin.x + corner.x).as_f32();
+            let y = (sel.origin.y + corner.y).as_f32();
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            any = true;
+        }
+    }
+    any.then(|| {
+        Bounds::new(
+            point(px(min_x), px(min_y)),
+            size(px(max_x - min_x), px(max_y - min_y)),
+        )
+    })
 }
 
 fn zoom_control(
@@ -184,6 +351,8 @@ impl CanvasWorkspace {
             active_tool: "select".into(),
             shapes: Vec::new(),
             selections: Vec::new(),
+            bookmarks: Vec::new(),
+            recent_files: Vec::new(),
             marquee: None,
             grid: None,
             zoom: None,
@@ -193,12 +362,17 @@ impl CanvasWorkspace {
                 height: px(0.0),
             },
             object_bar: None,
+            follow_object_bar: None,
             on_tool: None,
+            on_bookmark_select: None,
+            on_open_recent: None,
             on_pointer_down: None,
             on_pointer_move: None,
             on_pointer_up: None,
             on_scroll: None,
+            on_pan_start: None,
             on_pan: None,
+            on_pan_end: None,
             on_gesture_down: None,
             on_gesture_move: None,
             on_gesture_up: None,
@@ -207,16 +381,27 @@ impl CanvasWorkspace {
             on_delete: None,
             on_escape: None,
             on_confirm: None,
+            on_toggle_edit: None,
+            on_copy_style: None,
+            on_paste_style: None,
+            on_copy: None,
+            on_cut: None,
+            on_paste: None,
+            on_duplicate: None,
+            on_key_down: None,
             can_undo: false,
             can_redo: false,
             on_undo: None,
             on_redo: None,
+            on_new: None,
             on_open: None,
             on_save: None,
             on_save_as: None,
             on_settings: None,
             assets: None,
             on_open_assets: None,
+            snackbar: None,
+            bottom_right: None,
             overlay: None,
             stage_overlay: None,
             focus: None,
@@ -289,8 +474,45 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Floating `ObjectBar` anchored near the active object inside the unobstructed canvas safe area.
+    /// Can be used alongside `.object_bar(...)` when an object needs both docked and follow bars.
+    pub fn follow_object_bar(mut self, bar: ObjectBar) -> Self {
+        self.follow_object_bar = Some(bar);
+        self
+    }
+
     pub fn on_tool(mut self, cb: impl Fn(SharedString, &mut Window, &mut App) + 'static) -> Self {
         self.on_tool = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Bookmark entries displayed inside the sidebar Bookmark popup list.
+    pub fn bookmarks(mut self, bookmarks: impl IntoIterator<Item = BookmarkEntry>) -> Self {
+        self.bookmarks = bookmarks.into_iter().collect();
+        self
+    }
+
+    /// Fires with the bookmark id when a row is clicked in the sidebar Bookmark popup list.
+    pub fn on_bookmark_select(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_bookmark_select = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Recent documents rendered as quick-open pills beside the top-bar file actions.
+    pub fn recent_files(mut self, entries: impl IntoIterator<Item = RecentDocumentEntry>) -> Self {
+        self.recent_files = entries.into_iter().collect();
+        self
+    }
+
+    /// Fires with the entry `id` when a pill in the top-bar recent files strip is clicked.
+    pub fn on_open_recent(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_recent = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -327,9 +549,24 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Middle-button press on the stage. `cursor` is stage-local.
+    pub fn on_pan_start(
+        mut self,
+        cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_pan_start = Some(std::rc::Rc::new(cb));
+        self
+    }
+
     /// Middle-button drag, in screen pixels.
     pub fn on_pan(mut self, cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static) -> Self {
         self.on_pan = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Middle-button release on or outside the stage.
+    pub fn on_pan_end(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_pan_end = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -374,7 +611,7 @@ impl CanvasWorkspace {
         self
     }
 
-    /// Delete and Backspace while the page focus handle is focused.
+    /// Delete, Backspace, and X while the page focus handle is focused.
     pub fn on_delete(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_delete = Some(std::rc::Rc::new(cb));
         self
@@ -389,6 +626,58 @@ impl CanvasWorkspace {
     /// Enter while the page focus handle is focused. The pen uses this to finish an open path.
     pub fn on_confirm(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_confirm = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Tab while the page focus handle is focused. A selected path uses this to enter or leave edit mode.
+    pub fn on_toggle_edit(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle_edit = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+Alt+C while the page focus handle is focused.
+    pub fn on_copy_style(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_copy_style = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+Alt+V while the page focus handle is focused.
+    pub fn on_paste_style(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_paste_style = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+C while the page focus handle is focused.
+    pub fn on_copy(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_copy = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+X while the page focus handle is focused.
+    pub fn on_cut(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cut = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+V while the page focus handle is focused.
+    pub fn on_paste(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_paste = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+D while the page focus handle is focused.
+    pub fn on_duplicate(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_duplicate = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Key-down interceptor evaluated before default workspace shortcuts when focused.
+    /// Returning `true` consumes the keystroke and stops propagation.
+    pub fn on_key_down(
+        mut self,
+        cb: impl Fn(&KeyDownEvent, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.on_key_down = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -411,6 +700,11 @@ impl CanvasWorkspace {
 
     pub fn on_redo(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_redo = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    pub fn on_new(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_new = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -453,6 +747,18 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Floating toast/snackbar painted bottom-center above the zoom pill.
+    pub fn snackbar(mut self, el: impl IntoElement) -> Self {
+        self.snackbar = Some(el.into_any_element());
+        self
+    }
+
+    /// Floating slot anchored at bottom-right (clears `AssetsPanel` when open).
+    pub fn bottom_right(mut self, el: impl IntoElement) -> Self {
+        self.bottom_right = Some(el.into_any_element());
+        self
+    }
+
     /// Floating layer painted over the page, such as the settings modal.
     pub fn overlay(mut self, el: impl IntoElement) -> Self {
         self.overlay = Some(el.into_any_element());
@@ -492,24 +798,89 @@ impl RenderOnce for CanvasWorkspace {
         };
         let placing = matches!(
             self.active_tool.as_ref(),
-            "rect" | "ellipse" | "polygon" | "path" | "image" | "text"
+            "rect"
+                | "ellipse"
+                | "polygon"
+                | "path"
+                | "image"
+                | "text"
+                | "code"
+                | "markdown"
+                | "bookmark"
+                | "todo"
+                | "scheduled_tasks"
+                | "copy_files"
+                | "ascii"
+                | "frame"
+                | "draw"
+                | "line"
+                | "arrow"
         );
         let file_drawer = window.use_state(cx, |_, _| true);
         let file_drawer_open = *file_drawer.read(cx);
-        let dock_w = layout::tool_dock_width(
-            theme.frame.large.padding,
-            theme.frame.medium.padding,
-            density.sizes().icon_button,
+        let dock_submenu = window.use_state::<Option<SharedString>>(cx, |_, _| None);
+        let open_dock_submenu = dock_submenu.read(cx).clone();
+        let title_pill_left = window.use_state::<Option<f32>>(cx, |_, _| None);
+        let actions_right = window.use_state::<Option<f32>>(cx, |_, _| None);
+        let recent_scroll = window.use_state(cx, |_, _| ScrollHandle::new());
+        let title_pill_left_val = *title_pill_left.read(cx);
+        let actions_right_val = *actions_right.read(cx);
+        let recent_scroll_handle = recent_scroll.read(cx).clone();
+        let dock_w =
+            layout::tool_dock_width(theme.frame.large.padding, density.sizes().icon_button);
+        let strip_gap = theme.frame.gap(FrameTier::Medium);
+
+        let visible_recent: Vec<RecentDocumentEntry> = self
+            .recent_files
+            .into_iter()
+            .filter(|entry| !entry.missing)
+            .take(layout::TOPBAR_RECENT_FILE_COUNT)
+            .collect();
+        let recent_strip_max_width = compute_topbar_recent_max_width(
+            title_pill_left_val,
+            actions_right_val,
+            strip_gap,
+            window.viewport_size().width.as_f32(),
+            self.title.chars().count(),
+            self.dirty,
+            file_drawer_open,
+            dock_w,
+            &theme,
+            density,
         );
 
+        let title_pill_state = title_pill_left.downgrade();
         let title = WindowTitleBar::drag_zone()
             .title(self.title.clone())
             .dirty(self.dirty)
-            .left_slot(file_actions(
+            .on_title_pill_left(move |left, _, cx| {
+                if title_pill_state
+                    .upgrade()
+                    .is_some_and(|e| e.read(cx).is_none_or(|v| (v - left).abs() > 0.5))
+                {
+                    let state = title_pill_state.clone();
+                    cx.defer(move |cx| {
+                        let _ = state.update(cx, |prev, cx| {
+                            if prev.is_none_or(|v| (v - left).abs() > 0.5) {
+                                *prev = Some(left);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+            .left_slot(title_bar_leading(
                 file_drawer_open,
                 file_drawer,
+                actions_right,
+                self.on_new.clone(),
                 self.on_open.clone(),
                 self.on_save.clone(),
+                visible_recent,
+                recent_strip_max_width,
+                strip_gap,
+                recent_scroll_handle,
+                self.on_open_recent.clone(),
                 px(dock_w + layout::CHROME_GAP),
                 theme.clone(),
                 density,
@@ -542,8 +913,14 @@ impl RenderOnce for CanvasWorkspace {
         if let Some(cb) = self.on_scroll {
             stage = stage.on_scroll(move |cursor, delta, window, cx| cb(cursor, delta, window, cx));
         }
+        if let Some(cb) = self.on_pan_start {
+            stage = stage.on_pan_start(move |cursor, window, cx| cb(cursor, window, cx));
+        }
         if let Some(cb) = self.on_pan {
             stage = stage.on_pan(move |delta, window, cx| cb(delta, window, cx));
+        }
+        if let Some(cb) = self.on_pan_end {
+            stage = stage.on_pan_end(move |window, cx| cb(window, cx));
         }
         if let Some(cb) = self.on_stage_resize {
             stage = stage.on_resize(move |size, window, cx| cb(size, window, cx));
@@ -552,19 +929,55 @@ impl RenderOnce for CanvasWorkspace {
             stage = stage.on_files_dropped(move |at, paths, window, cx| cb(at, paths, window, cx));
         }
 
-        let selecting = self.active_tool.as_ref() == "select";
+        let tool_id = self.active_tool.as_ref();
+        // Node tool keeps the same outline and handles so a selected image or
+        // shape stays visible. The body does not capture clicks; Pull Socket
+        // and other node-tool hits still reach the stage.
+        let show_selection = tool_id == "select" || tool_id == "node";
+        let capture_selection_body = tool_id == "select";
+        let effective_open_submenu = if self.active_tool.as_ref() == "bookmark" {
+            Some(SharedString::from("bookmark"))
+        } else {
+            open_dock_submenu
+        };
+        let bookmark_items: Vec<SubmenuItem> = self
+            .bookmarks
+            .iter()
+            .map(|bm| {
+                SubmenuItem::action(
+                    SharedString::from(format!("__bookmark_jump__:{}", bm.id)),
+                    bm.label.clone(),
+                )
+                .icon("bookmark")
+            })
+            .collect();
+        let dock_submenu_cb = dock_submenu.clone();
         let mut dock = ToolDock::sidebar(self.active_tool.clone())
             .fill_height()
+            .bookmark_items(bookmark_items)
+            .open_submenu(effective_open_submenu)
+            .on_open_submenu_change(move |next, _, cx| {
+                let next_non_bookmark = next.filter(|id| id.as_ref() != "bookmark");
+                dock_submenu_cb.update(cx, |state, cx| {
+                    *state = next_non_bookmark;
+                    cx.notify();
+                });
+            })
             .theme(theme.clone())
             .density(density);
         if self.settings_open {
             dock = dock.also_active("settings");
         }
         let on_tool = self.on_tool.clone();
+        let on_bookmark_select = self.on_bookmark_select.clone();
         let on_settings = self.on_settings.clone();
-        if on_tool.is_some() || on_settings.is_some() {
+        if on_tool.is_some() || on_bookmark_select.is_some() || on_settings.is_some() {
             dock = dock.on_select(move |id, window, cx| {
-                if id.as_ref() == "settings" {
+                if let Some(bookmark_id) = id.as_ref().strip_prefix("__bookmark_jump__:") {
+                    if let Some(cb) = &on_bookmark_select {
+                        cb(SharedString::from(bookmark_id.to_owned()), window, cx);
+                    }
+                } else if id.as_ref() == "settings" {
                     if let Some(cb) = &on_settings {
                         cb(window, cx);
                     }
@@ -588,7 +1001,7 @@ impl RenderOnce for CanvasWorkspace {
                         pointer_at(
                             stage,
                             ev.position,
-                            ev.modifiers.shift,
+                            ev.modifiers,
                             ev.click_count,
                             PointerButton::Secondary,
                             &shapes,
@@ -599,45 +1012,92 @@ impl RenderOnce for CanvasWorkspace {
                 },
             );
         }
-        if selecting {
-            for selection in self.selections {
-                surface = surface.child(selection_layer(
-                    selection,
-                    stage_bounds.clone(),
-                    self.on_gesture_down.clone(),
-                    theme.clone(),
-                    density,
-                ));
+        let selection_bounds = selection_union_bounds(&self.selections);
+        if show_selection {
+            if self.selections.len() > 1 {
+                if let Some((corners, rotatable, resizable)) =
+                    multi_selection_group_corners(&self.selections)
+                {
+                    surface = surface.child(multi_selection_layer(
+                        corners,
+                        rotatable,
+                        resizable,
+                        stage_bounds.clone(),
+                        self.on_gesture_down.clone(),
+                        theme.clone(),
+                        density,
+                    ));
+                }
+            } else {
+                for selection in self.selections {
+                    surface = surface.child(selection_layer(
+                        selection,
+                        stage_bounds.clone(),
+                        self.on_gesture_down.clone(),
+                        capture_selection_body,
+                        theme.clone(),
+                        density,
+                    ));
+                }
             }
-            if let Some(bounds) = self.marquee {
-                surface = surface.child(
-                    SelectionMarquee::from_bounds(bounds)
-                        .theme(theme.clone())
-                        .density(density),
-                );
-            }
+        }
+        if let Some(bounds) = self.marquee {
+            surface = surface.child(
+                SelectionMarquee::from_bounds(bounds)
+                    .theme(theme.clone())
+                    .density(density),
+            );
         }
         if let Some(editor) = self.stage_overlay {
             surface = surface.child(editor);
         }
         let mut canvas_layer = div().absolute().inset_0().child(surface);
+        let has_docked_object_bar = self.object_bar.is_some();
+        let has_assets_panel = self.assets.is_some();
+        let has_assets_reopen = self.on_open_assets.is_some();
+        let has_zoom = self.zoom.is_some();
         if let Some(bar) = self.object_bar {
+            let left_clear = px(dock_w + layout::CHROME_GAP * 2.0);
+            let right_clear = if has_assets_panel {
+                px(layout::ASSETS_PANEL_WIDTH + layout::CHROME_GAP)
+            } else {
+                px(layout::CHROME_GAP)
+            };
             canvas_layer = canvas_layer.child(
                 div()
                     .absolute()
                     .top(px(title_h))
-                    .left(px(0.0))
-                    .right(px(0.0))
+                    .left(left_clear)
+                    .right(right_clear)
                     .flex()
                     .justify_center()
                     .child(bar),
             );
+        }
+        if let Some(mut bar) = self.follow_object_bar {
+            let safe_insets = canvas_safe_insets(
+                &theme,
+                density,
+                has_docked_object_bar,
+                has_assets_panel,
+                has_assets_reopen,
+                has_zoom,
+            );
+            bar = bar.with_default_theme_density(theme.clone(), density);
+            if !bar.is_following()
+                && let Some(bounds) = selection_bounds
+            {
+                bar = bar.follow(bounds);
+            }
+            bar = bar.with_default_safe_insets(safe_insets);
+            canvas_layer = canvas_layer.child(bar);
         }
 
         let mut page = div().id("canvas-workspace");
         if let Some(focus) = self.focus.clone() {
             let on_undo = self.on_undo.clone();
             let on_redo = self.on_redo.clone();
+            let on_new = self.on_new.clone();
             let on_open = self.on_open.clone();
             let on_save = self.on_save.clone();
             let on_save_as = self.on_save_as.clone();
@@ -646,13 +1106,44 @@ impl RenderOnce for CanvasWorkspace {
             let on_delete = self.on_delete.clone();
             let on_escape = self.on_escape.clone();
             let on_confirm = self.on_confirm.clone();
+            let on_toggle_edit = self.on_toggle_edit.clone();
+            let on_copy_style = self.on_copy_style.clone();
+            let on_paste_style = self.on_paste_style.clone();
+            let on_copy = self.on_copy.clone();
+            let on_cut = self.on_cut.clone();
+            let on_paste = self.on_paste.clone();
+            let on_duplicate = self.on_duplicate.clone();
+            let on_key_down = self.on_key_down.clone();
+            let dock_submenu_key = dock_submenu.clone();
+            let workspace_focus = focus.clone();
             page = page
                 .track_focus(&focus)
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if workspace_focus.is_focused(window)
+                        && let Some(cb) = &on_key_down
+                        && cb(ev, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let Some(command) = page_command(ev) else {
                         return;
                     };
-                    let mut fire = |callback: &Option<RcAction>| {
+                    if !workspace_focus.is_focused(window) && !command.is_global_chord() {
+                        return;
+                    }
+                    let close_dock_submenu = |cx: &mut App| {
+                        if dock_submenu_key.read(cx).is_some() {
+                            dock_submenu_key.update(cx, |state, cx| {
+                                *state = None;
+                                cx.notify();
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let fire = |callback: &Option<RcAction>, window: &mut Window, cx: &mut App| {
                         if let Some(cb) = callback {
                             cx.stop_propagation();
                             cb(window, cx);
@@ -660,56 +1151,126 @@ impl RenderOnce for CanvasWorkspace {
                     };
                     match command {
                         PageCommand::SelectTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("select".into(), window, cx);
                             }
                         }
                         PageCommand::ImageTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("image".into(), window, cx);
                             }
                         }
                         PageCommand::TextTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("text".into(), window, cx);
                             }
                         }
                         PageCommand::RectTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("rect".into(), window, cx);
                             }
                         }
                         PageCommand::EllipseTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("ellipse".into(), window, cx);
                             }
                         }
                         PageCommand::PolygonTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("polygon".into(), window, cx);
                             }
                         }
                         PageCommand::PathTool => {
+                            close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
                                 cx.stop_propagation();
                                 cb("path".into(), window, cx);
                             }
                         }
-                        PageCommand::Confirm => fire(&on_confirm),
-                        PageCommand::Delete => fire(&on_delete),
-                        PageCommand::Escape => fire(&on_escape),
-                        PageCommand::Undo => fire(&on_undo),
-                        PageCommand::Redo => fire(&on_redo),
-                        PageCommand::Open => fire(&on_open),
-                        PageCommand::Save => fire(&on_save),
-                        PageCommand::SaveAs => fire(&on_save_as),
-                        PageCommand::ResetZoom => fire(&on_zoom_reset),
+                        PageCommand::DrawTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("draw".into(), window, cx);
+                            }
+                        }
+                        PageCommand::LineTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("line".into(), window, cx);
+                            }
+                        }
+                        PageCommand::ArrowTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("arrow".into(), window, cx);
+                            }
+                        }
+                        PageCommand::CodeTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("code".into(), window, cx);
+                            }
+                        }
+                        PageCommand::MarkdownTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("markdown".into(), window, cx);
+                            }
+                        }
+                        PageCommand::BookmarkTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("bookmark".into(), window, cx);
+                            }
+                        }
+                        PageCommand::NodeTool => {
+                            close_dock_submenu(cx);
+                            if let Some(cb) = &on_tool {
+                                cx.stop_propagation();
+                                cb("node".into(), window, cx);
+                            }
+                        }
+                        PageCommand::Confirm => fire(&on_confirm, window, cx),
+                        PageCommand::ToggleEdit => fire(&on_toggle_edit, window, cx),
+                        PageCommand::CopyStyle => fire(&on_copy_style, window, cx),
+                        PageCommand::PasteStyle => fire(&on_paste_style, window, cx),
+                        PageCommand::Copy => fire(&on_copy, window, cx),
+                        PageCommand::Cut => fire(&on_cut, window, cx),
+                        PageCommand::Paste => fire(&on_paste, window, cx),
+                        PageCommand::Duplicate => fire(&on_duplicate, window, cx),
+                        PageCommand::Delete => fire(&on_delete, window, cx),
+                        PageCommand::Escape => {
+                            if close_dock_submenu(cx) {
+                                cx.stop_propagation();
+                            } else {
+                                fire(&on_escape, window, cx);
+                            }
+                        }
+                        PageCommand::Undo => fire(&on_undo, window, cx),
+                        PageCommand::Redo => fire(&on_redo, window, cx),
+                        PageCommand::New => fire(&on_new, window, cx),
+                        PageCommand::Open => fire(&on_open, window, cx),
+                        PageCommand::Save => fire(&on_save, window, cx),
+                        PageCommand::SaveAs => fire(&on_save_as, window, cx),
+                        PageCommand::ResetZoom => fire(&on_zoom_reset, window, cx),
                     }
                 });
         }
@@ -725,11 +1286,7 @@ impl RenderOnce for CanvasWorkspace {
                     .top(gap)
                     .left(gap)
                     .bottom(gap)
-                    .w(px(layout::tool_dock_width(
-                        theme.frame.large.padding,
-                        theme.frame.medium.padding,
-                        density.sizes().icon_button,
-                    )))
+                    .w(px(dock_w))
                     .flex()
                     .flex_col()
                     .child(dock),
@@ -759,6 +1316,32 @@ impl RenderOnce for CanvasWorkspace {
             );
         } else if let Some(on_open) = self.on_open_assets {
             page = page.child(assets_reopen(on_open, title_h, theme.clone(), density));
+        }
+        if let Some(snackbar) = self.snackbar {
+            page = page.child(
+                div()
+                    .absolute()
+                    .bottom(px(assets_bottom))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(snackbar),
+            );
+        }
+        if let Some(bottom_right) = self.bottom_right {
+            let right_inset = if has_assets_panel {
+                px(layout::ASSETS_PANEL_WIDTH + layout::CHROME_GAP)
+            } else {
+                px(layout::CHROME_GAP)
+            };
+            page = page.child(
+                div()
+                    .absolute()
+                    .bottom(px(layout::CHROME_GAP))
+                    .right(right_inset)
+                    .child(bottom_right),
+            );
         }
         if let Some(overlay) = self.overlay {
             page = page.child(overlay);
@@ -830,11 +1413,53 @@ fn assets_reopen(
         )
 }
 
-fn file_actions(
+#[allow(clippy::too_many_arguments)]
+fn compute_topbar_recent_max_width(
+    title_pill_left: Option<f32>,
+    actions_right: Option<f32>,
+    strip_gap: f32,
+    fallback_window_width: f32,
+    title_chars: usize,
+    dirty: bool,
+    file_drawer_open: bool,
+    dock_w: f32,
+    theme: &Theme,
+    density: Density,
+) -> f32 {
+    if let (Some(pill_left), Some(act_right)) = (title_pill_left, actions_right) {
+        return (pill_left - strip_gap - act_right - strip_gap).max(0.0);
+    }
+
+    let sizes = density.sizes();
+    let gap = layout::CHROME_GAP;
+    let small_gap = theme.frame.gap(FrameTier::Small);
+    let btn_count = if file_drawer_open { 4.0 } else { 1.0 };
+    let actions_width =
+        btn_count * sizes.button_sm + (btn_count - 1.0) * theme.frame.gap(FrameTier::Medium);
+    let fallback_actions_right = gap + dock_w + gap + actions_width;
+
+    let text_w = title_chars as f32 * 6.5;
+    let dirty_w = if dirty { 16.0 } else { 0.0 };
+    let est_title_w = (sizes.inset_x_compact * 2.0 + text_w + dirty_w + small_gap)
+        .clamp(40.0, layout::TITLE_PILL_MAX_WIDTH);
+    let fallback_title_left = fallback_window_width * 0.5 - est_title_w * 0.5;
+
+    (fallback_title_left - strip_gap - fallback_actions_right - strip_gap).max(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_bar_leading(
     expanded: bool,
     drawer: Entity<bool>,
+    actions_right: Entity<Option<f32>>,
+    on_new: Option<RcAction>,
     on_open: Option<RcAction>,
     on_save: Option<RcAction>,
+    recent_files: Vec<RecentDocumentEntry>,
+    recent_strip_max_width: f32,
+    strip_gap: f32,
+    recent_scroll: ScrollHandle,
+    on_open_recent: Option<RcTool>,
     dock_offset: Pixels,
     theme: Theme,
     density: Density,
@@ -847,6 +1472,17 @@ fn file_actions(
         .density(density);
 
     if expanded {
+        let mut new_btn = Button::icon_square("file")
+            .id("canvas-new")
+            .small()
+            .icon_variant(IconVariant::Filled)
+            .tooltip("New File")
+            .tooltip_shortcut("Ctrl+N")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = on_new {
+            new_btn = new_btn.on_click(move |w, cx| cb(w, cx));
+        }
         let mut open_btn = Button::icon_square("folder")
             .id("canvas-open")
             .small()
@@ -869,7 +1505,7 @@ fn file_actions(
         if let Some(cb) = on_save {
             save_btn = save_btn.on_click(move |w, cx| cb(w, cx));
         }
-        cluster = cluster.child(open_btn).child(save_btn);
+        cluster = cluster.child(new_btn).child(open_btn).child(save_btn);
     }
 
     let toggle = drawer.clone();
@@ -891,16 +1527,168 @@ fn file_actions(
             cx.notify();
         });
     })
-    .theme(theme)
+    .theme(theme.clone())
     .density(density);
 
-    div().ml(dock_offset).child(cluster.child(chevron))
+    let actions_state = actions_right.downgrade();
+    let measured_actions = div()
+        .relative()
+        .flex_shrink_0()
+        .child(cluster.child(chevron))
+        .child(
+            canvas(
+                move |bounds, _, cx| {
+                    let right = bounds.right().as_f32();
+                    if actions_state
+                        .upgrade()
+                        .is_some_and(|e| e.read(cx).is_none_or(|v| (v - right).abs() > 0.5))
+                    {
+                        let state = actions_state.clone();
+                        cx.defer(move |cx| {
+                            let _ = state.update(cx, |prev, cx| {
+                                if prev.is_none_or(|v| (v - right).abs() > 0.5) {
+                                    *prev = Some(right);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+
+    let recent_strip = (!recent_files.is_empty() && recent_strip_max_width >= 1.0).then(|| {
+        let sizes = density.sizes();
+        let small_r = px(theme.frame.radius(FrameTier::Small));
+        let hover_bg = to_hsla(theme.button_hover_bg());
+        let hover_border = to_hsla(theme.button.border_hover);
+        let active_bg = to_hsla(theme.button_active_bg());
+        let active_border = to_hsla(theme.button.border_active);
+        let idle_bg = to_hsla(theme.button_bg());
+        let idle_border = to_hsla(theme.button.border_idle);
+        let shadows = Button::chrome_shadow(&theme);
+        let wheel_scroll = recent_scroll.clone();
+
+        div()
+            .id("topbar-recent-strip")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(strip_gap))
+            .max_w(px(recent_strip_max_width))
+            .overflow_x_scroll()
+            .track_scroll(&recent_scroll)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
+                let delta = ev.delta.pixel_delta(px(20.0));
+                if delta.x.abs() < px(0.01) && delta.y.abs() >= px(0.01) {
+                    let max_x = wheel_scroll.max_offset().x.as_f32().max(0.0);
+                    if max_x > 0.5 {
+                        let cur = wheel_scroll.offset();
+                        let next_x = (cur.x.as_f32() + delta.y.as_f32()).clamp(-max_x, 0.0);
+                        wheel_scroll.set_offset(point(px(next_x), cur.y));
+                    }
+                }
+            })
+            .children(recent_files.into_iter().enumerate().map(|(idx, entry)| {
+                let id = entry.id;
+                let name = entry.name;
+                let detail = entry.detail;
+                let cb = on_open_recent.clone();
+                let tip_theme = theme.clone();
+                let group_name = SharedString::from(format!("topbar-recent-pill-grp-{idx}"));
+
+                let mut pill = div()
+                    .id(("topbar-recent-file", idx))
+                    .group(group_name.clone())
+                    .h(px(sizes.button_sm))
+                    .px(px(sizes.inset_x_compact))
+                    .rounded(small_r)
+                    .bg(idle_bg)
+                    .border_1()
+                    .border_color(idle_border)
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .max_w(px(layout::TOPBAR_RECENT_FILE_MAX_WIDTH))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.max_w(px(layout::TOPBAR_RECENT_FILE_HOVER_MAX_WIDTH))
+                            .bg(hover_bg)
+                            .border_color(hover_border)
+                    })
+                    .active(move |s| s.bg(active_bg).border_color(active_border))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div().min_w_0().overflow_hidden().child(
+                            Text::new(name)
+                                .xs()
+                                .medium()
+                                .color(theme.button.idle_fg)
+                                .group_hover_color(group_name, theme.text.primary)
+                                .nowrap()
+                                .truncate()
+                                .theme(theme.clone()),
+                        ),
+                    );
+                if let Some(ref shadows) = shadows {
+                    pill = pill.shadow(shadows.clone());
+                }
+                if !detail.is_empty() {
+                    pill = pill.tooltip(move |_, cx| {
+                        Tooltip::new(detail.clone())
+                            .frame_tier(FrameTier::Medium)
+                            .theme(tip_theme.clone())
+                            .density(density)
+                            .into_view(cx)
+                    });
+                }
+                if let Some(cb) = cb {
+                    pill = pill.on_click(move |_, window, cx| cb(id.clone(), window, cx));
+                }
+                pill
+            }))
+    });
+
+    div()
+        .ml(dock_offset)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(strip_gap))
+        .child(measured_actions)
+        .children(recent_strip)
+}
+
+impl PageCommand {
+    fn is_global_chord(&self) -> bool {
+        matches!(
+            self,
+            Self::Undo
+                | Self::Redo
+                | Self::New
+                | Self::Open
+                | Self::Save
+                | Self::SaveAs
+                | Self::ResetZoom
+        )
+    }
 }
 
 fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
-    let mods = ev.keystroke.modifiers;
-    let key = ev.keystroke.key.as_str();
+    page_command_for(ev.keystroke.key.as_str(), ev.keystroke.modifiers)
+}
+
+fn page_command_for(key: &str, mods: gpui::Modifiers) -> Option<PageCommand> {
     let plain = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+    if is_tab_key(key) && !mods.control && !mods.platform && !mods.alt {
+        return Some(PageCommand::ToggleEdit);
+    }
     if plain {
         if key.eq_ignore_ascii_case("v") {
             return Some(PageCommand::SelectTool);
@@ -923,15 +1711,45 @@ fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
         if key.eq_ignore_ascii_case("p") {
             return Some(PageCommand::PathTool);
         }
+        if key.eq_ignore_ascii_case("n") {
+            return Some(PageCommand::DrawTool);
+        }
+        if key.eq_ignore_ascii_case("l") {
+            return Some(PageCommand::LineTool);
+        }
+        if key.eq_ignore_ascii_case("a") {
+            return Some(PageCommand::ArrowTool);
+        }
+        if key.eq_ignore_ascii_case("c") {
+            return Some(PageCommand::CodeTool);
+        }
+        if key.eq_ignore_ascii_case("m") {
+            return Some(PageCommand::MarkdownTool);
+        }
+        if key.eq_ignore_ascii_case("b") {
+            return Some(PageCommand::BookmarkTool);
+        }
+        if key.eq_ignore_ascii_case("o") {
+            return Some(PageCommand::NodeTool);
+        }
         if key == "enter" {
             return Some(PageCommand::Confirm);
         }
-        if key == "delete" || key == "backspace" {
+        if key == "delete" || key == "backspace" || key.eq_ignore_ascii_case("x") {
             return Some(PageCommand::Delete);
         }
         if key == "escape" {
             return Some(PageCommand::Escape);
         }
+    }
+    if (mods.control || mods.platform) && mods.alt && !mods.shift && !mods.function {
+        if key.eq_ignore_ascii_case("c") {
+            return Some(PageCommand::CopyStyle);
+        }
+        if key.eq_ignore_ascii_case("v") {
+            return Some(PageCommand::PasteStyle);
+        }
+        return None;
     }
     if !(mods.control || mods.platform) || mods.alt {
         return None;
@@ -944,6 +1762,8 @@ fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
         })
     } else if key.eq_ignore_ascii_case("y") && !mods.shift {
         Some(PageCommand::Redo)
+    } else if key.eq_ignore_ascii_case("n") && !mods.shift {
+        Some(PageCommand::New)
     } else if key.eq_ignore_ascii_case("o") && !mods.shift {
         Some(PageCommand::Open)
     } else if key.eq_ignore_ascii_case("s") {
@@ -952,6 +1772,14 @@ fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
         } else {
             PageCommand::Save
         })
+    } else if key.eq_ignore_ascii_case("c") && !mods.shift && !mods.function {
+        Some(PageCommand::Copy)
+    } else if key.eq_ignore_ascii_case("x") && !mods.shift && !mods.function {
+        Some(PageCommand::Cut)
+    } else if key.eq_ignore_ascii_case("v") && !mods.shift && !mods.function {
+        Some(PageCommand::Paste)
+    } else if key.eq_ignore_ascii_case("d") && !mods.shift && !mods.function {
+        Some(PageCommand::Duplicate)
     } else if (key == "0" || key.eq_ignore_ascii_case("digit0")) && !mods.shift {
         Some(PageCommand::ResetZoom)
     } else {
@@ -959,10 +1787,15 @@ fn page_command(ev: &KeyDownEvent) -> Option<PageCommand> {
     }
 }
 
+fn is_tab_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("tab") || key == "\t" || key.eq_ignore_ascii_case("keyboardtab")
+}
+
 fn gesture_keys(modifiers: gpui::Modifiers) -> GestureKeys {
     GestureKeys {
         shift: modifiers.shift,
         control: modifiers.control,
+        alt: modifiers.alt,
     }
 }
 
@@ -974,15 +1807,73 @@ fn selection_layer(
     selection: CanvasSelection,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     on_down: Option<RcGesture>,
+    capture_body: bool,
     theme: Theme,
     density: Density,
 ) -> impl IntoElement {
     let id = selection.id.clone();
+    if let Some((start, end)) = selection.line_endpoints {
+        let mut overlay = SelectionOverlay::line(start, end)
+            .show_rotation_handle(selection.rotatable)
+            .theme(theme)
+            .density(density);
+        if let Some(cb) = on_down.clone() {
+            let bounds = bounds.clone();
+            let id = id.clone();
+            overlay = overlay.on_scale_handle_down(move |handle, at, window, cx| {
+                let Some(stage) = bounds.get() else {
+                    return;
+                };
+                let endpoint = match handle {
+                    ScaleHandle::West => CanvasLineEndpoint::Start,
+                    _ => CanvasLineEndpoint::End,
+                };
+                cb(
+                    CanvasGesture::LineEndpoint {
+                        id: id.clone(),
+                        endpoint,
+                        at: stage_point(stage, at),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        if selection.rotatable
+            && let Some(cb) = on_down
+        {
+            let id = id.clone();
+            overlay = overlay.on_rotate_handle_down(move |at, window, cx| {
+                let Some(stage) = bounds.get() else {
+                    return;
+                };
+                cb(
+                    CanvasGesture::Rotate {
+                        id: id.clone(),
+                        at: stage_point(stage, at),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        // No rectangular body mouse-down handler: line shaft/arrowhead clicks pass
+        // straight through to CanvasStage hit-testing so diagonal AABBs do not block clicks.
+        return div()
+            .id(SharedString::from(format!("selection-{}", selection.id)))
+            .absolute()
+            .inset_0()
+            .child(overlay);
+    }
     let mut overlay = SelectionOverlay::new(selection.size.width, selection.size.height)
         .rotation_degrees(selection.rotation_degrees)
+        .show_scale_handles(selection.resizable)
+        .show_rotation_handle(selection.rotatable)
         .theme(theme)
         .density(density);
-    if let Some(cb) = on_down.clone() {
+    if selection.resizable
+        && let Some(cb) = on_down.clone()
+    {
         let bounds = bounds.clone();
         let id = id.clone();
         overlay = overlay.on_scale_handle_down(move |handle, at, window, cx| {
@@ -1000,7 +1891,9 @@ fn selection_layer(
             );
         });
     }
-    if let Some(cb) = on_down.clone() {
+    if selection.rotatable
+        && let Some(cb) = on_down.clone()
+    {
         let bounds = bounds.clone();
         let id = id.clone();
         overlay = overlay.on_rotate_handle_down(move |at, window, cx| {
@@ -1024,7 +1917,7 @@ fn selection_layer(
         .top(selection.origin.y)
         .w(selection.size.width)
         .h(selection.size.height);
-    if let Some(cb) = on_down {
+    if capture_body && let Some(cb) = on_down {
         body = body.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             let Some(stage) = bounds.get() else {
@@ -1035,6 +1928,7 @@ fn selection_layer(
                     id: id.clone(),
                     at: stage_point(stage, ev.position),
                     shift: ev.modifiers.shift,
+                    alt: ev.modifiers.alt,
                     click_count: ev.click_count,
                 },
                 window,
@@ -1043,4 +1937,547 @@ fn selection_layer(
         });
     }
     body.child(overlay)
+}
+
+/// Computes the oriented `[TL, TR, BR, BL]` group frame corners in stage pixels and whether any
+/// selected object is rotatable / resizable. Orientation follows the newest rotatable selection (`0°` if none).
+pub(crate) fn multi_selection_group_corners(
+    selections: &[CanvasSelection],
+) -> Option<([Point<Pixels>; 4], bool, bool)> {
+    if selections.is_empty() {
+        return None;
+    }
+    let rotatable = selections.iter().any(|s| s.rotatable);
+    let resizable = selections.iter().any(|s| s.resizable);
+    let theta_deg = selections
+        .iter()
+        .rev()
+        .find(|s| s.rotatable)
+        .map(|s| s.rotation_degrees)
+        .unwrap_or(0.0);
+
+    let mut hull = Vec::with_capacity(selections.len() * 4);
+    for sel in selections {
+        if let Some((start, end)) = sel.line_endpoints {
+            hull.push(start);
+            hull.push(end);
+        } else {
+            for corner in box_corners(sel.size.width, sel.size.height, sel.rotation_degrees) {
+                hull.push(point(sel.origin.x + corner.x, sel.origin.y + corner.y));
+            }
+        }
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for pt in &hull {
+        let x = pt.x.as_f32();
+        let y = pt.y.as_f32();
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let c0x = (min_x + max_x) * 0.5;
+    let c0y = (min_y + max_y) * 0.5;
+
+    let (sin_t, cos_t) = theta_deg.to_radians().sin_cos();
+    let mut min_lx = f32::INFINITY;
+    let mut max_lx = f32::NEG_INFINITY;
+    let mut min_ly = f32::INFINITY;
+    let mut max_ly = f32::NEG_INFINITY;
+    for pt in &hull {
+        let dx = pt.x.as_f32() - c0x;
+        let dy = pt.y.as_f32() - c0y;
+        let lx = dx * cos_t + dy * sin_t;
+        let ly = -dx * sin_t + dy * cos_t;
+        min_lx = min_lx.min(lx);
+        max_lx = max_lx.max(lx);
+        min_ly = min_ly.min(ly);
+        max_ly = max_ly.max(ly);
+    }
+
+    let w = (max_lx - min_lx).max(1.0);
+    let h = (max_ly - min_ly).max(1.0);
+    let mx = (min_lx + max_lx) * 0.5;
+    let my = (min_ly + max_ly) * 0.5;
+    let cwx = c0x + mx * cos_t - my * sin_t;
+    let cwy = c0y + mx * sin_t + my * cos_t;
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+
+    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(lx, ly)| {
+        point(
+            px(cwx + lx * cos_t - ly * sin_t),
+            px(cwy + lx * sin_t + ly * cos_t),
+        )
+    });
+    Some((corners, rotatable, resizable))
+}
+
+fn multi_selection_layer(
+    corners: [Point<Pixels>; 4],
+    rotatable: bool,
+    resizable: bool,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    on_down: Option<RcGesture>,
+    theme: Theme,
+    density: Density,
+) -> impl IntoElement {
+    let mut overlay = SelectionOverlay::from_corners(corners)
+        .show_scale_handles(resizable)
+        .show_rotation_handle(rotatable)
+        .theme(theme)
+        .density(density);
+    if resizable && let Some(cb) = on_down.clone() {
+        let bounds = bounds.clone();
+        overlay = overlay.on_scale_handle_down(move |handle, at, window, cx| {
+            let Some(stage) = bounds.get() else {
+                return;
+            };
+            cb(
+                CanvasGesture::GroupScale {
+                    handle,
+                    at: stage_point(stage, at),
+                },
+                window,
+                cx,
+            );
+        });
+    }
+    if rotatable && let Some(cb) = on_down {
+        overlay = overlay.on_rotate_handle_down(move |at, window, cx| {
+            let Some(stage) = bounds.get() else {
+                return;
+            };
+            cb(
+                CanvasGesture::GroupRotate {
+                    at: stage_point(stage, at),
+                },
+                window,
+                cx,
+            );
+        });
+    }
+    div()
+        .id("selection-group")
+        .absolute()
+        .inset_0()
+        .child(overlay)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, px, size};
+    use gpui_duckx_theme::{Density, Theme, layout};
+
+    use super::{
+        CanvasSelection, PageCommand, canvas_safe_insets, compute_topbar_recent_max_width,
+        page_command_for, selection_union_bounds,
+    };
+
+    #[test]
+    fn canvas_safe_insets_match_chrome_corridor_desktop_and_touch() {
+        let theme = Theme::duckx_light();
+
+        // Desktop: title=38, dock+2*gap=62, reopen=32, zoom=32
+        let desktop_default =
+            canvas_safe_insets(&theme, Density::Desktop, false, false, true, true);
+        assert_eq!(desktop_default.top, px(38.0));
+        assert_eq!(desktop_default.left, px(62.0));
+        assert_eq!(desktop_default.right, px(32.0));
+        assert_eq!(desktop_default.bottom, px(32.0));
+
+        // Desktop with AssetsPanel open + docked ObjectBar simultaneously
+        let desktop_both = canvas_safe_insets(&theme, Density::Desktop, true, true, false, true);
+        assert_eq!(desktop_both.top, px(38.0 + 36.0 + layout::CHROME_GAP));
+        assert_eq!(desktop_both.left, px(62.0));
+        assert_eq!(desktop_both.right, px(layout::ASSETS_PANEL_WIDTH));
+        assert_eq!(desktop_both.bottom, px(32.0));
+
+        // Desktop bare (no assets, no zoom)
+        let desktop_bare = canvas_safe_insets(&theme, Density::Desktop, false, false, false, false);
+        assert_eq!(desktop_bare.right, px(layout::CHROME_GAP));
+        assert_eq!(desktop_bare.bottom, px(layout::CHROME_GAP));
+
+        // Touch: title=44+10=54, dock=62+10=72, reopen=5+32+5=42, zoom=42
+        let touch = canvas_safe_insets(&theme, Density::Touch, false, false, true, true);
+        assert_eq!(touch.top, px(54.0));
+        assert_eq!(touch.left, px(72.0));
+        assert_eq!(touch.right, px(42.0));
+        assert_eq!(touch.bottom, px(42.0));
+    }
+
+    #[test]
+    fn multi_selection_group_corners_handles_oriented_lines_mixed_and_non_rotatable() {
+        use super::multi_selection_group_corners;
+
+        assert!(multi_selection_group_corners(&[]).is_none());
+
+        let box_a = CanvasSelection {
+            id: "a".into(),
+            origin: point(px(10.0), px(20.0)),
+            size: size(px(30.0), px(20.0)),
+            rotation_degrees: 0.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: None,
+        };
+        let line_b = CanvasSelection {
+            id: "b".into(),
+            origin: point(px(40.0), px(30.0)),
+            size: size(px(40.0), px(0.0)),
+            rotation_degrees: 0.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: Some((point(px(40.0), px(30.0)), point(px(80.0), px(30.0)))),
+        };
+        let (corners, rotatable, resizable) =
+            multi_selection_group_corners(&[box_a, line_b]).unwrap();
+        assert!(rotatable);
+        assert!(resizable);
+        assert!((corners[0].x.as_f32() - 10.0).abs() < 1e-2);
+        assert!((corners[0].y.as_f32() - 20.0).abs() < 1e-2);
+        assert!((corners[2].x.as_f32() - 80.0).abs() < 1e-2);
+        assert!((corners[2].y.as_f32() - 40.0).abs() < 1e-2);
+
+        // Mixed rotated shape + non-rotatable text (last): follows newest rotatable angle (45°).
+        let rotated_box = CanvasSelection {
+            id: "r".into(),
+            origin: point(px(100.0), px(100.0)),
+            size: size(px(40.0), px(20.0)),
+            rotation_degrees: 45.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: None,
+        };
+        let locked_text = CanvasSelection {
+            id: "t".into(),
+            origin: point(px(160.0), px(100.0)),
+            size: size(px(50.0), px(20.0)),
+            rotation_degrees: 0.0,
+            resizable: true,
+            rotatable: false,
+            line_endpoints: None,
+        };
+        let (rot_corners, rot_flag, res_flag) =
+            multi_selection_group_corners(&[rotated_box, locked_text.clone()]).unwrap();
+        assert!(rot_flag);
+        assert!(res_flag);
+        let top_dx = (rot_corners[1].x - rot_corners[0].x).as_f32();
+        let top_dy = (rot_corners[1].y - rot_corners[0].y).as_f32();
+        assert!((top_dy.atan2(top_dx).to_degrees() - 45.0).abs() < 0.1);
+
+        // All non-rotatable: rotatable = false, 0°.
+        let locked_text_2 = CanvasSelection {
+            id: "t2".into(),
+            origin: point(px(10.0), px(10.0)),
+            size: size(px(30.0), px(20.0)),
+            rotation_degrees: 0.0,
+            resizable: false,
+            rotatable: false,
+            line_endpoints: None,
+        };
+        let (_, all_locked_rot, mixed_res) =
+            multi_selection_group_corners(&[locked_text, locked_text_2.clone()]).unwrap();
+        assert!(!all_locked_rot);
+        assert!(mixed_res);
+        let (_, _, all_locked_res) =
+            multi_selection_group_corners(&[locked_text_2.clone(), locked_text_2]).unwrap();
+        assert!(!all_locked_res);
+
+        // Collinear horizontal lines clamp minimum thickness to >= 1px.
+        let h_line_1 = CanvasSelection {
+            id: "l1".into(),
+            origin: point(px(0.0), px(50.0)),
+            size: size(px(40.0), px(0.0)),
+            rotation_degrees: 0.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: Some((point(px(0.0), px(50.0)), point(px(40.0), px(50.0)))),
+        };
+        let h_line_2 = CanvasSelection {
+            id: "l2".into(),
+            origin: point(px(60.0), px(50.0)),
+            size: size(px(40.0), px(0.0)),
+            rotation_degrees: 0.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: Some((point(px(60.0), px(50.0)), point(px(100.0), px(50.0)))),
+        };
+        let (collinear_corners, _, _) =
+            multi_selection_group_corners(&[h_line_1, h_line_2]).unwrap();
+        assert!((collinear_corners[2].y - collinear_corners[0].y).as_f32() >= 1.0 - 1e-3);
+    }
+
+    #[test]
+    fn selection_union_bounds_handles_empty_and_rotated_boxes() {
+        assert!(selection_union_bounds(&[]).is_none());
+
+        let unrotated = CanvasSelection {
+            id: "a".into(),
+            origin: point(px(100.0), px(100.0)),
+            size: size(px(80.0), px(40.0)),
+            rotation_degrees: 0.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: None,
+        };
+        let b1 = selection_union_bounds(&[unrotated]).unwrap();
+        assert_eq!(b1.origin, point(px(100.0), px(100.0)));
+        assert_eq!(b1.size, size(px(80.0), px(40.0)));
+
+        let rotated = CanvasSelection {
+            id: "b".into(),
+            origin: point(px(100.0), px(100.0)),
+            size: size(px(100.0), px(100.0)),
+            rotation_degrees: 45.0,
+            resizable: true,
+            rotatable: true,
+            line_endpoints: None,
+        };
+        let b2 = selection_union_bounds(&[rotated]).unwrap();
+        assert!(b2.size.width > px(140.0));
+        assert!(b2.size.height > px(140.0));
+    }
+
+    #[test]
+    fn x_triggers_delete_only_without_modifiers() {
+        let plain = gpui::Modifiers::none();
+        assert_eq!(page_command_for("x", plain), Some(PageCommand::Delete));
+        assert_eq!(page_command_for("X", plain), Some(PageCommand::Delete));
+        assert_eq!(page_command_for("delete", plain), Some(PageCommand::Delete));
+        assert_eq!(
+            page_command_for("backspace", plain),
+            Some(PageCommand::Delete)
+        );
+        assert_eq!(
+            page_command_for(
+                "x",
+                gpui::Modifiers {
+                    control: true,
+                    ..plain
+                }
+            ),
+            Some(PageCommand::Cut)
+        );
+        assert_eq!(
+            page_command_for(
+                "x",
+                gpui::Modifiers {
+                    shift: true,
+                    ..plain
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_ctrl_cmd_shortcuts_are_global_chords() {
+        let plain = gpui::Modifiers::none();
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..plain
+        };
+        for key in [
+            "v",
+            "t",
+            "n",
+            "x",
+            "backspace",
+            "delete",
+            "enter",
+            "escape",
+            "tab",
+        ] {
+            let cmd = page_command_for(key, plain).expect("plain command");
+            assert!(!cmd.is_global_chord(), "{key} must yield to child focus");
+        }
+        assert_eq!(page_command_for("n", plain), Some(PageCommand::DrawTool));
+        assert_eq!(page_command_for("N", plain), Some(PageCommand::DrawTool));
+        assert_eq!(page_command_for("n", ctrl), Some(PageCommand::New));
+        assert_eq!(page_command_for("N", ctrl), Some(PageCommand::New));
+        assert_eq!(
+            page_command_for(
+                "n",
+                gpui::Modifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            ),
+            None
+        );
+        for key in ["z", "y", "n", "o", "s", "0"] {
+            let cmd = page_command_for(key, ctrl).expect("chord command");
+            assert!(cmd.is_global_chord(), "ctrl-{key} should remain global");
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_c_and_v_trigger_style_clipboard_and_yield_to_child_focus() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..gpui::Modifiers::none()
+        };
+        let copy = page_command_for("c", ctrl_alt).expect("copy style");
+        assert_eq!(copy, PageCommand::CopyStyle);
+        assert!(!copy.is_global_chord());
+
+        let paste = page_command_for("V", ctrl_alt).expect("paste style");
+        assert_eq!(paste, PageCommand::PasteStyle);
+        assert!(!paste.is_global_chord());
+    }
+
+    #[test]
+    fn l_and_a_trigger_line_and_arrow_tools_and_yield_to_child_focus() {
+        let plain = gpui::Modifiers::none();
+        for (key, expected) in [
+            ("l", PageCommand::LineTool),
+            ("L", PageCommand::LineTool),
+            ("a", PageCommand::ArrowTool),
+            ("A", PageCommand::ArrowTool),
+        ] {
+            let cmd = page_command_for(key, plain).expect("line/arrow command");
+            assert_eq!(cmd, expected);
+            assert!(!cmd.is_global_chord());
+        }
+    }
+
+    #[test]
+    fn c_and_m_and_b_trigger_code_markdown_and_bookmark_tools_and_yield_to_child_focus() {
+        let plain = gpui::Modifiers::none();
+        for (key, expected) in [
+            ("c", PageCommand::CodeTool),
+            ("C", PageCommand::CodeTool),
+            ("m", PageCommand::MarkdownTool),
+            ("M", PageCommand::MarkdownTool),
+            ("b", PageCommand::BookmarkTool),
+            ("B", PageCommand::BookmarkTool),
+            ("o", PageCommand::NodeTool),
+            ("O", PageCommand::NodeTool),
+        ] {
+            let cmd = page_command_for(key, plain).expect("code/markdown/bookmark/node command");
+            assert_eq!(cmd, expected);
+            assert!(!cmd.is_global_chord());
+        }
+        assert_eq!(
+            page_command_for(
+                "o",
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                }
+            ),
+            Some(PageCommand::Open)
+        );
+    }
+
+    #[test]
+    fn ctrl_c_x_v_d_trigger_clipboard_and_duplicate_and_yield_to_child_focus() {
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::none()
+        };
+        for (key, expected) in [
+            ("c", PageCommand::Copy),
+            ("C", PageCommand::Copy),
+            ("x", PageCommand::Cut),
+            ("X", PageCommand::Cut),
+            ("v", PageCommand::Paste),
+            ("V", PageCommand::Paste),
+            ("d", PageCommand::Duplicate),
+            ("D", PageCommand::Duplicate),
+        ] {
+            let cmd = page_command_for(key, ctrl).expect("clipboard/duplicate command");
+            assert_eq!(cmd, expected);
+            assert!(
+                !cmd.is_global_chord(),
+                "ctrl-{key} must yield to child focus"
+            );
+        }
+    }
+
+    #[test]
+    fn topbar_recent_max_width_uses_measured_edges_and_clamps_to_zero() {
+        let theme = Theme::duckx_light();
+        let dock_w = layout::tool_dock_width(
+            theme.frame.large.padding,
+            Density::Desktop.sizes().icon_button,
+        );
+        let measured = compute_topbar_recent_max_width(
+            Some(560.0),
+            Some(162.0),
+            4.0,
+            1280.0,
+            8,
+            false,
+            true,
+            dock_w,
+            &theme,
+            Density::Desktop,
+        );
+        assert_eq!(measured, 390.0);
+
+        // Non-zero Storybook stage offset shifts both edges equally and cancels out.
+        let shifted = compute_topbar_recent_max_width(
+            Some(860.0),
+            Some(462.0),
+            4.0,
+            1280.0,
+            8,
+            false,
+            true,
+            dock_w,
+            &theme,
+            Density::Desktop,
+        );
+        assert_eq!(shifted, 390.0);
+
+        // Narrow viewport where title pill overlaps or sits right next to actions clamps to 0.
+        let clamped = compute_topbar_recent_max_width(
+            Some(166.0),
+            Some(162.0),
+            4.0,
+            400.0,
+            8,
+            false,
+            true,
+            dock_w,
+            &theme,
+            Density::Desktop,
+        );
+        assert_eq!(clamped, 0.0);
+
+        // Fallback estimate gives more space when file drawer is collapsed than expanded.
+        let expanded_fb = compute_topbar_recent_max_width(
+            None,
+            None,
+            4.0,
+            1280.0,
+            10,
+            false,
+            true,
+            dock_w,
+            &theme,
+            Density::Desktop,
+        );
+        let collapsed_fb = compute_topbar_recent_max_width(
+            None,
+            None,
+            4.0,
+            1280.0,
+            10,
+            false,
+            false,
+            dock_w,
+            &theme,
+            Density::Desktop,
+        );
+        assert!(collapsed_fb > expanded_fb);
+        assert!(expanded_fb > 0.0);
+    }
 }

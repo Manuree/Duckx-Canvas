@@ -24,6 +24,34 @@ pub struct Session {
     pub(crate) saved_epoch: u64,
     /// Object whose latest [`crate::CommittedEdit::Text`] step may still be amended.
     pub(crate) text_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::CodeBlock`] step may still be amended.
+    pub(crate) code_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::Markdown`] step may still be amended.
+    pub(crate) markdown_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::Bookmark`] step may still be amended.
+    pub(crate) bookmark_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::TodoList`] step may still be amended.
+    pub(crate) todo_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::ScheduledTasks`] step may still be amended.
+    pub(crate) scheduled_tasks_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::CopyFiles`] step may still be amended.
+    pub(crate) copy_files_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::AsciiArtboard`] step may still be amended.
+    pub(crate) ascii_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::ComicGrid`] step may still be amended.
+    pub(crate) comic_grid_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::Path`] step may still be amended.
+    pub(crate) path_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::Draw`] step may still be amended.
+    pub(crate) draw_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::Line`] step may still be amended.
+    pub(crate) line_burst: Option<ObjectId>,
+    /// Object whose latest [`crate::CommittedEdit::Node`] step may still be amended.
+    pub(crate) node_burst: Option<ObjectId>,
+    /// Objects whose latest [`crate::CommittedEdit::BentoArrange`] step may still be amended.
+    pub(crate) bento_burst: Option<Vec<ObjectId>>,
+    /// Payload ids whose latest [`crate::CommittedEdit::Style`] step may still be amended.
+    pub(crate) style_burst: Option<Vec<ObjectId>>,
 }
 
 impl Session {
@@ -37,7 +65,26 @@ impl Session {
             next_epoch: 0,
             saved_epoch: 0,
             text_burst: None,
+            code_burst: None,
+            markdown_burst: None,
+            bookmark_burst: None,
+            todo_burst: None,
+            scheduled_tasks_burst: None,
+            copy_files_burst: None,
+            ascii_burst: None,
+            comic_grid_burst: None,
+            path_burst: None,
+            draw_burst: None,
+            line_burst: None,
+            node_burst: None,
+            bento_burst: None,
+            style_burst: None,
         }
+    }
+
+    /// Current revision epoch of the document.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// True when the document differs from the last [`Self::mark_saved`] call.
@@ -48,6 +95,17 @@ impl Session {
     /// Records the current document as matching the file on disk.
     pub fn mark_saved(&mut self) {
         self.saved_epoch = self.epoch;
+    }
+
+    /// Records a specific captured epoch as saved without hiding edits made after capture.
+    pub fn mark_saved_at(&mut self, epoch: u64) {
+        self.saved_epoch = epoch;
+    }
+
+    /// Marks the document dirty (for example after restoring a crash-recovery snapshot).
+    pub fn mark_dirty(&mut self) {
+        self.next_epoch += 1;
+        self.epoch = self.next_epoch;
     }
 
     /// Replaces the document, drops history and the live gesture, and clears the selection.
@@ -61,18 +119,47 @@ impl Session {
         self.next_epoch = 0;
         self.saved_epoch = 0;
         self.text_burst = None;
+        self.code_burst = None;
+        self.markdown_burst = None;
+        self.bookmark_burst = None;
+        self.todo_burst = None;
+        self.scheduled_tasks_burst = None;
+        self.copy_files_burst = None;
+        self.ascii_burst = None;
+        self.comic_grid_burst = None;
+        self.path_burst = None;
+        self.draw_burst = None;
+        self.line_burst = None;
+        self.node_burst = None;
+        self.bento_burst = None;
+        self.style_burst = None;
     }
 
-    /// Stops the next text edit from folding into the previous one.
+    /// Stops the next text, path, draw, or line edit from folding into the previous one.
     pub fn break_text_burst(&mut self) {
         self.text_burst = None;
+        self.code_burst = None;
+        self.markdown_burst = None;
+        self.bookmark_burst = None;
+        self.todo_burst = None;
+        self.scheduled_tasks_burst = None;
+        self.copy_files_burst = None;
+        self.ascii_burst = None;
+        self.comic_grid_burst = None;
+        self.path_burst = None;
+        self.draw_burst = None;
+        self.line_burst = None;
+        self.node_burst = None;
+        self.bento_burst = None;
+        self.style_burst = None;
     }
 
     pub fn document(&self) -> &Document {
         &self.document
     }
 
-    pub fn document_mut(&mut self) -> &mut Document {
+    #[cfg(test)]
+    pub(crate) fn document_mut(&mut self) -> &mut Document {
         &mut self.document
     }
 
@@ -164,7 +251,7 @@ impl Session {
     }
 
     /// Removes an object and drops it from the selection.
-    pub fn remove_object(&mut self, id: ObjectId) -> bool {
+    pub(crate) fn remove_object(&mut self, id: ObjectId) -> bool {
         if !self.document.remove_object(id) {
             return false;
         }
@@ -344,6 +431,37 @@ mod tests {
         assert!(session.selection().is_empty());
         assert_eq!(session.document().object_count(), 0);
         assert_eq!(session.context().tool(), tool);
+    }
+
+    #[test]
+    fn mark_saved_at_preserves_dirty_flag_for_newer_edits_and_mark_dirty_flags_clean_doc() {
+        let mut session = Session::default();
+        assert_eq!(session.epoch(), 0);
+        assert!(!session.is_dirty());
+
+        session.mark_dirty();
+        assert!(session.is_dirty());
+        let recovered_epoch = session.epoch();
+
+        // Capture epoch before an edit lands mid-save.
+        assert!(
+            session
+                .exec(AddObject {
+                    name: "a".into(),
+                    object: NewObject::Path(VectorPath::rectangle(10.0, 10.0, 0.0)),
+                    transform: Transform2D::IDENTITY,
+                    parent: None,
+                })
+                .is_done()
+        );
+        let newer_epoch = session.epoch();
+        assert_ne!(newer_epoch, recovered_epoch);
+
+        session.mark_saved_at(recovered_epoch);
+        assert!(session.is_dirty());
+
+        session.mark_saved_at(newer_epoch);
+        assert!(!session.is_dirty());
     }
 
     #[test]

@@ -23,6 +23,304 @@ use gpui_duckx_primitives::{
 };
 use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
 
+/// Zoom threshold below which [`NodeCard`](crate::node_card::NodeCard) collapses its body
+/// to keep dense zoomed-out graphs readable while preserving socket connectors.
+pub const NODE_COLLAPSED_ZOOM_THRESHOLD: f32 = 0.35;
+
+/// Minimum pointer drag distance (in pixels) before a wire-cutting gesture becomes a slash line
+/// instead of a point click.
+pub const WIRE_CUT_MIN_SLASH_PX: f32 = 4.0;
+
+/// Distance threshold (in pixels) for pointer hover / click hit-testing against a Bézier wire.
+pub const WIRE_HIT_TOLERANCE_PX: f32 = 8.0;
+
+/// Outcome of clicking a target node or canvas object while carrying a wire in [`NodeConnectFlow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeFlowTargetAction {
+    /// Flow was not in [`NodeConnectFlow::CarryingWire`].
+    NotCarrying,
+    /// Clicked the source node itself; wire carry was cancelled back to [`NodeConnectFlow::Idle`].
+    CancelledSameSource,
+    /// Target object has no exposed input sockets; caller can surface a warning toast.
+    NoInputs,
+    /// Transitioned to [`NodeConnectFlow::PickingInput`] for the clicked target.
+    OpenedInputPicker,
+}
+
+/// Canonical Click–Carry–Click node wiring state machine (`PickingOutput` → `CarryingWire` →
+/// `PickingInput`), parameterized over the caller's node/object ID type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum NodeConnectFlow<Id> {
+    #[default]
+    Idle,
+    PickingOutput {
+        source: Id,
+    },
+    CarryingWire {
+        source: Id,
+        out_key: SharedString,
+        out_label: SharedString,
+        ty: SocketTypeUi,
+        cursor: Point<Pixels>,
+    },
+    PickingInput {
+        source: Id,
+        out_key: SharedString,
+        out_label: SharedString,
+        ty: SocketTypeUi,
+        target: Id,
+    },
+}
+
+impl<Id: Copy + Eq> NodeConnectFlow<Id> {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    pub fn is_carrying(&self) -> bool {
+        matches!(self, Self::CarryingWire { .. })
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        if self.is_idle() {
+            false
+        } else {
+            *self = Self::Idle;
+            true
+        }
+    }
+
+    pub fn open_output(&mut self, source: Id) {
+        *self = Self::PickingOutput { source };
+    }
+
+    pub fn toggle_output(&mut self, source: Id) {
+        if matches!(self, Self::PickingOutput { source: s } if *s == source) {
+            *self = Self::Idle;
+        } else {
+            *self = Self::PickingOutput { source };
+        }
+    }
+
+    pub fn start_carrying(
+        &mut self,
+        source: Id,
+        out_key: impl Into<SharedString>,
+        out_label: impl Into<SharedString>,
+        ty: SocketTypeUi,
+        cursor: Point<Pixels>,
+    ) {
+        *self = Self::CarryingWire {
+            source,
+            out_key: out_key.into(),
+            out_label: out_label.into(),
+            ty,
+            cursor,
+        };
+    }
+
+    pub fn update_cursor(&mut self, cursor: Point<Pixels>) -> bool {
+        if let Self::CarryingWire { cursor: cur, .. } = self
+            && *cur != cursor
+        {
+            *cur = cursor;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn click_target(&mut self, target: Id, target_has_inputs: bool) -> NodeFlowTargetAction {
+        let Self::CarryingWire {
+            source,
+            out_key,
+            out_label,
+            ty,
+            ..
+        } = self.clone()
+        else {
+            return NodeFlowTargetAction::NotCarrying;
+        };
+        if target == source {
+            *self = Self::Idle;
+            return NodeFlowTargetAction::CancelledSameSource;
+        }
+        if !target_has_inputs {
+            return NodeFlowTargetAction::NoInputs;
+        }
+        *self = Self::PickingInput {
+            source,
+            out_key,
+            out_label,
+            ty,
+            target,
+        };
+        NodeFlowTargetAction::OpenedInputPicker
+    }
+
+    /// Returns `(source, out_key, ty)` while carrying a wire or picking an input socket.
+    pub fn pending_source(&self) -> Option<(Id, &SharedString, SocketTypeUi)> {
+        match self {
+            Self::CarryingWire {
+                source,
+                out_key,
+                ty,
+                ..
+            }
+            | Self::PickingInput {
+                source,
+                out_key,
+                ty,
+                ..
+            } => Some((*source, out_key, *ty)),
+            Self::Idle | Self::PickingOutput { .. } => None,
+        }
+    }
+
+    /// Resolves the visual [`NodeFlowState`] for `id` during active wire picking.
+    pub fn node_flow_state(
+        &self,
+        id: Id,
+        has_inputs: bool,
+        theme: &Theme,
+    ) -> crate::node_card::NodeFlowState {
+        match self {
+            Self::PickingOutput { source } if *source == id => NodeFlowState::PickingOutput,
+            Self::CarryingWire { source, ty, .. } => {
+                if *source == id {
+                    NodeFlowState::WireSource(ty.color(theme))
+                } else if has_inputs {
+                    NodeFlowState::TargetCandidate
+                } else {
+                    NodeFlowState::Idle
+                }
+            }
+            Self::PickingInput {
+                source, target, ty, ..
+            } => {
+                if *target == id {
+                    NodeFlowState::PickingInput(ty.color(theme))
+                } else if *source == id {
+                    NodeFlowState::WireSource(ty.color(theme))
+                } else {
+                    NodeFlowState::Idle
+                }
+            }
+            _ => NodeFlowState::Idle,
+        }
+    }
+
+    /// Resets to [`NodeConnectFlow::Idle`] if any referenced object no longer exists.
+    pub fn retain_valid(&mut self, exists: impl Fn(Id) -> bool) -> bool {
+        let invalid = match self {
+            Self::Idle => false,
+            Self::PickingOutput { source } | Self::CarryingWire { source, .. } => !exists(*source),
+            Self::PickingInput { source, target, .. } => !exists(*source) || !exists(*target),
+        };
+        if invalid {
+            *self = Self::Idle;
+        }
+        invalid
+    }
+}
+
+/// Active wire-cutting slash line in stage-local coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodeWireCut {
+    pub start: Point<Pixels>,
+    pub current: Point<Pixels>,
+}
+
+impl NodeWireCut {
+    pub fn new(start: Point<Pixels>) -> Self {
+        Self {
+            start,
+            current: start,
+        }
+    }
+
+    pub fn update(&mut self, current: Point<Pixels>) -> bool {
+        if self.current != current {
+            self.current = current;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` once the drag distance reaches [`WIRE_CUT_MIN_SLASH_PX`].
+    pub fn is_slash(&self) -> bool {
+        let dx = (self.current.x - self.start.x).as_f32();
+        let dy = (self.current.y - self.start.y).as_f32();
+        dx * dx + dy * dy >= WIRE_CUT_MIN_SLASH_PX * WIRE_CUT_MIN_SLASH_PX
+    }
+
+    /// Returns `(start, current)` only when the cut gesture is long enough to render as a slash.
+    pub fn preview_segment(&self) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        self.is_slash().then_some((self.start, self.current))
+    }
+
+    /// Returns `true` when the active slash segment intersects the cubic Bézier wire `(from -> to)`.
+    pub fn hits_wire(&self, from: Point<Pixels>, to: Point<Pixels>) -> bool {
+        self.preview_segment()
+            .is_some_and(|(cs, ce)| wire_intersects_segment(from, to, cs, ce))
+    }
+}
+
+/// Computes stage-local origin `(left, top)` for a [`SocketPicker`] anchored beside `obj_bounds`,
+/// flipping to the left side if placing it on the right overflows `stage_size.width - 12px`.
+pub fn socket_picker_position(
+    obj_bounds: Bounds<Pixels>,
+    stage_size: Size<Pixels>,
+    picker_width: Pixels,
+    picker_height: Pixels,
+    top_inset: Pixels,
+) -> Point<Pixels> {
+    let pw = picker_width.as_f32();
+    let ph = picker_height.as_f32();
+    let sw = stage_size.width.as_f32();
+    let sh = stage_size.height.as_f32();
+    let min_top = top_inset.as_f32();
+    let gap = 14.0;
+    let margin = 12.0;
+
+    let left = if obj_bounds.right().as_f32() + gap + pw > sw - margin {
+        (obj_bounds.left().as_f32() - pw - gap).max(margin)
+    } else {
+        obj_bounds.right().as_f32() + gap
+    };
+    let max_top = (sh - ph - margin).max(min_top);
+    let top = (obj_bounds.top().as_f32() - margin).clamp(min_top, max_top);
+    point(px(left), px(top))
+}
+
+/// Places a [`SocketPicker`] with its top-left on `cursor`, then clamps it inside `safe_bounds`
+/// the same way a follow [`ObjectBar`] stays on screen.
+pub fn socket_picker_at_cursor(
+    cursor: Point<Pixels>,
+    picker_size: Size<Pixels>,
+    safe_bounds: Bounds<Pixels>,
+) -> Point<Pixels> {
+    let min_x = safe_bounds.left();
+    let max_x = (safe_bounds.right() - picker_size.width).max(min_x);
+    let min_y = safe_bounds.top();
+    let max_y = (safe_bounds.bottom() - picker_size.height).max(min_y);
+    point(
+        cursor.x.clamp(min_x, max_x).round(),
+        cursor.y.clamp(min_y, max_y).round(),
+    )
+}
+
+/// Outer height of a [`SocketPicker`] frame for `row_count` socket rows.
+pub fn socket_picker_height(row_count: usize, theme: &Theme, density: Density) -> Pixels {
+    let sizes = theme.control_sizes(density);
+    let pad = theme.frame.padding(FrameTier::Medium);
+    let gap = theme.frame.gap(FrameTier::Medium);
+    let rows = row_count.max(1) as f32;
+    let gaps = (rows - 1.0).max(0.0) * gap;
+    px(pad * 2.0 + rows * sizes.list_row + gaps)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SocketTypeUi {
     Number,
@@ -89,6 +387,8 @@ pub struct SocketDefUi {
     pub multi: bool,
     pub compatible: bool,
     pub connected: bool,
+    /// Extra type this socket accepts on top of [`Self::ty`].
+    pub also_accepts: Option<SocketTypeUi>,
 }
 
 impl SocketDefUi {
@@ -105,6 +405,7 @@ impl SocketDefUi {
             multi: false,
             compatible: true,
             connected: false,
+            also_accepts: None,
         }
     }
 
@@ -121,6 +422,7 @@ impl SocketDefUi {
             multi: false,
             compatible: true,
             connected: false,
+            also_accepts: None,
         }
     }
 
@@ -137,6 +439,23 @@ impl SocketDefUi {
     pub fn connected(mut self, connected: bool) -> Self {
         self.connected = connected;
         self
+    }
+
+    /// Marks a second type this socket can take, such as an image on a number mask input.
+    pub fn also_accepts(mut self, ty: SocketTypeUi) -> Self {
+        self.also_accepts = Some(ty);
+        self
+    }
+
+    pub fn accepts(&self, ty: SocketTypeUi) -> bool {
+        self.ty == ty || self.also_accepts == Some(ty)
+    }
+
+    pub fn type_label(&self) -> String {
+        match self.also_accepts {
+            Some(extra) => format!("{}, {}", self.ty.label(), extra.label()),
+            None => self.ty.label().to_string(),
+        }
     }
 }
 
@@ -437,6 +756,7 @@ pub struct SocketStack {
     on_socket_down: Option<PickSocketPointCallback>,
     on_socket_up: Option<PickSocketCallback>,
     on_socket_right_click: Option<PickSocketCallback>,
+    zoom: f32,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -456,6 +776,7 @@ impl SocketStack {
             on_socket_down: None,
             on_socket_up: None,
             on_socket_right_click: None,
+            zoom: 1.0,
             theme: None,
             density: None,
         }
@@ -516,6 +837,11 @@ impl SocketStack {
         self
     }
 
+    pub fn zoom(mut self, zoom: f32) -> Self {
+        self.zoom = zoom;
+        self
+    }
+
     pub fn connected_sockets(&self) -> Vec<&SocketDefUi> {
         self.sockets
             .iter()
@@ -543,6 +869,12 @@ impl RenderOnce for SocketStack {
         }
 
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let z = self.zoom.clamp(0.1, 8.0);
+        let theme = if (z - 1.0).abs() > 1e-4 {
+            theme.scaled(z)
+        } else {
+            theme
+        };
         let outer_r = theme.frame.radius_min;
         let border_w = layout::SOCKET_STACK_BORDER;
         let inner_r = (outer_r - border_w).max(0.0);
@@ -573,8 +905,8 @@ impl RenderOnce for SocketStack {
             let click_cb = self.on_socket_click.clone();
             let down_cb = self.on_socket_down.clone();
             let has_left_down = click_cb.is_some() || down_cb.is_some();
+            let tip_type = SharedString::from(sock.type_label());
             let tip_label = sock.label;
-            let tip_type = SharedString::from(sock.ty.label());
             let tip_theme = theme.clone();
 
             let slot = div()
@@ -653,6 +985,7 @@ pub struct NodeSocketOverlay {
     on_socket_down: Option<OverlaySocketPointCallback>,
     on_socket_up: Option<OverlaySocketCallback>,
     on_socket_right_click: Option<OverlaySocketCallback>,
+    zoom: f32,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -675,6 +1008,7 @@ impl NodeSocketOverlay {
             on_socket_down: None,
             on_socket_up: None,
             on_socket_right_click: None,
+            zoom: 1.0,
             theme: None,
             density: None,
         }
@@ -696,6 +1030,7 @@ impl NodeSocketOverlay {
             on_socket_down: None,
             on_socket_up: None,
             on_socket_right_click: None,
+            zoom: 1.0,
             theme: None,
             density: None,
         }
@@ -714,6 +1049,7 @@ impl NodeSocketOverlay {
             on_socket_down: None,
             on_socket_up: None,
             on_socket_right_click: None,
+            zoom: 1.0,
             theme: None,
             density: None,
         }
@@ -770,11 +1106,22 @@ impl NodeSocketOverlay {
         self.density = Some(density);
         self
     }
+
+    pub fn zoom(mut self, zoom: f32) -> Self {
+        self.zoom = zoom;
+        self
+    }
 }
 
 impl RenderOnce for NodeSocketOverlay {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let z = self.zoom.clamp(0.1, 8.0);
+        let theme = if (z - 1.0).abs() > 1e-4 {
+            theme.scaled(z)
+        } else {
+            theme
+        };
         let stack_w = theme.node.socket_stack.width.max(3.0);
 
         let mut connected_inputs = Vec::new();
@@ -1044,7 +1391,7 @@ impl SocketPicker {
 impl RenderOnce for SocketPicker {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let hover_bg = to_hsla(theme.button_hover_bg());
 
@@ -1058,9 +1405,10 @@ impl RenderOnce for SocketPicker {
             .density(density);
 
         for sock in self.sockets {
-            let matches_filter = self.filter_type.is_none_or(|ft| sock.ty == ft);
+            let matches_filter = self.filter_type.is_none_or(|ft| sock.accepts(ft));
             let compatible = sock.compatible && matches_filter;
             let is_selected = self.selected_key.as_ref().is_some_and(|k| k == &sock.key);
+            let type_label = SharedString::from(sock.type_label());
             let dot_color = sock.ty.color(&theme);
             let key_down = sock.key.clone();
             let key_up = sock.key.clone();
@@ -1165,7 +1513,7 @@ impl RenderOnce for SocketPicker {
                             )
                         })
                         .child(
-                            Text::new(sock.ty.label())
+                            Text::new(type_label)
                                 .xs()
                                 .mono()
                                 .color(dot_color)
@@ -1193,6 +1541,9 @@ pub struct WirePreview {
     dashed: bool,
     stroke_width: Option<f32>,
     show_endpoints: bool,
+    cut_hover: bool,
+    cut_slash_hit: bool,
+    zoom: f32,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -1206,6 +1557,9 @@ impl WirePreview {
             dashed: true,
             stroke_width: None,
             show_endpoints: false,
+            cut_hover: false,
+            cut_slash_hit: false,
+            zoom: 1.0,
             theme: None,
             density: None,
         }
@@ -1231,6 +1585,146 @@ impl WirePreview {
         self
     }
 
+    /// Highlights the wire in error red and places a centered `×` indicator for click-to-cut hover.
+    pub fn cut_hover(mut self, hover: bool) -> Self {
+        self.cut_hover = hover;
+        self
+    }
+
+    /// Highlights the wire in error red when intersected by an active [`WireCutOverlay`] slash.
+    pub fn cut_slash_hit(mut self, hit: bool) -> Self {
+        self.cut_slash_hit = hit;
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+
+    pub fn zoom(mut self, zoom: f32) -> Self {
+        self.zoom = zoom;
+        self
+    }
+}
+
+impl RenderOnce for WirePreview {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let z = if self.zoom.is_finite() {
+            self.zoom.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let cut_highlighted = self.cut_hover || self.cut_slash_hit;
+        let wire_color = if cut_highlighted {
+            theme.status.error
+        } else {
+            self.color.unwrap_or_else(|| {
+                if self.dashed {
+                    theme.node.wire_preview
+                } else {
+                    theme.wire()
+                }
+            })
+        };
+        let stroke_color = to_hsla(wire_color);
+        let border_color = to_hsla(theme.panel.bg);
+        let from = self.from;
+        let to = self.to;
+        let dashed = self.dashed;
+        let base_width = self.stroke_width.unwrap_or(theme.node.wire_width)
+            + if cut_highlighted { 1.0 } else { 0.0 };
+        let width = (base_width * z).max(0.75);
+
+        let curve = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                let p0 = point(bounds.left() + from.x, bounds.top() + from.y);
+                let p1 = point(bounds.left() + to.x, bounds.top() + to.y);
+                let (c1, c2) = wire_bezier_controls(p0, p1);
+
+                let mut pb = PathBuilder::stroke(px(width));
+                if dashed {
+                    pb = pb.dash_array(&[px((6.0 * z).max(2.0)), px((4.0 * z).max(1.5))]);
+                }
+                pb.move_to(p0);
+                pb.cubic_bezier_to(p1, c1, c2);
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, stroke_color);
+                }
+            },
+        )
+        .size_full();
+
+        let dot_r = (5.0 * z).max(2.5);
+        let dot_d = dot_r * 2.0;
+        let dot = |pt: Point<Pixels>| {
+            div()
+                .absolute()
+                .left(pt.x - px(dot_r))
+                .top(pt.y - px(dot_r))
+                .w(px(dot_d))
+                .h(px(dot_d))
+                .rounded_full()
+                .bg(stroke_color)
+                .border_2()
+                .border_color(border_color)
+        };
+
+        let mid = wire_bezier_point(self.from, self.to, 0.5);
+        let icon_xs = theme.control_sizes(density).icon_xs;
+        let half = icon_xs * 0.5;
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(curve)
+            .when(self.show_endpoints, |d| {
+                d.child(dot(self.from)).child(dot(self.to))
+            })
+            .when(self.cut_hover, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(mid.x - px(half))
+                        .top(mid.y - px(half))
+                        .child(
+                            Icon::new("x")
+                                .size(px(icon_xs))
+                                .color(theme.status.error)
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                )
+            })
+    }
+}
+
+/// Red dashed wire-cutting slash line + trailing `×` indicator rendered above the stage.
+#[derive(IntoElement)]
+pub struct WireCutOverlay {
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl WireCutOverlay {
+    pub fn new(start: Point<Pixels>, end: Point<Pixels>) -> Self {
+        Self {
+            start,
+            end,
+            theme: None,
+            density: None,
+        }
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -1242,63 +1736,42 @@ impl WirePreview {
     }
 }
 
-impl RenderOnce for WirePreview {
+impl RenderOnce for WireCutOverlay {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (theme, _) = resolve_theme(cx, self.theme, self.density);
-        let wire_color = self.color.unwrap_or_else(|| {
-            if self.dashed {
-                theme.node.wire_preview
-            } else {
-                theme.wire()
-            }
-        });
-        let stroke_color = to_hsla(wire_color);
-        let border_color = to_hsla(theme.panel.bg);
-        let from = self.from;
-        let to = self.to;
-        let dashed = self.dashed;
-        let width = self.stroke_width.unwrap_or(theme.node.wire_width);
-
-        let curve = canvas(
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let cut_color = to_hsla(theme.status.error);
+        let cut_start = self.start;
+        let cut_end = self.end;
+        let slash = canvas(
             |bounds, _, _| bounds,
             move |bounds, _, window, _| {
-                let p0 = point(bounds.left() + from.x, bounds.top() + from.y);
-                let p1 = point(bounds.left() + to.x, bounds.top() + to.y);
-                let (c1, c2) = wire_bezier_controls(p0, p1);
-
-                let mut pb = PathBuilder::stroke(px(width));
-                if dashed {
-                    pb = pb.dash_array(&[px(6.0), px(4.0)]);
-                }
+                let p0 = point(bounds.left() + cut_start.x, bounds.top() + cut_start.y);
+                let p1 = point(bounds.left() + cut_end.x, bounds.top() + cut_end.y);
+                let mut pb = PathBuilder::stroke(px(1.5)).dash_array(&[px(4.0), px(4.0)]);
                 pb.move_to(p0);
-                pb.cubic_bezier_to(p1, c1, c2);
+                pb.line_to(p1);
                 if let Ok(path) = pb.build() {
-                    window.paint_path(path, stroke_color);
+                    window.paint_path(path, cut_color);
                 }
             },
         )
-        .size_full();
-
-        let dot = |pt: Point<Pixels>| {
+        .absolute()
+        .inset_0();
+        let icon_xs = theme.control_sizes(density).icon_xs;
+        let half = icon_xs * 0.5;
+        div().absolute().inset_0().child(slash).child(
             div()
                 .absolute()
-                .left(pt.x - px(5.0))
-                .top(pt.y - px(5.0))
-                .w(px(10.0))
-                .h(px(10.0))
-                .rounded_full()
-                .bg(stroke_color)
-                .border_2()
-                .border_color(border_color)
-        };
-
-        div()
-            .absolute()
-            .inset_0()
-            .child(curve)
-            .when(self.show_endpoints, |d| {
-                d.child(dot(self.from)).child(dot(self.to))
-            })
+                .left(cut_end.x + px(6.0))
+                .top(cut_end.y - px(half))
+                .child(
+                    Icon::new("x")
+                        .size(px(icon_xs))
+                        .color(theme.status.error)
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+        )
     }
 }
 
@@ -1351,6 +1824,19 @@ pub fn socket_section_placeholder(_theme: &Theme) -> SurfaceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_socket_accepts_an_image_without_dropping_number() {
+        let sock = SocketDefUi::input("factor", "Factor", SocketTypeUi::Number)
+            .also_accepts(SocketTypeUi::Image);
+        assert!(sock.accepts(SocketTypeUi::Number));
+        assert!(sock.accepts(SocketTypeUi::Image));
+        assert!(!sock.accepts(SocketTypeUi::Text));
+        assert_eq!(sock.type_label(), "Number, Image");
+        let plain = SocketDefUi::input("amount", "Amount", SocketTypeUi::Number);
+        assert!(!plain.accepts(SocketTypeUi::Image));
+        assert_eq!(plain.type_label(), "Number");
+    }
 
     #[test]
     fn unconnected_sockets_hide_stack_and_return_none_geometry() {
@@ -1541,5 +2027,114 @@ mod tests {
             point(px(70.0), px(100.0)),
             point(px(70.0), px(100.0))
         ));
+    }
+
+    #[test]
+    fn node_connect_flow_transitions_and_states() {
+        let theme = Theme::duckx_light();
+        let mut flow: NodeConnectFlow<u32> = NodeConnectFlow::Idle;
+        assert!(flow.is_idle());
+        assert_eq!(flow.node_flow_state(1, true, &theme), NodeFlowState::Idle);
+
+        flow.toggle_output(1);
+        assert_eq!(
+            flow.node_flow_state(1, true, &theme),
+            NodeFlowState::PickingOutput
+        );
+        flow.toggle_output(1);
+        assert!(flow.is_idle());
+
+        flow.start_carrying(
+            1,
+            "out",
+            "Out",
+            SocketTypeUi::Color,
+            point(px(10.0), px(20.0)),
+        );
+        assert!(flow.is_carrying());
+        assert!(flow.update_cursor(point(px(30.0), px(40.0))));
+        assert!(!flow.update_cursor(point(px(30.0), px(40.0))));
+        assert_eq!(
+            flow.node_flow_state(1, true, &theme),
+            NodeFlowState::WireSource(SocketTypeUi::Color.color(&theme))
+        );
+        assert_eq!(
+            flow.node_flow_state(2, true, &theme),
+            NodeFlowState::TargetCandidate
+        );
+        assert_eq!(flow.node_flow_state(3, false, &theme), NodeFlowState::Idle);
+
+        assert_eq!(flow.click_target(3, false), NodeFlowTargetAction::NoInputs);
+        assert!(flow.is_carrying());
+        assert_eq!(
+            flow.click_target(2, true),
+            NodeFlowTargetAction::OpenedInputPicker
+        );
+        assert_eq!(
+            flow.node_flow_state(2, true, &theme),
+            NodeFlowState::PickingInput(SocketTypeUi::Color.color(&theme))
+        );
+        assert_eq!(
+            flow.pending_source(),
+            Some((1, &SharedString::from("out"), SocketTypeUi::Color))
+        );
+
+        assert!(flow.retain_valid(|id| id == 1));
+        assert!(flow.is_idle());
+    }
+
+    #[test]
+    fn wire_cut_threshold_and_intersection() {
+        let mut cut = NodeWireCut::new(point(px(70.0), px(60.0)));
+        assert!(!cut.is_slash());
+        assert_eq!(cut.preview_segment(), None);
+
+        assert!(cut.update(point(px(70.0), px(62.0))));
+        assert!(!cut.is_slash());
+
+        assert!(cut.update(point(px(70.0), px(140.0))));
+        assert!(cut.is_slash());
+        assert!(cut.hits_wire(point(px(0.0), px(100.0)), point(px(140.0), px(100.0))));
+        assert!(!cut.hits_wire(point(px(0.0), px(200.0)), point(px(140.0), px(200.0))));
+    }
+
+    #[test]
+    fn socket_picker_position_flips_left_when_overflowing_right() {
+        let stage = size(px(400.0), px(300.0));
+        let left_pos = socket_picker_position(
+            Bounds::new(point(px(20.0), px(40.0)), size(px(120.0), px(80.0))),
+            stage,
+            px(220.0),
+            px(180.0),
+            px(48.0),
+        );
+        assert_eq!(left_pos, point(px(154.0), px(48.0)));
+
+        let right_pos = socket_picker_position(
+            Bounds::new(point(px(260.0), px(40.0)), size(px(120.0), px(80.0))),
+            stage,
+            px(220.0),
+            px(180.0),
+            px(48.0),
+        );
+        assert_eq!(right_pos, point(px(26.0), px(48.0)));
+    }
+
+    #[test]
+    fn socket_picker_at_cursor_clamps_inside_safe_bounds() {
+        let safe = Bounds::new(point(px(40.0), px(56.0)), size(px(400.0), px(300.0)));
+        let menu = size(px(220.0), px(160.0));
+        assert_eq!(
+            socket_picker_at_cursor(point(px(80.0), px(90.0)), menu, safe),
+            point(px(80.0), px(90.0))
+        );
+        assert_eq!(
+            socket_picker_at_cursor(point(px(500.0), px(400.0)), menu, safe),
+            point(px(220.0), px(196.0))
+        );
+        assert_eq!(
+            socket_picker_at_cursor(point(px(0.0), px(0.0)), menu, safe),
+            point(px(40.0), px(56.0))
+        );
     }
 }

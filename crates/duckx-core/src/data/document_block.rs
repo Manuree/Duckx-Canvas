@@ -1,0 +1,856 @@
+//! Code block and Markdown document payloads, theming, filename sanitization, and formatting.
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::data::payload::{
+    MAX_CORNER_RADIUS, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MAX_TEXT_PADDING, MIN_FONT_SIZE,
+    MIN_LINE_HEIGHT, Rgba,
+};
+
+const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a as f32 / 255.0,
+    }
+}
+
+/// Visual theme for [`CodeBlock`] and [`Markdown`] canvas documents.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl DocumentTheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("light") {
+            Self::Light
+        } else {
+            Self::Dark
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    pub fn toggle_icon(self) -> &'static str {
+        match self {
+            Self::Dark => "sun",
+            Self::Light => "moon",
+        }
+    }
+
+    pub fn fill(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0x11, 0x18, 0x27, 0xff),
+            Self::Light => rgba8(0xf8, 0xfa, 0xfc, 0xff),
+        }
+    }
+
+    pub fn stroke(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0x6b, 0x72, 0x80, 0x80),
+            Self::Light => rgba8(0x94, 0xa3, 0xb8, 0x80),
+        }
+    }
+
+    pub fn header_bg(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0xff, 0xff, 0xff, 0x10),
+            Self::Light => rgba8(0x0f, 0x17, 0x2a, 0x08),
+        }
+    }
+
+    pub fn header_border(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0xff, 0xff, 0xff, 0x14),
+            Self::Light => rgba8(0x0f, 0x17, 0x2a, 0x14),
+        }
+    }
+
+    pub fn text_color(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0xd6, 0xde, 0xeb, 0xff),
+            Self::Light => rgba8(0x1f, 0x29, 0x37, 0xff),
+        }
+    }
+
+    pub fn muted_color(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0x9c, 0xa3, 0xaf, 0xff),
+            Self::Light => rgba8(0x47, 0x55, 0x69, 0xff),
+        }
+    }
+
+    pub fn accent_color(self) -> Rgba {
+        self.muted_color()
+    }
+
+    pub fn hover_bg(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0xff, 0xff, 0xff, 0x12),
+            Self::Light => rgba8(0x0f, 0x17, 0x2a, 0x0d),
+        }
+    }
+
+    pub fn code_block_bg(self) -> Rgba {
+        match self {
+            Self::Dark => rgba8(0xff, 0xff, 0xff, 0x10),
+            Self::Light => rgba8(0x00, 0x00, 0x00, 0x0d),
+        }
+    }
+}
+
+/// Canonical file extension for a code language name.
+pub fn code_extension_for_language(language: &str) -> &'static str {
+    match language.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => "rs",
+        "javascript" | "js" | "jsx" => "js",
+        "typescript" | "ts" | "tsx" => "ts",
+        "python" | "py" => "py",
+        "json" => "json",
+        _ => "txt",
+    }
+}
+
+/// Infers a syntax-highlighting language from a filename extension.
+pub fn code_language_from_filename(filename: &str) -> Option<&'static str> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|ext| ext.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "js" | "jsx" => Some("js"),
+        "ts" | "tsx" => Some("ts"),
+        "py" => Some("python"),
+        "json" => Some("json"),
+        _ => None,
+    }
+}
+
+/// Maps a dropped file extension to a code block language label.
+pub fn code_language_from_extension(ext: &str) -> &'static str {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "js" | "jsx" => "js",
+        "ts" | "tsx" => "ts",
+        "py" => "python",
+        "json" => "json",
+        _ => "plain",
+    }
+}
+
+fn sanitize_basename(filename: &str) -> String {
+    let basename = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let mut out = String::with_capacity(basename.len().min(180));
+    for ch in basename.chars() {
+        if out.chars().count() >= 180 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Sanitizes a code block filename, falling back to `code.<ext>` when invalid.
+pub fn sanitize_code_filename(filename: &str, fallback_language: &str) -> String {
+    let out = sanitize_basename(filename);
+    if out.is_empty() || out == "." || out == ".." {
+        format!("code.{}", code_extension_for_language(fallback_language))
+    } else {
+        out
+    }
+}
+
+/// Default filename for a newly created code block.
+pub fn default_code_filename(index: usize, language: &str) -> String {
+    format!("code-{index}.{}", code_extension_for_language(language))
+}
+
+/// Sanitizes a Markdown filename and guarantees a `.md` or `.markdown` extension.
+pub fn sanitize_markdown_filename(filename: &str, fallback_index: usize) -> String {
+    let mut out = sanitize_basename(filename);
+    if out.is_empty() || out == "." || out == ".." {
+        out = format!("markdown-{fallback_index}.md");
+    }
+    let ext_is_md = Path::new(&out)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"));
+    if !ext_is_md {
+        out.push_str(".md");
+    }
+    out
+}
+
+/// Default filename for a newly created Markdown document.
+pub fn default_markdown_filename(index: usize) -> String {
+    format!("markdown-{index}.md")
+}
+
+/// Syntax-highlighted source code card on the canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeBlock {
+    pub code: Arc<str>,
+    pub filename: Arc<str>,
+    pub language: Arc<str>,
+    pub theme: DocumentTheme,
+    pub font_family: Option<Arc<str>>,
+    pub width: f32,
+    pub height: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub padding: f32,
+    pub fill: Rgba,
+    pub stroke: Rgba,
+    pub corner_radius: f32,
+}
+
+impl CodeBlock {
+    pub const DEFAULT_WIDTH: f32 = 360.0;
+    pub const DEFAULT_HEIGHT: f32 = 220.0;
+    pub const HEADER_HEIGHT: f32 = 30.0;
+    pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+    pub const DEFAULT_LINE_HEIGHT: f32 = 21.0;
+    pub const DEFAULT_PADDING: f32 = 12.0;
+    pub const DEFAULT_CORNER_RADIUS: f32 = 8.0;
+    pub const MIN_WIDTH: f32 = 120.0;
+    pub const MIN_HEIGHT: f32 = 64.0;
+    pub const DEFAULT_CODE: &'static str = "fn main() {\n    println!(\"Hello, Duckx\");\n}";
+
+    pub fn new(
+        code: impl AsRef<str>,
+        language: impl AsRef<str>,
+        filename: impl AsRef<str>,
+    ) -> Self {
+        let theme = DocumentTheme::Dark;
+        let lang = language.as_ref().trim();
+        let lang = if lang.is_empty() { "plain" } else { lang };
+        let sanitized_name = sanitize_code_filename(filename.as_ref(), lang);
+        Self {
+            code: Arc::from(code.as_ref()),
+            filename: Arc::from(sanitized_name),
+            language: Arc::from(lang),
+            theme,
+            font_family: None,
+            width: Self::DEFAULT_WIDTH,
+            height: Self::DEFAULT_HEIGHT,
+            font_size: Self::DEFAULT_FONT_SIZE,
+            line_height: Self::DEFAULT_LINE_HEIGHT,
+            padding: Self::DEFAULT_PADDING,
+            fill: theme.fill(),
+            stroke: theme.stroke(),
+            corner_radius: Self::DEFAULT_CORNER_RADIUS,
+        }
+    }
+
+    pub fn set_code(&mut self, code: impl AsRef<str>) {
+        self.code = Arc::from(code.as_ref());
+    }
+
+    pub fn splice_code(&mut self, range: Range<usize>, replacement: &str) {
+        self.code = Arc::from(splice_utf8(&self.code, range, replacement));
+    }
+
+    pub fn set_filename(&mut self, filename: impl AsRef<str>) {
+        let sanitized = sanitize_code_filename(filename.as_ref(), &self.language);
+        if let Some(inferred) = code_language_from_filename(&sanitized) {
+            self.language = Arc::from(inferred);
+        }
+        self.filename = Arc::from(sanitized);
+    }
+
+    pub fn set_language(&mut self, language: impl AsRef<str>) {
+        let lang = language.as_ref().trim();
+        let lang = if lang.is_empty() { "plain" } else { lang };
+        self.language = Arc::from(lang);
+    }
+
+    pub fn set_theme(&mut self, theme: DocumentTheme) {
+        self.theme = theme;
+        self.fill = theme.fill();
+        self.stroke = theme.stroke();
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.set_theme(self.theme.toggled());
+    }
+
+    pub fn set_font_size(&mut self, font_size: f32) {
+        let ratio = if self.font_size > 0.0 {
+            self.line_height / self.font_size
+        } else {
+            Self::DEFAULT_LINE_HEIGHT / Self::DEFAULT_FONT_SIZE
+        };
+        self.font_size = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.line_height = (self.font_size * ratio).clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+    }
+
+    pub fn scale_metrics(&mut self, factor: f32) {
+        let ratio = if self.font_size > 0.0 {
+            self.line_height / self.font_size
+        } else {
+            Self::DEFAULT_LINE_HEIGHT / Self::DEFAULT_FONT_SIZE
+        };
+        self.font_size = (self.font_size * factor).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.line_height = (self.font_size * ratio).clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        self.padding = (self.padding * factor).clamp(0.0, MAX_TEXT_PADDING);
+        self.corner_radius = (self.corner_radius * factor).clamp(0.0, MAX_CORNER_RADIUS);
+    }
+
+    pub fn source_line_count(&self) -> usize {
+        let source = if self.code.is_empty() {
+            Self::DEFAULT_CODE
+        } else {
+            self.code.as_ref()
+        };
+        source.split('\n').count().max(1)
+    }
+
+    pub fn visible_line_capacity(&self) -> usize {
+        visible_line_capacity(
+            self.height,
+            Self::HEADER_HEIGHT,
+            self.padding,
+            self.line_height,
+        )
+    }
+
+    pub fn max_scroll_line(&self) -> usize {
+        self.source_line_count()
+            .saturating_sub(self.visible_line_capacity().max(1))
+    }
+}
+
+/// Quick Markdown formatting actions exposed on the contextual toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownFormat {
+    Heading,
+    Bold,
+    Italic,
+    Strike,
+    BulletList,
+    NumberList,
+    Quote,
+    Link,
+}
+
+/// Markdown document card on the canvas with preview/source toggle and mini formatting toolbar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Markdown {
+    pub markdown: Arc<str>,
+    pub filename: Arc<str>,
+    pub theme: DocumentTheme,
+    pub font_family: Option<Arc<str>>,
+    pub preview: bool,
+    pub width: f32,
+    pub height: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub padding: f32,
+    pub fill: Rgba,
+    pub stroke: Rgba,
+    pub corner_radius: f32,
+    pub text_color: Rgba,
+    pub muted_color: Rgba,
+    pub accent_color: Rgba,
+}
+
+impl Markdown {
+    pub const DEFAULT_WIDTH: f32 = 360.0;
+    pub const DEFAULT_HEIGHT: f32 = 240.0;
+    pub const HEADER_HEIGHT: f32 = 30.0;
+    pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+    pub const DEFAULT_LINE_HEIGHT: f32 = 21.0;
+    pub const DEFAULT_PADDING: f32 = 12.0;
+    pub const DEFAULT_CORNER_RADIUS: f32 = 8.0;
+    pub const MIN_WIDTH: f32 = 120.0;
+    pub const MIN_HEIGHT: f32 = 64.0;
+    pub const DEFAULT_MARKDOWN: &'static str = "# Untitled\n\nStart writing with the mini toolbar.";
+
+    pub fn new(markdown: impl AsRef<str>, filename: impl AsRef<str>) -> Self {
+        let theme = DocumentTheme::Dark;
+        let sanitized = sanitize_markdown_filename(filename.as_ref(), 1);
+        Self {
+            markdown: Arc::from(markdown.as_ref()),
+            filename: Arc::from(sanitized),
+            theme,
+            font_family: None,
+            preview: true,
+            width: Self::DEFAULT_WIDTH,
+            height: Self::DEFAULT_HEIGHT,
+            font_size: Self::DEFAULT_FONT_SIZE,
+            line_height: Self::DEFAULT_LINE_HEIGHT,
+            padding: Self::DEFAULT_PADDING,
+            fill: theme.fill(),
+            stroke: theme.stroke(),
+            corner_radius: Self::DEFAULT_CORNER_RADIUS,
+            text_color: theme.text_color(),
+            muted_color: theme.muted_color(),
+            accent_color: theme.accent_color(),
+        }
+    }
+
+    pub fn set_markdown(&mut self, markdown: impl AsRef<str>) {
+        self.markdown = Arc::from(markdown.as_ref());
+    }
+
+    pub fn splice_markdown(&mut self, range: Range<usize>, replacement: &str) {
+        self.markdown = Arc::from(splice_utf8(&self.markdown, range, replacement));
+    }
+
+    pub fn set_filename(&mut self, filename: impl AsRef<str>, fallback_index: usize) {
+        let sanitized = sanitize_markdown_filename(filename.as_ref(), fallback_index);
+        self.filename = Arc::from(sanitized);
+    }
+
+    pub fn set_theme(&mut self, theme: DocumentTheme) {
+        self.theme = theme;
+        self.fill = theme.fill();
+        self.stroke = theme.stroke();
+        self.text_color = theme.text_color();
+        self.muted_color = theme.muted_color();
+        self.accent_color = theme.accent_color();
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.set_theme(self.theme.toggled());
+    }
+
+    pub fn toggle_preview(&mut self) {
+        self.preview = !self.preview;
+    }
+
+    pub fn set_font_size(&mut self, font_size: f32) {
+        let ratio = if self.font_size > 0.0 {
+            self.line_height / self.font_size
+        } else {
+            Self::DEFAULT_LINE_HEIGHT / Self::DEFAULT_FONT_SIZE
+        };
+        self.font_size = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.line_height = (self.font_size * ratio).clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+    }
+
+    pub fn scale_metrics(&mut self, factor: f32) {
+        let ratio = if self.font_size > 0.0 {
+            self.line_height / self.font_size
+        } else {
+            Self::DEFAULT_LINE_HEIGHT / Self::DEFAULT_FONT_SIZE
+        };
+        self.font_size = (self.font_size * factor).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.line_height = (self.font_size * ratio).clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        self.padding = (self.padding * factor).clamp(0.0, MAX_TEXT_PADDING);
+        self.corner_radius = (self.corner_radius * factor).clamp(0.0, MAX_CORNER_RADIUS);
+    }
+
+    /// Applies `format` to `selection` when non-empty (returning the updated range),
+    /// or to the whole document when `selection` is `None` or empty.
+    pub fn apply_format(
+        &mut self,
+        format: MarkdownFormat,
+        selection: Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        let source = self.markdown.as_ref();
+        if let Some(range) = selection {
+            let start = floor_char_boundary(source, range.start);
+            let end = ceil_char_boundary(source, range.end).max(start);
+            if start < end {
+                let (next, updated_range) = apply_format_to_range(source, start..end, format);
+                self.markdown = Arc::from(next);
+                return Some(updated_range);
+            }
+        }
+        let next = match format {
+            MarkdownFormat::Heading => markdown_set_heading(source, 2),
+            MarkdownFormat::Bold => markdown_wrap_document(source, "**", "**"),
+            MarkdownFormat::Italic => markdown_wrap_document(source, "*", "*"),
+            MarkdownFormat::Strike => markdown_wrap_document(source, "~~", "~~"),
+            MarkdownFormat::BulletList => markdown_prefix_lines(source, "- "),
+            MarkdownFormat::NumberList => markdown_number_lines(source),
+            MarkdownFormat::Quote => markdown_prefix_lines(source, "> "),
+            MarkdownFormat::Link => markdown_wrap_document(source, "[", "](https://example.com)"),
+        };
+        self.markdown = Arc::from(next);
+        None
+    }
+
+    pub fn source_line_count(&self) -> usize {
+        let source = if self.markdown.is_empty() {
+            "# Untitled"
+        } else {
+            self.markdown.as_ref()
+        };
+        source.split('\n').count().max(1)
+    }
+
+    pub fn visible_line_capacity(&self) -> usize {
+        visible_line_capacity(
+            self.height,
+            Self::HEADER_HEIGHT,
+            self.padding,
+            self.line_height,
+        )
+    }
+
+    pub fn max_scroll_line(&self) -> usize {
+        self.source_line_count()
+            .saturating_sub(self.visible_line_capacity().max(1))
+    }
+
+    /// Estimated height of the rendered Markdown preview body in world units.
+    pub fn estimate_preview_content_height(&self) -> f32 {
+        let mut height = 0.0_f32;
+        let mut in_code = false;
+        let mut code_line_count: usize = 0;
+        let line_h = self.line_height;
+
+        for raw_line in self.markdown.lines() {
+            let line = raw_line.trim_end();
+            if line.trim_start().starts_with("```") {
+                if in_code {
+                    let code_line_h = (line_h * 0.92).max(12.0);
+                    height += 16.0 + code_line_count as f32 * code_line_h + 10.0;
+                    code_line_count = 0;
+                    in_code = false;
+                } else {
+                    in_code = true;
+                }
+                continue;
+            }
+            if in_code {
+                code_line_count += 1;
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                height += 7.0;
+                continue;
+            }
+            let hashes = trimmed.chars().take_while(|ch| *ch == '#').count().min(6);
+            if hashes > 0 && trimmed.chars().nth(hashes) == Some(' ') {
+                let factor = match hashes {
+                    1 => 1.55,
+                    2 => 1.34,
+                    3 => 1.18,
+                    _ => 1.05,
+                };
+                height += if hashes <= 2 { 8.0 } else { 5.0 } + 3.0 + line_h * factor;
+                continue;
+            }
+            height += 2.0 + line_h;
+        }
+
+        if in_code {
+            let code_line_h = (line_h * 0.92).max(12.0);
+            height += 16.0 + code_line_count as f32 * code_line_h + 10.0;
+        }
+
+        if height == 0.0 {
+            height = line_h;
+        }
+
+        height
+    }
+
+    pub fn visible_preview_height(&self) -> f32 {
+        (self.height - Self::HEADER_HEIGHT - self.padding * 2.0).max(0.0)
+    }
+
+    pub fn max_preview_scroll_offset(&self) -> f32 {
+        (self.estimate_preview_content_height() - self.visible_preview_height()).max(0.0)
+    }
+}
+
+fn visible_line_capacity(
+    object_height: f32,
+    header_height: f32,
+    padding: f32,
+    line_height: f32,
+) -> usize {
+    ((object_height - header_height - padding * 2.0) / line_height.max(1.0))
+        .floor()
+        .max(0.0) as usize
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn splice_utf8(source: &str, range: Range<usize>, replacement: &str) -> String {
+    let start = floor_char_boundary(source, range.start);
+    let end = ceil_char_boundary(source, range.end).max(start);
+    let mut next = String::with_capacity(source.len() - (end - start) + replacement.len());
+    next.push_str(&source[..start]);
+    next.push_str(replacement);
+    next.push_str(&source[end..]);
+    next
+}
+
+fn apply_format_to_range(
+    source: &str,
+    range: Range<usize>,
+    format: MarkdownFormat,
+) -> (String, Range<usize>) {
+    let start = range.start;
+    let end = range.end;
+    match format {
+        MarkdownFormat::Bold => wrap_slice(source, start..end, "**", "**"),
+        MarkdownFormat::Italic => wrap_slice(source, start..end, "*", "*"),
+        MarkdownFormat::Strike => wrap_slice(source, start..end, "~~", "~~"),
+        MarkdownFormat::Link => wrap_slice(source, start..end, "[", "](https://example.com)"),
+        MarkdownFormat::Heading
+        | MarkdownFormat::BulletList
+        | MarkdownFormat::NumberList
+        | MarkdownFormat::Quote => {
+            let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_end = source[end..]
+                .find('\n')
+                .map(|i| end + i)
+                .unwrap_or(source.len());
+            let block = &source[line_start..line_end];
+            let formatted = match format {
+                MarkdownFormat::Heading => block
+                    .split('\n')
+                    .map(|line| {
+                        let body = line.trim_start_matches('#').trim_start();
+                        format!("## {body}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                MarkdownFormat::BulletList => block
+                    .split('\n')
+                    .map(|line| format!("- {}", strip_line_prefix(line)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                MarkdownFormat::NumberList => block
+                    .split('\n')
+                    .enumerate()
+                    .map(|(ix, line)| format!("{}. {}", ix + 1, strip_line_prefix(line)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                MarkdownFormat::Quote => block
+                    .split('\n')
+                    .map(|line| format!("> {}", strip_line_prefix(line)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => unreachable!(),
+            };
+            let new_end = line_start + formatted.len();
+            let next = splice_utf8(source, line_start..line_end, &formatted);
+            (next, line_start..new_end)
+        }
+    }
+}
+
+fn wrap_slice(
+    source: &str,
+    range: Range<usize>,
+    before: &str,
+    after: &str,
+) -> (String, Range<usize>) {
+    let selected = &source[range.clone()];
+    let replacement = format!("{before}{selected}{after}");
+    let next = splice_utf8(source, range.clone(), &replacement);
+    let inner_start = range.start + before.len();
+    let inner_end = inner_start + selected.len();
+    (next, inner_start..inner_end)
+}
+
+fn strip_line_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("> "))
+    {
+        return rest;
+    }
+    if let Some((prefix, body)) = trimmed.split_once(". ")
+        && !prefix.is_empty()
+        && prefix.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return body;
+    }
+    trimmed
+}
+
+fn markdown_nonempty_lines(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn markdown_wrap_document(source: &str, before: &str, after: &str) -> String {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        format!("{before}text{after}")
+    } else {
+        format!("{before}{trimmed}{after}")
+    }
+}
+
+fn markdown_prefix_lines(source: &str, prefix: &str) -> String {
+    let lines = markdown_nonempty_lines(source);
+    if lines.is_empty() {
+        return format!("{prefix}Item");
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let line = line
+                .trim_start_matches("- ")
+                .trim_start_matches("* ")
+                .trim_start_matches("> ");
+            format!("{prefix}{line}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn markdown_number_lines(source: &str) -> String {
+    let lines = markdown_nonempty_lines(source);
+    if lines.is_empty() {
+        return "1. Item".to_string();
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(ix, line)| {
+            let body = line
+                .split_once(". ")
+                .filter(|(prefix, _)| prefix.chars().all(|ch| ch.is_ascii_digit()))
+                .map(|(_, body)| body)
+                .unwrap_or(line.as_str());
+            format!("{}. {}", ix + 1, body)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn markdown_set_heading(source: &str, level: usize) -> String {
+    let trimmed = source.trim();
+    let body = trimmed
+        .trim_start_matches('#')
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap_or("Heading");
+    format!("{} {}", "#".repeat(level.clamp(1, 6)), body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filename_sanitization_and_language_inference() {
+        assert_eq!(
+            sanitize_code_filename("dir/my file!.rs", "plain"),
+            "my_file_.rs"
+        );
+        assert_eq!(sanitize_code_filename("..", "rust"), "code.rs");
+        assert_eq!(code_language_from_filename("app.tsx"), Some("ts"));
+        assert_eq!(code_language_from_filename("script.py"), Some("python"));
+        assert_eq!(code_language_from_filename("notes.txt"), None);
+
+        assert_eq!(sanitize_markdown_filename("notes", 3), "notes.md");
+        assert_eq!(
+            sanitize_markdown_filename("../README.markdown", 3),
+            "README.markdown"
+        );
+        assert_eq!(sanitize_markdown_filename("", 7), "markdown-7.md");
+
+        let mut code = CodeBlock::new("fn main() {}", "rust", "code-1.rs");
+        code.set_filename("handler.ts");
+        assert_eq!(code.filename.as_ref(), "handler.ts");
+        assert_eq!(code.language.as_ref(), "ts");
+    }
+
+    #[test]
+    fn utf8_splice_and_theme_toggle_work() {
+        let mut code = CodeBlock::new("let s = \"สวัสดี\";", "rust", "hello.rs");
+        let start = "let s = \"".len();
+        let end = start + "สวัสดี".len();
+        code.splice_code(start + 1..end - 1, "โลก");
+        assert_eq!(code.code.as_ref(), "let s = \"โลก\";");
+
+        assert_eq!(code.theme, DocumentTheme::Dark);
+        code.toggle_theme();
+        assert_eq!(code.theme, DocumentTheme::Light);
+        assert_eq!(code.fill, DocumentTheme::Light.fill());
+
+        let mut md = Markdown::new("# สวัสดี", "note.md");
+        md.toggle_theme();
+        assert_eq!(md.theme, DocumentTheme::Light);
+        assert_eq!(md.text_color, DocumentTheme::Light.text_color());
+    }
+
+    #[test]
+    fn markdown_formatting_supports_both_selection_and_whole_document() {
+        let mut md = Markdown::new("hello world", "doc.md");
+        let inner = md.apply_format(MarkdownFormat::Bold, Some(6..11)).unwrap();
+        assert_eq!(md.markdown.as_ref(), "hello **world**");
+        assert_eq!(inner, 8..13);
+
+        md.set_markdown("alpha\nbeta");
+        md.apply_format(MarkdownFormat::NumberList, None);
+        assert_eq!(md.markdown.as_ref(), "1. alpha\n2. beta");
+
+        md.apply_format(MarkdownFormat::BulletList, None);
+        assert_eq!(md.markdown.as_ref(), "- 1. alpha\n- 2. beta");
+    }
+
+    #[test]
+    fn scroll_capacity_and_preview_height_are_bounded() {
+        let mut code = CodeBlock::new("1\n2\n3\n4\n5\n6\n7\n8\n9\n10", "plain", "a.txt");
+        code.height = 30.0 + 24.0 + 21.0 * 3.0; // header + 2*padding + 3 lines
+        assert_eq!(code.visible_line_capacity(), 3);
+        assert_eq!(code.max_scroll_line(), 7);
+
+        let md = Markdown::new("# Title\n\n```rs\nlet x = 1;\n```\n\nBody line", "a.md");
+        assert!(md.estimate_preview_content_height() > md.line_height * 3.0);
+    }
+}

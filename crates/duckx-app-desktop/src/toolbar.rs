@@ -1,0 +1,2724 @@
+//! Context-aware object toolbars for [`Editor`], built with [`ObjectBar`] and [`ObjectBarItem`].
+
+use duckx_core::{
+    ALL_BENTO_PATTERNS, ALL_COMIC_LAYOUT_PRESETS, AsciiArtboard, AsciiBoxStyle, Bookmark,
+    CodeBlock, ComicGrid, DocumentTheme, Draw, EditorMode, Line, Markdown, MarkdownFormat,
+    ObjectId, Payload, Rgba, StylePreset, StylePresetFamily, Text, TextAlign, ToolKind,
+    preset_swatch_look,
+};
+use gpui::{
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, SharedString, Styled, div, prelude::*, px, rgba,
+};
+use gpui_duckx::{
+    Button, Density, Divider, DropdownOption, Frame, FrameTier, Icon, MONO_FONT_FAMILY,
+    NumberInput, ObjectBar, ObjectBarColor, ObjectBarFollow, ObjectBarItem, ObjectBarPopover,
+    PopoverPlacement, Row, Text as UiText, Theme, chrome_layout, to_hsla,
+};
+
+use crate::comic::ComicEditTool;
+use crate::editor::{
+    AsciiEditTool, COPY_IMAGE_ICON, DEFAULT_STROKE, DrawToolMode, Editor, PathEditTool,
+    StrokeDashTarget, StylePresetContextMenu, TextChrome, core_rgba, reveal_stroke, ui_color,
+};
+use crate::platform_host::GpuiTextMeasurer;
+use crate::project::{project_selection_bounds, project_visual_bounds};
+
+const STYLE_PRESET_SWATCH_SIZE: f32 = 42.0;
+const STYLE_PRESET_SWATCH_HOVER_PADDING: f32 = 3.0;
+const STYLE_PRESET_VISIBLE_SWATCHES: f32 = 4.5;
+
+#[derive(Clone, Copy)]
+enum StrokeTarget {
+    Path,
+    Text,
+    Draw,
+    DrawTool,
+    Line,
+    Frame,
+}
+
+impl StrokeTarget {
+    fn width_id(self) -> &'static str {
+        match self {
+            Self::Path => "path-stroke-width",
+            Self::Text => "text-stroke-width",
+            Self::Draw => "draw-stroke-width",
+            Self::DrawTool => "draw-tool-stroke-width",
+            Self::Line => "line-stroke-width",
+            Self::Frame => "frame-stroke-width",
+        }
+    }
+
+    fn popover_id(self) -> &'static str {
+        match self {
+            Self::Path => "path-stroke-dash",
+            Self::Text => "text-stroke-dash",
+            Self::Draw => "draw-stroke-dash",
+            Self::DrawTool => "draw-tool-stroke-dash",
+            Self::Line => "line-stroke-dash",
+            Self::Frame => "frame-stroke-dash",
+        }
+    }
+
+    fn dash_id(self) -> &'static str {
+        match self {
+            Self::Path => "path-dash",
+            Self::Text => "text-dash",
+            Self::Draw => "draw-dash",
+            Self::DrawTool => "draw-tool-dash",
+            Self::Line => "line-dash",
+            Self::Frame => "frame-dash",
+        }
+    }
+
+    fn dash_length_id(self) -> &'static str {
+        match self {
+            Self::Path => "path-dash-length",
+            Self::Text => "text-dash-length",
+            Self::Draw => "draw-dash-length",
+            Self::DrawTool => "draw-tool-dash-length",
+            Self::Line => "line-dash-length",
+            Self::Frame => "frame-dash-length",
+        }
+    }
+
+    fn dash_gap_id(self) -> &'static str {
+        match self {
+            Self::Path => "path-dash-gap",
+            Self::Text => "text-dash-gap",
+            Self::Draw => "draw-dash-gap",
+            Self::DrawTool => "draw-tool-dash-gap",
+            Self::Line => "line-dash-gap",
+            Self::Frame => "frame-dash-gap",
+        }
+    }
+
+    fn max_width(self) -> f32 {
+        match self {
+            Self::Path | Self::Text => 64.0,
+            Self::Draw | Self::DrawTool | Self::Line | Self::Frame => 255.0,
+        }
+    }
+}
+
+struct StrokeFields {
+    stroke_width: f32,
+    border_dashed: bool,
+    border_dash_length: f32,
+    border_dash_gap: f32,
+}
+
+impl Editor {
+    fn active_object_bar_bounds(&self, id: ObjectId) -> Option<Bounds<Pixels>> {
+        if self.session.context().mode() == EditorMode::EditPath
+            && let Some(bounds) = self.active_point_drag_bounds(id)
+        {
+            return Some(bounds);
+        }
+        if self.session.context().mode() != EditorMode::EditPath
+            && self.session.selection().len() > 1
+        {
+            return project_selection_bounds(&self.session);
+        }
+        project_visual_bounds(&self.session, id)
+    }
+
+    /// Builds the contextual [`ObjectBar`] for the active canvas selection, if any.
+    pub(crate) fn active_object_bar(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectBar> {
+        let id = self.session.context().selection().active()?;
+        // Mixed-kind multi-select has no shared controls. Same-kind selection
+        // keeps this bar so style edits apply to every selected object.
+        if self.session.selection().len() > 1 && !self.selection_is_one_kind() {
+            return None;
+        }
+        let tool = self.session.context().tool();
+        // Node tool keeps the docked node bar and still shows this follow bar
+        // for every non-node object, matching the Select tool.
+        let select_like = matches!(tool, ToolKind::Select | ToolKind::Node);
+        let bento_image_count = self.selected_image_ids_for_bento().len();
+        let mut bar = match self.session.document().object_payload(id)? {
+            Payload::Text(text) => self.text_bar(id, &text, theme, density, cx),
+            Payload::Path(_)
+                if select_like || self.session.context().mode() == EditorMode::EditPath =>
+            {
+                self.path_bar(theme, density, cx)
+            }
+            Payload::Draw(draw) if select_like || tool == ToolKind::Draw => {
+                self.draw_bar(id, &draw, theme, density, cx)
+            }
+            Payload::Line(line)
+                if select_like || matches!(tool, ToolKind::Line | ToolKind::Arrow) =>
+            {
+                self.line_bar(id, &line, theme, density, cx)
+            }
+            Payload::Image(_) if select_like => {
+                self.image_bar(id, bento_image_count, theme, density, cx)?
+            }
+            Payload::CodeBlock(code) => self.code_bar(&code, theme, density, cx),
+            Payload::Markdown(md) => self.markdown_bar(id, &md, theme, density, cx),
+            Payload::Bookmark(bm) => self.bookmark_bar(&bm, theme, density, cx),
+            Payload::Frame(frame) => self.frame_bar(id, &frame, theme, density, cx),
+            Payload::AsciiArtboard(ascii) => self.ascii_bar(&ascii, theme, density, cx),
+            Payload::ComicGrid(grid) => self.comic_grid_bar(&grid, theme, density, cx),
+            _ => return None,
+        };
+        if bento_image_count >= 2
+            && !matches!(
+                self.session.document().object_payload(id),
+                Some(Payload::Image(_))
+            )
+            && select_like
+        {
+            bar = bar.section([self.bento_grid_item(cx)]);
+        }
+        let Some(anchor) = self.active_object_bar_bounds(id) else {
+            return Some(bar);
+        };
+        let mut follow = ObjectBarFollow::new(anchor);
+        if self.session.context().mode() == EditorMode::EditPath {
+            follow = follow.top_gap(px(
+                chrome_layout::SELECTION_HANDLE + theme.frame.gap(FrameTier::Medium)
+            ));
+        }
+        Some(bar.follow_with(follow))
+    }
+
+    /// Top-docked [`ObjectBar`] when the Draw tool is active without a selected Draw layer.
+    pub(crate) fn draw_tool_bar(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectBar> {
+        if self.session.context().tool() != ToolKind::Draw || self.selected_draw_id().is_some() {
+            return None;
+        }
+        let d = &self.styles.recent.draw_line;
+        Some(self.build_draw_bar(
+            "canvas-draw-tool-bar",
+            StrokeDashTarget::DrawTool,
+            StrokeTarget::DrawTool,
+            TextChrome::DrawToolStroke,
+            d.stroke,
+            StrokeFields {
+                stroke_width: d.stroke_width,
+                border_dashed: d.stroke_dashed,
+                border_dash_length: d.stroke_dash_length,
+                border_dash_gap: d.stroke_dash_gap,
+            },
+            "Erase strokes after selecting a layer",
+            theme,
+            density,
+            cx,
+        ))
+    }
+
+    fn draw_bar(
+        &self,
+        active_id: ObjectId,
+        draw: &Draw,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        self.build_draw_bar(
+            "canvas-draw-bar",
+            StrokeDashTarget::Object(active_id),
+            StrokeTarget::Draw,
+            TextChrome::DrawStroke,
+            draw.default_stroke,
+            StrokeFields {
+                stroke_width: draw.default_width,
+                border_dashed: draw.default_dashed,
+                border_dash_length: draw.default_dash_length,
+                border_dash_gap: draw.default_dash_gap,
+            },
+            "Erase strokes on the selected layer",
+            theme,
+            density,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_draw_bar(
+        &self,
+        bar_id: &'static str,
+        dash_target: StrokeDashTarget,
+        stroke_target: StrokeTarget,
+        color_chrome: TextChrome,
+        stroke_color: Rgba,
+        fields: StrokeFields,
+        eraser_desc: &'static str,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let draw_active = self.session.context().tool() == ToolKind::Draw;
+        let pen_selected = draw_active && self.draw_tool_mode == DrawToolMode::Pen;
+        let eraser_selected = draw_active && self.draw_tool_mode == DrawToolMode::Eraser;
+
+        let mode_btn = |id: &'static str,
+                        icon: &'static str,
+                        tip: &'static str,
+                        desc: &'static str,
+                        selected: bool,
+                        mode: DrawToolMode| {
+            let view = view.clone();
+            ObjectBarItem::icon_button(id, icon)
+                .selected(selected)
+                .tooltip(tip)
+                .tooltip_description(desc)
+                .on_click(move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.set_tool("draw", window, cx);
+                        this.draw_tool_mode = mode;
+                        cx.notify();
+                    });
+                })
+        };
+
+        ObjectBar::empty()
+            .id(bar_id)
+            .section([self.style_presets_item(StylePresetFamily::Line, cx)])
+            .section([
+                mode_btn(
+                    "draw-pen",
+                    "pencil",
+                    "Pen",
+                    "Draw freehand strokes",
+                    pen_selected,
+                    DrawToolMode::Pen,
+                ),
+                mode_btn(
+                    "draw-eraser",
+                    "eraser",
+                    "Eraser",
+                    eraser_desc,
+                    eraser_selected,
+                    DrawToolMode::Eraser,
+                ),
+            ])
+            .section([self.toolbar_color("draw-stroke", "Stroke", color_chrome, stroke_color, cx)])
+            .section([self.stroke_width_item(dash_target, stroke_target, fields, cx)])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn line_bar(
+        &self,
+        active_id: ObjectId,
+        line: &Line,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let has_arrows = line.arrow_start || line.arrow_end;
+
+        ObjectBar::empty()
+            .id("canvas-line-bar")
+            .section_with(|g| {
+                g.item(self.style_presets_item(StylePresetFamily::Line, cx))
+                    .item(self.toolbar_color(
+                        "line-stroke",
+                        "Stroke",
+                        TextChrome::LineStroke,
+                        line.stroke,
+                        cx,
+                    ))
+            })
+            .section([self.stroke_width_item(
+                StrokeDashTarget::Object(active_id),
+                StrokeTarget::Line,
+                StrokeFields {
+                    stroke_width: line.stroke_width,
+                    border_dashed: line.stroke_dashed,
+                    border_dash_length: line.stroke_dash_length,
+                    border_dash_gap: line.stroke_dash_gap,
+                },
+                cx,
+            )])
+            .section_with(|g| {
+                g.item(
+                    ObjectBarItem::icon_button("line-arrow-start", "arrow-left")
+                        .selected(line.arrow_start)
+                        .tooltip("Start arrowhead")
+                        .tooltip_description("Toggle arrowhead at start endpoint")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.edit_line_style(cx, |line| {
+                                        line.arrow_start = !line.arrow_start;
+                                    });
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    ObjectBarItem::icon_button("line-arrow-end", "arrow-right")
+                        .selected(line.arrow_end)
+                        .tooltip("End arrowhead")
+                        .tooltip_description("Toggle arrowhead at end endpoint")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.edit_line_style(cx, |line| {
+                                        line.arrow_end = !line.arrow_end;
+                                    });
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    ObjectBarItem::number(
+                        "line-arrow-ratio",
+                        line.arrow_size_ratio,
+                        Line::MIN_ARROW_SIZE_RATIO..=Line::MAX_ARROW_SIZE_RATIO,
+                    )
+                    .step(0.5)
+                    .precision(1)
+                    .icon("triangle")
+                    .tooltip("Arrowhead size")
+                    .tooltip_description(if has_arrows {
+                        "Multiplier relative to stroke width"
+                    } else {
+                        "Enable a start or end arrowhead first"
+                    })
+                    .disabled(!has_arrows)
+                    .on_change({
+                        let view = view;
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_line_style(cx, |line| {
+                                    line.set_arrow_size_ratio(value);
+                                });
+                            });
+                        }
+                    }),
+                )
+            })
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn path_bar(&self, theme: &Theme, density: Density, cx: &mut Context<Self>) -> ObjectBar {
+        let view = cx.entity();
+        let editing = self.session.context().mode() == EditorMode::EditPath;
+        let tool = self.path_edit.tool;
+
+        let mode_btn =
+            ObjectBarItem::icon_button("path-mode", if editing { "vector-bezier" } else { "box" })
+                .selected(editing)
+                .tooltip(if editing { "Edit Mode" } else { "Object Mode" })
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.toggle_path_edit(None);
+                            cx.notify();
+                        });
+                    }
+                });
+
+        let mut bar = ObjectBar::empty().id("canvas-path-bar").section([mode_btn]);
+
+        if editing {
+            let edit_button =
+                |id: &'static str, icon: &'static str, tip: &'static str, kind: PathEditTool| {
+                    let view = view.clone();
+                    ObjectBarItem::icon_button(id, icon)
+                        .selected(tool == kind)
+                        .tooltip(tip)
+                        .on_click(move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let next = if this.path_edit.tool == kind {
+                                    PathEditTool::Select
+                                } else {
+                                    kind
+                                };
+                                this.path_edit.tool = next;
+                                if next != PathEditTool::AddLine {
+                                    this.path_edit.pen = None;
+                                }
+                                if next != PathEditTool::RoundCorner {
+                                    this.path_edit.round = None;
+                                    this.path_edit.round_open = false;
+                                }
+                                cx.notify();
+                            });
+                        })
+                };
+
+            bar = bar.section_with(|g| {
+                g.item(edit_button(
+                    "path-add-line",
+                    "pointer-bolt",
+                    "Add line",
+                    PathEditTool::AddLine,
+                ))
+                .item(edit_button(
+                    "path-add-point",
+                    "pointer-plus",
+                    "Add point",
+                    PathEditTool::AddPoint,
+                ))
+                .item(edit_button(
+                    "path-delete-point",
+                    "pointer-minus",
+                    "Delete point",
+                    PathEditTool::DeletePoint,
+                ))
+                .item(
+                    ObjectBarItem::icon_button("path-corner", "stroke-dynamic")
+                        .tooltip("Corner point")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| this.reshape_points(cx, false));
+                            }
+                        }),
+                )
+                .item(
+                    ObjectBarItem::icon_button("path-curve", "stroke-curved")
+                        .tooltip("Curved point")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| this.reshape_points(cx, true));
+                            }
+                        }),
+                )
+                .item(self.round_corner_item(cx))
+            });
+        }
+
+        let Some(active_id) = self.session.context().selection().active() else {
+            return bar.theme(theme.clone()).density(density);
+        };
+        let Some(Payload::Path(path)) = self.session.document().object_payload(active_id) else {
+            return bar.theme(theme.clone()).density(density);
+        };
+
+        let can_round = path.has_roundable_corners();
+
+        bar.section_with(|g| {
+            g.item(self.style_presets_item(StylePresetFamily::Shape, cx))
+                .item(self.toolbar_color(
+                    "path-fill",
+                    "Fill",
+                    TextChrome::PathFill,
+                    path.fill.unwrap_or_else(|| core_rgba(theme.accent)),
+                    cx,
+                ))
+                .item(self.toolbar_color(
+                    "path-stroke",
+                    "Stroke",
+                    TextChrome::PathStroke,
+                    path.stroke,
+                    cx,
+                ))
+        })
+        .section([self.stroke_width_item(
+            StrokeDashTarget::Object(active_id),
+            StrokeTarget::Path,
+            StrokeFields {
+                stroke_width: path.stroke_width,
+                border_dashed: path.border_dashed,
+                border_dash_length: path.border_dash_length,
+                border_dash_gap: path.border_dash_gap,
+            },
+            cx,
+        )])
+        .section([ObjectBarItem::number(
+            "path-corner-radius",
+            if can_round { path.corner_radius } else { 0.0 },
+            0.0..=512.0,
+        )
+        .integer()
+        .icon("border-radius")
+        .tooltip("Border radius")
+        .tooltip_description(if can_round {
+            "Round sharp corners"
+        } else {
+            "No sharp corners"
+        })
+        .disabled(!can_round)
+        .on_change({
+            let view = view;
+            move |value, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.edit_path_style(cx, |path| {
+                        path.corner_radius = value.max(0.0);
+                    });
+                });
+            }
+        })])
+        .theme(theme.clone())
+        .density(density)
+    }
+
+    fn edit_stroke_fields(
+        &mut self,
+        target: StrokeTarget,
+        cx: &mut Context<Self>,
+        mutate: impl Fn(&mut Rgba, &mut f32, &mut bool, &mut f32, &mut f32),
+    ) {
+        match target {
+            StrokeTarget::Path => self.edit_path_style(cx, |path| {
+                mutate(
+                    &mut path.stroke,
+                    &mut path.stroke_width,
+                    &mut path.border_dashed,
+                    &mut path.border_dash_length,
+                    &mut path.border_dash_gap,
+                );
+            }),
+            StrokeTarget::Text => self.edit_active_text(cx, |text| {
+                mutate(
+                    &mut text.stroke,
+                    &mut text.stroke_width,
+                    &mut text.border_dashed,
+                    &mut text.border_dash_length,
+                    &mut text.border_dash_gap,
+                );
+            }),
+            StrokeTarget::Draw => self.edit_draw_style(cx, |draw| {
+                let mut stroke = draw.default_stroke;
+                let mut width = draw.default_width;
+                let mut dashed = draw.default_dashed;
+                let mut dash_len = draw.default_dash_length;
+                let mut dash_gap = draw.default_dash_gap;
+                mutate(
+                    &mut stroke,
+                    &mut width,
+                    &mut dashed,
+                    &mut dash_len,
+                    &mut dash_gap,
+                );
+                if stroke != draw.default_stroke {
+                    draw.set_stroke_color(stroke);
+                }
+                if (width - draw.default_width).abs() > 1e-4 {
+                    draw.adjust_stroke_width(width);
+                }
+                if dashed != draw.default_dashed {
+                    draw.set_dashed(dashed);
+                }
+                if (dash_len - draw.default_dash_length).abs() > 1e-4 {
+                    draw.set_dash_length(dash_len);
+                }
+                if (dash_gap - draw.default_dash_gap).abs() > 1e-4 {
+                    draw.set_dash_gap(dash_gap);
+                }
+            }),
+            StrokeTarget::DrawTool => self.edit_draw_tool_recent_style(cx, |d| {
+                mutate(
+                    &mut d.stroke,
+                    &mut d.stroke_width,
+                    &mut d.stroke_dashed,
+                    &mut d.stroke_dash_length,
+                    &mut d.stroke_dash_gap,
+                );
+                d.stroke_width = d.stroke_width.clamp(0.5, 255.0);
+                d.stroke_dash_length = d.stroke_dash_length.clamp(1.0, 255.0);
+                d.stroke_dash_gap = d.stroke_dash_gap.clamp(1.0, 255.0);
+            }),
+            StrokeTarget::Line => self.edit_line_style(cx, |line| {
+                mutate(
+                    &mut line.stroke,
+                    &mut line.stroke_width,
+                    &mut line.stroke_dashed,
+                    &mut line.stroke_dash_length,
+                    &mut line.stroke_dash_gap,
+                );
+                line.stroke_width = line.stroke_width.clamp(0.0, 255.0);
+                line.stroke_dash_length = line.stroke_dash_length.clamp(1.0, 255.0);
+                line.stroke_dash_gap = line.stroke_dash_gap.clamp(1.0, 255.0);
+            }),
+            StrokeTarget::Frame => self.edit_active_frame(cx, |frame| {
+                mutate(
+                    &mut frame.stroke,
+                    &mut frame.stroke_width,
+                    &mut frame.border_dashed,
+                    &mut frame.border_dash_length,
+                    &mut frame.border_dash_gap,
+                );
+                frame.stroke_width = frame.stroke_width.clamp(0.0, 255.0);
+                frame.border_dash_length = frame.border_dash_length.clamp(1.0, 256.0);
+                frame.border_dash_gap = frame.border_dash_gap.clamp(1.0, 256.0);
+            }),
+        }
+    }
+
+    fn stroke_width_item(
+        &self,
+        dash_target: StrokeDashTarget,
+        target: StrokeTarget,
+        fields: StrokeFields,
+        cx: &mut Context<Self>,
+    ) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.stroke_dash_open == Some(dash_target);
+        let dashed = fields.border_dashed;
+        let dash_length = fields.border_dash_length;
+        let dash_gap = fields.border_dash_gap;
+
+        let mut stroke_input = ObjectBarItem::number(
+            target.width_id(),
+            fields.stroke_width,
+            0.0..=target.max_width(),
+        )
+        .integer()
+        .icon("square-dashed")
+        .active(open)
+        .on_click({
+            let view = view.clone();
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    if this.stroke_dash_open != Some(dash_target)
+                        || this.picker.is_some()
+                        || this.styles.presets_open
+                    {
+                        this.picker = None;
+                        this.styles.presets_open = false;
+                        this.styles.preset_context_menu = None;
+                        this.stroke_dash_open = Some(dash_target);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .on_icon_click({
+            let view = view.clone();
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    let opening = this.stroke_dash_open != Some(dash_target);
+                    this.stroke_dash_open = opening.then_some(dash_target);
+                    if opening {
+                        this.picker = None;
+                        this.styles.presets_open = false;
+                        this.styles.preset_context_menu = None;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .on_change({
+            let view = view.clone();
+            move |value, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.edit_stroke_fields(target, cx, |stroke, stroke_width, _, _, _| {
+                        *stroke_width = value.max(0.0);
+                        if *stroke_width > 0.001 && stroke.a <= 0.001 {
+                            *stroke = DEFAULT_STROKE;
+                        }
+                    });
+                });
+            }
+        });
+
+        if !open {
+            stroke_input = stroke_input
+                .tooltip("Stroke width")
+                .tooltip_description("Click for dash line");
+        }
+
+        ObjectBarItem::popover_for(target.popover_id(), stroke_input)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.stroke_dash_open.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content(move |theme, density| {
+                let dash_toggle = Button::icon_square("line-dashed")
+                    .id(target.dash_id())
+                    .small()
+                    .selected(dashed)
+                    .tooltip("Dashline")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_stroke_fields(
+                                    target,
+                                    cx,
+                                    |stroke, stroke_width, border_dashed, _, _| {
+                                        *border_dashed = !*border_dashed;
+                                        if *border_dashed {
+                                            reveal_stroke(stroke, stroke_width);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+
+                let dash_number = |id: &'static str,
+                                   label: &'static str,
+                                   tip: &'static str,
+                                   value: f32,
+                                   is_gap: bool| {
+                    let view = view.clone();
+                    Frame::small()
+                        .transparent()
+                        .row()
+                        .align_center()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            UiText::new(label)
+                                .xs()
+                                .secondary()
+                                .nowrap()
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(
+                            NumberInput::new(id, value, 1.0..=256.0)
+                                .integer()
+                                .compact()
+                                .show_steppers(false)
+                                .show_label(false)
+                                .tooltip(tip)
+                                .width(NumberInput::compact_digits_width(3, theme, density))
+                                .on_change(move |val, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.edit_stroke_fields(
+                                            target,
+                                            cx,
+                                            |stroke,
+                                             stroke_width,
+                                             border_dashed,
+                                             dash_len,
+                                             dash_gap| {
+                                                if is_gap {
+                                                    *dash_gap = val.max(0.5);
+                                                } else {
+                                                    *dash_len = val.max(0.5);
+                                                }
+                                                if !*border_dashed {
+                                                    *border_dashed = true;
+                                                    reveal_stroke(stroke, stroke_width);
+                                                }
+                                            },
+                                        );
+                                    });
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                };
+
+                Row::new()
+                    .gap_medium()
+                    .align_center(true)
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(dash_toggle)
+                    .child(
+                        Divider::vertical()
+                            .length(px(density.sizes().chip))
+                            .theme(theme.clone()),
+                    )
+                    .child(dash_number(
+                        target.dash_length_id(),
+                        "Dash",
+                        "Dash length",
+                        dash_length,
+                        false,
+                    ))
+                    .child(dash_number(
+                        target.dash_gap_id(),
+                        "Gap",
+                        "Dash gap",
+                        dash_gap,
+                        true,
+                    ))
+                    .into_any_element()
+            })
+    }
+
+    fn round_corner_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.path_edit.round_open && self.path_edit.round.is_some();
+        let radius = self.path_edit.round_radius;
+
+        ObjectBarItem::popover("path-round", "border-corner-rounded")
+            .selected(self.path_edit.tool == PathEditTool::RoundCorner)
+            .tooltip("Round corner")
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let next = if this.path_edit.tool == PathEditTool::RoundCorner {
+                            PathEditTool::Select
+                        } else {
+                            PathEditTool::RoundCorner
+                        };
+                        this.path_edit.tool = next;
+                        this.path_edit.pen = None;
+                        if next != PathEditTool::RoundCorner {
+                            this.path_edit.round = None;
+                            this.path_edit.round_open = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .content(move |theme, density| {
+                Frame::small()
+                    .transparent()
+                    .row()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        UiText::new("Radius")
+                            .xs()
+                            .secondary()
+                            .nowrap()
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .child(
+                        NumberInput::new("path-round-radius", radius, 0.0..=512.0)
+                            .integer()
+                            .compact()
+                            .show_steppers(false)
+                            .show_label(false)
+                            .width(NumberInput::compact_digits_width(3, theme, density))
+                            .on_change({
+                                let view = view.clone();
+                                move |value, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.path_edit.round_radius = value.max(0.0);
+                                        if let Some(base) = this.path_edit.round.clone() {
+                                            this.apply_round(base.id, base.indexes, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn text_bar(
+        &self,
+        active_id: ObjectId,
+        text: &Text,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let selected = self.active_text_selection(active_id, cx);
+        let bold = selected.as_ref().map_or(text.weight >= 650.0, |range| {
+            text.range_is_bold(range.clone())
+        });
+        let italic = selected
+            .as_ref()
+            .map_or(text.italic, |range| text.range_is_italic(range.clone()));
+        let strikethrough = selected.as_ref().map_or(text.strikethrough, |range| {
+            text.range_is_strikethrough(range.clone())
+        });
+        let ink = selected
+            .as_ref()
+            .map_or(text.color, |range| text.range_color(range.clone()));
+        let align_icon = match text.align {
+            TextAlign::Left => "align-left",
+            TextAlign::Center => "align-center",
+            TextAlign::Right => "align-right",
+        };
+        let align_tip = match text.align {
+            TextAlign::Left => "Align Center",
+            TextAlign::Center => "Align Right",
+            TextAlign::Right => "Align Left",
+        };
+
+        ObjectBar::empty()
+            .id("canvas-text-bar")
+            .section([self.style_presets_item(StylePresetFamily::Text, cx)])
+            .section([
+                ObjectBarItem::icon_button("text-bold", "bold")
+                    .selected(bold)
+                    .tooltip("Bold")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let range = this.active_text_selection(active_id, cx);
+                                this.edit_active_text(cx, |text| {
+                                    if let Some(range) = range.clone() {
+                                        let next = if text.range_is_bold(range.clone()) {
+                                            500.0
+                                        } else {
+                                            700.0
+                                        };
+                                        text.set_range_weight(range, next);
+                                    } else {
+                                        let next = if text.weight >= 650.0 { 500.0 } else { 700.0 };
+                                        text.set_all_weight(next);
+                                    }
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("text-italic", "italic")
+                    .selected(italic)
+                    .tooltip("Italic")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let range = this.active_text_selection(active_id, cx);
+                                this.edit_active_text(cx, |text| {
+                                    if let Some(range) = range.clone() {
+                                        let next = !text.range_is_italic(range.clone());
+                                        text.set_range_italic(range, next);
+                                    } else {
+                                        text.set_all_italic(!text.italic);
+                                    }
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("text-strike", "strikethrough")
+                    .selected(strikethrough)
+                    .tooltip("Strikethrough")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let range = this.active_text_selection(active_id, cx);
+                                this.edit_active_text(cx, |text| {
+                                    if let Some(range) = range.clone() {
+                                        let next = !text.range_is_strikethrough(range.clone());
+                                        text.set_range_strikethrough(range, next);
+                                    } else {
+                                        text.set_all_strikethrough(!text.strikethrough);
+                                    }
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("text-align", align_icon)
+                    .tooltip(align_tip)
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_text(cx, |text| {
+                                    text.align = match text.align {
+                                        TextAlign::Left => TextAlign::Center,
+                                        TextAlign::Center => TextAlign::Right,
+                                        TextAlign::Right => TextAlign::Left,
+                                    };
+                                });
+                            });
+                        }
+                    }),
+            ])
+            .section([
+                ObjectBarItem::number("text-size", text.font_size, 6.0..=512.0)
+                    .integer()
+                    .icon("text-size")
+                    .tooltip("Font size")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_text(cx, |text| text.set_font_size(value));
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("text-padding", text.padding, 0.0..=128.0)
+                    .integer()
+                    .icon("box-padding")
+                    .tooltip("Padding")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_text(cx, |text| {
+                                    text.padding = value.max(0.0);
+                                    text.ensure_height_for_content();
+                                });
+                            });
+                        }
+                    }),
+            ])
+            .section([
+                self.toolbar_color("text-ink", "Ink", TextChrome::Ink, ink, cx),
+                self.toolbar_color("text-fill", "Fill", TextChrome::Fill, text.fill, cx),
+                self.toolbar_color("text-stroke", "Stroke", TextChrome::Stroke, text.stroke, cx),
+            ])
+            .section([self.stroke_width_item(
+                StrokeDashTarget::Object(active_id),
+                StrokeTarget::Text,
+                StrokeFields {
+                    stroke_width: text.stroke_width,
+                    border_dashed: text.border_dashed,
+                    border_dash_length: text.border_dash_length,
+                    border_dash_gap: text.border_dash_gap,
+                },
+                cx,
+            )])
+            .section([
+                ObjectBarItem::number("text-radius", text.corner_radius, 0.0..=512.0)
+                    .integer()
+                    .icon("border-radius")
+                    .tooltip("Border radius")
+                    .on_change(move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_text(cx, |text| {
+                                text.corner_radius = value.max(0.0);
+                            });
+                        });
+                    }),
+            ])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn frame_bar(
+        &self,
+        id: ObjectId,
+        frame: &duckx_core::Frame,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        ObjectBar::empty()
+            .id("canvas-frame-bar")
+            .section([
+                self.toolbar_color("frame-fill", "Fill", TextChrome::FrameFill, frame.fill, cx),
+                self.toolbar_color(
+                    "frame-stroke",
+                    "Stroke",
+                    TextChrome::FrameStroke,
+                    frame.stroke,
+                    cx,
+                ),
+            ])
+            .section([self.stroke_width_item(
+                StrokeDashTarget::Object(id),
+                StrokeTarget::Frame,
+                StrokeFields {
+                    stroke_width: frame.stroke_width,
+                    border_dashed: frame.border_dashed,
+                    border_dash_length: frame.border_dash_length,
+                    border_dash_gap: frame.border_dash_gap,
+                },
+                cx,
+            )])
+            .section([ObjectBarItem::number(
+                "frame-radius",
+                frame.corner_radius,
+                0.0..=512.0,
+            )
+            .integer()
+            .icon("border-radius")
+            .tooltip("Corner radius")
+            .on_change({
+                let view = view;
+                move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_active_frame(cx, |frame| {
+                            frame.corner_radius = value.max(0.0);
+                        });
+                    });
+                }
+            })])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn bookmark_bar(
+        &self,
+        bm: &Bookmark,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        ObjectBar::empty()
+            .id("canvas-bookmark-bar")
+            .section([
+                self.toolbar_color(
+                    "bm-ink",
+                    "Text Color",
+                    TextChrome::BookmarkInk,
+                    bm.text_color,
+                    cx,
+                ),
+                self.toolbar_color("bm-fill", "Fill", TextChrome::BookmarkFill, bm.fill, cx),
+                self.toolbar_color(
+                    "bm-stroke",
+                    "Border",
+                    TextChrome::BookmarkStroke,
+                    bm.stroke,
+                    cx,
+                ),
+            ])
+            .section([
+                ObjectBarItem::number("bm-size", bm.font_size, 6.0..=512.0)
+                    .integer()
+                    .icon("text-size")
+                    .tooltip("Font size")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_bookmark(cx, |bm| {
+                                    bm.set_font_size(value);
+                                    bm.measure_and_apply_width(&mut GpuiTextMeasurer(window));
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("bm-padding", bm.padding, 0.0..=128.0)
+                    .integer()
+                    .icon("box-padding")
+                    .tooltip("Padding")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_bookmark(cx, |bm| {
+                                    bm.set_padding(value);
+                                    bm.measure_and_apply_width(&mut GpuiTextMeasurer(window));
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("bm-radius", bm.corner_radius, 0.0..=512.0)
+                    .integer()
+                    .icon("border-radius")
+                    .tooltip("Corner radius")
+                    .on_change(move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_bookmark(cx, |bm| bm.set_corner_radius(value));
+                        });
+                    }),
+            ])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn ascii_bar(
+        &self,
+        ascii: &AsciiArtboard,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        if self.session.context().mode() == EditorMode::EditAscii {
+            let tool_btn = |btn_id: &'static str,
+                            icon: &'static str,
+                            tip: &'static str,
+                            tool: AsciiEditTool| {
+                let selected = self.ascii.tool == tool;
+                let view = view.clone();
+                ObjectBarItem::icon_button(btn_id, icon)
+                    .selected(selected)
+                    .tooltip(tip)
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.ascii.tool = tool;
+                            this.ascii.style_popover_open = false;
+                            if tool != AsciiEditTool::Text {
+                                this.ascii.text_cursor = None;
+                            }
+                            cx.notify();
+                        });
+                    })
+            };
+
+            let style_open = self.ascii.style_popover_open;
+            let active_style = self.ascii.box_style;
+            let mut style_trigger = ObjectBarItem::icon_button("ascii-box-style-btn", "border-all")
+                .selected(style_open)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.ascii.style_popover_open = !this.ascii.style_popover_open;
+                            cx.notify();
+                        });
+                    }
+                });
+            if !style_open {
+                style_trigger =
+                    style_trigger.tooltip(format!("Box style ({})", active_style.label()));
+            }
+            let style_popover = ObjectBarItem::popover_for("ascii-box-style", style_trigger)
+                .open(style_open)
+                .placement(PopoverPlacement::BottomLeft)
+                .frame(Frame::medium().row().align_center())
+                .on_close({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.ascii.style_popover_open {
+                                this.ascii.style_popover_open = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .content({
+                    let view = view.clone();
+                    move |theme, density| {
+                        let mut row = Frame::small()
+                            .transparent()
+                            .row()
+                            .align_center()
+                            .theme(theme.clone())
+                            .density(density);
+                        for style in AsciiBoxStyle::ALL {
+                            let selected = style == active_style;
+                            let btn = Button::new(format!("{} {}", style.preview(), style.label()))
+                                .id(SharedString::from(format!(
+                                    "ascii-box-style-{}",
+                                    style.as_str()
+                                )))
+                                .small()
+                                .ghost()
+                                .selected(selected)
+                                .tooltip(style.label())
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.ascii.box_style = style;
+                                            this.ascii.style_popover_open = false;
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density);
+                            row = row.child(div().font_family(MONO_FONT_FAMILY).child(btn));
+                        }
+                        row.into_any_element()
+                    }
+                });
+
+            return ObjectBar::empty()
+                .id("canvas-ascii-edit-bar")
+                .section([
+                    tool_btn(
+                        "ascii-tool-select",
+                        "pointer",
+                        "Select / Move region",
+                        AsciiEditTool::Select,
+                    ),
+                    tool_btn("ascii-tool-pen", "pencil", "Pen", AsciiEditTool::Pen),
+                    tool_btn(
+                        "ascii-tool-eraser",
+                        "eraser",
+                        "Eraser",
+                        AsciiEditTool::Eraser,
+                    ),
+                    tool_btn(
+                        "ascii-tool-eyedropper",
+                        "color-picker",
+                        "Eyedropper",
+                        AsciiEditTool::Eyedropper,
+                    ),
+                    tool_btn("ascii-tool-line", "minus", "Box line", AsciiEditTool::Line),
+                    tool_btn(
+                        "ascii-tool-rect",
+                        "rectangle",
+                        "Box rectangle",
+                        AsciiEditTool::Rect,
+                    ),
+                    tool_btn(
+                        "ascii-tool-fill-rect",
+                        "square",
+                        "Filled box",
+                        AsciiEditTool::FillRect,
+                    ),
+                    tool_btn(
+                        "ascii-tool-bucket",
+                        "paint",
+                        "Flood fill",
+                        AsciiEditTool::Bucket,
+                    ),
+                    tool_btn(
+                        "ascii-tool-text",
+                        "letter-t",
+                        "Type characters",
+                        AsciiEditTool::Text,
+                    ),
+                    tool_btn(
+                        "ascii-tool-table",
+                        "table",
+                        "Stamp table",
+                        AsciiEditTool::Table,
+                    ),
+                    tool_btn(
+                        "ascii-tool-tree",
+                        "list-tree",
+                        "Stamp tree",
+                        AsciiEditTool::Tree,
+                    ),
+                    tool_btn(
+                        "ascii-tool-pan",
+                        "hand-move",
+                        "Pan canvas",
+                        AsciiEditTool::Pan,
+                    ),
+                ])
+                .section_with(|g| {
+                    g.item(style_popover)
+                        .item(
+                            ObjectBarItem::button(
+                                "ascii-char-picker-btn",
+                                ascii.primary_char.to_string(),
+                            )
+                            .icon("keyboard")
+                            .selected(self.ascii.char_picker_open)
+                            .tooltip(format!("Character Picker ('{}')", ascii.primary_char))
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.ascii.char_picker_open = !this.ascii.char_picker_open;
+                                        this.ascii.style_popover_open = false;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                        )
+                        .item(
+                            ObjectBarItem::icon_button("ascii-grid-toggle", "grid-3x3")
+                                .selected(ascii.show_grid)
+                                .tooltip("Toggle cell grid")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.edit_selected_ascii(
+                                                false,
+                                                cx,
+                                                AsciiArtboard::toggle_grid,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            ObjectBarItem::icon_button("ascii-clear-all", "trash")
+                                .tooltip("Clear artboard")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| this.clear_active_ascii(cx));
+                                    }
+                                }),
+                        )
+                })
+                .section([ObjectBarItem::icon_button("ascii-exit-edit", "x")
+                    .tooltip("Exit Edit Mode (Esc)")
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.exit_ascii_edit_mode();
+                            cx.notify();
+                        });
+                    })])
+                .theme(theme.clone())
+                .density(density);
+        }
+
+        ObjectBar::empty()
+            .id("canvas-ascii-bar")
+            .section([
+                ObjectBarItem::icon_button("ascii-enter-edit", "pencil")
+                    .tooltip("Edit Ascii Art (Tab / Double-click)")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if let Some(id) = this.active_ascii_id() {
+                                    this.enter_ascii_edit_mode(id);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("ascii-theme", ascii.theme.toggle_icon())
+                    .tooltip(if matches!(ascii.theme, DocumentTheme::Dark) {
+                        "Switch to Light theme"
+                    } else {
+                        "Switch to Dark theme"
+                    })
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_selected_ascii(false, cx, AsciiArtboard::toggle_theme);
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("ascii-grid", "grid-3x3")
+                    .selected(ascii.show_grid)
+                    .tooltip("Toggle cell grid")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_selected_ascii(false, cx, AsciiArtboard::toggle_grid);
+                            });
+                        }
+                    }),
+            ])
+            .section([ObjectBarItem::number(
+                "ascii-font-size",
+                ascii.font_size,
+                AsciiArtboard::MIN_FONT_SIZE..=AsciiArtboard::MAX_FONT_SIZE,
+            )
+            .integer()
+            .icon("text-size")
+            .tooltip("Font size")
+            .on_change({
+                let view = view.clone();
+                move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_selected_ascii(true, cx, |board| board.set_font_size(value));
+                    });
+                }
+            })])
+            .section([
+                ObjectBarItem::icon_button("ascii-copy-raw", "copy")
+                    .tooltip("Copy ASCII text")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| this.copy_active_ascii(false, cx));
+                        }
+                    }),
+                ObjectBarItem::icon_button("ascii-copy-terminal", "terminal")
+                    .tooltip("Copy for PowerShell / Terminal")
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| this.copy_active_ascii(true, cx));
+                    }),
+            ])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn comic_grid_bar(
+        &self,
+        grid: &ComicGrid,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let editing = self.is_comic_edit_mode();
+        let layouts_open = self.comic.layout_popover_open;
+
+        let mut layout_trigger = ObjectBarItem::icon_button("comic-layout-btn", "layout-grid")
+            .selected(layouts_open)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.picker = None;
+                        this.stroke_dash_open = None;
+                        this.styles.presets_open = false;
+                        this.styles.preset_context_menu = None;
+                        this.comic.layout_popover_open = !this.comic.layout_popover_open;
+                        cx.notify();
+                    });
+                }
+            });
+        if !layouts_open {
+            layout_trigger = layout_trigger.tooltip("Layout presets");
+        }
+        let layout_popover = ObjectBarItem::popover_for("comic-layout-presets", layout_trigger)
+            .open(layouts_open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.comic.layout_popover_open {
+                            this.comic.layout_popover_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content({
+                let view = view.clone();
+                move |theme, density| {
+                    let mut col = Frame::small()
+                        .transparent()
+                        .theme(theme.clone())
+                        .density(density);
+                    for preset in ALL_COMIC_LAYOUT_PRESETS {
+                        let btn = Button::new(preset.label())
+                            .id(SharedString::from(format!("comic-preset-{}", preset.id())))
+                            .small()
+                            .ghost()
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.apply_comic_layout_preset(preset, cx);
+                                    });
+                                }
+                            })
+                            .theme(theme.clone())
+                            .density(density);
+                        col = col.child(btn);
+                    }
+                    col.into_any_element()
+                }
+            });
+
+        let mut bar = ObjectBar::empty()
+            .id("canvas-comic-grid-bar")
+            .section_with(|mut g| {
+                g = g.item(
+                    ObjectBarItem::icon_button("comic-edit-mode", "layout-collage")
+                        .selected(editing)
+                        .tooltip(if editing {
+                            "Done editing (Esc)"
+                        } else {
+                            "Edit panels (Tab)"
+                        })
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.is_comic_edit_mode() {
+                                        this.exit_comic_edit_mode();
+                                    } else if let Some(id) = this.active_comic_grid_id() {
+                                        this.enter_comic_edit_mode(id);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+                if editing {
+                    g = g
+                        .item(
+                            ObjectBarItem::icon_button("comic-tool-split", "cut")
+                                .selected(self.comic.tool == ComicEditTool::Split)
+                                .tooltip("Split & adjust seams")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.comic.tool = ComicEditTool::Split;
+                                            this.comic.pending_image_pick = false;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            ObjectBarItem::icon_button("comic-tool-move", "arrows-move")
+                                .selected(self.comic.tool == ComicEditTool::Move)
+                                .tooltip("Pan & zoom panel image")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.comic.tool = ComicEditTool::Move;
+                                            this.comic.pending_image_pick = false;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        );
+                }
+                g.item(layout_popover).item(
+                    ObjectBarItem::icon_button("comic-quick-text", "bubble-text")
+                        .tooltip("Add dialogue text")
+                        .on_click({
+                            let view = view.clone();
+                            move |window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.add_quick_comic_text(window, cx);
+                                });
+                            }
+                        }),
+                )
+            });
+
+        if editing && (self.comic.selected_cut.is_some() || self.comic.selected_leaf.is_some()) {
+            bar = bar.section_with(|mut g| {
+                if self.comic.selected_cut.is_some() {
+                    g = g.item(
+                        ObjectBarItem::icon_button("comic-delete-cut", "trash")
+                            .tooltip("Delete cut (Del)")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let _ = this.delete_selected_comic_cut(cx);
+                                    });
+                                }
+                            }),
+                    );
+                }
+                if let Some(leaf_id) = self.comic.selected_leaf {
+                    g = g.item(
+                        ObjectBarItem::icon_button("comic-pick-image", "photo")
+                            .selected(self.comic.pending_image_pick)
+                            .tooltip("Pick image from canvas (or drop image onto panel)")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.comic.pending_image_pick =
+                                            !this.comic.pending_image_pick;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+                    if grid.leaf_image(leaf_id).is_some() {
+                        g = g
+                            .item(
+                                ObjectBarItem::icon_button("comic-reset-view", "zoom-reset")
+                                    .tooltip("Reset image pan & zoom")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_active_comic_grid(false, cx, |g| {
+                                                    g.reset_leaf_view(leaf_id);
+                                                });
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                ObjectBarItem::icon_button("comic-clear-image", "photo-off")
+                                    .tooltip("Remove panel image")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_active_comic_grid(false, cx, |g| {
+                                                    g.set_leaf_image(leaf_id, None);
+                                                });
+                                            });
+                                        }
+                                    }),
+                            );
+                    }
+                }
+                g
+            });
+        }
+
+        bar.section([
+            self.toolbar_color(
+                "comic-fill",
+                "Panel fill",
+                TextChrome::ComicFill,
+                grid.fill,
+                cx,
+            ),
+            self.toolbar_color(
+                "comic-stroke",
+                "Panel border",
+                TextChrome::ComicStroke,
+                grid.stroke,
+                cx,
+            ),
+        ])
+        .section([
+            ObjectBarItem::number(
+                "comic-border-width",
+                grid.border_width,
+                0.0..=ComicGrid::MAX_BORDER_WIDTH,
+            )
+            .integer()
+            .icon("border-outer")
+            .tooltip("Border width")
+            .on_change({
+                let view = view.clone();
+                move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_selected_comic_grids(true, cx, |g| {
+                            g.set_border_width(value);
+                            if value > 0.001 && g.stroke.a <= 0.001 {
+                                g.stroke = DEFAULT_STROKE;
+                            }
+                        });
+                    });
+                }
+            }),
+            ObjectBarItem::number(
+                "comic-corner-radius",
+                grid.corner_radius,
+                0.0..=ComicGrid::MAX_CORNER_RADIUS,
+            )
+            .integer()
+            .icon("border-radius")
+            .tooltip("Corner radius")
+            .on_change({
+                let view = view.clone();
+                move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_selected_comic_grids(true, cx, |g| {
+                            g.set_corner_radius(value);
+                        });
+                    });
+                }
+            }),
+            ObjectBarItem::number("comic-gap", grid.gap, 0.0..=ComicGrid::MAX_GAP)
+                .integer()
+                .icon("spacing-horizontal")
+                .tooltip("Panel gap")
+                .on_change(move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_selected_comic_grids(true, cx, |g| {
+                            g.set_gap(value);
+                        });
+                    });
+                }),
+        ])
+        .theme(theme.clone())
+        .density(density)
+    }
+
+    fn image_flip_bar_items(
+        &self,
+        ids: Vec<ObjectId>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ObjectBarItem> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let view = cx.entity();
+        let single = ids.len() == 1;
+        let horizontal_ids = ids.clone();
+        let vertical_ids = ids;
+        vec![
+            ObjectBarItem::icon_button("image-flip-horizontal", "flip-horizontal")
+                .tooltip("Flip horizontal")
+                .tooltip_description("Mirror the image left to right")
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if single {
+                                if let Some(id) = horizontal_ids.first().copied() {
+                                    this.flip_image_horizontal(id, window, cx);
+                                }
+                            } else {
+                                this.flip_selected_images_horizontal(window, cx);
+                            }
+                        });
+                    }
+                })
+                .into(),
+            ObjectBarItem::icon_button("image-flip-vertical", "flip-vertical")
+                .tooltip("Flip vertical")
+                .tooltip_description("Mirror the image top to bottom")
+                .on_click(move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        if single {
+                            if let Some(id) = vertical_ids.first().copied() {
+                                this.flip_image_vertical(id, window, cx);
+                            }
+                        } else {
+                            this.flip_selected_images_vertical(window, cx);
+                        }
+                    });
+                })
+                .into(),
+        ]
+    }
+
+    fn image_bar(
+        &self,
+        id: ObjectId,
+        bento_image_count: usize,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectBar> {
+        let single = self.session.selection().len() == 1;
+        if !single && bento_image_count < 2 {
+            return None;
+        }
+        let view = cx.entity();
+        let mut bar = ObjectBar::empty().id("canvas-image-bar");
+        if single {
+            let mut actions = Vec::new();
+            if let Some(pull) = self.pull_socket_button(id, cx) {
+                actions.push(pull);
+            }
+            actions.push(
+                ObjectBarItem::icon_button("image-crop", "crop")
+                    .tooltip("Crop Image")
+                    .tooltip_description("Crop a region into a new image")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.begin_crop(id, window, cx);
+                            });
+                        }
+                    })
+                    .into(),
+            );
+            actions.push(
+                ObjectBarItem::icon_button("image-copy", COPY_IMAGE_ICON)
+                    .tooltip("Copy Image")
+                    .tooltip_description("Copy image to system clipboard")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.copy_image_to_system_clipboard(id, cx);
+                            });
+                        }
+                    })
+                    .into(),
+            );
+            actions.push(
+                ObjectBarItem::icon_button("image-save", "device-floppy")
+                    .tooltip("Save To…")
+                    .tooltip_description("Export this image to a file")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.save_image_object(id, window, cx);
+                            });
+                        }
+                    })
+                    .into(),
+            );
+            let extract_busy = self.text_extract_busy(id);
+            actions.push(
+                ObjectBarItem::icon_button("image-extract-text", "text-scan-2")
+                    .tooltip("Extract Text")
+                    .tooltip_description("Read text from this image with local OCR")
+                    .disabled(extract_busy)
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.start_text_extraction(id, window, cx);
+                            });
+                        }
+                    })
+                    .into(),
+            );
+            actions.extend(self.image_flip_bar_items(vec![id], cx));
+            actions.push(self.rect_from_bounds_item(id, cx).into());
+            bar = bar.section(actions);
+        } else {
+            bar = bar.section(self.image_flip_bar_items(self.selected_image_ids_for_bento(), cx));
+        }
+        if bento_image_count >= 2 {
+            bar = bar.section([self.bento_grid_item(cx)]);
+        }
+        Some(bar.theme(theme.clone()).density(density))
+    }
+
+    fn rect_from_bounds_item(&self, id: ObjectId, cx: &mut Context<Self>) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.rect_bounds_open_for(id);
+        let padding = self.rect_bounds_padding();
+        ObjectBarItem::popover("rect-from-bounds", "rectangle")
+            .selected(open)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .tooltip("Rectangle from Bounds")
+            .tooltip_description("Create a rectangle sized to this image, with padding")
+            .dismiss_on_outside_click(false)
+            .frame(Frame::medium().row().align_center())
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.toggle_rectangle_from_bounds(id, cx);
+                    });
+                }
+            })
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.cancel_rectangle_from_bounds() {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content(move |theme, density| {
+                Frame::small()
+                    .transparent()
+                    .row()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        Icon::new("box-padding")
+                            .size(px(density.sizes().icon_small))
+                            .color(theme.text.secondary)
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        NumberInput::new("rect-bounds-padding", padding, -2000.0..=2000.0)
+                            .integer()
+                            .compact()
+                            .show_steppers(false)
+                            .show_label(false)
+                            .tooltip("Padding")
+                            .width(NumberInput::compact_digits_width(5, theme, density))
+                            .on_change({
+                                let view = view.clone();
+                                move |value, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.set_rect_bounds_padding(value, cx);
+                                    });
+                                }
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn bento_grid_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.bento.popover_open;
+        let gap_value = self.bento_gap();
+        let active_pattern = self.bento_pattern();
+
+        ObjectBarItem::popover("bento-grid-popover", "layout-grid")
+            .selected(open)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .tooltip("Bento Grid")
+            .tooltip_description("Arrange selected images into a balanced collage")
+            .frame(Frame::medium().row().align_center())
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.bento.popover_open {
+                            this.close_bento_arrange_popover(cx);
+                        } else {
+                            this.open_bento_arrange_popover(cx);
+                        }
+                    });
+                }
+            })
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.close_bento_arrange_popover(cx);
+                    });
+                }
+            })
+            .content(move |theme, density| {
+                let mut pattern_buttons = Frame::small()
+                    .transparent()
+                    .row()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density);
+                for pattern in ALL_BENTO_PATTERNS {
+                    let view = view.clone();
+                    pattern_buttons = pattern_buttons.child(
+                        Button::icon_square(pattern.icon())
+                            .id(format!("bento-pattern-{}", pattern.id()))
+                            .small()
+                            .selected(pattern == active_pattern)
+                            .tooltip(format!("{} — {}", pattern.label(), pattern.description()))
+                            .on_click(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.set_bento_pattern(pattern, cx);
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                }
+
+                let gap_group = Frame::small()
+                    .transparent()
+                    .row()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        Icon::new("spacing-horizontal")
+                            .size(px(density.sizes().icon_small))
+                            .color(theme.text.secondary)
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        NumberInput::new("bento-gap-input", gap_value, 0.0..=512.0)
+                            .integer()
+                            .compact()
+                            .show_steppers(false)
+                            .show_label(false)
+                            .tooltip("Gap")
+                            .width(NumberInput::compact_digits_width(3, theme, density))
+                            .on_change({
+                                let view = view.clone();
+                                move |value, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.set_bento_gap(value, cx);
+                                    });
+                                }
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+
+                Row::new()
+                    .gap_medium()
+                    .align_center(true)
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(pattern_buttons)
+                    .child(
+                        Divider::vertical()
+                            .length(px(density.sizes().chip))
+                            .theme(theme.clone()),
+                    )
+                    .child(gap_group)
+                    .into_any_element()
+            })
+    }
+
+    fn code_bar(
+        &self,
+        code: &CodeBlock,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let languages = vec![
+            DropdownOption::new("rust", "Rust"),
+            DropdownOption::new("js", "JavaScript"),
+            DropdownOption::new("ts", "TypeScript"),
+            DropdownOption::new("python", "Python"),
+            DropdownOption::new("json", "JSON"),
+            DropdownOption::new("plain", "Plain"),
+        ];
+        ObjectBar::empty()
+            .id("canvas-code-bar")
+            .section_with(|g| {
+                g.item(
+                    ObjectBarItem::dropdown(
+                        "code-language",
+                        languages,
+                        Some(SharedString::from(code.language.to_string())),
+                    )
+                    .icon("code")
+                    .width(px(110.0))
+                    .on_select({
+                        let view = view.clone();
+                        move |lang, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_code_block(cx, |code| {
+                                    code.set_language(lang.as_ref());
+                                });
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    ObjectBarItem::icon_button("code-theme", code.theme.toggle_icon())
+                        .tooltip(if matches!(code.theme, DocumentTheme::Dark) {
+                            "Switch to Light theme"
+                        } else {
+                            "Switch to Dark theme"
+                        })
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.edit_active_code_block(cx, CodeBlock::toggle_theme);
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    ObjectBarItem::icon_button("code-copy", "copy")
+                        .tooltip("Copy code")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| this.copy_active_document(cx));
+                            }
+                        }),
+                )
+            })
+            .section([
+                ObjectBarItem::number("code-font-size", code.font_size, 8.0..=72.0)
+                    .integer()
+                    .icon("text-size")
+                    .tooltip("Font size")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_code_block(cx, |code| code.set_font_size(value));
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("code-padding", code.padding, 0.0..=64.0)
+                    .integer()
+                    .icon("box-padding")
+                    .tooltip("Padding")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_code_block(cx, |code| {
+                                    code.padding = value.clamp(0.0, 64.0);
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("code-radius", code.corner_radius, 0.0..=48.0)
+                    .integer()
+                    .icon("border-radius")
+                    .tooltip("Border radius")
+                    .on_change(move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_code_block(cx, |code| {
+                                code.corner_radius = value.clamp(0.0, 48.0);
+                            });
+                        });
+                    }),
+            ])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn markdown_bar(
+        &self,
+        id: ObjectId,
+        md: &Markdown,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let editing_source = !md.preview
+            || self.inline_edit.target == Some(crate::editor::EditTarget::MarkdownBody(id));
+        let format_btn = |btn_id: &'static str,
+                          icon: &'static str,
+                          tooltip: &'static str,
+                          format: MarkdownFormat| {
+            ObjectBarItem::icon_button(btn_id, icon)
+                .tooltip(tooltip)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.apply_markdown_format(format, cx));
+                    }
+                })
+        };
+        let _ = self.active_markdown_selection(id, cx);
+        ObjectBar::empty()
+            .id("canvas-markdown-bar")
+            .section([
+                ObjectBarItem::icon_button(
+                    "md-preview",
+                    if editing_source { "file-text" } else { "code" },
+                )
+                .selected(editing_source)
+                .tooltip(if editing_source {
+                    "Show Markdown preview"
+                } else {
+                    "Edit Markdown source"
+                })
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_markdown(cx, Markdown::toggle_preview);
+                        });
+                    }
+                }),
+                ObjectBarItem::icon_button("md-theme", md.theme.toggle_icon())
+                    .tooltip(if matches!(md.theme, DocumentTheme::Dark) {
+                        "Switch to Light theme"
+                    } else {
+                        "Switch to Dark theme"
+                    })
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_markdown(cx, Markdown::toggle_theme);
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("md-copy", "copy")
+                    .tooltip("Copy Markdown")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| this.copy_active_document(cx));
+                        }
+                    }),
+            ])
+            .section([
+                format_btn("md-heading", "h-2", "Heading", MarkdownFormat::Heading),
+                format_btn("md-bold", "bold", "Bold", MarkdownFormat::Bold),
+                format_btn("md-italic", "italic", "Italic", MarkdownFormat::Italic),
+                format_btn(
+                    "md-strike",
+                    "strikethrough",
+                    "Strikethrough",
+                    MarkdownFormat::Strike,
+                ),
+                format_btn(
+                    "md-bullet",
+                    "list",
+                    "Bullet list",
+                    MarkdownFormat::BulletList,
+                ),
+                format_btn(
+                    "md-number",
+                    "list-numbers",
+                    "Numbered list",
+                    MarkdownFormat::NumberList,
+                ),
+                format_btn("md-quote", "blockquote", "Quote", MarkdownFormat::Quote),
+                format_btn("md-link", "link", "Link", MarkdownFormat::Link),
+            ])
+            .section([
+                ObjectBarItem::number("md-font-size", md.font_size, 8.0..=72.0)
+                    .integer()
+                    .icon("text-size")
+                    .tooltip("Font size")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_markdown(cx, |md| md.set_font_size(value));
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("md-padding", md.padding, 0.0..=64.0)
+                    .integer()
+                    .icon("box-padding")
+                    .tooltip("Padding")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_markdown(cx, |md| {
+                                    md.padding = value.clamp(0.0, 64.0);
+                                });
+                            });
+                        }
+                    }),
+                ObjectBarItem::number("md-radius", md.corner_radius, 0.0..=48.0)
+                    .integer()
+                    .icon("border-radius")
+                    .tooltip("Border radius")
+                    .on_change(move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_markdown(cx, |md| {
+                                md.corner_radius = value.clamp(0.0, 48.0);
+                            });
+                        });
+                    }),
+            ])
+            .theme(theme.clone())
+            .density(density)
+    }
+
+    fn toolbar_color(
+        &self,
+        id: &'static str,
+        tooltip: &'static str,
+        which: TextChrome,
+        color: Rgba,
+        cx: &mut Context<Self>,
+    ) -> ObjectBarColor {
+        let view = cx.entity();
+        ObjectBarItem::color(id, ui_color(color))
+            .outline(matches!(
+                which,
+                TextChrome::Stroke
+                    | TextChrome::PathStroke
+                    | TextChrome::DrawStroke
+                    | TextChrome::DrawToolStroke
+                    | TextChrome::LineStroke
+                    | TextChrome::BookmarkStroke
+                    | TextChrome::ComicStroke
+                    | TextChrome::FrameStroke
+            ))
+            .tooltip(tooltip)
+            .open(self.picker == Some(which))
+            .on_toggle_open({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.picker = if this.picker == Some(which) {
+                            None
+                        } else {
+                            this.stroke_dash_open = None;
+                            this.styles.presets_open = false;
+                            this.styles.preset_context_menu = None;
+                            this.comic.layout_popover_open = false;
+                            Some(which)
+                        };
+                        cx.notify();
+                    });
+                }
+            })
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.picker == Some(which) {
+                            this.picker = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_change(move |color, _, cx| {
+                view.update(cx, |this, cx| match which {
+                    TextChrome::Ink => {
+                        let active_id = this.session.context().selection().active();
+                        let range = active_id.and_then(|id| this.active_text_selection(id, cx));
+                        let rgba = core_rgba(color);
+                        this.edit_active_text(cx, |text| {
+                            if let Some(range) = range.clone() {
+                                text.set_range_color(range, rgba);
+                            } else {
+                                text.set_all_color(rgba);
+                            }
+                        });
+                    }
+                    TextChrome::Fill => {
+                        this.edit_active_text(cx, |text| text.fill = core_rgba(color))
+                    }
+                    TextChrome::Stroke => this.edit_active_text(cx, |text| {
+                        text.stroke = core_rgba(color);
+                        if text.stroke.a > 0.001 && text.stroke_width <= 0.001 {
+                            text.stroke_width = 2.0;
+                        }
+                    }),
+                    TextChrome::PathFill => {
+                        this.edit_path_style(cx, |path| path.fill = Some(core_rgba(color)))
+                    }
+                    TextChrome::PathStroke => this.edit_path_style(cx, |path| {
+                        path.stroke = core_rgba(color);
+                        if path.stroke.a > 0.001 && path.stroke_width <= 0.001 {
+                            path.stroke_width = 2.0;
+                        }
+                    }),
+                    TextChrome::DrawStroke => this.edit_draw_style(cx, |draw| {
+                        let next = core_rgba(color);
+                        draw.set_stroke_color(next);
+                        if next.a > 0.001 && draw.default_width <= 0.001 {
+                            draw.adjust_stroke_width(2.0);
+                        }
+                    }),
+                    TextChrome::DrawToolStroke => this.edit_draw_tool_recent_style(cx, |d| {
+                        d.stroke = core_rgba(color);
+                        if d.stroke.a > 0.001 && d.stroke_width <= 0.001 {
+                            d.stroke_width = 2.0;
+                        }
+                    }),
+                    TextChrome::LineStroke => this.edit_line_style(cx, |line| {
+                        line.stroke = core_rgba(color);
+                        if line.stroke.a > 0.001 && line.stroke_width <= 0.001 {
+                            line.stroke_width = 2.0;
+                        }
+                    }),
+                    TextChrome::BookmarkInk => {
+                        this.edit_active_bookmark(cx, |bm| bm.text_color = core_rgba(color))
+                    }
+                    TextChrome::BookmarkFill => {
+                        this.edit_active_bookmark(cx, |bm| bm.fill = core_rgba(color))
+                    }
+                    TextChrome::BookmarkStroke => {
+                        this.edit_active_bookmark(cx, |bm| bm.stroke = core_rgba(color))
+                    }
+                    TextChrome::ComicFill => this
+                        .edit_selected_comic_grids(false, cx, |grid| grid.fill = core_rgba(color)),
+                    TextChrome::ComicStroke => this.edit_selected_comic_grids(false, cx, |grid| {
+                        grid.stroke = core_rgba(color);
+                        if grid.stroke.a > 0.001 && grid.border_width <= 0.001 {
+                            grid.border_width = 2.0;
+                        }
+                    }),
+                    TextChrome::FrameFill => {
+                        this.edit_active_frame(cx, |frame| frame.fill = core_rgba(color))
+                    }
+                    TextChrome::FrameStroke => this.edit_active_frame(cx, |frame| {
+                        frame.stroke = core_rgba(color);
+                        if frame.stroke.a > 0.001 && frame.stroke_width <= 0.001 {
+                            frame.stroke_width = 2.0;
+                        }
+                    }),
+                });
+            })
+    }
+
+    fn style_presets_item(
+        &self,
+        active_family: StylePresetFamily,
+        cx: &mut Context<Self>,
+    ) -> ObjectBarPopover {
+        let view = cx.entity();
+        let matching_presets: Vec<StylePreset> = self
+            .styles
+            .presets
+            .items
+            .iter()
+            .filter(|preset| preset.payload.family() == active_family)
+            .cloned()
+            .collect();
+        let scroll_handle = self.styles.presets_scroll.clone();
+        let context_menu_open = self.styles.preset_context_menu.is_some();
+
+        ObjectBarItem::popover("style-presets", "palette")
+            .selected(self.styles.presets_open)
+            .tooltip("Style Presets")
+            .tooltip_description("Save the current style, or click a swatch to apply it")
+            .open(self.styles.presets_open)
+            .placement(PopoverPlacement::BottomLeft)
+            .dismiss_on_outside_click(!context_menu_open)
+            .frame(Frame::medium().row().align_center())
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.styles.presets_open = !this.styles.presets_open;
+                        if this.styles.presets_open {
+                            this.picker = None;
+                            this.stroke_dash_open = None;
+                        }
+                        this.styles.preset_context_menu = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.styles.preset_context_menu.is_some() {
+                            return;
+                        }
+                        if this.styles.presets_open {
+                            this.styles.presets_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content(move |theme, density| {
+                let save_btn = div()
+                    .id("style-preset-save")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(STYLE_PRESET_SWATCH_SIZE))
+                    .rounded(px(theme.frame.radius(FrameTier::Small)))
+                    .border_1()
+                    .border_color(to_hsla(theme.border))
+                    .cursor_pointer()
+                    .hover({
+                        let hover_bg = to_hsla(theme.button_hover_bg());
+                        move |s| s.bg(hover_bg)
+                    })
+                    .on_mouse_down(MouseButton::Left, {
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            view.update(cx, |this, cx| {
+                                this.styles.preset_context_menu = None;
+                                this.save_style_preset_from_selected(cx);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(
+                        Icon::new("plus")
+                            .size(px(density.sizes().icon_small))
+                            .color(theme.text.secondary)
+                            .theme(theme.clone()),
+                    );
+
+                let divider = Divider::vertical().length(px(28.0)).theme(theme.clone());
+
+                let body_right: AnyElement = if matching_presets.is_empty() {
+                    div()
+                        .px(px(density.sizes().inset_x_compact))
+                        .child(
+                            UiText::new("No saved styles yet")
+                                .xs()
+                                .secondary()
+                                .nowrap()
+                                .theme(theme.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    let gap = theme.frame.gap(FrameTier::Large);
+                    let swatches: Vec<AnyElement> = matching_presets
+                        .iter()
+                        .map(|preset| style_preset_swatch(preset, theme, &view))
+                        .collect();
+                    div()
+                        .id("style-presets-scroll")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(gap))
+                        .max_w(px(
+                            STYLE_PRESET_VISIBLE_SWATCHES * (STYLE_PRESET_SWATCH_SIZE + gap)
+                        ))
+                        .overflow_x_scroll()
+                        .track_scroll(&scroll_handle)
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .children(swatches)
+                        .into_any_element()
+                };
+
+                div()
+                    .id("style-presets-popover-body")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme.frame.gap(FrameTier::Large)))
+                    .on_mouse_down(MouseButton::Left, {
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if this.styles.preset_context_menu.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .child(save_btn)
+                    .child(divider)
+                    .child(body_right)
+                    .into_any_element()
+            })
+    }
+}
+
+fn style_preset_swatch(
+    preset: &StylePreset,
+    theme: &Theme,
+    view: &gpui::Entity<Editor>,
+) -> AnyElement {
+    let look = preset_swatch_look(&preset.payload);
+    let swatch_radius = px(look.radius.min(STYLE_PRESET_SWATCH_SIZE * 0.5));
+    let hover_pad = px(STYLE_PRESET_SWATCH_HOVER_PADDING);
+    let ring_color = to_hsla(theme.button_hover_bg());
+    let apply_id = preset.id.clone();
+    let delete_id = preset.id.clone();
+
+    div()
+        .id(SharedString::from(format!(
+            "style-preset-cell-{}",
+            preset.id
+        )))
+        .flex_shrink_0()
+        .p(hover_pad)
+        .rounded(swatch_radius + hover_pad)
+        .border_2()
+        .border_color(rgba(0x00000000))
+        .hover(move |s| s.border_color(ring_color))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, {
+            let view = view.clone();
+            move |_, _, cx| {
+                cx.stop_propagation();
+                let id = apply_id.clone();
+                view.update(cx, |this, cx| {
+                    this.styles.preset_context_menu = None;
+                    this.apply_style_preset_to_selected(&id, cx);
+                });
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let view = view.clone();
+            move |event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let id = delete_id.clone();
+                let position = event.position;
+                view.update(cx, |this, cx| {
+                    this.styles.preset_context_menu = Some(StylePresetContextMenu {
+                        preset_id: id,
+                        position,
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            div()
+                .size(px(STYLE_PRESET_SWATCH_SIZE))
+                .rounded(swatch_radius)
+                .bg(to_hsla(ui_color(look.fill)))
+                .border(px(look.border_width))
+                .border_color(to_hsla(ui_color(look.stroke)))
+                .when_some(look.text_color, |d, color| {
+                    d.flex().items_center().justify_center().child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(to_hsla(ui_color(color)))
+                            .child("Aa"),
+                    )
+                }),
+        )
+        .into_any_element()
+}

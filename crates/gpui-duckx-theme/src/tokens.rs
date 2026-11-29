@@ -330,6 +330,8 @@ pub struct Theme {
     pub frame: FrameTokens,
     pub typography: Typography,
     pub motion: Motion,
+    /// Runtime UI scale multiplier (1.0 outside canvas-zoomed widgets). Not serialized.
+    pub ui_scale: f32,
 }
 
 /// A token's value type.
@@ -685,7 +687,7 @@ impl Theme {
             handle: HandleTokens {
                 handle_color: accent,
                 handle_border: c(0xffffff),
-                selection_width: 2.0,
+                selection_width: 1.0,
             },
             node: NodeTokens {
                 wire: accent,
@@ -716,6 +718,7 @@ impl Theme {
             frame: FrameTokens::default(),
             typography: TYPOGRAPHY,
             motion: MOTION,
+            ui_scale: 1.0,
         }
     }
 
@@ -803,7 +806,7 @@ impl Theme {
             handle: HandleTokens {
                 handle_color: accent,
                 handle_border: c(0x14141d),
-                selection_width: 2.0,
+                selection_width: 1.0,
             },
             node: NodeTokens {
                 wire: accent,
@@ -834,7 +837,60 @@ impl Theme {
             frame: FrameTokens::default(),
             typography: TYPOGRAPHY,
             motion: MOTION,
+            ui_scale: 1.0,
         }
+    }
+
+    /// Returns control geometry scaled by [`Self::ui_scale`] for the requested [`Density`].
+    pub fn control_sizes(&self, density: crate::scale::Density) -> crate::scale::ControlSizes {
+        density.sizes().scaled(self.ui_scale)
+    }
+
+    /// Returns a proportionally scaled theme copy (used for canvas-zoomed nodes) while preserving Nested Curves.
+    pub fn scaled(&self, scale: f32) -> Self {
+        let s = if scale.is_finite() {
+            scale.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        if (s - 1.0).abs() <= f32::EPSILON {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.ui_scale *= s;
+        out.typography = Typography {
+            xs: self.typography.xs * s,
+            sm: self.typography.sm * s,
+            md: self.typography.md * s,
+            base: self.typography.base * s,
+            lg: self.typography.lg * s,
+            xl: self.typography.xl * s,
+        };
+        out.frame = FrameTokens {
+            large: crate::frame::FrameSpec {
+                radius: self.frame.large.radius * s,
+                padding: self.frame.large.padding * s,
+            },
+            medium: crate::frame::FrameSpec {
+                radius: self.frame.medium.radius * s,
+                padding: self.frame.medium.padding * s,
+            },
+            small: crate::frame::FrameSpec {
+                radius: self.frame.small.radius * s,
+                padding: self.frame.small.padding * s,
+            },
+            radius_min: self.frame.radius_min * s,
+        };
+        out.slider.thumb_radius = self.slider.thumb_radius * s;
+        out.node.wire_width = self.node.wire_width * s;
+        out.node.socket_stack.width = (self.node.socket_stack.width * s).max(3.0);
+        out.shadow.dock_x = self.shadow.dock_x * s;
+        out.shadow.dock_y = self.shadow.dock_y * s;
+        out.shadow.dock_blur = self.shadow.dock_blur * s;
+        out.shadow.floating_x = self.shadow.floating_x * s;
+        out.shadow.floating_y = self.shadow.floating_y * s;
+        out.shadow.floating_blur = self.shadow.floating_blur * s;
+        out
     }
 
     // ---- Derived values (DESIGN.md §6.6). Components use these, not raw tokens. ----
@@ -1056,7 +1112,7 @@ mod tests {
             zero_blur.panel_surface()
         );
 
-        for t in crate::presets::builtin_presets() {
+        for t in crate::presets::embedded_builtin_presets() {
             let bg = t.panel_surface_with_blur_fallback().over(t.canvas.bg);
             let r = Color::contrast_ratio(t.text.primary, bg);
             assert!(
@@ -1133,5 +1189,34 @@ mod tests {
         assert!(light.set("vector.z", TokenValue::Color(custom)));
         assert_eq!(light.vector.z, custom);
         assert_eq!(light.get("vector.z"), Some(TokenValue::Color(custom)));
+    }
+
+    #[test]
+    fn default_selection_width_is_one_px() {
+        assert_eq!(Theme::duckx_light().handle.selection_width, 1.0);
+        assert_eq!(Theme::duckx_dark().handle.selection_width, 1.0);
+        for t in crate::presets::embedded_builtin_presets() {
+            assert_eq!(
+                t.handle.selection_width, 1.0,
+                "{}: expected handle.selection_width == 1.0",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn theme_scaled_scales_metrics_and_preserves_nested_curves() {
+        let base = Theme::duckx_light();
+        let scaled = base.scaled(1.5);
+        assert!((scaled.ui_scale - 1.5).abs() < 1e-4);
+        assert!((scaled.typography.base - base.typography.base * 1.5).abs() < 1e-4);
+        assert!((scaled.node.socket_stack.width - base.node.socket_stack.width * 1.5).abs() < 1e-4);
+        assert_eq!(
+            scaled
+                .control_sizes(crate::scale::Density::Desktop)
+                .button_sm,
+            base.control_sizes(crate::scale::Density::Desktop).button_sm * 1.5
+        );
+        assert!(scaled.frame.is_valid());
     }
 }

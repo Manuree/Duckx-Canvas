@@ -17,6 +17,8 @@ pub enum EditorMode {
     EditPath,
     DrawInk,
     EditText,
+    EditAscii,
+    EditComicGrid,
 }
 
 /// Tool armed for the next pointer gesture.
@@ -31,7 +33,76 @@ pub enum ToolKind {
     Path,
     Image,
     Text,
+    Code,
+    Markdown,
+    Bookmark,
+    TodoList,
+    ScheduledTasks,
+    CopyFiles,
+    AsciiArtboard,
+    ComicGrid,
+    Frame,
     Draw,
+    Line,
+    Arrow,
+    Node,
+}
+
+impl ToolKind {
+    /// Canonical string identifier matching the desktop/mobile toolbar button IDs.
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Pan => "pan",
+            Self::Rectangle => "rect",
+            Self::Ellipse => "ellipse",
+            Self::Polygon => "polygon",
+            Self::Path => "path",
+            Self::Image => "image",
+            Self::Text => "text",
+            Self::Code => "code",
+            Self::Markdown => "markdown",
+            Self::Bookmark => "bookmark",
+            Self::TodoList => "todo",
+            Self::ScheduledTasks => "scheduled_tasks",
+            Self::CopyFiles => "copy_files",
+            Self::AsciiArtboard => "ascii",
+            Self::ComicGrid => "comic_grid",
+            Self::Frame => "frame",
+            Self::Draw => "draw",
+            Self::Line => "line",
+            Self::Arrow => "arrow",
+            Self::Node => "node",
+        }
+    }
+
+    /// Parses a toolbar button identifier into its [`ToolKind`].
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "select" => Some(Self::Select),
+            "pan" => Some(Self::Pan),
+            "rect" => Some(Self::Rectangle),
+            "ellipse" => Some(Self::Ellipse),
+            "polygon" => Some(Self::Polygon),
+            "path" => Some(Self::Path),
+            "image" => Some(Self::Image),
+            "text" => Some(Self::Text),
+            "code" => Some(Self::Code),
+            "markdown" => Some(Self::Markdown),
+            "bookmark" => Some(Self::Bookmark),
+            "todo" => Some(Self::TodoList),
+            "scheduled_tasks" => Some(Self::ScheduledTasks),
+            "copy_files" => Some(Self::CopyFiles),
+            "ascii" => Some(Self::AsciiArtboard),
+            "comic_grid" => Some(Self::ComicGrid),
+            "frame" => Some(Self::Frame),
+            "draw" => Some(Self::Draw),
+            "line" => Some(Self::Line),
+            "arrow" => Some(Self::Arrow),
+            "node" => Some(Self::Node),
+            _ => None,
+        }
+    }
 }
 
 /// Working state for one editing session.
@@ -89,5 +160,43 @@ impl Context {
 impl Default for Context {
     fn default() -> Self {
         Self::new(Viewport::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolKind;
+
+    #[test]
+    fn tool_kind_id_round_trips_all_variants() {
+        let all = [
+            ToolKind::Select,
+            ToolKind::Pan,
+            ToolKind::Rectangle,
+            ToolKind::Ellipse,
+            ToolKind::Polygon,
+            ToolKind::Path,
+            ToolKind::Image,
+            ToolKind::Text,
+            ToolKind::Code,
+            ToolKind::Markdown,
+            ToolKind::Bookmark,
+            ToolKind::TodoList,
+            ToolKind::ScheduledTasks,
+            ToolKind::CopyFiles,
+            ToolKind::AsciiArtboard,
+            ToolKind::ComicGrid,
+            ToolKind::Frame,
+            ToolKind::Draw,
+            ToolKind::Line,
+            ToolKind::Arrow,
+            ToolKind::Node,
+        ];
+        for tool in all {
+            assert_eq!(ToolKind::from_id(tool.as_id()), Some(tool));
+        }
+        assert_eq!(ToolKind::from_id("frame"), Some(ToolKind::Frame));
+        assert_eq!(ToolKind::from_id("table"), None);
+        assert_eq!(ToolKind::from_id("unknown"), None);
     }
 }

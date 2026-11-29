@@ -9,28 +9,75 @@
 //! (per-object undo/redo), 2.6 (spatial index), 2.7 (socket schema and
 //! connections), 2.8 (`.duckx` package), and 2.9 (legacy v4 import).
 
+pub mod bento;
+pub mod clipboard;
 pub mod context;
 pub mod data;
+pub mod draw_ink;
+pub mod host;
 pub mod id;
 pub mod io;
+mod io_v2;
 pub mod legacy;
 pub mod math;
 pub mod ops;
 pub mod session;
+pub mod style;
 
+pub use bento::{
+    ALL_BENTO_PATTERNS, BentoItem, BentoPattern, BentoPlacement, DEFAULT_BENTO_GAP,
+    bento_transform_for_box, compute_bento_layout, compute_bento_layout_with,
+};
+pub use clipboard::{ClipboardBundle, ClipboardConnection, ClipboardObject};
 pub use context::{Context, EditorMode, Selection, ToolKind, Viewport};
 pub use data::{
-    AssetStore, Connection, Document, DocumentError, Image, Object, PathPoint, Payload, Rgba,
-    SocketDef, SocketDir, SocketKey, SocketType, Text, TextAlign, VectorPath, content_digest,
-    socket_defs, types_compatible,
+    ALL_COMIC_LAYOUT_PRESETS, ALL_TIME_GRANULARITIES, AsciiArtboard, AsciiBoxStyle, AssetStore,
+    BlankBackground, BlankUnit, BlendMode, Bookmark, ChannelMode, CodeBlock, ComicEvalResult,
+    ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly, Connection, CopyFiles, CopyFilesMode,
+    CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentError, DocumentTheme, Draw,
+    expand_frame_members, Frame, frames_fully_containing, is_frame,
+    DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Image, ImageInputSource, Line,
+    LogicOp, Markdown, MarkdownFormat, MathOp, NodeCategory, NodeKind, NodeParams, NodePayload,
+    Object, OutputSettings, PathPoint, Payload, PreviewResolution, ResizeFilter, ResizeFit,
+    ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask, ScheduledTasks, SocketDef,
+    SocketDir, SocketKey, SocketType, Text, TextAlign, TextRunStyle, TextSpan, TimeColumn,
+    TimeColumnGroup, TimeGranularity, TodoList, TodoTask, TodoTaskSeed, VectorPath, VectorXyMode,
+    WireSplice, assign_bar_lanes, clamp_content_offset, clip_poly_halfplane,
+    code_extension_for_language, code_language_from_extension, code_language_from_filename,
+    column_group_label, column_tick_label, compute_columns, content_digest,
+    current_local_timestamp, default_code_filename, default_markdown_filename, default_view_range,
+    draw_filled_rect, draw_line, draw_line_styled, draw_rect, draw_table_template,
+    draw_tree_template, erase, erase_stroke, flood_fill, format_now_indicator_label,
+    group_time_columns, input_accepts, inset_from_seam, inset_from_seam_right, inset_poly,
+    line_to_cut_params, node_socket_defs, pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb,
+    poly_area, poly_centroid, rect_poly, round_convex_poly, row_lane_count, sanitize_code_filename,
+    sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly, snap_timestamp,
+    snap_to_nearest_boundary, socket_defs, stamp_template, stamp_template_styled,
+    timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible,
 };
+pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
 pub use id::{Arena, AssetId, ConnectionId, GenerationalId, LinkId, ObjectId, PayloadId};
-pub use io::{IoError, load_duckx, save_duckx};
+pub use io::{
+    DocumentMeta, DuckxSaveSnapshot, IoError, LegacyReport, LoadedPackage, LoadedView,
+    PackageOrigin, SaveOptions, SavedView, load_duckx, load_duckx_package, load_duckx_path,
+    save_duckx, save_duckx_package, save_duckx_to_path,
+};
 pub use legacy::{LegacyImport, SkipReason, SkippedObject, load_legacy_v4};
 pub use math::{Aabb, Affine2, Transform2D, Vec2};
 pub use ops::{
-    AddObject, CommittedEdit, ConnectSockets, DeleteObjects, DisconnectSockets, DuplicateObjects,
-    HandleKeys, History, ModalKind, NewObject, OneShot, OpReject, OpResult, ReorderSelection,
-    ResizeHandle, SetPath, SetText, StackMove,
+    AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms, AssignComicPanelImages,
+    CommittedEdit, ConnectSockets, DeleteObjectIds, DeleteObjects, DisconnectSockets,
+    DuplicateObjects, HandleKeys, History, LineEndpoint, ModalKind, MoveConnection,
+    MoveConnectionSource, NewObject, OneShot, OpReject, OpResult, PasteObjects, PlaceNodeOnWire,
+    ReorderSelection, ReplaceImageBytes, ResizeHandle, RewireSocket, SelectionGroupFrame,
+    SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid, SetCopyFiles, SetDraw, SetLine,
+    SetMarkdown, SetNode, SetParents, SetPath, SetScheduledTasks, SetText, SetTodoList, StackMove,
 };
 pub use session::Session;
+pub use style::{
+    PresetSwatchLook, RecentArrowStyle, RecentComicGridStyle, RecentDrawLineStyle,
+    RecentShapesStyle, RecentStyles, RecentTextStyle, StyleClipboard, StyleFamily, StylePreset,
+    StylePresetFamily, StylePresetPayload, StylePresets, StyleSignature, apply_preset_to_payload,
+    apply_style_from_payload, capture_preset_from_payload, copy_style_from, objects_sharing_style,
+    preset_family_for_payload, preset_swatch_look, primary_style_fill, style_signature,
+};

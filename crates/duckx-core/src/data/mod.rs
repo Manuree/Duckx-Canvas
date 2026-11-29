@@ -1,19 +1,66 @@
 //! Document data: objects, payloads, assets, and node sockets.
 
+mod ascii_artboard;
 mod asset;
+mod bookmark;
+mod comic_grid;
+mod copy_files;
+mod frame;
 mod document;
+mod document_block;
 mod graph;
+mod node_payload;
 mod nodes;
 mod object;
 mod payload;
+mod scheduled_tasks;
 mod spatial;
 mod state;
+mod todo;
 
+pub use ascii_artboard::{
+    AsciiArtboard, AsciiBoxStyle, draw_filled_rect, draw_line, draw_line_styled, draw_rect,
+    draw_table_template, draw_tree_template, erase, erase_stroke, flood_fill, pen_stamp,
+    pen_stroke, pick, stamp_template, stamp_template_styled,
+};
 pub use asset::{AssetStore, content_digest};
+pub use bookmark::Bookmark;
+pub use comic_grid::{
+    ALL_COMIC_LAYOUT_PRESETS, ComicEvalResult, ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly,
+    EvaluatedComicLeaf, EvaluatedComicSeam, clamp_content_offset, clip_poly_halfplane,
+    inset_from_seam, inset_from_seam_right, inset_poly, line_to_cut_params, point_in_poly,
+    poly_aabb, poly_area, poly_centroid, rect_poly, round_convex_poly, seam_line_for_panel,
+    seam_segment_on_poly, split_poly_by_line,
+};
+pub use copy_files::{CopyFiles, CopyFilesMode, CopyFilesNodeStatus, CopyFilesSummaryStatus};
+pub use frame::{Frame, expand_frame_members, frames_fully_containing, is_frame};
 pub use document::{Document, DocumentError};
+pub use document_block::{
+    CodeBlock, DocumentTheme, Markdown, MarkdownFormat, code_extension_for_language,
+    code_language_from_extension, code_language_from_filename, default_code_filename,
+    default_markdown_filename, sanitize_code_filename, sanitize_markdown_filename,
+};
+pub use graph::{ScalarValue, WireSplice};
+pub use node_payload::{
+    BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, ImageInputSource, LogicOp,
+    MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, OutputSettings, PreviewResolution,
+    ResizeFilter, ResizeFit, VectorXyMode,
+};
 pub use nodes::{
-    Connection, SocketDef, SocketDir, SocketKey, SocketType, socket_defs, types_compatible,
+    Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,
+    socket_defs, types_compatible,
 };
 pub use object::Object;
-pub use payload::{Image, PathPoint, Payload, Rgba, Text, TextAlign, VectorPath};
+pub use payload::{
+    Draw, DrawStroke, Image, Line, PathPoint, Payload, ResizeMode, Rgba, Text, TextAlign,
+    TextRunStyle, TextSpan, VectorPath,
+};
+pub use scheduled_tasks::{
+    ALL_TIME_GRANULARITIES, ScheduledBar, ScheduledTask, ScheduledTasks, TimeColumn,
+    TimeColumnGroup, TimeGranularity, assign_bar_lanes, column_group_label, column_tick_label,
+    compute_columns, current_local_timestamp, default_view_range, format_now_indicator_label,
+    group_time_columns, row_lane_count, snap_timestamp, snap_to_nearest_boundary,
+    timeline_x_to_timestamp, timestamp_to_timeline_x,
+};
 pub(crate) use state::ObjectState;
+pub use todo::{TodoList, TodoTask, TodoTaskSeed};

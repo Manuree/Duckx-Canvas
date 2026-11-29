@@ -7,12 +7,13 @@ use gpui::{
 };
 use gpui_duckx::{
     AssetsPanel, Badge, Button, CanvasHandle, CanvasShape, CanvasStage, Checkbox, Color,
-    ColorPicker, Column, ContextMenu, Density, Divider, DrivenBadge, Dropdown, DropdownOption,
-    Elevation, FindModal, Frame, Icon, Modal, NodeCard, NodeField, NodeSocketOverlay, NumberInput,
-    ObjectBar, ProgressBar, Row, SegmentedControl, SegmentedOption, SelectionMarquee,
-    SelectionOverlay, SettingsModal, Slider, Snackbar, SnackbarKind, SocketDefUi, SocketPicker,
-    SocketTypeUi, SurfaceKind, Switch, Text, TextInput, ThemeEditorEvent, ToggleButton, ToolDock,
-    Tooltip, VectorInput, WindowTitleBar, chrome_layout as layout, to_hsla,
+    ColorPicker, Column, Combobox, ContextMenu, Density, Divider, DrivenBadge, Dropdown,
+    DropdownOption, Elevation, FindModal, Frame, Icon, Modal, NodeCard, NodeField,
+    NodeSocketOverlay, NumberInput, ObjectBar, Popover, PopoverPlacement, ProgressBar, Row,
+    SegmentedControl, SegmentedOption, SelectionMarquee, SelectionOverlay, SettingsModal, Slider,
+    Snackbar, SnackbarKind, SocketDefUi, SocketPicker, SocketTypeUi, Submenu, SubmenuItem,
+    SurfaceKind, Switch, Text, TextInput, ThemeEditorEvent, ToggleButton, ToolDock, Tooltip,
+    VectorInput, WindowTitleBar, chrome_layout as layout, to_hsla,
 };
 
 use crate::state::StoryId;
@@ -706,6 +707,26 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
             .density(density),
         );
 
+    let combobox_preview = Combobox::new(
+        "wg-combobox",
+        vec![
+            DropdownOption::new("invert", "Invert").icon("contrast-2"),
+            DropdownOption::new("levels", "Levels").icon("adjustments"),
+            DropdownOption::new("math", "Math").icon("cpu"),
+        ],
+        app.state.ctrl_combobox.clone(),
+    )
+    .placeholder("Search nodes…")
+    .width(px(210.0))
+    .disabled(dis)
+    .driven(drv)
+    .on_select(bind(cx, |this, val, _, cx| {
+        this.state.ctrl_combobox = Some(val);
+        cx.notify();
+    }))
+    .theme(theme.clone())
+    .density(density);
+
     let color_picker_preview = Row::new()
         .wrap()
         .gap_large()
@@ -726,6 +747,39 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                 }))
                 .on_close(bind0(cx, |this, _, cx| {
                     if this.state.ctrl_trigger_open.as_deref() == Some("wg-cp-swatch") {
+                        this.state.ctrl_trigger_open = None;
+                        cx.notify();
+                    }
+                }))
+                .on_change(bind(cx, |this, c, _, cx| {
+                    this.state.ctrl_color = c;
+                    cx.notify();
+                }))
+                .on_add_color(bind(cx, |this, c, _, cx| {
+                    this.state.ctrl_saved_colors.push(c);
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            ColorPicker::new("wg-cp-swatch-outline", app.state.ctrl_color)
+                .outline(true)
+                .tooltip("Stroke")
+                .open(app.state.ctrl_trigger_open.as_deref() == Some("wg-cp-swatch-outline"))
+                .disabled(dis)
+                .driven(drv)
+                .custom_colors(app.state.ctrl_saved_colors.clone())
+                .on_toggle_open(bind0(cx, |this, _, cx| {
+                    if this.state.ctrl_trigger_open.as_deref() == Some("wg-cp-swatch-outline") {
+                        this.state.ctrl_trigger_open = None;
+                    } else {
+                        this.state.ctrl_trigger_open = Some("wg-cp-swatch-outline".into());
+                    }
+                    cx.notify();
+                }))
+                .on_close(bind0(cx, |this, _, cx| {
+                    if this.state.ctrl_trigger_open.as_deref() == Some("wg-cp-swatch-outline") {
                         this.state.ctrl_trigger_open = None;
                         cx.notify();
                     }
@@ -828,6 +882,93 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                 .theme(theme.clone())
                 .density(density),
         );
+
+    let popover_preview = Popover::new("wg-popover")
+        .trigger(
+            Button::new("Open Popover")
+                .id("wg-pop-btn")
+                .compact()
+                .icon("anchor")
+                .selected(app.state.ctrl_popover_gallery_open)
+                .disabled(dis)
+                .on_click(bind0(cx, |this, _, cx| {
+                    this.state.ctrl_popover_gallery_open = !this.state.ctrl_popover_gallery_open;
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density),
+        )
+        .open(app.state.ctrl_popover_gallery_open && !dis)
+        .placement(PopoverPlacement::BottomCenter)
+        .frame(Frame::medium().row().align_center())
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.ctrl_popover_gallery_open = false;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density)
+        .child(
+            Frame::small()
+                .transparent()
+                .row()
+                .align_center()
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Text::new("Radius")
+                        .xs()
+                        .secondary()
+                        .nowrap()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Badge::new(format!("{:.0}", app.state.ctrl_popover_radius))
+                        .mono()
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+        );
+
+    let submenu_preview = Submenu::new(
+        "wg-submenu",
+        vec![
+            SubmenuItem::action("rect", "Rectangle")
+                .icon("square")
+                .shortcut("R"),
+            SubmenuItem::action("ellipse", "Ellipse")
+                .icon("circle")
+                .shortcut("E"),
+            SubmenuItem::action("polygon", "Polygon")
+                .icon("hexagon")
+                .shortcut("H"),
+        ],
+    )
+    .trigger(
+        Button::toolbar_icon("circle-square")
+            .id("wg-submenu-btn")
+            .frame_tier(gpui_duckx::FrameTier::Medium)
+            .selected(app.state.submenu_gallery_open)
+            .disabled(dis)
+            .on_click(bind0(cx, |this, _, cx| {
+                this.state.submenu_gallery_open = !this.state.submenu_gallery_open;
+                cx.notify();
+            }))
+            .theme(theme.clone())
+            .density(density),
+    )
+    .open(app.state.submenu_gallery_open && !dis)
+    .active_id(Some(app.state.submenu_selected_shape.clone()))
+    .placement(PopoverPlacement::RightTop)
+    .on_select(bind(cx, |this, id, _, cx| {
+        this.state.submenu_selected_shape = id;
+        cx.notify();
+    }))
+    .on_close(bind0(cx, |this, _, cx| {
+        this.state.submenu_gallery_open = false;
+        cx.notify();
+    }))
+    .theme(theme.clone())
+    .density(density);
 
     let tooltip_preview = Row::new()
         .wrap()
@@ -946,7 +1087,10 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
         widget_row(StoryId::VectorInput, app, cx, vector_preview),
         widget_row(StoryId::TextInput, app, cx, text_input_preview),
         widget_row(StoryId::Dropdown, app, cx, dropdown_preview),
+        widget_row(StoryId::Combobox, app, cx, combobox_preview),
         widget_row(StoryId::ColorPicker, app, cx, color_picker_preview),
+        widget_row(StoryId::Popover, app, cx, popover_preview),
+        widget_row(StoryId::Submenu, app, cx, submenu_preview),
         widget_row(StoryId::Tooltip, app, cx, tooltip_preview),
         widget_row(StoryId::Badge, app, cx, badge_preview),
         widget_row(StoryId::Snackbar, app, cx, snackbar_preview),
@@ -1455,21 +1599,111 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
 
 fn canvas_preview(app: &StoryApp) -> impl IntoElement {
     let theme = &app.state.theme;
-    div().w_full().h(px(168.0)).child(
-        CanvasStage::new(vec![CanvasShape {
-            id: "preview".into(),
-            origin: point(px(24.0), px(36.0)),
-            size: size(px(120.0), px(72.0)),
-            rotation_degrees: 0.0,
-            corner_radius: px(theme.frame.radius_min),
-            fill: theme.accent,
-            stroke: Color::TRANSPARENT,
-            stroke_width: px(0.0),
-            stroke_dashed: false,
-            image: None,
-            label: None,
-            outline: None,
-        }])
+    let copy_files_card = gpui_duckx::CanvasCopyFiles {
+        label: "Copy Files 1".into(),
+        from_summary_status: Some(gpui_duckx::CanvasCopyFilesSummaryStatus::New),
+        status_filter: None,
+        status_counts: (2, 1, 0),
+        has_any_selected: true,
+        scanning: false,
+        editing_label: false,
+        zoom: 1.0,
+        scroll_y: 0.0,
+        entries: std::sync::Arc::new(vec![
+            gpui_duckx::CanvasCopyFilesPreviewEntry {
+                path: "src".into(),
+                name: "src".into(),
+                depth: 0,
+                is_dir: true,
+                expanded: true,
+                status: gpui_duckx::CanvasCopyFilesStatus::Modified,
+            },
+            gpui_duckx::CanvasCopyFilesPreviewEntry {
+                path: "src/main.rs".into(),
+                name: "main.rs".into(),
+                depth: 1,
+                is_dir: false,
+                expanded: false,
+                status: gpui_duckx::CanvasCopyFilesStatus::Modified,
+            },
+            gpui_duckx::CanvasCopyFilesPreviewEntry {
+                path: "src/sync.rs".into(),
+                name: "sync.rs".into(),
+                depth: 1,
+                is_dir: false,
+                expanded: false,
+                status: gpui_duckx::CanvasCopyFilesStatus::NewInFrom,
+            },
+        ]),
+        header_height: 36.0,
+        row_height: 22.0,
+        row_gap: 4.0,
+        body_padding: 8.0,
+        filter_row_height: 24.0,
+        filter_row_gap: 6.0,
+        scrollbar_width: 6.0,
+        scrollbar_gap: 4.0,
+        open_button_size: 24.0,
+        label_font_size: 13.0,
+        section_font_size: 11.0,
+        icon_size: 14.0,
+        corner_radius: 10.0,
+    };
+    div().w_full().h(px(200.0)).child(
+        CanvasStage::new(vec![
+            CanvasShape {
+                id: "preview".into(),
+                origin: point(px(24.0), px(48.0)),
+                size: size(px(120.0), px(72.0)),
+                rotation_degrees: 0.0,
+                corner_radius: px(theme.frame.radius_min),
+                fill: theme.accent,
+                stroke: Color::TRANSPARENT,
+                stroke_width: px(0.0),
+                stroke_dashed: false,
+                dash_length: px(0.0),
+                dash_gap: px(0.0),
+                image: None,
+                loading: None,
+                label: None,
+                outline: None,
+                strokes: Vec::new(),
+                line: None,
+                document: None,
+                todo: None,
+                scheduled_tasks: None,
+                copy_files: None,
+                ascii_artboard: None,
+                comic_grid: None,
+                shadow: false,
+            },
+            CanvasShape {
+                id: "copy-files-preview".into(),
+                origin: point(px(176.0), px(16.0)),
+                size: size(px(240.0), px(168.0)),
+                rotation_degrees: 0.0,
+                corner_radius: px(10.0),
+                fill: Color::TRANSPARENT,
+                stroke: Color::TRANSPARENT,
+                stroke_width: px(0.0),
+                stroke_dashed: false,
+                dash_length: px(0.0),
+                dash_gap: px(0.0),
+                image: None,
+                loading: None,
+                label: None,
+                outline: None,
+                strokes: Vec::new(),
+                line: None,
+                document: None,
+                todo: None,
+                scheduled_tasks: None,
+                copy_files: Some(copy_files_card),
+                ascii_artboard: None,
+                comic_grid: None,
+                shadow: false,
+            },
+        ])
         .theme(theme.clone())
         .density(app.state.effective_density()),
     )

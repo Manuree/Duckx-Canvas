@@ -84,17 +84,17 @@ All slices have landed. The 10k pan/hit-test benchmark meets its budget.
 - [x] 2.6.5 Release benchmark: one pan (`pan_by_screen` + `query_viewport`) and one point hit-test on 10k objects each stay under 1 ms (`cargo bench -p duckx-core --bench spatial_10k`)
 
 ### 2.7 Nodes
-- [x] 2.7.1 `SocketKey`, `SocketType`, `SocketDef` per object kind
+- [x] 2.7.1 `SocketKey`, `SocketType`, `SocketDef` per object kind (incl. source-only `Image`: `image`, `width`, `height`, `name`)
 - [x] 2.7.2 `Connection` distinct from visual `Link`
-- [x] 2.7.3 `node.connect` rejects type mismatch and cycles
-- [x] 2.7.4 Incremental evaluator; history stores connect/disconnect only
+- [x] 2.7.3 `node.connect` / `node.rewire` reject type mismatch and cycles
+- [x] 2.7.4 Pull-based Output-sink background evaluation + lightweight synchronous scalar eval; history stores nodes & wires only
 
-Socket query helpers (`get_socket`, `outputs`, `compatible_inputs`) stay unwired until a later UI slice asks for them. The schema table is already on every object kind.
+`get_socket`, `compatible_inputs`, and `upstream_subgraph` drive the `get_socket()` toolbar flow and pull-based worker graph.
 
-### 2.8 New `.duckx` package
-- [x] 2.8.1 Zip package: document JSON + content-addressed asset blobs
-- [x] 2.8.2 Round-trip rectangle + image
-- [x] 2.8.3 Unknown future fields are preserved or explicitly rejected
+### 2.8 New `.duckx` package (v2)
+- [x] 2.8.1 Split-JSON zip package (`manifest.json`, `canvas.json`, `objects.json`, `graph/nodes.json`, `graph/wires.json`, `assets/<sha256>.<ext>`)
+- [x] 2.8.2 Round-trip objects, nodes, wires, and content-addressed assets
+- [x] 2.8.3 Unknown future fields and unexpected zip entries are rejected
 
 ### 2.9 Legacy v4 loader
 Imports images and rectangles. Other kinds, node connections, link relationships, and frames are reported as skipped; full parity moves to Phase 4.
@@ -132,7 +132,7 @@ The work surface lives in `gpui-duckx` (`CanvasWorkspace`, `CanvasStage`). The a
 3. **Image tools** — Crop, Flip, Bento, Quick Look, PIP, OCR, Eyedropper
 4. **Vector** — Path edit mode, Draw/Ink, Boolean *(new)*
 5. **Utilities** — Todo, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files, Table *(new)*
-6. **Node System** — object sockets + hidden-socket connect flow *(redesigned)*, then image/math nodes
+6. **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), Pass 1 nodes (`Output Image`, `Invert`, `Levels`, `Value`, `Math`), `ProcessManager` integration, `.duckx` v2 graph layout *(redesigned Pass 1 complete; additional image/channel nodes next)*
 7. **AI** — local providers, then cloud *(new)*
 
 Each ported kind also joins `load_legacy_v4`, so the legacy sample stops reporting it as skipped.

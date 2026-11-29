@@ -16,7 +16,18 @@ image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ic
 smallvec.workspace = true
 log.workspace = true
 env_logger.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 unicode-segmentation = "1"
+ocrs = "0.12"
+rten = { version = "0.24", features = ["rten_format"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+
+[build-dependencies]
+winresource = "0.1"
 
 [lints]
 workspace = true

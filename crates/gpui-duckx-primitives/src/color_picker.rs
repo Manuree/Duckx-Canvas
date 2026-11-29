@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, App, Background, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle,
-    DragMoveEvent, Edges, ElementId, FocusHandle, IntoElement, MouseButton, ParentElement, Pixels,
-    Render, RenderImage, RenderOnce, SharedString, Styled, Window, anchored, canvas, checkerboard,
-    deferred, div, linear_color_stop, linear_gradient, point, px, quad, relative,
-    transparent_black,
+    Anchor, App, AsyncWindowContext, Background, BorderStyle, Bounds, ClipboardItem, Context,
+    Corners, CursorStyle, DragMoveEvent, Edges, ElementId, FocusHandle, IntoElement, MouseButton,
+    ParentElement, Pixels, Render, RenderImage, RenderOnce, SharedString, Styled, WeakEntity,
+    Window, anchored, canvas, checkerboard, deferred, div, linear_color_stop, linear_gradient,
+    point, px, quad, relative, transparent_black,
 };
 use gpui_duckx_theme::{
     ACCENT_PALETTE, Color, ColorFill, Density, Elevation, FrameTier, LinearGradient,
@@ -21,7 +21,9 @@ use gpui_duckx_theme::{
 use image::{Frame as ImageFrame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
+use crate::activatable_press::{remember_activatable_hitbox, stop_outside_press};
 use crate::button::Button;
+use crate::feedback::Tooltip;
 use crate::icon::Icon;
 use crate::inputs::{SegmentedControl, SegmentedOption, TextInput};
 use crate::layout::{Column, Divider, Row};
@@ -51,6 +53,32 @@ pub type CopyCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type RatioCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
+const SAVED_SWATCH_COLUMNS: usize = 11;
+const PANEL_BORDER_WIDTH: f32 = 1.0;
+const EYEDROPPER_TICK: Duration = Duration::from_millis(16);
+const EYEDROPPER_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Advance of one Caskaydia Mono glyph, in ems. Sizes the hex field for `#rrggbbaa`.
+const MONO_ADVANCE_EM: f32 = 0.62;
+
+fn round_half_toward_zero(value: f32) -> f32 {
+    if value.fract().abs() <= 0.5 {
+        value.trunc()
+    } else {
+        value.trunc() + value.signum()
+    }
+}
+
+fn snap_dp(logical: f32, scale: f32) -> f32 {
+    round_half_toward_zero(logical * scale)
+}
+
+fn snap_stroke_dp(logical: f32, scale: f32) -> f32 {
+    if logical == 0.0 {
+        0.0
+    } else {
+        snap_dp(logical, scale).max(1.0)
+    }
+}
 
 /// `t` at `position`, matching GPUI's two-stop `gradient_color` shader.
 ///
@@ -283,6 +311,9 @@ pub struct FillPreview {
     checkerboard: bool,
     bordered: bool,
     border_color: Option<Color>,
+    outline: bool,
+    outline_width: Option<Pixels>,
+    outline_center_bg: Option<Color>,
     width: Option<Pixels>,
     height: Option<Pixels>,
     fill_size: bool,
@@ -298,6 +329,9 @@ impl FillPreview {
             checkerboard: true,
             bordered: true,
             border_color: None,
+            outline: false,
+            outline_width: None,
+            outline_center_bg: None,
             width: None,
             height: None,
             fill_size: false,
@@ -326,6 +360,25 @@ impl FillPreview {
         self
     }
 
+    /// Renders this swatch as an outline-only border ring with a hollow center.
+    pub fn outline(mut self, outline: bool) -> Self {
+        self.outline = outline;
+        self
+    }
+
+    /// Sets the ring thickness when [`outline`](Self::outline) is `true`.
+    pub fn outline_width(mut self, width: Pixels) -> Self {
+        self.outline_width = Some(width);
+        self
+    }
+
+    /// Sets the hollow center fill color when [`outline`](Self::outline) is `true`
+    /// (defaults to `theme.field.bg`).
+    pub fn outline_center_bg(mut self, color: Color) -> Self {
+        self.outline_center_bg = Some(color);
+        self
+    }
+
     pub fn width(mut self, width: Pixels) -> Self {
         self.width = Some(width);
         self
@@ -350,6 +403,22 @@ impl FillPreview {
         self.density = Some(density);
         self
     }
+
+    fn resolved_outline_width(&self) -> f32 {
+        let side = match (self.width, self.height) {
+            (Some(w), Some(h)) => w.as_f32().min(h.as_f32()),
+            (Some(w), None) => w.as_f32(),
+            (None, Some(h)) => h.as_f32(),
+            (None, None) => 16.0,
+        };
+        let outer_border = if self.bordered { 1.0 } else { 0.0 };
+        let max_ring = ((side - 2.0 * outer_border - 4.0) * 0.5).max(1.0);
+        let raw = self
+            .outline_width
+            .map(|w| w.as_f32())
+            .unwrap_or_else(|| (side * 0.20).round().max(3.0));
+        raw.clamp(1.0, max_ring)
+    }
 }
 
 fn checker_background(theme: &Theme, window: &Window) -> Background {
@@ -361,6 +430,7 @@ fn checker_background(theme: &Theme, window: &Window) -> Background {
 
 impl RenderOnce for FillPreview {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ring_w = self.outline.then(|| self.resolved_outline_width());
         let (theme, _) = resolve_theme(cx, self.theme, self.density);
         let r = self.radius.unwrap_or_else(|| px(theme.frame.radius_min));
         let border_col = self.border_color.unwrap_or(theme.border);
@@ -429,6 +499,26 @@ impl RenderOnce for FillPreview {
         };
 
         root = root.child(fill_layer);
+
+        if let Some(ring_w) = ring_w {
+            let inset = px(ring_w);
+            let inner_r = px((r.as_f32() - ring_w).max(0.0));
+            let center_bg = self.outline_center_bg.unwrap_or(theme.field.bg);
+            let mut cutout = div()
+                .absolute()
+                .top(inset)
+                .right(inset)
+                .bottom(inset)
+                .left(inset)
+                .rounded(inner_r)
+                .bg(to_hsla(center_bg));
+            if self.bordered {
+                cutout = cutout
+                    .border_1()
+                    .border_color(to_hsla(theme.border.opacity(0.75)));
+            }
+            root = root.child(cutout);
+        }
 
         if self.bordered {
             root = root.border_1().border_color(to_hsla(border_col));
@@ -700,6 +790,11 @@ struct ColorPickerPanelState {
     last_solid: Color,
     last_gradient: LinearGradient,
     has_custom_gradient: bool,
+    eyedropper_generation: u64,
+    eyedropper_active: bool,
+    eyedropper_alpha: f32,
+    eyedropper_restore: Color,
+    eyedropper_preview: Option<Color>,
 }
 
 impl ColorPickerPanelState {
@@ -723,6 +818,58 @@ impl ColorPickerPanelState {
             last_solid,
             last_gradient,
             has_custom_gradient,
+            eyedropper_generation: 0,
+            eyedropper_active: false,
+            eyedropper_alpha: initial_color.a,
+            eyedropper_restore: initial_color,
+            eyedropper_preview: None,
+        }
+    }
+
+    fn begin_eyedropper(&mut self, restore: Color, alpha: f32) -> u64 {
+        self.eyedropper_generation = self.eyedropper_generation.wrapping_add(1);
+        self.eyedropper_active = true;
+        self.eyedropper_preview = None;
+        self.eyedropper_alpha = alpha;
+        self.eyedropper_restore = restore;
+        self.eyedropper_generation
+    }
+
+    fn cancel_eyedropper(&mut self) {
+        let restore = self.eyedropper_restore;
+        self.eyedropper_active = false;
+        self.eyedropper_preview = None;
+        self.eyedropper_generation = self.eyedropper_generation.wrapping_add(1);
+        self.sync_color(restore, false, true);
+    }
+
+    /// Live sample. Returns whether the displayed color changed.
+    fn preview_sampled(&mut self, color: Color) -> bool {
+        let hex = color.to_hex();
+        let changed = self.eyedropper_preview.map(|c| c.to_hex()).as_deref() != Some(hex.as_str());
+        self.eyedropper_preview = Some(color);
+        if changed {
+            self.hsv.sync(color);
+            self.draft = hex.clone();
+            self.last_color_hex = hex;
+            self.last_emitted_hex = None;
+            self.invalid = false;
+        }
+        changed
+    }
+
+    fn write_active_color(&mut self, color: Color, fill: &ColorFill) -> ColorFill {
+        match fill {
+            ColorFill::Solid(_) => {
+                self.last_solid = color;
+                ColorFill::Solid(color)
+            }
+            ColorFill::LinearGradient(g) => {
+                let idx = self.selected_stop.min(g.stops.len().saturating_sub(1));
+                let next_g = g.set_stop_color(idx, color);
+                self.last_gradient = next_g.clone();
+                ColorFill::LinearGradient(next_g)
+            }
         }
     }
 
@@ -751,7 +898,9 @@ impl ColorPickerPanelState {
         match fill {
             ColorFill::Solid(c) => {
                 self.last_solid = *c;
-                self.sync_color(*c, is_focused, false);
+                if !self.eyedropper_active {
+                    self.sync_color(*c, is_focused, false);
+                }
             }
             ColorFill::LinearGradient(g) => {
                 self.last_gradient = g.clone();
@@ -760,8 +909,10 @@ impl ColorPickerPanelState {
                 self.selected_stop = self.selected_stop.min(max_idx);
                 let stop_changed = self.selected_stop != self.last_selected_stop;
                 self.last_selected_stop = self.selected_stop;
-                let c = g.stops[self.selected_stop].color;
-                self.sync_color(c, is_focused, stop_changed);
+                if !self.eyedropper_active {
+                    let c = g.stops[self.selected_stop].color;
+                    self.sync_color(c, is_focused, stop_changed);
+                }
             }
         }
     }
@@ -848,7 +999,7 @@ impl SwatchGrid {
 impl RenderOnce for SwatchGrid {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
 
         let mut grid = div()
             .w_full()
@@ -891,14 +1042,17 @@ impl RenderOnce for SwatchGrid {
 
 /// Swatch trigger + floating popover (or inline panel) supporting Solid colors and
 /// multi-stop Linear Gradients (per-stop color + opacity), editable hex input with copy button,
-/// transparency toggle, eyedropper slot, presets, and the 27-color saved palette.
+/// transparency toggle, screen eyedropper, presets, and the 27-color saved palette.
 #[derive(IntoElement)]
 pub struct ColorPicker {
     id: ElementId,
     fill: ColorFill,
     allow_gradient: bool,
     show_hex: bool,
+    outline: bool,
     label: Option<SharedString>,
+    tooltip_title: Option<SharedString>,
+    tooltip_description: Option<SharedString>,
     open: bool,
     inline_panel: bool,
     compact: bool,
@@ -926,7 +1080,10 @@ impl ColorPicker {
             fill: ColorFill::Solid(color),
             allow_gradient: false,
             show_hex: false,
+            outline: false,
             label: None,
+            tooltip_title: None,
+            tooltip_description: None,
             open: false,
             inline_panel: false,
             compact: false,
@@ -955,7 +1112,10 @@ impl ColorPicker {
             fill: fill.into(),
             allow_gradient: true,
             show_hex: false,
+            outline: false,
             label: None,
+            tooltip_title: None,
+            tooltip_description: None,
             open: false,
             inline_panel: false,
             compact: false,
@@ -989,8 +1149,26 @@ impl ColorPicker {
         self
     }
 
+    /// Renders the trigger swatch as an outline-only border ring (e.g. for Stroke pickers).
+    pub fn outline(mut self, outline: bool) -> Self {
+        self.outline = outline;
+        self
+    }
+
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Attaches a floating [`Tooltip`] shown when hovering the trigger (hidden while open).
+    pub fn tooltip(mut self, title: impl Into<SharedString>) -> Self {
+        self.tooltip_title = Some(title.into());
+        self
+    }
+
+    /// Optional secondary description or shortcut badge shown inside the hover [`Tooltip`].
+    pub fn tooltip_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.tooltip_description = Some(description.into());
         self
     }
 
@@ -1075,6 +1253,9 @@ impl ColorPicker {
         self
     }
 
+    /// Notified when a screen-eyedropper session starts.
+    /// The picker still samples the screen and applies the color through
+    /// [`Self::on_change`] / [`Self::on_fill_change`].
     pub fn on_eyedropper(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_eyedropper = Some(Rc::new(cb));
         self
@@ -1095,6 +1276,15 @@ impl ColorPicker {
         self
     }
 
+    /// Preferred width of the panel hex field: `#rrggbbaa` in the compact mono face,
+    /// plus the field's horizontal insets and border. The field may shrink below this.
+    fn hex_field_width(theme: &Theme, density: Density) -> f32 {
+        let sizes = theme.control_sizes(density);
+        let font = theme.typography.size(TextSize::Md);
+        let text = (font * MONO_ADVANCE_EM * 9.0).ceil();
+        text + 2.0 * sizes.inset_x_compact + 2.0
+    }
+
     /// Fixed horizontal slot width for the trigger value readout (`#rrggbbaa` or `Linear 359°`)
     /// so editing color channels or alpha never shifts the trigger width or anchored popover.
     fn readout_slot_width(compact: bool, gradient_capable: bool, theme: &Theme) -> f32 {
@@ -1103,6 +1293,47 @@ impl ColorPicker {
             .size(if compact { TextSize::Sm } else { TextSize::Md });
         let em_units = if gradient_capable { 7.2 } else { 6.2 };
         (font_size * em_units).ceil()
+    }
+
+    /// Outer panel width sized to fit exactly [`SAVED_SWATCH_COLUMNS`] (11) saved color
+    /// swatches per row using the active `Theme` frame paddings/gaps and `Density` swatch size.
+    fn panel_width(theme: &Theme, density: Density) -> f32 {
+        let sizes = theme.control_sizes(density);
+        let cols = SAVED_SWATCH_COLUMNS as f32;
+        let swatch_gap = theme.frame.gap(FrameTier::Medium);
+        let swatches_row = cols * sizes.swatch + (cols - 1.0) * swatch_gap;
+        let palette_inset = 2.0 * theme.frame.padding(FrameTier::Medium);
+        let outer_inset = 2.0 * (theme.frame.padding(FrameTier::Large) + PANEL_BORDER_WIDTH);
+        swatches_row + palette_inset + outer_inset
+    }
+
+    /// Snapped logical panel width accounting for GPUI's per-element device-pixel rounding
+    /// so fractional DPI scales never wrap the 11th swatch onto a new row.
+    fn panel_width_for_scale(theme: &Theme, density: Density, scale_factor: f32) -> f32 {
+        let base = Self::panel_width(theme, density);
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return base;
+        }
+        let sizes = theme.control_sizes(density);
+        let cols = SAVED_SWATCH_COLUMNS as f32;
+        let swatch_gap = theme.frame.gap(FrameTier::Medium);
+        let need_grid_dp = cols * snap_dp(sizes.swatch, scale_factor)
+            + (cols - 1.0) * snap_dp(swatch_gap, scale_factor);
+        let chrome_dp = 2.0
+            * (snap_dp(theme.frame.padding(FrameTier::Large), scale_factor)
+                + snap_stroke_dp(PANEL_BORDER_WIDTH, scale_factor))
+            + 2.0 * snap_dp(theme.frame.padding(FrameTier::Medium), scale_factor);
+        let min_panel_dp = need_grid_dp + chrome_dp;
+        if snap_dp(base, scale_factor) >= min_panel_dp {
+            base
+        } else {
+            let candidate = (min_panel_dp / scale_factor).max(base);
+            if snap_dp(candidate, scale_factor) >= min_panel_dp {
+                candidate
+            } else {
+                (min_panel_dp + 0.5) / scale_factor
+            }
+        }
     }
 
     fn ratio_for_x(x: f32, bounds: Bounds<Pixels>) -> f32 {
@@ -1122,7 +1353,7 @@ impl ColorPicker {
         density: Density,
         window: &Window,
     ) -> impl IntoElement {
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let ratio = ratio.clamp(0.0, 1.0);
         let thumb_size = sizes.slider_thumb;
         // Desktop rows hug the thumb. Touch keeps the 44px hit target.
@@ -1308,7 +1539,7 @@ impl ColorPicker {
         density: Density,
         window: &Window,
     ) -> impl IntoElement {
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let thumb_size = sizes.slider_thumb;
         let thumb_radius = px(theme.slider.thumb_radius.min(thumb_size * 0.5));
         let hit_h = thumb_size.max(sizes.min_hit_target);
@@ -1655,6 +1886,7 @@ impl ColorPicker {
         on_eyedropper: Option<ActionCallback>,
         on_copy: Option<CopyCallback>,
         on_close: Option<ActionCallback>,
+        trigger_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
         floating: bool,
         theme: &Theme,
         density: Density,
@@ -1662,7 +1894,7 @@ impl ColorPicker {
         cx: &mut App,
     ) -> impl IntoElement {
         let small_r = px(theme.frame.radius(FrameTier::Small));
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
 
         let effective_emit: Option<FillCallback> = if disabled {
             None
@@ -1706,6 +1938,8 @@ impl ColorPicker {
             draft,
             is_invalid,
             is_copied,
+            eyedropper_active,
+            eyedropper_preview,
         ) = {
             let st = panel_state.read(cx);
             (
@@ -1722,6 +1956,8 @@ impl ColorPicker {
                 st.draft.clone(),
                 st.invalid,
                 st.is_copied(),
+                st.eyedropper_active,
+                st.eyedropper_preview,
             )
         };
 
@@ -1730,25 +1966,28 @@ impl ColorPicker {
             ColorFill::LinearGradient(g) => g.stops[selected_stop.min(g.stops.len() - 1)].color,
         };
         let a = active_color.a;
+        let display_color = if eyedropper_active {
+            eyedropper_preview.unwrap_or(active_color)
+        } else {
+            active_color
+        };
+        // Keep the real callback for the eyedropper commit, then freeze every other
+        // control so a live sample cannot be overwritten by a slider or a swatch.
+        let sample_emit = effective_emit.clone();
+        let effective_emit = if eyedropper_active {
+            None
+        } else {
+            effective_emit
+        };
+        let can_eyedrop = !disabled && sample_emit.is_some() && crate::screen_sample::supported();
+        let disabled = disabled || eyedropper_active;
 
         // Helper that wraps an updated active `Color` back into `ColorFill` (Solid or selected stop).
-        let emit_active_color = |color_next: Color,
-                                 st: &mut ColorPickerPanelState,
-                                 fill_ref: &ColorFill|
-         -> ColorFill {
-            match fill_ref {
-                ColorFill::Solid(_) => {
-                    st.last_solid = color_next;
-                    ColorFill::Solid(color_next)
-                }
-                ColorFill::LinearGradient(g) => {
-                    let idx = st.selected_stop.min(g.stops.len().saturating_sub(1));
-                    let next_g = g.set_stop_color(idx, color_next);
-                    st.last_gradient = next_g.clone();
-                    ColorFill::LinearGradient(next_g)
-                }
-            }
-        };
+        let emit_active_color =
+            |color_next: Color,
+             st: &mut ColorPickerPanelState,
+             fill_ref: &ColorFill|
+             -> ColorFill { st.write_active_color(color_next, fill_ref) };
 
         // 0. Mode switcher (Solid / Gradient) when `allow_gradient` is true
         let mode_switcher = if allow_gradient {
@@ -1830,6 +2069,7 @@ impl ColorPicker {
             ColorModel::Rgb => 2,
         };
         let mut model_row = Row::new()
+            .fill()
             .gap_small()
             .align_center(true)
             .theme(theme.clone())
@@ -1837,24 +2077,27 @@ impl ColorPicker {
         for (ix, label) in ["HSV", "HSL", "RGB"].into_iter().enumerate() {
             let st_model = panel_state.clone();
             model_row = model_row.child(
-                Button::new(label)
-                    .id(SharedString::from(format!("{id}-model-{ix}")))
-                    .compact()
-                    .ghost()
-                    .selected(ix == model_ix)
-                    .disabled(disabled)
-                    .on_click(move |_, cx| {
-                        st_model.update(cx, |st, cx| {
-                            st.hsv.model = match ix {
-                                0 => ColorModel::Hsv,
-                                1 => ColorModel::Hsl,
-                                _ => ColorModel::Rgb,
-                            };
-                            cx.notify();
-                        });
-                    })
-                    .theme(theme.clone())
-                    .density(density),
+                div().flex_shrink_0().child(
+                    Button::new(label)
+                        .id(SharedString::from(format!("{id}-model-{ix}")))
+                        .compact()
+                        .ghost()
+                        .padding(px(sizes.inset_icon_compact))
+                        .selected(ix == model_ix)
+                        .disabled(disabled)
+                        .on_click(move |_, cx| {
+                            st_model.update(cx, |st, cx| {
+                                st.hsv.model = match ix {
+                                    0 => ColorModel::Hsv,
+                                    1 => ColorModel::Hsl,
+                                    _ => ColorModel::Rgb,
+                                };
+                                cx.notify();
+                            });
+                        })
+                        .theme(theme.clone())
+                        .density(density),
+                ),
             );
         }
 
@@ -2138,7 +2381,6 @@ impl ColorPicker {
         let hex_input = TextInput::new(SharedString::from(format!("{id}-hex-input")), draft)
             .compact()
             .mono(true)
-            .width(px(84.0))
             .placeholder("#rrggbb")
             .select_all_on_focus(true)
             .invalid(is_invalid)
@@ -2264,15 +2506,68 @@ impl ColorPicker {
             .theme(theme.clone())
             .density(density);
 
-        let mut tools = Row::new().gap_small().theme(theme.clone());
-        let mut has_tools = false;
-        if let Some(ref cb) = effective_emit {
-            has_tools = true;
+        let eye_state = panel_state.clone();
+        let eye_emit = sample_emit.clone();
+        let eye_fill = fill.clone();
+        let eye_restore = active_color;
+        let eye_alpha = a;
+        let eye_hook = on_eyedropper;
+        let (eye_tip, eye_desc) = if eyedropper_active {
+            ("Cancel eyedropper", "Esc cancels the sample")
+        } else if !crate::screen_sample::supported() {
+            (
+                "Eyedropper unavailable",
+                "Screen sampling is only available on Windows",
+            )
+        } else {
+            (
+                "Pick from screen",
+                "Enter picks the color under the cursor. Esc cancels.",
+            )
+        };
+        let eye_btn = Button::icon_square("color-picker")
+            .id(SharedString::from(format!("{id}-eye")))
+            .compact()
+            .selected(eyedropper_active)
+            .disabled(!can_eyedrop && !eyedropper_active)
+            .tooltip(eye_tip)
+            .tooltip_description(eye_desc)
+            .on_click(move |w, cx| {
+                let started = eye_state.update(cx, |st, cx| {
+                    if st.eyedropper_active {
+                        st.cancel_eyedropper();
+                        cx.notify();
+                        None
+                    } else {
+                        let generation = st.begin_eyedropper(eye_restore, eye_alpha);
+                        cx.notify();
+                        Some(generation)
+                    }
+                });
+                let Some(generation) = started else {
+                    return;
+                };
+                w.blur();
+                if let Some(ref hook) = eye_hook {
+                    hook(w, cx);
+                }
+                let weak = eye_state.downgrade();
+                let emit = eye_emit.clone();
+                let fill_snapshot = eye_fill.clone();
+                w.spawn(cx, async move |async_cx| {
+                    run_screen_eyedropper(async_cx, weak, generation, emit, fill_snapshot).await;
+                })
+                .detach();
+            })
+            .theme(theme.clone())
+            .density(density);
+
+        let opacity_btn = if let Some(ref cb) = sample_emit {
             let toggle_cb = cb.clone();
             let st_toggle = panel_state.clone();
             let fill_toggle = fill.clone();
             let next_a = if a > 0.0 { 0.0 } else { 1.0 };
-            tools = tools.child(
+            Some(
                 Button::icon_square("opacity")
                     .id(SharedString::from(format!("{id}-alpha-toggle")))
                     .compact()
@@ -2292,27 +2587,18 @@ impl ColorPicker {
                     })
                     .theme(theme.clone())
                     .density(density),
-            );
-        }
-        if let Some(eye) = on_eyedropper {
-            has_tools = true;
-            tools = tools.child(
-                Button::icon_square("color-picker")
-                    .id(SharedString::from(format!("{id}-eye")))
-                    .compact()
-                    .disabled(disabled)
-                    .tooltip("Screen Eyedropper")
-                    .on_click(move |w, cx| eye(w, cx))
-                    .theme(theme.clone())
-                    .density(density),
-            );
-        }
+            )
+        } else {
+            None
+        };
 
         let swatch_side = px(sizes.chip);
+        let hex_w = px(Self::hex_field_width(theme, density));
         model_row = model_row
+            .child(div().flex_1().min_w_0())
             .child(
                 div().flex_shrink_0().child(
-                    FillPreview::new(active_color)
+                    FillPreview::new(display_color)
                         .width(swatch_side)
                         .height(swatch_side)
                         .radius(px(theme.frame.radius_min))
@@ -2322,20 +2608,36 @@ impl ColorPicker {
                         .density(density),
                 ),
             )
-            .child(hex_input)
-            .child(copy_btn);
-        if has_tools {
-            model_row = model_row.child(tools);
+            .child(
+                div()
+                    .w(hex_w)
+                    .min_w_0()
+                    .flex_shrink()
+                    .overflow_hidden()
+                    .child(hex_input),
+            )
+            .child(div().flex_shrink_0().child(copy_btn))
+            .child(div().flex_shrink_0().child(eye_btn));
+        if let Some(opacity_btn) = opacity_btn {
+            model_row = model_row.child(div().flex_shrink_0().child(opacity_btn));
         }
 
-        let channel_rows = Frame::medium()
+        let mut channel_shell = Frame::medium()
             .surface(SurfaceKind::Field)
             .bordered(true)
             .fill_width()
             .theme(theme.clone())
             .density(density)
-            .child(model_row)
-            .child(channel_rows);
+            .child(model_row);
+        if eyedropper_active {
+            channel_shell = channel_shell.child(
+                Text::new("Enter to pick  ·  Esc to cancel")
+                    .xs()
+                    .muted()
+                    .theme(theme.clone()),
+            );
+        }
+        let channel_rows = channel_shell.child(channel_rows);
 
         // 3. Presets & Saved Colors
         let mut all_swatches: Vec<Color> = ACCENT_PALETTE.iter().copied().map(Color::hex).collect();
@@ -2351,7 +2653,7 @@ impl ColorPicker {
         let mut swatch_grid = SwatchGrid::new(
             SharedString::from(format!("{id}-pal")),
             all_swatches,
-            active_color,
+            display_color,
         )
         .theme(theme.clone())
         .density(density);
@@ -2498,7 +2800,11 @@ impl ColorPicker {
                 .elevation(Elevation::Dock)
         };
 
-        let mut body = panel.width(px(304.0)).theme(theme.clone()).density(density);
+        let panel_w = Self::panel_width_for_scale(theme, density, window.scale_factor());
+        let mut body = panel
+            .width(px(panel_w))
+            .theme(theme.clone())
+            .density(density);
         if let Some(switcher) = mode_switcher {
             body = body.child(switcher);
         }
@@ -2513,16 +2819,183 @@ impl ColorPicker {
         div()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when_some(on_close, |d, close| {
-                d.on_mouse_down_out(move |_, w, cx| close(w, cx))
+                // Capture-phase outside press. A left press on another activatable
+                // control closes this picker and is delivered to that control.
+                // A press on empty canvas is consumed so it does not also deselect.
+                // The open swatch itself is excluded so its toggle can close the picker.
+                let st_out = panel_state.clone();
+                let trigger_bounds = trigger_bounds.clone();
+                d.on_mouse_down_out(move |ev, w, cx| {
+                    // Sampling uses Enter / Esc. An outside press must not close
+                    // the popover or fall through to the canvas.
+                    if st_out.read(cx).eyedropper_active {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if ev.button == MouseButton::Left
+                        && trigger_bounds
+                            .as_ref()
+                            .and_then(|cell| cell.get())
+                            .is_some_and(|bounds| bounds.contains(&ev.position))
+                    {
+                        return;
+                    }
+                    stop_outside_press(ev.button, true, w, cx);
+                    close(w, cx);
+                })
             })
             .child(body)
     }
 }
 
+fn eyedropper_alive(st: &ColorPickerPanelState, generation: u64) -> bool {
+    st.eyedropper_active && st.eyedropper_generation == generation
+}
+
+fn cancel_eyedropper_session(
+    cx: &mut App,
+    weak: &WeakEntity<ColorPickerPanelState>,
+    generation: u64,
+) {
+    let _ = weak.update(cx, |st, cx| {
+        if eyedropper_alive(st, generation) {
+            st.cancel_eyedropper();
+            cx.notify();
+        }
+    });
+}
+
+fn preview_eyedropper_sample(
+    cx: &mut App,
+    weak: &WeakEntity<ColorPickerPanelState>,
+    generation: u64,
+    sample: Option<(u8, u8, u8)>,
+) {
+    let Some((r, g, b)) = sample else {
+        return;
+    };
+    let _ = weak.update(cx, |st, cx| {
+        if !eyedropper_alive(st, generation) {
+            return;
+        }
+        let color = Color::rgb8(r, g, b).with_alpha(st.eyedropper_alpha);
+        if st.preview_sampled(color) {
+            cx.notify();
+        }
+    });
+}
+
+async fn run_screen_eyedropper(
+    async_cx: &mut AsyncWindowContext,
+    weak: WeakEntity<ColorPickerPanelState>,
+    generation: u64,
+    emit: Option<FillCallback>,
+    fill: ColorFill,
+) {
+    let started = Instant::now();
+
+    // Ignore a key that was already down when the session started.
+    loop {
+        if started.elapsed() > EYEDROPPER_LIMIT {
+            let _ = async_cx.update(|_, cx| cancel_eyedropper_session(cx, &weak, generation));
+            return;
+        }
+        let sample = crate::screen_sample::sample_under_cursor();
+        let status = async_cx
+            .update(|_, cx| {
+                preview_eyedropper_sample(cx, &weak, generation, sample);
+                weak.update(cx, |st, _| {
+                    if !eyedropper_alive(st, generation) {
+                        EyeArm::Dead
+                    } else if crate::screen_sample::confirm_held()
+                        || crate::screen_sample::cancel_held()
+                    {
+                        EyeArm::Wait
+                    } else {
+                        EyeArm::Ready
+                    }
+                })
+                .unwrap_or(EyeArm::Dead)
+            })
+            .unwrap_or(EyeArm::Dead);
+        match status {
+            EyeArm::Ready => break,
+            EyeArm::Dead => return,
+            EyeArm::Wait => {}
+        }
+        async_cx.background_executor().timer(EYEDROPPER_TICK).await;
+    }
+
+    loop {
+        if started.elapsed() > EYEDROPPER_LIMIT {
+            let _ = async_cx.update(|_, cx| cancel_eyedropper_session(cx, &weak, generation));
+            return;
+        }
+        let sample = crate::screen_sample::sample_under_cursor();
+        let confirm = crate::screen_sample::confirm_held();
+        let cancel = crate::screen_sample::cancel_held();
+        let done = async_cx
+            .update(|window, cx| {
+                if cancel {
+                    cancel_eyedropper_session(cx, &weak, generation);
+                    return true;
+                }
+                if confirm {
+                    let committed = weak
+                        .update(cx, |st, cx| {
+                            if !eyedropper_alive(st, generation) {
+                                return Some(None);
+                            }
+                            let color = match sample {
+                                Some((r, g, b)) => {
+                                    Color::rgb8(r, g, b).with_alpha(st.eyedropper_alpha)
+                                }
+                                None => st.eyedropper_preview?,
+                            };
+                            st.eyedropper_active = false;
+                            st.eyedropper_preview = None;
+                            st.eyedropper_generation = st.eyedropper_generation.wrapping_add(1);
+                            let next = st.write_active_color(color, &fill);
+                            st.sync_color(color, false, true);
+                            cx.notify();
+                            Some(Some(next))
+                        })
+                        .unwrap_or(Some(None));
+                    match committed {
+                        Some(Some(next)) => {
+                            if let Some(ref cb) = emit {
+                                cb(next, window, cx);
+                            }
+                            return true;
+                        }
+                        Some(None) => return true,
+                        // Enter is down, but there is no pixel yet.
+                        None => {}
+                    }
+                } else {
+                    preview_eyedropper_sample(cx, &weak, generation, sample);
+                }
+                weak.update(cx, |st, _| !eyedropper_alive(st, generation))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
+        if done {
+            return;
+        }
+        async_cx.background_executor().timer(EYEDROPPER_TICK).await;
+    }
+}
+
+enum EyeArm {
+    Ready,
+    Wait,
+    Dead,
+}
+
 impl RenderOnce for ColorPicker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let interactive = !self.disabled && !self.driven;
 
@@ -2540,6 +3013,7 @@ impl RenderOnce for ColorPicker {
                 self.on_add_gradient,
                 self.on_eyedropper,
                 self.on_copy,
+                None,
                 None,
                 false,
                 &theme,
@@ -2567,14 +3041,18 @@ impl RenderOnce for ColorPicker {
             .radius(px(theme.frame.radius_min))
             .checkerboard(true)
             .bordered(true)
-            .border_color(if self.open {
+            .border_color(if self.open && !self.outline {
                 theme.accent
             } else {
                 theme.border
             })
+            .outline(self.outline)
+            .outline_center_bg(theme.field.bg)
             .theme(theme.clone())
             .density(density);
 
+        let tooltip_title = self.tooltip_title.filter(|t| !t.is_empty());
+        let tooltip_description = self.tooltip_description.filter(|d| !d.is_empty());
         let swatch_only = !self.show_hex && self.label.is_none() && !self.driven;
         let hover_border = to_hsla(theme.button.border_hover);
         let has_explicit_width = self.width.is_some();
@@ -2609,6 +3087,24 @@ impl RenderOnce for ColorPicker {
                     .hover(move |s| s.border_color(hover_border))
             })
             .child(div().flex_shrink_0().child(swatch_square));
+
+        let trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let track_bounds = trigger_bounds.clone();
+        let register_press = interactive;
+        trigger = trigger.child(
+            canvas(
+                move |bounds, window, cx| {
+                    track_bounds.set(Some(bounds));
+                    if register_press {
+                        remember_activatable_hitbox(bounds, window, cx);
+                    }
+                    bounds
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
 
         if self.show_hex {
             let trigger_label = self.fill.trigger_label();
@@ -2680,6 +3176,22 @@ impl RenderOnce for ColorPicker {
             });
         }
 
+        if !self.open
+            && let Some(tip_title) = tooltip_title
+        {
+            let tip_desc = tooltip_description;
+            let tip_theme = theme.clone();
+            trigger = trigger.tooltip(move |_, cx| {
+                let mut t = Tooltip::new(tip_title.clone())
+                    .theme(tip_theme.clone())
+                    .density(density);
+                if let Some(ref d) = tip_desc {
+                    t = t.description(d.clone());
+                }
+                t.into_view(cx)
+            });
+        }
+
         if self.open && interactive {
             let close_cb = self.on_close.or(self.on_toggle_open);
             let popover = Self::build_panel(
@@ -2696,6 +3208,7 @@ impl RenderOnce for ColorPicker {
                 self.on_eyedropper,
                 self.on_copy,
                 close_cb,
+                Some(trigger_bounds.clone()),
                 true,
                 &theme,
                 density,
@@ -2721,12 +3234,169 @@ impl RenderOnce for ColorPicker {
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, point, px, size};
-    use gpui_duckx_theme::{Color, Theme};
+    use gpui_duckx_theme::{Color, Density, FrameRuleInputs, FrameTier, Theme};
 
     use super::{
-        ColorModel, ColorPicker, HsvSliderState, is_valid_hex_prefix, sanitize_hex_edit,
-        shader_gradient_t,
+        ColorModel, ColorPicker, FillPreview, HsvSliderState, PANEL_BORDER_WIDTH,
+        SAVED_SWATCH_COLUMNS, is_valid_hex_prefix, sanitize_hex_edit, shader_gradient_t, snap_dp,
+        snap_stroke_dp,
     };
+
+    #[test]
+    fn hex_field_width_fits_a_full_hex_inside_the_panel() {
+        let theme = Theme::duckx_light();
+        let desktop = ColorPicker::hex_field_width(&theme, Density::Desktop);
+        let touch = ColorPicker::hex_field_width(&theme, Density::Touch);
+        assert!(
+            (72.0..=120.0).contains(&desktop),
+            "desktop hex field {desktop}"
+        );
+        assert!(touch >= desktop);
+        assert!(desktop < ColorPicker::panel_width(&theme, Density::Desktop));
+        assert!(touch < ColorPicker::panel_width(&theme, Density::Touch));
+    }
+
+    #[test]
+    fn panel_width_fits_exactly_11_saved_swatches() {
+        let base_theme = Theme::duckx_light();
+        let desktop_w = ColorPicker::panel_width(&base_theme, Density::Desktop);
+        let touch_w = ColorPicker::panel_width(&base_theme, Density::Touch);
+        assert_eq!(desktop_w, 308.0);
+        assert_eq!(touch_w, 418.0);
+
+        let mut custom = base_theme.clone();
+        custom.set_frame_rules(FrameRuleInputs {
+            small_radius: 6.0,
+            medium_padding: 6.0,
+            large_padding: 10.0,
+            radius_min: 2.0,
+        });
+        let dm = 6.0 - base_theme.frame.padding(FrameTier::Medium);
+        let dl = 10.0 - base_theme.frame.padding(FrameTier::Large);
+        let expected_delta = (SAVED_SWATCH_COLUMNS as f32 - 1.0) * dm + 2.0 * dm + 2.0 * dl;
+        assert_eq!(
+            ColorPicker::panel_width(&custom, Density::Desktop),
+            desktop_w + expected_delta
+        );
+        assert_eq!(
+            ColorPicker::panel_width(&custom, Density::Touch),
+            touch_w + expected_delta
+        );
+    }
+
+    #[test]
+    fn panel_width_for_scale_fits_11_never_12_across_scales_and_frame_rules() {
+        let scales = [
+            1.0_f32, 1.1, 1.25, 1.3333334, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0,
+        ];
+        let med_pads = [0.0_f32, 2.0, 4.0, 5.0, 6.0, 8.0];
+        let large_pads = [4.0_f32, 8.0, 12.0];
+
+        for density in [Density::Desktop, Density::Touch] {
+            let swatch = density.sizes().swatch;
+            for &mp in &med_pads {
+                for &lp in &large_pads {
+                    let mut theme = Theme::duckx_light();
+                    theme.set_frame_rules(FrameRuleInputs {
+                        small_radius: 6.0,
+                        medium_padding: mp,
+                        large_padding: lp,
+                        radius_min: 2.0,
+                    });
+                    let base = ColorPicker::panel_width(&theme, density);
+                    let gap = theme.frame.gap(FrameTier::Medium);
+
+                    for &s in &scales {
+                        let w = ColorPicker::panel_width_for_scale(&theme, density, s);
+                        let chrome_dp = 2.0
+                            * (snap_dp(lp, s) + snap_stroke_dp(PANEL_BORDER_WIDTH, s))
+                            + 2.0 * snap_dp(mp, s);
+                        let avail_dp = snap_dp(w, s) - chrome_dp;
+                        let need_11_dp = 11.0 * snap_dp(swatch, s) + 10.0 * snap_dp(gap, s);
+                        let need_12_dp = 12.0 * snap_dp(swatch, s) + 11.0 * snap_dp(gap, s);
+
+                        assert!(
+                            avail_dp >= need_11_dp,
+                            "density={density:?} mp={mp} lp={lp} scale={s}: avail_dp={avail_dp} < need_11_dp={need_11_dp}"
+                        );
+                        assert!(
+                            avail_dp < need_12_dp,
+                            "density={density:?} mp={mp} lp={lp} scale={s}: avail_dp={avail_dp} >= need_12_dp={need_12_dp}"
+                        );
+                        if (s - 1.0).abs() < 1e-6
+                            || (s - 2.0).abs() < 1e-6
+                            || (s - 3.0).abs() < 1e-6
+                        {
+                            assert_eq!(w, base, "integer scale={s} should match base width");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_preview_outline_defaults_and_ring_width_scaling() {
+        let solid = FillPreview::new(Color::WHITE);
+        assert!(!solid.outline);
+        assert_eq!(solid.outline_width, None);
+        assert_eq!(solid.outline_center_bg, None);
+
+        let r16 = FillPreview::new(Color::WHITE)
+            .width(px(16.0))
+            .height(px(16.0))
+            .outline(true);
+        assert_eq!(r16.resolved_outline_width(), 3.0);
+
+        let r20 = FillPreview::new(Color::WHITE)
+            .width(px(20.0))
+            .height(px(20.0))
+            .outline(true);
+        assert_eq!(r20.resolved_outline_width(), 4.0);
+
+        let r22 = FillPreview::new(Color::WHITE)
+            .width(px(22.0))
+            .height(px(22.0))
+            .outline(true);
+        assert_eq!(r22.resolved_outline_width(), 4.0);
+
+        let r32 = FillPreview::new(Color::WHITE)
+            .width(px(32.0))
+            .height(px(32.0))
+            .outline(true);
+        assert_eq!(r32.resolved_outline_width(), 6.0);
+
+        // Explicit width clamps to preserve at least a 4px hollow center inside borders
+        let clamped = FillPreview::new(Color::WHITE)
+            .width(px(16.0))
+            .height(px(16.0))
+            .outline(true)
+            .outline_width(px(12.0));
+        assert_eq!(clamped.resolved_outline_width(), 5.0);
+    }
+
+    #[test]
+    fn color_picker_outline_and_tooltip_defaults_and_builders() {
+        let default_solid = ColorPicker::new("a", Color::WHITE);
+        let default_fill = ColorPicker::fill("b", Color::WHITE);
+        assert!(!default_solid.outline);
+        assert!(!default_fill.outline);
+        assert_eq!(default_solid.tooltip_title, None);
+        assert_eq!(default_solid.tooltip_description, None);
+        assert_eq!(default_fill.tooltip_title, None);
+        assert_eq!(default_fill.tooltip_description, None);
+
+        let configured = ColorPicker::fill("c", Color::WHITE)
+            .outline(true)
+            .tooltip("Stroke")
+            .tooltip_description("Border color");
+        assert!(configured.outline);
+        assert_eq!(configured.tooltip_title.as_deref(), Some("Stroke"));
+        assert_eq!(
+            configured.tooltip_description.as_deref(),
+            Some("Border color")
+        );
+    }
 
     #[test]
     fn show_hex_defaults_to_false_and_can_be_toggled() {

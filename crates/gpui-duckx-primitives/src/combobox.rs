@@ -1,0 +1,885 @@
+//! Combobox: an editable search field plus a filtered option list
+//! (`Large -> Medium -> Small`, DESIGN.md §3, §9.1).
+//!
+//! Field mode keeps the [`TextInput`] as the query and anchors the list under it.
+//! [`Combobox::expanded`] draws the field and the list together in one floating island,
+//! which is the canvas "search, place, then pick a socket" panel.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    Anchor, AnyElement, App, Bounds, FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Styled, Window, anchored,
+    canvas, deferred, div, point, px,
+};
+use gpui_duckx_theme::{ControlSizes, Density, FrameTier, Theme, layout};
+
+use crate::activatable_press::{remember_activatable_hitbox, stop_outside_press};
+use crate::dropdown::{
+    DropdownItem, DropdownOption, filter_dropdown_items, first_enabled_index, last_enabled_index,
+    should_open_upward, step_enabled_index,
+};
+use crate::icon::Icon;
+use crate::inputs::TextInput;
+use crate::layout::Divider;
+use crate::panel::Frame;
+use crate::text::Text;
+use crate::theme_ext::{InteractionState, resolve_theme, to_hsla, transparent_hsla};
+
+const DEFAULT_MENU_WIDTH: f32 = 240.0;
+const DEFAULT_MAX_MENU_HEIGHT_DESKTOP: f32 = 260.0;
+const DEFAULT_MAX_MENU_HEIGHT_TOUCH: f32 = 320.0;
+
+pub type ComboboxSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+pub type ComboboxCancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type ComboboxOpenCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+struct ComboboxState {
+    open: bool,
+    query: String,
+    highlighted_idx: Option<usize>,
+    focused_once: bool,
+    focus: FocusHandle,
+    scroll_handle: ScrollHandle,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl ComboboxState {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            highlighted_idx: None,
+            focused_once: false,
+            focus: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            trigger_bounds: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+/// Editable search field with a filtered suggestion list.
+#[derive(IntoElement)]
+pub struct Combobox {
+    id: SharedString,
+    items: Vec<DropdownItem>,
+    selected: Option<SharedString>,
+    placeholder: SharedString,
+    empty_text: SharedString,
+    width: Option<Pixels>,
+    max_menu_height: Option<Pixels>,
+    expanded: bool,
+    autofocus: bool,
+    compact: bool,
+    disabled: bool,
+    driven: bool,
+    invalid: bool,
+    force_state: Option<InteractionState>,
+    on_select: Option<ComboboxSelectCallback>,
+    on_cancel: Option<ComboboxCancelCallback>,
+    on_open_change: Option<ComboboxOpenCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl Combobox {
+    pub fn new(
+        id: impl Into<SharedString>,
+        options: Vec<DropdownOption>,
+        selected: Option<SharedString>,
+    ) -> Self {
+        Self::from_items(
+            id,
+            options.into_iter().map(DropdownItem::Option).collect(),
+            selected,
+        )
+    }
+
+    pub fn from_items(
+        id: impl Into<SharedString>,
+        items: Vec<DropdownItem>,
+        selected: Option<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            items,
+            selected,
+            placeholder: "Search…".into(),
+            empty_text: "No matching options".into(),
+            width: None,
+            max_menu_height: None,
+            expanded: false,
+            autofocus: false,
+            compact: false,
+            disabled: false,
+            driven: false,
+            invalid: false,
+            force_state: None,
+            on_select: None,
+            on_cancel: None,
+            on_open_change: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn empty_text(mut self, empty_text: impl Into<SharedString>) -> Self {
+        self.empty_text = empty_text.into();
+        self
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn max_menu_height(mut self, height: Pixels) -> Self {
+        self.max_menu_height = Some(height);
+        self
+    }
+
+    /// Draws the field and the list in one floating island instead of an anchored popup.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
+        self
+    }
+
+    /// Focuses the search field the first time this combobox is painted.
+    pub fn autofocus(mut self, autofocus: bool) -> Self {
+        self.autofocus = autofocus;
+        self
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn driven(mut self, driven: bool) -> Self {
+        self.driven = driven;
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = invalid;
+        self
+    }
+
+    pub fn force_state(mut self, state: Option<InteractionState>) -> Self {
+        self.force_state = state;
+        self
+    }
+
+    pub fn on_select(mut self, cb: impl Fn(SharedString, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_cancel(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cancel = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_change(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_open_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+struct ListChrome {
+    row_h: f32,
+    max_menu_h: Pixels,
+    small_r: Pixels,
+    med_pad: f32,
+    hover_bg: Hsla,
+    active_bg: Hsla,
+    active_border: Hsla,
+}
+
+fn option_label(items: &[DropdownItem], value: &SharedString) -> Option<SharedString> {
+    items.iter().find_map(|item| match item {
+        DropdownItem::Option(opt) if &opt.value == value => Some(opt.label.clone()),
+        _ => None,
+    })
+}
+
+fn enabled_flags(items: &[DropdownItem]) -> Vec<bool> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            DropdownItem::Option(opt) => Some(!opt.disabled),
+            _ => None,
+        })
+        .collect()
+}
+
+fn selectable_values(items: &[DropdownItem]) -> Vec<SharedString> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            DropdownItem::Option(opt) => Some(opt.value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn choose(
+    state: &gpui::Entity<ComboboxState>,
+    flags: &[bool],
+    values: &[SharedString],
+    expanded: bool,
+    on_select: Option<ComboboxSelectCallback>,
+    on_open: Option<ComboboxOpenCallback>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let idx = state
+        .read(cx)
+        .highlighted_idx
+        .filter(|&ix| flags.get(ix).copied() == Some(true))
+        .or_else(|| first_enabled_index(flags));
+    let Some(value) = idx.and_then(|ix| values.get(ix).cloned()) else {
+        return;
+    };
+    if !expanded {
+        state.update(cx, |s, cx| {
+            s.open = false;
+            s.query.clear();
+            s.highlighted_idx = None;
+            cx.notify();
+        });
+        if let Some(cb) = &on_open {
+            cb(false, window, cx);
+        }
+    }
+    if let Some(cb) = &on_select {
+        cb(value, window, cx);
+    }
+}
+
+fn option_child_indices(items: &[DropdownItem]) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut child = 0usize;
+    for item in items {
+        if matches!(item, DropdownItem::Option(_)) {
+            indices.push(child);
+        }
+        child += 1;
+    }
+    indices
+}
+
+fn navigate(
+    key: &str,
+    flags: &[bool],
+    child_indices: &[usize],
+    state: &gpui::Entity<ComboboxState>,
+    cx: &mut App,
+) -> bool {
+    let current = state.read(cx).highlighted_idx;
+    let next = match key {
+        "down" => step_enabled_index(flags, current, 1),
+        "up" => step_enabled_index(flags, current, -1),
+        "home" => first_enabled_index(flags),
+        "end" => last_enabled_index(flags),
+        _ => return false,
+    };
+    if let Some(ix) = next {
+        state.update(cx, |s, cx| {
+            s.highlighted_idx = Some(ix);
+            if let Some(&child) = child_indices.get(ix) {
+                s.scroll_handle.scroll_to_item(child);
+            }
+            cx.notify();
+        });
+    }
+    true
+}
+
+fn render_list(
+    combo: &Combobox,
+    filtered: &[DropdownItem],
+    flags: &[bool],
+    values: &[SharedString],
+    highlighted: Option<usize>,
+    state: Option<gpui::Entity<ComboboxState>>,
+    scroll: ScrollHandle,
+    chrome: &ListChrome,
+    theme: &Theme,
+    _density: Density,
+    sizes: &ControlSizes,
+) -> AnyElement {
+    let mut list = div()
+        .id(SharedString::from(format!("{}-list", combo.id)))
+        .w_full()
+        .rounded(px(theme.frame.radius(FrameTier::Medium)))
+        .p(px(chrome.med_pad))
+        .flex()
+        .flex_col()
+        .gap(px(theme.frame.gap(FrameTier::Medium)))
+        .max_h(chrome.max_menu_h)
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        // The list scrolls itself, then stops the wheel. A canvas behind this
+        // menu is a sibling hitbox and would zoom on the same event.
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
+
+    if values.is_empty() {
+        list = list.child(
+            div()
+                .w_full()
+                .py(px(sizes.inset_x_compact))
+                .px(px(sizes.inset_x_compact))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Text::new(combo.empty_text.clone())
+                        .sm()
+                        .muted()
+                        .theme(theme.clone()),
+                ),
+        );
+        return list.into_any_element();
+    }
+
+    let mut opt_ix = 0usize;
+    for item in filtered {
+        match item {
+            DropdownItem::Group(title) => {
+                list = list.child(
+                    div().w_full().px(px(sizes.inset_x_compact)).child(
+                        Text::new(title.clone())
+                            .xs()
+                            .semibold()
+                            .muted()
+                            .theme(theme.clone()),
+                    ),
+                );
+            }
+            DropdownItem::Separator => {
+                list = list.child(Divider::horizontal().theme(theme.clone()));
+            }
+            DropdownItem::Option(opt) => {
+                let this_ix = opt_ix;
+                opt_ix += 1;
+                let is_selected = combo.selected.as_ref().is_some_and(|sel| sel == &opt.value);
+                let is_highlighted = highlighted == Some(this_ix);
+                let hover_st = state.clone();
+                let choose_st = state.clone();
+                let choose_flags = flags.to_vec();
+                let choose_values = values.to_vec();
+                let on_select = combo.on_select.clone();
+                let on_open = combo.on_open_change.clone();
+                let expanded = combo.expanded;
+
+                let mut label_col = div().min_w_0().flex().flex_col().child(
+                    Text::new(opt.label.clone())
+                        .md()
+                        .color(if is_selected {
+                            theme.button.active_fg
+                        } else {
+                            theme.text.primary
+                        })
+                        .truncate()
+                        .theme(theme.clone()),
+                );
+                if let Some(desc) = opt.description.clone() {
+                    label_col = label_col
+                        .child(Text::new(desc).xs().muted().truncate().theme(theme.clone()));
+                }
+
+                let mut left = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme.frame.gap(FrameTier::Small)));
+                if let Some(icon) = opt.icon.clone() {
+                    left = left.child(
+                        Icon::new(icon)
+                            .variant(opt.icon_variant)
+                            .size(px(sizes.icon_small))
+                            .color(if is_selected {
+                                theme.accent
+                            } else {
+                                theme.text.secondary
+                            })
+                            .theme(theme.clone()),
+                    );
+                }
+                left = left.child(label_col);
+
+                let row = div()
+                    .id(SharedString::from(format!(
+                        "{}-opt-{}-{}",
+                        combo.id, this_ix, opt.value
+                    )))
+                    .w_full()
+                    .min_h(px(chrome.row_h))
+                    .px(px(sizes.inset_x_compact))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme.frame.gap(FrameTier::Small)))
+                    .rounded(chrome.small_r)
+                    .border_1()
+                    .border_color(if is_selected {
+                        chrome.active_border
+                    } else {
+                        transparent_hsla()
+                    })
+                    .when(is_selected, |d| d.bg(chrome.active_bg))
+                    .when(is_highlighted && !is_selected, |d| d.bg(chrome.hover_bg))
+                    .when(opt.disabled, |d| d.opacity(0.42))
+                    .when(!opt.disabled, |d| {
+                        d.cursor_pointer()
+                            .hover({
+                                let hover_bg = chrome.hover_bg;
+                                move |style| style.bg(hover_bg)
+                            })
+                            .on_mouse_move(move |_, _, cx| {
+                                let Some(st) = &hover_st else {
+                                    return;
+                                };
+                                if st.read(cx).highlighted_idx != Some(this_ix) {
+                                    st.update(cx, |s, cx| {
+                                        s.highlighted_idx = Some(this_ix);
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                let Some(st) = &choose_st else {
+                                    return;
+                                };
+                                st.update(cx, |s, cx| {
+                                    s.highlighted_idx = Some(this_ix);
+                                    cx.notify();
+                                });
+                                choose(
+                                    st,
+                                    &choose_flags,
+                                    &choose_values,
+                                    expanded,
+                                    on_select.clone(),
+                                    on_open.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                    })
+                    .child(left);
+                list = list.child(row);
+            }
+        }
+    }
+    list.into_any_element()
+}
+
+impl RenderOnce for Combobox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme.clone(), self.density);
+        let sizes = theme.control_sizes(density);
+        let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
+        let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
+        let interactive = !is_disabled && !is_driven && self.force_state.is_none();
+
+        let state = interactive.then(|| {
+            window.use_keyed_state(
+                SharedString::from(format!("{}-combobox-state", self.id)),
+                cx,
+                |_, cx| ComboboxState::new(cx),
+            )
+        });
+
+        if self.expanded
+            && self.autofocus
+            && let Some(st) = &state
+        {
+            let mut focus_now = false;
+            st.update(cx, |s, _| {
+                if !s.focused_once {
+                    s.focused_once = true;
+                    focus_now = true;
+                }
+            });
+            if focus_now {
+                let handle = st.read(cx).focus.clone();
+                window.focus(&handle, cx);
+            }
+        }
+
+        let query = state
+            .as_ref()
+            .map(|st| st.read(cx).query.clone())
+            .unwrap_or_default();
+        let is_open = self.expanded || state.as_ref().is_some_and(|st| st.read(cx).open);
+        let selected_label = self
+            .selected
+            .as_ref()
+            .and_then(|value| option_label(&self.items, value));
+        let field_text = if self.expanded || is_open {
+            query.clone()
+        } else {
+            selected_label.clone().unwrap_or_default().to_string()
+        };
+        let placeholder = if (self.expanded || is_open) && query.is_empty() {
+            selected_label.unwrap_or_else(|| self.placeholder.clone())
+        } else {
+            self.placeholder.clone()
+        };
+
+        let filtered = filter_dropdown_items(&self.items, if is_open { &query } else { "" });
+        let flags = enabled_flags(&filtered);
+        let values = selectable_values(&filtered);
+        let child_indices = option_child_indices(&filtered);
+        if let Some(st) = &state
+            && is_open
+        {
+            let current = st.read(cx).highlighted_idx;
+            let valid = current
+                .filter(|&ix| flags.get(ix).copied() == Some(true))
+                .or_else(|| first_enabled_index(&flags));
+            if valid != current {
+                st.update(cx, |s, _| s.highlighted_idx = valid);
+            }
+        }
+        let highlighted = state
+            .as_ref()
+            .and_then(|st| st.read(cx).highlighted_idx)
+            .filter(|&ix| flags.get(ix).copied() == Some(true))
+            .or_else(|| first_enabled_index(&flags));
+
+        let menu_w = self.width.unwrap_or(px(DEFAULT_MENU_WIDTH));
+        let chrome = ListChrome {
+            row_h: if self.compact {
+                sizes.button_md
+            } else {
+                sizes.list_row
+            },
+            max_menu_h: self.max_menu_height.unwrap_or_else(|| {
+                px(match density {
+                    Density::Desktop => DEFAULT_MAX_MENU_HEIGHT_DESKTOP,
+                    Density::Touch => DEFAULT_MAX_MENU_HEIGHT_TOUCH,
+                })
+            }),
+            small_r: px(theme.frame.radius(FrameTier::Small)),
+            med_pad: theme.frame.padding(FrameTier::Medium),
+            hover_bg: to_hsla(theme.button_hover_bg()),
+            active_bg: to_hsla(theme.button_active_bg()),
+            active_border: to_hsla(theme.button.border_active),
+        };
+
+        let search_focus = state.as_ref().map(|st| st.read(cx).focus.clone());
+        let mut field =
+            TextInput::new(SharedString::from(format!("{}-query", self.id)), field_text)
+                .icon("search")
+                .placeholder(placeholder)
+                .clearable(true)
+                .invalid(self.invalid)
+                .disabled(is_disabled)
+                .driven(is_driven)
+                .force_state(self.force_state)
+                .theme(theme.clone())
+                .density(density);
+        if self.compact {
+            field = field.compact();
+        }
+        if let Some(handle) = search_focus.clone() {
+            field = field.focus_handle(handle);
+        }
+        if let Some(st) = state.clone() {
+            let items = self.items.clone();
+            let st_change = st.clone();
+            field = field.on_change(move |next, _, cx| {
+                let next_flags = enabled_flags(&filter_dropdown_items(&items, &next));
+                let next_hl = first_enabled_index(&next_flags);
+                st_change.update(cx, |s, cx| {
+                    s.query = next;
+                    s.open = true;
+                    s.highlighted_idx = next_hl;
+                    s.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                });
+            });
+            let st_submit = st.clone();
+            let values_submit = values.clone();
+            let flags_submit = flags.clone();
+            let on_select = self.on_select.clone();
+            let on_open = self.on_open_change.clone();
+            let expanded = self.expanded;
+            field = field.on_submit(move |_, window, cx| {
+                choose(
+                    &st_submit,
+                    &flags_submit,
+                    &values_submit,
+                    expanded,
+                    on_select.clone(),
+                    on_open.clone(),
+                    window,
+                    cx,
+                );
+            });
+            let st_esc = st.clone();
+            let on_cancel = self.on_cancel.clone();
+            let on_open_esc = self.on_open_change.clone();
+            let expanded_esc = self.expanded;
+            field = field.on_escape(move |window, cx| {
+                if !expanded_esc {
+                    let was_open = st_esc.read(cx).open;
+                    st_esc.update(cx, |s, cx| {
+                        s.open = false;
+                        s.query.clear();
+                        s.highlighted_idx = None;
+                        cx.notify();
+                    });
+                    if was_open && let Some(cb) = &on_open_esc {
+                        cb(false, window, cx);
+                    }
+                }
+                if let Some(cb) = &on_cancel {
+                    cb(window, cx);
+                }
+            });
+        }
+
+        let scroll = state
+            .as_ref()
+            .map(|st| st.read(cx).scroll_handle.clone())
+            .unwrap_or_else(ScrollHandle::new);
+        let list = (is_open && interactive).then(|| {
+            render_list(
+                &self,
+                &filtered,
+                &flags,
+                &values,
+                highlighted,
+                state.clone(),
+                scroll,
+                &chrome,
+                &theme,
+                density,
+                &sizes,
+            )
+        });
+
+        let st_keys = state.clone();
+        let flags_keys = flags.clone();
+        let child_keys = child_indices.clone();
+        let key_nav = move |ev: &KeyDownEvent, _: &mut Window, cx: &mut App| {
+            if let Some(st) = &st_keys {
+                if navigate(ev.keystroke.key.as_str(), &flags_keys, &child_keys, st, cx) {
+                    cx.stop_propagation();
+                }
+            }
+        };
+
+        if self.expanded {
+            let mut panel = Frame::floating()
+                .width(menu_w)
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Frame::medium()
+                        .transparent()
+                        .fill_width()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(field),
+                );
+            if let Some(list) = list {
+                panel = panel
+                    .child(Divider::horizontal().theme(theme.clone()))
+                    .child(list);
+            }
+            return div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_key_down(key_nav)
+                .child(panel)
+                .into_any_element();
+        }
+
+        let bounds_cell = state
+            .as_ref()
+            .map(|st| st.read(cx).trigger_bounds.clone())
+            .unwrap_or_else(|| Rc::new(Cell::new(None)));
+        let track_bounds = bounds_cell.clone();
+        let register_press = interactive;
+        let field_shell = div()
+            .relative()
+            .w(menu_w)
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        track_bounds.set(Some(bounds));
+                        if register_press {
+                            remember_activatable_hitbox(bounds, window, cx);
+                        }
+                        bounds
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(field);
+
+        let mut popover = None;
+        if let Some(list) = list {
+            let bounds_out = bounds_cell.clone();
+            let on_open_out = self.on_open_change.clone();
+            let close_state = state.clone();
+            let search_focus_down = search_focus.clone();
+            let wrapper = div()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(handle) = &search_focus_down {
+                        window.focus(handle, cx);
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(move |ev, window, cx| {
+                    if bounds_out
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&ev.position))
+                    {
+                        return;
+                    }
+                    stop_outside_press(ev.button, true, window, cx);
+                    if let Some(st) = &close_state {
+                        st.update(cx, |s, cx| {
+                            s.open = false;
+                            s.query.clear();
+                            s.highlighted_idx = None;
+                            cx.notify();
+                        });
+                    }
+                    if let Some(cb) = &on_open_out {
+                        cb(false, window, cx);
+                    }
+                })
+                .child(
+                    Frame::floating()
+                        .width(menu_w)
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(list),
+                );
+            let gap = px(theme.frame.medium.padding);
+            let margin = px(layout::CHROME_GAP);
+            let anchor_el = if let Some(tb) = bounds_cell.get() {
+                let est_h = chrome.max_menu_h + px(theme.frame.padding(FrameTier::Large) * 2.0);
+                if should_open_upward(tb, window.viewport_size().height, est_h, margin, gap) {
+                    anchored()
+                        .anchor(Anchor::BottomLeft)
+                        .position(point(tb.left(), tb.top() - gap))
+                } else {
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .position(point(tb.left(), tb.bottom() + gap))
+                }
+            } else {
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .offset(point(px(0.0), px(sizes.input + theme.frame.medium.padding)))
+            };
+            popover = Some(
+                deferred(anchor_el.snap_to_window_with_margin(margin).child(wrapper))
+                    .with_priority(3),
+            );
+        }
+
+        let st_open = state.clone();
+        let on_open = self.on_open_change.clone();
+        let search_focus_click = search_focus.clone();
+        let mut root = div().relative().w(menu_w).child(field_shell);
+        if interactive {
+            root = root
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    let Some(st) = &st_open else {
+                        return;
+                    };
+                    if !st.read(cx).open {
+                        st.update(cx, |s, cx| {
+                            s.open = true;
+                            s.query.clear();
+                            s.highlighted_idx = None;
+                            cx.notify();
+                        });
+                        if let Some(cb) = &on_open {
+                            cb(true, window, cx);
+                        }
+                    }
+                    if let Some(handle) = &search_focus_click {
+                        window.focus(handle, cx);
+                    }
+                })
+                .on_key_down(key_nav);
+        }
+        if let Some(pop) = popover {
+            root = root.child(pop);
+        }
+        root.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::px;
+
+    use super::*;
+
+    #[test]
+    fn combobox_builder_records_expanded_search_panel() {
+        let combo = Combobox::new(
+            "nodes",
+            vec![DropdownOption::new("invert", "Invert").icon("contrast-2")],
+            None,
+        )
+        .placeholder("Search nodes…")
+        .empty_text("No nodes accept this socket")
+        .width(px(280.0))
+        .max_menu_height(px(240.0))
+        .expanded(true)
+        .autofocus(true);
+
+        assert!(combo.expanded);
+        assert!(combo.autofocus);
+        assert_eq!(combo.placeholder.as_ref(), "Search nodes…");
+        assert_eq!(combo.empty_text.as_ref(), "No nodes accept this socket");
+        assert_eq!(combo.width, Some(px(280.0)));
+        assert_eq!(combo.items.len(), 1);
+    }
+}

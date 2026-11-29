@@ -11,11 +11,13 @@ use crate::session::Session;
 /// Writes `path` onto `id` and shifts the local box so its bounds minimum is the origin.
 ///
 /// Translation is adjusted so every point keeps the world position it had under the
-/// previous box center, including when scale is not 1. One call is one undo step.
+/// previous box center, including when scale is not 1. One call is one undo step
+/// unless `coalesce` is set and this session is still amending that object's path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetPath {
     pub id: ObjectId,
     pub path: VectorPath,
+    pub coalesce: bool,
 }
 
 impl OneShot for SetPath {
@@ -54,6 +56,19 @@ impl OneShot for SetPath {
         if after == Payload::Path(before_path.clone()) && after_transform == before_transform {
             return OpResult::Done(());
         }
+        let transform_edit = (after_transform != before_transform).then_some(after_transform);
+        if self.coalesce
+            && session.path_burst == Some(self.id)
+            && session
+                .history
+                .amend_path(self.id, after.clone(), transform_edit)
+        {
+            session.document.replace_payload(self.id, after);
+            if let Some(transform) = transform_edit {
+                session.document.set_transform(self.id, transform);
+            }
+            return OpResult::Done(());
+        }
         if !session.document.replace_payload(self.id, after.clone()) {
             return OpResult::Rejected(crate::ops::OpReject::PollFailed);
         }
@@ -73,6 +88,7 @@ impl OneShot for SetPath {
             });
         }
         session.commit(CommittedEdit::Path, deltas);
+        session.path_burst = self.coalesce.then_some(self.id);
         OpResult::Done(())
     }
 }
@@ -103,7 +119,15 @@ mod tests {
             other => panic!("expected a path, got {other:?}"),
         };
         path.points[0].anchor = Vec2::new(-4.0, 1.0);
-        assert!(session.exec(SetPath { id, path }).is_done());
+        assert!(
+            session
+                .exec(SetPath {
+                    id,
+                    path,
+                    coalesce: false,
+                })
+                .is_done()
+        );
         let transform = session.document().object(id).unwrap().transform();
         assert!((transform.translation.x + 4.0).abs() < 1e-4);
         assert!((transform.translation.y - 0.0).abs() < 1e-4);
@@ -157,7 +181,15 @@ mod tests {
             .transform()
             .map_point(moved, path.size());
         path.points[0].anchor = moved;
-        assert!(session.exec(SetPath { id, path }).is_done());
+        assert!(
+            session
+                .exec(SetPath {
+                    id,
+                    path,
+                    coalesce: false,
+                })
+                .is_done()
+        );
         let object = session.document().object(id).unwrap();
         let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
             panic!("expected a path");
@@ -192,17 +224,123 @@ mod tests {
             OpResult::Done(id) => id,
             OpResult::Rejected(reason) => panic!("add failed: {reason:?}"),
         };
-        let short = VectorPath {
-            points: vec![PathPoint::corner(Vec2::ZERO)],
-            closed: false,
-        };
+        let short = VectorPath::from_parts(vec![PathPoint::corner(Vec2::ZERO)], false);
         assert!(matches!(
-            session.exec(SetPath { id, path: short }),
+            session.exec(SetPath {
+                id,
+                path: short,
+                coalesce: false,
+            }),
             OpResult::Rejected(_)
         ));
         let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
             panic!("expected a path");
         };
         assert_eq!(path.points.len(), 2);
+    }
+
+    #[test]
+    fn coalesced_style_edits_are_one_undo_step() {
+        let mut session = Session::new(Vec2::new(40.0, 40.0));
+        let id = match session.exec(AddObject {
+            name: "line".into(),
+            object: NewObject::Path(
+                VectorPath::try_new(
+                    vec![
+                        PathPoint::corner(Vec2::ZERO),
+                        PathPoint::corner(Vec2::new(8.0, 0.0)),
+                    ],
+                    false,
+                )
+                .unwrap(),
+            ),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("add failed: {reason:?}"),
+        };
+        let before = session.history.len();
+        for width in [1.0, 4.0] {
+            let Payload::Path(mut path) = session.document().object_payload(id).unwrap() else {
+                panic!("expected a path");
+            };
+            path.stroke_width = width;
+            assert!(
+                session
+                    .exec(SetPath {
+                        id,
+                        path,
+                        coalesce: true,
+                    })
+                    .is_done()
+            );
+        }
+        assert_eq!(session.history.len(), before + 1);
+        assert!(session.undo());
+        let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(path.stroke_width, 0.0);
+    }
+
+    #[test]
+    fn coalesced_corner_radius_edits_keep_transform_and_undo_redo() {
+        let mut session = Session::new(Vec2::new(100.0, 100.0));
+        let initial_transform = Transform2D {
+            translation: Vec2::new(12.0, 18.0),
+            rotation: 0.25,
+            scale: Vec2::new(2.0, 1.5),
+        };
+        let id = match session.exec(AddObject {
+            name: "rect".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 20.0, 0.0)),
+            transform: initial_transform,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("add failed: {reason:?}"),
+        };
+        let before_len = session.history().len();
+        for radius in [6.0, 12.0] {
+            let Payload::Path(mut path) = session.document().object_payload(id).unwrap() else {
+                panic!("expected a path");
+            };
+            path.corner_radius = radius;
+            assert!(
+                session
+                    .exec(SetPath {
+                        id,
+                        path,
+                        coalesce: true,
+                    })
+                    .is_done()
+            );
+        }
+        assert_eq!(session.history().len(), before_len + 1);
+        assert_eq!(
+            session.document().object(id).unwrap().transform(),
+            initial_transform
+        );
+        let Payload::Path(edited) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((edited.corner_radius - 12.0).abs() < 1e-4);
+
+        assert!(session.undo());
+        assert_eq!(
+            session.document().object(id).unwrap().transform(),
+            initial_transform
+        );
+        let Payload::Path(undone) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(undone.corner_radius, 0.0);
+
+        assert!(session.redo());
+        let Payload::Path(redone) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((redone.corner_radius - 12.0).abs() < 1e-4);
     }
 }

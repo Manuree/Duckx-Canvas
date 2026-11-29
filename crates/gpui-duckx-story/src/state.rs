@@ -4,10 +4,10 @@
 
 use gpui::{App, FocusHandle, Pixels, Point, SharedString, point, px, size};
 use gpui_duckx::{
-    AssetsTab, Color, ColorFill, Density, GradientStop, LinearGradient, ModalGeometry,
-    ObjectBarProps, SelectionHandle, SettingsModalProps, SocketDirectionUi, SocketTypeUi, Theme,
-    ThemeCatalog, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry,
-    ThemeListItem,
+    AssetsTab, Color, ColorFill, Density, FrameTier, GradientStop, LinearGradient, ModalGeometry,
+    NodeConnectFlow, NodeWireCut, ObjectBarPlacement, ObjectBarProps, PopoverPlacement,
+    SelectionHandle, SettingsModalProps, SocketDirectionUi, SocketTypeUi, Theme, ThemeCatalog,
+    ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry, ThemeListItem,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +52,10 @@ pub enum StoryId {
     VectorInput,
     TextInput,
     Dropdown,
+    Combobox,
     ColorPicker,
+    Popover,
+    Submenu,
     Tooltip,
     Badge,
     Snackbar,
@@ -73,7 +76,7 @@ pub enum StoryId {
 }
 
 impl StoryId {
-    pub const ALL: [StoryId; 32] = [
+    pub const ALL: [StoryId; 35] = [
         StoryId::WidgetGallery,
         // Primitives
         StoryId::Frame,
@@ -90,7 +93,10 @@ impl StoryId {
         StoryId::VectorInput,
         StoryId::TextInput,
         StoryId::Dropdown,
+        StoryId::Combobox,
         StoryId::ColorPicker,
+        StoryId::Popover,
+        StoryId::Submenu,
         StoryId::Tooltip,
         StoryId::Badge,
         StoryId::Snackbar,
@@ -127,7 +133,10 @@ impl StoryId {
             | StoryId::VectorInput
             | StoryId::TextInput
             | StoryId::Dropdown
+            | StoryId::Combobox
             | StoryId::ColorPicker
+            | StoryId::Popover
+            | StoryId::Submenu
             | StoryId::Tooltip
             | StoryId::Badge
             | StoryId::Snackbar
@@ -164,7 +173,10 @@ impl StoryId {
             StoryId::VectorInput => "VectorInput",
             StoryId::TextInput => "TextInput",
             StoryId::Dropdown => "Dropdown",
+            StoryId::Combobox => "Combobox",
             StoryId::ColorPicker => "ColorPicker",
+            StoryId::Popover => "Popover",
+            StoryId::Submenu => "Submenu",
             StoryId::Tooltip => "Tooltip",
             StoryId::Badge => "Badge",
             StoryId::Snackbar => "Snackbar",
@@ -209,7 +221,10 @@ impl StoryId {
             | StoryId::VectorInput
             | StoryId::TextInput => "crates/gpui-duckx-primitives/src/inputs.rs",
             StoryId::Dropdown => "crates/gpui-duckx-primitives/src/dropdown.rs",
+            StoryId::Combobox => "crates/gpui-duckx-primitives/src/combobox.rs",
             StoryId::ColorPicker => "crates/gpui-duckx-primitives/src/color_picker.rs",
+            StoryId::Popover => "crates/gpui-duckx-primitives/src/popover.rs",
+            StoryId::Submenu => "crates/gpui-duckx-primitives/src/submenu.rs",
             StoryId::Tooltip
             | StoryId::Badge
             | StoryId::Snackbar
@@ -246,7 +261,10 @@ impl StoryId {
             | StoryId::VectorInput
             | StoryId::TextInput => "inputs.rs",
             StoryId::Dropdown => "dropdown.rs",
+            StoryId::Combobox => "combobox.rs",
             StoryId::ColorPicker => "color_picker.rs",
+            StoryId::Popover => "popover.rs",
+            StoryId::Submenu => "submenu.rs",
             StoryId::Tooltip
             | StoryId::Badge
             | StoryId::Snackbar
@@ -281,7 +299,10 @@ impl StoryId {
             StoryId::VectorInput => "dimensions",
             StoryId::TextInput => "cursor-text",
             StoryId::Dropdown => "selector",
+            StoryId::Combobox => "search",
             StoryId::ColorPicker => "palette",
+            StoryId::Popover => "anchor",
+            StoryId::Submenu => "circle-square",
             StoryId::Tooltip => "message",
             StoryId::Badge => "tag",
             StoryId::Snackbar => "bell",
@@ -344,8 +365,17 @@ impl StoryId {
             StoryId::Dropdown => {
                 "Field trigger + floating anchored popover (Large → Medium → Small) with search, groups, icons & keyboard nav"
             }
+            StoryId::Combobox => {
+                "Editable search field plus filtered list: anchored field mode, or one expanded floating island"
+            }
             StoryId::ColorPicker => {
                 "Solid & multi-stop LinearGradient fills (per-stop color + opacity), hex input, presets & 27-color palette"
+            }
+            StoryId::Popover => {
+                "Anchored floating Popover with configurable Frame, 12 placements (TopLeft/BottomLeft/TopCenter/BottomCenter…), auto-flip & arbitrary content"
+            }
+            StoryId::Submenu => {
+                "Anchored flyout Submenu built on Popover with selectable actions, icons, shortcuts, sections, scrollable list & empty state"
             }
             StoryId::Tooltip => {
                 "Floating tooltip card (Medium Frame default) with title and optional keyboard shortcut badge"
@@ -369,7 +399,7 @@ impl StoryId {
                 "Left vertical floating tool dock (header, scrollable groups, footer)"
             }
             StoryId::ObjectBar => {
-                "Context-aware floating property bar for active canvas object & driven badges"
+                "Context-aware floating property bar with ObjectBarItem / ObjectBarGroup typed builders & driven badges"
             }
             StoryId::ContextMenu => {
                 "180px floating right-click menu with sections, shortcuts & flyout submenus"
@@ -414,7 +444,7 @@ impl StoryId {
                 "Icon::new(\"name\").outline() | .filled().size(px) | .fill() | .fill_height() | .fill_width().color(Color)"
             }
             StoryId::Button => {
-                "Button::new(l) | ::icon_square(ic) | ::toolbar_icon(ic) | ::list_row(l, t) | ::tab_strip(l) | .large() | .medium() | .small() | .padding(px)"
+                "Button::new(l) | ::icon_square(ic) | ::toolbar_icon(ic) | ::list_row(l, t) | ::tab_strip(l) | .large() | .medium() | .small() | .frame_tier(FrameTier) | .padding(px)"
             }
             StoryId::ToggleButton => {
                 "ToggleButton::new(id, label, selected).icon(ic).disabled(b).on_toggle(cb)"
@@ -443,8 +473,17 @@ impl StoryId {
             StoryId::Dropdown => {
                 "Dropdown::new(id, options, selected).searchable(b).clearable(b).compact().on_select(cb)"
             }
+            StoryId::Combobox => {
+                "Combobox::new(id, options, selected).placeholder(p).expanded(b).autofocus(b).on_select(cb)"
+            }
             StoryId::ColorPicker => {
                 "ColorPicker::new(id, color) | ColorPicker::fill(id, ColorFill).show_hex(b).inline_panel(b).on_fill_change(cb)"
+            }
+            StoryId::Popover => {
+                "Popover::new(id).trigger(el).placement(PopoverPlacement).frame(Frame).open(b).child(content)"
+            }
+            StoryId::Submenu => {
+                "Submenu::new(id, items).trigger(el).open(b).active_id(id).placement(RightTop).on_select(cb)"
             }
             StoryId::Tooltip => {
                 "Tooltip::new(title).description(shortcut).placement(Right | Bottom).frame_tier(FrameTier)"
@@ -462,16 +501,16 @@ impl StoryId {
             }
             StoryId::ToolDock => "ToolDock::standard(active_tool).max_height(h).on_select(cb)",
             StoryId::ObjectBar => {
-                "ObjectBar::new(props) | ObjectBar::empty().group(el).trailing(el).max_width(px)"
+                "ObjectBar::new(props) | ObjectBar::empty().section([ObjectBarItem::...]).section_with(|g| ...).trailing_item(...)"
             }
             StoryId::ContextMenu => {
-                "ContextMenu::sample_object_menu().open_submenu(s).on_select(cb)"
+                "ContextMenu::sample_object_menu().frame_tier(FrameTier).open_submenu(s).on_select(cb)"
             }
             StoryId::Selection => {
                 "SelectionOverlay::new(w, h) | ::from_corners(c) | ::line(a, b) | CanvasHandle::square() | ::circle() | ::anchor(b)"
             }
             StoryId::CanvasWorkspace => {
-                "CanvasWorkspace::new(title).zoom(1.0).on_zoom_reset(cb).can_undo(b).on_undo(cb).on_open(cb).on_save(cb).focus(h)"
+                "CanvasWorkspace::new(title).zoom(1.0).on_zoom_reset(cb).can_undo(b).on_undo(cb).on_new(cb).on_open(cb).on_save(cb).focus(h) | NewDocumentModal"
             }
             StoryId::Nodes => {
                 "NodeCard::new(id, title).child(NodeField::button/int/float/string/bool/dropdown/color/vec2/... ) | SocketPicker | WirePreview"
@@ -552,37 +591,6 @@ pub struct NodeDemoWire {
     pub ty: SocketTypeUi,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum NodeConnectFlow {
-    #[default]
-    Idle,
-    PickingOutput {
-        source_obj: usize,
-    },
-    CarryingWire {
-        source_obj: usize,
-        out_key: SharedString,
-        out_label: SharedString,
-        ty: SocketTypeUi,
-        from: Point<Pixels>,
-        cursor: Point<Pixels>,
-    },
-    PickingInput {
-        source_obj: usize,
-        out_key: SharedString,
-        out_label: SharedString,
-        ty: SocketTypeUi,
-        from: Point<Pixels>,
-        target_obj: usize,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct NodeWireCut {
-    pub start: Point<Pixels>,
-    pub current: Point<Pixels>,
-}
-
 #[derive(Clone, Debug)]
 pub struct NodeObjDrag {
     pub obj_idx: usize,
@@ -654,6 +662,7 @@ pub struct StoryState {
     pub ctrl_dropdown_font: Option<SharedString>,
     pub ctrl_dropdown_zoom: Option<SharedString>,
     pub ctrl_dropdown_controlled_open: bool,
+    pub ctrl_combobox: Option<SharedString>,
     pub ctrl_color: Color,
     pub ctrl_picker_open: bool,
     pub ctrl_saved_colors: Vec<Color>,
@@ -661,6 +670,20 @@ pub struct StoryState {
     pub ctrl_fill_picker_open: bool,
     pub ctrl_trigger_open: Option<SharedString>,
     pub ctrl_saved_gradients: Vec<LinearGradient>,
+    pub ctrl_popover_open: bool,
+    pub ctrl_popover_placement: PopoverPlacement,
+    pub ctrl_popover_tier: FrameTier,
+    pub ctrl_popover_radius: f32,
+    pub ctrl_popover_toolbar_open: bool,
+    pub ctrl_popover_gallery_open: bool,
+    pub ctrl_popover_custom_open: Option<SharedString>,
+    pub submenu_shapes_open: bool,
+    pub submenu_bookmarks_open: bool,
+    pub submenu_empty_open: bool,
+    pub submenu_variants_open: bool,
+    pub submenu_gallery_open: bool,
+    pub submenu_selected_shape: SharedString,
+    pub submenu_last_action: SharedString,
     pub ctrl_progress: f32,
     pub ctrl_snackbar_visible: bool,
     pub modal_demo_count: u32,
@@ -685,7 +708,17 @@ pub struct StoryState {
     pub canvas_marks: Vec<(SharedString, f32, f32)>,
     pub canvas_redo: Vec<(SharedString, f32, f32)>,
     pub canvas_selected: Option<SharedString>,
+    pub canvas_new_modal_open: bool,
+    pub canvas_open_modal_open: bool,
+    pub canvas_topbar_recent: bool,
     pub island_object_bar: ObjectBarProps,
+    pub objbar_follow_pos: [f32; 2],
+    pub objbar_follow_placement: ObjectBarPlacement,
+    pub objbar_dash_open: bool,
+    pub objbar_stroke_dashed: bool,
+    pub objbar_dash_length: f32,
+    pub objbar_dash_gap: f32,
+    pub canvas_bar_mode: usize,
     pub island_open_submenu: Option<SharedString>,
     pub island_last_action: SharedString,
     pub island_source_socket: SharedString,
@@ -693,7 +726,7 @@ pub struct StoryState {
     pub island_wire_dashed: bool,
     pub island_fill_driven: bool,
     pub node_demo_wires: Vec<NodeDemoWire>,
-    pub node_demo_flow: NodeConnectFlow,
+    pub node_demo_flow: NodeConnectFlow<usize>,
     pub node_demo_selected_obj: usize,
     pub node_demo_cut: Option<NodeWireCut>,
     pub node_demo_hovered_wire: Option<usize>,
@@ -855,6 +888,7 @@ impl StoryState {
             ctrl_dropdown_font: Some("Google Sans".into()),
             ctrl_dropdown_zoom: Some("100".into()),
             ctrl_dropdown_controlled_open: false,
+            ctrl_combobox: Some("invert".into()),
             ctrl_color,
             ctrl_picker_open: false,
             ctrl_saved_colors: Vec::new(),
@@ -862,6 +896,20 @@ impl StoryState {
             ctrl_fill_picker_open: false,
             ctrl_trigger_open: None,
             ctrl_saved_gradients: Vec::new(),
+            ctrl_popover_open: false,
+            ctrl_popover_placement: PopoverPlacement::BottomCenter,
+            ctrl_popover_tier: FrameTier::Medium,
+            ctrl_popover_radius: 68.0,
+            ctrl_popover_toolbar_open: false,
+            ctrl_popover_gallery_open: false,
+            ctrl_popover_custom_open: None,
+            submenu_shapes_open: false,
+            submenu_bookmarks_open: false,
+            submenu_empty_open: false,
+            submenu_variants_open: false,
+            submenu_gallery_open: false,
+            submenu_selected_shape: "rect".into(),
+            submenu_last_action: "Ready".into(),
             ctrl_progress: 0.72,
             ctrl_snackbar_visible: true,
             modal_demo_count: 0,
@@ -885,7 +933,17 @@ impl StoryState {
             canvas_marks: vec![("seed".into(), 180.0, 120.0)],
             canvas_redo: Vec::new(),
             canvas_selected: Some("seed".into()),
+            canvas_new_modal_open: false,
+            canvas_open_modal_open: false,
+            canvas_topbar_recent: true,
             island_object_bar: ObjectBarProps::default(),
+            objbar_follow_pos: [120.0, 120.0],
+            objbar_follow_placement: ObjectBarPlacement::BottomLeft,
+            objbar_dash_open: false,
+            objbar_stroke_dashed: false,
+            objbar_dash_length: 6.0,
+            objbar_dash_gap: 4.0,
+            canvas_bar_mode: 0,
             island_open_submenu: None,
             island_last_action: "Ready".into(),
             island_source_socket: "color".into(),

@@ -3,7 +3,7 @@
 
 use gpui::{AnyElement, Context, ParentElement, SharedString, Styled, div, px};
 use gpui_duckx::{
-    Badge, Button, ButtonLayout, ButtonSize, ButtonVariant, Column, Frame, IconVariant,
+    Badge, Button, ButtonLayout, ButtonSize, ButtonVariant, Column, Frame, FrameTier, IconVariant,
     InteractionState, Row, SurfaceKind, Text,
 };
 
@@ -197,6 +197,17 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                 .disabled(dis)
                 .driven(drv)
                 .tooltip("Toolbar padding(4px)")
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            Button::toolbar_icon("pointer")
+                .id("var-tb-medium-radius")
+                .frame_tier(FrameTier::Medium)
+                .selected(true)
+                .disabled(dis)
+                .driven(drv)
+                .tooltip("Toolbar .frame_tier(Medium)")
                 .theme(theme.clone())
                 .density(density),
         );

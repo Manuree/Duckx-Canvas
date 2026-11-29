@@ -1,4 +1,4 @@
-//! Floating ContextMenu (`180px` wide Large Frame, DESIGN.md §2, §9.2)
+//! Floating ContextMenu (`180px` wide Medium Frame by default, DESIGN.md §2, §9.2)
 //! with interactive flyout submenus.
 
 use std::cell::Cell;
@@ -9,8 +9,11 @@ use gpui::{
     AnyElement, App, Bounds, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
     SharedString, Styled, Window, canvas, deferred, div, px,
 };
-use gpui_duckx_primitives::{Divider, Frame, Icon, Row, Text, resolve_theme, to_hsla};
-use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
+use gpui_duckx_primitives::{
+    Divider, Frame, Icon, Row, SurfaceKind, Text, outside_press_hits_activatable, resolve_theme,
+    should_consume_outside_press, to_hsla,
+};
+use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
 
 pub type MenuSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub type SubmenuChangeCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
@@ -22,6 +25,7 @@ pub enum ContextMenuItem {
         id: SharedString,
         label: SharedString,
         icon: Option<SharedString>,
+        color_swatch: Option<Color>,
         shortcut: Option<SharedString>,
         submenu: Vec<ContextMenuItem>,
         disabled: bool,
@@ -36,6 +40,7 @@ impl ContextMenuItem {
             id: id.into(),
             label: label.into(),
             icon: None,
+            color_swatch: None,
             shortcut: None,
             submenu: Vec::new(),
             disabled: false,
@@ -46,6 +51,13 @@ impl ContextMenuItem {
     pub fn with_icon(mut self, name: impl Into<SharedString>) -> Self {
         if let Self::Action { icon, .. } = &mut self {
             *icon = Some(name.into());
+        }
+        self
+    }
+
+    pub fn with_color_swatch(mut self, color: Color) -> Self {
+        if let Self::Action { color_swatch, .. } = &mut self {
+            *color_swatch = Some(color);
         }
         self
     }
@@ -79,11 +91,14 @@ impl ContextMenuItem {
     }
 }
 
-/// Floating context menu island (`180px` wide, Large Frame → Medium groups → Small rows).
+/// Floating context menu island (`180px` wide, Medium floating Frame → transparent Small sections → Small rows).
 #[derive(IntoElement)]
 pub struct ContextMenu {
     items: Vec<ContextMenuItem>,
     width: gpui::Pixels,
+    submenu_width: Option<gpui::Pixels>,
+    submenu_on_left: bool,
+    frame_tier: FrameTier,
     open_submenu: Option<SharedString>,
     on_select: Option<MenuSelectCallback>,
     on_submenu_change: Option<SubmenuChangeCallback>,
@@ -97,6 +112,9 @@ impl ContextMenu {
         Self {
             items,
             width: px(layout::CONTEXT_MENU_WIDTH),
+            submenu_width: None,
+            submenu_on_left: false,
+            frame_tier: FrameTier::Medium,
             open_submenu: None,
             on_select: None,
             on_submenu_change: None,
@@ -108,6 +126,21 @@ impl ContextMenu {
 
     pub fn width(mut self, w: gpui::Pixels) -> Self {
         self.width = w;
+        self
+    }
+
+    pub fn submenu_width(mut self, w: gpui::Pixels) -> Self {
+        self.submenu_width = Some(w);
+        self
+    }
+
+    pub fn submenu_on_left(mut self, on_left: bool) -> Self {
+        self.submenu_on_left = on_left;
+        self
+    }
+
+    pub fn frame_tier(mut self, tier: FrameTier) -> Self {
+        self.frame_tier = tier;
         self
     }
 
@@ -156,6 +189,21 @@ impl ContextMenu {
             ContextMenuItem::action("copy_style", "Copy Style")
                 .with_icon("palette")
                 .with_shortcut("Ctrl+Alt+C"),
+            ContextMenuItem::action("paste_style", "Paste Style")
+                .with_icon("clipboard")
+                .with_shortcut("Ctrl+Alt+V")
+                .disabled(true),
+            ContextMenuItem::action("same_style", "Objects with Same Style")
+                .with_icon("color-swatch")
+                .with_submenu(vec![
+                    ContextMenuItem::action("same_style_all", "Select all (2)")
+                        .with_icon("select-all"),
+                    ContextMenuItem::Separator,
+                    ContextMenuItem::action("same_style_1", "Rectangle 1")
+                        .with_color_swatch(Color::hex(0x6366f1)),
+                    ContextMenuItem::action("same_style_2", "Rectangle 2")
+                        .with_color_swatch(Color::hex(0x6366f1)),
+                ]),
             ContextMenuItem::Separator,
             ContextMenuItem::action("z_order", "Z-Order")
                 .with_icon("layers-subtract")
@@ -194,11 +242,36 @@ impl ContextMenu {
         ])
     }
 
+    fn flyout_offsets(
+        menu_width: Pixels,
+        submenu_width: Pixels,
+        submenu_on_left: bool,
+        frame_tier: FrameTier,
+        theme: &Theme,
+    ) -> (Pixels, Pixels) {
+        let group_padding = if frame_tier == FrameTier::Large {
+            theme.frame.padding(FrameTier::Medium)
+        } else {
+            0.0
+        };
+        let inset = 1.0 + theme.frame.padding(frame_tier) + group_padding;
+        let gap = theme.frame.gap(FrameTier::Medium);
+        let left = if submenu_on_left {
+            -(submenu_width + px(inset) + px(gap))
+        } else {
+            menu_width - px(inset) + px(gap)
+        };
+        (left, px(-inset))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_panel(
         id_prefix: &str,
         items: Vec<ContextMenuItem>,
         width: gpui::Pixels,
+        submenu_width: gpui::Pixels,
+        submenu_on_left: bool,
+        frame_tier: FrameTier,
         open_submenu: Option<&SharedString>,
         on_select: &Option<MenuSelectCallback>,
         on_submenu_change: &Option<SubmenuChangeCallback>,
@@ -228,7 +301,10 @@ impl ContextMenu {
             }
         }
 
-        let mut menu = Frame::floating()
+        let mut menu = Frame::new(frame_tier)
+            .surface(SurfaceKind::Floating)
+            .elevation(Elevation::Floating)
+            .bordered(true)
             .width(width)
             .theme(theme.clone())
             .density(density);
@@ -238,17 +314,23 @@ impl ContextMenu {
             if sec.is_empty() {
                 continue;
             }
-            let mut group = Frame::medium()
-                .transparent()
-                .fill_width()
-                .theme(theme.clone())
-                .density(density);
+            // Preserve Nested Curves without double padding.
+            let mut group = if frame_tier == FrameTier::Large {
+                Frame::medium()
+            } else {
+                Frame::small()
+            }
+            .transparent()
+            .fill_width()
+            .theme(theme.clone())
+            .density(density);
 
             for item in sec {
                 let ContextMenuItem::Action {
                     id,
                     label,
                     icon,
+                    color_swatch,
                     shortcut,
                     submenu,
                     disabled,
@@ -272,48 +354,70 @@ impl ContextMenu {
                 let row_id = format!("{id_prefix}-{id}");
                 let row_group: SharedString = format!("{row_id}-grp").into();
 
-                let left = Row::new()
-                    .gap_small()
-                    .theme(theme.clone())
-                    .when_some(icon, |r, ic| {
-                        let mut icon_el = Icon::new(ic)
-                            .size(px(sizes.icon_small))
-                            .color(if danger {
-                                fg
-                            } else if is_sub_open {
-                                theme.text.primary
-                            } else {
-                                theme.text.secondary
-                            })
-                            .theme(theme.clone());
-                        if danger && !disabled {
-                            icon_el = icon_el
-                                .group_hover_color(row_group.clone(), theme.button.danger_hover_fg)
-                                .group_active_color(
-                                    SharedString::from(format!("{row_id}-ic")),
-                                    row_group.clone(),
-                                    theme.button.danger_active_fg,
-                                );
-                        }
-                        r.child(icon_el)
-                    })
-                    .child({
-                        let mut lbl = Text::new(label)
-                            .md()
-                            .color(fg)
-                            .nowrap()
-                            .theme(theme.clone());
-                        if danger && !disabled {
-                            lbl = lbl
-                                .group_hover_color(row_group.clone(), theme.button.danger_hover_fg)
-                                .group_active_color(
-                                    SharedString::from(format!("{row_id}-lbl")),
-                                    row_group.clone(),
-                                    theme.button.danger_active_fg,
-                                );
-                        }
-                        lbl
-                    });
+                let left = div().flex_1().min_w_0().overflow_hidden().child(
+                    Row::new()
+                        .gap_small()
+                        .fill()
+                        .theme(theme.clone())
+                        .when_some(color_swatch, |r, swatch| {
+                            r.child(
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(theme.frame.radius_min))
+                                    .border_1()
+                                    .border_color(to_hsla(theme.border))
+                                    .bg(to_hsla(swatch)),
+                            )
+                        })
+                        .when_some(icon, |r, ic| {
+                            let mut icon_el = Icon::new(ic)
+                                .size(px(sizes.icon_small))
+                                .color(if danger {
+                                    fg
+                                } else if is_sub_open {
+                                    theme.text.primary
+                                } else {
+                                    theme.text.secondary
+                                })
+                                .theme(theme.clone());
+                            if danger && !disabled {
+                                icon_el = icon_el
+                                    .group_hover_color(
+                                        row_group.clone(),
+                                        theme.button.danger_hover_fg,
+                                    )
+                                    .group_active_color(
+                                        SharedString::from(format!("{row_id}-ic")),
+                                        row_group.clone(),
+                                        theme.button.danger_active_fg,
+                                    );
+                            }
+                            r.child(div().flex_shrink_0().child(icon_el))
+                        })
+                        .child({
+                            let mut lbl = Text::new(label)
+                                .md()
+                                .color(fg)
+                                .nowrap()
+                                .truncate()
+                                .theme(theme.clone());
+                            if danger && !disabled {
+                                lbl = lbl
+                                    .group_hover_color(
+                                        row_group.clone(),
+                                        theme.button.danger_hover_fg,
+                                    )
+                                    .group_active_color(
+                                        SharedString::from(format!("{row_id}-lbl")),
+                                        row_group.clone(),
+                                        theme.button.danger_active_fg,
+                                    );
+                            }
+                            div().flex_1().min_w_0().overflow_hidden().child(lbl)
+                        }),
+                );
 
                 let mut row = div()
                     .id(SharedString::from(row_id.clone()))
@@ -416,7 +520,10 @@ impl ContextMenu {
                     let flyout_panel = Self::render_panel(
                         &flyout_prefix,
                         submenu,
-                        width,
+                        submenu_width,
+                        submenu_width,
+                        submenu_on_left,
+                        frame_tier,
                         None,
                         on_select,
                         on_submenu_change,
@@ -431,15 +538,21 @@ impl ContextMenu {
                     )
                     .size_full();
 
+                    let (flyout_left, flyout_top) = Self::flyout_offsets(
+                        width,
+                        submenu_width,
+                        submenu_on_left,
+                        frame_tier,
+                        theme,
+                    );
+
                     let wrapper = div().relative().w_full().child(row).child(
                         deferred(
                             div()
                                 .absolute()
-                                .left(width - px(theme.frame.medium.padding))
-                                .top(px(-theme.frame.large.padding))
-                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
+                                .left(flyout_left)
+                                .top(flyout_top)
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
                                         .relative()
@@ -473,6 +586,9 @@ impl RenderOnce for ContextMenu {
             "ctx",
             self.items,
             self.width,
+            self.submenu_width.unwrap_or(self.width),
+            self.submenu_on_left,
+            self.frame_tier,
             self.open_submenu.as_ref(),
             &self.on_select,
             &self.on_submenu_change,
@@ -505,9 +621,64 @@ impl RenderOnce for ContextMenu {
                     sub_f(None, window, cx);
                 }
                 if let Some(ref dismiss_f) = on_dismiss {
+                    // A left press on another activatable control dismisses and is
+                    // delivered to that control. A press on empty canvas is consumed
+                    // so it does not also change the selection.
+                    if should_consume_outside_press(
+                        true,
+                        true,
+                        outside_press_hits_activatable(window, cx),
+                    ) {
+                        cx.stop_propagation();
+                    }
                     dismiss_f(window, cx);
                 }
             })
             .child(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::px;
+    use gpui_duckx_theme::{FrameTier, Theme};
+
+    use super::ContextMenu;
+
+    #[test]
+    fn context_menu_defaults_to_medium_frame_and_allows_override() {
+        let default_menu = ContextMenu::new(vec![]);
+        assert_eq!(default_menu.frame_tier, FrameTier::Medium);
+
+        let large_menu = ContextMenu::new(vec![]).frame_tier(FrameTier::Large);
+        assert_eq!(large_menu.frame_tier, FrameTier::Large);
+
+        let small_menu = ContextMenu::new(vec![]).frame_tier(FrameTier::Small);
+        assert_eq!(small_menu.frame_tier, FrameTier::Small);
+    }
+
+    #[test]
+    fn flyout_offsets_align_with_frame_tier_insets() {
+        let theme = Theme::duckx_light();
+        let width = px(180.0);
+        let sub_width = px(220.0);
+
+        assert_eq!(
+            ContextMenu::flyout_offsets(width, sub_width, false, FrameTier::Medium, &theme),
+            (px(179.0), px(-5.0))
+        );
+        assert_eq!(
+            ContextMenu::flyout_offsets(width, sub_width, true, FrameTier::Medium, &theme),
+            (px(-229.0), px(-5.0))
+        );
+
+        assert_eq!(
+            ContextMenu::flyout_offsets(width, sub_width, false, FrameTier::Large, &theme),
+            (px(171.0), px(-13.0))
+        );
+        assert_eq!(
+            ContextMenu::flyout_offsets(width, sub_width, true, FrameTier::Large, &theme),
+            (px(-237.0), px(-13.0))
+        );
     }
 }

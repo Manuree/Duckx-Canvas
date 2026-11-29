@@ -56,7 +56,7 @@
     "handle": {
       "handle_border": "#14141d",
       "handle_color": "#f7995e",
-      "selection_width": 2.0
+      "selection_width": 1.0
     },
     "modal": {
       "bg": "#1f1f2e",

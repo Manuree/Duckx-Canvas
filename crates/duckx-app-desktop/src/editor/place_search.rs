@@ -1,0 +1,519 @@
+//! Shift+A place search.
+//!
+//! One catalog lists every object the canvas can place. Canvas tools live in
+//! [`CANVAS_PLACEABLES`]. Every [`NodeKind`] is appended from [`NodeKind::ALL`],
+//! so a new node shows up here without a second list. Add a row to
+//! [`CANVAS_PLACEABLES`] when a new box, tool, or future object should be
+//! searchable. Add a [`PlaceAction`] variant when placement is neither a tool
+//! id nor a node kind.
+
+use duckx_core::{EditorMode, NodeCategory, NodeKind, ToolKind};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Pixels, Point, SharedString, Size, Styled, Window, div, point, px,
+};
+use gpui_duckx::{Combobox, Density, DropdownItem, DropdownOption, Theme, canvas_safe_insets};
+
+use super::Editor;
+use super::nodes::NodeToolMode;
+
+const MENU_W: f32 = 320.0;
+const MENU_MAX_H: f32 = 360.0;
+
+/// What choosing a search row arms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaceAction {
+    /// Existing canvas tool id, including objects that still toast "coming soon".
+    Tool(&'static str),
+    Node(NodeKind),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlaceSearchUi {
+    open: bool,
+    generation: u64,
+}
+
+impl PlaceSearchUi {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn open(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.open = true;
+    }
+
+    /// Returns whether the panel was open.
+    pub(crate) fn close(&mut self) -> bool {
+        let was_open = self.open;
+        self.open = false;
+        was_open
+    }
+}
+
+struct CanvasPlaceable {
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    group: &'static str,
+    coming_soon: bool,
+}
+
+/// Canvas objects the search can arm.
+///
+/// Keep this aligned with the tool dock. `coming_soon` rows still call
+/// `Editor::set_tool`, which shows the existing toast.
+const CANVAS_PLACEABLES: &[CanvasPlaceable] = &[
+    CanvasPlaceable {
+        id: "rect",
+        label: "Rectangle",
+        icon: "square",
+        group: "Shapes",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "ellipse",
+        label: "Ellipse",
+        icon: "circle",
+        group: "Shapes",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "polygon",
+        label: "Polygon",
+        icon: "hexagon",
+        group: "Shapes",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "path",
+        label: "Path",
+        icon: "vector-bezier",
+        group: "Draw",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "draw",
+        label: "Draw",
+        icon: "pencil",
+        group: "Draw",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "line",
+        label: "Line",
+        icon: "minus",
+        group: "Draw",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "arrow",
+        label: "Arrow",
+        icon: "arrow-right",
+        group: "Draw",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "image",
+        label: "Image",
+        icon: "photo",
+        group: "Content",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "text",
+        label: "Text",
+        icon: "letter-t",
+        group: "Content",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "code",
+        label: "Code",
+        icon: "code",
+        group: "Content",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "markdown",
+        label: "Markdown",
+        icon: "markdown",
+        group: "Content",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "bookmark",
+        label: "Bookmark",
+        icon: "bookmark",
+        group: "Content",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "todo",
+        label: "Todo List",
+        icon: "list-check",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "scheduled_tasks",
+        label: "Scheduled Tasks",
+        icon: "calendar",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "ascii",
+        label: "Ascii Artboard",
+        icon: "grid-dots",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "comic_grid",
+        label: "Comic Grid",
+        icon: "layout-collage",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "copy_files",
+        label: "Copy Files",
+        icon: "files",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "frame",
+        label: "Frame",
+        icon: "frame",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
+        id: "table",
+        label: "Table",
+        icon: "table",
+        group: "Utility",
+        coming_soon: true,
+    },
+];
+
+pub(crate) fn is_place_search_shortcut(key: &str, mods: gpui::Modifiers) -> bool {
+    mods.shift && !mods.control && !mods.platform && !mods.alt && key.eq_ignore_ascii_case("a")
+}
+
+pub(crate) fn placeable_items() -> Vec<DropdownItem> {
+    let mut items = Vec::new();
+    let mut current_group: Option<&str> = None;
+    for entry in CANVAS_PLACEABLES {
+        if current_group != Some(entry.group) {
+            items.push(DropdownItem::group(entry.group));
+            current_group = Some(entry.group);
+        }
+        let mut option =
+            DropdownOption::new(format!("tool:{}", entry.id), entry.label).icon(entry.icon);
+        if entry.coming_soon {
+            option = option.description("Coming soon");
+        }
+        items.push(DropdownItem::from(option));
+    }
+    for cat in NodeCategory::ALL {
+        let kinds: Vec<NodeKind> = NodeKind::in_category(cat).collect();
+        if kinds.is_empty() {
+            continue;
+        }
+        items.push(DropdownItem::group(cat.label()));
+        for kind in kinds {
+            items.push(DropdownItem::from(
+                DropdownOption::new(format!("node:{}", kind.as_str()), kind.default_title())
+                    .icon(kind.icon()),
+            ));
+        }
+    }
+    items
+}
+
+pub(crate) fn resolve_placeable(value: &str) -> Option<PlaceAction> {
+    if let Some(id) = value.strip_prefix("tool:") {
+        return CANVAS_PLACEABLES
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| PlaceAction::Tool(entry.id));
+    }
+    if let Some(name) = value.strip_prefix("node:") {
+        return NodeKind::parse(name).map(PlaceAction::Node);
+    }
+    None
+}
+
+impl Editor {
+    pub(super) fn handle_workspace_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if is_place_search_shortcut(ev.keystroke.key.as_str(), ev.keystroke.modifiers)
+            && (self.place_search_allowed() || self.place_search.is_open())
+        {
+            self.toggle_place_search(window, cx);
+            return true;
+        }
+        if self.handle_ascii_edit_key(ev, cx) {
+            return true;
+        }
+        self.handle_focus_key(ev, window, cx)
+    }
+
+    pub(crate) fn close_place_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place_search.close() {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn place_search_allowed(&self) -> bool {
+        self.drag.is_none()
+            && self.polygon_pending.is_none()
+            && self.session.active_modal().is_none()
+            && self.inline_edit.target.is_none()
+            && self.session.context().mode() == EditorMode::Object
+            && !self.chrome.settings_open
+            && !self.chrome.new_doc_modal_open
+            && !self.chrome.open_doc_modal_open
+            && self.doc_io.file_op.is_none()
+            && self.nodes.output_place.is_none()
+            && self.nodes.flow.is_idle()
+            && self.nodes.place_picker.is_none()
+            && !self
+                .copy_files
+                .modal
+                .as_ref()
+                .is_some_and(|modal| !modal.headless)
+    }
+
+    fn toggle_place_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place_search.is_open() {
+            self.close_place_search(window, cx);
+            return;
+        }
+        self.menu = None;
+        self.nodes.place_picker = None;
+        self.place_search.open();
+        cx.notify();
+    }
+
+    fn choose_placeable(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = resolve_placeable(value) else {
+            self.close_place_search(window, cx);
+            return;
+        };
+        match action {
+            PlaceAction::Tool(id) => self.set_tool(id, window, cx),
+            PlaceAction::Node(kind) => {
+                self.set_tool("node", window, cx);
+                self.nodes.tool_mode = NodeToolMode::Place(kind);
+                cx.notify();
+            }
+        }
+        self.focus.focus(window, cx);
+    }
+
+    pub(super) fn place_search_overlay(
+        &self,
+        theme: &Theme,
+        density: Density,
+        stage_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.place_search.is_open() {
+            return None;
+        }
+        let generation = self.place_search.generation;
+        let view = cx.entity();
+        let origin = place_search_origin(self, theme, density, stage_size);
+        let combo = Combobox::from_items(
+            SharedString::from(format!("place-search-{generation}")),
+            placeable_items(),
+            None,
+        )
+        .placeholder("Search objects…")
+        .empty_text("No matching objects")
+        .width(px(MENU_W))
+        .max_menu_height(px(MENU_MAX_H))
+        .expanded(true)
+        .autofocus(true)
+        .on_select({
+            let view = view.clone();
+            move |value, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.choose_placeable(value.as_ref(), window, cx)
+                });
+            }
+        })
+        .on_cancel({
+            let view = view.clone();
+            move |window, cx| {
+                view.update(cx, |this, cx| this.close_place_search(window, cx));
+            }
+        })
+        .theme(theme.clone())
+        .density(density);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, {
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| this.close_place_search(window, cx));
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, {
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| this.close_place_search(window, cx));
+                    }
+                })
+                .on_mouse_down(MouseButton::Middle, {
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| this.close_place_search(window, cx));
+                    }
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(origin.x)
+                        .top(origin.y)
+                        .w(px(MENU_W))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(combo),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn place_search_origin(
+    editor: &Editor,
+    theme: &Theme,
+    density: Density,
+    stage_size: Size<Pixels>,
+) -> Point<Pixels> {
+    let tool = editor.session.context().tool();
+    let docked_bar =
+        tool == ToolKind::Node || (tool == ToolKind::Draw && editor.selected_draw_id().is_none());
+    let assets_open = editor.chrome.assets_open;
+    let insets = canvas_safe_insets(theme, density, docked_bar, assets_open, !assets_open, true);
+    let safe_w =
+        (stage_size.width.as_f32() - insets.left.as_f32() - insets.right.as_f32()).max(0.0);
+    let safe_h =
+        (stage_size.height.as_f32() - insets.top.as_f32() - insets.bottom.as_f32()).max(0.0);
+    let min_x = insets.left.as_f32();
+    let min_y = insets.top.as_f32();
+    let max_x = (min_x + safe_w - MENU_W).max(min_x);
+    let max_y = (min_y + safe_h - 120.0).max(min_y);
+    let x = (min_x + (safe_w - MENU_W) * 0.5).clamp(min_x, max_x);
+    let y = (min_y + (safe_h * 0.12)).clamp(min_y, max_y);
+    point(px(x), px(y))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn option_values(items: &[DropdownItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                DropdownItem::Option(option) => Some(option.value.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn catalog_lists_every_node_kind_once_and_resolves() {
+        let values = option_values(&placeable_items());
+        let mut seen = HashSet::new();
+        for kind in NodeKind::ALL {
+            let value = format!("node:{}", kind.as_str());
+            assert_eq!(
+                values.iter().filter(|item| item.as_str() == value).count(),
+                1,
+                "{value} should appear once"
+            );
+            assert!(seen.insert(value.clone()));
+            assert_eq!(resolve_placeable(&value), Some(PlaceAction::Node(kind)));
+        }
+        assert_eq!(seen.len(), NodeKind::ALL.len());
+    }
+
+    #[test]
+    fn catalog_resolves_canvas_tools_and_rejects_unknown_ids() {
+        let values = option_values(&placeable_items());
+        assert!(values.iter().any(|value| value == "tool:rect"));
+        assert!(values.iter().any(|value| value == "tool:frame"));
+        assert!(values.iter().any(|value| value == "tool:table"));
+        assert_eq!(
+            resolve_placeable("tool:rect"),
+            Some(PlaceAction::Tool("rect"))
+        );
+        assert_eq!(
+            resolve_placeable("tool:todo"),
+            Some(PlaceAction::Tool("todo"))
+        );
+        assert_eq!(ToolKind::from_id("rect"), Some(ToolKind::Rectangle));
+        assert_eq!(ToolKind::from_id("frame"), Some(ToolKind::Frame));
+        assert_eq!(ToolKind::from_id("table"), None);
+        assert!(resolve_placeable("tool:select").is_none());
+        assert!(resolve_placeable("tool:link").is_none());
+        assert!(resolve_placeable("node:not_a_node").is_none());
+        assert!(resolve_placeable("invert").is_none());
+    }
+
+    #[test]
+    fn live_canvas_tools_round_trip_through_tool_kind() {
+        for entry in CANVAS_PLACEABLES {
+            if entry.coming_soon {
+                assert!(ToolKind::from_id(entry.id).is_none(), "{}", entry.id);
+            } else {
+                assert!(
+                    ToolKind::from_id(entry.id).is_some(),
+                    "{} should be a tool",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shift_a_opens_place_search_and_plain_a_does_not() {
+        let plain = gpui::Modifiers::none();
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..plain
+        };
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..plain
+        };
+        assert!(is_place_search_shortcut("a", shift));
+        assert!(is_place_search_shortcut("A", shift));
+        assert!(!is_place_search_shortcut("a", plain));
+        assert!(!is_place_search_shortcut("b", shift));
+        assert!(!is_place_search_shortcut("a", ctrl_shift));
+    }
+}

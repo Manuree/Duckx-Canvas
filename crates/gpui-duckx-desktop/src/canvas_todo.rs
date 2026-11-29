@@ -1,0 +1,737 @@
+//! Canvas Todo List card: theme-driven GPUI rendering and stage-local hit-testing.
+//!
+//! Core-agnostic view model for `CanvasShape.todo`.
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Bounds, FontWeight, Pixels, Point, SharedString, Styled, div, point, px, size,
+};
+use gpui_duckx_primitives::{Icon, to_hsla};
+use gpui_duckx_theme::{Theme, UI_FONT_FAMILY};
+
+use crate::canvas::CanvasShape;
+
+pub const TODO_COLLAPSED_ZOOM_THRESHOLD: f32 = 0.3;
+pub const TODO_DETAIL_PLACEHOLDER: &str = "Add details…";
+
+/// One task row view model inside [`CanvasTodoList`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanvasTodoTask {
+    pub id: u64,
+    pub label: SharedString,
+    pub detail: SharedString,
+    pub completed: bool,
+    pub expanded: bool,
+}
+
+/// Core-agnostic view model for a Todo List card on [`CanvasStage`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasTodoList {
+    pub title: SharedString,
+    pub tasks: Vec<CanvasTodoTask>,
+    pub zoom: f32,
+    pub padding: f32,
+    pub row_gap: f32,
+    pub header_height: f32,
+    pub footer_height: f32,
+    pub task_corner_radius: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub task_collapsed_height: f32,
+    pub task_detail_height: f32,
+    pub editing_title: bool,
+    pub editing_task_label: Option<u64>,
+    pub editing_task_detail: Option<u64>,
+    pub dragging_task_id: Option<u64>,
+}
+
+/// Stage-local hit-test rects for one task row inside [`TodoListLayout`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TodoTaskRowLayout {
+    pub task_id: u64,
+    pub index: usize,
+    pub row_bounds: Bounds<Pixels>,
+    pub header_bounds: Bounds<Pixels>,
+    pub checkbox_bounds: Bounds<Pixels>,
+    pub label_bounds: Bounds<Pixels>,
+    pub expand_bounds: Bounds<Pixels>,
+    pub delete_bounds: Bounds<Pixels>,
+    pub detail_bounds: Option<Bounds<Pixels>>,
+}
+
+/// Semantic hit target inside a Todo List card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TodoHitZone {
+    Header,
+    FooterAdd,
+    TaskCheckbox(u64),
+    TaskExpand(u64),
+    TaskDelete(u64),
+    TaskLabel(u64),
+    TaskDetail(u64),
+    TaskRow(u64),
+}
+
+/// Stage-local geometry of a Todo List card's header, task rows, and footer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TodoListLayout {
+    pub zoom_collapsed: bool,
+    pub header_bounds: Bounds<Pixels>,
+    pub title_bounds: Bounds<Pixels>,
+    pub footer_bounds: Bounds<Pixels>,
+    pub add_button_bounds: Bounds<Pixels>,
+    pub tasks: Vec<TodoTaskRowLayout>,
+}
+
+impl TodoListLayout {
+    /// Computes stage-local hit rects from a [`CanvasTodoList`] view model.
+    pub fn from_view(card_bounds: Bounds<Pixels>, todo: &CanvasTodoList) -> Self {
+        let task_pairs: Vec<(u64, bool)> = todo.tasks.iter().map(|t| (t.id, t.expanded)).collect();
+        Self::compute(
+            card_bounds,
+            todo.zoom,
+            todo.padding,
+            todo.row_gap,
+            todo.header_height,
+            todo.footer_height,
+            todo.task_collapsed_height,
+            todo.task_detail_height,
+            &task_pairs,
+        )
+    }
+
+    /// Computes header, task row, control, and footer bounds in the same coordinate space as `card_bounds`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        card_bounds: Bounds<Pixels>,
+        zoom: f32,
+        padding: f32,
+        row_gap: f32,
+        header_height: f32,
+        footer_height: f32,
+        task_collapsed_height: f32,
+        task_detail_height: f32,
+        tasks: &[(u64, bool)],
+    ) -> Self {
+        let z = zoom.max(0.05);
+        if zoom < TODO_COLLAPSED_ZOOM_THRESHOLD {
+            let pad_x = px(16.0 * z);
+            let title_bounds = Bounds {
+                origin: point(card_bounds.origin.x + pad_x, card_bounds.origin.y),
+                size: size(
+                    (card_bounds.size.width - pad_x * 2.0).max(px(0.0)),
+                    card_bounds.size.height.max(px(0.0)),
+                ),
+            };
+            let zero = Bounds::default();
+            return Self {
+                zoom_collapsed: true,
+                header_bounds: card_bounds,
+                title_bounds,
+                footer_bounds: zero,
+                add_button_bounds: zero,
+                tasks: Vec::new(),
+            };
+        }
+
+        let border = px(1.0);
+        let inner_x = card_bounds.origin.x + border;
+        let inner_y = card_bounds.origin.y + border;
+        let inner_w = (card_bounds.size.width - border * 2.0).max(px(0.0));
+        let inner_h = (card_bounds.size.height - border * 2.0).max(px(0.0));
+
+        let header_h = px(header_height * z).min(inner_h);
+        let footer_h = px(footer_height * z).min((inner_h - header_h).max(px(0.0)));
+        let pad_x = px(padding * z);
+        let pad_y = px(padding * z);
+        let gap_y = px(row_gap * z);
+
+        let header_bounds = Bounds {
+            origin: point(inner_x, inner_y),
+            size: size(inner_w, header_h),
+        };
+        let title_bounds = Bounds {
+            origin: point(inner_x + pad_x, inner_y),
+            size: size(
+                (inner_w - pad_x * 2.0).max(px(0.0)),
+                (header_h - border).max(px(0.0)),
+            ),
+        };
+
+        let footer_bounds = Bounds {
+            origin: point(inner_x, inner_y + inner_h - footer_h),
+            size: size(inner_w, footer_h),
+        };
+        let add_w = px(112.0 * z).min(inner_w);
+        let add_h = px(28.0 * z).min(footer_h);
+        let add_button_bounds = Bounds {
+            origin: point(
+                footer_bounds.origin.x + (footer_bounds.size.width - add_w) * 0.5,
+                footer_bounds.origin.y + (footer_bounds.size.height - add_h) * 0.5,
+            ),
+            size: size(add_w, add_h),
+        };
+
+        let content_x = inner_x + pad_x;
+        let content_w = (inner_w - pad_x * 2.0).max(px(0.0));
+        let mut y = inner_y + header_h + pad_y;
+        let collapsed_h = px(task_collapsed_height * z);
+        let detail_h = px(task_detail_height * z);
+        let row_px = px(8.0 * z);
+        let row_gap_x = px(8.0 * z);
+        let check_size = px(18.0 * z);
+        let icon_btn = px(20.0 * z);
+
+        let mut row_layouts = Vec::with_capacity(tasks.len());
+        for (index, &(task_id, expanded)) in tasks.iter().enumerate() {
+            if index > 0 {
+                y += gap_y;
+            }
+            let row_h = if expanded {
+                collapsed_h + detail_h
+            } else {
+                collapsed_h
+            };
+            let row_bounds = Bounds {
+                origin: point(content_x, y),
+                size: size(content_w, row_h),
+            };
+            let header_row_h = if expanded {
+                (collapsed_h - border).max(px(0.0))
+            } else {
+                (collapsed_h - border * 2.0).max(px(0.0))
+            };
+            let row_header_bounds = Bounds {
+                origin: point(content_x + border, y + border),
+                size: size((content_w - border * 2.0).max(px(0.0)), header_row_h),
+            };
+
+            let row_inner_left = row_header_bounds.origin.x + row_px;
+            let row_inner_right =
+                row_header_bounds.origin.x + row_header_bounds.size.width - row_px;
+
+            let checkbox_bounds = Bounds {
+                origin: point(
+                    row_inner_left,
+                    row_header_bounds.origin.y + (header_row_h - check_size) * 0.5,
+                ),
+                size: size(check_size, check_size),
+            };
+            let delete_x = (row_inner_right - icon_btn).max(row_inner_left);
+            let delete_bounds = Bounds {
+                origin: point(
+                    delete_x,
+                    row_header_bounds.origin.y + (header_row_h - icon_btn) * 0.5,
+                ),
+                size: size(icon_btn, icon_btn),
+            };
+            let expand_x = (delete_x - row_gap_x - icon_btn).max(row_inner_left);
+            let expand_bounds = Bounds {
+                origin: point(
+                    expand_x,
+                    row_header_bounds.origin.y + (header_row_h - icon_btn) * 0.5,
+                ),
+                size: size(icon_btn, icon_btn),
+            };
+            let label_x = checkbox_bounds.origin.x + check_size + row_gap_x;
+            let label_w = (expand_x - row_gap_x - label_x).max(px(0.0));
+            let label_bounds = Bounds {
+                origin: point(label_x, row_header_bounds.origin.y),
+                size: size(label_w, header_row_h),
+            };
+
+            let detail_bounds = expanded.then(|| Bounds {
+                origin: point(
+                    row_header_bounds.origin.x,
+                    row_header_bounds.origin.y + header_row_h,
+                ),
+                size: size(
+                    row_header_bounds.size.width,
+                    (row_h - border * 2.0 - header_row_h).max(px(0.0)),
+                ),
+            });
+
+            row_layouts.push(TodoTaskRowLayout {
+                task_id,
+                index,
+                row_bounds,
+                header_bounds: row_header_bounds,
+                checkbox_bounds,
+                label_bounds,
+                expand_bounds,
+                delete_bounds,
+                detail_bounds,
+            });
+            y += row_h;
+        }
+
+        Self {
+            zoom_collapsed: false,
+            header_bounds,
+            title_bounds,
+            footer_bounds,
+            add_button_bounds,
+            tasks: row_layouts,
+        }
+    }
+
+    /// Returns the semantic target at stage-local point `pt`, if any.
+    pub fn hit_test(&self, pt: Point<Pixels>) -> Option<TodoHitZone> {
+        if self.zoom_collapsed {
+            return self
+                .header_bounds
+                .contains(&pt)
+                .then_some(TodoHitZone::Header);
+        }
+        if self.add_button_bounds.contains(&pt) {
+            return Some(TodoHitZone::FooterAdd);
+        }
+        if self.header_bounds.contains(&pt) {
+            return Some(TodoHitZone::Header);
+        }
+        for row in &self.tasks {
+            if !row.row_bounds.contains(&pt) {
+                continue;
+            }
+            if row.checkbox_bounds.contains(&pt) {
+                return Some(TodoHitZone::TaskCheckbox(row.task_id));
+            }
+            if row.expand_bounds.contains(&pt) {
+                return Some(TodoHitZone::TaskExpand(row.task_id));
+            }
+            if row.delete_bounds.contains(&pt) {
+                return Some(TodoHitZone::TaskDelete(row.task_id));
+            }
+            if row.detail_bounds.is_some_and(|detail| detail.contains(&pt)) {
+                return Some(TodoHitZone::TaskDetail(row.task_id));
+            }
+            if row.label_bounds.contains(&pt) {
+                return Some(TodoHitZone::TaskLabel(row.task_id));
+            }
+            return Some(TodoHitZone::TaskRow(row.task_id));
+        }
+        None
+    }
+
+    /// Returns the task insertion index `[0..=tasks.len()]` corresponding to `screen_y`.
+    pub fn drop_index(&self, screen_y: Pixels) -> usize {
+        for row in &self.tasks {
+            let mid_y = row.row_bounds.origin.y + row.row_bounds.size.height * 0.5;
+            if screen_y < mid_y {
+                return row.index;
+            }
+        }
+        self.tasks.len()
+    }
+}
+
+pub(crate) fn render_canvas_todo_list(
+    shape: &CanvasShape,
+    todo: &CanvasTodoList,
+    theme: &Theme,
+) -> AnyElement {
+    let card_bounds = Bounds {
+        origin: shape.origin,
+        size: shape.size,
+    };
+    let layout = TodoListLayout::from_view(card_bounds, todo);
+    let z = todo.zoom.max(0.05);
+
+    let outer_bg = to_hsla(theme.modal.bg.with_alpha(theme.modal.opacity));
+    let outer_border = to_hsla(theme.modal.border.with_alpha(theme.modal.border_opacity));
+    let task_bg = to_hsla(theme.panel.bg.with_alpha(theme.panel.opacity));
+    let task_border = to_hsla(theme.panel.border.with_alpha(theme.panel.border_opacity));
+    let text_primary = to_hsla(theme.text.primary);
+    let text_secondary = to_hsla(theme.text.secondary);
+    let accent = to_hsla(theme.accent);
+    let hover_bg = to_hsla(
+        theme
+            .button
+            .hover_bg
+            .with_alpha(theme.button.hover_bg_opacity),
+    );
+    let danger_fg = to_hsla(theme.button.danger_fg);
+
+    let title_text = if todo.title.trim().is_empty() {
+        SharedString::from("Todo List")
+    } else {
+        todo.title.clone()
+    };
+    let title_font = px(14.0 * z).max(px(4.0));
+
+    let shell = div()
+        .id(SharedString::from(format!("canvas-todo-{}", shape.id)))
+        .absolute()
+        .left(shape.origin.x)
+        .top(shape.origin.y)
+        .w(shape.size.width)
+        .h(shape.size.height)
+        .bg(outer_bg)
+        .border_1()
+        .border_color(outer_border)
+        .rounded(shape.corner_radius)
+        .overflow_hidden()
+        .font_family(UI_FONT_FAMILY);
+
+    if layout.zoom_collapsed {
+        let collapsed_pad = px(16.0 * z);
+        return shell
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(collapsed_pad)
+            .child(if todo.editing_title {
+                div().flex_1().min_w(px(0.0)).into_any_element()
+            } else {
+                div()
+                    .max_w_full()
+                    .text_size(title_font)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(text_primary)
+                    .overflow_x_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(title_text)
+                    .into_any_element()
+            })
+            .into_any_element();
+    }
+
+    let pad_x = px(todo.padding * z);
+    let header_h = layout.header_bounds.size.height;
+    let footer_h = layout.footer_bounds.size.height;
+    let row_gap = px(todo.row_gap * z);
+    let row_px = px(8.0 * z);
+    let row_gap_x = px(8.0 * z);
+    let check_size = px(18.0 * z);
+    let check_radius = px(4.0 * z);
+    let check_icon = px(14.0 * z);
+    let icon_btn = px(20.0 * z);
+    let icon_size = px(14.0 * z);
+    let task_radius = px(todo.task_corner_radius * z);
+    let font_size = px(todo.font_size * z).max(px(4.0));
+    let line_height = px(todo.line_height * z).max(px(5.0));
+    let detail_font = px((todo.font_size * 0.92).max(10.0) * z).max(px(4.0));
+    let detail_line = px((todo.line_height * 0.95).max(12.0) * z).max(px(5.0));
+    let detail_px = px(10.0 * z);
+    let detail_py = px(4.0 * z);
+    let footer_font = px(13.0 * z).max(px(4.0));
+    let footer_icon = px(14.0 * z);
+    let footer_gap = px(6.0 * z);
+    let collapsed_h = px(todo.task_collapsed_height * z);
+    let detail_h = px(todo.task_detail_height * z);
+
+    let header = div()
+        .flex_shrink_0()
+        .w_full()
+        .h(header_h)
+        .px(pad_x)
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(outer_border)
+        .child(if todo.editing_title {
+            div().flex_1().min_w(px(0.0)).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(title_font)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text_primary)
+                .overflow_x_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(title_text)
+                .into_any_element()
+        });
+
+    let task_rows = todo.tasks.iter().map(|task| {
+        let is_dragging = todo.dragging_task_id == Some(task.id);
+        let row_h = if task.expanded {
+            collapsed_h + detail_h
+        } else {
+            collapsed_h
+        };
+        let header_row_h = if task.expanded {
+            (collapsed_h - px(1.0)).max(px(0.0))
+        } else {
+            (collapsed_h - px(2.0)).max(px(0.0))
+        };
+        let label_color = if task.completed { accent } else { text_primary };
+        let label_text = if task.label.is_empty() {
+            SharedString::from("New task")
+        } else {
+            task.label.clone()
+        };
+        let editing_label = todo.editing_task_label == Some(task.id);
+        let editing_detail = todo.editing_task_detail == Some(task.id);
+        let detail_is_placeholder =
+            task.detail.is_empty() || task.detail.as_ref() == TODO_DETAIL_PLACEHOLDER;
+        let detail_text = if detail_is_placeholder {
+            SharedString::from(TODO_DETAIL_PLACEHOLDER)
+        } else {
+            task.detail.clone()
+        };
+        let chevron = if task.expanded {
+            "chevron-up"
+        } else {
+            "chevron-down"
+        };
+
+        let checkbox = div()
+            .flex_none()
+            .w(check_size)
+            .h(check_size)
+            .rounded(check_radius)
+            .border_1()
+            .border_color(if task.completed { accent } else { task_border })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(task.completed && check_icon >= px(4.0), |el| {
+                el.child(Icon::new("check").size(check_icon).color(theme.accent))
+            });
+
+        let label_cell: AnyElement = if editing_label {
+            div().flex_1().min_w(px(0.0)).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(font_size)
+                .line_height(line_height)
+                .text_color(label_color)
+                .overflow_x_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(label_text)
+                .into_any_element()
+        };
+
+        let expand_btn = div()
+            .flex_none()
+            .w(icon_btn)
+            .h(icon_btn)
+            .rounded(px(4.0 * z))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .when(icon_size >= px(4.0), |el| {
+                el.child(
+                    Icon::new(chevron)
+                        .size(icon_size)
+                        .color(theme.text.secondary),
+                )
+            });
+
+        let delete_btn = div()
+            .flex_none()
+            .w(icon_btn)
+            .h(icon_btn)
+            .rounded(px(4.0 * z))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(text_secondary)
+            .hover(move |s| s.bg(hover_bg).text_color(danger_fg))
+            .when(icon_size >= px(4.0), |el| {
+                el.child(
+                    Icon::new("trash")
+                        .size(icon_size)
+                        .color(theme.text.secondary),
+                )
+            });
+
+        div()
+            .w_full()
+            .h(row_h)
+            .flex_shrink_0()
+            .bg(task_bg)
+            .border_1()
+            .border_color(if is_dragging { accent } else { task_border })
+            .rounded(task_radius)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(header_row_h)
+                    .px(row_px)
+                    .flex()
+                    .items_center()
+                    .gap(row_gap_x)
+                    .child(checkbox)
+                    .child(label_cell)
+                    .child(expand_btn)
+                    .child(delete_btn),
+            )
+            .when(task.expanded, |row| {
+                row.child(if editing_detail {
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .border_t_1()
+                        .border_color(task_border)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .px(detail_px)
+                        .py(detail_py)
+                        .border_t_1()
+                        .border_color(task_border)
+                        .text_size(detail_font)
+                        .line_height(detail_line)
+                        .text_color(text_secondary)
+                        .overflow_hidden()
+                        .when(detail_is_placeholder, |cell| cell.opacity(0.72))
+                        .child(detail_text)
+                        .into_any_element()
+                })
+            })
+    });
+
+    let body = div()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .p(pad_x)
+        .flex()
+        .flex_col()
+        .gap(row_gap)
+        .overflow_hidden()
+        .children(task_rows);
+
+    let add_btn = div()
+        .w(layout.add_button_bounds.size.width)
+        .h(layout.add_button_bounds.size.height)
+        .rounded(px(6.0 * z))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(footer_gap)
+        .text_size(footer_font)
+        .text_color(accent)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .when(footer_icon >= px(4.0), |el| {
+            el.child(Icon::new("plus").size(footer_icon).color(theme.accent))
+        })
+        .child("Add task");
+
+    let footer = div()
+        .flex_shrink_0()
+        .w_full()
+        .h(footer_h)
+        .px(pad_x)
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_t_1()
+        .border_color(outer_border)
+        .child(add_btn);
+
+    shell
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(body)
+        .child(footer)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(100.0), px(50.0)), size(px(320.0), px(232.0)))
+    }
+
+    #[test]
+    fn layout_hit_test_distinguishes_header_controls_detail_and_footer() {
+        let layout = TodoListLayout::compute(
+            sample_bounds(),
+            1.0,
+            8.0,
+            8.0,
+            40.0,
+            40.0,
+            36.0,
+            56.0,
+            &[(1, false), (2, true)],
+        );
+        assert!(!layout.zoom_collapsed);
+        assert_eq!(layout.tasks.len(), 2);
+
+        let header_mid = point(px(180.0), px(70.0));
+        assert_eq!(layout.hit_test(header_mid), Some(TodoHitZone::Header));
+
+        let add_mid = layout.add_button_bounds.center();
+        assert_eq!(layout.hit_test(add_mid), Some(TodoHitZone::FooterAdd));
+
+        let row0 = &layout.tasks[0];
+        assert_eq!(
+            layout.hit_test(row0.checkbox_bounds.center()),
+            Some(TodoHitZone::TaskCheckbox(1))
+        );
+        assert_eq!(
+            layout.hit_test(row0.label_bounds.center()),
+            Some(TodoHitZone::TaskLabel(1))
+        );
+        assert_eq!(
+            layout.hit_test(row0.expand_bounds.center()),
+            Some(TodoHitZone::TaskExpand(1))
+        );
+        assert_eq!(
+            layout.hit_test(row0.delete_bounds.center()),
+            Some(TodoHitZone::TaskDelete(1))
+        );
+        assert!(row0.detail_bounds.is_none());
+
+        let row1 = &layout.tasks[1];
+        let detail_mid = row1.detail_bounds.unwrap().center();
+        assert_eq!(
+            layout.hit_test(detail_mid),
+            Some(TodoHitZone::TaskDetail(2))
+        );
+
+        assert_eq!(layout.drop_index(row0.row_bounds.origin.y + px(4.0)), 0);
+        assert_eq!(layout.drop_index(row1.row_bounds.origin.y + px(10.0)), 1);
+        assert_eq!(
+            layout.drop_index(row1.row_bounds.origin.y + row1.row_bounds.size.height + px(2.0)),
+            2
+        );
+    }
+
+    #[test]
+    fn zoom_collapsed_only_hits_header() {
+        let layout = TodoListLayout::compute(
+            sample_bounds(),
+            0.25,
+            8.0,
+            8.0,
+            40.0,
+            40.0,
+            36.0,
+            56.0,
+            &[(1, false)],
+        );
+        assert!(layout.zoom_collapsed);
+        assert!(layout.tasks.is_empty());
+        assert_eq!(
+            layout.hit_test(point(px(200.0), px(120.0))),
+            Some(TodoHitZone::Header)
+        );
+    }
+}

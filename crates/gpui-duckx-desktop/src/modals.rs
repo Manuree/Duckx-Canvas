@@ -1,11 +1,11 @@
-//! Desktop modal & panel chrome: `SettingsModal`, `AssetsPanel`, `FindModal` (DESIGN.md §9.2).
+//! Desktop modal & panel chrome: `SettingsModal`, `AssetsPanel`, `FindModal`, `NewDocumentModal` (DESIGN.md §9.2).
 
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, FocusHandle, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
-    SharedString, Size, Styled, Window, div, px, size,
+    ScrollHandle, SharedString, Size, Styled, Window, div, px, size,
 };
 use gpui_duckx_primitives::{
     Badge, Button, Frame, Icon, Modal, ModalGeometry, NumberInput, Row, SegmentedControl,
@@ -47,6 +47,7 @@ pub struct SettingsModalProps {
     pub active_tab: SettingsTab,
     pub show_grid: bool,
     pub snap_to_grid: bool,
+    pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
     pub ollama_url: SharedString,
@@ -60,6 +61,7 @@ impl Default for SettingsModalProps {
             active_tab: SettingsTab::Appearance,
             show_grid: true,
             snap_to_grid: true,
+            topbar_recent_enabled: false,
             panel_opacity: 0.85,
             bento_gap: layout::CANVAS_BENTO_GAP,
             ollama_url: "http://127.0.0.1:11434".into(),
@@ -90,6 +92,7 @@ pub struct SettingsModal {
     on_tab: Option<SettingsTabCallback>,
     on_toggle_grid: Option<BoolCallback>,
     on_toggle_snap: Option<BoolCallback>,
+    on_toggle_topbar_recent: Option<BoolCallback>,
     on_panel_opacity: Option<FloatCallback>,
     on_bento_gap: Option<FloatCallback>,
     on_accent_change: Option<ColorCallback>,
@@ -120,6 +123,7 @@ impl SettingsModal {
             on_tab: None,
             on_toggle_grid: None,
             on_toggle_snap: None,
+            on_toggle_topbar_recent: None,
             on_panel_opacity: None,
             on_bento_gap: None,
             on_accent_change: None,
@@ -172,6 +176,14 @@ impl SettingsModal {
 
     pub fn on_toggle_snap(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_toggle_snap = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_toggle_topbar_recent(
+        mut self,
+        cb: impl Fn(bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle_topbar_recent = Some(Rc::new(cb));
         self
     }
 
@@ -305,6 +317,16 @@ impl RenderOnce for SettingsModal {
                             sw_snap = sw_snap.on_toggle(move |v, w, cx| cb(v, w, cx));
                         }
 
+                        let mut sw_topbar_recent =
+                            Switch::new("set-topbar-recent", props.topbar_recent_enabled)
+                                .label("Show recent files in top bar")
+                                .theme(theme.clone())
+                                .density(density);
+                        if let Some(cb) = self.on_toggle_topbar_recent {
+                            sw_topbar_recent =
+                                sw_topbar_recent.on_toggle(move |v, w, cx| cb(v, w, cx));
+                        }
+
                         let mut gap_input =
                             NumberInput::new("set-bento", props.bento_gap, 0.0..=64.0)
                                 .step(2.0)
@@ -324,6 +346,7 @@ impl RenderOnce for SettingsModal {
                             .density(density)
                             .child(sw_grid)
                             .child(sw_snap)
+                            .child(sw_topbar_recent)
                             .child(
                                 Row::new()
                                     .fill()
@@ -1076,5 +1099,505 @@ impl RenderOnce for FindModal {
             modal = modal.width(px(w)).height(px(h));
         }
         modal
+    }
+}
+
+/// One row in [`NewDocumentModal`]'s recent files list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentDocumentEntry {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub detail: SharedString,
+    pub missing: bool,
+    /// Optional chip drawn on the row, such as `"Recovery"`. Ignored when [`Self::missing`] is set.
+    pub badge: Option<SharedString>,
+}
+
+impl RecentDocumentEntry {
+    pub fn new(
+        id: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            detail: detail.into(),
+            missing: false,
+            badge: None,
+        }
+    }
+
+    pub fn missing(mut self, missing: bool) -> Self {
+        self.missing = missing;
+        self
+    }
+
+    pub fn badge(mut self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.badge = if label.is_empty() { None } else { Some(label) };
+        self
+    }
+}
+
+/// Modal prompting to start a new blank document or reopen a recent `.duckx` file (`DESIGN.md` §9.2).
+#[derive(IntoElement)]
+pub struct NewDocumentModal {
+    recent: Vec<RecentDocumentEntry>,
+    width: Pixels,
+    backdrop: bool,
+    scroll_handle: Option<ScrollHandle>,
+    on_new: Option<ActionCallback>,
+    on_open_recent: Option<SharedStringCallback>,
+    on_close: Option<ActionCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl NewDocumentModal {
+    pub fn new() -> Self {
+        Self {
+            recent: Vec::new(),
+            width: px(520.0),
+            backdrop: true,
+            scroll_handle: None,
+            on_new: None,
+            on_open_recent: None,
+            on_close: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn recent(mut self, entries: impl IntoIterator<Item = RecentDocumentEntry>) -> Self {
+        self.recent = entries.into_iter().collect();
+        self
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn backdrop(mut self, show: bool) -> Self {
+        self.backdrop = show;
+        self
+    }
+
+    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
+        self.scroll_handle = Some(handle);
+        self
+    }
+
+    pub fn on_new(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_new = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recent(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_recent = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl Default for NewDocumentModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn render_recent_documents_body(
+    scroll_id: &'static str,
+    row_id_prefix: &'static str,
+    heading: &'static str,
+    empty_text: &'static str,
+    recent: Vec<RecentDocumentEntry>,
+    scroll_handle: Option<ScrollHandle>,
+    on_open_recent: Option<SharedStringCallback>,
+    theme: &Theme,
+    density: Density,
+) -> AnyElement {
+    let sizes = density.sizes();
+    let small_r = px(theme.frame.radius(FrameTier::Small));
+    let row_gap = px(theme.frame.gap(FrameTier::Small));
+    let row_pad_y = px(theme.frame.gap(FrameTier::Medium));
+    let hover_bg = to_hsla(theme.button_hover_bg());
+    let border_color = to_hsla(theme.border);
+
+    if recent.is_empty() {
+        return Frame::medium()
+            .surface(SurfaceKind::Field)
+            .bordered(true)
+            .fill_width()
+            .theme(theme.clone())
+            .density(density)
+            .child(Text::new(empty_text).sm().secondary().theme(theme.clone()))
+            .into_any_element();
+    }
+
+    let mut list_scroll = div()
+        .id(scroll_id)
+        .w_full()
+        .max_h(px(220.0))
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
+    if let Some(handle) = scroll_handle {
+        list_scroll = list_scroll.track_scroll(&handle);
+    }
+    list_scroll = list_scroll.children(recent.into_iter().enumerate().map(|(ix, entry)| {
+        let missing = entry.missing;
+        let id = entry.id;
+        let cb = on_open_recent.clone();
+
+        let mut header = Row::new()
+            .fill()
+            .justify_between()
+            .gap_small()
+            .theme(theme.clone())
+            .child(
+                div().flex_1().min_w_0().child(
+                    Text::new(entry.name)
+                        .sm()
+                        .medium()
+                        .color(if missing {
+                            theme.text.muted
+                        } else {
+                            theme.text.primary
+                        })
+                        .truncate()
+                        .theme(theme.clone()),
+                ),
+            );
+        if missing {
+            header = header.child(
+                Badge::new("Missing")
+                    .color(theme.text.muted)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        } else if let Some(badge) = entry.badge {
+            header = header.child(
+                Badge::new(badge)
+                    .color(theme.status.info)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        }
+
+        let mut row = div()
+            .id(SharedString::from(format!("{row_id_prefix}-{ix}")))
+            .w_full()
+            .px(px(sizes.inset_x))
+            .py(row_pad_y)
+            .rounded(small_r)
+            .flex()
+            .flex_col()
+            .gap(row_gap)
+            .when(ix > 0, |el| el.border_t_1().border_color(border_color))
+            .child(header)
+            .child(
+                div().w_full().min_w_0().child(
+                    Text::new(entry.detail)
+                        .xs()
+                        .color(if missing {
+                            theme.text.muted
+                        } else {
+                            theme.text.secondary
+                        })
+                        .truncate()
+                        .theme(theme.clone()),
+                ),
+            );
+
+        if !missing {
+            row = row.cursor_pointer().hover(move |style| style.bg(hover_bg));
+            if let Some(cb) = cb {
+                row = row.on_click(move |_, window, cx| cb(id.clone(), window, cx));
+            }
+        }
+
+        row
+    }));
+
+    Frame::medium()
+        .transparent()
+        .col()
+        .fill_width()
+        .theme(theme.clone())
+        .density(density)
+        .child(
+            Text::new(heading)
+                .xs()
+                .semibold()
+                .muted()
+                .theme(theme.clone()),
+        )
+        .child(
+            Frame::medium()
+                .surface(SurfaceKind::Field)
+                .bordered(true)
+                .overflow_hidden()
+                .fill_width()
+                .theme(theme.clone())
+                .density(density)
+                .child(list_scroll),
+        )
+        .into_any_element()
+}
+
+fn wrap_modal_backdrop(
+    backdrop_id: &'static str,
+    modal: AnyElement,
+    on_close: Option<ActionCallback>,
+    theme: &Theme,
+) -> AnyElement {
+    let mut backdrop = div()
+        .id(backdrop_id)
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(to_hsla(theme.backdrop()))
+        .occlude()
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+
+    if let Some(cb) = on_close {
+        backdrop = backdrop.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            cb(window, cx);
+        });
+    } else {
+        backdrop = backdrop.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+
+    backdrop.child(modal).into_any_element()
+}
+
+impl RenderOnce for NewDocumentModal {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let body = render_recent_documents_body(
+            "new-document-recent-scroll",
+            "new-doc-recent",
+            "OPEN RECENT",
+            "No recent files. Start a new blank document or open an existing .duckx file.",
+            self.recent,
+            self.scroll_handle,
+            self.on_open_recent,
+            &theme,
+            density,
+        );
+
+        let mut cancel_btn = Button::new("Cancel")
+            .id("new-doc-cancel")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(ref cb) = self.on_close {
+            let f = cb.clone();
+            cancel_btn = cancel_btn.on_click(move |w, cx| f(w, cx));
+        }
+
+        let mut new_btn = Button::new("New")
+            .id("new-doc-confirm")
+            .primary()
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_new {
+            new_btn = new_btn.on_click(move |w, cx| cb(w, cx));
+        }
+
+        let mut modal = Modal::new("New Document")
+            .id("new-document-modal")
+            .icon("file")
+            .width(self.width)
+            .theme(theme.clone())
+            .density(density)
+            .child(body)
+            .action(cancel_btn)
+            .action(new_btn);
+
+        if let Some(ref cb) = self.on_close {
+            let f = cb.clone();
+            modal = modal.on_close(move |w, cx| f(w, cx));
+        }
+
+        if !self.backdrop {
+            return modal.into_any_element();
+        }
+
+        wrap_modal_backdrop(
+            "new-document-backdrop",
+            modal.into_any_element(),
+            self.on_close,
+            &theme,
+        )
+    }
+}
+
+/// Modal prompting to reopen a recent `.duckx` file or browse from disk (`DESIGN.md` §9.2).
+#[derive(IntoElement)]
+pub struct OpenDocumentModal {
+    recent: Vec<RecentDocumentEntry>,
+    width: Pixels,
+    backdrop: bool,
+    scroll_handle: Option<ScrollHandle>,
+    on_open_disk: Option<ActionCallback>,
+    on_open_recent: Option<SharedStringCallback>,
+    on_close: Option<ActionCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl OpenDocumentModal {
+    pub fn new() -> Self {
+        Self {
+            recent: Vec::new(),
+            width: px(520.0),
+            backdrop: true,
+            scroll_handle: None,
+            on_open_disk: None,
+            on_open_recent: None,
+            on_close: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn recent(mut self, entries: impl IntoIterator<Item = RecentDocumentEntry>) -> Self {
+        self.recent = entries.into_iter().collect();
+        self
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn backdrop(mut self, show: bool) -> Self {
+        self.backdrop = show;
+        self
+    }
+
+    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
+        self.scroll_handle = Some(handle);
+        self
+    }
+
+    pub fn on_open_disk(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_open_disk = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recent(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_recent = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl Default for OpenDocumentModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderOnce for OpenDocumentModal {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let body = render_recent_documents_body(
+            "open-document-recent-scroll",
+            "open-doc-recent",
+            "RECENT FILES",
+            "No recent files. Open an existing .duckx file from disk.",
+            self.recent,
+            self.scroll_handle,
+            self.on_open_recent,
+            &theme,
+            density,
+        );
+
+        let mut cancel_btn = Button::new("Cancel")
+            .id("open-doc-cancel")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(ref cb) = self.on_close {
+            let f = cb.clone();
+            cancel_btn = cancel_btn.on_click(move |w, cx| f(w, cx));
+        }
+
+        let mut disk_btn = Button::new("Open from Disk")
+            .id("open-doc-disk")
+            .primary()
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_open_disk {
+            disk_btn = disk_btn.on_click(move |w, cx| cb(w, cx));
+        }
+
+        let mut modal = Modal::new("Open File")
+            .id("open-document-modal")
+            .icon("folder")
+            .width(self.width)
+            .theme(theme.clone())
+            .density(density)
+            .child(body)
+            .action(cancel_btn)
+            .action(disk_btn);
+
+        if let Some(ref cb) = self.on_close {
+            let f = cb.clone();
+            modal = modal.on_close(move |w, cx| f(w, cx));
+        }
+
+        if !self.backdrop {
+            return modal.into_any_element();
+        }
+
+        wrap_modal_backdrop(
+            "open-document-backdrop",
+            modal.into_any_element(),
+            self.on_close,
+            &theme,
+        )
     }
 }

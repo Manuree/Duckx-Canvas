@@ -4,12 +4,20 @@
 //! Depends only on `gpui-duckx-theme` and `gpui-duckx-primitives` (zero application-core coupling).
 
 pub mod canvas;
+pub mod canvas_ascii;
+pub mod canvas_comic;
+pub mod canvas_copy_files;
+pub mod canvas_document;
+pub mod canvas_scheduled_tasks;
+pub mod canvas_todo;
 pub mod context_menu;
 pub mod modals;
 pub mod node_card;
 pub mod node_fields;
 pub mod nodes;
 pub mod object_bar;
+pub mod object_bar_items;
+pub mod process_manager;
 pub mod selection;
 pub mod theme_editor;
 pub mod title_bar;
@@ -17,15 +25,37 @@ pub mod tool_dock;
 pub mod workspace;
 
 pub use canvas::{
-    CanvasGrid, CanvasLabel, CanvasOutline, CanvasOutlinePoint, CanvasPointer, CanvasShape,
-    CanvasStage, CanvasTextAlign, PointerButton, hit_test_shapes,
+    CanvasGrid, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline, CanvasOutlinePoint,
+    CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasTextAlign, CanvasTextSpan,
+    PointerButton, hit_test_shapes,
+};
+pub use canvas_ascii::{AsciiArtboardLayout, AsciiHitZone, CanvasAsciiArtboard};
+pub use canvas_comic::{CanvasComicGrid, CanvasComicPanel, CanvasComicPanelImage};
+pub use canvas_copy_files::{
+    COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
+    COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasCopyFiles, CanvasCopyFilesPreviewEntry,
+    CanvasCopyFilesStatus, CanvasCopyFilesSummaryStatus, CopyFilesHitZone, CopyFilesLayout,
+    CopyFilesRowLayout, copy_files_list_window,
+};
+pub use canvas_document::{
+    CanvasDocument, CanvasDocumentKind, DocumentHeaderAction, DocumentHeaderLayout,
+    highlight_code_line, parse_inline_markdown_runs,
+};
+pub use canvas_scheduled_tasks::{
+    CanvasScheduledBar, CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
+    CanvasScheduledTickLabel, SCHEDULED_COLLAPSED_ZOOM_THRESHOLD, ScheduledBarLayout,
+    ScheduledTaskRowLayout, ScheduledTasksHitZone, ScheduledTasksLayout,
+};
+pub use canvas_todo::{
+    CanvasTodoList, CanvasTodoTask, TODO_COLLAPSED_ZOOM_THRESHOLD, TODO_DETAIL_PLACEHOLDER,
+    TodoHitZone, TodoListLayout, TodoTaskRowLayout,
 };
 pub use context_menu::{ContextMenu, ContextMenuItem};
 pub use modals::{
-    AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, SettingsModal,
-    SettingsModalProps, SettingsTab,
+    AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, NewDocumentModal,
+    OpenDocumentModal, RecentDocumentEntry, SettingsModal, SettingsModalProps, SettingsTab,
 };
-pub use node_card::{NodeCard, NodeFlowState};
+pub use node_card::{NodeCard, NodeFlowState, NodeFrameResize};
 pub use node_fields::{
     NodeBool, NodeBoolStyle, NodeButton, NodeColor, NodeCustom, NodeDisplay, NodeDivider,
     NodeDropdown, NodeField, NodeFieldLayout, NodeFileFilter, NodeFilePath, NodeFloat,
@@ -34,13 +64,25 @@ pub use node_fields::{
     clamp_range_max, clamp_range_min,
 };
 pub use nodes::{
-    DrivenBadge, NodeSocketOverlay, SocketDefUi, SocketDirectionUi, SocketPicker, SocketStack,
-    SocketTypeUi, WirePreview, socket_stack_bounds, socket_stack_bounds_with_width,
-    socket_stack_size, socket_stack_size_with_width, socket_wire_anchor, socket_wire_anchor_by_key,
-    socket_wire_anchor_by_key_with_width, socket_wire_anchor_with_width, wire_bezier_controls,
-    wire_bezier_point, wire_hit_test, wire_intersects_segment,
+    DrivenBadge, NODE_COLLAPSED_ZOOM_THRESHOLD, NodeConnectFlow, NodeFlowTargetAction,
+    NodeSocketOverlay, NodeWireCut, SocketDefUi, SocketDirectionUi, SocketPicker, SocketStack,
+    SocketTypeUi, WIRE_CUT_MIN_SLASH_PX, WIRE_HIT_TOLERANCE_PX, WireCutOverlay, WirePreview,
+    socket_picker_at_cursor, socket_picker_height, socket_picker_position, socket_stack_bounds,
+    socket_stack_bounds_with_width, socket_stack_size, socket_stack_size_with_width,
+    socket_wire_anchor, socket_wire_anchor_by_key, socket_wire_anchor_by_key_with_width,
+    socket_wire_anchor_with_width, wire_bezier_controls, wire_bezier_point, wire_hit_test,
+    wire_intersects_segment,
 };
-pub use object_bar::{ObjectBar, ObjectBarProps};
+pub use object_bar::{
+    ObjectBar, ObjectBarFollow, ObjectBarFollowLayout, ObjectBarPlacement, ObjectBarProps,
+    compute_object_bar_follow_layout,
+};
+pub use object_bar_items::{
+    ObjectBarBadge, ObjectBarButton, ObjectBarColor, ObjectBarCustom, ObjectBarDropdown,
+    ObjectBarGroup, ObjectBarItem, ObjectBarNumber, ObjectBarPopover, ObjectBarSlider,
+    ObjectBarText,
+};
+pub use process_manager::{ProcessItem, ProcessManager, ProcessStatus};
 pub use selection::{
     CanvasHandle, HandleShape, ScaleHandle, SelectionHandle, SelectionMarquee, SelectionOverlay,
 };
@@ -50,4 +92,7 @@ pub use theme_editor::{
 };
 pub use title_bar::WindowTitleBar;
 pub use tool_dock::{ToolDock, ToolGroup, ToolItem};
-pub use workspace::{CanvasGesture, CanvasSelection, CanvasWorkspace, GestureKeys};
+pub use workspace::{
+    BookmarkEntry, CanvasGesture, CanvasLineEndpoint, CanvasSelection, CanvasWorkspace,
+    GestureKeys, canvas_safe_insets,
+};

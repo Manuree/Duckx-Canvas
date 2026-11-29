@@ -12,7 +12,7 @@ Release packages must include this file plus the full license texts referenced h
 | Work | License | Source | Shipped as | License text |
 |------|---------|--------|------------|--------------|
 | Tabler Icons `3.52.0` | MIT | [tabler/tabler-icons](https://github.com/tabler/tabler-icons) | Fetched at build time (`scripts/fetch-icons.ps1`), embedded in release binary | `assets/icons/tabler/LICENSE` (fetched) |
-| CaskaydiaMono Nerd Font Mono | SIL OFL 1.1 | [ryanoasis/nerd-fonts](https://github.com/ryanoasis/nerd-fonts) (patched [Cascadia Code](https://github.com/microsoft/cascadia-code)) | Embedded (code blocks, ASCII Artboard) | OFL 1.1 *(add `OFL.txt` when font is added)* |
+| CaskaydiaMono Nerd Font Mono | SIL OFL 1.1 | [ryanoasis/nerd-fonts](https://github.com/ryanoasis/nerd-fonts) (patched [Cascadia Code](https://github.com/microsoft/cascadia-code)) | Bundled monospace font (`assets/fonts/CaskaydiaMono/*.ttf`, code blocks & ASCII Artboard) | `assets/fonts/CaskaydiaMono/OFL.txt` |
 | Google Sans | SIL OFL 1.1 | Google Fonts | Bundled UI font (`assets/fonts/Google_Sans/*.ttf`) | `assets/fonts/Google_Sans/OFL.txt` |
 | Kanit *(planned, Thai)* | SIL OFL 1.1 | [cadsondemak/kanit](https://github.com/cadsondemak/kanit) | Bundled font | `assets/fonts/Kanit/OFL.txt` |
 | Catppuccin Mocha palette | MIT | [catppuccin/catppuccin](https://github.com/catppuccin/catppuccin) | Theme preset colors | MIT notice below |

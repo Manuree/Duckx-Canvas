@@ -3,21 +3,33 @@
 //! Shared GPUI widgets built strictly on `gpui-duckx-theme` tokens and the Frame System
 //! (`Large` / `Medium` / `Small`). Contains zero application-core dependencies.
 
+mod activatable_press;
 pub mod button;
 pub mod color_picker;
+pub mod combobox;
 pub mod dropdown;
 pub mod feedback;
 pub mod icon;
 pub mod inputs;
 pub mod layout;
 pub mod panel;
+pub mod popover;
+mod screen_sample;
+pub mod submenu;
 pub mod text;
 pub mod theme_ext;
 
+pub use activatable_press::{
+    begin_activatable_frame, outside_press_hits_activatable, should_consume_outside_press,
+    stop_outside_press,
+};
 pub use button::{Button, ButtonLayout, ButtonSize, ButtonVariant};
 pub use color_picker::{
     ColorPicker, FillPreview, PALETTE_NEUTRALS, PALETTE_PASTELS, PALETTE_VIVID, SwatchGrid,
     paint_color_fill, paint_linear_gradient,
+};
+pub use combobox::{
+    Combobox, ComboboxCancelCallback, ComboboxOpenCallback, ComboboxSelectCallback,
 };
 pub use dropdown::{Dropdown, DropdownItem, DropdownOption};
 pub use feedback::{
@@ -31,8 +43,12 @@ pub use inputs::{
 };
 pub use layout::{Column, Divider, DividerOrientation, Row};
 pub use panel::{Axis, Frame, Island, SurfaceKind};
+pub use popover::{Popover, PopoverPlacement, compute_popover_origin};
+pub use submenu::{
+    Submenu, SubmenuAction, SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback,
+};
 pub use text::{Text, TextTone};
 pub use theme_ext::{
-    FilesystemAssets, InteractionState, UI_FONT_DIR, UiTheme, elevation_shadows, load_ui_fonts,
-    resolve_theme, set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
+    FilesystemAssets, InteractionState, MONO_FONT_DIR, UI_FONT_DIR, UiTheme, elevation_shadows,
+    load_ui_fonts, resolve_theme, set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
 };

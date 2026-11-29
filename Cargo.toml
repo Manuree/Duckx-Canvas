@@ -25,6 +25,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "fac53215
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+chrono = "0.4"
 anyhow = "1.0"
 log = "0.4"
 env_logger = "0.11"

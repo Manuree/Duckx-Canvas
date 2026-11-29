@@ -152,6 +152,8 @@ struct FieldMeta {
     disabled: bool,
     visible: bool,
     layout: NodeFieldLayout,
+    /// Stacked shell grows and its control fills the free height.
+    fill_height: bool,
 }
 
 impl FieldMeta {
@@ -169,6 +171,7 @@ impl FieldMeta {
             disabled: false,
             visible: true,
             layout: default_layout,
+            fill_height: false,
         }
     }
 }
@@ -415,6 +418,13 @@ fn render_field_shell(
     let body: AnyElement = match meta.layout {
         NodeFieldLayout::Stacked => {
             let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(gap));
+            if meta.fill_height {
+                col = col.flex_1().min_h_0();
+            } else {
+                // A height-locked card must not crush this row to 0. That zeroes the
+                // SVG icons inside (Resize steppers, Output Image actions).
+                col = col.flex_shrink_0();
+            }
 
             if display_label.is_some() || driven_resolved || reset_el.is_some() {
                 let mut hdr = div()
@@ -468,11 +478,28 @@ fn render_field_shell(
                 col = col.child(hdr);
             }
 
-            col = col.child(wrap_control_interaction(
-                control,
-                ctx.pass_through_clicks,
-                false,
-            ));
+            if meta.fill_height {
+                // Flex column so the preview's `flex_1` fills this shell, not just the wrapper.
+                col = col.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .when(!ctx.pass_through_clicks, |d| {
+                            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        })
+                        .child(control),
+                );
+            } else {
+                col = col.child(wrap_control_interaction(
+                    control,
+                    ctx.pass_through_clicks,
+                    false,
+                ));
+            }
             col.into_any_element()
         }
         NodeFieldLayout::Inline | NodeFieldLayout::Embedded => {
@@ -480,6 +507,7 @@ fn render_field_shell(
                 .id(SharedString::from(format!("{field_id}-row")))
                 .w_full()
                 .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -534,13 +562,19 @@ fn render_field_shell(
     };
 
     if let Some((note, note_color)) = extra_note {
+        let mut note_wrap = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(theme.frame.medium.padding));
+        if meta.fill_height {
+            note_wrap = note_wrap.flex_1().min_h_0();
+        } else {
+            note_wrap = note_wrap.flex_shrink_0();
+        }
         Some(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(theme.frame.medium.padding))
+            note_wrap
                 .child(body)
                 .child(
                     Text::new(note)
@@ -2697,7 +2731,7 @@ impl NodeRange {
         let disabled = self.meta.disabled || ctx.node_disabled;
         let interactive = !disabled && !driven && !ctx.pass_through_clicks;
         let theme = ctx.theme;
-        let sizes = ctx.density.sizes();
+        let sizes = theme.control_sizes(ctx.density);
         let lo = *self.bounds.start();
         let hi = *self.bounds.end();
         let span = (hi - lo).abs().max(f32::EPSILON);
@@ -3300,7 +3334,7 @@ impl NodeDisplay {
         }
         let field_id = ctx.field_id(&self.key);
         let theme = ctx.theme;
-        let sizes = ctx.density.sizes();
+        let sizes = theme.control_sizes(ctx.density);
         let gap = theme.frame.gap(FrameTier::Small);
 
         let mut val_text = Text::new(self.value.clone())
@@ -3379,6 +3413,7 @@ pub struct NodePreview {
     label: Option<SharedString>,
     show_label: bool,
     height: Pixels,
+    fill_height: bool,
     checkerboard: bool,
     bordered: bool,
     visible: bool,
@@ -3392,6 +3427,7 @@ impl NodePreview {
             label: None,
             show_label: true,
             height: px(88.0),
+            fill_height: false,
             checkerboard: false,
             bordered: true,
             visible: true,
@@ -3411,6 +3447,13 @@ impl NodePreview {
 
     pub fn height(mut self, height: Pixels) -> Self {
         self.height = height;
+        self
+    }
+
+    /// When `true`, the stacked shell is `flex_1` / `min_h_0` and the preview fills it.
+    /// [`Self::height`] stays the minimum. Defaults to `false` (fixed height).
+    pub fn fill_height(mut self, fill: bool) -> Self {
+        self.fill_height = fill;
         self
     }
 
@@ -3438,10 +3481,12 @@ impl NodePreview {
         let checker_a = to_hsla(theme.field.bg);
         let checker_b = to_hsla(theme.border.opacity(0.32));
 
-        let mut box_el = div()
-            .relative()
-            .w_full()
-            .h(self.height)
+        let preview_h = px(self.height.as_f32() * theme.ui_scale);
+        // Round only the well. The image sits in the padded inset with square corners,
+        // so it is not masked by the corner curve.
+        let mut well = div()
+            .absolute()
+            .inset_0()
             .rounded(radius)
             .bg(to_hsla(theme.field.bg))
             .overflow_hidden()
@@ -3450,11 +3495,11 @@ impl NodePreview {
             });
 
         if self.checkerboard {
-            box_el = box_el.child(
+            let cell = (8.0 * theme.ui_scale).max(2.0);
+            well = well.child(
                 canvas(
                     |bounds, _, _| bounds,
                     move |bounds, _, window, _| {
-                        let cell = 8.0;
                         let cols = (bounds.size.width.as_f32() / cell).ceil() as usize;
                         let rows = (bounds.size.height.as_f32() / cell).ceil() as usize;
                         for r in 0..rows {
@@ -3481,13 +3526,28 @@ impl NodePreview {
             );
         }
 
-        box_el = box_el.child(div().relative().size_full().child(self.content));
+        let box_el = div()
+            .relative()
+            .w_full()
+            .when(self.fill_height, |d| d.flex_1().min_h(preview_h))
+            .when(!self.fill_height, |d| d.h(preview_h))
+            .child(well)
+            .child(
+                div()
+                    .absolute()
+                    .top(radius)
+                    .left(radius)
+                    .right(radius)
+                    .bottom(radius)
+                    .child(self.content),
+            );
 
         let mut meta = FieldMeta::new(self.key, NodeFieldLayout::Stacked);
         meta.label = self.label;
         meta.show_label = self.show_label;
         meta.socket_key = None;
         meta.visible = self.visible;
+        meta.fill_height = self.fill_height;
 
         render_field_shell(
             ctx,
@@ -3642,6 +3702,7 @@ impl NodeStatus {
             div()
                 .w_full()
                 .min_w_0()
+                .flex_shrink_0()
                 .overflow_hidden()
                 .child(badge)
                 .into_any_element(),
@@ -3726,7 +3787,7 @@ impl NodeSection {
         }
         let field_id = ctx.field_id(&self.key);
         let theme = ctx.theme;
-        let sizes = ctx.density.sizes();
+        let sizes = theme.control_sizes(ctx.density);
         let pad = theme.frame.medium.padding;
         let gap = theme.frame.gap(FrameTier::Small);
         let small_r = px(theme.frame.radius(FrameTier::Small));
@@ -3780,6 +3841,7 @@ impl NodeSection {
 
         let mut section_shell = div()
             .w_full()
+            .flex_shrink_0()
             .p(px(pad))
             .rounded(small_r)
             .bg(to_hsla(theme.field.bg.opacity(0.45)))
@@ -3811,7 +3873,8 @@ pub struct NodeRow {
     key: SharedString,
     equal_width: bool,
     visible: bool,
-    items: Vec<NodeItem>,
+    /// `grow` is false for [`.fixed_child`](Self::fixed_child) slots.
+    items: Vec<(NodeItem, bool)>,
 }
 
 impl NodeRow {
@@ -3835,13 +3898,19 @@ impl NodeRow {
     }
 
     pub fn child(mut self, item: impl Into<NodeItem>) -> Self {
-        self.items.push(item.into());
+        self.items.push((item.into(), true));
+        self
+    }
+
+    /// A slot that stays at its content width. Growing siblings still share the rest.
+    pub fn fixed_child(mut self, item: impl Into<NodeItem>) -> Self {
+        self.items.push((item.into(), false));
         self
     }
 
     pub fn optional_child(mut self, item: Option<impl Into<NodeItem>>) -> Self {
         if let Some(it) = item {
-            self.items.push(it.into());
+            self.items.push((it.into(), true));
         }
         self
     }
@@ -3851,7 +3920,8 @@ impl NodeRow {
         I: IntoIterator,
         I::Item: Into<NodeItem>,
     {
-        self.items.extend(items.into_iter().map(Into::into));
+        self.items
+            .extend(items.into_iter().map(|item| (item.into(), true)));
         self
     }
 
@@ -3861,20 +3931,26 @@ impl NodeRow {
         }
         let _ = &self.key;
         let row_ctx = ctx.without_fixed_label_width();
-        let mut row = Row::new().gap_small().fill().theme(ctx.theme.clone());
+        let has_fixed = self.items.iter().any(|(_, grow)| !grow);
+        let mut row = Row::new()
+            .gap_small()
+            .fill()
+            .align_center(has_fixed)
+            .theme(ctx.theme.clone());
         let mut any_visible = false;
-        for item in self.items {
+        for (item, grow) in self.items {
             if let Some(el) = item.render_with_ctx(&row_ctx) {
                 any_visible = true;
                 row = row.child(
                     div()
                         .min_w_0()
-                        .when(self.equal_width, |d| d.flex_1())
+                        .when(grow && self.equal_width, |d| d.flex_1())
+                        .when(!grow, |d| d.flex_shrink_0())
                         .child(el),
                 );
             }
         }
-        any_visible.then(|| row.into_any_element())
+        any_visible.then(|| div().w_full().flex_shrink_0().child(row).into_any_element())
     }
 }
 
@@ -4107,5 +4183,12 @@ mod tests {
             NodeField::custom("cust", div()).into(),
         ];
         assert_eq!(items.len(), 20);
+    }
+
+    #[test]
+    fn node_preview_fill_height_defaults_false_and_builder_sets_true() {
+        let preview = NodePreview::new("preview", div());
+        assert!(!preview.fill_height);
+        assert!(preview.fill_height(true).fill_height);
     }
 }

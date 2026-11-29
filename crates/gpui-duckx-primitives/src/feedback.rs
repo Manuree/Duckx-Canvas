@@ -94,7 +94,7 @@ impl Render for TooltipView {
 impl RenderOnce for Tooltip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let has_desc = self.description.is_some();
 
         let title_text = Text::new(self.title)
@@ -290,7 +290,7 @@ impl Snackbar {
 impl RenderOnce for Snackbar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let accent = self.kind.accent(&theme);
 
         let mut row = Frame::medium()
@@ -362,6 +362,7 @@ impl RenderOnce for Snackbar {
 #[derive(IntoElement)]
 pub struct ProgressBar {
     progress: f32,
+    indeterminate_phase: Option<f32>,
     label: Option<SharedString>,
     show_percent: bool,
     width: Option<gpui::Pixels>,
@@ -374,6 +375,7 @@ impl ProgressBar {
     pub fn new(progress: f32) -> Self {
         Self {
             progress: progress.clamp(0.0, 1.0),
+            indeterminate_phase: None,
             label: None,
             show_percent: true,
             width: None,
@@ -381,6 +383,28 @@ impl ProgressBar {
             theme: None,
             density: None,
         }
+    }
+
+    /// Indeterminate sliding progress bar driven by a normalized animation phase (`0.0..1.0`).
+    pub fn indeterminate(phase: f32) -> Self {
+        Self {
+            progress: 0.0,
+            indeterminate_phase: Some(phase),
+            label: None,
+            show_percent: false,
+            width: None,
+            color: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn with_indeterminate(mut self, phase: Option<f32>) -> Self {
+        self.indeterminate_phase = phase;
+        if phase.is_some() {
+            self.show_percent = false;
+        }
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -417,7 +441,7 @@ impl ProgressBar {
 impl RenderOnce for ProgressBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let fill_color = self.color.unwrap_or(theme.accent);
         let radius = px(theme.frame.radius_min);
         let pct = (self.progress * 100.0).round() as u32;
@@ -429,7 +453,8 @@ impl RenderOnce for ProgressBar {
             root = root.w_full();
         }
 
-        if self.label.is_some() || self.show_percent {
+        let show_percent = self.show_percent && self.indeterminate_phase.is_none();
+        if self.label.is_some() || show_percent {
             let mut header = div()
                 .w_full()
                 .flex()
@@ -441,7 +466,7 @@ impl RenderOnce for ProgressBar {
             } else {
                 header = header.child(div());
             }
-            if self.show_percent {
+            if show_percent {
                 header = header.child(
                     Text::new(format!("{pct}%"))
                         .sm()
@@ -453,19 +478,44 @@ impl RenderOnce for ProgressBar {
             root = root.child(header);
         }
 
-        let track = div()
-            .w_full()
-            .h(px(sizes.slider_rail))
-            .rounded(radius)
-            .bg(to_hsla(theme.scrollbar.track))
-            .overflow_hidden()
-            .child(
-                div()
-                    .h_full()
-                    .rounded(radius)
-                    .bg(to_hsla(fill_color))
-                    .w(gpui::relative(self.progress)),
-            );
+        let track = if let Some(phase) = self.indeterminate_phase {
+            let phase = if phase.is_finite() {
+                phase.rem_euclid(1.0)
+            } else {
+                0.0
+            };
+            div()
+                .relative()
+                .w_full()
+                .h(px(sizes.slider_rail))
+                .rounded(radius)
+                .bg(to_hsla(theme.scrollbar.track))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(-0.35 + phase * 1.35))
+                        .w(gpui::relative(0.35))
+                        .rounded(radius)
+                        .bg(to_hsla(fill_color)),
+                )
+        } else {
+            div()
+                .w_full()
+                .h(px(sizes.slider_rail))
+                .rounded(radius)
+                .bg(to_hsla(theme.scrollbar.track))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .rounded(radius)
+                        .bg(to_hsla(fill_color))
+                        .w(gpui::relative(self.progress)),
+                )
+        };
 
         root.child(track)
     }
@@ -537,7 +587,7 @@ impl Badge {
 impl RenderOnce for Badge {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let tint = self.color.unwrap_or(theme.accent);
         let (bg, border, fg) = if self.filled {
             (tint.opacity(0.18), tint.opacity(0.45), tint)
@@ -1024,6 +1074,7 @@ pub struct Modal {
     title_actions: Vec<AnyElement>,
     tab_bar: Option<AnyElement>,
     body: Vec<AnyElement>,
+    leading: Vec<AnyElement>,
     actions: Vec<AnyElement>,
     overlays: Vec<AnyElement>,
     geometry: Option<ModalGeometry>,
@@ -1051,6 +1102,7 @@ impl Modal {
             title_actions: Vec::new(),
             tab_bar: None,
             body: Vec::new(),
+            leading: Vec::new(),
             actions: Vec::new(),
             overlays: Vec::new(),
             geometry: None,
@@ -1116,6 +1168,12 @@ impl Modal {
 
     pub fn child(mut self, el: impl IntoElement) -> Self {
         self.body.push(el.into_any_element());
+        self
+    }
+
+    /// Footer content placed at the leading edge, opposite [`.action`](Self::action).
+    pub fn leading(mut self, el: impl IntoElement) -> Self {
+        self.leading.push(el.into_any_element());
         self
     }
 
@@ -1186,7 +1244,7 @@ impl Modal {
 impl RenderOnce for Modal {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let is_floating = self.geometry.is_some();
         let fill_body = self
             .fill_body
@@ -1361,7 +1419,7 @@ impl RenderOnce for Modal {
             shell = shell.children(self.body);
         }
 
-        if !self.actions.is_empty() {
+        if !self.actions.is_empty() || !self.leading.is_empty() {
             let footer = Frame::medium()
                 .transparent()
                 .row()
@@ -1369,6 +1427,7 @@ impl RenderOnce for Modal {
                 .fill_width()
                 .theme(theme.clone())
                 .density(density)
+                .children(self.leading)
                 .child(div().flex_1())
                 .children(self.actions);
             shell = shell

@@ -17,12 +17,16 @@ const DEFAULT_THEME: &str = "builtin:duckx-light";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub active_theme_id: String,
+    /// Show the quick-open recent files strip in the canvas top bar.
+    #[serde(default)]
+    pub topbar_recent_enabled: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             active_theme_id: DEFAULT_THEME.to_string(),
+            topbar_recent_enabled: false,
         }
     }
 }
@@ -83,9 +87,18 @@ mod tests {
         let path = dir.join("config.json");
         let config = AppConfig {
             active_theme_id: "builtin:duckx-dark".into(),
+            topbar_recent_enabled: true,
         };
         config.save(&path).unwrap();
-        assert_eq!(AppConfig::load(&path).active_theme_id, "builtin:duckx-dark");
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded.active_theme_id, "builtin:duckx-dark");
+        assert!(loaded.topbar_recent_enabled);
+
+        let legacy_path = dir.join("legacy-config.json");
+        std::fs::write(&legacy_path, r#"{"active_theme_id":"builtin:duckx-dark"}"#).unwrap();
+        let legacy_loaded = AppConfig::load(&legacy_path);
+        assert_eq!(legacy_loaded.active_theme_id, "builtin:duckx-dark");
+        assert!(!legacy_loaded.topbar_recent_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

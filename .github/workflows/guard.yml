@@ -31,3 +31,51 @@ jobs:
       - name: Fetch Tabler Icons
         shell: pwsh
         run: ./scripts/fetch-icons.ps1
+
+  core-boundary:
+    name: Core API & UI Kit boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enforce 3 Core API boundary rules
+        run: |
+          failed=0
+
+          # 1. Headless Core & Render: no gpui dependency or non-comment import
+          core_deps=$(grep -En '^[[:space:]]*gpui([_-][a-z]+)?[[:space:]]*=' \
+            crates/duckx-core/Cargo.toml crates/duckx-render/Cargo.toml || true)
+          core_uses=$(grep -REn '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(use|extern[[:space:]]+crate)[[:space:]]+gpui\b' \
+            crates/duckx-core/src crates/duckx-render/src || true)
+          if [ -n "$core_deps" ] || [ -n "$core_uses" ]; then
+            echo "::error::duckx-core and duckx-render must remain headless (no gpui dependency or import):"
+            printf '%s\n%s\n' "$core_deps" "$core_uses" | grep -v '^$' | sed 's/^/  - /'
+            failed=1
+          fi
+
+          # 2. UI Kit decoupled from Core: no duckx-core / duckx-render dependency or non-comment import
+          kit_deps=$(grep -En '^[[:space:]]*duckx-(core|render)[[:space:]]*=' \
+            crates/gpui-duckx*/Cargo.toml || true)
+          kit_uses=$(grep -REn '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(use|extern[[:space:]]+crate)[[:space:]]+duckx_(core|render)\b' \
+            crates/gpui-duckx*/src || true)
+          if [ -n "$kit_deps" ] || [ -n "$kit_uses" ]; then
+            echo "::error::gpui-duckx* UI kit crates must not depend on or import duckx-core/duckx-render:"
+            printf '%s\n%s\n' "$kit_deps" "$kit_uses" | grep -v '^$' | sed 's/^/  - /'
+            failed=1
+          fi
+
+          # 3. Sealed Mutation Boundary: no public document_mut/remove_object and no .document_mut( in desktop UI
+          sealed_pub=$(grep -En '^[[:space:]]*pub[[:space:]]+fn[[:space:]]+(document_mut|remove_object)\b' \
+            crates/duckx-core/src/session.rs || true)
+          ui_doc_mut=$(grep -REn '\.document_mut\(' crates/duckx-app-desktop/src \
+            | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [ -n "$sealed_pub" ] || [ -n "$ui_doc_mut" ]; then
+            echo "::error::UI must mutate Document via Core Operators / view_state setters, never document_mut():"
+            printf '%s\n%s\n' "$sealed_pub" "$ui_doc_mut" | grep -v '^$' | sed 's/^/  - /'
+            failed=1
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "OK: Core API boundaries intact."

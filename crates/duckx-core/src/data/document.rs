@@ -1,15 +1,18 @@
 //! Document: objects, payloads, and the asset store (ROADMAP 2.2).
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::data::asset::AssetStore;
 use crate::data::nodes::Connection;
 use crate::data::object::Object;
-use crate::data::payload::{Image, Payload, Text, VectorPath};
+use crate::data::payload::{Draw, Image, Line, Payload, Text, VectorPath};
 use crate::data::spatial::SpatialIndex;
 use crate::data::state::ObjectState;
+use crate::data::{
+    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, Frame, Markdown, NodePayload, ScheduledTasks,
+    TodoList,
+};
 use crate::id::Arena;
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::{AssetId, ConnectionId, ObjectId, PayloadId};
@@ -35,6 +38,8 @@ pub enum DocumentError {
     DuplicateConnection,
     /// A path needs at least two points.
     InvalidPath,
+    /// A draw layer needs at least one non-empty stroke.
+    InvalidDraw,
     /// The image input is fed by a connection, so the stored asset stays put.
     Driven(ObjectId),
     /// The object is not an image.
@@ -54,6 +59,7 @@ impl fmt::Display for DocumentError {
             DocumentError::InputOccupied => write!(f, "input already connected"),
             DocumentError::ConnectionCycle => write!(f, "connection cycle"),
             DocumentError::InvalidPath => write!(f, "path needs at least two points"),
+            DocumentError::InvalidDraw => write!(f, "draw needs at least one stroke with points"),
             DocumentError::DuplicateConnection => write!(f, "duplicate connection id"),
             DocumentError::Driven(id) => write!(f, "driven image {id:?}"),
             DocumentError::NotImage(id) => write!(f, "not an image {id:?}"),
@@ -73,7 +79,6 @@ pub struct Document {
     index: SpatialIndex,
     next_z: i32,
     pub(in crate::data) connections: Arena<ConnectionId, Connection>,
-    pub(in crate::data) evaluated_images: HashMap<ObjectId, AssetId>,
 }
 
 impl Document {
@@ -105,13 +110,11 @@ impl Document {
     pub(crate) fn insert_loaded(&mut self, id: ObjectId, state: ObjectState) -> bool {
         let payload = state.payload;
         let payload_id = state.payload_id;
-        if let Some(asset) = payload.asset_id()
-            && !self.assets.retain(asset)
-        {
+        if !self.retain_payload_checked(&payload) {
             return false;
         }
         if !self.payloads.insert_at(payload_id, payload.clone()) {
-            self.release_payload(payload);
+            self.release_payload(&payload);
             return false;
         }
         let mut object = Object::new(
@@ -124,7 +127,7 @@ impl Document {
         object.set_generation(state.generation);
         if !self.objects.insert_at(id, object) {
             self.payloads.remove(payload_id);
-            self.release_payload(payload);
+            self.release_payload(&payload);
             return false;
         }
         if state.z_index >= self.next_z {
@@ -132,6 +135,27 @@ impl Document {
         }
         self.index_object(id);
         true
+    }
+
+    pub(crate) fn insert_loaded_payload_record(&mut self, payload: Payload) -> PayloadId {
+        self.payloads.insert(payload)
+    }
+
+    pub(crate) fn insert_loaded_object_record(
+        &mut self,
+        name: String,
+        parent: Option<ObjectId>,
+        transform: Transform2D,
+        z_index: i32,
+        payload_id: PayloadId,
+    ) -> ObjectId {
+        let object = Object::new(name, parent, transform, z_index, payload_id);
+        let id = self.objects.insert(object);
+        if z_index >= self.next_z {
+            self.next_z = z_index.saturating_add(1);
+        }
+        self.index_object(id);
+        id
     }
 
     pub fn payload(&self, id: PayloadId) -> Option<Payload> {
@@ -155,8 +179,15 @@ impl Document {
     }
 
     /// Front-most object whose world bounds contain `point`.
+    ///
+    /// A frame is chosen only when no other object contains the point, so a
+    /// frame can sit over objects without stealing their clicks.
     pub fn hit_test(&self, point: Vec2) -> Option<ObjectId> {
-        self.index.hit_test(point)
+        let hits = self.index.hits_at(point);
+        hits.iter()
+            .copied()
+            .find(|id| !crate::data::is_frame(self, *id))
+            .or_else(|| hits.first().copied())
     }
 
     pub fn asset_bytes(&self, id: AssetId) -> Option<Arc<[u8]>> {
@@ -224,12 +255,220 @@ impl Document {
         self.insert_object(name.into(), Payload::Text(text), transform, parent)
     }
 
+    /// Inserts a code block card.
+    pub fn add_code_block(
+        &mut self,
+        name: impl Into<String>,
+        code_block: CodeBlock,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(
+            name.into(),
+            Payload::CodeBlock(code_block),
+            transform,
+            parent,
+        )
+    }
+
+    /// Inserts a Markdown document card.
+    pub fn add_markdown(
+        &mut self,
+        name: impl Into<String>,
+        markdown: Markdown,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::Markdown(markdown), transform, parent)
+    }
+
+    /// Inserts a Bookmark card.
+    pub fn add_bookmark(
+        &mut self,
+        name: impl Into<String>,
+        bookmark: Bookmark,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::Bookmark(bookmark), transform, parent)
+    }
+
+    /// Inserts a grouping frame. Membership stays empty until an explicit parent edit.
+    pub fn add_frame(
+        &mut self,
+        name: impl Into<String>,
+        frame: Frame,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::Frame(frame), transform, parent)
+    }
+
+    /// Inserts a Todo List card.
+    pub fn add_todo_list(
+        &mut self,
+        name: impl Into<String>,
+        todo_list: TodoList,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::TodoList(todo_list), transform, parent)
+    }
+
+    /// Inserts a Scheduled Tasks card.
+    pub fn add_scheduled_tasks(
+        &mut self,
+        name: impl Into<String>,
+        scheduled_tasks: ScheduledTasks,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(
+            name.into(),
+            Payload::ScheduledTasks(scheduled_tasks),
+            transform,
+            parent,
+        )
+    }
+
+    /// Inserts a Copy Files card.
+    pub fn add_copy_files(
+        &mut self,
+        name: impl Into<String>,
+        copy_files: crate::data::CopyFiles,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(
+            name.into(),
+            Payload::CopyFiles(copy_files),
+            transform,
+            parent,
+        )
+    }
+
+    /// Inserts an Ascii Artboard card.
+    pub fn add_ascii_artboard(
+        &mut self,
+        name: impl Into<String>,
+        ascii_artboard: AsciiArtboard,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(
+            name.into(),
+            Payload::AsciiArtboard(ascii_artboard),
+            transform,
+            parent,
+        )
+    }
+
+    /// Inserts a Comic Grid object, retaining any panel image assets already in the store.
+    pub fn add_comic_grid(
+        &mut self,
+        name: impl Into<String>,
+        comic_grid: ComicGrid,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        let payload = Payload::ComicGrid(comic_grid);
+        if !self.retain_payload_checked(&payload) {
+            return Err(DocumentError::MissingAsset);
+        }
+        match self.insert_object(name.into(), payload.clone(), transform, parent) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                self.release_payload(&payload);
+                Err(err)
+            }
+        }
+    }
+
+    /// Inserts a cloned object with a pre-built [`Payload`], retaining any referenced assets.
+    pub(crate) fn insert_cloned_with_payload(
+        &mut self,
+        name: String,
+        payload: Payload,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        if let Payload::Path(path) = &payload
+            && path.points.len() < 2
+        {
+            return Err(DocumentError::InvalidPath);
+        }
+        if let Payload::Draw(draw) = &payload
+            && (draw.strokes.is_empty() || draw.strokes.iter().any(|s| s.points.is_empty()))
+        {
+            return Err(DocumentError::InvalidDraw);
+        }
+        self.require_parent(parent)?;
+        if !self.retain_payload_checked(&payload) {
+            return Err(DocumentError::MissingAsset);
+        }
+        match self.insert_object(name, payload.clone(), transform, parent) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                self.release_payload(&payload);
+                Err(err)
+            }
+        }
+    }
+
+    /// Inserts raw bytes into the deduplicated asset store and returns its [`AssetId`].
+    pub(crate) fn insert_asset_bytes(&mut self, bytes: &[u8]) -> AssetId {
+        self.assets.insert(bytes)
+    }
+
+    /// Inserts a freehand draw layer with at least one non-empty stroke.
+    pub fn add_draw(
+        &mut self,
+        name: impl Into<String>,
+        draw: Draw,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        if draw.strokes.is_empty() || draw.strokes.iter().any(|s| s.points.is_empty()) {
+            return Err(DocumentError::InvalidDraw);
+        }
+        self.insert_object(name.into(), Payload::Draw(draw), transform, parent)
+    }
+
+    /// Inserts a straight line or arrow segment.
+    pub fn add_line(
+        &mut self,
+        name: impl Into<String>,
+        line: Line,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::Line(line), transform, parent)
+    }
+
+    /// Inserts a processing or output node object.
+    pub fn add_node(
+        &mut self,
+        name: impl Into<String>,
+        mut node: NodePayload,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        node.sync_height();
+        self.insert_object(name.into(), Payload::Node(node), transform, parent)
+    }
+
     /// Replaces the payload record in place and refreshes the spatial index.
     ///
-    /// Asset retain counts are left alone. Text payloads do not own asset bytes.
+    /// Retains any assets referenced by `payload` before releasing those of the
+    /// replaced payload so shared or sole-owner assets are never evicted early.
     pub fn replace_payload(&mut self, id: ObjectId, payload: Payload) -> bool {
         if let Payload::Path(path) = &payload
             && path.points.len() < 2
+        {
+            return false;
+        }
+        if let Payload::Draw(draw) = &payload
+            && (draw.strokes.is_empty() || draw.strokes.iter().any(|s| s.points.is_empty()))
         {
             return false;
         }
@@ -237,10 +476,15 @@ impl Document {
             return false;
         };
         let payload_id = object.payload();
+        if !self.retain_payload_checked(&payload) {
+            return false;
+        }
         let Some(slot) = self.payloads.get_mut(payload_id) else {
+            self.release_payload(&payload);
             return false;
         };
-        *slot = payload;
+        let previous = std::mem::replace(slot, payload);
+        self.release_payload(&previous);
         if let Some(object) = self.objects.get_mut(id) {
             object.bump_generation();
         }
@@ -252,9 +496,7 @@ impl Document {
     pub fn clone_object(&mut self, id: ObjectId) -> Option<ObjectId> {
         let object = self.objects.get(id)?.clone();
         let payload = self.payloads.get(object.payload())?.clone();
-        if let Some(asset) = payload.asset_id()
-            && !self.assets.retain(asset)
-        {
+        if !self.retain_payload_checked(&payload) {
             return None;
         }
         let payload_id = self.payloads.insert(payload);
@@ -278,16 +520,11 @@ impl Document {
             };
             (object.parent(), object.payload())
         };
-        let asset = self
-            .payloads
-            .get(payload_id)
-            .and_then(|payload| payload.asset_id());
         self.detach_connections(id);
         self.reparent_children(id, parent);
         self.objects.remove(id);
-        self.payloads.remove(payload_id);
-        if let Some(asset) = asset {
-            self.assets.release(asset);
+        if let Some(removed) = self.payloads.remove(payload_id) {
+            self.release_payload(&removed);
         }
         self.index.remove(id);
         true
@@ -320,16 +557,14 @@ impl Document {
         if self.objects.contains(id) {
             return false;
         }
-        if let Some(asset) = state.payload.asset_id()
-            && !self.assets.retain(asset)
-        {
+        if !self.retain_payload_checked(&state.payload) {
             return false;
         }
         if !self
             .payloads
             .restore(state.payload_id, state.payload.clone())
         {
-            self.release_payload(state.payload.clone());
+            self.release_payload(&state.payload);
             return false;
         }
         let mut object = Object::new(
@@ -342,7 +577,7 @@ impl Document {
         object.set_generation(state.generation);
         if !self.objects.restore(id, object) {
             self.payloads.remove(state.payload_id);
-            self.release_payload(state.payload.clone());
+            self.release_payload(&state.payload);
             return false;
         }
         if state.z_index >= self.next_z {
@@ -352,16 +587,38 @@ impl Document {
         true
     }
 
-    pub(crate) fn retain_payload(&mut self, payload: Payload) {
-        if let Some(asset) = payload.asset_id() {
-            self.assets.retain(asset);
+    pub(crate) fn retain_payload_checked(&mut self, payload: &Payload) -> bool {
+        let mut retained = Vec::new();
+        let mut missing = false;
+        payload.for_each_asset(&mut |asset| {
+            if missing {
+                return;
+            }
+            if self.assets.retain(asset) {
+                retained.push(asset);
+            } else {
+                missing = true;
+            }
+        });
+        if missing {
+            for asset in retained {
+                self.assets.release(asset);
+            }
+            return false;
         }
+        true
     }
 
-    pub(crate) fn release_payload(&mut self, payload: Payload) {
-        if let Some(asset) = payload.asset_id() {
+    pub(crate) fn retain_payload(&mut self, payload: &Payload) {
+        payload.for_each_asset(&mut |asset| {
+            self.assets.retain(asset);
+        });
+    }
+
+    pub(crate) fn release_payload(&mut self, payload: &Payload) {
+        payload.for_each_asset(&mut |asset| {
             self.assets.release(asset);
-        }
+        });
     }
 
     pub fn set_transform(&mut self, id: ObjectId, transform: Transform2D) -> bool {
@@ -750,10 +1007,7 @@ mod tests {
         let err = doc
             .add_path(
                 "short",
-                VectorPath {
-                    points: vec![crate::PathPoint::corner(Vec2::ZERO)],
-                    closed: false,
-                },
+                VectorPath::from_parts(vec![crate::PathPoint::corner(Vec2::ZERO)], false),
                 Transform2D::IDENTITY,
                 None,
             )
@@ -763,10 +1017,10 @@ mod tests {
         let id = rect(&mut doc, "box");
         assert!(!doc.replace_payload(
             id,
-            Payload::Path(VectorPath {
-                points: vec![crate::PathPoint::corner(Vec2::ZERO)],
-                closed: true,
-            }),
+            Payload::Path(VectorPath::from_parts(
+                vec![crate::PathPoint::corner(Vec2::ZERO)],
+                true,
+            )),
         ));
         assert!(
             matches!(doc.object_payload(id), Some(Payload::Path(path)) if path.points.len() == 4)

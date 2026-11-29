@@ -1,0 +1,2180 @@
+//! Pull-based, per-node cached, cancellable background graph evaluation for Image nodes.
+//!
+//! Work is triggered from terminal sink nodes (such as [`NodeKind::ImageOutput`]),
+//! runs off the UI thread on a bounded worker pool from immutable [`NodeEvalSnapshot`]s,
+//! caches intermediate node results by `(node_id, input_fingerprint, params_hash, dims)`,
+//! and checks `AtomicBool` cancellation flags every 64 rows for responsive scrubbing.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::hash::{Hash, Hasher};
+use std::io::{BufWriter, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use duckx_core::{
+    AssetId, ChannelMode, Document, ImageInputSource, NodeKind, NodeParams, ObjectId, Payload,
+    PreviewResolution, SocketDir, SocketKey, SocketType,
+};
+use image::{DynamicImage, ImageFormat, RgbaImage};
+
+use crate::decode::DecodedImage;
+use crate::node_ops::{self, PixelRequest, RGB_NATIVE_SIZE};
+
+const STRIP_ROWS: u32 = 64;
+const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const CACHE_MAX_ENTRIES: usize = 64;
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeJobLane {
+    Preview,
+    FullSave,
+    /// Full-resolution bake used to drop the sink image onto the canvas.
+    Place,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EvalResolution {
+    Preview(PreviewResolution),
+    Full,
+}
+
+#[derive(Clone, Debug)]
+pub enum SourceImageInput {
+    Decoded(Arc<DecodedImage>),
+    Encoded(Arc<[u8]>),
+    /// Read on the worker. The paired [`AssetId`] is a path/mtime/length fingerprint.
+    File(PathBuf),
+}
+
+/// One image wire captured into a snapshot.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageWire {
+    pub to_socket: SocketKey,
+    pub from_object: ObjectId,
+    pub from_socket: SocketKey,
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalNodeSpec {
+    pub id: ObjectId,
+    pub params: NodeParams,
+    pub image_wires: Vec<ImageWire>,
+    pub scalar_inputs: HashMap<SocketKey, f32>,
+}
+
+/// Immutable, `Send`-safe snapshot of one sink's upstream subgraph.
+#[derive(Clone, Debug)]
+pub struct NodeEvalSnapshot {
+    pub sink_id: ObjectId,
+    pub nodes_topo: Vec<EvalNodeSpec>,
+    pub source_images: HashMap<ObjectId, (AssetId, SourceImageInput)>,
+    /// Image Input nodes in this subgraph that could not be opened.
+    pub load_errors: HashMap<ObjectId, String>,
+    pub resolution: EvalResolution,
+    pub save_path: Option<PathBuf>,
+}
+
+impl NodeEvalSnapshot {
+    /// Captures the upstream subgraph for `sink_id` without copying decoded pixel buffers.
+    pub fn capture(
+        doc: &Document,
+        sink_id: ObjectId,
+        resolution: EvalResolution,
+        save_path: Option<PathBuf>,
+        decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+    ) -> Option<Self> {
+        let Some(Payload::Node(sink_node)) = doc.object_payload(sink_id) else {
+            return None;
+        };
+        if !sink_node.kind().is_sink() {
+            return None;
+        }
+        let subgraph = doc.upstream_subgraph(sink_id);
+        let mut nodes_topo = Vec::new();
+        let mut source_images = HashMap::new();
+        let mut load_errors = HashMap::new();
+
+        for obj_id in subgraph {
+            let Some(payload) = doc.object_payload(obj_id) else {
+                continue;
+            };
+            match payload {
+                Payload::Image(img) => {
+                    let input = if let Some(decoded) = decoded_lookup(img.asset) {
+                        SourceImageInput::Decoded(Arc::new(decoded))
+                    } else if let Some(bytes) = doc.asset_bytes(img.asset) {
+                        SourceImageInput::Encoded(bytes)
+                    } else {
+                        return None;
+                    };
+                    source_images.insert(obj_id, (img.asset, input));
+                }
+                Payload::Node(node) => {
+                    if node.kind() == NodeKind::ImageInput {
+                        match prepare_image_input(doc, &node.params) {
+                            Ok(prepared) => {
+                                source_images.insert(obj_id, prepared);
+                            }
+                            Err(err) => {
+                                load_errors.insert(obj_id, err);
+                            }
+                        }
+                        continue;
+                    }
+                    if node.kind().is_lightweight() {
+                        continue;
+                    }
+                    let sockets = doc.object_sockets(obj_id);
+                    let mut image_wires = Vec::new();
+                    let mut scalar_inputs = HashMap::new();
+                    for (_, conn) in doc.connections_to(obj_id) {
+                        let Some(def) = sockets
+                            .iter()
+                            .find(|d| d.key == conn.to_socket && d.dir == SocketDir::In)
+                        else {
+                            continue;
+                        };
+                        match def.ty {
+                            SocketType::Image => image_wires.push(ImageWire {
+                                to_socket: conn.to_socket,
+                                from_object: conn.from_object,
+                                from_socket: conn.from_socket,
+                            }),
+                            SocketType::Number | SocketType::Bool => {
+                                let from_is_image = doc
+                                    .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                                    .is_some_and(|src| src.ty == SocketType::Image);
+                                if def.mask && from_is_image {
+                                    image_wires.push(ImageWire {
+                                        to_socket: conn.to_socket,
+                                        from_object: conn.from_object,
+                                        from_socket: conn.from_socket,
+                                    });
+                                } else if let Some(val) =
+                                    doc.eval_lightweight_output(conn.from_object, conn.from_socket)
+                                    && let Some(num) = val.as_number()
+                                {
+                                    scalar_inputs.insert(conn.to_socket, num);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Blank text wires (unit, background) are not scalar numbers.
+                    // Bake the resolved page so the worker fills the wired size.
+                    let mut params = node.params.clone();
+                    if params.kind() == NodeKind::Blank
+                        && let Some(resolved) = doc.resolved_blank_params(obj_id)
+                    {
+                        params = resolved;
+                    }
+                    nodes_topo.push(EvalNodeSpec {
+                        id: obj_id,
+                        params,
+                        image_wires,
+                        scalar_inputs,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Some(Self {
+            sink_id,
+            nodes_topo,
+            source_images,
+            load_errors,
+            resolution,
+            save_path,
+        })
+    }
+}
+
+fn prepare_image_input(
+    doc: &Document,
+    params: &NodeParams,
+) -> Result<(AssetId, SourceImageInput), String> {
+    let NodeParams::ImageInput { source } = params else {
+        return Err("Image Input has no file".to_string());
+    };
+    match ImageInputSource::parse(source) {
+        ImageInputSource::Empty => Err("Image Input has no file".to_string()),
+        ImageInputSource::Path(path) => {
+            let path = PathBuf::from(path);
+            let asset = file_fingerprint(&path)?;
+            Ok((asset, SourceImageInput::File(path)))
+        }
+        ImageInputSource::Canvas { index, generation } => {
+            let Some((id, _)) = doc
+                .iter_objects()
+                .find(|(id, _)| id.index() == index && id.generation() == generation)
+            else {
+                return Err("Canvas image reference was not found".to_string());
+            };
+            let Some(Payload::Image(img)) = doc.object_payload(id) else {
+                return Err("Canvas image reference was not found".to_string());
+            };
+            let Some(bytes) = doc.asset_bytes(img.asset) else {
+                return Err("Canvas image has no pixel data".to_string());
+            };
+            Ok((img.asset, SourceImageInput::Encoded(bytes)))
+        }
+    }
+}
+
+fn file_fingerprint(path: &Path) -> Result<AssetId, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|_| format!("Image file not found: {}", path.display()))?;
+    if !meta.is_file() {
+        return Err("Image Input source is not a file".to_string());
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(path.to_string_lossy().as_bytes());
+    buf.extend_from_slice(&meta.len().to_le_bytes());
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        buf.extend_from_slice(&dur.as_nanos().to_le_bytes());
+    }
+    Ok(hash_32(&buf))
+}
+
+fn hash_32(bytes: &[u8]) -> AssetId {
+    let mut out = [0u8; 32];
+    for (i, chunk) in out.chunks_mut(8).enumerate() {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        i.hash(&mut hasher);
+        bytes.hash(&mut hasher);
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    AssetId::from_digest(out)
+}
+
+#[derive(Debug)]
+pub enum NodeEvalEvent {
+    Progress {
+        sink_id: ObjectId,
+        job_id: u64,
+        lane: NodeJobLane,
+        progress: f32,
+        stage: String,
+    },
+    Finished {
+        sink_id: ObjectId,
+        job_id: u64,
+        lane: NodeJobLane,
+        image: DecodedImage,
+        full_dims: (u32, u32),
+        bgra: Option<Vec<u8>>,
+        saved_path: Option<PathBuf>,
+        elapsed_ms: u64,
+    },
+    Cancelled {
+        sink_id: ObjectId,
+        job_id: u64,
+        lane: NodeJobLane,
+    },
+    Failed {
+        sink_id: ObjectId,
+        job_id: u64,
+        lane: NodeJobLane,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CacheKey {
+    Source {
+        asset: AssetId,
+        width: u32,
+        height: u32,
+    },
+    Node {
+        node_id: ObjectId,
+        input_fp: u64,
+        params_fp: u64,
+        socket: SocketKey,
+        width: u32,
+        height: u32,
+    },
+}
+
+struct CachedImage {
+    image: Arc<DecodedImage>,
+    fingerprint: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct NodeImageCache {
+    entries: HashMap<CacheKey, CachedImage>,
+    lru: VecDeque<CacheKey>,
+    total_bytes: usize,
+}
+
+impl NodeImageCache {
+    fn get(&mut self, key: &CacheKey) -> Option<(Arc<DecodedImage>, u64)> {
+        let entry = self.entries.get(key)?;
+        let out = (Arc::clone(&entry.image), entry.fingerprint);
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key.clone());
+        Some(out)
+    }
+
+    fn insert(&mut self, key: CacheKey, image: Arc<DecodedImage>, fingerprint: u64) {
+        let bytes = image.rgba.len();
+        if bytes > CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+                self.lru.remove(pos);
+            }
+        }
+        while (self.total_bytes + bytes > CACHE_MAX_BYTES
+            || self.entries.len() >= CACHE_MAX_ENTRIES)
+            && let Some(evict_key) = self.lru.pop_front()
+        {
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.lru.push_back(key.clone());
+        self.entries.insert(
+            key,
+            CachedImage {
+                image,
+                fingerprint,
+                bytes,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+}
+
+struct EvalJob {
+    job_id: u64,
+    lane: NodeJobLane,
+    snapshot: NodeEvalSnapshot,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    queue: VecDeque<EvalJob>,
+    shutdown: bool,
+}
+
+/// Persistent worker pool and per-node LRU cache for async graph evaluation.
+pub struct NodeEvalEngine {
+    next_job_id: u64,
+    active_cancels: HashMap<(ObjectId, NodeJobLane), (u64, Arc<AtomicBool>)>,
+    shared: Arc<(Mutex<QueueState>, Condvar)>,
+    cache: Arc<Mutex<NodeImageCache>>,
+    tx: mpsc::Sender<NodeEvalEvent>,
+    rx: Receiver<NodeEvalEvent>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Default for NodeEvalEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeEvalEngine {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            next_job_id: 0,
+            active_cancels: HashMap::new(),
+            shared: Arc::new((Mutex::new(QueueState::default()), Condvar::new())),
+            cache: Arc::new(Mutex::new(NodeImageCache::default())),
+            tx,
+            rx,
+            workers: Vec::new(),
+        }
+    }
+
+    fn ensure_workers(&mut self) {
+        if !self.workers.is_empty() {
+            return;
+        }
+        let count = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, 2))
+            .unwrap_or(1);
+        for idx in 0..count {
+            let shared = Arc::clone(&self.shared);
+            let cache = Arc::clone(&self.cache);
+            let tx = self.tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("duckx-node-eval-{idx}"))
+                .spawn(move || worker_loop(&shared, &cache, &tx))
+                .expect("spawn node eval worker");
+            self.workers.push(handle);
+        }
+    }
+
+    /// Submits an evaluation job for `(snapshot.sink_id, lane)`, immediately cancelling
+    /// any previous queued or in-flight job for that same sink and lane.
+    pub fn submit(
+        &mut self,
+        lane: NodeJobLane,
+        snapshot: NodeEvalSnapshot,
+    ) -> (u64, Arc<AtomicBool>) {
+        self.ensure_workers();
+        let sink_id = snapshot.sink_id;
+        if let Some((_, old_cancel)) = self.active_cancels.remove(&(sink_id, lane)) {
+            old_cancel.store(true, Ordering::Relaxed);
+        }
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        let job_id = self.next_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_cancels
+            .insert((sink_id, lane), (job_id, Arc::clone(&cancel)));
+
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            for queued in &state.queue {
+                if queued.snapshot.sink_id == sink_id && queued.lane == lane {
+                    queued.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            state
+                .queue
+                .retain(|q| !(q.snapshot.sink_id == sink_id && q.lane == lane));
+            state.queue.push_back(EvalJob {
+                job_id,
+                lane,
+                snapshot,
+                cancel: Arc::clone(&cancel),
+            });
+            cvar.notify_one();
+        }
+        (job_id, cancel)
+    }
+
+    /// Cancels both preview and full-save jobs for `sink_id`.
+    pub fn cancel_sink(&mut self, sink_id: ObjectId) {
+        for lane in [
+            NodeJobLane::Preview,
+            NodeJobLane::FullSave,
+            NodeJobLane::Place,
+        ] {
+            if let Some((_, cancel)) = self.active_cancels.remove(&(sink_id, lane)) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            for queued in &state.queue {
+                if queued.snapshot.sink_id == sink_id {
+                    queued.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            state.queue.retain(|q| q.snapshot.sink_id != sink_id);
+        }
+    }
+
+    /// Cancels a specific job by `job_id`.
+    pub fn cancel_job(&mut self, job_id: u64) {
+        self.active_cancels.retain(|_, (id, cancel)| {
+            if *id == job_id {
+                cancel.store(true, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.queue.retain(|q| q.job_id != job_id);
+        }
+    }
+
+    /// Cancels all queued and running jobs.
+    pub fn cancel_all(&mut self) {
+        for (_, (_, cancel)) in self.active_cancels.drain() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            for q in state.queue.drain(..) {
+                q.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Clears the intermediate node image cache (e.g., on document switch).
+    pub fn invalidate_cache(&mut self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.active_cancels.is_empty()
+    }
+
+    /// Drains all pending worker events. Safe to call every UI frame.
+    pub fn poll(&mut self) -> Vec<NodeEvalEvent> {
+        let mut out = Vec::new();
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    match &ev {
+                        NodeEvalEvent::Finished {
+                            sink_id,
+                            job_id,
+                            lane,
+                            ..
+                        }
+                        | NodeEvalEvent::Cancelled {
+                            sink_id,
+                            job_id,
+                            lane,
+                        }
+                        | NodeEvalEvent::Failed {
+                            sink_id,
+                            job_id,
+                            lane,
+                            ..
+                        } => {
+                            if let Some((active_id, _)) =
+                                self.active_cancels.get(&(*sink_id, *lane))
+                                && *active_id == *job_id
+                            {
+                                self.active_cancels.remove(&(*sink_id, *lane));
+                            }
+                        }
+                        NodeEvalEvent::Progress { .. } => {}
+                    }
+                    out.push(ev);
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        out
+    }
+}
+
+impl Drop for NodeEvalEngine {
+    fn drop(&mut self) {
+        self.cancel_all();
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(
+    shared: &Arc<(Mutex<QueueState>, Condvar)>,
+    cache: &Arc<Mutex<NodeImageCache>>,
+    tx: &mpsc::Sender<NodeEvalEvent>,
+) {
+    let (lock, cvar) = &**shared;
+    loop {
+        let job = {
+            let Ok(mut state) = lock.lock() else {
+                break;
+            };
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if let Some(job) = state.queue.pop_front() {
+                    break job;
+                }
+                let Ok(guard) = cvar.wait(state) else {
+                    return;
+                };
+                state = guard;
+            }
+        };
+
+        if job.cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(NodeEvalEvent::Cancelled {
+                sink_id: job.snapshot.sink_id,
+                job_id: job.job_id,
+                lane: job.lane,
+            });
+            continue;
+        }
+
+        let started = Instant::now();
+        // Load the flag after the job returns. A parameter edit can set it while
+        // this worker is already on an error path (`No image connected`, and similar).
+        let cancel = job.cancel.load(Ordering::Relaxed);
+        match classify_terminal(cancel, execute_job(&job, cache, tx)) {
+            Ok(Some((image, full_dims, bgra, saved_path))) => {
+                let _ = tx.send(NodeEvalEvent::Finished {
+                    sink_id: job.snapshot.sink_id,
+                    job_id: job.job_id,
+                    lane: job.lane,
+                    image,
+                    full_dims,
+                    bgra,
+                    saved_path,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+            Ok(None) => {
+                let _ = tx.send(NodeEvalEvent::Cancelled {
+                    sink_id: job.snapshot.sink_id,
+                    job_id: job.job_id,
+                    lane: job.lane,
+                });
+            }
+            Err(error) => {
+                let _ = tx.send(NodeEvalEvent::Failed {
+                    sink_id: job.snapshot.sink_id,
+                    job_id: job.job_id,
+                    lane: job.lane,
+                    error,
+                });
+            }
+        }
+    }
+}
+
+type JobOutput = (DecodedImage, (u32, u32), Option<Vec<u8>>, Option<PathBuf>);
+
+/// A job whose cancel flag is set has been superseded (parameter edit, new submit,
+/// or an explicit stop). Its error is not a failure of the graph the user still has.
+fn classify_terminal<T>(
+    cancel: bool,
+    result: Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    match result {
+        Err(_) if cancel => Ok(None),
+        other => other,
+    }
+}
+
+fn execute_job(
+    job: &EvalJob,
+    cache: &Arc<Mutex<NodeImageCache>>,
+    tx: &mpsc::Sender<NodeEvalEvent>,
+) -> Result<Option<JobOutput>, String> {
+    let snap = &job.snapshot;
+    let cancel = &job.cancel;
+    let total_steps = (snap.nodes_topo.len() + snap.source_images.len()).max(1) as f32;
+    let mut step = 0usize;
+
+    let mut resolved: HashMap<(ObjectId, SocketKey), (Arc<DecodedImage>, u64)> =
+        HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
+    let mut full_dims: Option<(u32, u32)> = None;
+
+    for (&obj_id, (asset_id, src)) in &snap.source_images {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let decoded: Arc<DecodedImage> = match src {
+            SourceImageInput::Decoded(img) => Arc::clone(img),
+            SourceImageInput::Encoded(bytes) => {
+                let Some(img) = decode_encoded(bytes, cancel)? else {
+                    return Ok(None);
+                };
+                img
+            }
+            SourceImageInput::File(path) => {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| format!("Read image failed ({}): {e}", path.display()))?;
+                let Some(img) = decode_encoded(&bytes, cancel)? else {
+                    return Ok(None);
+                };
+                img
+            }
+        };
+        let src_dims = (decoded.width.max(1), decoded.height.max(1));
+        full_dims.get_or_insert(src_dims);
+
+        let (tw, th) = match snap.resolution {
+            EvalResolution::Full => src_dims,
+            EvalResolution::Preview(res) => res.target_dimensions(src_dims.0, src_dims.1),
+        };
+        let (final_img, fp) = if (tw, th) == src_dims {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            asset_id.hash(&mut h);
+            src_dims.hash(&mut h);
+            (decoded, h.finish())
+        } else {
+            let key = CacheKey::Source {
+                asset: *asset_id,
+                width: tw,
+                height: th,
+            };
+            let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let Some(resized) = resize_bilinear_cancellable(&decoded, tw, th, cancel) else {
+                    return Ok(None);
+                };
+                let arc = Arc::new(resized);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                asset_id.hash(&mut h);
+                tw.hash(&mut h);
+                th.hash(&mut h);
+                let fp = h.finish();
+                if let Ok(mut c) = cache.lock() {
+                    c.insert(key, Arc::clone(&arc), fp);
+                }
+                (arc, fp)
+            }
+        };
+        resolved.insert((obj_id, SocketKey::IMAGE), (final_img, fp));
+        step += 1;
+        let _ = tx.send(NodeEvalEvent::Progress {
+            sink_id: snap.sink_id,
+            job_id: job.job_id,
+            lane: job.lane,
+            progress: (step as f32 / total_steps).clamp(0.05, 0.9),
+            stage: "Preparing source".to_string(),
+        });
+    }
+
+    let mut sink_image: Option<Arc<DecodedImage>> = None;
+
+    for node in &snap.nodes_topo {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let mut images: HashMap<SocketKey, Arc<DecodedImage>> = HashMap::new();
+        let mut input_fp_hasher = std::collections::hash_map::DefaultHasher::new();
+        snap.resolution.hash(&mut input_fp_hasher);
+        let mut wires = node.image_wires.clone();
+        wires.sort_by_key(|wire| wire.to_socket.as_str());
+        for wire in &wires {
+            if let Some(err) = snap.load_errors.get(&wire.from_object) {
+                return Err(err.clone());
+            }
+            let Some((img, fp)) = resolved.get(&(wire.from_object, wire.from_socket)) else {
+                return Err(format!(
+                    "Missing upstream image ({})",
+                    wire.to_socket.display_label()
+                ));
+            };
+            wire.to_socket.hash(&mut input_fp_hasher);
+            fp.hash(&mut input_fp_hasher);
+            images.insert(wire.to_socket, Arc::clone(img));
+        }
+        let input_fp = input_fp_hasher.finish();
+        let effective_params = resolve_node_params(node);
+        let params_fp = hash_params_for_node(&effective_params, node);
+        let resize_to = resize_plan(node, &images, &effective_params, snap.resolution);
+        let rgb_size = scale_dims(RGB_NATIVE_SIZE, RGB_NATIVE_SIZE, snap.resolution);
+        let blank_native = effective_params.blank_pixel_size();
+        let blank_size = blank_native
+            .map(|(w, h)| scale_dims(w, h, snap.resolution))
+            .unwrap_or((1, 1));
+        let pixel_scale = buffer_pixel_scale(snap.resolution);
+        if matches!(effective_params, NodeParams::RgbColor { .. }) {
+            full_dims.get_or_insert((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE));
+        }
+        if let Some(native) = blank_native {
+            full_dims.get_or_insert(native);
+        }
+        let planned = node_ops::planned_output_size(
+            &effective_params,
+            &images,
+            resize_to,
+            rgb_size,
+            blank_size,
+            pixel_scale,
+        );
+
+        let outputs = match &effective_params {
+            NodeParams::ImageOutput(_) => {
+                let Some(img) = images.get(&SocketKey::IMAGE) else {
+                    return Err("No image connected".to_string());
+                };
+                vec![(SocketKey::IMAGE, Arc::clone(img))]
+            }
+            NodeParams::Invert { .. } | NodeParams::Levels { .. } => {
+                let Some(img) = images.get(&SocketKey::IMAGE) else {
+                    return Err("No image connected".to_string());
+                };
+                let key = CacheKey::Node {
+                    node_id: node.id,
+                    input_fp,
+                    params_fp,
+                    socket: SocketKey::IMAGE,
+                    width: img.width,
+                    height: img.height,
+                };
+                let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
+                if let Some((hit, _)) = cached {
+                    vec![(SocketKey::IMAGE, hit)]
+                } else {
+                    let Some(processed) = eval_image_node(img, &effective_params, cancel)? else {
+                        return Ok(None);
+                    };
+                    let arc = Arc::new(processed);
+                    remember(cache, key, &arc, input_fp, params_fp);
+                    vec![(SocketKey::IMAGE, arc)]
+                }
+            }
+            _ => {
+                let sockets = output_sockets(&effective_params);
+                let mut cached_outputs = Vec::with_capacity(sockets.len());
+                let mut all_hit = true;
+                for socket in sockets {
+                    let key = CacheKey::Node {
+                        node_id: node.id,
+                        input_fp,
+                        params_fp,
+                        socket: *socket,
+                        width: planned.0,
+                        height: planned.1,
+                    };
+                    if let Some((hit, _)) = cache.lock().ok().and_then(|mut c| c.get(&key)) {
+                        cached_outputs.push((*socket, hit));
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit && cached_outputs.len() == sockets.len() {
+                    cached_outputs
+                } else {
+                    let request = PixelRequest {
+                        images: &images,
+                        params: &effective_params,
+                        resize_to,
+                        rgb_size,
+                        blank_size,
+                        pixel_scale,
+                        cancel,
+                    };
+                    let Some(produced) = node_ops::apply(&request)? else {
+                        return Ok(None);
+                    };
+                    let mut stored = Vec::with_capacity(produced.len());
+                    for (socket, image) in produced {
+                        let arc = Arc::new(image);
+                        let key = CacheKey::Node {
+                            node_id: node.id,
+                            input_fp,
+                            params_fp,
+                            socket,
+                            width: arc.width,
+                            height: arc.height,
+                        };
+                        remember(cache, key, &arc, input_fp, params_fp);
+                        stored.push((socket, arc));
+                    }
+                    stored
+                }
+            }
+        };
+
+        for (socket, img) in &outputs {
+            if node.id == snap.sink_id && *socket == SocketKey::IMAGE {
+                sink_image = Some(Arc::clone(img));
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            node.id.hash(&mut h);
+            socket.hash(&mut h);
+            input_fp.hash(&mut h);
+            params_fp.hash(&mut h);
+            resolved.insert((node.id, *socket), (Arc::clone(img), h.finish()));
+        }
+        step += 1;
+        let _ = tx.send(NodeEvalEvent::Progress {
+            sink_id: snap.sink_id,
+            job_id: job.job_id,
+            lane: job.lane,
+            progress: (step as f32 / total_steps).clamp(0.1, 0.92),
+            stage: node.params.kind().default_title().to_string(),
+        });
+    }
+
+    let Some(final_arc) = sink_image else {
+        return Err("Output node produced no image".to_string());
+    };
+    let final_image = (*final_arc).clone();
+    let full_dims = full_dims.unwrap_or((final_image.width, final_image.height));
+
+    let bgra = if job.lane == NodeJobLane::Preview {
+        let Some(swizzled) = swizzle_rgba_to_bgra_cancellable(&final_image.rgba, cancel) else {
+            return Ok(None);
+        };
+        Some(swizzled)
+    } else {
+        None
+    };
+
+    let saved_path = if let Some(path) = &snap.save_path {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let _ = tx.send(NodeEvalEvent::Progress {
+            sink_id: snap.sink_id,
+            job_id: job.job_id,
+            lane: job.lane,
+            progress: 0.95,
+            stage: "Saving file".to_string(),
+        });
+        if !save_image_atomic_no_mkdir(&final_image, path, cancel)? {
+            return Ok(None);
+        }
+        Some(path.clone())
+    } else {
+        None
+    };
+
+    Ok(Some((final_image, full_dims, bgra, saved_path)))
+}
+
+fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
+    let mut params = node.params.clone();
+    let take = |slot: &mut f32, key: SocketKey| {
+        if let Some(&v) = node.scalar_inputs.get(&key) {
+            *slot = v;
+        }
+    };
+    match &mut params {
+        NodeParams::Invert { amount } => take(amount, SocketKey::AMOUNT),
+        NodeParams::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        } => {
+            take(in_black, SocketKey::IN_BLACK);
+            take(in_white, SocketKey::IN_WHITE);
+            take(gamma, SocketKey::GAMMA);
+            take(out_black, SocketKey::OUT_BLACK);
+            take(out_white, SocketKey::OUT_WHITE);
+        }
+        NodeParams::RgbColor { r, g, b } => {
+            take(r, SocketKey::R);
+            take(g, SocketKey::G);
+            take(b, SocketKey::BL);
+        }
+        NodeParams::Hsl {
+            hue,
+            saturation,
+            lightness,
+        } => {
+            take(hue, SocketKey::HUE);
+            take(saturation, SocketKey::SATURATION);
+            take(lightness, SocketKey::LIGHTNESS);
+        }
+        NodeParams::Threshold { threshold } => take(threshold, SocketKey::THRESHOLD),
+        NodeParams::Filters { radius, .. } => take(radius, SocketKey::RADIUS),
+        NodeParams::BlendingEffect { opacity, .. } => take(opacity, SocketKey::OPACITY),
+        NodeParams::Mix { factor } => take(factor, SocketKey::FACTOR),
+        NodeParams::Transform {
+            x,
+            y,
+            rotation,
+            scale,
+        } => {
+            take(x, SocketKey::X);
+            take(y, SocketKey::Y);
+            take(rotation, SocketKey::ROTATION);
+            take(scale, SocketKey::SCALE);
+        }
+        // Resize W/H wires are the base size, not a replacement for the typed output.
+        NodeParams::ResizeImage { .. } => {}
+        _ => {}
+    }
+    params.sanitize();
+    params
+}
+
+fn buffer_pixel_scale(resolution: EvalResolution) -> f32 {
+    match resolution {
+        EvalResolution::Full => 1.0,
+        EvalResolution::Preview(PreviewResolution::Percent(percent)) => {
+            (percent as f32 / 100.0).clamp(0.01, 1.0)
+        }
+        // Long-edge preview scales each source differently, so offsets stay
+        // in the pixels of the buffer the node actually receives.
+        EvalResolution::Preview(PreviewResolution::LongEdge(_)) => 1.0,
+    }
+}
+
+fn scale_dims(w: u32, h: u32, resolution: EvalResolution) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    match resolution {
+        EvalResolution::Full => (w, h),
+        EvalResolution::Preview(res) => res.target_dimensions(w, h),
+    }
+}
+
+fn dim_from_scalar(v: f32) -> u32 {
+    if !v.is_finite() {
+        return 1;
+    }
+    v.round().clamp(1.0, 16_384.0) as u32
+}
+
+fn resize_plan(
+    node: &EvalNodeSpec,
+    images: &HashMap<SocketKey, Arc<DecodedImage>>,
+    params: &NodeParams,
+    resolution: EvalResolution,
+) -> Option<(u32, u32)> {
+    let NodeParams::ResizeImage {
+        fit,
+        width,
+        height,
+        scale,
+        long_edge,
+        ..
+    } = params
+    else {
+        return None;
+    };
+    let (img_w, img_h) = images
+        .get(&SocketKey::IMAGE)
+        .map(|img| (img.width.max(1), img.height.max(1)))
+        .unwrap_or((1, 1));
+    let base_w = node
+        .scalar_inputs
+        .get(&SocketKey::WIDTH)
+        .copied()
+        .map(dim_from_scalar)
+        .unwrap_or(img_w);
+    let base_h = node
+        .scalar_inputs
+        .get(&SocketKey::HEIGHT)
+        .copied()
+        .map(dim_from_scalar)
+        .unwrap_or(img_h);
+    let (w, h) = fit.output_size(*width, *height, *scale, *long_edge, base_w, base_h);
+    Some(scale_dims(w, h, resolution))
+}
+
+const OUT_IMAGE: [SocketKey; 1] = [SocketKey::IMAGE];
+const OUT_CHANNELS: [SocketKey; 4] = [SocketKey::R, SocketKey::G, SocketKey::BL, SocketKey::ALPHA];
+
+fn output_sockets(params: &NodeParams) -> &'static [SocketKey] {
+    match params {
+        NodeParams::Channels {
+            mode: ChannelMode::Separate,
+        } => &OUT_CHANNELS,
+        _ => &OUT_IMAGE,
+    }
+}
+
+fn remember(
+    cache: &Arc<Mutex<NodeImageCache>>,
+    key: CacheKey,
+    image: &Arc<DecodedImage>,
+    input_fp: u64,
+    params_fp: u64,
+) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    input_fp.hash(&mut hasher);
+    params_fp.hash(&mut hasher);
+    if let CacheKey::Node { socket, .. } = &key {
+        socket.hash(&mut hasher);
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, Arc::clone(image), hasher.finish());
+    }
+}
+
+fn decode_encoded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Arc<DecodedImage>>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let rgba_img = img.to_rgba8();
+    Ok(Some(Arc::new(DecodedImage {
+        width: rgba_img.width(),
+        height: rgba_img.height(),
+        rgba: Arc::<[u8]>::from(rgba_img.into_raw()),
+    })))
+}
+
+fn hash_params_for_node(params: &NodeParams, node: &EvalNodeSpec) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    params.eval_hash(&mut h);
+    if matches!(params, NodeParams::ResizeImage { .. }) {
+        hash_resize_scalar(node.scalar_inputs.get(&SocketKey::WIDTH), &mut h);
+        hash_resize_scalar(node.scalar_inputs.get(&SocketKey::HEIGHT), &mut h);
+    }
+    h.finish()
+}
+
+fn hash_resize_scalar(value: Option<&f32>, hasher: &mut impl std::hash::Hasher) {
+    match value {
+        Some(v) => v.to_bits().hash(hasher),
+        None => 0u8.hash(hasher),
+    }
+}
+
+fn eval_image_node(
+    input: &DecodedImage,
+    params: &NodeParams,
+    cancel: &AtomicBool,
+) -> Result<Option<DecodedImage>, String> {
+    let w = input.width;
+    let h = input.height;
+    let src = &input.rgba;
+    if src.len() < (w as usize) * (h as usize) * 4 {
+        return Err("Corrupt image buffer".to_string());
+    }
+    let mut dst = vec![0u8; (w as usize) * (h as usize) * 4];
+    let row_bytes = (w as usize) * 4;
+
+    match params {
+        NodeParams::Invert { amount } => {
+            let t = (amount / 100.0).clamp(0.0, 1.0);
+            let mut y = 0u32;
+            while y < h {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let y_end = (y + STRIP_ROWS).min(h);
+                let start = y as usize * row_bytes;
+                let end = y_end as usize * row_bytes;
+                for (s, d) in src[start..end]
+                    .chunks_exact(4)
+                    .zip(dst[start..end].chunks_exact_mut(4))
+                {
+                    if (t - 1.0).abs() <= 1e-4 {
+                        d[0] = 255 - s[0];
+                        d[1] = 255 - s[1];
+                        d[2] = 255 - s[2];
+                    } else if t <= 1e-4 {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                    } else {
+                        for c in 0..3 {
+                            let inv = 255.0 - s[c] as f32;
+                            d[c] = (s[c] as f32 + (inv - s[c] as f32) * t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    d[3] = s[3];
+                }
+                y = y_end;
+            }
+        }
+        NodeParams::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        } => {
+            let lut = build_levels_lut(*in_black, *in_white, *gamma, *out_black, *out_white);
+            let mut y = 0u32;
+            while y < h {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let y_end = (y + STRIP_ROWS).min(h);
+                let start = y as usize * row_bytes;
+                let end = y_end as usize * row_bytes;
+                for (s, d) in src[start..end]
+                    .chunks_exact(4)
+                    .zip(dst[start..end].chunks_exact_mut(4))
+                {
+                    d[0] = lut[s[0] as usize];
+                    d[1] = lut[s[1] as usize];
+                    d[2] = lut[s[2] as usize];
+                    d[3] = s[3];
+                }
+                y = y_end;
+            }
+        }
+        NodeParams::ImageOutput(_) | NodeParams::Value { .. } | NodeParams::Math { .. } => {
+            return Ok(Some(input.clone()));
+        }
+        other => {
+            return Err(format!(
+                "{} is not implemented on the single-image path",
+                other.kind().default_title()
+            ));
+        }
+    }
+
+    Ok(Some(DecodedImage {
+        width: w,
+        height: h,
+        rgba: Arc::<[u8]>::from(dst),
+    }))
+}
+
+fn build_levels_lut(
+    in_black: f32,
+    in_white: f32,
+    gamma: f32,
+    out_black: f32,
+    out_white: f32,
+) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let ib = in_black.clamp(0.0, 255.0);
+    let iw = in_white.clamp(0.0, 255.0);
+    let inv_gamma = 1.0 / gamma.clamp(0.01, 10.0);
+    let ob = out_black.clamp(0.0, 255.0);
+    let ow = out_white.clamp(0.0, 255.0);
+    let in_span = (iw - ib).max(1.0);
+
+    for (idx, slot) in lut.iter_mut().enumerate() {
+        let v = idx as f32;
+        let norm = ((v - ib) / in_span).clamp(0.0, 1.0);
+        let gamma_adj = norm.powf(inv_gamma);
+        let mapped = ob + gamma_adj * (ow - ob);
+        *slot = mapped.round().clamp(0.0, 255.0) as u8;
+    }
+    lut
+}
+
+fn resize_bilinear_cancellable(
+    src: &DecodedImage,
+    dst_w: u32,
+    dst_h: u32,
+    cancel: &AtomicBool,
+) -> Option<DecodedImage> {
+    let sw = src.width.max(1);
+    let sh = src.height.max(1);
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let x_ratio = sw as f32 / dw as f32;
+    let y_ratio = sh as f32 / dh as f32;
+
+    for dy in 0..dh {
+        if dy % STRIP_ROWS == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let sy = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+
+        for dx in 0..dw {
+            let sx = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+
+            let i00 = ((y0 * sw + x0) * 4) as usize;
+            let i10 = ((y0 * sw + x1) * 4) as usize;
+            let i01 = ((y1 * sw + x0) * 4) as usize;
+            let i11 = ((y1 * sw + x1) * 4) as usize;
+            let dst_idx = ((dy * dw + dx) * 4) as usize;
+
+            for c in 0..4 {
+                let p00 = src.rgba[i00 + c] as f32;
+                let p10 = src.rgba[i10 + c] as f32;
+                let p01 = src.rgba[i01 + c] as f32;
+                let p11 = src.rgba[i11 + c] as f32;
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                out[dst_idx + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Some(DecodedImage {
+        width: dw,
+        height: dh,
+        rgba: Arc::<[u8]>::from(out),
+    })
+}
+
+fn swizzle_rgba_to_bgra_cancellable(rgba: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
+    let mut bgra = Vec::with_capacity(rgba.len());
+    let chunk_size = 4 * 4096;
+    for (idx, block) in rgba.chunks(chunk_size).enumerate() {
+        if idx % 8 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        for px in block.chunks_exact(4) {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Some(bgra)
+}
+
+fn image_format_for_path(path: &Path) -> ImageFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg,
+        Some("webp") => ImageFormat::WebP,
+        Some("bmp") => ImageFormat::Bmp,
+        _ => ImageFormat::Png,
+    }
+}
+
+/// Writes `image` atomically to `path` ONLY if its parent folder already exists.
+/// Never creates missing directories.
+fn save_image_atomic_no_mkdir(
+    image: &DecodedImage,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "Output folder does not exist: {}",
+            parent.display()
+        ));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+
+    let rgba_buf = RgbaImage::from_raw(image.width, image.height, image.rgba.to_vec())
+        .ok_or_else(|| "Invalid output image buffer".to_string())?;
+    let format = image_format_for_path(path);
+    let dyn_img = match format {
+        ImageFormat::Jpeg => {
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba_buf).into_rgb8())
+        }
+        _ => DynamicImage::ImageRgba8(rgba_buf),
+    };
+    let mut encoded = Cursor::new(Vec::new());
+    dyn_img
+        .write_to(&mut encoded, format)
+        .map_err(|e| format!("Encode failed: {e}"))?;
+    let bytes = encoded.into_inner();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+
+    let pid = std::process::id();
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let tmp_path = parent.join(format!(".duckx_node_tmp_{pid}_{seq}.{ext}"));
+
+    let write_res = (|| -> Result<(), String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Create temp file failed: {e}"))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(&bytes)
+            .map_err(|e| format!("Write failed: {e}"))?;
+        writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
+        let file: File = writer
+            .into_inner()
+            .map_err(|e| format!("Flush failed: {}", e.into_error()))?;
+        file.sync_all().map_err(|e| format!("Sync failed: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path).map_err(|e| format!("Rename failed: {e}"))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_core::{
+        BlankBackground, BlankUnit, NodeKind, NodeParams, NodePayload, OutputSettings, Transform2D,
+    };
+    use std::time::Duration;
+
+    fn solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn drain_until_done(
+        engine: &mut NodeEvalEngine,
+        sink_id: ObjectId,
+        job_id: u64,
+    ) -> NodeEvalEvent {
+        let start = Instant::now();
+        loop {
+            for ev in engine.poll() {
+                match &ev {
+                    NodeEvalEvent::Finished {
+                        sink_id: s,
+                        job_id: j,
+                        ..
+                    }
+                    | NodeEvalEvent::Cancelled {
+                        sink_id: s,
+                        job_id: j,
+                        ..
+                    }
+                    | NodeEvalEvent::Failed {
+                        sink_id: s,
+                        job_id: j,
+                        ..
+                    } if *s == sink_id && *j == job_id => return ev,
+                    _ => {}
+                }
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("timed out waiting for node eval job {job_id}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn invert_and_levels_eval_produces_expected_pixels() {
+        let mut doc = Document::new();
+        let bytes = solid_png(4, 4, [100, 150, 200, 255]);
+        let img = doc
+            .add_image("src", 4.0, 4.0, &bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let inv = doc
+            .add_node(
+                "Invert",
+                NodePayload::from_params(NodeParams::Invert { amount: 100.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let lvl = doc
+            .add_node(
+                "Levels",
+                NodePayload::from_params(
+                    NodeParams::Levels {
+                        in_black: 0.0,
+                        in_white: 255.0,
+                        gamma: 1.0,
+                        out_black: 10.0,
+                        out_white: 255.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Output",
+                NodePayload::from_params(
+                    NodeParams::ImageOutput(OutputSettings {
+                        preview: PreviewResolution::Percent(100),
+                        ..OutputSettings::default()
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(img, SocketKey::IMAGE, inv, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv, SocketKey::IMAGE, lvl, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(lvl, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let snap = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(100)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let mut engine = NodeEvalEngine::new();
+        let (job_id, _) = engine.submit(NodeJobLane::Preview, snap);
+        let NodeEvalEvent::Finished {
+            image,
+            bgra,
+            full_dims,
+            ..
+        } = drain_until_done(&mut engine, out, job_id)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(full_dims, (4, 4));
+        assert_eq!((image.width, image.height), (4, 4));
+        // Inverted [100, 150, 200] -> [155, 105, 55], then Levels out_black=10..255:
+        // 10 + (155/255)*245 = 158.9 -> 159
+        assert_eq!(&image.rgba[0..4], &[159, 111, 63, 255]);
+        assert_eq!(&bgra.unwrap()[0..4], &[63, 111, 159, 255]);
+    }
+
+    #[test]
+    fn preview_downscale_percent_and_long_edge_preserves_aspect_ratio() {
+        let mut doc = Document::new();
+        let bytes = solid_png(320, 180, [40, 80, 120, 255]);
+        let img = doc
+            .add_image("4k-ish", 320.0, 180.0, &bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(img, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        let snap_pct = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(25)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let (j1, _) = engine.submit(NodeJobLane::Preview, snap_pct);
+        let NodeEvalEvent::Finished {
+            image, full_dims, ..
+        } = drain_until_done(&mut engine, out, j1)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(full_dims, (320, 180));
+        assert_eq!((image.width, image.height), (80, 45));
+
+        let snap_edge = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::LongEdge(128)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let (j2, _) = engine.submit(NodeJobLane::Preview, snap_edge);
+        let NodeEvalEvent::Finished { image, .. } = drain_until_done(&mut engine, out, j2) else {
+            panic!("expected Finished");
+        };
+        assert_eq!((image.width, image.height), (128, 72));
+    }
+
+    #[test]
+    fn per_node_cache_reuses_upstream_when_downstream_changes() {
+        let mut doc = Document::new();
+        let bytes = solid_png(16, 16, [50, 100, 150, 255]);
+        let img = doc
+            .add_image("src", 16.0, 16.0, &bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let inv = doc
+            .add_node(
+                "Invert",
+                NodePayload::new(NodeKind::Invert),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let lvl = doc
+            .add_node(
+                "Levels",
+                NodePayload::new(NodeKind::Levels),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(img, SocketKey::IMAGE, inv, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv, SocketKey::IMAGE, lvl, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(lvl, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        let snap1 = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(100)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let (j1, _) = engine.submit(NodeJobLane::Preview, snap1);
+        assert!(matches!(
+            drain_until_done(&mut engine, out, j1),
+            NodeEvalEvent::Finished { .. }
+        ));
+        let entries_after_first = engine.cache.lock().unwrap().entries.len();
+        assert_eq!(entries_after_first, 2); // Invert + Levels
+
+        // Mutate downstream Levels only -> Invert stays cached (still 2 entries total for same node key? No, Levels creates a new CacheKey)
+        doc.replace_payload(
+            lvl,
+            Payload::Node(NodePayload::from_params(
+                NodeParams::Levels {
+                    in_black: 20.0,
+                    in_white: 255.0,
+                    gamma: 1.0,
+                    out_black: 0.0,
+                    out_white: 255.0,
+                },
+                false,
+            )),
+        );
+        let snap2 = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(100)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let (j2, _) = engine.submit(NodeJobLane::Preview, snap2);
+        assert!(matches!(
+            drain_until_done(&mut engine, out, j2),
+            NodeEvalEvent::Finished { .. }
+        ));
+        // Only 1 new cache entry was added (Levels); Invert was a cache hit!
+        assert_eq!(engine.cache.lock().unwrap().entries.len(), 3);
+    }
+
+    #[test]
+    fn cancel_flag_turns_missing_image_error_into_cancellation() {
+        let kept: Result<Option<()>, String> = Err("No image connected".into());
+        assert_eq!(
+            classify_terminal(false, kept).unwrap_err(),
+            "No image connected"
+        );
+        let raced: Result<Option<()>, String> = Err("No image connected".into());
+        assert!(classify_terminal(true, raced).unwrap().is_none());
+        let stopped: Result<Option<u8>, String> = Ok(None);
+        assert!(classify_terminal(false, stopped).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancellation_aborts_mid_strip_and_new_submit_supersedes_old() {
+        let decoded = DecodedImage {
+            width: 512,
+            height: 512,
+            rgba: Arc::from(vec![128u8; 512 * 512 * 4]),
+        };
+        let cancel_mid = AtomicBool::new(true);
+        let res =
+            eval_image_node(&decoded, &NodeParams::Invert { amount: 100.0 }, &cancel_mid).unwrap();
+        assert!(res.is_none(), "expected strip cancellation");
+
+        let mut doc = Document::new();
+        let bytes = solid_png(8, 8, [10, 20, 30, 255]);
+        let img = doc
+            .add_image("src", 8.0, 8.0, &bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(img, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        let snap1 =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let snap2 = snap1.clone();
+        let (_, flag1) = engine.submit(NodeJobLane::Preview, snap1);
+        let (j2, flag2) = engine.submit(NodeJobLane::Preview, snap2);
+        assert!(flag1.load(Ordering::Relaxed));
+        assert!(!flag2.load(Ordering::Relaxed));
+        assert!(matches!(
+            drain_until_done(&mut engine, out, j2),
+            NodeEvalEvent::Finished { .. }
+        ));
+    }
+
+    #[test]
+    fn auto_save_writes_full_res_and_refuses_missing_parent_directory() {
+        let dir = std::env::temp_dir().join(format!("duckx-node-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::new();
+        let bytes = solid_png(12, 8, [200, 100, 50, 255]);
+        let img = doc
+            .add_image("src", 12.0, 8.0, &bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let inv = doc
+            .add_node(
+                "Invert",
+                NodePayload::new(NodeKind::Invert),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(img, SocketKey::IMAGE, inv, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+
+        // Missing parent directory must fail and MUST NOT create the directory.
+        let missing_dir = dir.join("does_not_exist");
+        let bad_target = missing_dir.join("out.png");
+        let snap_bad = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Full,
+            Some(bad_target.clone()),
+            |_| None,
+        )
+        .unwrap();
+        let (jb, _) = engine.submit(NodeJobLane::FullSave, snap_bad);
+        let ev = drain_until_done(&mut engine, out, jb);
+        assert!(matches!(ev, NodeEvalEvent::Failed { .. }));
+        assert!(!missing_dir.exists());
+
+        // Existing directory writes full-res PNG and overwrites cleanly.
+        let good_target = dir.join("final.png");
+        let snap_good = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Full,
+            Some(good_target.clone()),
+            |_| None,
+        )
+        .unwrap();
+        let (jg, _) = engine.submit(NodeJobLane::FullSave, snap_good);
+        let NodeEvalEvent::Finished { saved_path, .. } = drain_until_done(&mut engine, out, jg)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(saved_path.as_deref(), Some(good_target.as_path()));
+        let saved_img = image::open(&good_target).unwrap().to_rgba8();
+        assert_eq!(saved_img.dimensions(), (12, 8));
+        assert_eq!(saved_img.get_pixel(0, 0).0, [55, 155, 205, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_input_threshold_resize_wh_and_rgb_evaluate() {
+        use duckx_core::{NodeParams, ResizeFilter, ResizeFit, SocketKey};
+
+        let dir = std::env::temp_dir().join(format!("duckx-node-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("src.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([240, 10, 10, 255]))
+            .save(&path)
+            .unwrap();
+
+        let mut doc = Document::new();
+        let input = doc
+            .add_node(
+                "In",
+                NodePayload::from_params(
+                    NodeParams::ImageInput {
+                        source: path.display().to_string(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let threshold = doc
+            .add_node(
+                "Threshold",
+                NodePayload::from_params(NodeParams::Threshold { threshold: 40.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let vw = doc
+            .add_node(
+                "W",
+                NodePayload::from_params(NodeParams::Value { value: 6.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let vh = doc
+            .add_node(
+                "H",
+                NodePayload::from_params(NodeParams::Value { value: 3.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let resize = doc
+            .add_node(
+                "Resize",
+                NodePayload::from_params(
+                    NodeParams::ResizeImage {
+                        filter: ResizeFilter::Nearest,
+                        fit: ResizeFit::Scale,
+                        width: 2,
+                        height: 2,
+                        scale: 100.0,
+                        long_edge: 1920,
+                        lock_ratio: false,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(input, SocketKey::IMAGE, threshold, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(threshold, SocketKey::IMAGE, resize, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(vw, SocketKey::VALUE, resize, SocketKey::WIDTH)
+            .unwrap();
+        let height_wire = doc
+            .connect(vh, SocketKey::VALUE, resize, SocketKey::HEIGHT)
+            .unwrap();
+        doc.connect(resize, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let resize_px = doc
+            .add_node(
+                "ResizePx",
+                NodePayload::from_params(
+                    NodeParams::ResizeImage {
+                        filter: ResizeFilter::Nearest,
+                        fit: ResizeFit::Pixels,
+                        width: 2,
+                        height: 2,
+                        scale: 50.0,
+                        long_edge: 64,
+                        lock_ratio: false,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_px = doc
+            .add_node(
+                "OutPx",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(threshold, SocketKey::IMAGE, resize_px, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(vw, SocketKey::VALUE, resize_px, SocketKey::WIDTH)
+            .unwrap();
+        doc.connect(vh, SocketKey::VALUE, resize_px, SocketKey::HEIGHT)
+            .unwrap();
+        doc.connect(resize_px, SocketKey::IMAGE, out_px, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        let snap_px =
+            NodeEvalSnapshot::capture(&doc, out_px, EvalResolution::Full, None, |_| None).unwrap();
+        let (job_px, _) = engine.submit(NodeJobLane::Preview, snap_px);
+        let NodeEvalEvent::Finished { image, .. } = drain_until_done(&mut engine, out_px, job_px)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(
+            (image.width, image.height),
+            (2, 2),
+            "typed W/H stay the output when the sockets are connected"
+        );
+
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+        let NodeEvalEvent::Finished {
+            image, full_dims, ..
+        } = drain_until_done(&mut engine, out, job)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(full_dims, (4, 2));
+        assert_eq!((image.width, image.height), (6, 3));
+        assert_eq!(&image.rgba[..4], &[255, 255, 255, 255]);
+
+        // Height falls back to the stored parameter when its wire is removed.
+        assert!(doc.disconnect(height_wire));
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+        let NodeEvalEvent::Finished { image, .. } = drain_until_done(&mut engine, out, job) else {
+            panic!("expected Finished");
+        };
+        assert_eq!((image.width, image.height), (6, 2));
+
+        let rgb = doc
+            .add_node(
+                "RGB",
+                NodePayload::from_params(
+                    NodeParams::RgbColor {
+                        r: 0.0,
+                        g: 128.0,
+                        b: 255.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let rgb_out = doc
+            .add_node(
+                "RgbOut",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(rgb, SocketKey::IMAGE, rgb_out, SocketKey::IMAGE)
+            .unwrap();
+        let snap = NodeEvalSnapshot::capture(
+            &doc,
+            rgb_out,
+            EvalResolution::Preview(duckx_core::PreviewResolution::Percent(50)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+        let NodeEvalEvent::Finished {
+            image, full_dims, ..
+        } = drain_until_done(&mut engine, rgb_out, job)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(full_dims, (64, 64));
+        assert_eq!((image.width, image.height), (32, 32));
+        assert_eq!(&image.rgba[..4], &[0, 128, 255, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn eval_blank(
+        params: NodeParams,
+        resolution: EvalResolution,
+    ) -> (u32, u32, (u32, u32), [u8; 4]) {
+        let mut doc = Document::new();
+        let blank = doc
+            .add_node(
+                "Blank",
+                NodePayload::from_params(params, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(blank, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+        let mut engine = NodeEvalEngine::new();
+        let snap = NodeEvalSnapshot::capture(&doc, out, resolution, None, |_| None).unwrap();
+        let (job, _) = engine.submit(NodeJobLane::FullSave, snap);
+        let NodeEvalEvent::Finished {
+            image, full_dims, ..
+        } = drain_until_done(&mut engine, out, job)
+        else {
+            panic!("expected Finished");
+        };
+        let last = image.rgba.len() - 4;
+        assert_eq!(&image.rgba[..4], &image.rgba[last..]);
+        (
+            image.width,
+            image.height,
+            full_dims,
+            [image.rgba[0], image.rgba[1], image.rgba[2], image.rgba[3]],
+        )
+    }
+
+    #[test]
+    fn blank_page_fills_the_page_and_preview_keeps_the_native_size() {
+        let (w, h, full, px) = eval_blank(
+            NodeParams::Blank {
+                width: 4.0,
+                height: 2.0,
+                unit: BlankUnit::Inches,
+                ppi: 100.0,
+                background: BlankBackground::White,
+                r: 9.0,
+                g: 9.0,
+                b: 9.0,
+            },
+            EvalResolution::Preview(PreviewResolution::Percent(50)),
+        );
+        assert_eq!((w, h), (200, 100));
+        assert_eq!(full, (400, 200));
+        assert_eq!(px, [255, 255, 255, 255]);
+
+        let (w, h, full, px) = eval_blank(
+            NodeParams::Blank {
+                width: 80.0,
+                height: 40.0,
+                unit: BlankUnit::Pixels,
+                ppi: 300.0,
+                background: BlankBackground::Transparent,
+                r: 200.0,
+                g: 10.0,
+                b: 10.0,
+            },
+            EvalResolution::Full,
+        );
+        assert_eq!((w, h), (80, 40));
+        assert_eq!(full, (80, 40));
+        assert_eq!(px, [0, 0, 0, 0]);
+
+        let (w, h, full, px) = eval_blank(
+            NodeParams::Blank {
+                width: 2.0,
+                height: 1.0,
+                unit: BlankUnit::Centimeters,
+                ppi: 254.0,
+                background: BlankBackground::Custom,
+                r: 1.0,
+                g: 2.0,
+                b: 3.0,
+            },
+            EvalResolution::Full,
+        );
+        assert_eq!((w, h), (200, 100));
+        assert_eq!(full, (200, 100));
+        assert_eq!(px, [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn blank_parameter_wires_change_the_bitmap() {
+        let mut doc = Document::new();
+        let blank = doc
+            .add_node(
+                "Blank",
+                NodePayload::from_params(
+                    NodeParams::Blank {
+                        width: 10.0,
+                        height: 10.0,
+                        unit: BlankUnit::Pixels,
+                        ppi: 72.0,
+                        background: BlankBackground::Custom,
+                        r: 4.0,
+                        g: 5.0,
+                        b: 6.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let width = doc
+            .add_node(
+                "W",
+                NodePayload::from_params(NodeParams::Value { value: 6.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(width, SocketKey::VALUE, blank, SocketKey::WIDTH)
+            .unwrap();
+        doc.connect(blank, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+        let (w, h, full, px) = {
+            let mut engine = NodeEvalEngine::new();
+            let snap =
+                NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+            let (job, _) = engine.submit(NodeJobLane::FullSave, snap);
+            let NodeEvalEvent::Finished {
+                image, full_dims, ..
+            } = drain_until_done(&mut engine, out, job)
+            else {
+                panic!("expected Finished");
+            };
+            (
+                image.width,
+                image.height,
+                full_dims,
+                [image.rgba[0], image.rgba[1], image.rgba[2], image.rgba[3]],
+            )
+        };
+        assert_eq!((w, h), (6, 10));
+        assert_eq!(full, (6, 10));
+        assert_eq!(px, [4, 5, 6, 255]);
+    }
+}

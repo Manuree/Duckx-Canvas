@@ -1,4 +1,6 @@
-//! Regenerates the Duckx Light / Duckx Dark preset files from the code base tokens.
+//! Overwrites `assets/themes/duckx-light.json` and `duckx-dark.json` from the Rust
+//! token constructors. The app does not need this: every `assets/themes/*.json`
+//! is already a built-in theme. Running it discards edits in those two files.
 //!
 //! `cargo run -p gpui-duckx-theme --example export_presets`
 

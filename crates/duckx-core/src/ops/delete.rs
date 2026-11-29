@@ -29,53 +29,137 @@ impl OneShot for DeleteObjects {
             .iter()
             .filter(|id| session.document.object(*id).is_some())
             .collect();
-        let selected: HashSet<ObjectId> = ids.iter().copied().collect();
-        let mut deltas = Vec::new();
-        let mut parent_before = Vec::new();
-        for id in &ids {
-            let Some(state) = session.document.snapshot(*id) else {
-                continue;
-            };
-            for child in session.document.children(*id) {
-                if !selected.contains(&child) {
-                    let parent = session
-                        .document
-                        .object(child)
-                        .and_then(|object| object.parent());
-                    parent_before.push((child, parent));
-                }
+        delete_ids(session, ids)
+    }
+}
+
+/// Deletes the specified live objects as one commit without requiring or disturbing selection.
+#[derive(Clone, Debug, Default)]
+pub struct DeleteObjectIds {
+    pub ids: Vec<ObjectId>,
+}
+
+impl OneShot for DeleteObjectIds {
+    type Output = usize;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        self.ids.iter().any(|id| document.object(*id).is_some())
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<usize> {
+        let mut seen = HashSet::with_capacity(self.ids.len());
+        let ids: Vec<ObjectId> = self
+            .ids
+            .into_iter()
+            .filter(|id| seen.insert(*id) && session.document.object(*id).is_some())
+            .collect();
+        delete_ids(session, ids)
+    }
+}
+
+fn delete_ids(session: &mut Session, ids: Vec<ObjectId>) -> OpResult<usize> {
+    let selected: HashSet<ObjectId> = ids.iter().copied().collect();
+    let mut deltas = Vec::new();
+    let mut parent_before = Vec::new();
+    for id in &ids {
+        let Some(state) = session.document.snapshot(*id) else {
+            continue;
+        };
+        for child in session.document.children(*id) {
+            if !selected.contains(&child) {
+                let parent = session
+                    .document
+                    .object(child)
+                    .and_then(|object| object.parent());
+                parent_before.push((child, parent));
             }
-            deltas.push(ObjectDelta::Remove { id: *id, state });
         }
-        for (id, connection) in session.document.connections_touching(&selected) {
-            deltas.push(ObjectDelta::Disconnect { id, connection });
+        deltas.push(ObjectDelta::Remove { id: *id, state });
+    }
+    for (id, connection) in session.document.connections_touching(&selected) {
+        deltas.push(ObjectDelta::Disconnect { id, connection });
+    }
+    let count = deltas
+        .iter()
+        .filter(|delta| matches!(delta, ObjectDelta::Remove { .. }))
+        .count();
+    for delta in &deltas {
+        if let Some(payload) = delta.retained_payload() {
+            session.document.retain_payload(payload);
         }
-        let count = deltas
-            .iter()
-            .filter(|delta| matches!(delta, ObjectDelta::Remove { .. }))
-            .count();
-        for delta in &deltas {
-            if let Some(payload) = delta.retained_payload() {
-                session.document.retain_payload(payload);
-            }
+    }
+    for id in &ids {
+        session.remove_object(*id);
+    }
+    for (child, before) in parent_before {
+        let after = session
+            .document
+            .object(child)
+            .and_then(|object| object.parent());
+        if before != after {
+            deltas.push(ObjectDelta::Parent {
+                id: child,
+                before,
+                after,
+            });
         }
-        for id in &ids {
-            session.remove_object(*id);
-        }
-        for (child, before) in parent_before {
-            let after = session
-                .document
-                .object(child)
-                .and_then(|object| object.parent());
-            if before != after {
-                deltas.push(ObjectDelta::Parent {
-                    id: child,
-                    before,
-                    after,
-                });
-            }
-        }
-        session.commit_held(CommittedEdit::ObjectDelete, deltas);
-        OpResult::Done(count)
+    }
+    session.commit_held(CommittedEdit::ObjectDelete, deltas);
+    OpResult::Done(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::{Transform2D, Vec2};
+    use crate::ops::{AddObject, NewObject};
+
+    #[test]
+    fn delete_object_ids_removes_targets_without_clearing_other_selection() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(keep) = session.exec(AddObject {
+            name: "keep".to_string(),
+            object: NewObject::Text(crate::Text::new("keep")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add keep");
+        };
+        let OpResult::Done(drop_a) = session.exec(AddObject {
+            name: "drop-a".to_string(),
+            object: NewObject::Text(crate::Text::new("a")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add drop_a");
+        };
+        let OpResult::Done(drop_b) = session.exec(AddObject {
+            name: "drop-b".to_string(),
+            object: NewObject::Text(crate::Text::new("b")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add drop_b");
+        };
+
+        session.select_set(vec![keep]);
+        let OpResult::Done(count) = session.exec(DeleteObjectIds {
+            ids: vec![drop_a, drop_b, drop_a],
+        }) else {
+            panic!("delete ids");
+        };
+        assert_eq!(count, 2);
+        assert!(session.document().object(keep).is_some());
+        assert!(session.document().object(drop_a).is_none());
+        assert!(session.document().object(drop_b).is_none());
+        assert_eq!(session.selection().iter().collect::<Vec<_>>(), vec![keep]);
+
+        assert!(session.undo());
+        assert!(session.document().object(drop_a).is_some());
+        assert!(session.document().object(drop_b).is_some());
+
+        assert!(session.redo());
+        assert!(session.document().object(drop_a).is_none());
+        assert!(session.document().object(drop_b).is_none());
     }
 }

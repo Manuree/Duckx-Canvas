@@ -1,7 +1,14 @@
-//! Built-in theme presets (DESIGN.md §6.5), embedded from `assets/themes/`.
+//! Built-in theme presets (DESIGN.md §6.5).
+//!
+//! At runtime every `assets/themes/*.json` file is a built-in theme. Adding or
+//! editing a file there is enough — nothing in this module has to be updated.
+//! [`BUILTIN_SOURCES`] is only the embedded fallback used when that folder is
+//! missing or contains no valid theme.
+
+use std::path::{Path, PathBuf};
 
 use crate::color::Color;
-use crate::io::parse_theme;
+use crate::io::{LoadWarning, load_theme_file, parse_theme};
 use crate::tokens::Theme;
 
 /// Canonical 27-color Accent & Palette set (DESIGN.md §6.5, `assets/colors/duckx-palettes.json`).
@@ -19,7 +26,10 @@ pub fn accent_palette() -> [Color; 27] {
     ACCENT_PALETTE.map(Color::hex)
 }
 
-/// `(file stem, JSON source)` for every bundled preset.
+/// Embedded fallback `(file stem, JSON source)` used when `assets/themes/` cannot be read.
+///
+/// The running app does not consult this list to decide which themes exist.
+/// Drop a new `*.json` into `assets/themes/` instead of editing this array.
 pub const BUILTIN_SOURCES: &[(&str, &str)] = &[
     (
         "duckx-light",
@@ -39,15 +49,194 @@ pub const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
-/// All bundled presets, in display order.
-pub fn builtin_presets() -> Vec<Theme> {
+/// Stock filenames kept ahead of any extra `assets/themes/*.json` file.
+const PREFERRED_BUILTIN_ORDER: &[&str] = &[
+    "duckx-light",
+    "duckx-dark",
+    "duckx-dark-deep",
+    "catppuccin-mocha",
+];
+
+/// One built-in theme JSON that failed to load while scanning `assets/themes/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuiltinScanIssue {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LoadedBuiltin {
+    pub stem: String,
+    pub path: Option<PathBuf>,
+    pub theme: Theme,
+    pub warnings: Vec<LoadWarning>,
+}
+
+/// `assets/themes` beside the executable, then under the working directory or
+/// an ancestor, then walking up from this crate. `None` when no folder exists.
+pub fn builtin_themes_dir() -> Option<PathBuf> {
+    fn themes_in(root: &Path) -> Option<PathBuf> {
+        let dir = root.join("assets").join("themes");
+        dir.is_dir().then_some(dir)
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(found) = themes_in(dir)
+    {
+        return Some(found);
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(found) = walk_for_themes(&cwd)
+    {
+        return Some(found);
+    }
+
+    walk_for_themes(Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn walk_for_themes(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..8 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let candidate = dir.join("assets").join("themes");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn builtin_order_key(stem: &str) -> (usize, String) {
+    let rank = PREFERRED_BUILTIN_ORDER
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(stem))
+        .unwrap_or(PREFERRED_BUILTIN_ORDER.len());
+    (rank, stem.to_ascii_lowercase())
+}
+
+/// Reads every `*.json` theme in `dir`. Invalid files are skipped and reported.
+pub(crate) fn scan_themes_dir(dir: &Path) -> (Vec<LoadedBuiltin>, Vec<BuiltinScanIssue>) {
+    let mut found = Vec::new();
+    let mut issues = Vec::new();
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(err) => {
+            issues.push(BuiltinScanIssue {
+                path: dir.to_path_buf(),
+                reason: format!("reading {}: {err}", dir.display()),
+            });
+            return (Vec::new(), issues);
+        }
+    };
+
+    for item in read_dir.flatten() {
+        let path = item.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            issues.push(BuiltinScanIssue {
+                path: path.clone(),
+                reason: "theme filename is not valid UTF-8".to_string(),
+            });
+            continue;
+        };
+        let stem = stem.trim();
+        if stem.is_empty() {
+            issues.push(BuiltinScanIssue {
+                path,
+                reason: "theme filename is empty".to_string(),
+            });
+            continue;
+        }
+        found.push((stem.to_string(), path));
+    }
+
+    found.sort_by(|a, b| builtin_order_key(&a.0).cmp(&builtin_order_key(&b.0)));
+
+    let mut loaded = Vec::new();
+    for (stem, path) in found {
+        match load_theme_file(&path) {
+            Ok(load) => loaded.push(LoadedBuiltin {
+                stem,
+                path: Some(path),
+                theme: load.theme,
+                warnings: load.warnings,
+            }),
+            Err(err) => issues.push(BuiltinScanIssue {
+                path,
+                reason: format!("{err:#}"),
+            }),
+        }
+    }
+    (loaded, issues)
+}
+
+fn embedded_builtins() -> Vec<LoadedBuiltin> {
     BUILTIN_SOURCES
         .iter()
-        .map(|(id, src)| match parse_theme(src) {
-            Ok(load) => load.theme,
-            // Bundled files are covered by tests; never take the app down over one.
-            Err(_) => panic!("bundled theme `{id}` failed to parse"),
+        .map(|(stem, src)| {
+            let load = parse_theme(src)
+                .unwrap_or_else(|err| panic!("bundled theme `{stem}` failed to parse: {err}"));
+            LoadedBuiltin {
+                stem: (*stem).to_string(),
+                path: None,
+                theme: load.theme,
+                warnings: load.warnings,
+            }
         })
+        .collect()
+}
+
+/// Embedded copies of the stock presets. Disk themes are not included.
+#[cfg(test)]
+pub(crate) fn embedded_builtin_presets() -> Vec<Theme> {
+    embedded_builtins()
+        .into_iter()
+        .map(|item| item.theme)
+        .collect()
+}
+
+pub(crate) fn embedded_source(stem: &str) -> Option<&'static str> {
+    BUILTIN_SOURCES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(stem))
+        .map(|(_, src)| *src)
+}
+
+/// Built-in themes in display order.
+///
+/// Prefers every valid `assets/themes/*.json`. Falls back to [`BUILTIN_SOURCES`]
+/// when that folder is missing or has no theme that parses.
+pub(crate) fn load_builtin_themes() -> (Vec<LoadedBuiltin>, Vec<BuiltinScanIssue>) {
+    if let Some(dir) = builtin_themes_dir() {
+        let (loaded, issues) = scan_themes_dir(&dir);
+        if !loaded.is_empty() {
+            return (loaded, issues);
+        }
+        return (embedded_builtins(), issues);
+    }
+    (embedded_builtins(), Vec::new())
+}
+
+/// All built-in presets, in display order.
+pub fn builtin_presets() -> Vec<Theme> {
+    load_builtin_themes()
+        .0
+        .into_iter()
+        .map(|item| item.theme)
         .collect()
 }
 
@@ -67,16 +256,80 @@ mod tests {
     }
 
     #[test]
-    fn duckx_files_match_code_base() {
-        let presets = builtin_presets();
-        assert_eq!(presets[0], Theme::base(Appearance::Light));
-        assert_eq!(presets[1], Theme::base(Appearance::Dark));
+    fn discovered_builtins_keep_stock_themes_first() {
+        let (loaded, _) = load_builtin_themes();
+        let stems: Vec<_> = loaded.iter().map(|item| item.stem.as_str()).collect();
+        assert!(
+            stems.len() >= BUILTIN_SOURCES.len(),
+            "expected at least the stock presets, got {stems:?}"
+        );
+        assert_eq!(stems[0], "duckx-light");
+        assert_eq!(stems[1], "duckx-dark");
+        for (stem, _) in BUILTIN_SOURCES {
+            assert!(
+                stems.contains(stem),
+                "missing stock theme `{stem}` in {stems:?}"
+            );
+        }
+        let light = loaded
+            .iter()
+            .find(|item| item.stem == "duckx-light")
+            .unwrap();
+        let dark = loaded
+            .iter()
+            .find(|item| item.stem == "duckx-dark")
+            .unwrap();
+        assert_eq!(light.theme.appearance, Appearance::Light);
+        assert_eq!(dark.theme.appearance, Appearance::Dark);
+        assert!(
+            light.path.is_some(),
+            "duckx-light should load from assets/themes"
+        );
     }
 
-    /// DESIGN.md §10: body text ≥ 4.5:1 on panels and the canvas, for every preset.
+    #[test]
+    fn extra_json_in_themes_dir_is_a_builtin_without_rust_registration() {
+        let dir =
+            std::env::temp_dir().join(format!("gpui_duckx_builtin_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut alpha = Theme::base(Appearance::Dark);
+        alpha.name = "Alpha Extra".into();
+        crate::io::save_theme_file(&alpha, dir.join("alpha-extra.json")).unwrap();
+
+        let mut zed = Theme::base(Appearance::Light);
+        zed.name = "Zed Extra".into();
+        crate::io::save_theme_file(&zed, dir.join("zed-extra.json")).unwrap();
+
+        let mut duckx_dark = Theme::base(Appearance::Dark);
+        duckx_dark.name = "Duckx Dark".into();
+        crate::io::save_theme_file(&duckx_dark, dir.join("duckx-dark.json")).unwrap();
+
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
+
+        let (loaded, issues) = scan_themes_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].path.ends_with("broken.json"));
+        let stems: Vec<_> = loaded.iter().map(|item| item.stem.as_str()).collect();
+        assert_eq!(stems, vec!["duckx-dark", "alpha-extra", "zed-extra"]);
+        assert!(
+            !BUILTIN_SOURCES
+                .iter()
+                .any(|(stem, _)| *stem == "alpha-extra"),
+            "the extra theme must not need a Rust registration entry"
+        );
+        assert_eq!(loaded[1].theme.name, "Alpha Extra");
+        assert!(loaded[1].path.is_some());
+    }
+
+    /// DESIGN.md §10: body text ≥ 4.5:1 on panels and the canvas, for every stock preset.
     #[test]
     fn presets_pass_text_contrast() {
-        for t in builtin_presets() {
+        for t in embedded_builtin_presets() {
             for (label, bg) in [
                 ("panel", t.panel_surface().over(t.canvas.bg)),
                 ("canvas", t.canvas.bg),

@@ -58,6 +58,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ### 🤖 6. AI Translate
 *   **Local AI Providers:** Connect to **Ollama** or **LM Studio** (OpenAI-compatible) — no API key required.
+*   **Cloud AI Providers (optional, planned):** Gemini, Claude, Grok, GPT, and open-weight model hosts — bring your own API key. Local-first remains the default.
 *   **Translate Text & Markdown:** Context-menu Translate flow with language pair, model picker, think mode, and max-token controls.
 *   Configure base URLs under **Settings → AI Providers**.
 
@@ -66,7 +67,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Assets Panel:** Browse and place from **Assets**, **SVG**, and **Emoji** tabs without leaving the canvas.
 *   **Theme Catalog & Customization:** Instantly switch between presets like `Duckx Light`, `Duckx Dark`, and `Catppuccin Mocha`. Fine-tune specific color or layout parameters using live sliders directly within Settings.
 *   **Nested Curves Rule:** Ensures mathematical visual balance across components following the formula:
-    $$R_{\text{outer}} = R_{\text{inner}} + \text{gap}$$
+    $$R_{\text{outer}} = R_{\text{inner}} + \text{padding}$$
 
 ### 💾 8. Native Save Format (`.duckx`)
 *   Saves workspaces in a structured, compressed zip package storing the Canvas state, local fonts, configurations, and extracted image assets in one portable file.
@@ -79,12 +80,14 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Math & Utility Nodes:** `Math` (add/subtract/multiply/divide), `Vector XY`, `Sum` (totals any number of connected values), `Logic Node`, and `Node Group`.
 *   **Incremental Graph Evaluation:** A topologically scheduled, cache-invalidated engine recomputes only the affected subgraph on each change, with background-threaded preview baking for `Image Output` sinks.
 *   Node graphs are saved and restored as part of the native `.duckx` format.
+*   **Planned — Object Sockets:** Every object (Text, Image, Shapes, …) will expose typed inputs/outputs. Sockets stay hidden for a minimal canvas: run *Connect Output*, drag onto a target, and pick a compatible input from a popup.
 
 ### ⌨️ 10. Keyboard Shortcuts
 
 | Shortcut | Action |
 |----------|--------|
 | `V` `I` `T` `R` `E` `H` `P` `N` `L` `A` `C` `M` `B` | Select, Image, Text, Rect, Ellipse, Polygon, Path, Draw, Line, Arrow, Code, Markdown, Bookmark |
+| `Shift+A` | Search canvas objects and nodes to place |
 | `Ctrl/Cmd+Z` / `Shift+Z` / `Y` | Undo / Redo |
 | `Ctrl/Cmd+S` / `O` | Save / Open |
 | `Ctrl/Cmd+C` / `V` | Copy / Paste objects |
@@ -125,6 +128,32 @@ irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 | ie
 ```cmd
 curl.exe -sSfL https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 -o install.ps1 && powershell -ExecutionPolicy Bypass -File install.ps1 && del install.ps1
 ```
+
+---
+### 🔨 Build from Source
+
+> Source code is coming soon. These steps apply once it is published.
+
+**Prerequisites:** [Rust](https://rustup.rs) (stable), [Git for Windows](https://git-scm.com), PowerShell 5.1+.
+
+```powershell
+git clone https://github.com/Manuree/Duckx-Canvas.git
+cd Duckx-Canvas
+
+# 1. Enable repo hooks (blocks committing icon/SVG files)
+git config core.hooksPath .githooks
+
+# 2. Fetch Tabler Icons (pinned version, not stored in the repo)
+powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1
+
+# 3. Run the gpui-duckx Storybook (Phase 1) or the desktop app
+cargo run -p gpui-duckx-story
+cargo run -p duckx-app-desktop --release
+```
+
+> **Reusable UI Kit (`gpui-duckx`):** Duckx Canvas's Canvas & Floating Island component library lives in [`crates/gpui-duckx`](crates/gpui-duckx/README.md) so you can reuse the same UI kit in other GPUI applications.
+
+Third-party licenses: see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ---
 ### 🗑️ Uninstallation

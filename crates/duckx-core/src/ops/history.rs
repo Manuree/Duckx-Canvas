@@ -14,6 +14,8 @@ pub enum CommittedEdit {
     ObjectAdd,
     ObjectDelete,
     ObjectDuplicate,
+    ObjectPaste,
+    BentoArrange,
     ZOrder,
     TransformTranslate,
     TransformScale,
@@ -22,8 +24,36 @@ pub enum CommittedEdit {
     Disconnect,
     /// Text content or style. Consecutive edits of one object can amend this step.
     Text,
+    /// Code block source, metadata, or style.
+    CodeBlock,
+    /// Markdown content, preview toggle, or style.
+    Markdown,
+    /// Bookmark label or style.
+    Bookmark,
+    /// Todo list title, tasks, or metrics.
+    TodoList,
+    /// Scheduled tasks title, rows, bars, granularity, or metrics.
+    ScheduledTasks,
+    /// Copy Files widget configuration, paths, selection, or metrics.
+    CopyFiles,
+    /// Ascii artboard grid cells, title, theme, grid visibility, or metrics.
+    AsciiArtboard,
+    /// Comic grid cut tree, panel images, or style metrics.
+    ComicGrid,
+    /// Image pixels replaced in place. Layout size stays the same.
+    Image,
     /// Anchor or handle edit on a path. One drag is one step.
     Path,
+    /// Freehand ink stroke or style edit on a draw layer.
+    Draw,
+    /// Endpoint or style edit on a line/arrow object.
+    Line,
+    /// Processing or output node parameters.
+    Node,
+    /// Batch style change (paste style or apply preset).
+    Style,
+    /// Explicit frame membership.
+    Parent,
 }
 
 /// One object's before/after record inside a commit.
@@ -82,10 +112,27 @@ impl ObjectDelta {
         }
     }
 
-    pub(crate) fn retained_payload(&self) -> Option<Payload> {
+    pub(crate) fn for_each_retained_payload(&self, mut f: impl FnMut(&Payload)) {
         match self {
             ObjectDelta::Add { state, .. } | ObjectDelta::Remove { state, .. } => {
-                Some(state.payload.clone())
+                f(&state.payload);
+            }
+            ObjectDelta::Payload { before, after, .. } => {
+                f(before);
+                f(after);
+            }
+            ObjectDelta::Transform { .. }
+            | ObjectDelta::Parent { .. }
+            | ObjectDelta::ZIndex { .. }
+            | ObjectDelta::Connect { .. }
+            | ObjectDelta::Disconnect { .. } => {}
+        }
+    }
+
+    pub(crate) fn retained_payload(&self) -> Option<&Payload> {
+        match self {
+            ObjectDelta::Add { state, .. } | ObjectDelta::Remove { state, .. } => {
+                Some(&state.payload)
             }
             ObjectDelta::Transform { .. }
             | ObjectDelta::Parent { .. }
@@ -181,6 +228,49 @@ impl Session {
         if kind != CommittedEdit::Text {
             self.text_burst = None;
         }
+        if kind != CommittedEdit::CodeBlock {
+            self.code_burst = None;
+        }
+        if kind != CommittedEdit::Markdown {
+            self.markdown_burst = None;
+        }
+        if kind != CommittedEdit::Bookmark {
+            self.bookmark_burst = None;
+        }
+        if kind != CommittedEdit::TodoList {
+            self.todo_burst = None;
+        }
+        if kind != CommittedEdit::ScheduledTasks {
+            self.scheduled_tasks_burst = None;
+            self.copy_files_burst = None;
+        }
+        if kind != CommittedEdit::CopyFiles {
+            self.copy_files_burst = None;
+        }
+        if kind != CommittedEdit::AsciiArtboard {
+            self.ascii_burst = None;
+        }
+        if kind != CommittedEdit::ComicGrid {
+            self.comic_grid_burst = None;
+        }
+        if kind != CommittedEdit::Path {
+            self.path_burst = None;
+        }
+        if kind != CommittedEdit::Draw {
+            self.draw_burst = None;
+        }
+        if kind != CommittedEdit::Line {
+            self.line_burst = None;
+        }
+        if kind != CommittedEdit::Node {
+            self.node_burst = None;
+        }
+        if kind != CommittedEdit::BentoArrange {
+            self.bento_burst = None;
+        }
+        if kind != CommittedEdit::Style {
+            self.style_burst = None;
+        }
         self.discard_redo();
         let change = self.change(kind, deltas);
         retain_change(&mut self.document, &change);
@@ -191,6 +281,49 @@ impl Session {
     pub(crate) fn commit_held(&mut self, kind: CommittedEdit, deltas: Vec<ObjectDelta>) {
         if kind != CommittedEdit::Text {
             self.text_burst = None;
+        }
+        if kind != CommittedEdit::CodeBlock {
+            self.code_burst = None;
+        }
+        if kind != CommittedEdit::Markdown {
+            self.markdown_burst = None;
+        }
+        if kind != CommittedEdit::Bookmark {
+            self.bookmark_burst = None;
+        }
+        if kind != CommittedEdit::TodoList {
+            self.todo_burst = None;
+        }
+        if kind != CommittedEdit::ScheduledTasks {
+            self.scheduled_tasks_burst = None;
+            self.copy_files_burst = None;
+        }
+        if kind != CommittedEdit::CopyFiles {
+            self.copy_files_burst = None;
+        }
+        if kind != CommittedEdit::AsciiArtboard {
+            self.ascii_burst = None;
+        }
+        if kind != CommittedEdit::ComicGrid {
+            self.comic_grid_burst = None;
+        }
+        if kind != CommittedEdit::Path {
+            self.path_burst = None;
+        }
+        if kind != CommittedEdit::Draw {
+            self.draw_burst = None;
+        }
+        if kind != CommittedEdit::Line {
+            self.line_burst = None;
+        }
+        if kind != CommittedEdit::Node {
+            self.node_burst = None;
+        }
+        if kind != CommittedEdit::BentoArrange {
+            self.bento_burst = None;
+        }
+        if kind != CommittedEdit::Style {
+            self.style_burst = None;
         }
         self.discard_redo();
         let change = self.change(kind, deltas);
@@ -216,6 +349,20 @@ impl Session {
             return false;
         }
         self.text_burst = None;
+        self.code_burst = None;
+        self.markdown_burst = None;
+        self.bookmark_burst = None;
+        self.todo_burst = None;
+        self.scheduled_tasks_burst = None;
+        self.copy_files_burst = None;
+        self.ascii_burst = None;
+        self.comic_grid_burst = None;
+        self.path_burst = None;
+        self.draw_burst = None;
+        self.line_burst = None;
+        self.node_burst = None;
+        self.bento_burst = None;
+        self.style_burst = None;
         let Some(change) = self.history.pop_undo() else {
             return false;
         };
@@ -232,6 +379,20 @@ impl Session {
             return false;
         }
         self.text_burst = None;
+        self.code_burst = None;
+        self.markdown_burst = None;
+        self.bookmark_burst = None;
+        self.todo_burst = None;
+        self.scheduled_tasks_burst = None;
+        self.copy_files_burst = None;
+        self.ascii_burst = None;
+        self.comic_grid_burst = None;
+        self.path_burst = None;
+        self.draw_burst = None;
+        self.line_burst = None;
+        self.node_burst = None;
+        self.bento_burst = None;
+        self.style_burst = None;
         let Some(change) = self.history.pop_redo() else {
             return false;
         };
@@ -252,17 +413,17 @@ impl Session {
 
 fn retain_change(document: &mut Document, change: &Change) {
     for delta in &change.deltas {
-        if let Some(payload) = delta.retained_payload() {
+        delta.for_each_retained_payload(|payload| {
             document.retain_payload(payload);
-        }
+        });
     }
 }
 
 fn release_change(document: &mut Document, change: &Change) {
     for delta in &change.deltas {
-        if let Some(payload) = delta.retained_payload() {
+        delta.for_each_retained_payload(|payload| {
             document.release_payload(payload);
-        }
+        });
     }
 }
 
@@ -295,7 +456,12 @@ fn apply(session: &mut Session, change: &Change, undo: bool) {
 }
 
 fn apply_fields(session: &mut Session, deltas: &[ObjectDelta], undo: bool) {
-    for delta in deltas {
+    let iter: Box<dyn Iterator<Item = &ObjectDelta>> = if undo {
+        Box::new(deltas.iter().rev())
+    } else {
+        Box::new(deltas.iter())
+    };
+    for delta in iter {
         match delta {
             ObjectDelta::Transform { id, before, after } => {
                 let transform = if undo { *before } else { *after };
@@ -356,5 +522,234 @@ impl History {
         }
         *slot = after;
         true
+    }
+
+    /// Rewrites the newest code block step for `id`.
+    pub(crate) fn amend_code_block(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::CodeBlock, id, after, None)
+    }
+
+    /// Rewrites the newest markdown step for `id`.
+    pub(crate) fn amend_markdown(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::Markdown, id, after, None)
+    }
+
+    /// Rewrites the newest bookmark step for `id`.
+    pub(crate) fn amend_bookmark(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::Bookmark, id, after, None)
+    }
+
+    /// Rewrites the newest todo list step for `id`.
+    pub(crate) fn amend_todo_list(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::TodoList, id, after, None)
+    }
+
+    /// Rewrites the newest scheduled tasks step for `id`.
+    pub(crate) fn amend_scheduled_tasks(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::ScheduledTasks, id, after, None)
+    }
+
+    /// Rewrites the newest copy files step for `id`.
+    pub(crate) fn amend_copy_files(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::CopyFiles, id, after, None)
+    }
+
+    /// Rewrites the newest ascii artboard step for `id`.
+    pub(crate) fn amend_ascii_artboard(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::AsciiArtboard, id, after, None)
+    }
+
+    /// Rewrites the newest comic grid step for `id`, returning the previous `after` payload.
+    pub(crate) fn amend_comic_grid(&mut self, id: ObjectId, after: Payload) -> Option<Payload> {
+        let change = self.undo.last_mut()?;
+        if change.kind != CommittedEdit::ComicGrid {
+            return None;
+        }
+        let [
+            ObjectDelta::Payload {
+                id: delta_id,
+                after: slot,
+                ..
+            },
+        ] = change.deltas.as_mut_slice()
+        else {
+            return None;
+        };
+        if *delta_id != id {
+            return None;
+        }
+        Some(std::mem::replace(slot, after))
+    }
+
+    /// Rewrites the newest path step for `id`. `transform` is set only when this
+    /// amendment also moves the box, and only if that step already recorded one.
+    pub(crate) fn amend_path(
+        &mut self,
+        id: ObjectId,
+        after: Payload,
+        transform: Option<Transform2D>,
+    ) -> bool {
+        self.amend_payload_step(CommittedEdit::Path, id, after, transform)
+    }
+
+    /// Rewrites the newest draw step for `id`.
+    pub(crate) fn amend_draw(
+        &mut self,
+        id: ObjectId,
+        after: Payload,
+        transform: Option<Transform2D>,
+    ) -> bool {
+        self.amend_payload_step(CommittedEdit::Draw, id, after, transform)
+    }
+
+    /// Rewrites the newest line step for `id`.
+    pub(crate) fn amend_line(
+        &mut self,
+        id: ObjectId,
+        after: Payload,
+        transform: Option<Transform2D>,
+    ) -> bool {
+        self.amend_payload_step(CommittedEdit::Line, id, after, transform)
+    }
+
+    /// Rewrites the newest node step for `id`.
+    pub(crate) fn amend_node(&mut self, id: ObjectId, after: Payload) -> bool {
+        self.amend_payload_step(CommittedEdit::Node, id, after, None)
+    }
+
+    /// Rewrites the newest [`CommittedEdit::BentoArrange`] step, updating or appending transform deltas.
+    pub(crate) fn amend_bento_arrange(
+        &mut self,
+        applied: &[(ObjectId, Transform2D, Transform2D)],
+        epoch_after: u64,
+    ) -> bool {
+        let Some(change) = self.undo.last_mut() else {
+            return false;
+        };
+        if change.kind != CommittedEdit::BentoArrange {
+            return false;
+        }
+        for &(id, before, after) in applied {
+            if let Some(ObjectDelta::Transform { after: slot, .. }) = change.deltas.iter_mut().find(
+                |d| matches!(d, ObjectDelta::Transform { id: delta_id, .. } if *delta_id == id),
+            ) {
+                *slot = after;
+            } else {
+                change
+                    .deltas
+                    .push(ObjectDelta::Transform { id, before, after });
+            }
+        }
+        change.epoch_after = epoch_after;
+        true
+    }
+
+    /// Rewrites the newest [`CommittedEdit::Style`] step.
+    ///
+    /// Returns the payload values previously stored in that step so the caller
+    /// can release their assets. Fails before writing when an update has no
+    /// matching delta.
+    pub(crate) fn amend_style(
+        &mut self,
+        updates: &[(ObjectId, Payload)],
+        transforms: &[(ObjectId, Transform2D)],
+    ) -> Option<Vec<Payload>> {
+        let change = self.undo.last_mut()?;
+        if change.kind != CommittedEdit::Style {
+            return None;
+        }
+        let payloads_ok = updates.iter().all(|(id, _)| {
+            change.deltas.iter().any(|delta| {
+                matches!(delta, ObjectDelta::Payload { id: delta_id, .. } if delta_id == id)
+            })
+        });
+        let transforms_ok = transforms.iter().all(|(id, _)| {
+            change.deltas.iter().any(|delta| {
+                matches!(delta, ObjectDelta::Transform { id: delta_id, .. } if delta_id == id)
+            })
+        });
+        if !payloads_ok || !transforms_ok {
+            return None;
+        }
+        let mut previous = Vec::with_capacity(updates.len());
+        for (id, _) in updates {
+            let after = change.deltas.iter().find_map(|delta| match delta {
+                ObjectDelta::Payload {
+                    id: delta_id,
+                    after,
+                    ..
+                } if delta_id == id => Some(after.clone()),
+                _ => None,
+            })?;
+            previous.push(after);
+        }
+        for (id, after) in updates {
+            for delta in &mut change.deltas {
+                if let ObjectDelta::Payload {
+                    id: delta_id,
+                    after: slot,
+                    ..
+                } = delta
+                    && delta_id == id
+                {
+                    *slot = after.clone();
+                }
+            }
+        }
+        for (id, after_transform) in transforms {
+            for delta in &mut change.deltas {
+                if let ObjectDelta::Transform {
+                    id: delta_id,
+                    after: slot,
+                    ..
+                } = delta
+                    && delta_id == id
+                {
+                    *slot = *after_transform;
+                }
+            }
+        }
+        Some(previous)
+    }
+
+    fn amend_payload_step(
+        &mut self,
+        kind: CommittedEdit,
+        id: ObjectId,
+        after: Payload,
+        transform: Option<Transform2D>,
+    ) -> bool {
+        let Some(change) = self.undo.last_mut() else {
+            return false;
+        };
+        if change.kind != kind {
+            return false;
+        }
+        let mut payload_ok = false;
+        let mut transform_ok = transform.is_none();
+        for delta in &mut change.deltas {
+            match delta {
+                ObjectDelta::Payload {
+                    id: delta_id,
+                    after: slot,
+                    ..
+                } if *delta_id == id => {
+                    *slot = after.clone();
+                    payload_ok = true;
+                }
+                ObjectDelta::Transform {
+                    id: delta_id,
+                    after: slot,
+                    ..
+                } if *delta_id == id => {
+                    if let Some(next) = transform {
+                        *slot = next;
+                        transform_ok = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        payload_ok && transform_ok
     }
 }

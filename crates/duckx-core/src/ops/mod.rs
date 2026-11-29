@@ -1,26 +1,62 @@
 //! Operators: the only history-tracked way to edit a session (ROADMAP 2.4).
 
 mod add;
+mod ascii_artboard;
+mod bento;
+mod bookmark;
+mod comic_grid;
 mod connect;
+mod copy_files;
 mod delete;
+mod document_block;
+mod draw;
 mod duplicate;
+mod frame;
 mod history;
+mod image;
+mod line;
+mod node;
+mod paste;
 mod path;
 mod reorder;
 mod result;
+mod scheduled_tasks;
+mod style;
 mod text;
+mod todo;
 mod translate;
+mod view_state;
 
-pub use add::{AddObject, NewObject};
-pub use connect::{ConnectSockets, DisconnectSockets};
-pub use delete::DeleteObjects;
+pub use add::{AddObject, AddObjectsBatch, NewObject};
+pub use ascii_artboard::SetAsciiArtboard;
+pub use bento::ApplyTransforms;
+pub use bookmark::SetBookmark;
+pub use comic_grid::{AssignComicPanelImages, SetComicGrid};
+pub use connect::{
+    ConnectSockets, DisconnectSockets, MoveConnection, MoveConnectionSource, PlaceNodeOnWire,
+    RewireSocket,
+};
+pub use copy_files::SetCopyFiles;
+pub use delete::{DeleteObjectIds, DeleteObjects};
+pub use document_block::{SetCodeBlock, SetMarkdown};
+pub use draw::SetDraw;
 pub use duplicate::DuplicateObjects;
+pub use frame::SetParents;
 pub use history::{CommittedEdit, History};
+pub use image::ReplaceImageBytes;
+pub use line::SetLine;
+pub use node::SetNode;
+pub use paste::PasteObjects;
 pub use path::SetPath;
 pub use reorder::{ReorderSelection, StackMove};
 pub use result::{OpReject, OpResult};
+pub use scheduled_tasks::SetScheduledTasks;
+pub use style::ApplyPayloads;
 pub use text::SetText;
-pub use translate::{ActiveModalOp, HandleKeys, ModalKind, ResizeHandle};
+pub use todo::SetTodoList;
+pub use translate::{
+    ActiveModalOp, HandleKeys, LineEndpoint, ModalKind, ResizeHandle, SelectionGroupFrame,
+};
 
 use crate::context::Context;
 use crate::data::Document;

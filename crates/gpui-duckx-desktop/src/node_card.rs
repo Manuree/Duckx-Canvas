@@ -7,22 +7,52 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, CursorStyle, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    RenderOnce, SharedString, Styled, Window, div, px,
+    RenderOnce, SharedString, Size, Styled, Window, canvas, div, px,
 };
 use gpui_duckx_primitives::{
     Button, Icon, Text, Tooltip, elevation_shadows, resolve_theme, to_hsla,
 };
-use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme};
+use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
 
 use crate::node_fields::{NodeFieldContext, NodeItem};
 use crate::nodes::{NodeSocketOverlay, SocketDefUi, SocketDirectionUi};
+use crate::selection::ScaleHandle;
 
 type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type BoolCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type PointCallback = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+type MeasureCallback = Rc<dyn Fn(Size<Pixels>, &mut App)>;
 type OverlaySocketCallback = Rc<dyn Fn(SocketDirectionUi, SharedString, &mut Window, &mut App)>;
 type OverlaySocketPointCallback =
     Rc<dyn Fn(SocketDirectionUi, SharedString, Point<Pixels>, &mut Window, &mut App)>;
+type FrameResizeCallback = Rc<dyn Fn(ScaleHandle, Point<Pixels>, &mut Window, &mut App)>;
+
+/// Which edges of a [`NodeCard`] accept a frame resize. Grips stay invisible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeFrameResize {
+    /// Left and right edges (`ScaleHandle::West`, `ScaleHandle::East`).
+    Width,
+    /// Four edges, then four corners. No move grip and no painted handles.
+    Both,
+}
+
+impl NodeFrameResize {
+    fn handles(self) -> &'static [ScaleHandle] {
+        match self {
+            Self::Width => &[ScaleHandle::West, ScaleHandle::East],
+            Self::Both => &[
+                ScaleHandle::North,
+                ScaleHandle::East,
+                ScaleHandle::South,
+                ScaleHandle::West,
+                ScaleHandle::NorthWest,
+                ScaleHandle::NorthEast,
+                ScaleHandle::SouthEast,
+                ScaleHandle::SouthWest,
+            ],
+        }
+    }
+}
 
 const OUTPUT_RAIL_HIT_WIDTH: f32 = 10.0;
 const OUTPUT_RAIL_BAR_WIDTH: f32 = 3.0;
@@ -68,6 +98,7 @@ pub struct NodeCard {
     items: Vec<NodeItem>,
     footer: Option<AnyElement>,
     on_click: Option<ActionCallback>,
+    on_secondary_click: Option<ActionCallback>,
     on_header_drag_start: Option<PointCallback>,
     on_collapse_toggle: Option<BoolCallback>,
     on_output_rail_click: Option<ActionCallback>,
@@ -75,6 +106,14 @@ pub struct NodeCard {
     on_socket_down: Option<OverlaySocketPointCallback>,
     on_socket_up: Option<OverlaySocketCallback>,
     on_socket_right_click: Option<OverlaySocketCallback>,
+    on_measure: Option<MeasureCallback>,
+    frame_resize: Option<NodeFrameResize>,
+    on_frame_resize: Option<FrameResizeCallback>,
+    /// Body, header, and frame grips let clicks through to `on_click`.
+    clicks_pass_through: bool,
+    zoom: f32,
+    /// Scales theme and control metrics only. Outer width and height stay on `zoom`.
+    metrics_scale: f32,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -108,6 +147,7 @@ impl NodeCard {
             items: Vec::new(),
             footer: None,
             on_click: None,
+            on_secondary_click: None,
             on_header_drag_start: None,
             on_collapse_toggle: None,
             on_output_rail_click: None,
@@ -115,6 +155,12 @@ impl NodeCard {
             on_socket_down: None,
             on_socket_up: None,
             on_socket_right_click: None,
+            on_measure: None,
+            frame_resize: None,
+            on_frame_resize: None,
+            clicks_pass_through: false,
+            zoom: 1.0,
+            metrics_scale: 1.0,
             theme: None,
             density: None,
         }
@@ -187,6 +233,13 @@ impl NodeCard {
 
     pub fn flow_state(mut self, state: NodeFlowState) -> Self {
         self.flow_state = state;
+        self
+    }
+
+    /// While a canvas place preview is armed, field clicks reach `on_click`
+    /// instead of dragging the header or resizing the frame.
+    pub fn clicks_pass_through(mut self, on: bool) -> Self {
+        self.clicks_pass_through = on;
         self
     }
 
@@ -272,6 +325,12 @@ impl NodeCard {
         self
     }
 
+    /// Right-click while [`Self::clicks_pass_through`] is set. Used to cancel a place preview.
+    pub fn on_secondary_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_secondary_click = Some(Rc::new(cb));
+        self
+    }
+
     pub fn on_header_drag_start(
         mut self,
         cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
@@ -325,6 +384,34 @@ impl NodeCard {
         self
     }
 
+    pub fn on_measure(mut self, cb: impl Fn(Size<Pixels>, &mut App) + 'static) -> Self {
+        self.on_measure = Some(Rc::new(cb));
+        self
+    }
+
+    /// Invisible frame grips. `Width` is west and east. `Both` is every edge and corner.
+    /// Nothing is painted. The callback receives the unrotated [`ScaleHandle`] and window position.
+    pub fn on_frame_resize(
+        mut self,
+        mode: NodeFrameResize,
+        cb: impl Fn(ScaleHandle, Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.frame_resize = Some(mode);
+        self.on_frame_resize = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn zoom(mut self, zoom: f32) -> Self {
+        self.zoom = zoom;
+        self
+    }
+
+    /// Scales theme and control metrics. Outer width and height still follow [`Self::zoom`].
+    pub fn metrics_scale(mut self, scale: f32) -> Self {
+        self.metrics_scale = scale;
+        self
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -364,8 +451,31 @@ impl NodeCard {
 
 impl RenderOnce for NodeCard {
     fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (theme, density) = resolve_theme(cx, self.theme.take(), self.density);
-        let sizes = density.sizes();
+        let (base_theme, density) = resolve_theme(cx, self.theme.take(), self.density);
+        let z = if self.zoom.is_finite() {
+            self.zoom.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let metrics = if self.metrics_scale.is_finite() {
+            self.metrics_scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let zoom_collapsed = z < crate::nodes::NODE_COLLAPSED_ZOOM_THRESHOLD;
+        let theme_scale = z * metrics;
+        let theme = if (theme_scale - 1.0).abs() > 1e-4 {
+            base_theme.scaled(theme_scale)
+        } else {
+            base_theme
+        };
+        let sizes = theme.control_sizes(density);
+        let card_width = self.width * z;
+        let card_height = self.height.map(|h| h * z);
+        let card_min_width = self.min_width.map(|w| w * z);
+        let card_max_width = self.max_width.map(|w| w * z);
+        let scaled_label_width = self.label_width.map(|w| w * z);
+        let content_collapsed = self.collapsed || zoom_collapsed;
         let med_pad = theme.frame.padding(FrameTier::Medium);
         let med_gap = theme.frame.gap(FrameTier::Medium);
         let med_radius = theme.frame.radius(FrameTier::Medium);
@@ -373,7 +483,8 @@ impl RenderOnce for NodeCard {
         let small_radius = theme.frame.radius(FrameTier::Small);
         let border_color = self.resolve_border_color(&theme);
         let show_rail = self.resolved_show_output_rail();
-        let pass_through = self.flow_state == NodeFlowState::TargetCandidate;
+        let pass_through =
+            self.flow_state == NodeFlowState::TargetCandidate || self.clicks_pass_through;
         let accent = self.accent.unwrap_or(theme.accent);
 
         let mut title_bar = div()
@@ -416,7 +527,7 @@ impl RenderOnce for NodeCard {
             );
         }
 
-        if self.on_collapse_toggle.is_some() || self.collapsed {
+        if !zoom_collapsed && (self.on_collapse_toggle.is_some() || self.collapsed) {
             let next_collapsed = !self.collapsed;
             let mut collapse_btn = Button::icon_square(if self.collapsed {
                 "chevron-right"
@@ -483,14 +594,16 @@ impl RenderOnce for NodeCard {
             );
         }
 
-        for action in self.header_actions {
-            title_bar = title_bar.child(div().flex_shrink_0().child(action));
+        if !zoom_collapsed {
+            for action in self.header_actions {
+                title_bar = title_bar.child(div().flex_shrink_0().child(action));
+            }
         }
 
         let mut card = div()
             .id(SharedString::from(format!("{}-card", self.id)))
             .w_full()
-            .when(self.height.is_some(), |d| d.h_full())
+            .when(card_height.is_some(), |d| d.h_full())
             .p(px(med_pad))
             .gap(px(med_gap))
             .rounded(px(med_radius))
@@ -502,8 +615,16 @@ impl RenderOnce for NodeCard {
             .flex_col()
             .when(self.disabled, |d| d.opacity(0.45))
             .when(pass_through, |d| d.cursor_pointer())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(title_bar);
+
+        if pass_through && let Some(secondary) = self.on_secondary_click {
+            card = card.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.stop_propagation();
+                secondary(window, cx);
+            });
+        } else {
+            card = card.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        }
 
         if let Some(click_cb) = self.on_click {
             card = card.on_mouse_down(MouseButton::Left, move |_, w, cx| {
@@ -514,12 +635,12 @@ impl RenderOnce for NodeCard {
             card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         }
 
-        if !self.collapsed {
+        if !content_collapsed {
             let ctx = NodeFieldContext {
                 node_id: &self.id,
                 theme: &theme,
                 density,
-                label_width: self.label_width,
+                label_width: scaled_label_width,
                 connected_inputs: &self.sockets,
                 driven_sources: &self.driven_sources,
                 node_disabled: self.disabled,
@@ -529,7 +650,7 @@ impl RenderOnce for NodeCard {
             let mut content_col = div()
                 .w_full()
                 .min_w_0()
-                .when(self.height.is_some(), |d| {
+                .when(card_height.is_some(), |d| {
                     d.flex_1().min_h_0().justify_between()
                 })
                 .px(px(med_pad))
@@ -555,24 +676,47 @@ impl RenderOnce for NodeCard {
         let mut wrapper = div()
             .id(self.id.clone())
             .relative()
-            .w(self.width)
-            .when_some(self.height, |d, h| d.h(h))
-            .when_some(self.min_width, |d, mw| d.min_w(mw))
-            .when_some(self.max_width, |d, mw| d.max_w(mw))
+            .w(card_width)
+            .when_some(card_height, |d, h| d.h(h))
+            .when_some(card_min_width, |d, mw| d.min_w(mw))
+            .when_some(card_max_width, |d, mw| d.max_w(mw))
             .child(card);
+
+        if !zoom_collapsed && let Some(measure_cb) = self.on_measure {
+            wrapper = wrapper.child(
+                canvas(
+                    move |bounds, _, cx| measure_cb(bounds.size, cx),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        // Under the output rail and socket overlay so those keep the click.
+        if !pass_through
+            && let Some(mode) = self.frame_resize
+            && let Some(on_resize) = self.on_frame_resize.take()
+        {
+            for handle in mode.handles() {
+                wrapper = wrapper.child(node_frame_resize_grip(*handle, on_resize.clone()));
+            }
+        }
 
         if show_rail && !pass_through && !self.disabled {
             let edge_group = SharedString::from(format!("{}-out-edge-grp", self.id));
             let tt_theme = theme.clone();
             let is_picking = self.flow_state == NodeFlowState::PickingOutput;
+            let rail_hit_w = (OUTPUT_RAIL_HIT_WIDTH * z).max(4.0);
+            let rail_bar_w = (OUTPUT_RAIL_BAR_WIDTH * z).max(1.5);
             let mut rail = div()
                 .id(SharedString::from(format!("{}-output-rail", self.id)))
                 .group(edge_group.clone())
                 .absolute()
                 .top(px(med_radius))
                 .bottom(px(med_radius))
-                .right(px(-OUTPUT_RAIL_HIT_WIDTH * 0.5))
-                .w(px(OUTPUT_RAIL_HIT_WIDTH))
+                .right(px(-rail_hit_w * 0.5))
+                .w(px(rail_hit_w))
                 .flex()
                 .flex_row()
                 .justify_center()
@@ -580,14 +724,14 @@ impl RenderOnce for NodeCard {
                 .block_mouse_except_scroll()
                 .cursor_pointer()
                 .tooltip(move |_, cx| {
-                    Tooltip::new("get_socket()")
+                    Tooltip::new("Pull Socket")
                         .theme(tt_theme.clone())
                         .density(density)
                         .into_view(cx)
                 })
                 .child(
                     div()
-                        .w(px(OUTPUT_RAIL_BAR_WIDTH))
+                        .w(px(rail_bar_w))
                         .h_full()
                         .rounded_full()
                         .bg(to_hsla(if is_picking {
@@ -637,11 +781,42 @@ impl RenderOnce for NodeCard {
     }
 }
 
+fn node_frame_resize_grip(handle: ScaleHandle, on_resize: FrameResizeCallback) -> gpui::Div {
+    let edge = px(layout::MODAL_EDGE_GRIP);
+    let top_edge = px(layout::MODAL_TOP_EDGE_GRIP);
+    let top_corner = px(layout::MODAL_TOP_CORNER_GRIP);
+    let corner = px(layout::MODAL_CORNER_GRIP);
+
+    let grip = match handle {
+        ScaleHandle::West => div().top_0().left_0().w(edge).h_full(),
+        ScaleHandle::East => div().top_0().right_0().w(edge).h_full(),
+        ScaleHandle::North => div().top_0().left_0().w_full().h(top_edge),
+        ScaleHandle::South => div().bottom_0().left_0().w_full().h(edge),
+        ScaleHandle::NorthWest => div().top_0().left_0().w(top_corner).h(top_corner),
+        ScaleHandle::NorthEast => div().top_0().right_0().w(top_corner).h(top_corner),
+        ScaleHandle::SouthWest => div().bottom_0().left_0().w(corner).h(corner),
+        ScaleHandle::SouthEast => div().bottom_0().right_0().w(corner).h(corner),
+    }
+    .absolute()
+    .cursor(handle.cursor());
+
+    grip.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+        cx.stop_propagation();
+        on_resize(handle, ev.position, window, cx);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::node_fields::NodeField;
     use crate::nodes::SocketTypeUi;
+
+    #[test]
+    fn node_card_default_metrics_scale_is_one() {
+        let card = NodeCard::new("n", "Node");
+        assert!((card.metrics_scale - 1.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn node_card_defaults_and_output_rail_visibility() {
@@ -650,6 +825,7 @@ mod tests {
         assert_eq!(empty.label_width, Some(px(76.0)));
         assert!(empty.show_socket_overlay);
         assert!(!empty.resolved_show_output_rail());
+        assert!(!empty.clicks_pass_through);
 
         let with_out = NodeCard::new("n-out", "With Output").sockets(vec![SocketDefUi::output(
             "val",
@@ -693,5 +869,22 @@ mod tests {
             card.driven_sources,
             vec![(SharedString::from("scale"), SharedString::from("Math.Out"))]
         );
+    }
+
+    #[test]
+    fn node_card_frame_resize_stores_mode() {
+        let fresh = NodeCard::new("n", "Node");
+        assert!(fresh.on_frame_resize.is_none());
+        assert!(fresh.frame_resize.is_none());
+
+        let width =
+            NodeCard::new("n", "Node").on_frame_resize(NodeFrameResize::Width, |_, _, _, _| {});
+        assert!(width.on_frame_resize.is_some());
+        assert_eq!(width.frame_resize, Some(NodeFrameResize::Width));
+
+        let both =
+            NodeCard::new("n", "Node").on_frame_resize(NodeFrameResize::Both, |_, _, _, _| {});
+        assert!(both.on_frame_resize.is_some());
+        assert_eq!(both.frame_resize, Some(NodeFrameResize::Both));
     }
 }

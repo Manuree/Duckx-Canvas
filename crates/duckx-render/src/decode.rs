@@ -1,10 +1,13 @@
-//! Background decode of asset bytes, cached by [`AssetId`] (ROADMAP 2.10).
+//! Bounded, prioritized background decode of asset bytes cached by [`AssetId`].
 //!
-//! The asset store keeps the original file bytes. This cache holds the decoded
-//! RGBA image for that same id and does not copy the source buffer into the mesh.
+//! Uses a small persistent worker pool (`1..=4` threads) rather than spawning an
+//! unbounded OS thread per asset, and pre-swizzles `RGBA -> BGRA` on the worker
+//! thread so GPU upload on the UI thread stays zero-swizzle.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use duckx_core::AssetId;
@@ -17,67 +20,264 @@ pub struct DecodedImage {
     pub rgba: Arc<[u8]>,
 }
 
+/// Current lifecycle stage of an asset inside [`DecodeCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeState {
+    Queued,
+    Decoding,
+    Ready,
+    Failed,
+}
+
+/// Summary counts across tracked assets in [`DecodeCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeCounts {
+    pub queued: usize,
+    pub decoding: usize,
+    pub ready: usize,
+    pub failed: usize,
+}
+
+struct DecodedPayload {
+    decoded: DecodedImage,
+    bgra: Vec<u8>,
+}
+
 enum Slot {
-    Pending(JoinHandle<Result<DecodedImage, String>>),
-    Ready(DecodedImage),
+    Queued {
+        cancel: Arc<AtomicBool>,
+    },
+    Decoding {
+        cancel: Arc<AtomicBool>,
+    },
+    Ready {
+        decoded: DecodedImage,
+        bgra: Option<Vec<u8>>,
+    },
     Failed(String),
 }
 
-/// One decode job per asset id.
+struct DecodeJob {
+    id: AssetId,
+    bytes: Arc<[u8]>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum DecodeEvent {
+    Started(AssetId),
+    Finished {
+        id: AssetId,
+        result: Result<DecodedPayload, String>,
+    },
+    Cancelled(AssetId),
+}
+
 #[derive(Default)]
+struct QueueState {
+    queue: VecDeque<DecodeJob>,
+    shutdown: bool,
+}
+
+/// Bounded, prioritized background decode cache keyed by [`AssetId`].
 pub struct DecodeCache {
     slots: HashMap<AssetId, Slot>,
     jobs: u64,
+    shared: Arc<(Mutex<QueueState>, Condvar)>,
+    rx: Receiver<DecodeEvent>,
+    tx: mpsc::Sender<DecodeEvent>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Default for DecodeCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DecodeCache {
     pub fn new() -> Self {
-        Self::default()
+        let (tx, rx) = mpsc::channel();
+        Self {
+            slots: HashMap::new(),
+            jobs: 0,
+            shared: Arc::new((Mutex::new(QueueState::default()), Condvar::new())),
+            rx,
+            tx,
+            workers: Vec::new(),
+        }
     }
 
-    /// How many background decodes have been started.
+    fn ensure_workers(&mut self) {
+        if !self.workers.is_empty() {
+            return;
+        }
+        let count = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(2)
+            .clamp(1, 4);
+        self.workers.reserve(count);
+        for idx in 0..count {
+            let shared = Arc::clone(&self.shared);
+            let tx = self.tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("duckx-img-decode-{idx}"))
+                .spawn(move || worker_loop(&shared, &tx))
+                .expect("spawn decode worker");
+            self.workers.push(handle);
+        }
+    }
+
+    /// How many background decode jobs have been enqueued over the cache's lifetime.
     pub fn job_count(&self) -> u64 {
         self.jobs
     }
 
-    /// Starts a decode unless this asset is already pending or finished.
+    /// Enqueues `id` at the back of the queue unless it is already tracked.
     pub fn request(&mut self, id: AssetId, bytes: Arc<[u8]>) {
-        if self.slots.contains_key(&id) {
-            return;
-        }
-        self.jobs += 1;
-        let handle = std::thread::spawn(move || decode_png(&bytes));
-        self.slots.insert(id, Slot::Pending(handle));
+        self.enqueue(id, bytes, false);
     }
 
-    /// Collects finished jobs. Safe to call every frame.
+    /// Enqueues `id` at the front of the queue (or promotes it if still queued).
+    pub fn request_priority(&mut self, id: AssetId, bytes: Arc<[u8]>) {
+        self.enqueue(id, bytes, true);
+    }
+
+    fn enqueue(&mut self, id: AssetId, bytes: Arc<[u8]>, front: bool) {
+        if self.slots.contains_key(&id) {
+            if front && matches!(self.slots.get(&id), Some(Slot::Queued { .. })) {
+                let (lock, _) = &*self.shared;
+                if let Ok(mut state) = lock.lock()
+                    && let Some(pos) = state.queue.iter().position(|job| job.id == id)
+                    && let Some(job) = state.queue.remove(pos)
+                {
+                    state.queue.push_front(job);
+                }
+            }
+            return;
+        }
+        self.ensure_workers();
+        self.jobs += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.slots.insert(
+            id,
+            Slot::Queued {
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        let job = DecodeJob { id, bytes, cancel };
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            if front {
+                state.queue.push_front(job);
+            } else {
+                state.queue.push_back(job);
+            }
+            cvar.notify_one();
+        }
+    }
+
+    /// Moves all queued jobs belonging to `visible` to the front of the queue while preserving
+    /// their relative order.
+    pub fn prioritize(&mut self, visible: &HashSet<AssetId>) {
+        if visible.is_empty() {
+            return;
+        }
+        let (lock, _) = &*self.shared;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        if state.queue.len() <= 1 {
+            return;
+        }
+        let mut front = VecDeque::with_capacity(state.queue.len());
+        let mut back = VecDeque::new();
+        while let Some(job) = state.queue.pop_front() {
+            if visible.contains(&job.id) {
+                front.push_back(job);
+            } else {
+                back.push_back(job);
+            }
+        }
+        front.extend(back);
+        state.queue = front;
+    }
+
+    /// Collects worker progress and finished jobs. Safe to call every frame.
     pub fn poll(&mut self) {
-        let finished: Vec<AssetId> = self
-            .slots
-            .iter()
-            .filter_map(|(id, slot)| match slot {
-                Slot::Pending(handle) if handle.is_finished() => Some(*id),
-                _ => None,
-            })
-            .collect();
-        for id in finished {
-            let Some(Slot::Pending(handle)) = self.slots.remove(&id) else {
-                continue;
-            };
-            let slot = match handle.join() {
-                Ok(Ok(image)) => Slot::Ready(image),
-                Ok(Err(err)) => Slot::Failed(err),
-                Err(_) => Slot::Failed("decode thread panicked".to_string()),
-            };
-            self.slots.insert(id, slot);
+        loop {
+            match self.rx.try_recv() {
+                Ok(DecodeEvent::Started(id)) => {
+                    if let Some(Slot::Queued { cancel }) = self.slots.remove(&id) {
+                        self.slots.insert(id, Slot::Decoding { cancel });
+                    }
+                }
+                Ok(DecodeEvent::Finished { id, result }) => {
+                    let is_cancelled = match self.slots.get(&id) {
+                        None => true,
+                        Some(Slot::Queued { cancel } | Slot::Decoding { cancel }) => {
+                            cancel.load(Ordering::Relaxed)
+                        }
+                        Some(Slot::Ready { .. } | Slot::Failed(_)) => false,
+                    };
+                    if is_cancelled {
+                        self.slots.remove(&id);
+                        continue;
+                    }
+                    let slot = match result {
+                        Ok(payload) => Slot::Ready {
+                            decoded: payload.decoded,
+                            bgra: Some(payload.bgra),
+                        },
+                        Err(err) => Slot::Failed(err),
+                    };
+                    self.slots.insert(id, slot);
+                }
+                Ok(DecodeEvent::Cancelled(id)) => {
+                    self.slots.remove(&id);
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
         }
     }
 
     pub fn get(&self, id: AssetId) -> Option<&DecodedImage> {
         match self.slots.get(&id) {
-            Some(Slot::Ready(image)) => Some(image),
+            Some(Slot::Ready { decoded, .. }) => Some(decoded),
             _ => None,
         }
+    }
+
+    /// Moves the pre-swizzled BGRA byte buffer out of a `Ready` slot for zero-copy GPU upload.
+    pub fn take_bgra(&mut self, id: AssetId) -> Option<(u32, u32, Vec<u8>)> {
+        match self.slots.get_mut(&id) {
+            Some(Slot::Ready { decoded, bgra }) => {
+                let bytes = bgra.take()?;
+                Some((decoded.width, decoded.height, bytes))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn state(&self, id: AssetId) -> Option<DecodeState> {
+        match self.slots.get(&id)? {
+            Slot::Queued { .. } => Some(DecodeState::Queued),
+            Slot::Decoding { .. } => Some(DecodeState::Decoding),
+            Slot::Ready { .. } => Some(DecodeState::Ready),
+            Slot::Failed(_) => Some(DecodeState::Failed),
+        }
+    }
+
+    pub fn counts(&self) -> DecodeCounts {
+        let mut counts = DecodeCounts::default();
+        for slot in self.slots.values() {
+            match slot {
+                Slot::Queued { .. } => counts.queued += 1,
+                Slot::Decoding { .. } => counts.decoding += 1,
+                Slot::Ready { .. } => counts.ready += 1,
+                Slot::Failed(_) => counts.failed += 1,
+            }
+        }
+        counts
     }
 
     pub fn error(&self, id: AssetId) -> Option<&str> {
@@ -87,21 +287,126 @@ impl DecodeCache {
         }
     }
 
-    /// True while a decode thread has not finished.
+    /// True while any decode job is queued or currently running.
     pub fn pending(&self) -> bool {
         self.slots
             .values()
-            .any(|slot| matches!(slot, Slot::Pending(_)))
+            .any(|slot| matches!(slot, Slot::Queued { .. } | Slot::Decoding { .. }))
+    }
+
+    /// Cancels a single queued or running decode job and removes its slot so it can be
+    /// re-requested later if needed.
+    pub fn cancel(&mut self, id: AssetId) -> bool {
+        let removed = match self.slots.get(&id) {
+            Some(Slot::Queued { cancel } | Slot::Decoding { cancel }) => {
+                cancel.store(true, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        };
+        if !removed {
+            return false;
+        }
+        self.slots.remove(&id);
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.queue.retain(|job| job.id != id);
+        }
+        true
+    }
+
+    /// Cancels every queued or running decode job and returns their [`AssetId`]s.
+    pub fn cancel_all_pending(&mut self) -> Vec<AssetId> {
+        let cancelled: Vec<AssetId> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Queued { cancel } | Slot::Decoding { cancel } => {
+                    cancel.store(true, Ordering::Relaxed);
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in &cancelled {
+            self.slots.remove(id);
+        }
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.queue.clear();
+        }
+        cancelled
     }
 }
 
-fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
+impl Drop for DecodeCache {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            for job in state.queue.drain(..) {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            cvar.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(shared: &Arc<(Mutex<QueueState>, Condvar)>, tx: &mpsc::Sender<DecodeEvent>) {
+    let (lock, cvar) = &**shared;
+    loop {
+        let job = {
+            let Ok(mut state) = lock.lock() else {
+                break;
+            };
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if let Some(job) = state.queue.pop_front() {
+                    break job;
+                }
+                let Ok(guard) = cvar.wait(state) else {
+                    return;
+                };
+                state = guard;
+            }
+        };
+
+        if job.cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(DecodeEvent::Cancelled(job.id));
+            continue;
+        }
+        let _ = tx.send(DecodeEvent::Started(job.id));
+        let result = decode_and_prepare(&job.bytes);
+        if job.cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(DecodeEvent::Cancelled(job.id));
+            continue;
+        }
+        let _ = tx.send(DecodeEvent::Finished { id: job.id, result });
+    }
+}
+
+fn decode_and_prepare(bytes: &[u8]) -> Result<DecodedPayload, String> {
     let image = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
-    let rgba = image.to_rgba8();
-    Ok(DecodedImage {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: Arc::<[u8]>::from(rgba.into_raw()),
+    let rgba_img = image.to_rgba8();
+    let width = rgba_img.width();
+    let height = rgba_img.height();
+    let raw = rgba_img.into_raw();
+    let mut bgra = Vec::with_capacity(raw.len());
+    for chunk in raw.chunks_exact(4) {
+        bgra.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+    }
+    Ok(DecodedPayload {
+        decoded: DecodedImage {
+            width,
+            height,
+            rgba: Arc::<[u8]>::from(raw),
+        },
+        bgra,
     })
 }
 
@@ -111,18 +416,18 @@ mod tests {
     use std::io::Cursor;
     use std::time::{Duration, Instant};
 
-    fn tiny_png() -> Vec<u8> {
-        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([9, 8, 7, 255]));
+    fn tiny_png(rgba: [u8; 4]) -> Arc<[u8]> {
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba));
         let mut png = Cursor::new(Vec::new());
         image
             .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
             .unwrap();
-        png.into_inner()
+        Arc::from(png.into_inner().into_boxed_slice())
     }
 
     #[test]
-    fn decode_runs_once_and_keeps_the_pixels() {
-        let bytes: Arc<[u8]> = Arc::from(tiny_png().into_boxed_slice());
+    fn decode_runs_once_and_keeps_the_pixels_and_bgra() {
+        let bytes = tiny_png([9, 8, 7, 255]);
         let id = duckx_core::content_digest(&bytes);
         let mut cache = DecodeCache::new();
         cache.request(id, Arc::clone(&bytes));
@@ -143,6 +448,36 @@ mod tests {
         let image = cache.get(id).unwrap();
         assert_eq!((image.width, image.height), (1, 1));
         assert_eq!(&image.rgba[..], &[9, 8, 7, 255]);
+        let (bw, bh, bgra) = cache.take_bgra(id).unwrap();
+        assert_eq!((bw, bh), (1, 1));
+        assert_eq!(bgra, vec![7, 8, 9, 255]);
+        assert!(cache.take_bgra(id).is_none());
         assert_eq!(cache.job_count(), 1);
+    }
+
+    #[test]
+    fn cancel_all_pending_clears_queued_jobs_and_prioritize_reorders() {
+        let mut cache = DecodeCache::new();
+        let a_bytes = tiny_png([10, 20, 30, 255]);
+        let b_bytes = tiny_png([40, 50, 60, 255]);
+        let c_bytes = tiny_png([70, 80, 90, 255]);
+        let a = duckx_core::content_digest(&a_bytes);
+        let b = duckx_core::content_digest(&b_bytes);
+        let c = duckx_core::content_digest(&c_bytes);
+
+        cache.request(a, a_bytes);
+        cache.request(b, b_bytes);
+        cache.request_priority(c, c_bytes);
+
+        let mut visible = HashSet::new();
+        visible.insert(b);
+        cache.prioritize(&visible);
+
+        let cancelled = cache.cancel_all_pending();
+        for id in &cancelled {
+            assert!(cache.state(*id).is_none());
+        }
+        cache.poll();
+        assert!(!cache.pending());
     }
 }

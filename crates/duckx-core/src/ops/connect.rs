@@ -1,11 +1,12 @@
-//! `node.connect` and `node.disconnect` (ROADMAP 2.7).
+//! `node.connect`, `node.rewire`, `node.move`, and `node.disconnect` (ROADMAP 2.7 / Phase 4).
 //!
-//! History stores the wire itself. Evaluated image values are not recorded.
+//! History stores the wires themselves. Evaluated image values are not recorded.
 
 use crate::context::Context;
-use crate::data::{Document, SocketKey};
+use crate::data::{Document, NodePayload, SocketDir, SocketKey, input_accepts};
+use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
-use crate::ops::{CommittedEdit, OneShot, OpResult};
+use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
 use crate::{ConnectionId, ObjectId};
 
@@ -49,6 +50,329 @@ impl OneShot for ConnectSockets {
     }
 }
 
+/// Atomically replaces any existing single-input wire on `(to_object, to_socket)`
+/// and connects `(from_object, from_socket)` in one undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewireSocket {
+    pub from_object: ObjectId,
+    pub from_socket: SocketKey,
+    pub to_object: ObjectId,
+    pub to_socket: SocketKey,
+}
+
+impl OneShot for RewireSocket {
+    type Output = ConnectionId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let Some(from_def) =
+            document.get_socket(self.from_object, self.from_socket, SocketDir::Out)
+        else {
+            return false;
+        };
+        let Some(to_def) = document.get_socket(self.to_object, self.to_socket, SocketDir::In)
+        else {
+            return false;
+        };
+        if !input_accepts(from_def.ty, to_def) {
+            return false;
+        }
+        if self.from_object == self.to_object {
+            return false;
+        }
+        // Check cycle on a simulated connection (cycle check only follows wires).
+        document
+            .compatible_inputs(self.from_object, self.from_socket, self.to_object)
+            .iter()
+            .any(|def| def.key == self.to_socket)
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ConnectionId> {
+        let mut deltas = Vec::new();
+        let is_multi = session
+            .document
+            .get_socket(self.to_object, self.to_socket, SocketDir::In)
+            .is_some_and(|def| def.multi);
+        if !is_multi
+            && let Some((old_id, old_conn)) = session
+                .document
+                .connection_to_input(self.to_object, self.to_socket)
+        {
+            if old_conn.from_object == self.from_object && old_conn.from_socket == self.from_socket
+            {
+                return OpResult::Done(old_id);
+            }
+            if session.document.disconnect(old_id) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: old_id,
+                    connection: old_conn,
+                });
+            }
+        }
+        let id = match session.document.connect(
+            self.from_object,
+            self.from_socket,
+            self.to_object,
+            self.to_socket,
+        ) {
+            Ok(id) => id,
+            Err(_) => {
+                // Restore disconnected wire if connect unexpectedly failed.
+                for delta in deltas {
+                    if let ObjectDelta::Disconnect { id, connection } = delta {
+                        session.document.restore_connection(id, connection);
+                    }
+                }
+                return OpResult::Rejected(crate::ops::OpReject::PollFailed);
+            }
+        };
+        let connection = session.document.connection(id).expect("connection is live");
+        deltas.push(ObjectDelta::Connect { id, connection });
+        session.commit(CommittedEdit::Connect, deltas);
+        OpResult::Done(id)
+    }
+}
+
+/// Lifts `connection` off its input and lands it on `(to_object, to_socket)`.
+///
+/// One undo step removes the grabbed wire, drops a single occupant of the
+/// destination when that input is not multi, then connects the same source.
+/// The same socket is a no-op. The grabbed wire is removed before the cycle
+/// check so another input on the same node is not a false cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveConnection {
+    pub connection: ConnectionId,
+    pub to_object: ObjectId,
+    pub to_socket: SocketKey,
+}
+
+impl OneShot for MoveConnection {
+    type Output = ConnectionId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        document.connection(self.connection).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ConnectionId> {
+        let Some(grabbed) = session.document.connection(self.connection) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if grabbed.to_object == self.to_object && grabbed.to_socket == self.to_socket {
+            return OpResult::Done(self.connection);
+        }
+        let Some(from_def) =
+            session
+                .document
+                .get_socket(grabbed.from_object, grabbed.from_socket, SocketDir::Out)
+        else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(to_def) =
+            session
+                .document
+                .get_socket(self.to_object, self.to_socket, SocketDir::In)
+        else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if !input_accepts(from_def.ty, to_def) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+
+        if !session.document.disconnect(self.connection) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let mut restored = vec![(self.connection, grabbed)];
+        let mut deltas = vec![ObjectDelta::Disconnect {
+            id: self.connection,
+            connection: grabbed,
+        }];
+        if !to_def.multi
+            && let Some((old_id, old_conn)) = session
+                .document
+                .connection_to_input(self.to_object, self.to_socket)
+            && session.document.disconnect(old_id)
+        {
+            restored.push((old_id, old_conn));
+            deltas.push(ObjectDelta::Disconnect {
+                id: old_id,
+                connection: old_conn,
+            });
+        }
+        let id = match session.document.connect(
+            grabbed.from_object,
+            grabbed.from_socket,
+            self.to_object,
+            self.to_socket,
+        ) {
+            Ok(id) => id,
+            Err(_) => {
+                for (id, connection) in restored.into_iter().rev() {
+                    session.document.restore_connection(id, connection);
+                }
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+        };
+        let connection = session.document.connection(id).expect("connection is live");
+        deltas.push(ObjectDelta::Connect { id, connection });
+        session.commit(CommittedEdit::Connect, deltas);
+        OpResult::Done(id)
+    }
+}
+
+/// Lifts `connection` off its output and lands it on `(from_object, from_socket)`.
+///
+/// The input end stays put. The same socket is a no-op. The grabbed wire is
+/// removed before the new connection is checked, so the move is not a false cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveConnectionSource {
+    pub connection: ConnectionId,
+    pub from_object: ObjectId,
+    pub from_socket: SocketKey,
+}
+
+impl OneShot for MoveConnectionSource {
+    type Output = ConnectionId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        document.connection(self.connection).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ConnectionId> {
+        let Some(grabbed) = session.document.connection(self.connection) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if grabbed.from_object == self.from_object && grabbed.from_socket == self.from_socket {
+            return OpResult::Done(self.connection);
+        }
+        let Some(from_def) =
+            session
+                .document
+                .get_socket(self.from_object, self.from_socket, SocketDir::Out)
+        else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(to_def) =
+            session
+                .document
+                .get_socket(grabbed.to_object, grabbed.to_socket, SocketDir::In)
+        else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if !input_accepts(from_def.ty, to_def) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        if !session.document.disconnect(self.connection) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let id = match session.document.connect(
+            self.from_object,
+            self.from_socket,
+            grabbed.to_object,
+            grabbed.to_socket,
+        ) {
+            Ok(id) => id,
+            Err(_) => {
+                session
+                    .document
+                    .restore_connection(self.connection, grabbed);
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+        };
+        let connection = session.document.connection(id).expect("connection is live");
+        session.commit(
+            CommittedEdit::Connect,
+            vec![
+                ObjectDelta::Disconnect {
+                    id: self.connection,
+                    connection: grabbed,
+                },
+                ObjectDelta::Connect { id, connection },
+            ],
+        );
+        OpResult::Done(id)
+    }
+}
+
+/// Places a node on an existing wire and reconnects every compatible side.
+///
+/// The original wire is removed. An input of the wire's type is fed by the
+/// source, and an output of that type feeds the old target. A side with no
+/// matching socket is left loose. Undo removes the node and restores the wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceNodeOnWire {
+    pub name: String,
+    pub node: NodePayload,
+    pub transform: Transform2D,
+    pub connection: ConnectionId,
+}
+
+impl OneShot for PlaceNodeOnWire {
+    type Output = ObjectId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        document.connection(self.connection).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
+        let Some(old) = session.document.connection(self.connection) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let splice = session.document.wire_splice(old, &self.node.params);
+        let id = match session
+            .document
+            .add_node(self.name, self.node, self.transform, None)
+        {
+            Ok(id) => id,
+            Err(err) => return OpResult::Rejected(OpReject::Document(err)),
+        };
+        let Some(state) = session.document.snapshot(id) else {
+            session.document.remove_object(id);
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if !session.document.disconnect(self.connection) {
+            session.document.remove_object(id);
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let mut deltas = vec![
+            ObjectDelta::Add { id, state },
+            ObjectDelta::Disconnect {
+                id: self.connection,
+                connection: old,
+            },
+        ];
+        if let Some(in_key) = splice.input
+            && session
+                .document
+                .can_connect(old.from_object, old.from_socket, id, in_key)
+            && let Ok(cid) = session
+                .document
+                .connect(old.from_object, old.from_socket, id, in_key)
+            && let Some(connection) = session.document.connection(cid)
+        {
+            deltas.push(ObjectDelta::Connect {
+                id: cid,
+                connection,
+            });
+        }
+        if let Some(out_key) = splice.output
+            && session
+                .document
+                .can_connect(id, out_key, old.to_object, old.to_socket)
+            && let Ok(cid) = session
+                .document
+                .connect(id, out_key, old.to_object, old.to_socket)
+            && let Some(connection) = session.document.connection(cid)
+        {
+            deltas.push(ObjectDelta::Connect {
+                id: cid,
+                connection,
+            });
+        }
+        session.select_only(id);
+        session.commit(CommittedEdit::ObjectAdd, deltas);
+        OpResult::Done(id)
+    }
+}
+
 /// Removes one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisconnectSockets {
@@ -80,10 +404,8 @@ impl OneShot for DisconnectSockets {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
-    use crate::data::Payload;
+    use crate::data::{NodeKind, NodePayload};
     use crate::math::Transform2D;
     use crate::ops::{AddObject, NewObject, OpResult};
     use crate::session::Session;
@@ -104,47 +426,16 @@ mod tests {
         }
     }
 
-    fn stored(session: &Session, id: ObjectId) -> crate::AssetId {
-        match session.document().object_payload(id) {
-            Some(Payload::Image(image)) => image.asset,
-            other => panic!("expected image, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn undo_connect_restores_the_same_wire_without_copying_pixels() {
-        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
-        let a = add_image(&mut session, "a", b"asset-a");
-        let b = add_image(&mut session, "b", b"asset-b");
-        let asset_a = stored(&session, a);
-        let asset_b = stored(&session, b);
-        let ptr = Arc::as_ptr(&session.document().asset_bytes(asset_a).unwrap());
-        let id = match session.exec(ConnectSockets {
-            from_object: a,
-            from_socket: SocketKey::IMAGE,
-            to_object: b,
-            to_socket: SocketKey::IMAGE,
+    fn add_node(session: &mut Session, kind: NodeKind) -> ObjectId {
+        match session.exec(AddObject {
+            name: kind.default_title().to_string(),
+            object: NewObject::Node(NodePayload::new(kind)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
         }) {
             OpResult::Done(id) => id,
-            OpResult::Rejected(reason) => panic!("connect failed: {reason:?}"),
-        };
-        let wire = session.document().connection(id).unwrap();
-        assert_eq!(session.history().last_edit(), Some(CommittedEdit::Connect));
-        assert_eq!(session.document_mut().evaluated_image(b), Some(asset_a));
-        assert_eq!(stored(&session, b), asset_b);
-
-        assert!(session.undo());
-        assert!(session.document().connection(id).is_none());
-        assert_eq!(session.document_mut().evaluated_image(b), Some(asset_b));
-
-        assert!(session.redo());
-        assert_eq!(session.document().connection(id), Some(wire));
-        assert_eq!(session.document_mut().evaluated_image(b), Some(asset_a));
-        assert_eq!(
-            Arc::as_ptr(&session.document().asset_bytes(asset_a).unwrap()),
-            ptr
-        );
-        assert_eq!(session.document().asset_count(), 2);
+            OpResult::Rejected(reason) => panic!("add node failed: {reason:?}"),
+        }
     }
 
     fn connect(session: &mut Session, from: ObjectId, to: ObjectId) -> ConnectionId {
@@ -160,10 +451,132 @@ mod tests {
     }
 
     #[test]
-    fn undo_past_a_reused_slot_restores_the_deleted_object_and_wire() {
+    fn undo_connect_and_rewire_restores_wires() {
         let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
         let a = add_image(&mut session, "a", b"asset-a");
         let b = add_image(&mut session, "b", b"asset-b");
+        let out = add_node(&mut session, NodeKind::ImageOutput);
+
+        let w1 = connect(&mut session, a, out);
+        assert_eq!(session.history().last_edit(), Some(CommittedEdit::Connect));
+
+        let OpResult::Done(w2) = session.exec(RewireSocket {
+            from_object: b,
+            from_socket: SocketKey::IMAGE,
+            to_object: out,
+            to_socket: SocketKey::IMAGE,
+        }) else {
+            panic!("rewire");
+        };
+        assert!(session.document().connection(w1).is_none());
+        assert_eq!(
+            session.document().connection(w2).map(|c| c.from_object),
+            Some(b)
+        );
+
+        assert!(session.undo());
+        assert_eq!(
+            session.document().connection(w1).map(|c| c.from_object),
+            Some(a)
+        );
+        assert!(session.document().connection(w2).is_none());
+
+        assert!(session.redo());
+        assert!(session.document().connection(w1).is_none());
+        assert_eq!(
+            session.document().connection(w2).map(|c| c.from_object),
+            Some(b)
+        );
+    }
+
+    #[test]
+    fn move_connection_retargets_either_end_and_undoes_in_one_step() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let math = add_node(&mut session, NodeKind::Math);
+        let other = add_node(&mut session, NodeKind::Math);
+        let wire = match session.exec(ConnectSockets {
+            from_object: image,
+            from_socket: SocketKey::WIDTH,
+            to_object: math,
+            to_socket: SocketKey::A,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("connect failed: {reason:?}"),
+        };
+        let steps = session.history().len();
+
+        let OpResult::Done(moved_in) = session.exec(MoveConnection {
+            connection: wire,
+            to_object: math,
+            to_socket: SocketKey::B,
+        }) else {
+            panic!("move input");
+        };
+        assert_eq!(session.history().len(), steps + 1);
+        assert!(session.document().connection(wire).is_none());
+        assert_eq!(
+            session.document().connection(moved_in).map(|c| c.to_socket),
+            Some(SocketKey::B)
+        );
+
+        let OpResult::Done(moved_out) = session.exec(MoveConnectionSource {
+            connection: moved_in,
+            from_object: image,
+            from_socket: SocketKey::HEIGHT,
+        }) else {
+            panic!("move output");
+        };
+        assert_eq!(
+            session.document().connection(moved_out).map(|c| (
+                c.from_socket,
+                c.to_object,
+                c.to_socket
+            )),
+            Some((SocketKey::HEIGHT, math, SocketKey::B))
+        );
+
+        assert!(session.undo());
+        assert_eq!(
+            session
+                .document()
+                .connection(moved_in)
+                .map(|c| c.from_socket),
+            Some(SocketKey::WIDTH)
+        );
+        assert!(session.undo());
+        assert_eq!(
+            session.document().connection(wire).map(|c| c.to_socket),
+            Some(SocketKey::A)
+        );
+
+        let OpResult::Done(same) = session.exec(MoveConnection {
+            connection: wire,
+            to_object: math,
+            to_socket: SocketKey::A,
+        }) else {
+            panic!("same socket");
+        };
+        assert_eq!(same, wire);
+        assert_eq!(session.history().len(), steps);
+
+        assert!(
+            !session
+                .exec(MoveConnection {
+                    connection: wire,
+                    to_object: other,
+                    to_socket: SocketKey::RESULT,
+                })
+                .is_done()
+        );
+        assert!(session.document().connection(wire).is_some());
+    }
+
+    #[test]
+    fn undo_past_a_reused_slot_restores_the_deleted_object_and_wire() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let a = add_image(&mut session, "a", b"asset-a");
+        let b = add_node(&mut session, NodeKind::ImageOutput);
         let wire = connect(&mut session, a, b);
         session.select_only(a);
         assert!(session.exec(crate::ops::DeleteObjects).is_done());
@@ -185,8 +598,6 @@ mod tests {
                 .map(|connection| connection.from_object),
             Some(a)
         );
-        let source = stored(&session, a);
-        assert_eq!(session.document_mut().evaluated_image(b), Some(source));
 
         assert!(session.redo());
         assert!(session.redo());
@@ -206,16 +617,8 @@ mod tests {
     fn undo_delete_brings_the_wire_back() {
         let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
         let a = add_image(&mut session, "a", b"asset-a");
-        let b = add_image(&mut session, "b", b"asset-b");
-        let wire = match session.exec(ConnectSockets {
-            from_object: a,
-            from_socket: SocketKey::IMAGE,
-            to_object: b,
-            to_socket: SocketKey::IMAGE,
-        }) {
-            OpResult::Done(id) => id,
-            OpResult::Rejected(reason) => panic!("connect failed: {reason:?}"),
-        };
+        let b = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, a, b);
         session.select_only(b);
         assert!(session.exec(crate::ops::DeleteObjects).is_done());
         assert!(session.document().connection(wire).is_none());
@@ -227,7 +630,256 @@ mod tests {
                 .map(|connection| connection.to_object),
             Some(b)
         );
-        let source = stored(&session, a);
-        assert_eq!(session.document_mut().evaluated_image(b), Some(source));
+    }
+
+    fn place_on(
+        session: &mut Session,
+        kind: NodeKind,
+        connection: ConnectionId,
+    ) -> OpResult<ObjectId> {
+        let node = NodePayload::new(kind);
+        session.exec(PlaceNodeOnWire {
+            name: kind.default_title().to_string(),
+            node,
+            transform: Transform2D::IDENTITY,
+            connection,
+        })
+    }
+
+    fn has_wire(
+        session: &Session,
+        from: ObjectId,
+        from_socket: SocketKey,
+        to: ObjectId,
+        to_socket: SocketKey,
+    ) -> bool {
+        session
+            .document()
+            .iter_connections()
+            .any(|(_, connection)| {
+                connection.from_object == from
+                    && connection.from_socket == from_socket
+                    && connection.to_object == to
+                    && connection.to_socket == to_socket
+            })
+    }
+
+    #[test]
+    fn placing_on_a_wire_splices_both_sides_in_one_undo_step() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        let steps = session.history().len();
+
+        let OpResult::Done(invert) = place_on(&mut session, NodeKind::Invert, wire) else {
+            panic!("splice");
+        };
+        assert_eq!(session.history().len(), steps + 1);
+        assert_eq!(session.selection().active(), Some(invert));
+        assert!(session.document().connection(wire).is_none());
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            invert,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+        assert_eq!(session.document().connection_count(), 2);
+
+        assert!(session.undo());
+        assert!(session.document().object(invert).is_none());
+        assert_eq!(
+            session
+                .document()
+                .connection(wire)
+                .map(|connection| (connection.from_object, connection.to_object)),
+            Some((image, output))
+        );
+        assert_eq!(session.document().connection_count(), 1);
+
+        assert!(session.redo());
+        assert!(session.document().object(invert).is_some());
+        assert!(session.document().connection(wire).is_none());
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            invert,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+    }
+
+    #[test]
+    fn placing_on_a_wire_connects_only_the_compatible_side() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let blank = add_node(&mut session, NodeKind::Blank);
+        let math = add_node(&mut session, NodeKind::Math);
+        let OpResult::Done(wire) = session.exec(ConnectSockets {
+            from_object: blank,
+            from_socket: SocketKey::HEIGHT,
+            to_object: math,
+            to_socket: SocketKey::A,
+        }) else {
+            panic!("connect");
+        };
+
+        let OpResult::Done(value) = place_on(&mut session, NodeKind::Value, wire) else {
+            panic!("place value");
+        };
+        assert!(session.document().connections_from(blank).is_empty());
+        assert!(has_wire(
+            &session,
+            value,
+            SocketKey::VALUE,
+            math,
+            SocketKey::A
+        ));
+        assert_eq!(session.document().connection_count(), 1);
+
+        let image = add_image(&mut session, "a", b"asset-a");
+        let invert = add_node(&mut session, NodeKind::Invert);
+        let image_wire = connect(&mut session, image, invert);
+        let OpResult::Done(viewer) = place_on(&mut session, NodeKind::ImageOutput, image_wire)
+        else {
+            panic!("place viewer");
+        };
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            viewer,
+            SocketKey::IMAGE
+        ));
+        assert!(session.document().connections_to(invert).is_empty());
+        assert!(session.document().connections_from(viewer).is_empty());
+    }
+
+    #[test]
+    fn placing_an_incompatible_node_on_a_wire_drops_the_wire() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        let steps = session.history().len();
+
+        let OpResult::Done(math) = place_on(&mut session, NodeKind::Math, wire) else {
+            panic!("place");
+        };
+        assert_eq!(session.history().len(), steps + 1);
+        assert_eq!(session.document().connection_count(), 0);
+        assert!(session.document().object(math).is_some());
+
+        assert!(session.undo());
+        assert!(session.document().object(math).is_none());
+        assert!(session.document().connection(wire).is_some());
+    }
+
+    #[test]
+    fn placing_on_a_wire_prefers_the_socket_with_the_same_name() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let source = add_node(&mut session, NodeKind::Blank);
+        let target = add_node(&mut session, NodeKind::Blank);
+        let OpResult::Done(wire) = session.exec(ConnectSockets {
+            from_object: source,
+            from_socket: SocketKey::HEIGHT,
+            to_object: target,
+            to_socket: SocketKey::HEIGHT,
+        }) else {
+            panic!("connect");
+        };
+        let OpResult::Done(mid) = place_on(&mut session, NodeKind::Blank, wire) else {
+            panic!("place");
+        };
+        assert!(has_wire(
+            &session,
+            source,
+            SocketKey::HEIGHT,
+            mid,
+            SocketKey::HEIGHT
+        ));
+        assert!(has_wire(
+            &session,
+            mid,
+            SocketKey::HEIGHT,
+            target,
+            SocketKey::HEIGHT
+        ));
+        assert!(!has_wire(
+            &session,
+            source,
+            SocketKey::HEIGHT,
+            mid,
+            SocketKey::WIDTH
+        ));
+    }
+
+    #[test]
+    fn placing_on_an_image_wire_uses_the_first_image_input() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        let OpResult::Done(mix) = place_on(&mut session, NodeKind::Mix, wire) else {
+            panic!("place");
+        };
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            mix,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+        assert!(!has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_B
+        ));
+    }
+
+    #[test]
+    fn placing_on_a_missing_wire_changes_nothing() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        assert!(
+            session
+                .exec(DisconnectSockets { connection: wire })
+                .is_done()
+        );
+        let steps = session.history().len();
+        let objects = session.document().object_count();
+
+        assert!(matches!(
+            place_on(&mut session, NodeKind::Invert, wire),
+            OpResult::Rejected(_)
+        ));
+        assert_eq!(session.history().len(), steps);
+        assert_eq!(session.document().object_count(), objects);
+        assert_eq!(session.document().connection_count(), 0);
     }
 }

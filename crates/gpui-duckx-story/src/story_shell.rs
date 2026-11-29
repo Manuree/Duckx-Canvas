@@ -412,7 +412,8 @@ impl StoryApp {
 }
 
 impl Render for StoryApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        gpui_duckx::begin_activatable_frame(window, cx);
         let theme = self.state.theme.clone();
         let density = self.state.effective_density();
         let chrome_gap = px(chrome_layout::CHROME_GAP);
@@ -707,7 +708,10 @@ impl Render for StoryApp {
             StoryId::VectorInput => controls::render_vector_input(self, cx),
             StoryId::TextInput => controls::render_text_input(self, cx),
             StoryId::Dropdown => controls::render_dropdown(self, cx),
+            StoryId::Combobox => controls::render_combobox(self, cx),
             StoryId::ColorPicker => controls::render_color_picker(self, cx),
+            StoryId::Popover => controls::render_popover(self, cx),
+            StoryId::Submenu => controls::render_submenu(self, cx),
             StoryId::Tooltip => controls::render_tooltip(self, cx),
             StoryId::Badge => controls::render_badge(self, cx),
             StoryId::Snackbar => controls::render_snackbar(self, cx),

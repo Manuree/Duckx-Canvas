@@ -1,0 +1,292 @@
+//! Save a canvas image to a path the user picks.
+//!
+//! The native save dialog stays on the GPUI side. Decoding, format conversion,
+//! and the file write run on a background thread.
+
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+
+use image::{DynamicImage, ImageFormat};
+
+use super::*;
+
+/// Default save-dialog name from the canvas object's name.
+pub(super) fn default_save_file_name(object_name: &str) -> String {
+    let name = object_name.trim();
+    if name.is_empty() {
+        return "image.png".to_string();
+    }
+    if Path::new(name).extension().is_some() {
+        name.to_string()
+    } else {
+        format!("{name}.png")
+    }
+}
+
+fn format_for_path(path: &Path) -> Result<ImageFormat, String> {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("png");
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Ok(ImageFormat::Png),
+        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+        "webp" => Ok(ImageFormat::WebP),
+        "bmp" => Ok(ImageFormat::Bmp),
+        "gif" => Ok(ImageFormat::Gif),
+        "ico" => Ok(ImageFormat::Ico),
+        _ => Err(format!("Unsupported image format .{ext}")),
+    }
+}
+
+/// Decodes `bytes` and writes them to `path` in the format implied by the extension.
+///
+/// The parent folder must already exist. An existing file at `path` is replaced.
+pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "Output folder does not exist: {}",
+            parent.display()
+        ));
+    }
+    let format = format_for_path(path)?;
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|_| "Image could not be opened".to_string())?;
+    let image = if format == ImageFormat::Jpeg {
+        DynamicImage::ImageRgb8(decoded.into_rgb8())
+    } else {
+        decoded
+    };
+    let mut encoded = Cursor::new(Vec::new());
+    image
+        .write_to(&mut encoded, format)
+        .map_err(|err| format!("Encode failed: {err}"))?;
+    write_replacing(path, &encoded.into_inner())
+}
+
+fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("png");
+    let tmp = parent.join(format!(
+        ".duckx_save_{}_{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0),
+        ext
+    ));
+    let result = (|| -> Result<(), String> {
+        std::fs::write(&tmp, bytes).map_err(|err| format!("Write failed: {err}"))?;
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|err| format!("Replace failed: {err}"))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|err| format!("Rename failed: {err}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+struct PendingImageSave {
+    path: PathBuf,
+    receiver: mpsc::Receiver<Result<(), String>>,
+}
+
+#[derive(Default)]
+pub(super) struct ImageSaveRuntime {
+    jobs: Vec<PendingImageSave>,
+    pump: bool,
+}
+
+impl Editor {
+    /// Opens a save dialog and exports `id` to the chosen path.
+    pub(crate) fn save_image_object(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Payload::Image(image)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let Some(bytes) = self.session.document().asset_bytes(image.asset) else {
+            self.show_toast(SnackbarKind::Error, "Image data missing", cx);
+            return;
+        };
+        let suggested = default_save_file_name(
+            self.session
+                .document()
+                .object(id)
+                .map(|object| object.name())
+                .unwrap_or(""),
+        );
+        let start_dir = self
+            .doc_io
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&start_dir, Some(&suggested)))
+            else {
+                return;
+            };
+            let Ok(Ok(Some(mut chosen))) = rx.await else {
+                return;
+            };
+            if chosen.extension().is_none() {
+                chosen.set_extension("png");
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.start_image_save(bytes, chosen, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_image_save(&mut self, bytes: Arc<[u8]>, path: PathBuf, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel();
+        let write_path = path.clone();
+        thread::spawn(move || {
+            let _ = tx.send(save_image_bytes(bytes.as_ref(), &write_path));
+        });
+        self.image_saves.jobs.push(PendingImageSave {
+            path,
+            receiver: rx,
+        });
+        self.ensure_image_save_pump(cx);
+    }
+
+    fn ensure_image_save_pump(&mut self, cx: &mut Context<Self>) {
+        if self.image_saves.pump {
+            return;
+        }
+        self.image_saves.pump = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let stop = this
+                    .update(cx, |this, cx| {
+                        this.poll_image_saves(cx);
+                        if this.image_saves.jobs.is_empty() {
+                            this.image_saves.pump = false;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                if stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_image_saves(&mut self, cx: &mut Context<Self>) {
+        let mut index = 0;
+        while index < self.image_saves.jobs.len() {
+            let job = &self.image_saves.jobs[index];
+            match job.receiver.try_recv() {
+                Ok(Ok(())) => {
+                    let path = self.image_saves.jobs[index].path.clone();
+                    self.image_saves.jobs.remove(index);
+                    self.show_toast(
+                        SnackbarKind::Info,
+                        format!("Saved to {}", path.display()),
+                        cx,
+                    );
+                }
+                Ok(Err(err)) => {
+                    self.image_saves.jobs.remove(index);
+                    self.show_toast(SnackbarKind::Error, err, cx);
+                }
+                Err(TryRecvError::Empty) => index += 1,
+                Err(TryRecvError::Disconnected) => {
+                    self.image_saves.jobs.remove(index);
+                    self.show_toast(SnackbarKind::Error, "Save failed", cx);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_save_file_name, save_image_bytes};
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    use std::io::Cursor;
+
+    fn solid_png() -> Vec<u8> {
+        let image = RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn default_save_name_keeps_an_extension_and_fills_png() {
+        assert_eq!(default_save_file_name(""), "image.png");
+        assert_eq!(default_save_file_name("   "), "image.png");
+        assert_eq!(default_save_file_name("photo"), "photo.png");
+        assert_eq!(default_save_file_name("photo.jpg"), "photo.jpg");
+    }
+
+    #[test]
+    fn save_image_bytes_writes_png_and_jpeg_and_refuses_a_missing_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "duckx_image_save_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = solid_png();
+
+        let png = dir.join("out.png");
+        save_image_bytes(&source, &png).unwrap();
+        let loaded = image::open(&png).unwrap().to_rgba8();
+        assert_eq!(loaded.dimensions(), (2, 1));
+        assert_eq!(loaded.get_pixel(0, 0).0, [10, 20, 30, 255]);
+
+        std::fs::write(&png, b"stale").unwrap();
+        save_image_bytes(&source, &png).unwrap();
+        assert_eq!(image::open(&png).unwrap().width(), 2);
+
+        let jpeg = dir.join("out.jpg");
+        save_image_bytes(&source, &jpeg).unwrap();
+        let jpeg_image = image::open(&jpeg).unwrap();
+        assert_eq!((jpeg_image.width(), jpeg_image.height()), (2, 1));
+
+        let missing = dir.join("missing-dir").join("out.png");
+        assert!(save_image_bytes(&source, &missing).is_err());
+        assert!(!missing.exists());
+
+        let tiff = dir.join("out.tiff");
+        assert!(save_image_bytes(&source, &tiff).is_err());
+        assert!(!tiff.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,1743 @@
+//! Desktop editor view. It owns a [`Session`] and renders only [`CanvasWorkspace`].
+
+mod ascii;
+mod bento_clipboard;
+mod crop;
+mod draw_drafts;
+mod flip;
+mod frame;
+mod focus;
+mod helpers;
+mod image_save;
+mod inline_edit;
+mod interaction;
+mod media_import;
+mod menu_styles;
+mod nodes;
+mod nodes_ui;
+mod output_place;
+mod path_edit;
+mod place_search;
+mod rect_from_bounds;
+mod render;
+mod text_extract;
+mod scheduled_todo;
+mod wire_move;
+mod wire_place;
+
+pub(crate) use bento_clipboard::COPY_IMAGE_ICON;
+use focus::{asset_entries, selected_asset_entry_id};
+use helpers::*;
+pub(crate) use helpers::{core_rgba, read_image, reveal_stroke, ui_color};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant};
+
+use duckx_core::{
+    ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms,
+    AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, CodeBlock, ComicGrid,
+    CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
+    DrawStroke, DuplicateObjects, EditorMode, Frame as CanvasFrame, HandleKeys, Line, LineEndpoint,
+    Markdown,
+    MarkdownFormat, ModalKind, NewObject, ObjectId, OneShot, OpReject, OpResult, PasteObjects,
+    PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReorderSelection, ReplaceImageBytes,
+    ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock,
+    SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetParents, SetPath, SetScheduledTasks, SetText,
+    SetTodoList,
+    StackMove, StyleClipboard, StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed,
+    ToolKind, Transform2D, Vec2, VectorPath, apply_preset_to_payload, apply_style_from_payload,
+    bento_transform_for_box, capture_preset_from_payload, code_language_from_extension,
+    compute_bento_layout_with, copy_style_from, default_code_filename, default_markdown_filename,
+    draw_filled_rect, expand_frame_members, frames_fully_containing,
+    draw_ink::{
+        INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
+    },
+    draw_line_styled, draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke,
+    flood_fill, objects_sharing_style, pen_stamp, pen_stroke, pick, primary_style_fill,
+    snap_to_nearest_boundary, style_signature,
+};
+use gpui::{
+    AnyElement, AppContext, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathBuilder,
+    PathPromptOptions, Pixels, Point, PromptLevel, Render, ScrollHandle, SharedString, Size,
+    StatefulInteractiveElement, Styled, Window, canvas, deferred, div, point, px, size,
+};
+use gpui_duckx::{
+    AsciiHitZone, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture, CanvasHandle,
+    CanvasLabel, CanvasLine, CanvasLineEndpoint, CanvasOutline, CanvasPointer, CanvasShape,
+    CanvasStroke, CanvasTextAlign, CanvasWorkspace, Color, ColorPicker, ContextMenu,
+    ContextMenuItem, CopyFilesHitZone, Density, DocumentHeaderAction, DocumentHeaderLayout,
+    Elevation, Frame, FrameTier, GestureKeys, Icon, MONO_FONT_FAMILY, Modal, ModalGeometry,
+    NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton, ProcessManager,
+    RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal, Snackbar, SnackbarKind,
+    SurfaceKind, Text as UiText, Theme, ThemeEditorEvent, TodoHitZone, UI_FONT_FAMILY,
+    chrome_layout, set_ui_theme, to_hsla, ui_theme,
+};
+
+use crate::clipboard::{self, ClipboardPasteAction};
+use crate::comic::{ComicContentDrag, ComicEditState, ComicKnifeDrag, ComicSeamDrag};
+use crate::copy_files::{CopyFilesRuntime, CopyFilesScrollDrag, canvas_status_to_core};
+use crate::file_ops::{DocumentIoState, PendingDocumentAction};
+use crate::tasks::{TaskId, TaskKind, TaskManager};
+use duckx_render::PathGeometryCache;
+
+use crate::images::{ImageGallery, image_label, is_image_path};
+use crate::platform_host::{GpuiClipboardHost, GpuiTextMeasurer};
+use crate::project::{
+    DocumentViewState, ascii_artboard_layout_for, ascii_title_paint, bookmark_paint,
+    code_body_paint, copy_files_label_paint, copy_files_layout_for, document_filename_paint,
+    markdown_body_paint, path_outline, project_bounds, project_with_documents,
+    resolved_path_outline, scheduled_tasks_layout_for, scheduled_tasks_small_paint,
+    scheduled_tasks_title_paint, text_paint, todo_list_layout_for, todo_task_detail_paint,
+    todo_task_label_paint, todo_title_paint,
+};
+use crate::recent_docs;
+use crate::style_store;
+use crate::text_edit::TextSession;
+use crate::theme_host::{ThemeEffect, ThemeHost};
+
+const RECT_W: f32 = 160.0;
+const RECT_H: f32 = 100.0;
+const DEFAULT_LINE_LENGTH: f32 = 120.0;
+const IMAGE_MAX: f32 = 320.0;
+const IMAGE_CELL: f32 = 240.0;
+
+/// A click that has not yet moved far enough to translate.
+pub(crate) struct MoveDrag {
+    origin: Vec2,
+    active: bool,
+    duplicate: bool,
+}
+
+/// Rubber-band select. `previous` is restored when Escape cancels the drag.
+pub(crate) struct MarqueeDrag {
+    anchor: Vec2,
+    current: Vec2,
+    extend: bool,
+    previous: Vec<ObjectId>,
+}
+
+pub(crate) enum Drag {
+    Move(MoveDrag),
+    Marquee(MarqueeDrag),
+    BoxDraft(BoxDraft),
+    Point(PointDrag),
+    /// Rubber-band that selects anchors of the path open in edit mode.
+    PointMarquee {
+        anchor: Vec2,
+        current: Vec2,
+    },
+    /// Drag away from a corner to set its fillet radius. The popup opens on release.
+    Round {
+        id: ObjectId,
+        indexes: Vec<usize>,
+        primary: usize,
+        start_local: Vec2,
+    },
+    /// Active freehand pen stroke in world coordinates.
+    Ink(InkDraft),
+    /// Active freehand eraser drag.
+    InkErase,
+    /// Click-and-drag line or arrow creation.
+    LineDraft(LineDraft),
+    /// Reordering a task row inside a Todo List card.
+    TodoTaskReorder(TodoTaskReorderDrag),
+    /// Moving or resizing a Gantt bar inside a Scheduled Tasks card.
+    ScheduledBar(ScheduledBarDrag),
+    /// Dragging the horizontal scrollbar thumb inside a Scheduled Tasks card.
+    ScheduledScrollbar(ScheduledScrollbarDrag),
+    /// Dragging the vertical scrollbar thumb inside a Copy Files card.
+    CopyFilesScroll(CopyFilesScrollDrag),
+    /// Active tool drag inside an Ascii Artboard in [`EditorMode::EditAscii`].
+    AsciiEdit(AsciiEditDrag),
+    /// Viewport pan while using [`AsciiEditTool::Pan`] inside [`EditorMode::EditAscii`].
+    AsciiPan {
+        last_screen: Vec2,
+    },
+    /// Dragging a knife cut across a Comic Grid panel.
+    ComicKnife(ComicKnifeDrag),
+    /// Dragging a Comic Grid seam body or endpoint.
+    ComicSeam(ComicSeamDrag),
+    /// Panning the image inside a Comic Grid panel.
+    ComicContent(ComicContentDrag),
+    /// Active wire-cutting slash drag (right-drag over empty canvas when wires exist).
+    WireCut {
+        button: PointerButton,
+        start_pointer: CanvasPointer,
+    },
+    /// Press-drag from a connected socket to land that wire on another socket.
+    WireSocket(wire_move::WireSocketDrag),
+}
+
+/// Interactive tool active inside [`EditorMode::EditAscii`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AsciiEditTool {
+    Select,
+    #[default]
+    Pen,
+    Eraser,
+    Eyedropper,
+    Line,
+    Rect,
+    FillRect,
+    Bucket,
+    Text,
+    Table,
+    Tree,
+    Pan,
+}
+
+enum AsciiEditDragKind {
+    Pen {
+        last_cell: (usize, usize),
+    },
+    Eraser {
+        last_cell: (usize, usize),
+    },
+    Line {
+        start: (usize, usize),
+    },
+    Rect {
+        start: (usize, usize),
+    },
+    FillRect {
+        start: (usize, usize),
+    },
+    Table {
+        start: (usize, usize),
+    },
+    Tree {
+        start: (usize, usize),
+    },
+    Marquee {
+        start: (usize, usize),
+    },
+    MoveSelection {
+        src_min: (usize, usize),
+        src_max: (usize, usize),
+        grab_offset: (isize, isize),
+    },
+}
+
+pub(crate) struct AsciiEditDrag {
+    id: ObjectId,
+    kind: AsciiEditDragKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScheduledBarDragKind {
+    Move,
+    ResizeStart,
+    ResizeEnd,
+}
+
+pub(crate) struct ScheduledBarDrag {
+    grid_id: ObjectId,
+    task_id: u64,
+    bar_id: u64,
+    kind: ScheduledBarDragKind,
+    initial_start: i64,
+    initial_end: i64,
+    drag_start_x: f32,
+}
+
+pub(crate) struct ScheduledScrollbarDrag {
+    grid_id: ObjectId,
+    initial_scroll: f32,
+    drag_start_x: f32,
+}
+
+pub(crate) struct TodoTaskReorderDrag {
+    list_id: ObjectId,
+    task_id: u64,
+    origin_screen: Vec2,
+    active: bool,
+}
+
+pub(crate) struct LineDraft {
+    anchor_world: Vec2,
+    current_world: Vec2,
+    start_screen: Vec2,
+    current_screen: Vec2,
+    constrain: bool,
+    is_arrow: bool,
+}
+
+pub(crate) struct InkDraft {
+    target: Option<ObjectId>,
+    points_world: Vec<Vec2>,
+    color: Rgba,
+    width: f32,
+    dashed: bool,
+    dash_length: f32,
+    dash_gap: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DrawToolMode {
+    #[default]
+    Pen,
+    Eraser,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrokeDashTarget {
+    Object(ObjectId),
+    DrawTool,
+}
+
+const MARQUEE_MIN: f32 = 3.0;
+const CLICK_PX: f32 = 4.0;
+const MIN_BOX_EXTENT: f32 = 8.0;
+/// Screen-pixel slop for grabbing a draft anchor or the first point to close.
+const ANCHOR_HIT: f32 = 12.0;
+/// The stroke a new border uses when the path still has none. Matches the old shape stroke.
+pub(crate) const DEFAULT_STROKE: Rgba = Rgba {
+    r: 64.0 / 255.0,
+    g: 67.0 / 255.0,
+    b: 76.0 / 255.0,
+    a: 1.0,
+};
+/// Screen-pixel slop for grabbing a draft handle.
+const HANDLE_HIT: f32 = 10.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftKind {
+    Rectangle,
+    Ellipse,
+    Polygon,
+    Text,
+    Code,
+    Markdown,
+    TodoList,
+    ScheduledTasks,
+    AsciiArtboard,
+    ComicGrid,
+    CopyFiles,
+    Frame,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditTarget {
+    Text(ObjectId),
+    CodeBody(ObjectId),
+    CodeFilename(ObjectId),
+    MarkdownBody(ObjectId),
+    MarkdownFilename(ObjectId),
+    Bookmark(ObjectId),
+    TodoTitle(ObjectId),
+    TodoTaskLabel(ObjectId, u64),
+    TodoTaskDetail(ObjectId, u64),
+    ScheduledTasksTitle(ObjectId),
+    ScheduledTaskName(ObjectId, u64),
+    ScheduledBarName(ObjectId, u64, u64),
+    AsciiTitle(ObjectId),
+    CopyFilesLabel(ObjectId),
+}
+
+impl EditTarget {
+    fn object_id(self) -> ObjectId {
+        match self {
+            Self::Text(id)
+            | Self::CodeBody(id)
+            | Self::CodeFilename(id)
+            | Self::MarkdownBody(id)
+            | Self::MarkdownFilename(id)
+            | Self::Bookmark(id)
+            | Self::TodoTitle(id)
+            | Self::TodoTaskLabel(id, _)
+            | Self::TodoTaskDetail(id, _)
+            | Self::ScheduledTasksTitle(id)
+            | Self::ScheduledTaskName(id, _)
+            | Self::ScheduledBarName(id, _, _)
+            | Self::AsciiTitle(id)
+            | Self::CopyFilesLabel(id) => id,
+        }
+    }
+
+    fn body_object_id(self) -> Option<ObjectId> {
+        match self {
+            Self::Text(id) | Self::CodeBody(id) | Self::MarkdownBody(id) | Self::Bookmark(id) => {
+                Some(id)
+            }
+            Self::CodeFilename(_)
+            | Self::MarkdownFilename(_)
+            | Self::TodoTitle(_)
+            | Self::TodoTaskLabel(_, _)
+            | Self::TodoTaskDetail(_, _)
+            | Self::ScheduledTasksTitle(_)
+            | Self::ScheduledTaskName(_, _)
+            | Self::ScheduledBarName(_, _, _)
+            | Self::AsciiTitle(_)
+            | Self::CopyFilesLabel(_) => None,
+        }
+    }
+
+    fn filename_object_id(self) -> Option<ObjectId> {
+        match self {
+            Self::CodeFilename(id) | Self::MarkdownFilename(id) => Some(id),
+            Self::Text(_)
+            | Self::CodeBody(_)
+            | Self::MarkdownBody(_)
+            | Self::Bookmark(_)
+            | Self::TodoTitle(_)
+            | Self::TodoTaskLabel(_, _)
+            | Self::TodoTaskDetail(_, _)
+            | Self::ScheduledTasksTitle(_)
+            | Self::ScheduledTaskName(_, _)
+            | Self::ScheduledBarName(_, _, _)
+            | Self::AsciiTitle(_)
+            | Self::CopyFilesLabel(_) => None,
+        }
+    }
+
+    fn todo_title_id(self) -> Option<ObjectId> {
+        match self {
+            Self::TodoTitle(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn todo_task_label_id(self) -> Option<(ObjectId, u64)> {
+        match self {
+            Self::TodoTaskLabel(id, task_id) => Some((id, task_id)),
+            _ => None,
+        }
+    }
+
+    fn todo_task_detail_id(self) -> Option<(ObjectId, u64)> {
+        match self {
+            Self::TodoTaskDetail(id, task_id) => Some((id, task_id)),
+            _ => None,
+        }
+    }
+
+    fn scheduled_title_id(self) -> Option<ObjectId> {
+        match self {
+            Self::ScheduledTasksTitle(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn scheduled_task_name_id(self) -> Option<(ObjectId, u64)> {
+        match self {
+            Self::ScheduledTaskName(id, task_id) => Some((id, task_id)),
+            _ => None,
+        }
+    }
+
+    fn scheduled_bar_name_id(self) -> Option<(ObjectId, u64, u64)> {
+        match self {
+            Self::ScheduledBarName(id, task_id, bar_id) => Some((id, task_id, bar_id)),
+            _ => None,
+        }
+    }
+
+    fn ascii_title_id(self) -> Option<ObjectId> {
+        match self {
+            Self::AsciiTitle(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn copy_files_label_id(self) -> Option<ObjectId> {
+        match self {
+            Self::CopyFilesLabel(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct BoxDraft {
+    kind: DraftKind,
+    origin_screen: Vec2,
+    current_screen: Vec2,
+    /// Shift keeps the drag box square, matching the old creation drag.
+    constrain: bool,
+}
+
+/// Bounds of a polygon drag, waiting for the side-count popup to close.
+struct PolygonPending {
+    translation: Vec2,
+    width: f32,
+    height: f32,
+    sides: u32,
+}
+
+#[cfg(test)]
+const POLYGON_SIDES: u32 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PathEditTool {
+    #[default]
+    Select,
+    AddLine,
+    AddPoint,
+    DeletePoint,
+    RoundCorner,
+}
+
+/// Path captured before a radius scrub, so each tick rounds the same corners.
+#[derive(Clone)]
+pub(crate) struct RoundBase {
+    pub(crate) id: ObjectId,
+    pub(crate) path: VectorPath,
+    pub(crate) indexes: Vec<usize>,
+}
+
+/// What the pointer is doing to an in-progress path. Matches the old draft drag.
+#[derive(Clone, Copy)]
+enum PenDrag {
+    /// Pull the handle of the point just placed. `closing` writes the first point's inbound handle.
+    Place {
+        index: usize,
+        start_screen: Vec2,
+        pulled: bool,
+        closing: bool,
+    },
+    /// Drag a handle that already belongs to a placed point.
+    Handle { index: usize, inbound: bool },
+    /// Alt-drag a placed anchor. Handle offsets stay attached to it.
+    Move {
+        index: usize,
+        start_world: Vec2,
+        anchor: Vec2,
+    },
+}
+
+pub(crate) struct PenDraft {
+    points: Vec<PathPoint>,
+    cursor: Option<Vec2>,
+    drag: Option<PenDrag>,
+    /// Selected open path that new points are appended to.
+    attach: Option<ObjectId>,
+    /// Snapshots taken by undoing a placed point, newest last.
+    redo: Vec<Vec<PathPoint>>,
+    /// The cursor is sitting on the first anchor, so the preview closes.
+    close_hover: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Grab {
+    Anchor,
+    HandleIn,
+    HandleOut,
+}
+
+pub(crate) struct PointDrag {
+    id: ObjectId,
+    index: usize,
+    grab: Grab,
+    pivot: Vec2,
+    path: VectorPath,
+    start_screen: Vec2,
+    start_local: Vec2,
+    /// Anchors captured when a selection starts to move.
+    originals: Vec<(usize, Vec2)>,
+}
+
+/// The canvas or object context menu. `at` is stage-local.
+pub(crate) struct OpenMenu {
+    target: Option<ObjectId>,
+    at: Point<Pixels>,
+    submenu: Option<SharedString>,
+}
+
+struct BentoArrangeSession {
+    origin: Vec2,
+    items: Vec<BentoItem>,
+}
+
+/// Right-click delete menu anchored to a Style Preset swatch inside the open popover.
+#[derive(Clone)]
+pub(crate) struct StylePresetContextMenu {
+    pub(crate) preset_id: String,
+    pub(crate) position: Point<Pixels>,
+}
+
+struct EditorToast {
+    id: u64,
+    kind: SnackbarKind,
+    message: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextChrome {
+    Ink,
+    Fill,
+    Stroke,
+    PathFill,
+    PathStroke,
+    DrawStroke,
+    DrawToolStroke,
+    LineStroke,
+    BookmarkInk,
+    BookmarkFill,
+    BookmarkStroke,
+    ComicFill,
+    ComicStroke,
+    FrameFill,
+    FrameStroke,
+}
+
+#[derive(Default)]
+pub(crate) struct InlineEditState {
+    pub(crate) target: Option<EditTarget>,
+    session: Option<gpui::Entity<TextSession>>,
+    subscription: Option<gpui::Subscription>,
+    code_scroll: HashMap<ObjectId, usize>,
+    markdown_scroll_line: HashMap<ObjectId, usize>,
+    markdown_scroll_offset: HashMap<ObjectId, f32>,
+}
+
+impl InlineEditState {
+    fn clear_scrolls(&mut self) {
+        self.code_scroll.clear();
+        self.markdown_scroll_line.clear();
+        self.markdown_scroll_offset.clear();
+    }
+}
+
+pub(crate) struct StyleState {
+    pub(crate) recent: RecentStyles,
+    pub(crate) presets: StylePresets,
+    pub(crate) presets_open: bool,
+    pub(crate) presets_scroll: ScrollHandle,
+    pub(crate) preset_context_menu: Option<StylePresetContextMenu>,
+    pub(crate) clipboard: Option<StyleClipboard>,
+}
+
+impl StyleState {
+    fn load() -> Self {
+        Self {
+            recent: style_store::load_recent_styles(),
+            presets: style_store::load_style_presets(),
+            presets_open: false,
+            presets_scroll: ScrollHandle::new(),
+            preset_context_menu: None,
+            clipboard: None,
+        }
+    }
+
+    pub(crate) fn close_popovers(&mut self) {
+        self.presets_open = false;
+        self.preset_context_menu = None;
+    }
+}
+
+pub(crate) struct BentoUiState {
+    pub(crate) popover_open: bool,
+    pub(crate) pattern: BentoPattern,
+    session: Option<BentoArrangeSession>,
+}
+
+impl BentoUiState {
+    fn new() -> Self {
+        Self {
+            popover_open: false,
+            pattern: BentoPattern::Justified,
+            session: None,
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.popover_open = false;
+        self.session = None;
+    }
+}
+
+pub(crate) struct ChromeModalsState {
+    pub(crate) settings_open: bool,
+    settings_geometry: Option<ModalGeometry>,
+    pub(crate) new_doc_modal_open: bool,
+    new_doc_recent_scroll: ScrollHandle,
+    pub(crate) open_doc_modal_open: bool,
+    open_doc_recent_scroll: ScrollHandle,
+    pub(crate) recent_documents: Vec<PathBuf>,
+    recent_exists: Vec<bool>,
+    pub(crate) recovery_entry: Option<RecentDocumentEntry>,
+    assets_open: bool,
+    assets_tab: AssetsTab,
+    toast: Option<EditorToast>,
+    toast_seq: u64,
+}
+
+impl ChromeModalsState {
+    fn load() -> Self {
+        let recent_documents = recent_docs::load_recent_documents();
+        let recent_exists = recent_documents.iter().map(|p| p.exists()).collect();
+        Self {
+            settings_open: false,
+            settings_geometry: None,
+            new_doc_modal_open: false,
+            new_doc_recent_scroll: ScrollHandle::new(),
+            open_doc_modal_open: false,
+            open_doc_recent_scroll: ScrollHandle::new(),
+            recent_documents,
+            recent_exists,
+            recovery_entry: None,
+            assets_open: false,
+            assets_tab: AssetsTab::Assets,
+            toast: None,
+            toast_seq: 0,
+        }
+    }
+
+    pub(crate) fn toggle_settings(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+            return;
+        }
+        self.new_doc_modal_open = false;
+        self.open_doc_modal_open = false;
+        self.settings_open = true;
+    }
+
+    pub(crate) fn refresh_recent_existence(&mut self) {
+        self.recent_exists = self.recent_documents.iter().map(|p| p.exists()).collect();
+    }
+
+    pub(crate) fn new_document_entries(&self) -> Vec<RecentDocumentEntry> {
+        let mut entries = self.recent_modal_entries();
+        if let Some(recovery) = self.recovery_entry.clone() {
+            entries.insert(0, recovery);
+        }
+        entries
+    }
+
+    pub(crate) fn recent_modal_entries(&self) -> Vec<RecentDocumentEntry> {
+        self.recent_documents
+            .iter()
+            .enumerate()
+            .map(|(ix, path)| {
+                let name = recent_docs::recent_file_name(path);
+                let detail = recent_docs::display_path(path);
+                let id = path.to_string_lossy().into_owned();
+                let missing = !self.recent_exists.get(ix).copied().unwrap_or(false);
+                RecentDocumentEntry::new(id, name, detail).missing(missing)
+            })
+            .collect()
+    }
+
+    pub(crate) fn topbar_recent_entries(&self) -> Vec<RecentDocumentEntry> {
+        self.recent_documents
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| self.recent_exists.get(*ix).copied().unwrap_or(false))
+            .take(recent_docs::TOPBAR_RECENT_FILE_COUNT)
+            .map(|(_, path)| {
+                let label = recent_docs::recent_file_stem(path);
+                let detail = recent_docs::display_path(path);
+                let id = path.to_string_lossy().into_owned();
+                RecentDocumentEntry::new(id, label, detail)
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct TaskUiState {
+    process_manager_expanded: bool,
+    anim_phase: f32,
+    pump: bool,
+    decode_task_id: Option<TaskId>,
+    decode_task_total: usize,
+    pending_import_objects: HashMap<ObjectId, AssetId>,
+}
+
+impl TaskUiState {
+    fn reset_document_state(&mut self) {
+        self.decode_task_id = None;
+        self.decode_task_total = 0;
+        self.pending_import_objects.clear();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PathEditState {
+    pub(crate) pen: Option<PenDraft>,
+    points: Vec<usize>,
+    pub(crate) tool: PathEditTool,
+    pub(crate) round_radius: f32,
+    pub(crate) round: Option<RoundBase>,
+    /// Radius popup, open after a corner click or drag is released.
+    pub(crate) round_open: bool,
+}
+
+impl PathEditState {
+    fn reset(&mut self) {
+        self.pen = None;
+        self.points.clear();
+        self.tool = PathEditTool::Select;
+        self.round = None;
+        self.round_radius = 0.0;
+        self.round_open = false;
+    }
+}
+
+#[derive(Default)]
+struct ScheduledUiState {
+    /// Open granularity dropdown menu on a Scheduled Tasks card.
+    view_menu: Option<ObjectId>,
+    /// Open task row color picker on a Scheduled Tasks card.
+    color_picker: Option<(ObjectId, u64)>,
+    /// Scheduled Tasks card currently being middle-mouse panned along its timeline.
+    middle_timeline_pan: Option<ObjectId>,
+}
+
+impl ScheduledUiState {
+    fn close_popovers(&mut self) {
+        self.view_menu = None;
+        self.color_picker = None;
+    }
+
+    fn reset(&mut self) {
+        self.close_popovers();
+        self.middle_timeline_pan = None;
+    }
+}
+
+pub(crate) struct AsciiEditState {
+    /// Active drawing tool in [`EditorMode::EditAscii`].
+    pub(crate) tool: AsciiEditTool,
+    /// Active box-drawing style in [`EditorMode::EditAscii`].
+    pub(crate) box_style: AsciiBoxStyle,
+    /// Whether the Ascii box-style flyout popover is open in the ObjectBar.
+    pub(crate) style_popover_open: bool,
+    /// Hovered cell `(object, (col, row))` while inside [`EditorMode::EditAscii`].
+    hover_cell: Option<(ObjectId, (usize, usize))>,
+    /// Cell-grid marquee/clipboard selection `(object, min, max)`.
+    pub(crate) selection: Option<(ObjectId, (usize, usize), (usize, usize))>,
+    /// Text-entry cursor `(object, col, row, anchor_col)` in [`AsciiEditTool::Text`].
+    pub(crate) text_cursor: Option<(ObjectId, usize, usize, usize)>,
+    /// Whether the floating Ascii Character Picker modal is open.
+    pub(crate) char_picker_open: bool,
+    /// Floating geometry remembered for the Character Picker modal.
+    char_picker_geometry: Option<ModalGeometry>,
+    /// Scroll handle for the Character Picker body.
+    char_picker_scroll: ScrollHandle,
+}
+
+impl AsciiEditState {
+    fn new() -> Self {
+        Self {
+            tool: AsciiEditTool::Pen,
+            box_style: AsciiBoxStyle::Light,
+            style_popover_open: false,
+            hover_cell: None,
+            selection: None,
+            text_cursor: None,
+            char_picker_open: false,
+            char_picker_geometry: None,
+            char_picker_scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn close_popovers(&mut self) {
+        self.style_popover_open = false;
+        self.char_picker_open = false;
+    }
+
+    fn reset(&mut self) {
+        self.tool = AsciiEditTool::Pen;
+        self.style_popover_open = false;
+        self.hover_cell = None;
+        self.selection = None;
+        self.text_cursor = None;
+        self.char_picker_open = false;
+    }
+}
+
+pub struct Editor {
+    pub(crate) session: Session,
+    pub(crate) drag: Option<Drag>,
+    pub(crate) menu: Option<OpenMenu>,
+    pub(crate) inline_edit: InlineEditState,
+    pub(crate) picker: Option<TextChrome>,
+    pub(crate) stroke_dash_open: Option<StrokeDashTarget>,
+    pub(crate) draw_tool_mode: DrawToolMode,
+    pub(crate) styles: StyleState,
+    data_clipboard: Option<Vec<TodoTaskSeed>>,
+    last_cursor_screen: Option<Vec2>,
+    last_paste: Option<(String, Vec2, u32)>,
+    pub(crate) bento: BentoUiState,
+    rect_bounds: Option<rect_from_bounds::RectFromBoundsPreview>,
+    crop: crop::CropUiState,
+    flips: flip::FlipRuntime,
+    text_extract: text_extract::TextExtractRuntime,
+    image_saves: image_save::ImageSaveRuntime,
+    pub(crate) focus: FocusHandle,
+    pub(crate) doc_io: DocumentIoState,
+    themes: ThemeHost,
+    pub(crate) chrome: ChromeModalsState,
+    pub(crate) images: ImageGallery,
+    pub(crate) tasks: TaskManager,
+    task_ui: TaskUiState,
+    polygon_pending: Option<PolygonPending>,
+    pub(crate) path_edit: PathEditState,
+    /// Last stage-local cursor position for placement preview (Bookmark, Code, Markdown, TodoList, etc.).
+    placement_cursor: Option<Vec2>,
+    scheduled: ScheduledUiState,
+    pub(crate) ascii: AsciiEditState,
+    pub(crate) comic: ComicEditState,
+    pub(crate) copy_files: CopyFilesRuntime,
+    pub(crate) nodes: nodes::NodeRuntimeState,
+    pub(crate) place_search: place_search::PlaceSearchUi,
+    /// Drag-in confirmation. Overlap alone never parents an object.
+    /// Bumped when a frame-join question is superseded, so a late OS answer is ignored.
+    frame_join_epoch: u64,
+    /// Set after `F` or an asset-row focus so a later `F` with an empty selection zooms back out.
+    viewport_focus_restore: bool,
+    quick_look: Option<ObjectId>,
+    asset_focus: Option<focus::AssetPanelFocus>,
+    path_cache: PathGeometryCache,
+    /// A Windows cursor poll is already running for the current left-button drag.
+    drag_poll: bool,
+}
+
+impl Editor {
+    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let themes = ThemeHost::load();
+        gpui_duckx::init_with(cx, themes.theme.clone(), Density::Desktop);
+        let mut editor = Self {
+            session: Session::new(Vec2::new(1.0, 1.0)),
+            drag: None,
+            menu: None,
+            inline_edit: InlineEditState::default(),
+            picker: None,
+            stroke_dash_open: None,
+            draw_tool_mode: DrawToolMode::Pen,
+            styles: StyleState::load(),
+            data_clipboard: None,
+            last_cursor_screen: None,
+            last_paste: None,
+            bento: BentoUiState::new(),
+            rect_bounds: None,
+            crop: crop::CropUiState::default(),
+            flips: flip::FlipRuntime::default(),
+            text_extract: text_extract::TextExtractRuntime::default(),
+            image_saves: image_save::ImageSaveRuntime::default(),
+            focus: cx.focus_handle(),
+            doc_io: DocumentIoState::new(initial_path),
+            themes,
+            chrome: ChromeModalsState::load(),
+            images: ImageGallery::new(),
+            tasks: TaskManager::new(),
+            task_ui: TaskUiState::default(),
+            polygon_pending: None,
+            path_edit: PathEditState::default(),
+            placement_cursor: None,
+            scheduled: ScheduledUiState::default(),
+            ascii: AsciiEditState::new(),
+            comic: ComicEditState::default(),
+            copy_files: CopyFilesRuntime::new(),
+            nodes: nodes::NodeRuntimeState::new(),
+            place_search: place_search::PlaceSearchUi::default(),
+            frame_join_epoch: 0,
+            viewport_focus_restore: false,
+            quick_look: None,
+            asset_focus: None,
+            path_cache: PathGeometryCache::new(),
+            drag_poll: false,
+        };
+        editor.register_close_handler(window, cx);
+        editor.sync_window_title(window);
+        editor
+    }
+
+    fn publish_theme(&mut self, cx: &mut Context<Self>) {
+        set_ui_theme(cx, self.themes.theme.clone(), Density::Desktop);
+        cx.notify();
+    }
+
+    fn on_theme_event(&mut self, event: ThemeEditorEvent, cx: &mut Context<Self>) {
+        match self.themes.handle(event) {
+            ThemeEffect::Refresh => self.publish_theme(cx),
+            ThemeEffect::Import => self.prompt_theme_import(cx),
+            ThemeEffect::Export => self.prompt_theme_export(cx),
+            ThemeEffect::OpenFolder => {
+                if let Some(dir) = self.themes.user_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    cx.reveal_path(&dir);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn prompt_theme_import(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import theme JSON".into()),
+                })
+            });
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = this.themes.import_file(&path) {
+                    this.doc_io.status = Some(err);
+                }
+                this.publish_theme(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_theme_export(&mut self, cx: &mut Context<Self>) {
+        let (directory, suggested, theme) = self.themes.export_target();
+        let _ = std::fs::create_dir_all(&directory);
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| cx.prompt_for_new_path(&directory, Some(&suggested)));
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = this.themes.export_to(&path, theme) {
+                    this.doc_io.status = Some(err);
+                }
+                this.publish_theme(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn commit_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.polygon_pending.is_some() {
+            self.apply_polygon_pending();
+        }
+        self.confirm_modal(window, cx);
+        if let Some(Drag::Marquee(marquee)) = self.drag.take() {
+            self.apply_marquee(marquee);
+        }
+        self.drag = None;
+    }
+
+    pub(crate) fn has_active_gesture(&self) -> bool {
+        has_pending_gesture(&self.polygon_pending, &self.drag, &self.session)
+    }
+
+    pub(crate) fn close_transient_popovers(&mut self) {
+        self.picker = None;
+        self.stroke_dash_open = None;
+        self.styles.close_popovers();
+        self.bento.close();
+        self.cancel_rectangle_from_bounds();
+        self.scheduled.close_popovers();
+        self.ascii.close_popovers();
+        self.comic.close_popovers();
+        self.nodes.close_popovers();
+        self.place_search.close();
+    }
+
+    pub(crate) fn clear_document_transient_state(&mut self) {
+        if self.session.active_modal().is_some() {
+            let _ = self.session.modal_cancel();
+        }
+        self.drag = None;
+        self.menu = None;
+        self.polygon_pending = None;
+        self.path_edit.reset();
+        self.chrome.new_doc_modal_open = false;
+        self.chrome.open_doc_modal_open = false;
+        self.inline_edit.clear_scrolls();
+        self.scheduled.reset();
+        self.ascii.reset();
+        self.comic.clear();
+        self.cancel_copy_files_modal_copy();
+        self.copy_files.reset_document_state();
+        self.cancel_output_image_place();
+        self.nodes.reset();
+        self.place_search.close();
+        self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
+        self.viewport_focus_restore = false;
+        self.quick_look = None;
+        self.asset_focus = None;
+        self.placement_cursor = None;
+        self.last_paste = None;
+        self.bento.close();
+        self.cancel_rectangle_from_bounds();
+        self.cancel_crop();
+        self.cancel_flips();
+        self.cancel_text_extractions();
+        self.task_ui.reset_document_state();
+        self.path_cache.clear();
+        self.drop_text_edit();
+    }
+
+    pub(crate) fn note_recent_document(&mut self, path: &Path) {
+        recent_docs::record_recent_path(&mut self.chrome.recent_documents, path);
+        self.chrome.refresh_recent_existence();
+        recent_docs::save_recent_documents(&self.chrome.recent_documents);
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
+        self.cancel_flips();
+        self.cancel_crop();
+        self.scheduled.close_popovers();
+        self.bento.close();
+        self.cancel_rectangle_from_bounds();
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        if cancel_pending_draft(&mut self.polygon_pending, &mut self.drag, &mut self.session) {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.undo_pen_point() || self.session.undo() {
+            if self.session.context().mode() == EditorMode::EditAscii
+                && self.active_ascii_id().is_none()
+            {
+                self.exit_ascii_edit_mode();
+            }
+            if self.session.context().mode() == EditorMode::EditComicGrid
+                && self.active_comic_grid_id().is_none()
+            {
+                self.exit_comic_edit_mode();
+            }
+            self.sync_copy_files_after_document_mutation();
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
+        self.cancel_flips();
+        self.cancel_crop();
+        self.scheduled.close_popovers();
+        self.bento.close();
+        self.cancel_rectangle_from_bounds();
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        if has_pending_gesture(&self.polygon_pending, &self.drag, &self.session) {
+            return;
+        }
+        if self.redo_pen_point() || self.session.redo() {
+            if self.session.context().mode() == EditorMode::EditAscii
+                && self.active_ascii_id().is_none()
+            {
+                self.exit_ascii_edit_mode();
+            }
+            if self.session.context().mode() == EditorMode::EditComicGrid
+                && self.active_comic_grid_id().is_none()
+            {
+                self.exit_comic_edit_mode();
+            }
+            self.sync_copy_files_after_document_mutation();
+            cx.notify();
+        }
+    }
+
+    fn tool_id(&self) -> &'static str {
+        self.session.context().tool().as_id()
+    }
+
+    pub(crate) fn set_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.crop.is_open() {
+            return;
+        }
+        if self.polygon_pending.is_some() {
+            self.apply_polygon_pending();
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        if self.session.active_modal().is_some() {
+            let _ = self.session.modal_cancel();
+        }
+        self.drag = None;
+        self.cancel_output_image_place();
+        if id != "path" {
+            self.path_edit.pen = None;
+        }
+        let next_tool = ToolKind::from_id(id).unwrap_or(ToolKind::Select);
+        if !has_placement_preview(next_tool) {
+            self.placement_cursor = None;
+        }
+        if id == "draw" {
+            self.draw_tool_mode = DrawToolMode::Pen;
+        }
+        self.close_transient_popovers();
+        self.session.break_text_burst();
+        if let Some(coming_soon) = match id {
+            "table" => Some("Table"),
+            _ => None,
+        } {
+            self.session.set_tool(ToolKind::Select);
+            self.exit_path_edit();
+            self.exit_ascii_edit_mode();
+            self.exit_comic_edit_mode();
+            self.show_toast(SnackbarKind::Info, format!("{coming_soon} coming soon"), cx);
+            return;
+        }
+        let tool = ToolKind::from_id(id).unwrap_or(ToolKind::Select);
+        self.session.set_tool(tool);
+        if tool == ToolKind::Node {
+            self.nodes.tool_mode = nodes::NodeToolMode::Idle;
+            self.nodes.open_category = None;
+        }
+        if tool == ToolKind::Path && self.selected_path().is_some() {
+            self.exit_ascii_edit_mode();
+            self.exit_comic_edit_mode();
+            self.enter_path_edit(None);
+        } else {
+            self.exit_path_edit();
+            if tool != ToolKind::Select {
+                self.exit_ascii_edit_mode();
+                self.exit_comic_edit_mode();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_task_pump(&mut self, cx: &mut Context<Self>) {
+        if self.task_ui.pump {
+            return;
+        }
+        self.task_ui.pump = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.task_ui.pump = false;
+                this.task_ui.anim_phase = (this.task_ui.anim_phase + 0.04).rem_euclid(1.0);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_image_decode_task(&mut self) {
+        let doc = self.session.document();
+        let images = &self.images;
+        self.task_ui
+            .pending_import_objects
+            .retain(|id, asset| doc.object(*id).is_some() && !images.is_uploaded(*asset));
+
+        let mut remaining_assets: HashSet<AssetId> = HashSet::new();
+        for (_, object) in doc.iter_objects() {
+            if let Some(Payload::Image(img)) = doc.payload(object.payload())
+                && self.images.asset_loading_progress(img.asset).is_some()
+            {
+                remaining_assets.insert(img.asset);
+            }
+        }
+        let remaining = remaining_assets.len();
+
+        if remaining > 0 {
+            if let Some(id) = self.task_ui.decode_task_id {
+                self.task_ui.decode_task_total = self.task_ui.decode_task_total.max(remaining);
+                let total = self.task_ui.decode_task_total.max(1);
+                let done = total.saturating_sub(remaining);
+                let progress = done as f32 / total as f32;
+                self.tasks
+                    .set_title(id, format!("Loading {total} image(s)"));
+                self.tasks
+                    .update_progress(id, Some(progress), Some(format!("{done} / {total}")));
+            } else {
+                let total = remaining;
+                let (id, _) = self.tasks.start(
+                    TaskKind::ImageDecode,
+                    format!("Loading {total} image(s)"),
+                    Some(format!("0 / {total}")),
+                    Some(0.0),
+                    true,
+                );
+                self.task_ui.decode_task_id = Some(id);
+                self.task_ui.decode_task_total = total;
+            }
+        } else if let Some(id) = self.task_ui.decode_task_id.take() {
+            let total = self.task_ui.decode_task_total;
+            self.task_ui.decode_task_total = 0;
+            self.tasks
+                .complete(id, (total > 0).then(|| format!("{total} / {total}")));
+        }
+    }
+
+    pub(crate) fn cancel_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
+        let Some(kind) = self.tasks.cancel(task_id) else {
+            return;
+        };
+        match kind {
+            TaskKind::ImageDecode => {
+                self.images.cancel_pending_decodes();
+                let mut remove_ids: Vec<ObjectId> = self
+                    .task_ui
+                    .pending_import_objects
+                    .iter()
+                    .filter(|(id, asset)| {
+                        self.session.document().object(**id).is_some()
+                            && !self.images.is_uploaded(**asset)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                if remove_ids.is_empty() {
+                    remove_ids = self
+                        .session
+                        .document()
+                        .iter_objects()
+                        .filter_map(|(id, _)| {
+                            let Payload::Image(img) = self.session.document().object_payload(id)?
+                            else {
+                                return None;
+                            };
+                            (!self.images.is_uploaded(img.asset)).then_some(id)
+                        })
+                        .collect();
+                }
+                let removed = if remove_ids.is_empty() {
+                    0
+                } else if let OpResult::Done(n) =
+                    self.session.exec(DeleteObjectIds { ids: remove_ids })
+                {
+                    n
+                } else {
+                    0
+                };
+                self.task_ui.pending_import_objects.clear();
+                self.task_ui.decode_task_id = None;
+                self.task_ui.decode_task_total = 0;
+                self.tasks
+                    .mark_cancelled(task_id, Some(format!("Removed {removed} pending image(s)")));
+            }
+            TaskKind::CopyFiles => {
+                self.cancel_copy_files_modal_copy();
+            }
+            TaskKind::NodeCompute => {
+                let _ = self.cancel_node_task(task_id, cx);
+            }
+            TaskKind::ImageImport | TaskKind::DocumentIo | TaskKind::AiRequest => {}
+        }
+        self.request_task_pump(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_all_tasks(&mut self, cx: &mut Context<Self>) {
+        for id in self.tasks.cancellable_running_ids() {
+            self.cancel_task(id, cx);
+        }
+    }
+
+    fn resize_stage(&mut self, size: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) {
+        let next = Vec2::new(size.width.as_f32().max(1.0), size.height.as_f32().max(1.0));
+        let current = self.session.context().viewport().screen_size();
+        if (next.x - current.x).abs() < 0.5 && (next.y - current.y).abs() < 0.5 {
+            return;
+        }
+        self.session
+            .context_mut()
+            .viewport_mut()
+            .set_screen_size(next);
+        cx.notify();
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_pointer {
+    use gpui::{Pixels, Point, Window, point, px};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    pub const VK_SHIFT: i32 = 0x10;
+    pub const VK_CONTROL: i32 = 0x11;
+    pub const VK_MENU: i32 = 0x12;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn GetCursorPos(point: *mut WinPoint) -> i32;
+        fn ScreenToClient(hwnd: *mut core::ffi::c_void, point: *mut WinPoint) -> i32;
+    }
+
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
+    pub fn key_down(key: i32) -> bool {
+        unsafe { GetAsyncKeyState(key) as u16 & 0x8000 != 0 }
+    }
+
+    pub fn left_down() -> bool {
+        key_down(VK_LBUTTON)
+    }
+
+    pub fn right_down() -> bool {
+        key_down(VK_RBUTTON)
+    }
+
+    /// Cursor in the same logical pixels as a GPUI mouse event.
+    pub fn client_cursor(window: &Window) -> Option<Point<Pixels>> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return None;
+        };
+        let mut cursor = WinPoint { x: 0, y: 0 };
+        unsafe {
+            if GetCursorPos(&mut cursor) == 0 {
+                return None;
+            }
+            if ScreenToClient(handle.hwnd.get() as *mut core::ffi::c_void, &mut cursor) == 0 {
+                return None;
+            }
+        }
+        let scale = window.scale_factor().max(0.01);
+        Some(point(
+            px(cursor.x as f32 / scale),
+            px(cursor.y as f32 / scale),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_constrains_a_shape_drag_to_a_square() {
+        let corner = drag_corner(Vec2::new(10.0, 20.0), Vec2::new(40.0, 30.0), true);
+        assert_eq!(corner, Vec2::new(40.0, 50.0));
+        let free = drag_corner(Vec2::new(10.0, 20.0), Vec2::new(40.0, 30.0), false);
+        assert_eq!(free, Vec2::new(40.0, 30.0));
+    }
+
+    #[test]
+    fn placed_box_supports_text_click_fallback_drag_box_and_min_extent() {
+        // Plain click falls back to centered default size (150 x 50 for Text).
+        let (pos, w, h) = placed_box(
+            Vec2::new(100.0, 80.0),
+            Vec2::new(101.0, 81.0),
+            1.4,
+            Text::DEFAULT_WIDTH,
+            Text::DEFAULT_HEIGHT,
+        );
+        assert_eq!(w, 150.0);
+        assert_eq!(h, 50.0);
+        assert_eq!(pos, Vec2::new(26.0, 56.0));
+
+        // Dragging a box uses the drawn top-left and dragged extents.
+        let (pos, w, h) = placed_box(
+            Vec2::new(200.0, 150.0),
+            Vec2::new(80.0, 90.0),
+            134.0,
+            Text::DEFAULT_WIDTH,
+            Text::DEFAULT_HEIGHT,
+        );
+        assert_eq!(pos, Vec2::new(80.0, 90.0));
+        assert_eq!(w, 120.0);
+        assert_eq!(h, 60.0);
+
+        // Near-flat drag clamps to MIN_BOX_EXTENT (8.0) instead of collapsing to 0.
+        let (_, w, h) = placed_box(
+            Vec2::new(10.0, 20.0),
+            Vec2::new(100.0, 22.0),
+            90.0,
+            Text::DEFAULT_WIDTH,
+            Text::DEFAULT_HEIGHT,
+        );
+        assert_eq!(w, 90.0);
+        assert_eq!(h, MIN_BOX_EXTENT);
+
+        // Text preview draft builds a closed rectangular outline.
+        let preview = draft_path(DraftKind::Text, POLYGON_SIDES, 120.0, 60.0);
+        assert!(preview.closed);
+        assert_eq!(preview.points.len(), 4);
+        assert_eq!(preview.size(), Vec2::new(120.0, 60.0));
+    }
+
+    #[test]
+    fn dragging_a_draft_handle_mirrors_until_control() {
+        let mut point = PathPoint::corner(Vec2::new(1.0, 2.0));
+        let handle = Vec2::new(4.0, 0.0);
+        set_draft_handle(&mut point, handle, false, true);
+        assert_eq!(point.handle_out, Some(handle));
+        assert_eq!(point.handle_in, Some(Vec2::new(-4.0, 0.0)));
+        set_draft_handle(&mut point, Vec2::new(0.0, 3.0), true, false);
+        assert_eq!(point.handle_in, Some(Vec2::new(0.0, 3.0)));
+        assert_eq!(point.handle_out, Some(handle));
+    }
+
+    #[test]
+    fn shift_or_control_toggles_a_point_in_the_edit_selection() {
+        let mut selected = vec![1usize];
+        edit_point_selection(&mut selected, 1, true);
+        assert!(selected.is_empty());
+        edit_point_selection(&mut selected, 0, false);
+        edit_point_selection(&mut selected, 2, true);
+        assert_eq!(selected, vec![0, 2]);
+        edit_point_selection(&mut selected, 2, false);
+        assert_eq!(selected, vec![0, 2]);
+    }
+
+    #[test]
+    fn shift_locks_an_anchor_move_to_one_axis() {
+        let delta = anchor_delta(Vec2::new(0.0, 0.0), Vec2::new(4.0, 1.0), true);
+        assert_eq!(delta, Vec2::new(4.0, 0.0));
+    }
+
+    #[test]
+    fn a_draft_handle_is_hit_before_its_anchor() {
+        let point = PathPoint {
+            anchor: Vec2::new(0.0, 0.0),
+            handle_in: None,
+            handle_out: Some(Vec2::new(30.0, 0.0)),
+        };
+        let identity = |at: Vec2| at;
+        assert_eq!(
+            hit_draft_handle(&[point], Vec2::new(30.0, 0.0), identity),
+            Some((0, false))
+        );
+        assert_eq!(
+            hit_draft_anchor(&[point], Vec2::new(0.0, 0.0), identity),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_long_straight_edge_is_hit_between_its_samples() {
+        let outline = CanvasOutline {
+            closed: false,
+            points: vec![
+                gpui_duckx::CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                gpui_duckx::CanvasOutlinePoint {
+                    anchor: point(px(400.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+        };
+        let hit = hit_outline_segment(&outline, Vec2::new(200.0, 4.0));
+        assert_eq!(hit.map(|(index, _)| index), Some(0));
+    }
+
+    #[test]
+    fn undo_discards_pending_polygon_without_undoing_previous_delete() {
+        let mut session = Session::new(Vec2::new(1.0, 1.0));
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Rect 1".to_string(),
+            object: NewObject::Path(VectorPath::rectangle(100.0, 80.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("expected AddObject to succeed");
+        };
+        assert_eq!(session.document().object_count(), 1);
+
+        session.select_only(id);
+        assert!(session.exec(DeleteObjects).is_done());
+        assert_eq!(session.document().object_count(), 0);
+        assert!(session.history().can_undo());
+
+        let mut polygon_pending = Some(PolygonPending {
+            translation: Vec2::new(10.0, 20.0),
+            width: 120.0,
+            height: 120.0,
+            sides: POLYGON_SIDES,
+        });
+        let mut drag = None;
+
+        assert!(has_pending_gesture(&polygon_pending, &drag, &session));
+        assert!(cancel_pending_draft(
+            &mut polygon_pending,
+            &mut drag,
+            &mut session
+        ));
+        assert!(polygon_pending.is_none());
+        assert!(!has_pending_gesture(&polygon_pending, &drag, &session));
+        assert_eq!(session.document().object_count(), 0);
+        assert!(session.history().can_undo());
+
+        // Second undo falls through to session history and restores the deleted object.
+        assert!(!cancel_pending_draft(
+            &mut polygon_pending,
+            &mut drag,
+            &mut session
+        ));
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 1);
+    }
+
+    #[test]
+    fn undo_cancels_pending_polygon_even_when_history_is_empty() {
+        let mut session = Session::new(Vec2::new(1.0, 1.0));
+        assert!(!session.history().can_undo());
+        assert!(!session.is_dirty());
+
+        let mut polygon_pending = Some(PolygonPending {
+            translation: Vec2::new(10.0, 20.0),
+            width: 120.0,
+            height: 120.0,
+            sides: POLYGON_SIDES,
+        });
+        let mut drag = None;
+
+        assert!(has_pending_gesture(&polygon_pending, &drag, &session));
+        assert!(cancel_pending_draft(
+            &mut polygon_pending,
+            &mut drag,
+            &mut session
+        ));
+        assert!(polygon_pending.is_none());
+        assert!(!has_pending_gesture(&polygon_pending, &drag, &session));
+        assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn pending_polygon_preview_applies_recent_style_and_radius() {
+        let mut recent = RecentStyles::default();
+        recent.shapes.fill = Rgba::new(0.8, 0.2, 0.6, 0.5);
+        recent.shapes.stroke = Rgba::new(0.1, 0.2, 0.3, 1.0);
+        recent.shapes.border_width = 3.5;
+        recent.shapes.border_dashed = true;
+        recent.shapes.border_dash_length = 9.0;
+        recent.shapes.border_dash_gap = 5.0;
+        recent.shapes.radius = 8.0;
+
+        let mut path = VectorPath::polygon(6, 120.0, 120.0);
+        recent.apply_to_path(&mut path);
+
+        let mut viewport = duckx_core::Viewport::new(Vec2::new(800.0, 600.0));
+        viewport.zoom_at(Vec2::new(400.0, 300.0), 2.0);
+        let shape = styled_path_shape(
+            "polygon-pending",
+            Transform2D {
+                translation: Vec2::new(10.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            &path,
+            path.size(),
+            viewport,
+            Color::TRANSPARENT,
+        );
+
+        assert_eq!(shape.fill, ui_color(recent.shapes.fill));
+        assert_eq!(shape.stroke, ui_color(recent.shapes.stroke));
+        assert_eq!(shape.stroke_width, px(7.0));
+        assert!(shape.stroke_dashed);
+        assert_eq!(shape.dash_length, px(18.0));
+        assert_eq!(shape.dash_gap, px(10.0));
+        let outline = shape.outline.expect("polygon preview should have outline");
+        assert!(outline.closed);
+        assert!(outline.points.len() > 6);
+    }
+
+    #[test]
+    fn todo_placement_bounds_match_plain_click_placed_box() {
+        let mut viewport = duckx_core::Viewport::new(Vec2::new(1200.0, 800.0));
+        viewport.pan_by_screen(Vec2::new(40.0, -25.0));
+        viewport.zoom_at(Vec2::new(300.0, 200.0), 1.5);
+
+        let cursor = Vec2::new(640.0, 420.0);
+        let world_cursor = viewport.screen_to_world(cursor);
+        let (box_pos, box_w, box_h) = placed_box(
+            world_cursor,
+            world_cursor,
+            0.0,
+            TodoList::DEFAULT_WIDTH,
+            TodoList::default_height(),
+        );
+        let projected_origin = viewport.world_to_screen(box_pos);
+        let zoom = viewport.zoom();
+        let preview = centered_placement_bounds(
+            cursor,
+            Vec2::new(TodoList::DEFAULT_WIDTH, TodoList::default_height()),
+            zoom,
+        );
+
+        assert!((preview.origin.x.as_f32() - projected_origin.x).abs() < 1e-3);
+        assert!((preview.origin.y.as_f32() - projected_origin.y).abs() < 1e-3);
+        assert!((preview.size.width.as_f32() - box_w * zoom).abs() < 1e-3);
+        assert!((preview.size.height.as_f32() - box_h * zoom).abs() < 1e-3);
+    }
+
+    #[test]
+    fn document_tools_have_placement_preview_and_matching_centered_bounds() {
+        assert!(has_placement_preview(ToolKind::Code));
+        assert!(has_placement_preview(ToolKind::Markdown));
+        assert!(has_placement_preview(ToolKind::TodoList));
+        assert!(!has_placement_preview(ToolKind::Select));
+        assert!(!has_placement_preview(ToolKind::Rectangle));
+
+        let mut viewport = duckx_core::Viewport::new(Vec2::new(1200.0, 800.0));
+        viewport.pan_by_screen(Vec2::new(40.0, -25.0));
+        viewport.zoom_at(Vec2::new(300.0, 200.0), 1.5);
+
+        let cursor = Vec2::new(640.0, 420.0);
+        let world_cursor = viewport.screen_to_world(cursor);
+        let zoom = viewport.zoom();
+
+        for (default_w, default_h) in [
+            (CodeBlock::DEFAULT_WIDTH, CodeBlock::DEFAULT_HEIGHT),
+            (Markdown::DEFAULT_WIDTH, Markdown::DEFAULT_HEIGHT),
+        ] {
+            let (box_pos, box_w, box_h) =
+                placed_box(world_cursor, world_cursor, 0.0, default_w, default_h);
+            let projected_origin = viewport.world_to_screen(box_pos);
+            let preview = centered_placement_bounds(cursor, Vec2::new(default_w, default_h), zoom);
+
+            assert!((preview.origin.x.as_f32() - projected_origin.x).abs() < 1e-3);
+            assert!((preview.origin.y.as_f32() - projected_origin.y).abs() < 1e-3);
+            assert!((preview.size.width.as_f32() - box_w * zoom).abs() < 1e-3);
+            assert!((preview.size.height.as_f32() - box_h * zoom).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn settings_button_toggles_the_settings_window() {
+        let geometry = ModalGeometry::new(point(px(12.0), px(24.0)), size(px(480.0), px(360.0)));
+        let mut chrome = ChromeModalsState {
+            settings_open: false,
+            settings_geometry: Some(geometry),
+            new_doc_modal_open: true,
+            new_doc_recent_scroll: ScrollHandle::new(),
+            open_doc_modal_open: true,
+            open_doc_recent_scroll: ScrollHandle::new(),
+            recent_documents: Vec::new(),
+            recent_exists: Vec::new(),
+            recovery_entry: None,
+            assets_open: false,
+            assets_tab: AssetsTab::Assets,
+            toast: None,
+            toast_seq: 0,
+        };
+
+        chrome.toggle_settings();
+        assert!(chrome.settings_open);
+        assert!(!chrome.new_doc_modal_open);
+        assert!(!chrome.open_doc_modal_open);
+        assert_eq!(chrome.settings_geometry, Some(geometry));
+
+        chrome.toggle_settings();
+        assert!(!chrome.settings_open);
+        assert_eq!(chrome.settings_geometry, Some(geometry));
+
+        chrome.toggle_settings();
+        assert!(chrome.settings_open);
+        assert!(!chrome.new_doc_modal_open);
+        assert!(!chrome.open_doc_modal_open);
+        assert_eq!(chrome.settings_geometry, Some(geometry));
+    }
+}

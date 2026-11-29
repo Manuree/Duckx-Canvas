@@ -12,6 +12,7 @@ use gpui::{
 };
 use gpui_duckx_theme::{Color, Density, FrameTier, TextSize, Theme, layout};
 
+use crate::activatable_press::{remember_activatable_hitbox, stop_outside_press};
 use crate::icon::{Icon, IconVariant};
 use crate::inputs::TextInput;
 use crate::layout::{Divider, Row};
@@ -614,7 +615,7 @@ fn navigate_highlight(
 impl RenderOnce for Dropdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
         let is_hover = self.force_state == Some(InteractionState::Hover);
@@ -735,9 +736,16 @@ impl RenderOnce for Dropdown {
 
         if let Some(ref cell) = bounds_cell {
             let writer = cell.clone();
+            let register_press = interactive;
             let tracker = canvas(
-                |bounds, _, _| bounds,
-                move |bounds, _, _, _| writer.set(Some(bounds)),
+                move |bounds, window, cx| {
+                    writer.set(Some(bounds));
+                    if register_press {
+                        remember_activatable_hitbox(bounds, window, cx);
+                    }
+                    bounds
+                },
+                |_, _, _, _| {},
             )
             .size_full();
             trigger = trigger.child(div().absolute().inset_0().child(tracker));
@@ -844,7 +852,7 @@ impl RenderOnce for Dropdown {
             );
         }
 
-        trigger = trigger.child(if is_driven {
+        let trailing_icon = if is_driven {
             Icon::new("link")
                 .size(px(sizes.icon_xs))
                 .color(theme.node.driven_fg)
@@ -862,7 +870,8 @@ impl RenderOnce for Dropdown {
                 theme.text.muted
             })
             .theme(theme.clone())
-        });
+        };
+        trigger = trigger.child(div().flex_shrink_0().child(trailing_icon));
 
         if interactive {
             let hover_border = to_hsla(theme.button.border_hover);
@@ -1246,6 +1255,9 @@ impl RenderOnce for Dropdown {
                         {
                             return;
                         }
+                        // A left press on another activatable control is delivered.
+                        // A press on empty canvas is consumed so it does not also select.
+                        stop_outside_press(ev.button, true, w, cx);
                         ctx_out.close(w, cx);
                     })
                     .on_key_down(move |ev: &KeyDownEvent, w, cx| {

@@ -5,12 +5,13 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, IntoElement, MouseButton, MouseDownEvent, ParentElement, RenderOnce,
-    SharedString, Styled, Window, WindowControlArea, div, px,
+    SharedString, Styled, Window, WindowControlArea, canvas, div, px,
 };
 use gpui_duckx_primitives::{Button, Divider, Frame, Icon, Row, Text, resolve_theme, to_hsla};
 use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
 
 pub type WindowCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type TitlePillLeftCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 struct TitleBarDragState {
     should_move: bool,
@@ -69,6 +70,7 @@ pub struct WindowTitleBar {
     on_minimize: Option<WindowCallback>,
     on_maximize: Option<WindowCallback>,
     on_close: Option<WindowCallback>,
+    on_title_pill_left: Option<TitlePillLeftCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -92,6 +94,7 @@ impl WindowTitleBar {
             on_minimize: None,
             on_maximize: None,
             on_close: None,
+            on_title_pill_left: None,
             theme: None,
             density: None,
         }
@@ -150,6 +153,12 @@ impl WindowTitleBar {
 
     pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Rc::new(cb));
+        self
+    }
+
+    /// Reports the centered title pill's painted left X edge in window pixels (in `drag_only` mode).
+    pub fn on_title_pill_left(mut self, cb: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_title_pill_left = Some(Rc::new(cb));
         self
     }
 
@@ -378,6 +387,24 @@ impl RenderOnce for WindowTitleBar {
                         .child(wrap_occluded_slot(win_buttons, win_controls_enabled)),
                 )
                 .when_some(title_pill, |d, pill| {
+                    let pill_el = if let Some(cb) = self.on_title_pill_left {
+                        div()
+                            .relative()
+                            .child(pill)
+                            .child(
+                                canvas(
+                                    move |bounds, window, cx| {
+                                        cb(bounds.origin.x.as_f32(), window, cx);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .into_any_element()
+                    } else {
+                        pill.into_any_element()
+                    };
                     d.child(
                         div()
                             .absolute()
@@ -385,7 +412,7 @@ impl RenderOnce for WindowTitleBar {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(pill),
+                            .child(pill_el),
                     )
                 })
         } else {

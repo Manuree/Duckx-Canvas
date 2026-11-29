@@ -24,9 +24,9 @@ All chrome (tool dock, object bar, panels, menus, modals) floats above the canva
 |------|-------|-------|
 | Window gutter (`chrome.gap`) | `5px` | Island distance from window edge; OS min/max/close buttons excepted |
 | Title bar row | `28px` | Total title bar = `28 + 2 × chrome.gap` |
-| Tool dock width | derived: `2 × (large.padding + medium.padding) + button` = `58px` with `34px` buttons | Vertical Large Frame → Medium tool groups → Small buttons (`Large` button tier; legacy was `52px`) |
+| Tool dock width | derived: `2 × (large.padding + 1px border) + button` = `52px` with `34px` buttons | Vertical Large Frame → zero-padding Medium-gap tool groups → Medium-radius buttons (`Large` button tier; matches legacy `52px`) |
 | Top bar / object bar height | derived: `Medium` (`4`) floating shell → transparent `Small` groups → compact `Small` controls (height = `2 × medium.padding` + `Small` control) | Legacy single-layer bar was `36px`; Nested Curves groups + internal horizontal scroll + pinned trailing slot |
-| Context menu width | `180px` | Large Frame (§3) |
+| Context menu width | `180px` | Medium Frame (§3) |
 | Translucency | `panel.opacity` + `panel.blur` | Keep text contrast valid on translucent surfaces (§10) |
 
 ## 3. Frame System (Radius · Padding · Gap)
@@ -48,7 +48,7 @@ All chrome (tool dock, object bar, panels, menus, modals) floats above the canva
 2. **Gap = padding of the frame the content sits in.** Children inside a frame are spaced by that frame's padding, so the distance to the edge and the distance between items are always equal.
    *Example:* items inside a Large Frame sit `8` from the edge and `8` from each other.
    Small Frames have no padding; content inside them (icon + label) uses gap `4` (Medium padding).
-3. **No tier skipping:** tiers always nest in order Large → Medium → Small. A Small Frame must be wrapped in a Medium Frame, even when the Medium has no visible background (e.g. tool dock buttons sit in a Medium group inside the dock).
+3. **No tier skipping:** tiers always nest in order Large → Medium → Small. A Small Frame must be wrapped in a Medium Frame, even when the Medium has no visible background. When controls sit directly inside a `Large` Frame without an intermediate padded `Medium` wrapper (such as `ToolDock`, grouped in zero-padding columns), those controls take `Medium` radius (`10`) so `R_outer = R_inner + padding_outer` (`18 = 10 + 8`) holds without double padding.
 4. **Below Small:** elements smaller than a Small Frame (transform handles, indicators, color dots, scrollbar thumbs) use `frame.radius_min` (`2`) — never less, never an ad-hoc value.
 5. **Circles are shapes, not frames:** fully round elements (switch knob, slider thumb, node socket dot, avatar) are drawn as full circles (radius = half the size) and are exempt from the tiers.
 6. **Window edge:** the window → Large Frame distance is `chrome.gap` (§2), not part of the frame tiers.
@@ -56,9 +56,9 @@ All chrome (tool dock, object bar, panels, menus, modals) floats above the canva
 ### 3.3 Tier Mapping
 | Tier | Components |
 |------|------------|
-| Large | Tool dock, Context menu, Popovers (Socket picker, Color picker), Modals / Settings, Assets panel, Snackbar |
-| Medium | Object bar (floating shell), Tooltips (default), sections / groups inside a modal, cards, segmented-control track, field groups, list containers, tool groups in the dock / menus (may be transparent) |
-| Small | Object bar groups (transparent rows), Buttons (all layouts), inputs, list rows, menu items, tabs, swatches, chips |
+| Large | Tool dock, Popovers (Socket picker, Color picker, `Popover` when `.frame_tier(Large)`), Modals / Settings, Assets panel, Snackbar |
+| Medium | Object bar (floating shell), `Popover` (default, or `Large`/`Small` via `.frame`/`.frame_tier`), `Submenu` (default, or `Large`/`Small` via `.frame_tier`), `ContextMenu` (default, or `Large`/`Small` via `.frame_tier`), Tooltips (default), `ToolDock` buttons & brand mark (`.frame_tier(Medium)` radius), sections / groups inside a modal, cards, segmented-control track, field groups, list containers, tool groups in menus (may be transparent) |
+| Small | Object bar groups (transparent rows), `Popover` (optional compact), Buttons (all layouts), inputs, list rows, menu items, tabs, swatches, chips |
 | Min (`2`) | Transform handles, tab indicator, scrollbar thumb, progress fill, `SocketStack` |
 
 ### 3.4 Tokens
@@ -179,7 +179,7 @@ Color values are hex; opacity values are separate `*_opacity` numbers `0–1`.
 | `scrollbar.track` / `thumb` / `thumb_hover` | `#efeff5` / `#858997` / `#656874` | `#13131c` / `#5f6480` / `#797f9c` |
 | `vector.x` / `y` / `z` / `w` | `#f38ba8` / `#a6e3a1` / `#89b4fa` / `#cba6f7` | `#f86b77` / `#5dd39e` / `#5ea3f8` / `#c77dff` |
 | `handle.handle_color` / `handle_border` | `#f7995e` / `#ffffff` | `#f7995e` / `#14141d` |
-| `handle.selection_width` | `2` | `2` |
+| `handle.selection_width` | `1` | `1` |
 
 ### 6.4 Node System (new) *(TBD)*
 | Token | Purpose |
@@ -233,7 +233,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Frame` / `Island` | Surface for a frame tier (`Large` / `Medium` / `Small`); radius, padding, and child gap come from §3 tokens; `visible` toggle |
 | `Text` | `size`, `weight`, `color` from tokens, `italic` |
 | `Icon` | By name + `variant(Outline | Filled)` + `IconSize` (`.size(px)`, `.fill()`, `.fill_height()`, `.fill_width()`) — Tabler only (§9.4); never raw paths |
-| `Button` | Single button type; layouts `Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`; 3-tier `ButtonSize` (`Large` default `34/44px`, `Medium` `28/38px`, `Small` `22/32px`) via `.size/.large/.medium/.small/.compact`; `.width/.height/.fill/.padding/.icon_fill*`; icon-only buttons default inner icon to `.fill_height()` |
+| `Button` | Single button type; layouts `Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`; 3-tier `ButtonSize` (`Large` default `34/44px`, `Medium` `28/38px`, `Small` `22/32px`) via `.size/.large/.medium/.small/.compact`; `.frame_tier(FrameTier)` (defaults to `Small`); `.width/.height/.fill/.padding/.icon_fill*`; icon-only buttons default inner icon to `.fill_height()` |
 | `ToggleButton` / `SegmentedControl` | Radio-group style, horizontal or vertical (`ToggleButton` supports `ButtonSize` `.size/.large/.medium/.small`) |
 | `Switch` | Binary state, `switch.active_bg` |
 | `Checkbox` | Binary & indeterminate (`minus` / `check`) checkbox using `Small` frame & contrast-safe icon foreground; supports `Driven` state |
@@ -242,7 +242,10 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `VectorInput` | Multi-axis vector input (`vec2`, `vec3`, `vec4`, `ivec2`) composing `NumberInput` axes with optional `VectorOrientation`, axis color bars (`vector.x/y/z/w` via `.show_axis_colors(bool)` or explicit `.axis_colors(Vec<Color>)`), and proportional ratio lock |
 | `TextInput` | Field tokens |
 | `Dropdown` | Field trigger + floating anchored popover (Large → Medium → Small) with optional search filter, groups/separators, icons/color dots, keyboard nav, auto-flip, compact & driven states |
+| `Combobox` | Editable search field plus filtered list. Field mode anchors the list under a Small `TextInput` (`Large` floating menu). Expanded mode is one `Large` floating island: transparent `Medium` frame around the field, divider, then the list. Groups, separators, icons, descriptions, keyboard nav, empty text, compact, driven, and invalid states. Scroll-wheel and middle-click on the menu stay in the menu |
 | `ColorPicker` | Swatch + popover / inline panel (`Solid` & multi-stop `LinearGradient` with per-stop color + opacity); presets, palette & eyedropper slot |
+| `Popover` | Anchored floating popup (`Popover::new(id).trigger(el)` or `Popover::at(id, pt)`) with caller-supplied content, customizable `Frame` (`Large` / `Medium` default / `Small`), 12 placements (`TopLeft`, `TopCenter`, `BottomLeft`, `BottomCenter`, etc.), auto-flip, viewport clamp, and optional outside-click/Escape dismiss |
+| `Submenu` | Anchored floating flyout submenu built on `Popover` (`Submenu::new(id, items).trigger(el)`), supporting selectable actions (`SubmenuAction` / `SubmenuItem`), icons, shortcuts, descriptions, sections, separators, optional header/footer slots, scrollable `max_height` list, and empty state (`empty_text`) |
 | `Divider` | Horizontal / vertical |
 | `Tooltip` | `title` + optional `description` (shortcut), placement `Right | Bottom`, default `Medium` Frame (`.frame_tier(FrameTier)` override) |
 | `Snackbar` | `Success | Warning | Error | Info`, auto-dismiss duration |
@@ -253,9 +256,9 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | Component | Notes |
 |-----------|-------|
 | `WindowTitleBar` | Custom title bar, platform window buttons. The canvas drag strip stays transparent and centers the document name as a non-interactive Small frame (same chrome as a Small button, still part of the drag region), with filled-icon Small open/save buttons beside the tool dock |
-| `ToolDock` | Left vertical island: header / scrollable tools / footer (settings) |
-| `ObjectBar` | Context-aware toolbar on a Medium floating frame shell with transparent Small groups (`ObjectBar::new(ObjectBarProps)` preset or composable `ObjectBar::empty()` with `.group()`, `.group_items()`, `.child()`, `.trailing()`, `.max_width()`); internal horizontal scroll + pinned trailing slot; stops click propagation |
-| `ContextMenu` | Items, submenus, separators, shortcuts |
+| `ToolDock` | Left vertical `Large` island (`52px` Desktop): header / scrollable tools / footer (settings) using zero-padding `Medium`-gap columns and `FrameTier::Medium`-radius buttons & brand mark; supports flyout `Submenu` items via `ToolItem::submenu(...)` (e.g. combined `Shapes` button using `circle-square` and `Line` button combining `line`/`arrow`) |
+| `ObjectBar` | Context-aware toolbar on a Medium floating frame shell with transparent Small groups (`ObjectBar::new(ObjectBarProps)` preset or composable `ObjectBar::empty()` via typed `ObjectBarItem` / `ObjectBarGroup` item builders — `.section()`, `.section_with()`, `.section_group()`, `.item()`, `.trailing_item()` with auto theme/density propagation, `.visible(bool)`, `DrivenBadge`, and toolbar-aware `ObjectBarPopover` gap — plus raw `.group()`, `.group_items()`, `.child()`, `.trailing()`, `.max_width()`); supports top-docked placement and follow-object anchoring (`.follow()` / `.follow_with(ObjectBarFollow)`, default `BottomLeft` with `Bottom*` → `Top*` auto-flip and `canvas_safe_insets` clamping); internal horizontal scroll + pinned trailing slot; stops click propagation |
+| `ContextMenu` | `180px` floating menu (`Medium` Frame default, `.frame_tier(FrameTier)` override) with items, flyout submenus, separators, shortcuts |
 | `SelectionMarquee` | 1px border regardless of zoom; fill + border from handle tokens (supports `.origin()` / `::from_bounds()`) |
 | `SelectionOverlay` | Borderless canvas `PathBuilder` outline (`handle.selection_width`) + 8 scale handles (`10px`, `frame.radius_min`), `22px` rotation handle, optional 4 corner-radius handles, oriented corners (`::from_corners`) & line mode (`::line`); `CanvasHandle` supports selected (`handle_color` fill + `1px` `handle_border`), unselected (`handle_border` fill + `1px` `handle_color`, e.g. `[]` path anchors), and active (`2px` border) states |
 | `ThemeEditor` | Built-in vs User `ThemeCatalog` manager with swatch previews, duplicate/rename/delete/load/save, live colors/opacity/blur/shadow & Global Frame System editing |
@@ -275,6 +278,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 - Shapes / paths / anything rotatable render through vector paths (Lyon), not box styling, so rotation and ellipses are exact.
 - Object content and selection chrome are separate layers: content renderer never draws handles.
 - Selection stroke widths are screen-space (do not scale with zoom).
+- **Universal Object Creation & Resize Controls:** All box/container objects (Shapes, Text, and future blocks) use click-and-drag box-draw creation with a dashed preview (`Shift` for square, `Escape` to cancel, plain click for centered default size). Handle resizing pins the opposite edge/corner, keeps corner aspect ratio unless `Shift` is held, resizes only the outer frame by default, and proportionally scales content metrics and border/corner styles only while `Ctrl` is held.
 
 ### 9.4 Icons
 - **Source:** [Tabler Icons](https://github.com/tabler/tabler-icons) **only** (MIT) — no other icon sets, no hand-drawn UI icons. Need an icon Tabler lacks → pick the closest Tabler icon or raise it as a design decision.
@@ -307,6 +311,7 @@ Legacy has no defined motion tokens. Proposal: `motion.fast 120ms` (hover, press
 5. No inline one-off UI in app entry points or top-level views.
 6. Every surface declares a frame tier (§3); radius, padding, and gap are never passed as numbers.
 7. Icon-only buttons (buttons without text) default their inner icon to `.fill_height()` (`IconSize::FillHeight`) inside token padding (`control.inset_icon` / `control.inset_icon_medium` / `control.inset_icon_compact`) so icons remain proportional across `Large` / `Medium` / `Small` buttons (§9.4).
+8. Contextual `ObjectBar`s follow the **minimal & compact** rule: no redundant object-type pill badges, numeric controls use a leading Tabler icon + `.integer()` + `.tooltip(...)` with auto-sized 3-digit compact width (no inline `.label(...)` or manual wide `.width(...)`), and secondary style parameters (such as dash length/gap) live in `ObjectBarItem::popover_for(...)`.
 
 ## 13. Open Questions
 

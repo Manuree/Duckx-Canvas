@@ -45,6 +45,62 @@ impl Viewport {
         self.screen_size = sanitize_screen(screen_size);
     }
 
+    /// Sets the world point at the center of the screen, ignoring non-finite components.
+    pub fn set_pan(&mut self, pan: Vec2) {
+        self.pan = Vec2::new(finite_or(pan.x, self.pan.x), finite_or(pan.y, self.pan.y));
+    }
+
+    /// Sets camera zoom directly, ignoring non-finite values and clamping to supported bounds.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = clamp_zoom(zoom);
+    }
+
+    /// Zooms and pans so `bounds` fills `fill_ratio` of the screen and stays centered.
+    ///
+    /// Returns false when the bounds or the screen have no usable area.
+    pub fn fit_bounds(&mut self, bounds: Aabb, fill_ratio: f32) -> bool {
+        let width = bounds.width();
+        let height = bounds.height();
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        let fill = if fill_ratio.is_finite() {
+            fill_ratio.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let avail_w = self.screen_size.x * fill;
+        let avail_h = self.screen_size.y * fill;
+        if avail_w <= 0.0 || avail_h <= 0.0 {
+            return false;
+        }
+        self.set_zoom((avail_w / width.max(1.0)).min(avail_h / height.max(1.0)));
+        self.set_pan(Vec2::new(
+            (bounds.min.x + bounds.max.x) * 0.5,
+            (bounds.min.y + bounds.max.y) * 0.5,
+        ));
+        true
+    }
+
+    /// Restores a camera from legacy v4 coordinates (`screen = world * zoom + legacy_screen_pan`).
+    pub fn set_from_legacy(&mut self, legacy_screen_pan: Vec2, zoom: f32) {
+        let clamped_zoom = clamp_zoom(zoom);
+        self.zoom = clamped_zoom;
+        if !legacy_screen_pan.x.is_finite() || !legacy_screen_pan.y.is_finite() {
+            return;
+        }
+        let center = if self.screen_size.x > 2.0 && self.screen_size.y > 2.0 {
+            self.center()
+        } else {
+            Vec2::new(600.0, 400.0)
+        };
+        let world_center = Vec2::new(
+            (center.x - legacy_screen_pan.x) / clamped_zoom,
+            (center.y - legacy_screen_pan.y) / clamped_zoom,
+        );
+        self.set_pan(world_center);
+    }
+
     /// Moves the camera by a screen-pixel drag.
     ///
     /// A positive `screen_delta` keeps content under the pointer: the world
@@ -172,5 +228,45 @@ mod tests {
         assert_eq!(view.zoom(), MIN_ZOOM);
         view.zoom_at(Vec2::ZERO, 10_000.0);
         assert_eq!(view.zoom(), MAX_ZOOM);
+    }
+
+    #[test]
+    fn fit_bounds_fills_ratio_and_centers() {
+        let mut view = Viewport::new(Vec2::new(1000.0, 1000.0));
+        view.set_zoom(2.0);
+        let bounds = Aabb {
+            min: Vec2::new(100.0, 200.0),
+            max: Vec2::new(200.0, 300.0),
+        };
+        assert!(view.fit_bounds(bounds, 0.8));
+        assert!((view.zoom() - 8.0).abs() < 0.01);
+        near(view.pan(), Vec2::new(150.0, 250.0));
+        near(view.world_to_screen(view.pan()), view.center());
+    }
+
+    #[test]
+    fn set_pan_centers_world_point_and_ignores_non_finite() {
+        let mut view = Viewport::new(Vec2::new(800.0, 600.0));
+        view.set_pan(Vec2::new(120.0, -45.0));
+        near(view.world_to_screen(Vec2::new(120.0, -45.0)), view.center());
+
+        view.set_pan(Vec2::new(f32::NAN, 90.0));
+        assert_eq!(view.pan(), Vec2::new(120.0, 90.0));
+    }
+
+    #[test]
+    fn set_from_legacy_matches_legacy_screen_projection() {
+        let mut view = Viewport::new(Vec2::new(1200.0, 800.0));
+        let legacy_pan = Vec2::new(-12.5, 48.0);
+        let legacy_zoom = 0.85;
+        view.set_from_legacy(legacy_pan, legacy_zoom);
+        assert_eq!(view.zoom(), legacy_zoom);
+
+        let world = Vec2::new(340.0, -120.0);
+        let expected_screen = Vec2::new(
+            world.x * legacy_zoom + legacy_pan.x,
+            world.y * legacy_zoom + legacy_pan.y,
+        );
+        near(view.world_to_screen(world), expected_screen);
     }
 }

@@ -5,7 +5,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, ElementId, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, px, svg,
+    App, ElementId, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, div, px, svg,
 };
 use gpui_duckx_theme::{Color, Density, Theme};
 
@@ -157,13 +157,28 @@ impl RenderOnce for Icon {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let color = self.color.unwrap_or(theme.text.secondary);
         let path = Self::asset_path(self.name.as_ref(), self.variant);
-        let base = svg().path(path).text_color(to_hsla(color));
+
+        // GPUI logs `gpui::elements::svg: can't render at a zero size` when either
+        // axis of the painted SVG is 0. A fixed size already known to be empty never
+        // mounts the SVG. Fill modes keep a 1px floor so a crushed parent still paints.
+        let fixed_size = match self.sizing {
+            IconSize::Auto => Some(px(theme.control_sizes(density).icon)),
+            IconSize::Fixed(size) => Some(size),
+            IconSize::Fill | IconSize::FillHeight | IconSize::FillWidth => None,
+        };
+        if let Some(size) = fixed_size
+            && size.as_f32() <= 0.0
+        {
+            return div().into_any_element();
+        }
+
+        let base = svg().path(path).flex_shrink_0().text_color(to_hsla(color));
         let mut base = match self.sizing {
-            IconSize::Auto => base.size(px(density.sizes().icon)),
+            IconSize::Auto => base.size(fixed_size.unwrap_or(px(0.0))),
             IconSize::Fixed(size) => base.size(size),
-            IconSize::Fill => base.size_full(),
-            IconSize::FillHeight => base.h_full().aspect_square(),
-            IconSize::FillWidth => base.w_full().aspect_square(),
+            IconSize::Fill => base.size_full().min_w(px(1.0)).min_h(px(1.0)),
+            IconSize::FillHeight => base.h_full().min_h(px(1.0)).min_w(px(1.0)).aspect_square(),
+            IconSize::FillWidth => base.w_full().min_w(px(1.0)).min_h(px(1.0)).aspect_square(),
         };
         if let Some((group, hover_c)) = self.group_hover {
             base = base.group_hover(group, move |s| s.text_color(to_hsla(hover_c)));

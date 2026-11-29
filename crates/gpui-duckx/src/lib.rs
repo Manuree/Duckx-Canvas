@@ -33,43 +33,66 @@ pub use gpui_duckx_theme::{
     MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, NodeTokens, ShadowSpec, SocketColors, SocketStackTokens,
     TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeSource, ThemeSwatches,
     TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, VectorAxisColors, accent_palette,
-    builtin_presets, load_theme_file, parse_theme, preset_gradients, save_theme_file,
-    slugify_theme_name, to_json_string, token_info,
+    builtin_presets, builtin_themes_dir, load_theme_file, parse_theme, preset_gradients,
+    save_theme_file, slugify_theme_name, to_json_string, token_info,
 };
 
 // Shared GPUI primitives (`gpui-duckx-primitives`)
+pub use gpui_duckx_primitives::begin_activatable_frame;
 pub use gpui_duckx_primitives::{
     Axis, Badge, Button, ButtonLayout, ButtonSize, ButtonVariant, Checkbox, ColorPicker, Column,
-    Divider, DividerOrientation, Dropdown, DropdownItem, DropdownOption, FilesystemAssets,
-    FillPreview, Frame, Icon, IconSize, IconVariant, InteractionState, Island, Modal, ModalDrag,
+    Combobox, ComboboxCancelCallback, ComboboxOpenCallback, ComboboxSelectCallback, Divider,
+    DividerOrientation, Dropdown, DropdownItem, DropdownOption, FilesystemAssets, FillPreview,
+    Frame, Icon, IconSize, IconVariant, InteractionState, Island, MONO_FONT_DIR, Modal, ModalDrag,
     ModalDragKind, ModalGeometry, NumberInput, PALETTE_NEUTRALS, PALETTE_PASTELS, PALETTE_VIVID,
-    ProgressBar, Row, SegmentedControl, SegmentedOption, SegmentedOrientation, Slider, Snackbar,
-    SnackbarKind, SurfaceKind, SwatchGrid, Switch, Text, TextInput, TextTone, ToggleButton,
-    Tooltip, TooltipPlacement, TooltipView, UI_FONT_DIR, UiTheme, VectorInput, VectorOrientation,
-    elevation_shadows, load_ui_fonts, paint_color_fill, paint_linear_gradient, resolve_theme,
-    set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
+    Popover, PopoverPlacement, ProgressBar, Row, SegmentedControl, SegmentedOption,
+    SegmentedOrientation, Slider, Snackbar, SnackbarKind, Submenu, SubmenuAction,
+    SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
+    Text, TextInput, TextTone, ToggleButton, Tooltip, TooltipPlacement, TooltipView, UI_FONT_DIR,
+    UiTheme, VectorInput, VectorOrientation, compute_popover_origin, elevation_shadows,
+    load_ui_fonts, paint_color_fill, paint_linear_gradient, resolve_theme, set_ui_theme,
+    shadow_from_spec, to_hsla, to_rgba, ui_theme,
 };
 
 // Desktop Canvas & Floating Island chrome (`gpui-duckx-desktop`)
 #[cfg(feature = "desktop")]
 pub use gpui_duckx_desktop::{
-    AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, CanvasGesture, CanvasGrid,
-    CanvasHandle, CanvasLabel, CanvasOutline, CanvasOutlinePoint, CanvasPointer, CanvasSelection,
-    CanvasShape, CanvasStage, CanvasTextAlign, CanvasWorkspace, ContextMenu, ContextMenuItem,
-    DrivenBadge, FindModal, GestureKeys, HandleShape, NodeBool, NodeBoolStyle, NodeButton,
-    NodeCard, NodeColor, NodeCustom, NodeDisplay, NodeDivider, NodeDropdown, NodeField,
-    NodeFieldLayout, NodeFileFilter, NodeFilePath, NodeFloat, NodeFloatPresentation, NodeFlowState,
-    NodeInt, NodeItem, NodeMatrix, NodePreview, NodeProgress, NodeRange, NodeRow, NodeSection,
-    NodeSegmented, NodeSocketOverlay, NodeStatus, NodeStatusKind, NodeString, NodeVector,
-    ObjectBar, ObjectBarProps, PointerButton, ScaleHandle, SelectionHandle, SelectionMarquee,
-    SelectionOverlay, SettingsModal, SettingsModalProps, SettingsTab, SocketDefUi,
-    SocketDirectionUi, SocketPicker, SocketStack, SocketTypeUi, ThemeEditor, ThemeEditorEvent,
-    ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeListItem, ToolDock, ToolGroup,
-    ToolItem, WindowTitleBar, WirePreview, clamp_range_max, clamp_range_min, hit_test_shapes,
-    socket_stack_bounds, socket_stack_bounds_with_width, socket_stack_size,
-    socket_stack_size_with_width, socket_wire_anchor, socket_wire_anchor_by_key,
-    socket_wire_anchor_by_key_with_width, socket_wire_anchor_with_width, wire_bezier_controls,
-    wire_bezier_point, wire_hit_test, wire_intersects_segment,
+    AsciiArtboardLayout, AsciiHitZone, AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
+    BookmarkEntry, COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
+    COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
+    CanvasComicPanelImage, CanvasCopyFiles, CanvasCopyFilesPreviewEntry, CanvasCopyFilesStatus,
+    CanvasCopyFilesSummaryStatus, CanvasDocument, CanvasDocumentKind, CanvasGesture, CanvasGrid,
+    CanvasHandle, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasLineEndpoint, CanvasOutline,
+    CanvasOutlinePoint, CanvasPointer, CanvasScheduledBar, CanvasScheduledContextGroup,
+    CanvasScheduledTask, CanvasScheduledTasks, CanvasScheduledTickLabel, CanvasSelection,
+    CanvasShape, CanvasStage, CanvasStroke, CanvasTextAlign, CanvasTextSpan, CanvasTodoList,
+    CanvasTodoTask, CanvasWorkspace, ContextMenu, ContextMenuItem, CopyFilesHitZone,
+    CopyFilesLayout, CopyFilesRowLayout, DocumentHeaderAction, DocumentHeaderLayout, DrivenBadge,
+    FindModal, GestureKeys, HandleShape, NODE_COLLAPSED_ZOOM_THRESHOLD, NewDocumentModal, NodeBool,
+    NodeBoolStyle, NodeButton, NodeCard, NodeColor, NodeConnectFlow, NodeCustom, NodeDisplay,
+    NodeDivider, NodeDropdown, NodeField, NodeFieldLayout, NodeFileFilter, NodeFilePath, NodeFloat,
+    NodeFloatPresentation, NodeFlowState, NodeFlowTargetAction, NodeFrameResize, NodeInt, NodeItem,
+    NodeMatrix, NodePreview, NodeProgress, NodeRange, NodeRow, NodeSection, NodeSegmented,
+    NodeSocketOverlay, NodeStatus, NodeStatusKind, NodeString, NodeVector, NodeWireCut, ObjectBar,
+    ObjectBarBadge, ObjectBarButton, ObjectBarColor, ObjectBarCustom, ObjectBarDropdown,
+    ObjectBarFollow, ObjectBarFollowLayout, ObjectBarGroup, ObjectBarItem, ObjectBarNumber,
+    ObjectBarPlacement, ObjectBarPopover, ObjectBarProps, ObjectBarSlider, ObjectBarText,
+    OpenDocumentModal, PointerButton, ProcessItem, ProcessManager, ProcessStatus,
+    RecentDocumentEntry, SCHEDULED_COLLAPSED_ZOOM_THRESHOLD, ScaleHandle, ScheduledBarLayout,
+    ScheduledTaskRowLayout, ScheduledTasksHitZone, ScheduledTasksLayout, SelectionHandle,
+    SelectionMarquee, SelectionOverlay, SettingsModal, SettingsModalProps, SettingsTab,
+    SocketDefUi, SocketDirectionUi, SocketPicker, SocketStack, SocketTypeUi,
+    TODO_COLLAPSED_ZOOM_THRESHOLD, TODO_DETAIL_PLACEHOLDER, ThemeEditor, ThemeEditorEvent,
+    ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeListItem, TodoHitZone,
+    TodoListLayout, TodoTaskRowLayout, ToolDock, ToolGroup, ToolItem, WIRE_CUT_MIN_SLASH_PX,
+    WIRE_HIT_TOLERANCE_PX, WindowTitleBar, WireCutOverlay, WirePreview, canvas_safe_insets,
+    clamp_range_max, clamp_range_min, compute_object_bar_follow_layout, copy_files_list_window,
+    highlight_code_line, hit_test_shapes, parse_inline_markdown_runs, socket_picker_at_cursor,
+    socket_picker_height, socket_picker_position, socket_stack_bounds,
+    socket_stack_bounds_with_width, socket_stack_size, socket_stack_size_with_width,
+    socket_wire_anchor, socket_wire_anchor_by_key, socket_wire_anchor_by_key_with_width,
+    socket_wire_anchor_with_width, wire_bezier_controls, wire_bezier_point, wire_hit_test,
+    wire_intersects_segment,
 };
 
 /// Initializes `gpui-duckx` with the default theme (`Duckx Light`) and [`Density::Desktop`].
@@ -91,39 +114,60 @@ pub fn init_with(cx: &mut gpui::App, theme: Theme, density: Density) {
 pub mod prelude {
     pub use crate::{
         AppConfig, Appearance, Axis, Badge, Button, ButtonLayout, ButtonSize, ButtonVariant,
-        Checkbox, Color, ColorFill, ColorPicker, Column, ControlSizes, Density, Divider,
+        Checkbox, Color, ColorFill, ColorPicker, Column, Combobox, ControlSizes, Density, Divider,
         DividerOrientation, Dropdown, DropdownItem, DropdownOption, Elevation, FilesystemAssets,
         FillPreview, Frame, FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, GradientStop, Icon,
         IconSize, IconVariant, InteractionState, Island, LinearGradient, MAX_GRADIENT_STOPS,
-        MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, Modal, ModalDrag, ModalDragKind, ModalGeometry,
-        NodeTokens, NumberInput, ProgressBar, Row, SegmentedControl, SegmentedOption,
-        SegmentedOrientation, Slider, Snackbar, SnackbarKind, SocketColors, SocketStackTokens,
-        SurfaceKind, SwatchGrid, Switch, Text, TextInput, TextSize, TextTone, Theme, ThemeCatalog,
-        ThemeEntry, ThemeSource, ThemeSwatches, ToggleButton, Tooltip, TooltipPlacement,
-        TooltipView, UI_FONT_FAMILY, UiTheme, VectorAxisColors, VectorInput, VectorOrientation,
-        builtin_presets, chrome_layout, elevation_shadows, load_ui_fonts, paint_color_fill,
+        MIN_GRADIENT_STOPS, MONO_FONT_DIR, MONO_FONT_FAMILY, Modal, ModalDrag, ModalDragKind,
+        ModalGeometry, NodeTokens, NumberInput, Popover, PopoverPlacement, ProgressBar, Row,
+        SegmentedControl, SegmentedOption, SegmentedOrientation, Slider, Snackbar, SnackbarKind,
+        SocketColors, SocketStackTokens, Submenu, SubmenuAction, SubmenuCloseCallback, SubmenuItem,
+        SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch, Text, TextInput, TextSize,
+        TextTone, Theme, ThemeCatalog, ThemeEntry, ThemeSource, ThemeSwatches, ToggleButton,
+        Tooltip, TooltipPlacement, TooltipView, UI_FONT_FAMILY, UiTheme, VectorAxisColors,
+        VectorInput, VectorOrientation, builtin_presets, builtin_themes_dir, chrome_layout,
+        compute_popover_origin, elevation_shadows, load_ui_fonts, paint_color_fill,
         paint_linear_gradient, preset_gradients, resolve_theme, set_ui_theme, shadow_from_spec,
         to_hsla, to_rgba, ui_theme,
     };
 
     #[cfg(feature = "desktop")]
     pub use crate::{
-        AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, CanvasGesture, CanvasGrid,
-        CanvasHandle, CanvasLabel, CanvasOutline, CanvasOutlinePoint, CanvasPointer,
-        CanvasSelection, CanvasShape, CanvasStage, CanvasTextAlign, CanvasWorkspace, ContextMenu,
-        ContextMenuItem, DrivenBadge, FindModal, GestureKeys, HandleShape, NodeBool, NodeBoolStyle,
-        NodeButton, NodeCard, NodeColor, NodeCustom, NodeDisplay, NodeDivider, NodeDropdown,
-        NodeField, NodeFieldLayout, NodeFileFilter, NodeFilePath, NodeFloat, NodeFloatPresentation,
-        NodeFlowState, NodeInt, NodeItem, NodeMatrix, NodePreview, NodeProgress, NodeRange,
-        NodeRow, NodeSection, NodeSegmented, NodeSocketOverlay, NodeStatus, NodeStatusKind,
-        NodeString, NodeVector, ObjectBar, ObjectBarProps, PointerButton, ScaleHandle,
+        AsciiArtboardLayout, AsciiHitZone, AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
+        BookmarkEntry, COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
+        COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
+        CanvasComicPanelImage, CanvasCopyFiles, CanvasCopyFilesPreviewEntry, CanvasCopyFilesStatus,
+        CanvasCopyFilesSummaryStatus, CanvasDocument, CanvasDocumentKind, CanvasGesture,
+        CanvasGrid, CanvasHandle, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasLineEndpoint,
+        CanvasOutline, CanvasOutlinePoint, CanvasPointer, CanvasScheduledBar,
+        CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
+        CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStage, CanvasStroke,
+        CanvasTextAlign, CanvasTextSpan, CanvasTodoList, CanvasTodoTask, CanvasWorkspace,
+        ContextMenu, ContextMenuItem, CopyFilesHitZone, CopyFilesLayout, CopyFilesRowLayout,
+        DocumentHeaderAction, DocumentHeaderLayout, DrivenBadge, FindModal, GestureKeys,
+        HandleShape, NODE_COLLAPSED_ZOOM_THRESHOLD, NewDocumentModal, NodeBool, NodeBoolStyle,
+        NodeButton, NodeCard, NodeColor, NodeConnectFlow, NodeCustom, NodeDisplay, NodeDivider,
+        NodeDropdown, NodeField, NodeFieldLayout, NodeFileFilter, NodeFilePath, NodeFloat,
+        NodeFloatPresentation, NodeFlowState, NodeFlowTargetAction, NodeFrameResize, NodeInt,
+        NodeItem, NodeMatrix, NodePreview, NodeProgress, NodeRange, NodeRow, NodeSection,
+        NodeSegmented, NodeSocketOverlay, NodeStatus, NodeStatusKind, NodeString, NodeVector,
+        NodeWireCut, ObjectBar, ObjectBarBadge, ObjectBarButton, ObjectBarColor, ObjectBarCustom,
+        ObjectBarDropdown, ObjectBarFollow, ObjectBarFollowLayout, ObjectBarGroup, ObjectBarItem,
+        ObjectBarNumber, ObjectBarPlacement, ObjectBarPopover, ObjectBarProps, ObjectBarSlider,
+        ObjectBarText, OpenDocumentModal, PointerButton, ProcessItem, ProcessManager,
+        ProcessStatus, RecentDocumentEntry, SCHEDULED_COLLAPSED_ZOOM_THRESHOLD, ScaleHandle,
+        ScheduledBarLayout, ScheduledTaskRowLayout, ScheduledTasksHitZone, ScheduledTasksLayout,
         SelectionHandle, SelectionMarquee, SelectionOverlay, SettingsModal, SettingsModalProps,
         SettingsTab, SocketDefUi, SocketDirectionUi, SocketPicker, SocketStack, SocketTypeUi,
-        ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus,
-        ThemeListItem, ToolDock, ToolGroup, ToolItem, WindowTitleBar, WirePreview, clamp_range_max,
-        clamp_range_min, hit_test_shapes, socket_stack_bounds, socket_stack_bounds_with_width,
-        socket_stack_size, socket_stack_size_with_width, socket_wire_anchor,
-        socket_wire_anchor_by_key, socket_wire_anchor_by_key_with_width,
+        TODO_COLLAPSED_ZOOM_THRESHOLD, TODO_DETAIL_PLACEHOLDER, ThemeEditor, ThemeEditorEvent,
+        ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeListItem, TodoHitZone,
+        TodoListLayout, TodoTaskRowLayout, ToolDock, ToolGroup, ToolItem, WIRE_CUT_MIN_SLASH_PX,
+        WIRE_HIT_TOLERANCE_PX, WindowTitleBar, WireCutOverlay, WirePreview, canvas_safe_insets,
+        clamp_range_max, clamp_range_min, compute_object_bar_follow_layout, copy_files_list_window,
+        highlight_code_line, hit_test_shapes, parse_inline_markdown_runs, socket_picker_at_cursor,
+        socket_picker_height, socket_picker_position, socket_stack_bounds,
+        socket_stack_bounds_with_width, socket_stack_size, socket_stack_size_with_width,
+        socket_wire_anchor, socket_wire_anchor_by_key, socket_wire_anchor_by_key_with_width,
         socket_wire_anchor_with_width, wire_bezier_controls, wire_bezier_point, wire_hit_test,
         wire_intersects_segment,
     };
@@ -213,16 +257,100 @@ mod tests {
             .searchable(true)
             .clearable(true)
             .compact();
+        let _combo = prelude::Combobox::new(
+            "combo",
+            vec![prelude::DropdownOption::new("invert", "Invert")],
+            None,
+        )
+        .placeholder("Search…")
+        .expanded(true)
+        .autofocus(true);
+    }
+
+    #[test]
+    fn prelude_exposes_popover_types() {
+        let _pop = prelude::Popover::new("pop-test")
+            .placement(prelude::PopoverPlacement::TopCenter)
+            .frame(prelude::Frame::medium().row())
+            .open(false);
+        assert_eq!(
+            prelude::PopoverPlacement::TopCenter.opposite(),
+            prelude::PopoverPlacement::BottomCenter
+        );
+    }
+
+    #[test]
+    fn prelude_exposes_submenu_types() {
+        let items = vec![
+            prelude::SubmenuItem::section("Shapes"),
+            prelude::SubmenuItem::action("rect", "Rectangle")
+                .icon("square")
+                .shortcut("R"),
+            prelude::SubmenuItem::separator(),
+            prelude::SubmenuItem::from(
+                prelude::SubmenuAction::new("ellipse", "Ellipse").icon("circle"),
+            ),
+        ];
+        let _sub = prelude::Submenu::new("sub-test", items)
+            .empty_text("No items")
+            .open(false);
+        assert_eq!(prelude::chrome_layout::SUBMENU_WIDTH, 220.0);
+        assert_eq!(prelude::chrome_layout::SUBMENU_MAX_HEIGHT, 320.0);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn prelude_exposes_tool_item_submenu() {
+        let item = prelude::ToolItem::new("shapes", "Shapes", "circle-square").submenu(vec![
+            prelude::SubmenuItem::action("rect", "Rectangle")
+                .icon("square")
+                .shortcut("R"),
+        ]);
+        assert!(item.has_submenu());
+        assert_eq!(item.resolved_icon("rect").as_ref(), "square");
+        assert_eq!(item.resolved_icon("select").as_ref(), "circle-square");
     }
 
     #[cfg(feature = "desktop")]
     #[test]
     fn prelude_exposes_canvas_handles_and_composable_object_bar() {
+        use gpui::{Bounds, point, px, size};
         let _sq = prelude::CanvasHandle::square();
         let _ci = prelude::CanvasHandle::circle();
         let _an = prelude::CanvasHandle::anchor(true).shape(prelude::HandleShape::Square);
         let _sel = prelude::SelectionHandle::Scale(prelude::ScaleHandle::NorthWest);
-        let _bar = prelude::ObjectBar::empty();
+        let anchor = Bounds::new(point(px(100.0), px(100.0)), size(px(120.0), px(80.0)));
+        let follow = prelude::ObjectBarFollow::new(anchor)
+            .placement(prelude::ObjectBarPlacement::BottomLeft);
+        let _bar = prelude::ObjectBar::empty()
+            .follow_with(follow)
+            .section([prelude::ObjectBarItem::badge("Path").filled(true)])
+            .section_with(|g| {
+                g.item(prelude::ObjectBarItem::icon_button("ok", "check"))
+                    .item(prelude::ObjectBarItem::popover("pop", "anchor"))
+            })
+            .section_group(prelude::ObjectBarGroup::new().item(prelude::ObjectBarItem::text("px")));
+        let insets = prelude::canvas_safe_insets(
+            &prelude::Theme::duckx_light(),
+            prelude::Density::Desktop,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(insets.top, px(38.0));
+        let layout = prelude::compute_object_bar_follow_layout(
+            anchor,
+            size(px(200.0), px(32.0)),
+            Bounds::new(point(px(62.0), px(38.0)), size(px(800.0), px(600.0))),
+            prelude::ObjectBarPlacement::BottomLeft,
+            px(14.0),
+            px(32.0),
+            point(px(0.0), px(0.0)),
+            true,
+            true,
+        );
+        assert_eq!(layout.placement, prelude::ObjectBarPlacement::BottomLeft);
     }
 
     #[cfg(feature = "desktop")]
@@ -293,5 +421,28 @@ mod tests {
                 "Ready",
             ))
             .child(prelude::NodeField::divider());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn prelude_exposes_new_document_modal_and_recent_entry() {
+        let entry = prelude::RecentDocumentEntry::new(
+            "C:/tmp/board.duckx",
+            "board.duckx",
+            "C:/tmp/board.duckx",
+        )
+        .missing(true)
+        .badge("Recovery");
+        assert!(entry.missing);
+        assert_eq!(entry.badge.as_deref(), Some("Recovery"));
+        let _modal = prelude::NewDocumentModal::new()
+            .recent([entry.clone()])
+            .backdrop(false);
+        let _open_modal = prelude::OpenDocumentModal::new()
+            .recent([entry.clone()])
+            .backdrop(false);
+        let _ws = prelude::CanvasWorkspace::new("Board").recent_files([entry]);
+        assert!(!prelude::AppConfig::default().topbar_recent_enabled);
+        assert_eq!(prelude::chrome_layout::TOPBAR_RECENT_FILE_COUNT, 6);
     }
 }

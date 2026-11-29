@@ -33,6 +33,7 @@ actions!(
         Up,
         Down,
         Newline,
+        Tab,
         Paste,
         Copy,
         Cut,
@@ -53,6 +54,7 @@ pub fn bind_text_keys(cx: &mut App) {
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Newline, context),
+        KeyBinding::new("tab", Tab, context),
         KeyBinding::new("ctrl-a", SelectAll, context),
         KeyBinding::new("cmd-a", SelectAll, context),
         KeyBinding::new("ctrl-c", Copy, context),
@@ -77,10 +79,14 @@ pub struct TextSession {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
-    on_change: Rc<dyn Fn(&str, &mut App)>,
+    on_change: Rc<dyn Fn(Range<usize>, &str, &mut Window, &mut App)>,
     on_finish: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_cancel: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     pub frame: Bounds<Pixels>,
     pub appearance: TextPaint,
+    pub single_line: bool,
+    pub tab_inserts_spaces: bool,
+    scroll_y: Pixels,
     laid: Vec<LaidLine>,
     last_bounds: Option<Bounds<Pixels>>,
 }
@@ -90,7 +96,7 @@ impl TextSession {
         cx: &mut Context<Self>,
         content: String,
         select_all: bool,
-        on_change: impl Fn(&str, &mut App) + 'static,
+        on_change: impl Fn(Range<usize>, &str, &mut Window, &mut App) + 'static,
         on_finish: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         let len = content.len();
@@ -103,15 +109,42 @@ impl TextSession {
             is_selecting: false,
             on_change: Rc::new(on_change),
             on_finish: Rc::new(on_finish),
+            on_cancel: None,
             frame: Bounds::default(),
             appearance: TextPaint::default(),
+            single_line: false,
+            tab_inserts_spaces: false,
+            scroll_y: px(0.0),
             laid: Vec::new(),
             last_bounds: None,
         }
     }
 
-    fn emit(&self, cx: &mut App) {
-        (self.on_change)(self.content.as_ref(), cx);
+    pub fn set_on_cancel(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_cancel = Some(Rc::new(cb));
+    }
+
+    pub fn set_content(&mut self, content: String, selected: Range<usize>, cx: &mut Context<Self>) {
+        let len = content.len();
+        let start = floor_char_boundary(&content, selected.start.min(len));
+        let end = ceil_char_boundary(&content, selected.end.min(len)).max(start);
+        self.content = content.into();
+        self.selected_range = start..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    pub fn content(&self) -> &str {
+        self.content.as_ref()
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
+    fn emit(&self, range: Range<usize>, replacement: &str, window: &mut Window, cx: &mut App) {
+        (self.on_change)(range, replacement, window, cx);
     }
 
     fn cursor_offset(&self) -> usize {
@@ -262,7 +295,17 @@ impl TextSession {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_text_in_range(None, "\n", window, cx);
+        if self.single_line {
+            (self.on_finish)(window, cx);
+        } else {
+            self.replace_text_in_range(None, "\n", window, cx);
+        }
+    }
+
+    fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_inserts_spaces {
+            self.replace_text_in_range(None, "    ", window, cx);
+        }
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,8 +331,14 @@ impl TextSession {
         }
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
+        self.focus_handle.focus(window, cx);
         self.is_selecting = true;
         let index = self.index_for_window(event.position);
         if event.modifiers.shift {
@@ -315,13 +364,15 @@ impl TextSession {
         let chord = mods.control || mods.platform;
         if key == "escape" && !chord && !mods.alt {
             cx.stop_propagation();
-            (self.on_finish)(window, cx);
-            return;
+            if let Some(on_cancel) = &self.on_cancel {
+                on_cancel(window, cx);
+            } else {
+                (self.on_finish)(window, cx);
+            }
         }
-        if chord && matches!(key, "z" | "y" | "s" | "o" | "0") {
-            return;
-        }
-        cx.stop_propagation();
+        // Let other key-down events finish propagating without `stop_propagation()`:
+        // `gpui_windows` only runs `TranslateMessage` (which produces `WM_CHAR` and IME
+        // composition events for `EntityInputHandler`) when key-down is not consumed.
     }
 
     fn index_for_window(&self, position: Point<Pixels>) -> usize {
@@ -334,24 +385,54 @@ impl TextSession {
         ))
     }
 
+    fn wrap_width(&self) -> Pixels {
+        let bounds = self.last_bounds.unwrap_or(self.frame);
+        wrap_width_for_bounds(bounds, self.appearance.padding_x)
+    }
+
     fn index_for_local(&self, local: Point<Pixels>) -> usize {
         if self.laid.is_empty() {
             return 0;
         }
+        let local_y = local.y + self.scroll_y;
+        if local_y < px(0.0) {
+            return 0;
+        }
+        let last = self.laid.last().unwrap();
+        let last_bottom =
+            last.y + self.appearance.line_height * (last.line.wrap_boundaries().len() as f32 + 1.0);
+        if local_y >= last_bottom {
+            return self.content.len();
+        }
         let mut chosen = self.laid.len() - 1;
         for (index, row) in self.laid.iter().enumerate() {
-            let rows = row.line.wrap_boundaries.len() as f32 + 1.0;
-            if local.y < row.y + self.appearance.line_height * rows {
+            let rows = row.line.wrap_boundaries().len() as f32 + 1.0;
+            if local_y < row.y + self.appearance.line_height * rows {
                 chosen = index;
                 break;
             }
         }
         let row = &self.laid[chosen];
-        let inside = point(local.x - self.appearance.padding_x, local.y - row.y);
-        let index = row
-            .line
-            .closest_index_for_position(inside, self.appearance.line_height)
-            .unwrap_or(0);
+        let visual_lines = row.line.wrap_boundaries().len() + 1;
+        let inside_y = clamp_local_row_y(local_y, row.y, visual_lines, self.appearance.line_height);
+        let visual_ix = if self.appearance.line_height > px(0.0) {
+            ((inside_y / self.appearance.line_height).floor() as usize)
+                .min(row.line.wrap_boundaries().len())
+        } else {
+            0
+        };
+        let wrap_width = self.wrap_width();
+        let (_, _, start_x, end_x) = visual_line_span(&row.line, visual_ix);
+        let offset_x = align_offset_x(
+            self.appearance.align,
+            wrap_width,
+            (end_x - start_x).max(px(0.0)),
+        );
+        let inside = point(local.x - self.appearance.padding_x - offset_x, inside_y);
+        let index = resolve_position_result(
+            row.line
+                .closest_index_for_position(inside, self.appearance.line_height),
+        );
         (row.byte_start + index).min(self.content.len())
     }
 
@@ -364,7 +445,22 @@ impl TextSession {
         let local = row
             .line
             .position_for_index(offset - row.byte_start, self.appearance.line_height)?;
-        Some(point(self.appearance.padding_x + local.x, row.y + local.y))
+        let visual_ix = if self.appearance.line_height > px(0.0) {
+            ((local.y / self.appearance.line_height).round() as usize)
+                .min(row.line.wrap_boundaries().len())
+        } else {
+            0
+        };
+        let (_, _, start_x, end_x) = visual_line_span(&row.line, visual_ix);
+        let offset_x = align_offset_x(
+            self.appearance.align,
+            self.wrap_width(),
+            (end_x - start_x).max(px(0.0)),
+        );
+        Some(point(
+            self.appearance.padding_x + offset_x + local.x,
+            row.y + local.y,
+        ))
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -447,7 +543,7 @@ impl EntityInputHandler for TextSession {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = range_utf16
@@ -455,9 +551,16 @@ impl EntityInputHandler for TextSession {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.splice(range, new_text, None);
+        let cleaned;
+        let replacement = if self.single_line && new_text.contains(['\r', '\n']) {
+            cleaned = new_text.replace(['\r', '\n'], "");
+            cleaned.as_str()
+        } else {
+            new_text
+        };
+        let applied = self.splice(range, replacement, None);
         cx.notify();
-        self.emit(cx);
+        self.emit(applied, replacement, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -465,7 +568,7 @@ impl EntityInputHandler for TextSession {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = range_utf16
@@ -473,9 +576,9 @@ impl EntityInputHandler for TextSession {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.splice(range, new_text, new_selected_range_utf16);
+        let applied = self.splice(range, new_text, new_selected_range_utf16);
         cx.notify();
-        self.emit(cx);
+        self.emit(applied, new_text, window, cx);
     }
 
     fn bounds_for_range(
@@ -489,10 +592,13 @@ impl EntityInputHandler for TextSession {
         let start = self.local_point(range.start)?;
         let end = self.local_point(range.end).unwrap_or(start);
         Some(Bounds::from_corners(
-            point(bounds.origin.x + start.x, bounds.origin.y + start.y),
+            point(
+                bounds.origin.x + start.x,
+                bounds.origin.y + start.y - self.scroll_y,
+            ),
             point(
                 bounds.origin.x + end.x.max(start.x + px(1.0)),
-                bounds.origin.y + start.y + self.appearance.line_height,
+                bounds.origin.y + start.y - self.scroll_y + self.appearance.line_height,
             ),
         ))
     }
@@ -515,9 +621,9 @@ impl TextSession {
         range: Range<usize>,
         new_text: &str,
         new_selected_utf16: Option<Range<usize>>,
-    ) {
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+    ) -> Range<usize> {
+        let start = floor_char_boundary(&self.content, range.start);
+        let end = ceil_char_boundary(&self.content, range.end).max(start);
         let mut next = String::with_capacity(self.content.len() - (end - start) + new_text.len());
         next.push_str(&self.content[..start]);
         next.push_str(new_text);
@@ -536,6 +642,7 @@ impl TextSession {
             .map(|range| start + range.start..start + range.end)
             .unwrap_or(start + new_text.len()..start + new_text.len());
         self.selection_reversed = false;
+        start..end
     }
 }
 
@@ -547,6 +654,7 @@ struct SurfacePrepaint {
     lines: Vec<LaidLine>,
     caret: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
+    scroll_y: Pixels,
 }
 
 impl IntoElement for TextSurface {
@@ -626,9 +734,33 @@ impl Element for TextSurface {
             y += height;
         }
 
-        let selection = selection_quads(&lines, &selected, &appearance, bounds);
+        let scroll_y = if session.single_line {
+            px(0.0)
+        } else {
+            let total_h =
+                (y + appearance.padding_y).max(appearance.padding_y * 2.0 + appearance.line_height);
+            let max_scroll = (total_h - bounds.size.height).max(px(0.0));
+            let mut next_scroll = session.scroll_y.max(px(0.0)).min(max_scroll);
+            if max_scroll > px(0.0)
+                && let Some((_, caret_y)) = caret_local(&lines, cursor, &appearance, wrap)
+            {
+                let top_pad = appearance.padding_y;
+                let bot_pad = appearance.padding_y;
+                if caret_y < next_scroll + top_pad {
+                    next_scroll = (caret_y - top_pad).max(px(0.0));
+                } else if caret_y + appearance.line_height + bot_pad
+                    > next_scroll + bounds.size.height
+                {
+                    next_scroll = (caret_y + appearance.line_height + bot_pad - bounds.size.height)
+                        .min(max_scroll);
+                }
+            }
+            next_scroll
+        };
+
+        let selection = selection_quads(&lines, &selected, &appearance, bounds, wrap, scroll_y);
         let caret = if selected.is_empty() {
-            caret_quad(&lines, cursor, &appearance, bounds)
+            caret_quad(&lines, cursor, &appearance, bounds, wrap, scroll_y)
         } else {
             None
         };
@@ -636,6 +768,7 @@ impl Element for TextSurface {
             lines,
             caret,
             selection,
+            scroll_y,
         }
     }
 
@@ -660,8 +793,14 @@ impl Element for TextSurface {
             window.paint_quad(quad);
         }
         let x = bounds.origin.x + appearance.padding_x;
+        let view_top = bounds.origin.y;
+        let view_bottom = bounds.origin.y + bounds.size.height;
         for row in &prepaint.lines {
-            let origin = point(x, bounds.origin.y + row.y);
+            let origin = point(x, bounds.origin.y + row.y - prepaint.scroll_y);
+            let row_h = appearance.line_height * (row.line.wrap_boundaries().len() as f32 + 1.0);
+            if origin.y + row_h < view_top || origin.y > view_bottom {
+                continue;
+            }
             let row_bounds = Bounds {
                 origin,
                 size: size(
@@ -684,9 +823,11 @@ impl Element for TextSurface {
             window.paint_quad(caret);
         }
         let lines = std::mem::take(&mut prepaint.lines);
+        let scroll_y = prepaint.scroll_y;
         self.session.update(cx, |session, _| {
             session.laid = lines;
             session.last_bounds = Some(bounds);
+            session.scroll_y = scroll_y;
         });
     }
 }
@@ -717,6 +858,7 @@ impl Render for TextSession {
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::tab))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -737,32 +879,143 @@ impl Focusable for TextSession {
     }
 }
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 fn text_runs(content: &str, marked: Option<&Range<usize>>, appearance: &TextPaint) -> Vec<TextRun> {
-    let Some(marked) = marked else {
-        return vec![appearance.run(content.len())];
-    };
-    let start = marked.start.min(content.len());
-    let end = marked.end.min(content.len()).max(start);
-    let mut runs = Vec::new();
-    if start > 0 {
-        runs.push(appearance.run(start));
+    let len = content.len();
+    if len == 0 {
+        return vec![appearance.run(0)];
     }
-    if end > start {
-        let mut marked_run = appearance.run(end - start);
-        marked_run.underline = Some(UnderlineStyle {
-            color: Some(appearance.color),
-            thickness: px(1.0),
-            wavy: false,
-        });
-        runs.push(marked_run);
+    let marked_bounds = marked.and_then(|range| {
+        let start = floor_char_boundary(content, range.start);
+        let end = ceil_char_boundary(content, range.end).max(start);
+        (start < end).then_some(start..end)
+    });
+    if appearance.spans.is_empty() && marked_bounds.is_none() {
+        return vec![appearance.run(len)];
     }
-    if content.len() > end {
-        runs.push(appearance.run(content.len() - end));
+    let mut cuts = Vec::with_capacity(appearance.spans.len() * 2 + 4);
+    cuts.push(0);
+    cuts.push(len);
+    for span in &appearance.spans {
+        let start = floor_char_boundary(content, span.start);
+        let end = ceil_char_boundary(content, span.end).max(start);
+        if start < end {
+            cuts.push(start);
+            cuts.push(end);
+        }
+    }
+    if let Some(m) = &marked_bounds {
+        cuts.push(m.start);
+        cuts.push(m.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut runs = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        let mut color = appearance.color;
+        let mut weight = appearance.weight;
+        let mut italic = appearance.italic;
+        let mut strikethrough = appearance.strikethrough;
+        for span in &appearance.spans {
+            let start = floor_char_boundary(content, span.start);
+            let end = ceil_char_boundary(content, span.end).max(start);
+            if start <= a && b <= end {
+                if let Some(c) = span.color {
+                    color = c;
+                }
+                if let Some(w) = span.weight {
+                    weight = w;
+                }
+                if let Some(i) = span.italic {
+                    italic = i;
+                }
+                if let Some(s) = span.strikethrough {
+                    strikethrough = s;
+                }
+            }
+        }
+        let mut run = appearance.run_with(b - a, color, weight, italic, strikethrough);
+        if let Some(m) = &marked_bounds
+            && m.start <= a
+            && b <= m.end
+        {
+            run.underline = Some(UnderlineStyle {
+                color: Some(color),
+                thickness: px(1.0),
+                wavy: false,
+            });
+        }
+        runs.push(run);
     }
     if runs.is_empty() {
-        runs.push(appearance.run(0));
+        runs.push(appearance.run(len));
     }
     runs
+}
+
+fn resolve_position_result(result: Result<usize, usize>) -> usize {
+    result.unwrap_or_else(|edge| edge)
+}
+
+fn wrap_width_for_bounds(bounds: Bounds<Pixels>, padding_x: Pixels) -> Pixels {
+    (bounds.size.width - padding_x * 2.0).max(px(1.0))
+}
+
+fn clamp_local_row_y(
+    local_y: Pixels,
+    row_y: Pixels,
+    visual_lines: usize,
+    line_height: Pixels,
+) -> Pixels {
+    let max_y = (line_height * visual_lines.max(1) as f32 - px(0.5)).max(px(0.0));
+    (local_y - row_y).max(px(0.0)).min(max_y)
+}
+
+fn align_offset_x(align: gpui::TextAlign, wrap_width: Pixels, line_width: Pixels) -> Pixels {
+    match align {
+        gpui::TextAlign::Left => px(0.0),
+        gpui::TextAlign::Center => (wrap_width - line_width) * 0.5,
+        gpui::TextAlign::Right => wrap_width - line_width,
+    }
+}
+
+fn visual_line_span(line: &WrappedLine, visual_ix: usize) -> (usize, usize, Pixels, Pixels) {
+    let boundaries = line.wrap_boundaries();
+    let (start_byte, start_x) = if visual_ix == 0 {
+        (0, px(0.0))
+    } else if let Some(b) = boundaries.get(visual_ix - 1) {
+        let glyph = &line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix];
+        (glyph.index, glyph.position.x)
+    } else {
+        (line.len(), line.unwrapped_layout.width)
+    };
+    let (end_byte, end_x) = if let Some(b) = boundaries.get(visual_ix) {
+        let glyph = &line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix];
+        (glyph.index, glyph.position.x)
+    } else {
+        (line.len(), line.unwrapped_layout.width)
+    };
+    (start_byte, end_byte, start_x, end_x)
 }
 
 fn caret_quad(
@@ -770,11 +1023,13 @@ fn caret_quad(
     cursor: usize,
     appearance: &TextPaint,
     bounds: Bounds<Pixels>,
+    wrap_width: Pixels,
+    scroll_y: Pixels,
 ) -> Option<PaintQuad> {
-    let (x, y) = caret_local(lines, cursor, appearance)?;
+    let (x, y) = caret_local(lines, cursor, appearance, wrap_width)?;
     Some(fill(
         Bounds {
-            origin: point(bounds.origin.x + x, bounds.origin.y + y),
+            origin: point(bounds.origin.x + x, bounds.origin.y + y - scroll_y),
             size: size(px(1.5), appearance.line_height),
         },
         appearance.color,
@@ -785,9 +1040,11 @@ fn caret_local(
     lines: &[LaidLine],
     cursor: usize,
     appearance: &TextPaint,
+    wrap_width: Pixels,
 ) -> Option<(Pixels, Pixels)> {
     if lines.is_empty() {
-        return Some((appearance.padding_x, appearance.padding_y));
+        let offset_x = align_offset_x(appearance.align, wrap_width, px(0.0));
+        return Some((appearance.padding_x + offset_x, appearance.padding_y));
     }
     let row = lines
         .iter()
@@ -801,7 +1058,14 @@ fn caret_local(
             appearance.line_height,
         )
         .unwrap_or(point(px(0.0), px(0.0)));
-    Some((appearance.padding_x + local.x, row.y + local.y))
+    let visual_ix = if appearance.line_height > px(0.0) {
+        ((local.y / appearance.line_height).round() as usize).min(row.line.wrap_boundaries().len())
+    } else {
+        0
+    };
+    let (_, _, start_x, end_x) = visual_line_span(&row.line, visual_ix);
+    let offset_x = align_offset_x(appearance.align, wrap_width, (end_x - start_x).max(px(0.0)));
+    Some((appearance.padding_x + offset_x + local.x, row.y + local.y))
 }
 
 fn selection_quads(
@@ -809,40 +1073,133 @@ fn selection_quads(
     selected: &Range<usize>,
     appearance: &TextPaint,
     bounds: Bounds<Pixels>,
+    wrap_width: Pixels,
+    scroll_y: Pixels,
 ) -> Vec<PaintQuad> {
     if selected.is_empty() {
         return Vec::new();
     }
     let mut quads = Vec::new();
     for row in lines {
-        let row_end = row.byte_start + row.line.len();
-        let start = selected.start.max(row.byte_start);
-        let end = selected.end.min(row_end);
-        if start >= end {
-            continue;
+        let visual_count = row.line.wrap_boundaries().len() + 1;
+        for visual_ix in 0..visual_count {
+            let (v_start, v_end, start_x, end_x) = visual_line_span(&row.line, visual_ix);
+            let abs_start = row.byte_start + v_start;
+            let abs_end = row.byte_start + v_end;
+            let seg_start = selected.start.max(abs_start);
+            let seg_end = selected.end.min(abs_end);
+            if seg_start >= seg_end {
+                continue;
+            }
+            let x0 = row
+                .line
+                .unwrapped_layout
+                .x_for_index(seg_start - row.byte_start)
+                - start_x;
+            let x1 = row
+                .line
+                .unwrapped_layout
+                .x_for_index(seg_end - row.byte_start)
+                - start_x;
+            let offset_x =
+                align_offset_x(appearance.align, wrap_width, (end_x - start_x).max(px(0.0)));
+            let top =
+                bounds.origin.y + row.y + appearance.line_height * visual_ix as f32 - scroll_y;
+            quads.push(fill(
+                Bounds::from_corners(
+                    point(bounds.origin.x + appearance.padding_x + offset_x + x0, top),
+                    point(
+                        bounds.origin.x + appearance.padding_x + offset_x + x1,
+                        top + appearance.line_height,
+                    ),
+                ),
+                appearance.color.opacity(0.28),
+            ));
         }
-        let start_pt = row
-            .line
-            .position_for_index(start - row.byte_start, appearance.line_height);
-        let end_pt = row
-            .line
-            .position_for_index(end - row.byte_start, appearance.line_height);
-        let (Some(start_pt), Some(end_pt)) = (start_pt, end_pt) else {
-            continue;
-        };
-        quads.push(fill(
-            Bounds::from_corners(
-                point(
-                    bounds.origin.x + appearance.padding_x + start_pt.x,
-                    bounds.origin.y + row.y + start_pt.y,
-                ),
-                point(
-                    bounds.origin.x + appearance.padding_x + end_pt.x,
-                    bounds.origin.y + row.y + start_pt.y + appearance.line_height,
-                ),
-            ),
-            appearance.color.opacity(0.28),
-        ));
     }
     quads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_position_result_preserves_past_end_and_before_start_edges() {
+        assert_eq!(resolve_position_result(Ok(3)), 3);
+        assert_eq!(resolve_position_result(Err(12)), 12);
+        assert_eq!(resolve_position_result(Err(0)), 0);
+    }
+
+    #[test]
+    fn clamp_local_row_y_keeps_pointer_inside_visual_lines() {
+        let lh = px(30.0);
+        assert_eq!(clamp_local_row_y(px(-10.0), px(2.0), 2, lh), px(0.0));
+        assert_eq!(clamp_local_row_y(px(20.0), px(2.0), 2, lh), px(18.0));
+        assert_eq!(clamp_local_row_y(px(80.0), px(2.0), 2, lh), px(59.5));
+    }
+
+    #[test]
+    fn align_offset_x_computes_left_center_and_right_offsets() {
+        assert_eq!(
+            align_offset_x(gpui::TextAlign::Left, px(120.0), px(40.0)),
+            px(0.0)
+        );
+        assert_eq!(
+            align_offset_x(gpui::TextAlign::Center, px(120.0), px(40.0)),
+            px(40.0)
+        );
+        assert_eq!(
+            align_offset_x(gpui::TextAlign::Right, px(120.0), px(40.0)),
+            px(80.0)
+        );
+    }
+
+    #[test]
+    fn text_runs_combines_rich_spans_with_marked_ime_underline() {
+        use crate::project::TextPaintSpan;
+        use gpui::{FontStyle, FontWeight, hsla};
+
+        let red = hsla(0.0, 1.0, 0.5, 1.0);
+        let content = "hello สวัสดี";
+        let thai_start = "hello ".len();
+        let appearance = TextPaint {
+            spans: vec![
+                TextPaintSpan {
+                    start: 0,
+                    end: 5,
+                    color: Some(red),
+                    weight: Some(700.0),
+                    italic: Some(true),
+                    strikethrough: Some(true),
+                },
+                TextPaintSpan {
+                    start: thai_start,
+                    end: 999,
+                    color: Some(red),
+                    weight: None,
+                    italic: None,
+                    strikethrough: None,
+                },
+            ],
+            ..TextPaint::default()
+        };
+        let marked = 2..thai_start;
+        let runs = text_runs(content, Some(&marked), &appearance);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), content.len());
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].len, 2);
+        assert!(runs[0].underline.is_none());
+        assert_eq!(runs[1].len, 3);
+        assert_eq!(runs[1].color, red);
+        assert_eq!(runs[1].font.weight, FontWeight(700.0));
+        assert_eq!(runs[1].font.style, FontStyle::Italic);
+        assert!(runs[1].underline.is_some());
+        assert_eq!(runs[2].len, 1);
+        assert_eq!(runs[2].color, appearance.color);
+        assert!(runs[2].underline.is_some());
+        assert_eq!(runs[3].len, content.len() - thai_start);
+        assert_eq!(runs[3].color, red);
+        assert!(runs[3].underline.is_none());
+    }
 }

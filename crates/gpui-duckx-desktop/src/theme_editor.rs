@@ -639,7 +639,7 @@ fn render_overview_section(
                         )
                         .child(
                             div().flex_1().min_w_0().child(
-                                Text::new("Built-in preset is read-only. Tweaks apply live; Save Copy or Duplicate creates a user JSON.")
+                                Text::new("Built-in themes load from assets/themes JSON. Edit that file and Reload, or Duplicate for a user copy.")
                                     .xs()
                                     .secondary()
                                     .theme(theme.clone()),

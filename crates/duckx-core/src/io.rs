@@ -6,22 +6,232 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{Cursor, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Cursor, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::ZipArchive;
 
 use crate::data::{
-    Connection, Document, ObjectState, PathPoint, Payload, Rgba, SocketKey, Text, TextAlign,
-    VectorPath,
+    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, ComicNode, CopyFiles, CopyFilesMode, Frame,
+    CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentTheme, Draw, DrawStroke, Line,
+    Markdown, PathPoint, Payload, Rgba, ScheduledBar, ScheduledTask, ScheduledTasks, Text,
+    TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath, sanitize_code_filename,
+    sanitize_markdown_filename,
 };
+use crate::io_v2::{
+    MANIFEST_PATH, V2OutputSettings, V2SnapshotData, build_v2_snapshot, node_from_serde_parts,
+    node_to_serde_parts, read_v2_archive, write_v2_to,
+};
+use crate::legacy::{SkipReason, SkippedObject, load_legacy_v4};
 use crate::math::{Transform2D, Vec2};
-use crate::{AssetId, ConnectionId, ObjectId, PayloadId};
+use crate::{AssetId, ObjectId};
 
-const FORMAT: &str = "duckx";
-const VERSION: u32 = 1;
-const DOCUMENT_PATH: &str = "duckx.json";
+const LEGACY_MANIFEST_PATH: &str = "document.json";
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Package provenance metadata written in version-2 `manifest.json` and read from v2 or legacy v4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentMeta {
+    pub saved_at_unix: u64,
+    pub app_name: String,
+    pub app_version: String,
+}
+
+/// Camera state persisted inside a version-2 package (`pan` is the world point at screen center).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedView {
+    pub pan: [f32; 2],
+    pub zoom: f32,
+}
+
+/// Optional camera, selection, and provenance metadata attached to a saved `.duckx` package.
+#[derive(Clone, Debug, Default)]
+pub struct SaveOptions {
+    pub view: Option<SavedView>,
+    pub selection: Vec<ObjectId>,
+    pub app_name: Option<String>,
+    pub app_version: Option<String>,
+}
+
+/// Summary of unported items encountered while importing a legacy v4 `.duckx` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyReport {
+    pub skipped: Vec<SkippedObject>,
+    pub skipped_node_connections: usize,
+    pub skipped_link_relationships: usize,
+    pub skipped_frames: usize,
+}
+
+impl LegacyReport {
+    pub fn has_skipped(&self) -> bool {
+        !self.skipped.is_empty()
+            || self.skipped_node_connections > 0
+            || self.skipped_link_relationships > 0
+            || self.skipped_frames > 0
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        if !self.has_skipped() {
+            return None;
+        }
+        let unsupported = self
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::UnsupportedKind)
+            .count();
+        let broken = self
+            .skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::Broken)
+            .count();
+        let mut parts = Vec::new();
+        if unsupported > 0 {
+            parts.push(plural_count(unsupported, "unsupported object"));
+        }
+        if broken > 0 {
+            parts.push(plural_count(broken, "unreadable object"));
+        }
+        if self.skipped_frames > 0 {
+            parts.push(plural_count(self.skipped_frames, "frame"));
+        }
+        if self.skipped_node_connections > 0 {
+            parts.push(plural_count(
+                self.skipped_node_connections,
+                "node connection",
+            ));
+        }
+        if self.skipped_link_relationships > 0 {
+            parts.push(plural_count(self.skipped_link_relationships, "link"));
+        }
+        Some(format!("{} skipped", parts.join(", ")))
+    }
+}
+
+fn plural_count(count: usize, singular: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {singular}s")
+    }
+}
+
+/// Format origin reported by [`load_duckx_package`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageOrigin {
+    V2,
+    LegacyV4(LegacyReport),
+}
+
+/// Camera state loaded from either a v2 package or a legacy v4 file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoadedView {
+    WorldCenter(SavedView),
+    LegacyScreenPan { pan: [f32; 2], zoom: f32 },
+}
+
+/// Complete document package returned by [`load_duckx_package`] and [`load_duckx_path`].
+#[derive(Debug)]
+pub struct LoadedPackage {
+    pub document: Document,
+    pub view: Option<LoadedView>,
+    pub selection: Vec<ObjectId>,
+    pub meta: Option<DocumentMeta>,
+    pub origin: PackageOrigin,
+}
+
+/// Immutable, `Send`-safe save snapshot capturing `.duckx` v2 JSON files and `Arc<[u8]>` asset handles.
+///
+/// Capturing on the UI thread copies zero raw pixel buffers; compression and disk I/O run
+/// entirely on a background thread via [`Self::write_atomic`] or [`Self::encode_bytes`].
+#[derive(Debug)]
+pub struct DuckxSaveSnapshot {
+    v2: V2SnapshotData,
+}
+
+impl DuckxSaveSnapshot {
+    pub fn capture(document: &Document, options: SaveOptions) -> Self {
+        Self {
+            v2: build_v2_snapshot(document, options),
+        }
+    }
+
+    pub fn write_to<W: Write + Seek>(&self, writer: W) -> Result<(), IoError> {
+        write_v2_to(&self.v2, writer)
+    }
+
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, IoError> {
+        let mut cursor = Cursor::new(Vec::new());
+        self.write_to(&mut cursor)?;
+        Ok(cursor.into_inner())
+    }
+
+    /// Streams the ZIP archive to a unique sibling temp file, fsyncs, and atomically renames
+    /// onto `path`, leaving any existing target file intact if serialization or I/O fails.
+    pub fn write_atomic(&self, path: &Path) -> Result<(), IoError> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir)?;
+
+        let (tmp_path, file) = create_unique_temp_file(dir)?;
+        let write_result = (|| -> Result<(), IoError> {
+            let mut writer = BufWriter::new(file);
+            self.write_to(&mut writer)?;
+            writer.flush()?;
+            let file = writer
+                .into_inner()
+                .map_err(|err| IoError::Io(err.into_error()))?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+}
+
+pub(crate) fn create_unique_temp_file(dir: &Path) -> Result<(PathBuf, File), IoError> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".duckx_tmp_{pid}_{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(IoError::Io(err)),
+        }
+    }
+    Err(IoError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file",
+    )))
+}
+
+pub(crate) fn is_already_compressed_asset(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(&[0x1F, 0x8B])
+        || bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+}
 
 /// Failure while reading or writing a `.duckx` package.
 #[derive(Debug)]
@@ -65,63 +275,80 @@ impl From<serde_json::Error> for IoError {
 
 /// Writes `document` to a zip package in memory.
 pub fn save_duckx(document: &Document) -> Result<Vec<u8>, IoError> {
-    let file = DuckxFile::from_document(document);
-    let json = serde_json::to_vec_pretty(&file)?;
-    let mut cursor = Cursor::new(Vec::new());
-    let mut zip = ZipWriter::new(&mut cursor);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    zip.start_file(DOCUMENT_PATH, options)?;
-    zip.write_all(&json)?;
-    let mut assets: Vec<(AssetId, std::sync::Arc<[u8]>)> = document
-        .assets()
-        .iter()
-        .map(|(id, bytes)| (id, std::sync::Arc::clone(bytes)))
-        .collect();
-    assets.sort_by_key(|(id, _)| id.as_bytes());
-    for (id, bytes) in assets {
-        zip.start_file(asset_path(&id), options)?;
-        zip.write_all(&bytes)?;
-    }
-    zip.finish()?;
-    Ok(cursor.into_inner())
+    save_duckx_package(document, SaveOptions::default())
 }
 
-/// Reads a version-1 package into a new document.
+/// Writes `document` with optional view, selection, and metadata to a zip package in memory.
+pub fn save_duckx_package(document: &Document, options: SaveOptions) -> Result<Vec<u8>, IoError> {
+    DuckxSaveSnapshot::capture(document, options).encode_bytes()
+}
+
+/// Atomically writes `document` to `path` via a sibling temp file, fsync, and rename.
+pub fn save_duckx_to_path(
+    path: &Path,
+    document: &Document,
+    options: SaveOptions,
+) -> Result<(), IoError> {
+    DuckxSaveSnapshot::capture(document, options).write_atomic(path)
+}
+
+/// Reads a version-2 package into a new document.
 pub fn load_duckx(bytes: &[u8]) -> Result<Document, IoError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut json = None;
-    let mut assets = HashMap::new();
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let name = entry.name().to_string();
-        if name.ends_with('/') {
-            continue;
-        }
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        if name == DOCUMENT_PATH {
-            json = Some(buf);
-        } else if let Some(hex) = name.strip_prefix("assets/") {
-            let id = parse_asset_name(hex)?;
-            let digest = crate::content_digest(&buf);
-            if digest != id {
-                return Err(IoError::Invalid("asset hash does not match its path"));
-            }
-            assets.insert(id, buf);
-        } else {
-            return Err(IoError::Invalid("unknown zip entry"));
-        }
-    }
-    let json = json.ok_or(IoError::Invalid("missing duckx.json"))?;
-    let file: DuckxFile = serde_json::from_slice(&json)?;
-    file.into_document(assets)
+    let (document, _, _, _) = read_v2_archive(&mut archive)?;
+    Ok(document)
 }
 
-fn asset_path(id: &AssetId) -> String {
+/// Reads either a version-2 `.duckx` package or a legacy version-4 `.duckx` archive.
+pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    if archive.index_for_name(MANIFEST_PATH).is_some() {
+        let (document, view, selection, meta) = read_v2_archive(&mut archive)?;
+        return Ok(LoadedPackage {
+            document,
+            view: view.map(LoadedView::WorldCenter),
+            selection,
+            meta,
+            origin: PackageOrigin::V2,
+        });
+    }
+    if archive.index_for_name(LEGACY_MANIFEST_PATH).is_some() {
+        drop(archive);
+        let import = load_legacy_v4(bytes)?;
+        let view = match (import.canvas_pan, import.canvas_zoom) {
+            (Some(pan), Some(zoom)) => Some(LoadedView::LegacyScreenPan {
+                pan: [pan.x, pan.y],
+                zoom,
+            }),
+            _ => None,
+        };
+        return Ok(LoadedPackage {
+            document: import.document,
+            view,
+            selection: import.selected_object_ids,
+            meta: import.meta,
+            origin: PackageOrigin::LegacyV4(LegacyReport {
+                skipped: import.skipped,
+                skipped_node_connections: import.skipped_node_connections,
+                skipped_link_relationships: import.skipped_link_relationships,
+                skipped_frames: import.skipped_frames,
+            }),
+        });
+    }
+    Err(IoError::Invalid("missing manifest.json"))
+}
+
+/// Reads and decodes a `.duckx` package (v2 or legacy v4) from disk.
+pub fn load_duckx_path(path: &Path) -> Result<LoadedPackage, IoError> {
+    let bytes = std::fs::read(path)?;
+    load_duckx_package(&bytes)
+}
+
+pub(crate) fn asset_path(id: &AssetId) -> String {
     format!("assets/{id}")
 }
 
-fn parse_asset_name(hex: &str) -> Result<AssetId, IoError> {
+pub(crate) fn parse_asset_name(hex: &str) -> Result<AssetId, IoError> {
     if hex.len() != 64 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(IoError::Invalid("bad asset name"));
     }
@@ -135,38 +362,15 @@ fn parse_asset_name(hex: &str) -> Result<AssetId, IoError> {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DuckxFile {
-    format: String,
-    version: u32,
-    objects: Vec<FileObject>,
-    #[serde(default)]
-    connections: Vec<FileConnection>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileObject {
-    id: [u32; 2],
-    name: String,
-    parent: Option<[u32; 2]>,
-    transform: FileTransform,
-    z: i32,
-    revision: u64,
-    payload_id: [u32; 2],
-    payload: FilePayload,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileTransform {
-    translation: [f32; 2],
-    rotation: f32,
-    scale: [f32; 2],
+pub(crate) struct FileTransform {
+    pub(crate) translation: [f32; 2],
+    pub(crate) rotation: f32,
+    pub(crate) scale: [f32; 2],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum FilePayload {
+pub(crate) enum FilePayload {
     /// Old packages. Read into [`VectorPath::rectangle`]. New saves write `Path`.
     Rectangle {
         width: f32,
@@ -176,6 +380,20 @@ enum FilePayload {
     Path {
         points: Vec<FilePathPoint>,
         closed: bool,
+        #[serde(default)]
+        corner_radius: f32,
+        #[serde(default)]
+        fill: Option<FileRgba>,
+        #[serde(default = "default_rgba")]
+        stroke: FileRgba,
+        #[serde(default)]
+        stroke_width: f32,
+        #[serde(default)]
+        border_dashed: bool,
+        #[serde(default = "default_dash")]
+        border_dash_length: f32,
+        #[serde(default = "default_dash")]
+        border_dash_gap: f32,
     },
     Image {
         asset: String,
@@ -207,16 +425,483 @@ enum FilePayload {
         #[serde(default)]
         strikethrough: bool,
         align: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spans: Vec<FileTextSpan>,
     },
+    Draw {
+        size: [f32; 2],
+        default_stroke: FileRgba,
+        default_width: f32,
+        #[serde(default)]
+        default_dashed: bool,
+        #[serde(default = "default_dash")]
+        default_dash_length: f32,
+        #[serde(default = "default_dash")]
+        default_dash_gap: f32,
+        strokes: Vec<FileDrawStroke>,
+    },
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        stroke: FileRgba,
+        stroke_width: f32,
+        #[serde(default)]
+        stroke_dashed: bool,
+        #[serde(default = "default_dash")]
+        stroke_dash_length: f32,
+        #[serde(default = "default_dash")]
+        stroke_dash_gap: f32,
+        #[serde(default)]
+        arrow_start: bool,
+        #[serde(default)]
+        arrow_end: bool,
+        #[serde(default = "default_arrow_ratio")]
+        arrow_size_ratio: f32,
+    },
+    CodeBlock {
+        code: String,
+        filename: String,
+        language: String,
+        theme: DocumentTheme,
+        #[serde(default)]
+        font_family: Option<String>,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        line_height: f32,
+        padding: f32,
+        fill: FileRgba,
+        stroke: FileRgba,
+        corner_radius: f32,
+    },
+    Markdown {
+        markdown: String,
+        filename: String,
+        theme: DocumentTheme,
+        #[serde(default)]
+        font_family: Option<String>,
+        preview: bool,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        line_height: f32,
+        padding: f32,
+        fill: FileRgba,
+        stroke: FileRgba,
+        corner_radius: f32,
+        text_color: FileRgba,
+        muted_color: FileRgba,
+        accent_color: FileRgba,
+    },
+    Bookmark {
+        label: String,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        line_height: f32,
+        padding: f32,
+        fill: FileRgba,
+        stroke: FileRgba,
+        corner_radius: f32,
+        text_color: FileRgba,
+    },
+    TodoList {
+        title: String,
+        tasks: Vec<FileTodoTask>,
+        next_task_id: u64,
+        width: f32,
+        height: f32,
+        padding: f32,
+        row_gap: f32,
+        header_height: f32,
+        footer_height: f32,
+        corner_radius: f32,
+        task_corner_radius: f32,
+        font_size: f32,
+        line_height: f32,
+        task_collapsed_height: f32,
+        task_detail_height: f32,
+    },
+    ScheduledTasks {
+        title: String,
+        tasks: Vec<FileScheduledTask>,
+        granularity: String,
+        view_start: i64,
+        view_end: i64,
+        next_task_id: u64,
+        time_zoom: f32,
+        scroll_x: f32,
+        width: f32,
+        height: f32,
+        corner_radius: f32,
+        header_height: f32,
+        axis_header_height: f32,
+        footer_height: f32,
+        row_height: f32,
+        label_col_width: f32,
+        scrollbar_height: f32,
+        title_font_size: f32,
+        small_font_size: f32,
+    },
+    CopyFiles {
+        label: String,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        from_path: String,
+        #[serde(default)]
+        to_path: String,
+        #[serde(default = "default_copy_files_mode")]
+        mode: String,
+        #[serde(default = "default_copy_files_name_col_width")]
+        from_name_column_width: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modal_position: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_paths: Vec<String>,
+        #[serde(default)]
+        auto_select_new: bool,
+        #[serde(default)]
+        background_scan_enabled: bool,
+        #[serde(default = "default_copy_files_bg_interval")]
+        background_scan_interval_secs: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        from_folder_expansion_overrides: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to_folder_expansion_overrides: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_summary_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_scan_at: Option<u64>,
+        #[serde(default)]
+        scroll_y: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_filter: Option<String>,
+        #[serde(default = "default_copy_files_corner_radius")]
+        corner_radius: f32,
+        #[serde(default = "default_copy_files_header_height")]
+        header_height: f32,
+        #[serde(default = "default_copy_files_row_height")]
+        row_height: f32,
+        #[serde(default = "default_copy_files_row_gap")]
+        row_gap: f32,
+        #[serde(default = "default_copy_files_body_padding")]
+        body_padding: f32,
+        #[serde(default = "default_copy_files_filter_row_height")]
+        filter_row_height: f32,
+        #[serde(default = "default_copy_files_filter_row_gap")]
+        filter_row_gap: f32,
+        #[serde(default = "default_copy_files_scrollbar_width")]
+        scrollbar_width: f32,
+        #[serde(default = "default_copy_files_scrollbar_gap")]
+        scrollbar_gap: f32,
+        #[serde(default = "default_copy_files_open_button_size")]
+        open_button_size: f32,
+        #[serde(default = "default_copy_files_label_font_size")]
+        label_font_size: f32,
+        #[serde(default = "default_copy_files_section_font_size")]
+        section_font_size: f32,
+        #[serde(default = "default_copy_files_icon_size")]
+        icon_size: f32,
+    },
+    AsciiArtboard {
+        title: String,
+        grid_width: usize,
+        grid_height: usize,
+        cell_width: f32,
+        cell_height: f32,
+        content: String,
+        primary_char: String,
+        secondary_char: String,
+        font_size: f32,
+        header_height: f32,
+        border_width: f32,
+        corner_radius: f32,
+        theme: DocumentTheme,
+        show_grid: bool,
+    },
+    ComicGrid {
+        width: f32,
+        height: f32,
+        gap: f32,
+        fill: FileRgba,
+        stroke: FileRgba,
+        border_width: f32,
+        corner_radius: f32,
+        root: FileComicNode,
+        next_node_id: u32,
+    },
+    Frame {
+        width: f32,
+        height: f32,
+        fill: FileRgba,
+        stroke: FileRgba,
+        stroke_width: f32,
+        corner_radius: f32,
+        #[serde(default)]
+        border_dashed: bool,
+        #[serde(default = "default_dash")]
+        border_dash_length: f32,
+        #[serde(default = "default_dash")]
+        border_dash_gap: f32,
+    },
+    Node {
+        kind: String,
+        #[serde(default)]
+        collapsed: bool,
+        params: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<V2OutputSettings>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum FileComicNode {
+    Leaf {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_asset: Option<String>,
+        #[serde(default)]
+        content_offset: [f32; 2],
+        #[serde(default = "default_comic_scale")]
+        content_scale: f32,
+    },
+    Cut {
+        id: u32,
+        vertical: bool,
+        angle_deg: f32,
+        t: f32,
+        left: Box<FileComicNode>,
+        right: Box<FileComicNode>,
+    },
+}
+
+fn default_comic_scale() -> f32 {
+    1.0
+}
+
+fn comic_node_to_file(node: &ComicNode) -> FileComicNode {
+    match node {
+        ComicNode::Leaf {
+            id,
+            image_asset,
+            content_offset,
+            content_scale,
+        } => FileComicNode::Leaf {
+            id: *id,
+            image_asset: image_asset.map(|a| a.to_string()),
+            content_offset: [content_offset.0, content_offset.1],
+            content_scale: *content_scale,
+        },
+        ComicNode::Cut {
+            id,
+            vertical,
+            angle_deg,
+            t,
+            left,
+            right,
+        } => FileComicNode::Cut {
+            id: *id,
+            vertical: *vertical,
+            angle_deg: *angle_deg,
+            t: *t,
+            left: Box::new(comic_node_to_file(left)),
+            right: Box::new(comic_node_to_file(right)),
+        },
+    }
+}
+
+fn comic_node_from_file(
+    node: FileComicNode,
+    blobs: &HashMap<AssetId, Vec<u8>>,
+    used_assets: &mut HashSet<AssetId>,
+) -> Result<ComicNode, IoError> {
+    match node {
+        FileComicNode::Leaf {
+            id,
+            image_asset,
+            content_offset,
+            content_scale,
+        } => {
+            let asset = match image_asset {
+                Some(hex) => {
+                    let parsed = parse_asset_name(&hex)?;
+                    if !blobs.contains_key(&parsed) {
+                        return Err(IoError::Invalid("missing asset"));
+                    }
+                    used_assets.insert(parsed);
+                    Some(parsed)
+                }
+                None => None,
+            };
+            Ok(ComicNode::Leaf {
+                id,
+                image_asset: asset,
+                content_offset: (content_offset[0], content_offset[1]),
+                content_scale: content_scale.clamp(1.0, 8.0),
+            })
+        }
+        FileComicNode::Cut {
+            id,
+            vertical,
+            angle_deg,
+            t,
+            left,
+            right,
+        } => Ok(ComicNode::Cut {
+            id,
+            vertical,
+            angle_deg: angle_deg.clamp(-45.0, 45.0),
+            t: t.clamp(0.05, 0.95),
+            left: Box::new(comic_node_from_file(*left, blobs, used_assets)?),
+            right: Box::new(comic_node_from_file(*right, blobs, used_assets)?),
+        }),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileScheduledBar {
+    id: u64,
+    name: String,
+    start: i64,
+    end: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileScheduledTask {
+    id: u64,
+    name: String,
+    color: FileRgba,
+    bars: Vec<FileScheduledBar>,
+    next_bar_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileTodoTask {
+    id: u64,
+    label: String,
+    detail: String,
+    completed: bool,
+    expanded: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileDrawStroke {
+    points: Vec<[f32; 2]>,
+    color: FileRgba,
+    width: f32,
+    #[serde(default)]
+    dashed: bool,
+    #[serde(default = "default_dash")]
+    dash_length: f32,
+    #[serde(default = "default_dash")]
+    dash_gap: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileTextSpan {
+    start: usize,
+    end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<FileRgba>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strikethrough: Option<bool>,
 }
 
 fn default_dash() -> f32 {
     6.0
 }
 
+fn default_arrow_ratio() -> f32 {
+    Line::DEFAULT_ARROW_SIZE_RATIO
+}
+
+fn default_copy_files_mode() -> String {
+    "modified".to_string()
+}
+
+fn default_copy_files_name_col_width() -> f32 {
+    CopyFiles::DEFAULT_NAME_COL_WIDTH
+}
+
+fn default_copy_files_bg_interval() -> u32 {
+    CopyFiles::BG_SCAN_DEFAULT_INTERVAL_SECS
+}
+
+fn default_copy_files_corner_radius() -> f32 {
+    CopyFiles::DEFAULT_CORNER_RADIUS
+}
+
+fn default_copy_files_header_height() -> f32 {
+    CopyFiles::DEFAULT_HEADER_HEIGHT
+}
+
+fn default_copy_files_row_height() -> f32 {
+    CopyFiles::DEFAULT_ROW_HEIGHT
+}
+
+fn default_copy_files_row_gap() -> f32 {
+    CopyFiles::DEFAULT_ROW_GAP
+}
+
+fn default_copy_files_body_padding() -> f32 {
+    CopyFiles::DEFAULT_BODY_PADDING
+}
+
+fn default_copy_files_filter_row_height() -> f32 {
+    CopyFiles::DEFAULT_FILTER_ROW_HEIGHT
+}
+
+fn default_copy_files_filter_row_gap() -> f32 {
+    CopyFiles::DEFAULT_FILTER_ROW_GAP
+}
+
+fn default_copy_files_scrollbar_width() -> f32 {
+    CopyFiles::DEFAULT_SCROLLBAR_WIDTH
+}
+
+fn default_copy_files_scrollbar_gap() -> f32 {
+    CopyFiles::DEFAULT_SCROLLBAR_GAP
+}
+
+fn default_copy_files_open_button_size() -> f32 {
+    CopyFiles::DEFAULT_OPEN_BUTTON_SIZE
+}
+
+fn default_copy_files_label_font_size() -> f32 {
+    CopyFiles::DEFAULT_LABEL_FONT_SIZE
+}
+
+fn default_copy_files_section_font_size() -> f32 {
+    CopyFiles::DEFAULT_SECTION_FONT_SIZE
+}
+
+fn default_copy_files_icon_size() -> f32 {
+    CopyFiles::DEFAULT_ICON_SIZE
+}
+
+fn default_rgba() -> FileRgba {
+    FileRgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FilePathPoint {
+pub(crate) struct FilePathPoint {
     anchor: [f32; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handle_in: Option<[f32; 2]>,
@@ -226,291 +911,591 @@ struct FilePathPoint {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileRgba {
+pub(crate) struct FileRgba {
     r: f32,
     g: f32,
     b: f32,
     a: f32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConnection {
-    id: [u32; 2],
-    from_object: [u32; 2],
-    from_socket: String,
-    to_object: [u32; 2],
-    to_socket: String,
-}
-
-impl DuckxFile {
-    fn from_document(document: &Document) -> Self {
-        let mut objects: Vec<FileObject> = document
-            .iter_objects()
-            .map(|(id, object)| {
-                let payload = document
-                    .payload(object.payload())
-                    .expect("object payload is live");
-                FileObject {
-                    id: id_parts(id),
-                    name: object.name().to_string(),
-                    parent: object.parent().map(id_parts),
-                    transform: FileTransform::from(object.transform()),
-                    z: object.z_index(),
-                    revision: object.generation(),
-                    payload_id: id_parts(object.payload()),
-                    payload: FilePayload::from(payload),
-                }
-            })
-            .collect();
-        objects.sort_by_key(|object| (object.id[0], object.id[1]));
-        let mut connections: Vec<FileConnection> = document
-            .iter_connections()
-            .map(|(id, connection)| FileConnection {
-                id: id_parts(id),
-                from_object: id_parts(connection.from_object),
-                from_socket: connection.from_socket.as_str().to_string(),
-                to_object: id_parts(connection.to_object),
-                to_socket: connection.to_socket.as_str().to_string(),
-            })
-            .collect();
-        connections.sort_by_key(|connection| (connection.id[0], connection.id[1]));
-        Self {
-            format: FORMAT.to_string(),
-            version: VERSION,
-            objects,
-            connections,
-        }
-    }
-
-    fn into_document(self, mut blobs: HashMap<AssetId, Vec<u8>>) -> Result<Document, IoError> {
-        if self.format != FORMAT {
-            return Err(IoError::Invalid("unsupported format"));
-        }
-        if self.version != VERSION {
-            return Err(IoError::Invalid("unsupported version"));
-        }
-        let mut records = Vec::with_capacity(self.objects.len());
-        let mut ids = HashSet::new();
-        let mut payload_ids = HashSet::new();
-        let mut used_assets = HashSet::new();
-        for object in self.objects {
-            let id = parse_id::<ObjectId>(object.id)?;
-            if !ids.insert(id) {
-                return Err(IoError::Invalid("duplicate object id"));
+pub(crate) fn file_payload_into_payload(
+    file_payload: FilePayload,
+    blobs: &HashMap<AssetId, Vec<u8>>,
+    used_assets: &mut HashSet<AssetId>,
+) -> Result<Payload, IoError> {
+    let payload = match file_payload {
+        FilePayload::Rectangle {
+            width,
+            height,
+            corner_radius,
+        } => Payload::Path(VectorPath::rectangle(width, height, corner_radius)),
+        FilePayload::Path {
+            points,
+            closed,
+            corner_radius,
+            fill,
+            stroke,
+            stroke_width,
+            border_dashed,
+            border_dash_length,
+            border_dash_gap,
+        } => {
+            if points.len() < 2 {
+                return Err(IoError::Invalid("path needs at least two points"));
             }
-            let payload_id = parse_id::<PayloadId>(object.payload_id)?;
-            if !payload_ids.insert(payload_id) {
-                return Err(IoError::Invalid("duplicate payload id"));
-            }
-            let parent = match object.parent {
-                Some(parts) => Some(parse_id::<ObjectId>(parts)?),
-                None => None,
+            let mut path =
+                VectorPath::from_parts(points.into_iter().map(PathPoint::from).collect(), closed);
+            path.corner_radius = if corner_radius.is_finite() {
+                corner_radius.max(0.0)
+            } else {
+                0.0
             };
-            let payload = match object.payload {
-                FilePayload::Rectangle {
-                    width,
-                    height,
-                    corner_radius,
-                } => Payload::Path(VectorPath::rectangle(width, height, corner_radius)),
-                FilePayload::Path { points, closed } => {
-                    if points.len() < 2 {
-                        return Err(IoError::Invalid("path needs at least two points"));
-                    }
-                    Payload::Path(VectorPath {
-                        closed,
-                        points: points.into_iter().map(PathPoint::from).collect(),
-                    })
-                }
-                FilePayload::Image {
-                    asset,
-                    width,
-                    height,
-                } => {
-                    let asset = parse_asset_name(&asset)?;
-                    if !blobs.contains_key(&asset) {
-                        return Err(IoError::Invalid("missing asset"));
-                    }
-                    used_assets.insert(asset);
-                    Payload::Image(crate::Image {
-                        asset,
-                        width,
-                        height,
-                    })
-                }
-                FilePayload::Text {
-                    content,
-                    width,
-                    height,
-                    font_family,
-                    font_size,
-                    line_height,
-                    color,
-                    fill,
-                    stroke,
-                    stroke_width,
-                    border_dashed,
-                    border_dash_length,
-                    border_dash_gap,
-                    corner_radius,
-                    padding,
-                    weight,
-                    italic,
-                    strikethrough,
-                    align,
-                } => {
-                    let Some(align) = TextAlign::parse(&align) else {
-                        return Err(IoError::Invalid("bad text align"));
-                    };
-                    Payload::Text(Text {
-                        content: std::sync::Arc::from(content),
-                        width,
-                        height,
-                        font_family: font_family
-                            .filter(|family| !family.is_empty())
-                            .map(std::sync::Arc::from),
-                        font_size,
-                        line_height,
-                        color: color.into(),
-                        fill: fill.into(),
-                        stroke: stroke.into(),
-                        stroke_width,
-                        border_dashed,
-                        border_dash_length,
-                        border_dash_gap,
-                        corner_radius,
-                        padding,
-                        weight,
-                        italic,
-                        strikethrough,
-                        align,
-                    })
-                }
+            path.fill = fill.map(Rgba::from);
+            path.stroke = stroke.into();
+            path.stroke_width = stroke_width;
+            path.border_dashed = border_dashed;
+            path.border_dash_length = border_dash_length;
+            path.border_dash_gap = border_dash_gap;
+            Payload::Path(path)
+        }
+        FilePayload::Image {
+            asset,
+            width,
+            height,
+        } => {
+            let asset = parse_asset_name(&asset)?;
+            if !blobs.contains_key(&asset) {
+                return Err(IoError::Invalid("missing asset"));
+            }
+            used_assets.insert(asset);
+            Payload::Image(crate::Image {
+                asset,
+                width,
+                height,
+            })
+        }
+        FilePayload::Text {
+            content,
+            width,
+            height,
+            font_family,
+            font_size,
+            line_height,
+            color,
+            fill,
+            stroke,
+            stroke_width,
+            border_dashed,
+            border_dash_length,
+            border_dash_gap,
+            corner_radius,
+            padding,
+            weight,
+            italic,
+            strikethrough,
+            align,
+            spans,
+        } => {
+            let Some(align) = TextAlign::parse(&align) else {
+                return Err(IoError::Invalid("bad text align"));
             };
-            records.push(LoadedObject {
-                id,
-                payload_id,
-                name: object.name,
-                parent,
-                transform: object.transform.into(),
-                z: object.z,
-                revision: object.revision,
-                payload,
-            });
+            let mut text = Text {
+                content: std::sync::Arc::from(content),
+                width,
+                height,
+                font_family: font_family
+                    .filter(|family| !family.is_empty())
+                    .map(std::sync::Arc::from),
+                font_size,
+                line_height,
+                color: color.into(),
+                fill: fill.into(),
+                stroke: stroke.into(),
+                stroke_width,
+                border_dashed,
+                border_dash_length,
+                border_dash_gap,
+                corner_radius,
+                padding,
+                weight,
+                italic,
+                strikethrough,
+                align,
+                spans: spans
+                    .into_iter()
+                    .map(|span| TextSpan {
+                        start: span.start,
+                        end: span.end,
+                        color: span.color.map(Into::into),
+                        weight: span.weight,
+                        italic: span.italic,
+                        strikethrough: span.strikethrough,
+                    })
+                    .collect(),
+            };
+            text.normalize_spans();
+            Payload::Text(text)
         }
-        if blobs.len() != used_assets.len() {
-            return Err(IoError::Invalid("unreferenced asset"));
-        }
-        validate_parents(&records)?;
-        let mut document = Document::new();
-        for record in &records {
-            if let Payload::Image(image) = record.payload
-                && let Some(bytes) = blobs.remove(&image.asset)
-            {
-                let staged = document.stage_asset(&bytes);
-                if staged != image.asset {
-                    return Err(IoError::Invalid("asset hash does not match its path"));
-                }
+        FilePayload::Draw {
+            size,
+            default_stroke,
+            default_width,
+            default_dashed,
+            default_dash_length,
+            default_dash_gap,
+            strokes,
+        } => {
+            if strokes.is_empty() || strokes.iter().any(|s| s.points.is_empty()) {
+                return Err(IoError::Invalid(
+                    "draw needs at least one stroke with points",
+                ));
             }
+            Payload::Draw(Draw {
+                size: Vec2::new(size[0].max(1.0), size[1].max(1.0)),
+                default_stroke: default_stroke.into(),
+                default_width,
+                default_dashed,
+                default_dash_length,
+                default_dash_gap,
+                strokes: strokes
+                    .into_iter()
+                    .map(|s| DrawStroke {
+                        points: s
+                            .points
+                            .into_iter()
+                            .map(|p| Vec2::new(p[0], p[1]))
+                            .collect(),
+                        color: s.color.into(),
+                        width: s.width,
+                        dashed: s.dashed,
+                        dash_length: s.dash_length,
+                        dash_gap: s.dash_gap,
+                    })
+                    .collect(),
+            })
         }
-        for record in records {
-            if !document.insert_loaded(
-                record.id,
-                ObjectState {
-                    name: record.name,
-                    parent: record.parent,
-                    transform: record.transform,
-                    z_index: record.z,
-                    generation: record.revision,
-                    payload_id: record.payload_id,
-                    payload: record.payload,
-                },
-            ) {
-                return Err(IoError::Invalid("could not place object id"));
-            }
+        FilePayload::Line {
+            from,
+            to,
+            stroke,
+            stroke_width,
+            stroke_dashed,
+            stroke_dash_length,
+            stroke_dash_gap,
+            arrow_start,
+            arrow_end,
+            arrow_size_ratio,
+        } => {
+            let mut line = Line {
+                from: Vec2::new(from[0], from[1]),
+                to: Vec2::new(to[0], to[1]),
+                stroke: stroke.into(),
+                stroke_width: 0.0,
+                stroke_dashed,
+                stroke_dash_length: 6.0,
+                stroke_dash_gap: 6.0,
+                arrow_start,
+                arrow_end,
+                arrow_size_ratio: Line::DEFAULT_ARROW_SIZE_RATIO,
+            };
+            line.set_stroke_width(stroke_width);
+            line.set_dash_length(stroke_dash_length);
+            line.set_dash_gap(stroke_dash_gap);
+            line.set_arrow_size_ratio(arrow_size_ratio);
+            Payload::Line(line)
         }
-        for connection in self.connections {
-            let id = parse_id::<ConnectionId>(connection.id)?;
-            let from_socket = SocketKey::parse(&connection.from_socket)
-                .ok_or(IoError::Invalid("unknown socket"))?;
-            let to_socket = SocketKey::parse(&connection.to_socket)
-                .ok_or(IoError::Invalid("unknown socket"))?;
-            document
-                .insert_connection_at(
-                    id,
-                    Connection {
-                        from_object: parse_id::<ObjectId>(connection.from_object)?,
-                        from_socket,
-                        to_object: parse_id::<ObjectId>(connection.to_object)?,
-                        to_socket,
-                    },
-                )
-                .map_err(connection_error)?;
+        FilePayload::CodeBlock {
+            code,
+            filename,
+            language,
+            theme,
+            font_family,
+            width,
+            height,
+            font_size,
+            line_height,
+            padding,
+            fill,
+            stroke,
+            corner_radius,
+        } => {
+            let lang = if language.trim().is_empty() {
+                "plain".to_string()
+            } else {
+                language
+            };
+            Payload::CodeBlock(CodeBlock {
+                code: std::sync::Arc::from(code),
+                filename: std::sync::Arc::from(sanitize_code_filename(&filename, &lang)),
+                language: std::sync::Arc::from(lang),
+                theme,
+                font_family: font_family
+                    .filter(|family| !family.is_empty())
+                    .map(std::sync::Arc::from),
+                width: width.max(CodeBlock::MIN_WIDTH),
+                height: height.max(CodeBlock::MIN_HEIGHT),
+                font_size,
+                line_height,
+                padding,
+                fill: fill.into(),
+                stroke: stroke.into(),
+                corner_radius,
+            })
         }
-        Ok(document)
-    }
+        FilePayload::Markdown {
+            markdown,
+            filename,
+            theme,
+            font_family,
+            preview,
+            width,
+            height,
+            font_size,
+            line_height,
+            padding,
+            fill,
+            stroke,
+            corner_radius,
+            text_color,
+            muted_color,
+            accent_color,
+        } => Payload::Markdown(Markdown {
+            markdown: std::sync::Arc::from(markdown),
+            filename: std::sync::Arc::from(sanitize_markdown_filename(&filename, 1)),
+            theme,
+            font_family: font_family
+                .filter(|family| !family.is_empty())
+                .map(std::sync::Arc::from),
+            preview,
+            width: width.max(Markdown::MIN_WIDTH),
+            height: height.max(Markdown::MIN_HEIGHT),
+            font_size,
+            line_height,
+            padding,
+            fill: fill.into(),
+            stroke: stroke.into(),
+            corner_radius,
+            text_color: text_color.into(),
+            muted_color: muted_color.into(),
+            accent_color: accent_color.into(),
+        }),
+        FilePayload::Bookmark {
+            label,
+            width,
+            height,
+            font_size,
+            line_height,
+            padding,
+            fill,
+            stroke,
+            corner_radius,
+            text_color,
+        } => Payload::Bookmark(Bookmark {
+            label: std::sync::Arc::from(label),
+            width: width.max(Bookmark::MIN_WIDTH),
+            height: height.max(Bookmark::MIN_HEIGHT),
+            font_size,
+            line_height,
+            padding,
+            fill: fill.into(),
+            stroke: stroke.into(),
+            corner_radius,
+            text_color: text_color.into(),
+        }),
+        FilePayload::TodoList {
+            title,
+            tasks,
+            next_task_id,
+            width,
+            height,
+            padding,
+            row_gap,
+            header_height,
+            footer_height,
+            corner_radius,
+            task_corner_radius,
+            font_size,
+            line_height,
+            task_collapsed_height,
+            task_detail_height,
+        } => {
+            let tasks: Vec<TodoTask> = tasks
+                .into_iter()
+                .map(|t| TodoTask {
+                    id: t.id,
+                    label: std::sync::Arc::from(t.label),
+                    detail: std::sync::Arc::from(TodoList::detail_for_edit(&t.detail)),
+                    completed: t.completed,
+                    expanded: t.expanded,
+                })
+                .collect();
+            let max_id = tasks.iter().map(|t| t.id).max().unwrap_or(0);
+            let mut list = TodoList {
+                title: std::sync::Arc::from(title),
+                tasks,
+                next_task_id: next_task_id.max(max_id + 1),
+                width,
+                height,
+                padding,
+                row_gap,
+                header_height,
+                footer_height,
+                corner_radius,
+                task_corner_radius,
+                font_size,
+                line_height,
+                task_collapsed_height,
+                task_detail_height,
+            };
+            list.ensure_height();
+            Payload::TodoList(list)
+        }
+        FilePayload::ScheduledTasks {
+            title,
+            tasks,
+            granularity,
+            view_start,
+            view_end,
+            next_task_id,
+            time_zoom,
+            scroll_x,
+            width,
+            height,
+            corner_radius,
+            header_height,
+            axis_header_height,
+            footer_height,
+            row_height,
+            label_col_width,
+            scrollbar_height,
+            title_font_size,
+            small_font_size,
+        } => {
+            let tasks: Vec<ScheduledTask> = tasks
+                .into_iter()
+                .map(|t| {
+                    let bars: Vec<ScheduledBar> = t
+                        .bars
+                        .into_iter()
+                        .map(|b| ScheduledBar {
+                            id: b.id,
+                            name: std::sync::Arc::from(b.name),
+                            start: b.start,
+                            end: b.end.max(b.start + 1),
+                        })
+                        .collect();
+                    let max_bar = bars.iter().map(|b| b.id).max().unwrap_or(0);
+                    ScheduledTask {
+                        id: t.id,
+                        name: std::sync::Arc::from(t.name),
+                        color: t.color.into(),
+                        bars,
+                        next_bar_id: t.next_bar_id.max(max_bar + 1),
+                    }
+                })
+                .collect();
+            let max_task = tasks.iter().map(|t| t.id).max().unwrap_or(0);
+            let mut grid = ScheduledTasks {
+                title: std::sync::Arc::from(title),
+                tasks,
+                granularity: TimeGranularity::parse(&granularity),
+                view_start,
+                view_end,
+                next_task_id: next_task_id.max(max_task + 1),
+                time_zoom,
+                scroll_x,
+                width,
+                height,
+                corner_radius,
+                header_height,
+                axis_header_height,
+                footer_height,
+                row_height,
+                label_col_width,
+                scrollbar_height,
+                title_font_size,
+                small_font_size,
+            };
+            grid.ensure_layout();
+            Payload::ScheduledTasks(grid)
+        }
+        FilePayload::CopyFiles {
+            label,
+            width,
+            height,
+            from_path,
+            to_path,
+            mode,
+            from_name_column_width,
+            modal_position,
+            selected_paths,
+            auto_select_new,
+            background_scan_enabled,
+            background_scan_interval_secs,
+            from_folder_expansion_overrides,
+            to_folder_expansion_overrides,
+            from_summary_status,
+            last_scan_at,
+            scroll_y,
+            status_filter,
+            corner_radius,
+            header_height,
+            row_height,
+            row_gap,
+            body_padding,
+            filter_row_height,
+            filter_row_gap,
+            scrollbar_width,
+            scrollbar_gap,
+            open_button_size,
+            label_font_size,
+            section_font_size,
+            icon_size,
+        } => {
+            let mut cf = CopyFiles {
+                label: std::sync::Arc::from(label),
+                width,
+                height,
+                from_path: std::sync::Arc::from(from_path),
+                to_path: std::sync::Arc::from(to_path),
+                mode: CopyFilesMode::parse(&mode),
+                from_name_column_width,
+                modal_position: modal_position.map(|[x, y]| Vec2::new(x, y)),
+                selected_paths: selected_paths
+                    .into_iter()
+                    .map(std::sync::Arc::from)
+                    .collect(),
+                auto_select_new,
+                background_scan_enabled,
+                background_scan_interval_secs,
+                from_folder_expansion_overrides: from_folder_expansion_overrides
+                    .into_iter()
+                    .map(std::sync::Arc::from)
+                    .collect(),
+                to_folder_expansion_overrides: to_folder_expansion_overrides
+                    .into_iter()
+                    .map(std::sync::Arc::from)
+                    .collect(),
+                from_summary_status: from_summary_status
+                    .as_deref()
+                    .and_then(CopyFilesSummaryStatus::parse),
+                last_scan_at,
+                scroll_y,
+                status_filter: status_filter
+                    .as_deref()
+                    .and_then(CopyFilesNodeStatus::parse),
+                corner_radius,
+                header_height,
+                row_height,
+                row_gap,
+                body_padding,
+                filter_row_height,
+                filter_row_gap,
+                scrollbar_width,
+                scrollbar_gap,
+                open_button_size,
+                label_font_size,
+                section_font_size,
+                icon_size,
+            };
+            cf.ensure_layout();
+            Payload::CopyFiles(cf)
+        }
+        FilePayload::AsciiArtboard {
+            title,
+            grid_width,
+            grid_height,
+            cell_width,
+            cell_height,
+            content,
+            primary_char,
+            secondary_char,
+            font_size,
+            header_height,
+            border_width,
+            corner_radius,
+            theme,
+            show_grid,
+        } => {
+            let w = grid_width.clamp(1, AsciiArtboard::MAX_GRID_DIM);
+            let h = grid_height.clamp(1, AsciiArtboard::MAX_GRID_DIM);
+            let cells = std::sync::Arc::new(AsciiArtboard::from_content(w, h, &content));
+            let board = AsciiArtboard {
+                title: std::sync::Arc::from(title),
+                grid_width: w,
+                grid_height: h,
+                cell_width: cell_width.max(1.0),
+                cell_height: cell_height.max(1.0),
+                cells,
+                primary_char: primary_char.chars().next().unwrap_or('+'),
+                secondary_char: secondary_char.chars().next().unwrap_or('.'),
+                font_size: font_size
+                    .clamp(AsciiArtboard::MIN_FONT_SIZE, AsciiArtboard::MAX_FONT_SIZE),
+                header_height: header_height.max(1.0),
+                border_width: border_width.max(0.5),
+                corner_radius: corner_radius.max(0.0),
+                theme,
+                show_grid,
+            };
+            Payload::AsciiArtboard(board)
+        }
+        FilePayload::ComicGrid {
+            width,
+            height,
+            gap,
+            fill,
+            stroke,
+            border_width,
+            corner_radius,
+            root,
+            next_node_id,
+        } => {
+            let root = comic_node_from_file(root, blobs, used_assets)?;
+            let max_id = root.max_node_id();
+            Payload::ComicGrid(ComicGrid {
+                width: width.max(ComicGrid::MIN_SIZE),
+                height: height.max(ComicGrid::MIN_SIZE),
+                gap: gap.clamp(0.0, ComicGrid::MAX_GAP),
+                fill: fill.into(),
+                stroke: stroke.into(),
+                border_width: border_width.clamp(0.0, ComicGrid::MAX_BORDER_WIDTH),
+                corner_radius: corner_radius.clamp(0.0, ComicGrid::MAX_CORNER_RADIUS),
+                root,
+                next_node_id: next_node_id.max(max_id + 1),
+            })
+        }
+        FilePayload::Frame {
+            width,
+            height,
+            fill,
+            stroke,
+            stroke_width,
+            corner_radius,
+            border_dashed,
+            border_dash_length,
+            border_dash_gap,
+        } => Payload::Frame(Frame {
+            width: width.max(Frame::MIN_EXTENT),
+            height: height.max(Frame::MIN_EXTENT),
+            fill: fill.into(),
+            stroke: stroke.into(),
+            stroke_width: stroke_width.clamp(0.0, 255.0),
+            corner_radius: corner_radius.clamp(0.0, 512.0),
+            border_dashed,
+            border_dash_length,
+            border_dash_gap,
+        }),
+        FilePayload::Node {
+            kind,
+            collapsed,
+            params,
+            output,
+        } => Payload::Node(node_from_serde_parts(&kind, collapsed, params, output)?),
+    };
+    Ok(payload)
 }
 
-struct LoadedObject {
-    id: ObjectId,
-    payload_id: PayloadId,
-    name: String,
-    parent: Option<ObjectId>,
-    transform: Transform2D,
-    z: i32,
-    revision: u64,
-    payload: Payload,
-}
-
-fn validate_parents(records: &[LoadedObject]) -> Result<(), IoError> {
-    let ids: HashSet<ObjectId> = records.iter().map(|record| record.id).collect();
-    let parents: HashMap<ObjectId, Option<ObjectId>> = records
-        .iter()
-        .map(|record| (record.id, record.parent))
-        .collect();
-    for record in records {
-        let Some(mut parent) = record.parent else {
-            continue;
-        };
-        if !ids.contains(&parent) {
-            return Err(IoError::Invalid("missing parent"));
-        }
-        let mut guard = 0;
-        loop {
-            if parent == record.id {
-                return Err(IoError::Invalid("parent cycle"));
-            }
-            guard += 1;
-            if guard > ids.len() {
-                return Err(IoError::Invalid("parent cycle"));
-            }
-            match parents.get(&parent).copied().flatten() {
-                Some(next) => parent = next,
-                None => break,
-            }
-        }
-    }
-    Ok(())
-}
-
-fn id_parts<T>(id: T) -> [u32; 2]
-where
-    T: Copy + crate::id::ArenaKey,
-{
-    let raw = id.raw();
-    [raw.index(), raw.generation()]
-}
-
-fn parse_id<T>(parts: [u32; 2]) -> Result<T, IoError>
-where
-    T: crate::id::ArenaKey,
-{
-    let raw = crate::GenerationalId::from_parts(parts[0], parts[1])
-        .ok_or(IoError::Invalid("id generation is zero"))?;
-    Ok(T::from_raw(raw))
-}
-
-fn connection_error(err: crate::DocumentError) -> IoError {
+pub(crate) fn connection_error(err: crate::DocumentError) -> IoError {
     match err {
         crate::DocumentError::UnknownSocket => IoError::Invalid("unknown socket"),
         crate::DocumentError::IncompatibleSockets => IoError::Invalid("incompatible sockets"),
@@ -548,6 +1533,13 @@ impl From<Payload> for FilePayload {
             Payload::Path(path) => FilePayload::Path {
                 closed: path.closed,
                 points: path.points.into_iter().map(FilePathPoint::from).collect(),
+                corner_radius: path.corner_radius,
+                fill: path.fill.map(FileRgba::from),
+                stroke: path.stroke.into(),
+                stroke_width: path.stroke_width,
+                border_dashed: path.border_dashed,
+                border_dash_length: path.border_dash_length,
+                border_dash_gap: path.border_dash_gap,
             },
             Payload::Image(image) => FilePayload::Image {
                 asset: image.asset.to_string(),
@@ -574,7 +1566,251 @@ impl From<Payload> for FilePayload {
                 italic: text.italic,
                 strikethrough: text.strikethrough,
                 align: text.align.as_str().to_string(),
+                spans: text
+                    .spans
+                    .iter()
+                    .map(|span| FileTextSpan {
+                        start: span.start,
+                        end: span.end,
+                        color: span.color.map(Into::into),
+                        weight: span.weight,
+                        italic: span.italic,
+                        strikethrough: span.strikethrough,
+                    })
+                    .collect(),
             },
+            Payload::Draw(draw) => FilePayload::Draw {
+                size: [draw.size.x, draw.size.y],
+                default_stroke: draw.default_stroke.into(),
+                default_width: draw.default_width,
+                default_dashed: draw.default_dashed,
+                default_dash_length: draw.default_dash_length,
+                default_dash_gap: draw.default_dash_gap,
+                strokes: draw
+                    .strokes
+                    .into_iter()
+                    .map(|s| FileDrawStroke {
+                        points: s.points.into_iter().map(|p| [p.x, p.y]).collect(),
+                        color: s.color.into(),
+                        width: s.width,
+                        dashed: s.dashed,
+                        dash_length: s.dash_length,
+                        dash_gap: s.dash_gap,
+                    })
+                    .collect(),
+            },
+            Payload::Line(line) => FilePayload::Line {
+                from: [line.from.x, line.from.y],
+                to: [line.to.x, line.to.y],
+                stroke: line.stroke.into(),
+                stroke_width: line.stroke_width,
+                stroke_dashed: line.stroke_dashed,
+                stroke_dash_length: line.stroke_dash_length,
+                stroke_dash_gap: line.stroke_dash_gap,
+                arrow_start: line.arrow_start,
+                arrow_end: line.arrow_end,
+                arrow_size_ratio: line.arrow_size_ratio,
+            },
+            Payload::CodeBlock(code) => FilePayload::CodeBlock {
+                code: code.code.to_string(),
+                filename: code.filename.to_string(),
+                language: code.language.to_string(),
+                theme: code.theme,
+                font_family: code.font_family.as_ref().map(|family| family.to_string()),
+                width: code.width,
+                height: code.height,
+                font_size: code.font_size,
+                line_height: code.line_height,
+                padding: code.padding,
+                fill: code.fill.into(),
+                stroke: code.stroke.into(),
+                corner_radius: code.corner_radius,
+            },
+            Payload::Markdown(md) => FilePayload::Markdown {
+                markdown: md.markdown.to_string(),
+                filename: md.filename.to_string(),
+                theme: md.theme,
+                font_family: md.font_family.as_ref().map(|family| family.to_string()),
+                preview: md.preview,
+                width: md.width,
+                height: md.height,
+                font_size: md.font_size,
+                line_height: md.line_height,
+                padding: md.padding,
+                fill: md.fill.into(),
+                stroke: md.stroke.into(),
+                corner_radius: md.corner_radius,
+                text_color: md.text_color.into(),
+                muted_color: md.muted_color.into(),
+                accent_color: md.accent_color.into(),
+            },
+            Payload::Bookmark(bm) => FilePayload::Bookmark {
+                label: bm.label.to_string(),
+                width: bm.width,
+                height: bm.height,
+                font_size: bm.font_size,
+                line_height: bm.line_height,
+                padding: bm.padding,
+                fill: bm.fill.into(),
+                stroke: bm.stroke.into(),
+                corner_radius: bm.corner_radius,
+                text_color: bm.text_color.into(),
+            },
+            Payload::TodoList(todo) => FilePayload::TodoList {
+                title: todo.title.to_string(),
+                tasks: todo
+                    .tasks
+                    .iter()
+                    .map(|t| FileTodoTask {
+                        id: t.id,
+                        label: t.label.to_string(),
+                        detail: t.detail.to_string(),
+                        completed: t.completed,
+                        expanded: t.expanded,
+                    })
+                    .collect(),
+                next_task_id: todo.next_task_id,
+                width: todo.width,
+                height: todo.height,
+                padding: todo.padding,
+                row_gap: todo.row_gap,
+                header_height: todo.header_height,
+                footer_height: todo.footer_height,
+                corner_radius: todo.corner_radius,
+                task_corner_radius: todo.task_corner_radius,
+                font_size: todo.font_size,
+                line_height: todo.line_height,
+                task_collapsed_height: todo.task_collapsed_height,
+                task_detail_height: todo.task_detail_height,
+            },
+            Payload::ScheduledTasks(grid) => FilePayload::ScheduledTasks {
+                title: grid.title.to_string(),
+                tasks: grid
+                    .tasks
+                    .iter()
+                    .map(|t| FileScheduledTask {
+                        id: t.id,
+                        name: t.name.to_string(),
+                        color: t.color.into(),
+                        bars: t
+                            .bars
+                            .iter()
+                            .map(|b| FileScheduledBar {
+                                id: b.id,
+                                name: b.name.to_string(),
+                                start: b.start,
+                                end: b.end,
+                            })
+                            .collect(),
+                        next_bar_id: t.next_bar_id,
+                    })
+                    .collect(),
+                granularity: grid.granularity.as_str().to_string(),
+                view_start: grid.view_start,
+                view_end: grid.view_end,
+                next_task_id: grid.next_task_id,
+                time_zoom: grid.time_zoom,
+                scroll_x: grid.scroll_x,
+                width: grid.width,
+                height: grid.height,
+                corner_radius: grid.corner_radius,
+                header_height: grid.header_height,
+                axis_header_height: grid.axis_header_height,
+                footer_height: grid.footer_height,
+                row_height: grid.row_height,
+                label_col_width: grid.label_col_width,
+                scrollbar_height: grid.scrollbar_height,
+                title_font_size: grid.title_font_size,
+                small_font_size: grid.small_font_size,
+            },
+            Payload::CopyFiles(cf) => FilePayload::CopyFiles {
+                label: cf.label.to_string(),
+                width: cf.width,
+                height: cf.height,
+                from_path: cf.from_path.to_string(),
+                to_path: cf.to_path.to_string(),
+                mode: cf.mode.as_str().to_string(),
+                from_name_column_width: cf.from_name_column_width,
+                modal_position: cf.modal_position.map(|p| [p.x, p.y]),
+                selected_paths: cf.selected_paths.iter().map(|s| s.to_string()).collect(),
+                auto_select_new: cf.auto_select_new,
+                background_scan_enabled: cf.background_scan_enabled,
+                background_scan_interval_secs: cf.background_scan_interval_secs,
+                from_folder_expansion_overrides: cf
+                    .from_folder_expansion_overrides
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                to_folder_expansion_overrides: cf
+                    .to_folder_expansion_overrides
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                from_summary_status: cf.from_summary_status.map(|s| s.as_str().to_string()),
+                last_scan_at: cf.last_scan_at,
+                scroll_y: cf.scroll_y,
+                status_filter: cf.status_filter.map(|s| s.as_str().to_string()),
+                corner_radius: cf.corner_radius,
+                header_height: cf.header_height,
+                row_height: cf.row_height,
+                row_gap: cf.row_gap,
+                body_padding: cf.body_padding,
+                filter_row_height: cf.filter_row_height,
+                filter_row_gap: cf.filter_row_gap,
+                scrollbar_width: cf.scrollbar_width,
+                scrollbar_gap: cf.scrollbar_gap,
+                open_button_size: cf.open_button_size,
+                label_font_size: cf.label_font_size,
+                section_font_size: cf.section_font_size,
+                icon_size: cf.icon_size,
+            },
+            Payload::AsciiArtboard(ascii) => FilePayload::AsciiArtboard {
+                title: ascii.title.to_string(),
+                grid_width: ascii.grid_width,
+                grid_height: ascii.grid_height,
+                cell_width: ascii.cell_width,
+                cell_height: ascii.cell_height,
+                content: ascii.content_string(),
+                primary_char: ascii.primary_char.to_string(),
+                secondary_char: ascii.secondary_char.to_string(),
+                font_size: ascii.font_size,
+                header_height: ascii.header_height,
+                border_width: ascii.border_width,
+                corner_radius: ascii.corner_radius,
+                theme: ascii.theme,
+                show_grid: ascii.show_grid,
+            },
+            Payload::ComicGrid(grid) => FilePayload::ComicGrid {
+                width: grid.width,
+                height: grid.height,
+                gap: grid.gap,
+                fill: grid.fill.into(),
+                stroke: grid.stroke.into(),
+                border_width: grid.border_width,
+                corner_radius: grid.corner_radius,
+                root: comic_node_to_file(&grid.root),
+                next_node_id: grid.next_node_id,
+            },
+            Payload::Frame(frame) => FilePayload::Frame {
+                width: frame.width,
+                height: frame.height,
+                fill: frame.fill.into(),
+                stroke: frame.stroke.into(),
+                stroke_width: frame.stroke_width,
+                corner_radius: frame.corner_radius,
+                border_dashed: frame.border_dashed,
+                border_dash_length: frame.border_dash_length,
+                border_dash_gap: frame.border_dash_gap,
+            },
+            Payload::Node(node) => {
+                let (kind, collapsed, params, output) = node_to_serde_parts(&node);
+                FilePayload::Node {
+                    kind,
+                    collapsed,
+                    params,
+                    output,
+                }
+            }
         }
     }
 }
@@ -628,9 +1864,24 @@ impl From<Rgba> for FileRgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{Rgba, Text, TextAlign, VectorPath};
+    use crate::data::{
+        MathOp, NodeKind, NodeParams, NodePayload, OutputSettings, PreviewResolution, Rgba,
+        SocketKey, Text, TextAlign, VectorPath,
+    };
+    use crate::io_v2::{
+        CANVAS_PATH, MANIFEST_PATH, NODES_PATH, OBJECTS_PATH, WIRES_PATH, v2_asset_filename,
+    };
     use crate::math::Vec2;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn find_by_name(doc: &Document, name: &str) -> ObjectId {
+        doc.iter_objects()
+            .find(|(_, obj)| obj.name() == name)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("missing object named {name}"))
+    }
 
     fn sample() -> (Document, ObjectId, ObjectId) {
         let mut doc = Document::new();
@@ -671,6 +1922,82 @@ mod tests {
     }
 
     #[test]
+    fn v2_zip_layout_has_expected_files_and_readable_ids() {
+        let (mut doc, _, image) = sample();
+        let invert = doc
+            .add_node(
+                "Invert",
+                NodePayload::from_params(NodeParams::Invert { amount: 75.0 }, false),
+                Transform2D {
+                    translation: Vec2::new(300.0, 40.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        let output = doc
+            .add_node(
+                "Final",
+                NodePayload::from_params(
+                    NodeParams::ImageOutput(OutputSettings {
+                        auto_enabled: true,
+                        auto_delay_ms: 150,
+                        preview: PreviewResolution::LongEdge(128),
+                        auto_save_enabled: true,
+                        auto_save_path: Some("renders/final.png".to_string()),
+                    }),
+                    false,
+                ),
+                Transform2D {
+                    translation: Vec2::new(620.0, 40.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        doc.connect(image, SocketKey::IMAGE, invert, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(invert, SocketKey::IMAGE, output, SocketKey::IMAGE)
+            .unwrap();
+
+        let saved = save_duckx(&doc).unwrap();
+        let archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        assert!(names.contains(&MANIFEST_PATH.to_string()));
+        assert!(names.contains(&CANVAS_PATH.to_string()));
+        assert!(names.contains(&OBJECTS_PATH.to_string()));
+        assert!(names.contains(&NODES_PATH.to_string()));
+        assert!(names.contains(&WIRES_PATH.to_string()));
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("assets/") && n.ends_with(".bin"))
+        );
+
+        let (_, files) = split_v2_package(&saved);
+        let wires_str = String::from_utf8_lossy(
+            files
+                .iter()
+                .find(|(n, _)| n == WIRES_PATH)
+                .map(|(_, b)| b.as_slice())
+                .unwrap(),
+        );
+        assert!(wires_str.contains("o2.image"));
+        assert!(wires_str.contains("n1.image"));
+        assert!(wires_str.contains("n2.image"));
+
+        let loaded = load_duckx(&saved).unwrap();
+        assert_eq!(loaded.object_count(), 5);
+        assert_eq!(loaded.connection_count(), 2);
+        let l_img = find_by_name(&loaded, "photo");
+        let l_inv = find_by_name(&loaded, "Invert");
+        let l_out = find_by_name(&loaded, "Final");
+        assert_eq!(loaded.object_payload(l_inv), doc.object_payload(invert));
+        assert_eq!(loaded.object_payload(l_out), doc.object_payload(output));
+        assert_eq!(loaded.upstream_subgraph(l_out), vec![l_img, l_inv, l_out]);
+    }
+
+    #[test]
     fn rectangle_and_image_round_trip() {
         let (doc, frame, image) = sample();
         let asset = match doc.object_payload(image).unwrap() {
@@ -679,128 +2006,241 @@ mod tests {
         };
         let saved = save_duckx(&doc).unwrap();
         let loaded = load_duckx(&saved).unwrap();
-        assert_eq!(loaded.object(frame).unwrap().name(), "frame");
-        assert_eq!(loaded.object(image).unwrap().parent(), Some(frame));
+        let l_frame = find_by_name(&loaded, "frame");
+        let l_image = find_by_name(&loaded, "photo");
+        assert_eq!(loaded.object(l_image).unwrap().parent(), Some(l_frame));
         assert_eq!(
-            loaded.object(frame).unwrap().transform().translation,
+            loaded.object(l_frame).unwrap().transform().translation,
             Vec2::new(5.0, 6.0)
         );
-        assert_eq!(loaded.object_payload(frame), doc.object_payload(frame));
-        assert_eq!(loaded.object_payload(image), doc.object_payload(image));
+        assert_eq!(loaded.object_payload(l_frame), doc.object_payload(frame));
+        assert_eq!(loaded.object_payload(l_image), doc.object_payload(image));
         assert_eq!(&loaded.asset_bytes(asset).unwrap()[..], b"same-pixels");
         assert_eq!(loaded.asset_count(), 1);
-        assert_eq!(loaded.hit_test(Vec2::new(10.0, 10.0)), Some(frame));
+        assert_eq!(loaded.hit_test(Vec2::new(10.0, 10.0)), Some(l_frame));
         assert_eq!(loaded.object_count(), 3);
     }
 
     #[test]
-    fn a_path_round_trips_handles_and_the_closed_flag() {
+    fn all_node_kinds_and_wires_round_trip() {
         let mut doc = Document::new();
-        let path = VectorPath::try_new(
-            vec![
-                PathPoint {
-                    anchor: Vec2::new(1.0, 2.0),
-                    handle_in: None,
-                    handle_out: Some(Vec2::new(3.0, -1.0)),
-                },
-                PathPoint::corner(Vec2::new(8.0, 5.0)),
-                PathPoint {
-                    anchor: Vec2::new(4.0, 9.0),
-                    handle_in: Some(Vec2::new(0.5, 0.25)),
-                    handle_out: None,
-                },
-            ],
-            false,
-        )
-        .unwrap();
-        let id = doc
-            .add_path("stroke", path, Transform2D::IDENTITY, None)
-            .unwrap();
-        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
-        assert_eq!(loaded.object_payload(id), doc.object_payload(id));
-    }
-
-    #[test]
-    fn an_old_rectangle_record_loads_as_a_path() {
-        let (doc, frame, _) = sample();
-        let sharp = rewrite_json(&save_duckx(&doc).unwrap(), |value| {
-            let payload = value.get_mut("objects").unwrap().as_array_mut().unwrap()[0]
-                .get_mut("payload")
-                .unwrap();
-            *payload = serde_json::json!({
-                "type": "rectangle",
-                "width": 12.0,
-                "height": 8.0,
-                "corner_radius": 0.0
-            });
-        });
-        let loaded = load_duckx(&sharp).unwrap();
-        let Payload::Path(path) = loaded.object_payload(frame).unwrap() else {
-            panic!("expected a path");
-        };
-        assert!(path.closed);
-        assert_eq!(path.points.len(), 4);
-        assert!(
-            path.points
-                .iter()
-                .all(|point| point.handle_in.is_none() && point.handle_out.is_none())
-        );
-
-        let rounded = rewrite_json(&save_duckx(&doc).unwrap(), |value| {
-            let payload = value.get_mut("objects").unwrap().as_array_mut().unwrap()[0]
-                .get_mut("payload")
-                .unwrap();
-            *payload = serde_json::json!({
-                "type": "rectangle",
-                "width": 12.0,
-                "height": 8.0,
-                "corner_radius": 3.0
-            });
-        });
-        let loaded = load_duckx(&rounded).unwrap();
-        let Payload::Path(path) = loaded.object_payload(frame).unwrap() else {
-            panic!("expected a path");
-        };
-        assert!(path.points.len() > 4);
-    }
-
-    #[test]
-    fn a_package_without_connections_still_loads() {
-        let (doc, _, _) = sample();
-        let saved = save_duckx(&doc).unwrap();
-        let edited = rewrite_json(&saved, |value| {
-            value.as_object_mut().unwrap().remove("connections");
-        });
-        let loaded = load_duckx(&edited).unwrap();
-        assert_eq!(loaded.connection_count(), 0);
-        assert_eq!(loaded.object_count(), doc.object_count());
-    }
-
-    #[test]
-    fn image_connection_round_trips() {
-        let (mut doc, _, image) = sample();
-        let copy = doc
-            .iter_objects()
-            .find(|(_, object)| object.name() == "photo-copy")
-            .map(|(id, _)| id)
-            .unwrap();
-        let wire = doc
-            .connect(
-                image,
-                crate::SocketKey::IMAGE,
-                copy,
-                crate::SocketKey::IMAGE,
+        let v = doc
+            .add_node(
+                "Val",
+                NodePayload::from_params(NodeParams::Value { value: 42.5 }, true),
+                Transform2D::IDENTITY,
+                None,
             )
             .unwrap();
-        let saved = save_duckx(&doc).unwrap();
-        let mut loaded = load_duckx(&saved).unwrap();
-        assert_eq!(loaded.connection(wire).unwrap().to_object, copy);
-        assert_eq!(loaded.object_payload(copy), doc.object_payload(copy));
-        let source = match doc.object_payload(image).unwrap() {
-            Payload::Image(image) => image.asset,
-            other => panic!("expected image, got {other:?}"),
+        let m = doc
+            .add_node(
+                "Math",
+                NodePayload::from_params(
+                    NodeParams::Math {
+                        op: MathOp::Mul,
+                        a: 1.0,
+                        b: 3.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let lvl = doc
+            .add_node(
+                "Levels",
+                NodePayload::from_params(
+                    NodeParams::Levels {
+                        in_black: 10.0,
+                        in_white: 240.0,
+                        gamma: 1.2,
+                        out_black: 5.0,
+                        out_white: 250.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(v, SocketKey::VALUE, m, SocketKey::A).unwrap();
+        doc.connect(m, SocketKey::RESULT, lvl, SocketKey::GAMMA)
+            .unwrap();
+        doc.connect(lvl, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Val")),
+            doc.object_payload(v)
+        );
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Math")),
+            doc.object_payload(m)
+        );
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Levels")),
+            doc.object_payload(lvl)
+        );
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Out")),
+            doc.object_payload(out)
+        );
+        assert_eq!(loaded.connection_count(), 3);
+    }
+
+    #[test]
+    fn v2_round_trips_every_node_kind() {
+        let mut doc = Document::new();
+        let mut ids = Vec::new();
+        for (idx, &kind) in NodeKind::ALL.iter().enumerate() {
+            let mut payload = NodePayload::new(kind);
+            if let NodeParams::Channels { ref mut mode } = payload.params {
+                *mode = crate::ChannelMode::Combine;
+            }
+            if let NodeParams::VectorXy { ref mut mode, .. } = payload.params {
+                *mode = crate::VectorXyMode::Combine;
+            }
+            let id = doc
+                .add_node(
+                    format!("Node_{idx}"),
+                    payload,
+                    Transform2D {
+                        translation: Vec2::new(idx as f32 * 260.0, 40.0),
+                        ..Transform2D::IDENTITY
+                    },
+                    None,
+                )
+                .expect("add node");
+            ids.push(id);
+        }
+
+        let bytes = save_duckx(&doc).expect("save every node kind");
+        let loaded = load_duckx(&bytes).expect("load every node kind");
+        assert_eq!(ids.len(), NodeKind::ALL.len());
+        for id in ids {
+            assert_eq!(loaded.object_payload(id), doc.object_payload(id));
+        }
+    }
+
+    #[test]
+    fn locked_node_frame_and_content_scale_round_trip() {
+        let mut doc = Document::new();
+        let mut settings = OutputSettings::default();
+        settings.preview = PreviewResolution::Percent(100);
+        let mut locked = NodePayload::from_params(NodeParams::ImageOutput(settings), false);
+        locked.set_frame_size(320.0, 280.0);
+        locked.scale_metrics(1.5);
+        doc.add_node(
+            "Locked",
+            locked,
+            Transform2D {
+                translation: Vec2::new(10.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_node(
+            "Plain",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let mut width_only = NodePayload::from_params(NodeParams::Invert { amount: 40.0 }, false);
+        width_only.set_frame_size(320.0, 180.0);
+        doc.add_node("WidthOnly", width_only, Transform2D::IDENTITY, None)
+            .unwrap();
+
+        let before_locked = doc.object_payload(find_by_name(&doc, "Locked")).unwrap();
+        let before_plain = doc.object_payload(find_by_name(&doc, "Plain")).unwrap();
+        let before_width = doc.object_payload(find_by_name(&doc, "WidthOnly")).unwrap();
+        let Payload::Node(locked_node) = &before_locked else {
+            panic!("locked node");
         };
-        assert_eq!(loaded.evaluated_image(copy), Some(source));
+        assert!((locked_node.width - 320.0).abs() < 1e-3);
+        assert!((locked_node.height - 280.0).abs() < 1e-3);
+        assert!((locked_node.content_scale - 1.5).abs() < 1e-3);
+        assert!(locked_node.width_locked);
+        assert!(locked_node.height_locked);
+        let Payload::Node(plain_node) = &before_plain else {
+            panic!("plain node");
+        };
+        assert!(plain_node.width_locked);
+        assert!(!plain_node.height_locked);
+        assert!((plain_node.content_scale - 1.0).abs() < 1e-4);
+        assert!((plain_node.width - NodeKind::Value.default_width()).abs() < 1e-3);
+        let Payload::Node(width_node) = &before_width else {
+            panic!("width-only node");
+        };
+        let invert_height = NodePayload::computed_height(&width_node.params, width_node.collapsed);
+        assert!((invert_height - 104.0).abs() < 1e-3);
+        assert!((width_node.width - 320.0).abs() < 1e-3);
+        assert!((width_node.height - invert_height).abs() < 1e-3);
+        assert!(width_node.width_locked);
+        assert!(!width_node.height_locked);
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let Payload::Node(loaded_locked) = loaded
+            .object_payload(find_by_name(&loaded, "Locked"))
+            .unwrap()
+        else {
+            panic!("loaded locked node");
+        };
+        assert!((loaded_locked.width - 320.0).abs() < 1e-3);
+        assert!((loaded_locked.height - 280.0).abs() < 1e-3);
+        assert!((loaded_locked.content_scale - 1.5).abs() < 1e-3);
+        assert!(loaded_locked.width_locked);
+        assert!(loaded_locked.height_locked);
+        assert_eq!(
+            loaded_locked.params,
+            NodeParams::ImageOutput(OutputSettings {
+                preview: PreviewResolution::Percent(100),
+                ..OutputSettings::default()
+            })
+        );
+        let Payload::Node(loaded_width) = loaded
+            .object_payload(find_by_name(&loaded, "WidthOnly"))
+            .unwrap()
+        else {
+            panic!("loaded width-only node");
+        };
+        assert!((loaded_width.width - 320.0).abs() < 1e-3);
+        assert!((loaded_width.height - invert_height).abs() < 1e-3);
+        assert!(loaded_width.width_locked);
+        assert!(!loaded_width.height_locked);
+        assert_eq!(loaded_width.params, NodeParams::Invert { amount: 40.0 });
+        let Payload::Node(loaded_plain) = loaded
+            .object_payload(find_by_name(&loaded, "Plain"))
+            .unwrap()
+        else {
+            panic!("loaded plain node");
+        };
+        assert!(loaded_plain.width_locked);
+        assert!(!loaded_plain.height_locked);
+        assert!((loaded_plain.width - NodeKind::Value.default_width()).abs() < 1e-3);
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Plain")),
+            Some(before_plain)
+        );
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Locked")),
+            Some(before_locked)
+        );
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "WidthOnly")),
+            Some(before_width)
+        );
     }
 
     #[test]
@@ -824,8 +2264,8 @@ mod tests {
     fn unknown_json_field_is_rejected() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
-        let edited = rewrite_json(&saved, |value| {
-            value.get_mut("objects").unwrap().as_array_mut().unwrap()[0]
+        let edited = rewrite_v2_json(&saved, OBJECTS_PATH, |value| {
+            value.as_array_mut().unwrap()[0]
                 .as_object_mut()
                 .unwrap()
                 .insert("future".to_string(), serde_json::json!(1));
@@ -835,82 +2275,349 @@ mod tests {
     }
 
     #[test]
+    fn unknown_zip_entry_is_rejected() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        files.push(("extra/junk.txt".to_string(), b"hi".to_vec()));
+        let edited = pack_v2_package(&files);
+        let err = load_duckx(&edited).unwrap_err();
+        assert_eq!(err.to_string(), "unknown zip entry");
+    }
+
+    #[test]
     fn asset_hash_mismatch_is_rejected() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
-        let edited = rewrite_assets(&saved, b"tampered");
+        let (_, mut files) = split_v2_package(&saved);
+        for (name, blob) in &mut files {
+            if name.starts_with("assets/") {
+                *blob = b"tampered".to_vec();
+            }
+        }
+        let edited = pack_v2_package(&files);
         let err = load_duckx(&edited).unwrap_err();
         assert_eq!(err.to_string(), "asset hash does not match its path");
     }
 
-    fn rewrite_json(pkg: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-        let (mut json, files) = split_package(pkg);
-        let mut value: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        edit(&mut value);
-        json = serde_json::to_vec_pretty(&value).unwrap();
-        pack_package(&json, &files)
-    }
-
-    fn rewrite_assets(pkg: &[u8], bytes: &[u8]) -> Vec<u8> {
-        let (json, mut files) = split_package(pkg);
-        for (_, blob) in &mut files {
-            *blob = bytes.to_vec();
-        }
-        pack_package(&json, &files)
-    }
-
-    #[test]
-    fn text_round_trips_content_and_style() {
-        let mut doc = Document::new();
-        let mut text = Text::new("hello\nสวัสดี");
-        text.color = Rgba::new(0.1, 0.2, 0.3, 1.0);
-        text.fill = Rgba::new(1.0, 1.0, 1.0, 0.5);
-        text.italic = true;
-        text.align = TextAlign::Center;
-        text.font_family = Some(std::sync::Arc::from("Arial"));
-        let id = doc
-            .add_text("note", text, Transform2D::IDENTITY, None)
-            .unwrap();
-        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
-        let Payload::Text(text) = loaded.object_payload(id).unwrap() else {
-            panic!("expected text");
-        };
-        assert_eq!(text.content.as_ref(), "hello\nสวัสดี");
-        assert_eq!(text.align, TextAlign::Center);
-        assert!(text.italic);
-        assert_eq!(text.font_family.as_deref(), Some("Arial"));
-        assert!((text.color.r - 0.1).abs() < 1e-6);
-    }
-
-    fn split_package(pkg: &[u8]) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    fn split_v2_package(pkg: &[u8]) -> (Vec<String>, Vec<(String, Vec<u8>)>) {
         let mut archive = ZipArchive::new(Cursor::new(pkg)).unwrap();
-        let mut json = Vec::new();
+        let mut names = Vec::new();
         let mut files = Vec::new();
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).unwrap();
             let name = entry.name().to_string();
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).unwrap();
-            if name == DOCUMENT_PATH {
-                json = buf;
-            } else {
-                files.push((name, buf));
-            }
+            names.push(name.clone());
+            files.push((name, buf));
         }
-        (json, files)
+        (names, files)
     }
 
-    fn pack_package(json: &[u8], files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    fn pack_v2_package(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());
         let mut zip = ZipWriter::new(&mut cursor);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zip.start_file(DOCUMENT_PATH, options).unwrap();
-        zip.write_all(json).unwrap();
         for (name, bytes) in files {
             zip.start_file(name, options).unwrap();
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap();
         cursor.into_inner()
+    }
+
+    fn rewrite_v2_json(
+        pkg: &[u8],
+        target_entry: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Vec<u8> {
+        let (_, mut files) = split_v2_package(pkg);
+        if let Some((_, blob)) = files.iter_mut().find(|(name, _)| name == target_entry) {
+            let mut value: serde_json::Value = serde_json::from_slice(blob).unwrap();
+            edit(&mut value);
+            *blob = serde_json::to_vec_pretty(&value).unwrap();
+        }
+        pack_v2_package(&files)
+    }
+
+    #[test]
+    fn text_draw_line_code_markdown_bookmark_todo_scheduled_ascii_copyfiles_comic_round_trip() {
+        let mut doc = Document::new();
+
+        let mut text = Text::new("hello\nสวัสดี");
+        text.italic = true;
+        text.align = TextAlign::Center;
+        text.set_range_color(0..5, Rgba::new(0.9, 0.1, 0.1, 1.0));
+        let t_id = doc
+            .add_text("note", text, Transform2D::IDENTITY, None)
+            .unwrap();
+
+        let (draw, d_t) = Draw::from_stroke(DrawStroke {
+            points: vec![Vec2::new(10.0, 20.0), Vec2::new(40.0, 55.0)],
+            color: Rgba::new(0.2, 0.4, 0.8, 1.0),
+            width: 3.5,
+            dashed: true,
+            dash_length: 8.0,
+            dash_gap: 5.0,
+        })
+        .unwrap();
+        let d_id = doc
+            .add_draw(
+                "Draw 1",
+                draw,
+                Transform2D {
+                    translation: d_t,
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+
+        let (line, l_t) =
+            Line::from_endpoints(Vec2::new(0.0, 0.0), Vec2::new(80.0, 0.0), Rgba::BLACK, 2.0);
+        let l_id = doc
+            .add_line(
+                "Line 1",
+                line,
+                Transform2D {
+                    translation: l_t,
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+
+        let c_id = doc
+            .add_code_block(
+                "Code 1",
+                CodeBlock::new("fn hi() {}", "rust", "hi.rs"),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let m_id = doc
+            .add_markdown(
+                "Markdown 1",
+                Markdown::new("# Hi", "hi.md"),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let b_id = doc
+            .add_bookmark(
+                "Bookmark",
+                Bookmark::new("Section", Rgba::BLACK, Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let todo_id = doc
+            .add_todo_list("Todo", TodoList::new(), Transform2D::IDENTITY, None)
+            .unwrap();
+        let sched_id = doc
+            .add_scheduled_tasks(
+                "Schedule",
+                ScheduledTasks::new(),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let mut board = AsciiArtboard::new();
+        crate::draw_rect(&mut board, 1, 1, 6, 4, crate::AsciiBoxStyle::Double);
+        let asc_id = doc
+            .add_ascii_artboard("Ascii", board, Transform2D::IDENTITY, None)
+            .unwrap();
+        let cf_id = doc
+            .add_copy_files(
+                "Copy",
+                CopyFiles::with_label("Copy"),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        for (orig_id, name) in [
+            (t_id, "note"),
+            (d_id, "Draw 1"),
+            (l_id, "Line 1"),
+            (c_id, "Code 1"),
+            (m_id, "Markdown 1"),
+            (b_id, "Bookmark"),
+            (todo_id, "Todo"),
+            (sched_id, "Schedule"),
+            (asc_id, "Ascii"),
+            (cf_id, "Copy"),
+        ] {
+            let lid = find_by_name(&loaded, name);
+            assert_eq!(loaded.object_payload(lid), doc.object_payload(orig_id));
+        }
+    }
+
+    #[test]
+    fn comic_grid_round_trips_with_extensioned_assets() {
+        let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
+        let crate::OpResult::Done(id) = session.exec(crate::AddObject {
+            name: "Comic Grid".into(),
+            object: crate::NewObject::ComicGrid(ComicGrid::with_size(500.0, 700.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add comic grid");
+        };
+        assert!(
+            session
+                .exec(crate::AssignComicPanelImages {
+                    id,
+                    assignments: vec![(0, b"\x89PNG\r\n\x1a\npanel-zero".to_vec())],
+                })
+                .is_done()
+        );
+        let pkg = save_duckx(session.document()).unwrap();
+        let loaded = load_duckx(&pkg).unwrap();
+        let lid = find_by_name(&loaded, "Comic Grid");
+        assert_eq!(
+            loaded.object_payload(lid),
+            session.document().object_payload(id)
+        );
+    }
+
+    #[test]
+    fn view_selection_and_meta_round_trip() {
+        let (doc, frame, image) = sample();
+        let bytes = save_duckx_package(
+            &doc,
+            SaveOptions {
+                view: Some(SavedView {
+                    pan: [120.5, -44.25],
+                    zoom: 1.75,
+                }),
+                selection: vec![image, frame, image],
+                app_name: Some("duckx-canvas".to_string()),
+                app_version: Some("0.4.0".to_string()),
+            },
+        )
+        .unwrap();
+
+        let loaded = load_duckx_package(&bytes).unwrap();
+        assert_eq!(loaded.origin, PackageOrigin::V2);
+        assert_eq!(
+            loaded.view,
+            Some(LoadedView::WorldCenter(SavedView {
+                pan: [120.5, -44.25],
+                zoom: 1.75,
+            }))
+        );
+        let l_image = find_by_name(&loaded.document, "photo");
+        let l_frame = find_by_name(&loaded.document, "frame");
+        assert_eq!(loaded.selection, vec![l_image, l_frame]);
+        let meta = loaded.meta.expect("meta persisted");
+        assert_eq!(meta.app_name, "duckx-canvas");
+        assert_eq!(meta.app_version, "0.4.0");
+        assert!(meta.saved_at_unix > 0);
+    }
+
+    #[test]
+    fn already_compressed_png_uses_stored_while_json_uses_deflated() {
+        let mut doc = Document::new();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec();
+        let asset_id = crate::content_digest(&png_bytes);
+        doc.add_image("Photo", 10.0, 10.0, &png_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+
+        let bytes = save_duckx_package(&doc, SaveOptions::default()).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let manifest_entry = archive.by_name(MANIFEST_PATH).unwrap();
+        assert_eq!(manifest_entry.compression(), CompressionMethod::Deflated);
+        drop(manifest_entry);
+        let img_entry = archive
+            .by_name(&format!(
+                "assets/{}",
+                v2_asset_filename(asset_id, &png_bytes)
+            ))
+            .unwrap();
+        assert_eq!(img_entry.compression(), CompressionMethod::Stored);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("duckx-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("board.duckx");
+
+        let (doc1, _, _) = sample();
+        save_duckx_to_path(&target, &doc1, SaveOptions::default()).unwrap();
+
+        let mut doc2 = Document::new();
+        doc2.add_path(
+            "updated",
+            VectorPath::rectangle(50.0, 40.0, 4.0),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        save_duckx_to_path(&target, &doc2, SaveOptions::default()).unwrap();
+
+        let loaded = load_duckx_path(&target).unwrap();
+        assert_eq!(loaded.document.object_count(), 1);
+        assert_eq!(
+            loaded
+                .document
+                .object(find_by_name(&loaded.document, "updated"))
+                .unwrap()
+                .name(),
+            "updated"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["board.duckx".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_duckx_package_auto_detects_legacy_v4() {
+        let legacy_manifest = r#"{
+  "format": "duckx",
+  "version": 4,
+  "meta": { "saved_at_unix": 100, "app_name": "duckx-canvas", "app_version": "0.3.2" },
+  "canvas": { "zoom": 1.5, "pan": { "x": 10.0, "y": -20.0 } },
+  "editor": { "next_object_id": 5, "selected_object_ids": [1] },
+  "assets": [],
+  "objects": [
+    {
+      "kind": "rectangle",
+      "id": 1,
+      "name": "Box",
+      "transform": { "position": { "x": 0.0, "y": 0.0 }, "rotation_degrees": 0.0, "scale": { "x": 1.0, "y": 1.0 } },
+      "size": { "width": 40.0, "height": 20.0 },
+      "radius": 0.0
+    }
+  ]
+}"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("document.json", options).unwrap();
+            zip.write_all(legacy_manifest.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let loaded = load_duckx_package(&cursor.into_inner()).unwrap();
+        assert_eq!(
+            loaded.view,
+            Some(LoadedView::LegacyScreenPan {
+                pan: [10.0, -20.0],
+                zoom: 1.5,
+            })
+        );
+        assert_eq!(loaded.selection.len(), 1);
+        assert!(matches!(loaded.origin, PackageOrigin::LegacyV4(_)));
     }
 }

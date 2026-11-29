@@ -14,16 +14,18 @@ use gpui::{
 use gpui_duckx::{
     Badge, Button, CanvasGrid, CanvasHandle, CanvasPointer, CanvasSelection, CanvasShape,
     CanvasWorkspace, Color, Column, ContextMenu, Divider, DrivenBadge, DropdownOption, FillPreview,
-    Frame, FrameTier, Icon, NodeCard, NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay,
-    NodeStatusKind, ObjectBar, Row, ScaleHandle, SegmentedOption, SelectionHandle,
+    Frame, FrameTier, NewDocumentModal, NodeCard, NodeConnectFlow, NodeField, NodeFileFilter,
+    NodeFlowTargetAction, NodeSocketOverlay, NodeStatusKind, NodeWireCut, NumberInput, ObjectBar,
+    ObjectBarFollow, ObjectBarItem, ObjectBarPlacement, OpenDocumentModal, PopoverPlacement,
+    RecentDocumentEntry, Row, ScaleHandle, SegmentedControl, SegmentedOption, SelectionHandle,
     SelectionMarquee, SelectionOverlay, Slider, SocketDefUi, SocketDirectionUi, SocketPicker,
-    SocketTypeUi, SurfaceKind, Switch, Text, ToggleButton, ToolDock, WindowTitleBar, WirePreview,
-    chrome_layout as layout, desktop::selection::box_corners, hit_test_shapes,
-    socket_wire_anchor_by_key_with_width, to_hsla, wire_bezier_point, wire_hit_test,
-    wire_intersects_segment,
+    SocketTypeUi, SurfaceKind, Switch, Text, ToggleButton, ToolDock, WIRE_HIT_TOLERANCE_PX,
+    WindowTitleBar, WireCutOverlay, WirePreview, chrome_layout as layout,
+    desktop::selection::box_corners, hit_test_shapes, socket_picker_position,
+    socket_wire_anchor_by_key_with_width, to_hsla, wire_hit_test,
 };
 
-use crate::state::{NodeConnectFlow, NodeDemoWire, NodeObjDrag, NodeWireCut, StoryId};
+use crate::state::{NodeDemoWire, NodeObjDrag, StoryId};
 use crate::stories::{bind, bind0, component_header_card, section_card, section_card_controls};
 use crate::story_shell::StoryApp;
 
@@ -664,6 +666,163 @@ pub fn render_object_bar(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyE
         )
         .child(empty_zoom_bar);
 
+    let follow_anchor = Bounds::new(
+        point(
+            px(app.state.objbar_follow_pos[0]),
+            px(app.state.objbar_follow_pos[1]),
+        ),
+        size(px(180.0), px(96.0)),
+    );
+    let follow_placement = app.state.objbar_follow_placement;
+    let stroke_width_item = ObjectBarItem::number(
+        "story-follow-stroke-w",
+        app.state.island_object_bar.stroke_width,
+        0.0..=32.0,
+    )
+    .icon("line")
+    .integer()
+    .tooltip("Stroke width")
+    .on_change(bind(cx, |this, v, _, cx| {
+        this.state.island_object_bar.stroke_width = v;
+        cx.notify();
+    }))
+    .on_icon_click(bind0(cx, |this, _, cx| {
+        this.state.objbar_dash_open = !this.state.objbar_dash_open;
+        cx.notify();
+    }));
+
+    let dash_popover = ObjectBarItem::popover_for("story-follow-dash-pop", stroke_width_item)
+        .open(app.state.objbar_dash_open)
+        .placement(PopoverPlacement::BottomLeft)
+        .frame(Frame::medium().row().align_center())
+        .on_close(bind0(cx, |this, _, cx| {
+            this.state.objbar_dash_open = false;
+            cx.notify();
+        }))
+        .content({
+            let dashed = app.state.objbar_stroke_dashed;
+            let dash_len = app.state.objbar_dash_length;
+            let dash_gap = app.state.objbar_dash_gap;
+            let cx_toggle = cx.entity();
+            let cx_len = cx.entity();
+            let cx_gap = cx.entity();
+            move |theme, density| {
+                Row::new()
+                    .gap_small()
+                    .align_center(true)
+                    .theme(theme.clone())
+                    .child(
+                        Button::icon_square("square-dashed")
+                            .id("story-dash-toggle")
+                            .small()
+                            .selected(dashed)
+                            .tooltip("Dashed stroke")
+                            .on_click(move |_, cx| {
+                                cx_toggle.update(cx, |this, cx| {
+                                    this.state.objbar_stroke_dashed =
+                                        !this.state.objbar_stroke_dashed;
+                                    cx.notify();
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .child(
+                        NumberInput::new("story-dash-len", dash_len, 1.0..=64.0)
+                            .compact()
+                            .integer()
+                            .show_steppers(false)
+                            .width(NumberInput::compact_digits_width(3, theme, density))
+                            .tooltip("Dash length")
+                            .on_change(move |v, _, cx| {
+                                cx_len.update(cx, |this, cx| {
+                                    this.state.objbar_dash_length = v;
+                                    cx.notify();
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .child(
+                        NumberInput::new("story-dash-gap", dash_gap, 1.0..=64.0)
+                            .compact()
+                            .integer()
+                            .show_steppers(false)
+                            .width(NumberInput::compact_digits_width(3, theme, density))
+                            .tooltip("Dash gap")
+                            .on_change(move |v, _, cx| {
+                                cx_gap.update(cx, |this, cx| {
+                                    this.state.objbar_dash_gap = v;
+                                    cx.notify();
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .into_any_element()
+            }
+        });
+
+    let follow_bar = ObjectBar::empty()
+        .id("story-objbar-follow-demo")
+        .follow_with(ObjectBarFollow::new(follow_anchor).placement(follow_placement))
+        .section([dash_popover])
+        .theme(theme.clone())
+        .density(density);
+
+    let follow_preview = Column::new()
+        .fill()
+        .gap_medium()
+        .theme(theme.clone())
+        .child(
+            Row::new().wrap().gap_small().theme(theme.clone()).children(
+                ObjectBarPlacement::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, p)| {
+                        Button::new(format!("{p:?}"))
+                            .id(SharedString::from(format!("story-follow-plc-{ix}")))
+                            .small()
+                            .selected(follow_placement == p)
+                            .on_click(bind0(cx, move |this, _, cx| {
+                                this.state.objbar_follow_placement = p;
+                                this.state.objbar_follow_pos = match p {
+                                    ObjectBarPlacement::BottomLeft
+                                    | ObjectBarPlacement::BottomCenter
+                                    | ObjectBarPlacement::BottomRight => [120.0, 72.0],
+                                    _ => [120.0, 148.0],
+                                };
+                                cx.notify();
+                            }))
+                            .theme(theme.clone())
+                            .density(density)
+                    }),
+            ),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(280.0))
+                .rounded(px(theme.frame.radius(FrameTier::Medium)))
+                .bg(to_hsla(theme.canvas.bg))
+                .border_1()
+                .border_color(to_hsla(theme.border))
+                .child(
+                    div()
+                        .absolute()
+                        .left(follow_anchor.origin.x)
+                        .top(follow_anchor.origin.y)
+                        .w(follow_anchor.size.width)
+                        .h(follow_anchor.size.height)
+                        .rounded(px(theme.frame.radius(FrameTier::Small)))
+                        .bg(to_hsla(theme.accent.opacity(0.18)))
+                        .border_1()
+                        .border_color(to_hsla(theme.accent)),
+                )
+                .child(follow_bar),
+        );
+
     vec![
         component_header_card(StoryId::ObjectBar, app, cx),
         section_card(
@@ -679,6 +838,13 @@ pub fn render_object_bar(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyE
             theme,
             density,
             composable_examples,
+        ),
+        section_card(
+            "Follow ObjectBar & Dash Popover",
+            "ObjectBarFollow placement, auto-flip, and ObjectBarItem::popover_for",
+            theme,
+            density,
+            follow_preview,
         ),
     ]
 }
@@ -1232,7 +1398,7 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
     let connected_count = wires.len();
     let flow = &app.state.node_demo_flow;
     let is_idle = matches!(flow, NodeConnectFlow::Idle);
-    let is_carrying = matches!(flow, NodeConnectFlow::CarryingWire { .. });
+    let is_carrying = flow.is_carrying();
     let is_cutting = app.state.node_demo_cut.is_some();
     let is_moving_node = app.state.node_demo_obj_drag.is_some();
     let moving_obj_idx = app.state.node_demo_obj_drag.as_ref().map(|d| d.obj_idx);
@@ -1240,8 +1406,8 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
     let (flow_badge_text, flow_badge_color, flow_badge_filled): (String, Option<Color>, bool) =
         match flow {
             NodeConnectFlow::Idle => ("Command: idle".to_string(), None, false),
-            NodeConnectFlow::PickingOutput { source_obj } => (
-                format!("get_socket({})", OBJ_SPECS[*source_obj].name),
+            NodeConnectFlow::PickingOutput { source } => (
+                format!("get_socket({})", OBJ_SPECS[*source].name),
                 Some(theme.accent),
                 true,
             ),
@@ -1250,12 +1416,8 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 Some(ty.color(theme)),
                 true,
             ),
-            NodeConnectFlow::PickingInput { target_obj, ty, .. } => (
-                format!(
-                    "set_socket({}) [{}]",
-                    OBJ_SPECS[*target_obj].name,
-                    ty.label()
-                ),
+            NodeConnectFlow::PickingInput { target, ty, .. } => (
+                format!("set_socket({}) [{}]", OBJ_SPECS[*target].name, ty.label()),
                 Some(ty.color(theme)),
                 true,
             ),
@@ -1287,7 +1449,7 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                     let src = this.state.node_demo_selected_obj;
                     this.state.node_demo_cut = None;
                     this.state.node_demo_hovered_wire = None;
-                    this.state.node_demo_flow = NodeConnectFlow::PickingOutput { source_obj: src };
+                    this.state.node_demo_flow.open_output(src);
                     this.state.island_last_action = SharedString::from(format!(
                         "get_socket({}) → choose output value",
                         OBJ_SPECS[src].name
@@ -1306,7 +1468,7 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 .ghost()
                 .icon("x")
                 .on_click(bind0(cx, |this, _, cx| {
-                    this.state.node_demo_flow = NodeConnectFlow::Idle;
+                    this.state.node_demo_flow.cancel();
                     this.state.node_demo_active_socket = None;
                     this.state.island_last_action = "Cancelled socket connection".into();
                     cx.notify();
@@ -1467,17 +1629,10 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             .collect(),
     );
 
-    let cut_preview = app.state.node_demo_cut.as_ref().and_then(|cut| {
-        let dx = (cut.current.x - cut.start.x).as_f32();
-        let dy = (cut.current.y - cut.start.y).as_f32();
-        (dx * dx + dy * dy >= 16.0).then_some((cut.start, cut.current))
-    });
-    let cut_hit_indices: Vec<usize> = if let Some((cs, ce)) = cut_preview {
+    let cut_hit_indices: Vec<usize> = if let Some(cut) = app.state.node_demo_cut.as_ref() {
         rendered_wires
             .iter()
-            .filter_map(|(ix, _, from, to)| {
-                wire_intersects_segment(*from, *to, cs, ce).then_some(*ix)
-            })
+            .filter_map(|(ix, _, from, to)| cut.hits_wire(*from, *to).then_some(*ix))
             .collect()
     } else {
         Vec::new()
@@ -1553,34 +1708,16 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                             );
                             let old = this.state.node_demo_obj_positions[obj_idx];
                             if next != old {
-                                let shift_x = next.x - old.x;
-                                let shift_y = next.y - old.y;
                                 this.state.node_demo_obj_positions[obj_idx] = next;
-                                match &mut this.state.node_demo_flow {
-                                    NodeConnectFlow::CarryingWire {
-                                        source_obj, from, ..
-                                    }
-                                    | NodeConnectFlow::PickingInput {
-                                        source_obj, from, ..
-                                    } if *source_obj == obj_idx => {
-                                        *from = point(from.x + shift_x, from.y + shift_y);
-                                    }
-                                    _ => {}
-                                }
                                 changed = true;
                             }
                         }
-                        if let NodeConnectFlow::CarryingWire { ref mut cursor, .. } =
-                            this.state.node_demo_flow
-                            && *cursor != local
-                        {
-                            *cursor = local;
+                        if this.state.node_demo_flow.update_cursor(local) {
                             changed = true;
                         }
                         if let Some(ref mut c) = this.state.node_demo_cut
-                            && c.current != local
+                            && c.update(local)
                         {
-                            c.current = local;
                             changed = true;
                         }
                         if changed {
@@ -1616,30 +1753,27 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                                                 pos.x.as_f32(),
                                                 pos.y.as_f32()
                                             ));
-                                    } else if let NodeConnectFlow::CarryingWire {
-                                        source_obj,
-                                        out_key,
-                                        out_label,
-                                        ty,
-                                        from,
-                                        ..
-                                    } = this.state.node_demo_flow.clone()
-                                        && drag.obj_idx != source_obj
+                                    } else if let Some((_, _, ty)) =
+                                        this.state.node_demo_flow.pending_source()
                                     {
-                                        this.state.node_demo_flow = NodeConnectFlow::PickingInput {
-                                            source_obj,
-                                            out_key,
-                                            out_label,
-                                            ty,
-                                            from,
-                                            target_obj: drag.obj_idx,
-                                        };
-                                        this.state.island_last_action =
-                                            SharedString::from(format!(
-                                                "set_socket({}) → choose {} input",
-                                                OBJ_SPECS[drag.obj_idx].name,
-                                                ty.label()
-                                            ));
+                                        match this.state.node_demo_flow.click_target(
+                                            drag.obj_idx,
+                                            !OBJ_SPECS[drag.obj_idx].inputs.is_empty(),
+                                        ) {
+                                            NodeFlowTargetAction::OpenedInputPicker => {
+                                                this.state.island_last_action =
+                                                    SharedString::from(format!(
+                                                        "set_socket({}) → choose {} input",
+                                                        OBJ_SPECS[drag.obj_idx].name,
+                                                        ty.label()
+                                                    ));
+                                            }
+                                            NodeFlowTargetAction::CancelledSameSource => {
+                                                this.state.island_last_action =
+                                                    "Cancelled wire (same object)".into();
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                     cx.notify();
                                 }
@@ -1652,16 +1786,13 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                             ev.position.y - bounds.origin.y,
                         );
                         up_entity.update(cx, |this, cx| {
-                            if let Some(cut) = this.state.node_demo_cut.take() {
-                                let dx = (end.x - cut.start.x).as_f32();
-                                let dy = (end.y - cut.start.y).as_f32();
-                                if dx * dx + dy * dy >= 16.0 {
+                            if let Some(mut cut) = this.state.node_demo_cut.take() {
+                                cut.update(end);
+                                if cut.is_slash() {
                                     let to_remove: Vec<(usize, SharedString, usize, SharedString)> =
                                         up_wires
                                             .iter()
-                                            .filter(|(_, _, from, to)| {
-                                                wire_intersects_segment(*from, *to, cut.start, end)
-                                            })
+                                            .filter(|(_, _, from, to)| cut.hits_wire(*from, *to))
                                             .map(|(_, w, _, _)| {
                                                 (
                                                     w.source_obj,
@@ -1692,7 +1823,12 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                                     };
                                 } else if let Some((_, hit_w, _, _)) =
                                     up_wires.iter().find(|(_, _, from, to)| {
-                                        wire_hit_test(*from, *to, cut.start, px(8.0))
+                                        wire_hit_test(
+                                            *from,
+                                            *to,
+                                            cut.start,
+                                            px(WIRE_HIT_TOLERANCE_PX),
+                                        )
                                     })
                                 {
                                     this.state.node_demo_wires.retain(|w| {
@@ -1754,17 +1890,13 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             };
             v_left_cut.update(cx, |this, cx| {
                 this.state.node_demo_obj_drag = None;
-                if !matches!(this.state.node_demo_flow, NodeConnectFlow::Idle) {
-                    this.state.node_demo_flow = NodeConnectFlow::Idle;
+                if this.state.node_demo_flow.cancel() {
                     this.state.node_demo_active_socket = None;
                     this.state.island_last_action = "Cancelled connection flow".into();
                     cx.notify();
                     return;
                 }
-                this.state.node_demo_cut = Some(NodeWireCut {
-                    start: local,
-                    current: local,
-                });
+                this.state.node_demo_cut = Some(NodeWireCut::new(local));
                 cx.notify();
             });
         })
@@ -1775,17 +1907,13 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             };
             v_right_cut.update(cx, |this, cx| {
                 this.state.node_demo_obj_drag = None;
-                if !matches!(this.state.node_demo_flow, NodeConnectFlow::Idle) {
-                    this.state.node_demo_flow = NodeConnectFlow::Idle;
+                if this.state.node_demo_flow.cancel() {
                     this.state.node_demo_active_socket = None;
                     this.state.island_last_action = "Cancelled connection flow".into();
                     cx.notify();
                     return;
                 }
-                this.state.node_demo_cut = Some(NodeWireCut {
-                    start: local,
-                    current: local,
-                });
+                this.state.node_demo_cut = Some(NodeWireCut::new(local));
                 cx.notify();
             });
         })
@@ -1802,7 +1930,9 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             } else {
                 wires_hover
                     .iter()
-                    .find(|(_, _, from, to)| wire_hit_test(*from, *to, local, px(8.0)))
+                    .find(|(_, _, from, to)| {
+                        wire_hit_test(*from, *to, local, px(WIRE_HIT_TOLERANCE_PX))
+                    })
                     .map(|(ix, _, _, _)| *ix)
             };
             v_hover.update(cx, |this, cx| {
@@ -1824,57 +1954,47 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
         })
         .child(stage_tracker);
 
-    let mut hovered_midpoint: Option<Point<Pixels>> = None;
     for (ix, w, from, to) in rendered_wires.iter() {
         let is_cut_hit = cut_hit_indices.contains(ix);
         let is_hover_hit = is_idle
             && !is_cutting
             && !is_moving_node
             && app.state.node_demo_hovered_wire == Some(*ix);
-        let highlighted = is_cut_hit || is_hover_hit;
-        if is_hover_hit {
-            hovered_midpoint = Some(wire_bezier_point(*from, *to, 0.5));
-        }
-        let color = if highlighted {
-            theme.status.error
-        } else {
-            w.ty.color(theme)
-        };
-        let mut wire_el = WirePreview::new(*from, *to)
-            .color(color)
-            .dashed(app.state.island_wire_dashed)
-            .show_endpoints(false)
-            .theme(theme.clone())
-            .density(density);
-        if highlighted {
-            wire_el = wire_el.stroke_width(theme.node.wire_width + 1.0);
-        }
-        unified_stage = unified_stage.child(wire_el);
-    }
-
-    if let Some(mid) = hovered_midpoint {
-        let half = sizes.icon_xs * 0.5;
         unified_stage = unified_stage.child(
-            div()
-                .absolute()
-                .left(mid.x - px(half))
-                .top(mid.y - px(half))
-                .child(
-                    Icon::new("x")
-                        .size(px(sizes.icon_xs))
-                        .color(theme.status.error)
-                        .theme(theme.clone())
-                        .density(density),
-                ),
+            WirePreview::new(*from, *to)
+                .color(w.ty.color(theme))
+                .dashed(app.state.island_wire_dashed)
+                .cut_hover(is_hover_hit)
+                .cut_slash_hit(is_cut_hit)
+                .show_endpoints(false)
+                .theme(theme.clone())
+                .density(density),
         );
     }
 
+    let wire_from_for = |source: usize, out_key: &str| -> Point<Pixels> {
+        let src_b = obj_bounds[source];
+        socket_wire_anchor_by_key_with_width(
+            src_b,
+            SocketDirectionUi::Output,
+            &obj_outputs[source],
+            out_key,
+            stack_w,
+        )
+        .unwrap_or_else(|| point(src_b.right(), src_b.top() + src_b.size.height * 0.5))
+    };
+
     match flow {
         NodeConnectFlow::CarryingWire {
-            from, cursor, ty, ..
+            source,
+            out_key,
+            cursor,
+            ty,
+            ..
         } => {
+            let from = wire_from_for(*source, out_key.as_ref());
             unified_stage = unified_stage.child(
-                WirePreview::new(*from, *cursor)
+                WirePreview::new(from, *cursor)
                     .color(ty.color(theme))
                     .dashed(true)
                     .show_endpoints(true)
@@ -1883,15 +2003,17 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             );
         }
         NodeConnectFlow::PickingInput {
-            from,
-            target_obj,
+            source,
+            out_key,
+            target,
             ty,
             ..
         } => {
-            let dst_b = obj_bounds[*target_obj];
+            let from = wire_from_for(*source, out_key.as_ref());
+            let dst_b = obj_bounds[*target];
             let anchor = point(dst_b.left(), dst_b.top() + dst_b.size.height * 0.5);
             unified_stage = unified_stage.child(
-                WirePreview::new(*from, anchor)
+                WirePreview::new(from, anchor)
                     .color(ty.color(theme))
                     .dashed(true)
                     .show_endpoints(true)
@@ -1925,35 +2047,18 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             format!("{in_label} ← {out_label}")
         });
 
-        let flow_state = match flow {
-            NodeConnectFlow::PickingOutput { source_obj } if *source_obj == ix => {
-                NodeFlowState::PickingOutput
-            }
-            NodeConnectFlow::CarryingWire { source_obj, ty, .. } => {
-                if *source_obj == ix {
-                    NodeFlowState::WireSource(ty.color(theme))
-                } else {
-                    NodeFlowState::TargetCandidate
-                }
-            }
-            NodeConnectFlow::PickingInput { target_obj, ty, .. } if *target_obj == ix => {
-                NodeFlowState::PickingInput(ty.color(theme))
-            }
-            _ => NodeFlowState::Idle,
-        };
+        let flow_state = flow.node_flow_state(ix, !spec.inputs.is_empty(), theme);
 
         let footer_hint: Option<&'static str> = match flow {
-            NodeConnectFlow::PickingOutput { source_obj } if *source_obj == ix => {
-                Some("get_socket() open")
-            }
-            NodeConnectFlow::CarryingWire { source_obj, .. } => {
-                if *source_obj == ix {
+            NodeConnectFlow::PickingOutput { source } if *source == ix => Some("get_socket() open"),
+            NodeConnectFlow::CarryingWire { source, .. } => {
+                if *source == ix {
                     Some("Click to cancel wire")
                 } else {
                     Some("Click → set_socket()")
                 }
             }
-            NodeConnectFlow::PickingInput { target_obj, .. } if *target_obj == ix => {
+            NodeConnectFlow::PickingInput { target, .. } if *target == ix => {
                 Some("set_socket() open")
             }
             _ => None,
@@ -2015,46 +2120,38 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             v_edge_click.update(cx, |this, cx| {
                 this.state.node_demo_cut = None;
                 this.state.node_demo_hovered_wire = None;
-                match this.state.node_demo_flow.clone() {
-                    NodeConnectFlow::CarryingWire {
-                        source_obj,
-                        out_key,
-                        out_label,
-                        ty,
-                        from,
-                        ..
-                    } if ix != source_obj => {
+                if let Some((_, _, ty)) = this.state.node_demo_flow.pending_source() {
+                    if matches!(
+                        this.state
+                            .node_demo_flow
+                            .click_target(ix, !OBJ_SPECS[ix].inputs.is_empty()),
+                        NodeFlowTargetAction::OpenedInputPicker
+                    ) {
                         this.state.node_demo_selected_obj = ix;
-                        this.state.node_demo_flow = NodeConnectFlow::PickingInput {
-                            source_obj,
-                            out_key,
-                            out_label,
-                            ty,
-                            from,
-                            target_obj: ix,
-                        };
                         this.state.island_last_action = SharedString::from(format!(
                             "set_socket({}) → choose {} input",
                             OBJ_SPECS[ix].name,
                             ty.label()
                         ));
+                    } else {
+                        this.state.node_demo_flow.cancel();
+                        this.state.island_last_action =
+                            SharedString::from(format!("Closed {}", OBJ_SPECS[ix].name));
                     }
-                    NodeConnectFlow::PickingOutput { source_obj } if source_obj == ix => {
-                        this.state.node_demo_flow = NodeConnectFlow::Idle;
-                        this.state.island_last_action = SharedString::from(format!(
-                            "Closed get_socket({})",
-                            OBJ_SPECS[ix].name
-                        ));
-                    }
-                    _ => {
+                } else {
+                    let was_open = matches!(
+                        this.state.node_demo_flow,
+                        NodeConnectFlow::PickingOutput { source } if source == ix
+                    );
+                    this.state.node_demo_flow.toggle_output(ix);
+                    if !was_open {
                         this.state.node_demo_selected_obj = ix;
-                        this.state.node_demo_flow =
-                            NodeConnectFlow::PickingOutput { source_obj: ix };
-                        this.state.island_last_action = SharedString::from(format!(
-                            "get_socket({}) → choose output value",
-                            OBJ_SPECS[ix].name
-                        ));
                     }
+                    this.state.island_last_action = SharedString::from(if was_open {
+                        format!("Closed get_socket({})", OBJ_SPECS[ix].name)
+                    } else {
+                        format!("get_socket({}) → choose output value", OBJ_SPECS[ix].name)
+                    });
                 }
                 cx.notify();
             });
@@ -2063,43 +2160,32 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             v_obj_click.update(cx, |this, cx| {
                 this.state.node_demo_cut = None;
                 this.state.node_demo_hovered_wire = None;
-                match this.state.node_demo_flow.clone() {
-                    NodeConnectFlow::CarryingWire {
-                        source_obj,
-                        out_key,
-                        out_label,
-                        ty,
-                        from,
-                        ..
-                    } => {
-                        if ix != source_obj {
+                if let Some((_, _, ty)) = this.state.node_demo_flow.pending_source()
+                    && this.state.node_demo_flow.is_carrying()
+                {
+                    match this
+                        .state
+                        .node_demo_flow
+                        .click_target(ix, !OBJ_SPECS[ix].inputs.is_empty())
+                    {
+                        NodeFlowTargetAction::OpenedInputPicker => {
                             this.state.node_demo_selected_obj = ix;
-                            this.state.node_demo_flow = NodeConnectFlow::PickingInput {
-                                source_obj,
-                                out_key,
-                                out_label,
-                                ty,
-                                from,
-                                target_obj: ix,
-                            };
                             this.state.island_last_action = SharedString::from(format!(
                                 "set_socket({}) → choose {} input",
                                 OBJ_SPECS[ix].name,
                                 ty.label()
                             ));
-                        } else {
-                            this.state.node_demo_flow = NodeConnectFlow::Idle;
+                        }
+                        NodeFlowTargetAction::CancelledSameSource => {
                             this.state.island_last_action = "Cancelled wire (same object)".into();
                         }
+                        _ => {}
                     }
-                    _ => {
-                        this.state.node_demo_selected_obj = ix;
-                        if !matches!(this.state.node_demo_flow, NodeConnectFlow::Idle) {
-                            this.state.node_demo_flow = NodeConnectFlow::Idle;
-                        }
-                        this.state.island_last_action =
-                            SharedString::from(format!("Selected {}", OBJ_SPECS[ix].name));
-                    }
+                } else {
+                    this.state.node_demo_selected_obj = ix;
+                    this.state.node_demo_flow.cancel();
+                    this.state.island_last_action =
+                        SharedString::from(format!("Selected {}", OBJ_SPECS[ix].name));
                 }
                 cx.notify();
             });
@@ -2143,7 +2229,6 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             .filter(|(o, d, _)| *o == ix && *d == SocketDirectionUi::Input)
             .map(|(_, _, k)| k.clone());
 
-        let src_outputs_for_anchor = obj_outputs[ix].clone();
         let src_bounds = obj_bounds[ix];
         let stage_cell_stack = stage_bounds_cell.clone();
         let v_sock_down = cx.entity();
@@ -2162,28 +2247,18 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 if dir != SocketDirectionUi::Output {
                     return;
                 }
-                let (out_label, ty) = OBJ_SPECS[ix]
+                let (out_label, ty): (SharedString, SocketTypeUi) = OBJ_SPECS[ix]
                     .outputs
                     .iter()
                     .find(|(k, _, _, _)| *k == key.as_ref())
-                    .map(|(_, l, t, _)| (*l, *t))
-                    .unwrap_or((key.as_ref(), SocketTypeUi::Color));
-                let from = socket_wire_anchor_by_key_with_width(
-                    src_bounds,
-                    SocketDirectionUi::Output,
-                    &src_outputs_for_anchor,
-                    key.as_ref(),
-                    stack_w,
-                )
-                .unwrap_or_else(|| {
-                    point(
-                        src_bounds.right(),
-                        src_bounds.top() + src_bounds.size.height * 0.5,
-                    )
-                });
+                    .map(|(_, l, t, _)| (SharedString::from(*l), *t))
+                    .unwrap_or_else(|| (key.clone(), SocketTypeUi::Color));
                 let local = match stage_cell_stack.get() {
                     Some(b) => point(global_pos.x - b.origin.x, global_pos.y - b.origin.y),
-                    None => from,
+                    None => point(
+                        src_bounds.right(),
+                        src_bounds.top() + src_bounds.size.height * 0.5,
+                    ),
                 };
                 v_sock_down.update(cx, |this, cx| {
                     this.state.node_demo_selected_obj = ix;
@@ -2191,14 +2266,9 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                     this.state.island_source_socket = key.clone();
                     this.state.node_demo_cut = None;
                     this.state.node_demo_hovered_wire = None;
-                    this.state.node_demo_flow = NodeConnectFlow::CarryingWire {
-                        source_obj: ix,
-                        out_key: key.clone(),
-                        out_label: out_label.into(),
-                        ty,
-                        from,
-                        cursor: local,
-                    };
+                    this.state
+                        .node_demo_flow
+                        .start_carrying(ix, key, out_label.clone(), ty, local);
                     this.state.island_last_action = SharedString::from(format!(
                         "Carrying {}.{} ({}) → click target object",
                         OBJ_SPECS[ix].name,
@@ -2212,68 +2282,60 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 v_sock_click.update(cx, |this, cx| {
                     if dir == SocketDirectionUi::Input
                         && let NodeConnectFlow::CarryingWire {
-                            source_obj,
+                            source,
                             out_key,
                             out_label,
                             ty,
                             ..
                         } = this.state.node_demo_flow.clone()
+                        && source != ix
+                        && let Some((_, in_label, in_ty, in_multi)) = OBJ_SPECS[ix]
+                            .inputs
+                            .iter()
+                            .find(|(k, _, _, _)| *k == key.as_ref())
+                            .copied()
                     {
-                        if source_obj != ix
-                            && let Some((_, in_label, in_ty, in_multi)) = OBJ_SPECS[ix]
-                                .inputs
-                                .iter()
-                                .find(|(k, _, _, _)| *k == key.as_ref())
-                                .copied()
-                        {
-                            if in_ty == ty {
-                                let added = this.state.connect_node_demo_wire(
-                                    source_obj,
-                                    out_key,
-                                    ix,
-                                    key.clone(),
-                                    ty,
-                                    in_multi,
-                                );
-                                this.state.node_demo_flow = NodeConnectFlow::Idle;
-                                this.state.node_demo_active_socket = Some((ix, dir, key.clone()));
-                                this.state.island_target_socket = key;
-                                this.state.island_fill_driven = true;
-                                this.state.island_wire_dashed = false;
-                                this.state.node_demo_hovered_wire = None;
-                                this.state.island_last_action = SharedString::from(if added {
-                                    format!(
-                                        "Connected {}.{} → {}.{}",
-                                        OBJ_SPECS[source_obj].name,
-                                        out_label,
-                                        OBJ_SPECS[ix].name,
-                                        in_label
-                                    )
-                                } else {
-                                    format!(
-                                        "Already connected: {}.{} → {}.{}",
-                                        OBJ_SPECS[source_obj].name,
-                                        out_label,
-                                        OBJ_SPECS[ix].name,
-                                        in_label
-                                    )
-                                });
+                        if in_ty == ty {
+                            let added = this.state.connect_node_demo_wire(
+                                source,
+                                out_key,
+                                ix,
+                                key.clone(),
+                                ty,
+                                in_multi,
+                            );
+                            this.state.node_demo_flow.cancel();
+                            this.state.node_demo_active_socket = Some((ix, dir, key.clone()));
+                            this.state.island_target_socket = key;
+                            this.state.island_fill_driven = true;
+                            this.state.island_wire_dashed = false;
+                            this.state.node_demo_hovered_wire = None;
+                            this.state.island_last_action = SharedString::from(if added {
+                                format!(
+                                    "Connected {}.{} → {}.{}",
+                                    OBJ_SPECS[source].name, out_label, OBJ_SPECS[ix].name, in_label
+                                )
                             } else {
-                                this.state.island_last_action = SharedString::from(format!(
-                                    "Incompatible: {in_label} needs {}, carrying {}",
-                                    in_ty.label(),
-                                    ty.label()
-                                ));
-                            }
-                            cx.notify();
-                            return;
+                                format!(
+                                    "Already connected: {}.{} → {}.{}",
+                                    OBJ_SPECS[source].name, out_label, OBJ_SPECS[ix].name, in_label
+                                )
+                            });
+                        } else {
+                            this.state.island_last_action = SharedString::from(format!(
+                                "Incompatible: {in_label} needs {}, carrying {}",
+                                in_ty.label(),
+                                ty.label()
+                            ));
                         }
+                        cx.notify();
+                        return;
                     }
 
                     if dir == SocketDirectionUi::Output
                         && matches!(
                             this.state.node_demo_flow,
-                            NodeConnectFlow::CarryingWire { source_obj, .. } if source_obj == ix
+                            NodeConnectFlow::CarryingWire { source, .. } if source == ix
                         )
                     {
                         return;
@@ -2310,29 +2372,23 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
         );
     }
 
-    let popup_left_for = |obj_ix: usize| -> f32 {
-        let b = obj_bounds[obj_ix];
-        if b.right().as_f32() + 14.0 + picker_w > 740.0 {
-            (b.left().as_f32() - picker_w - 14.0).max(12.0)
-        } else {
-            b.right().as_f32() + 14.0
-        }
-    };
-
     match flow.clone() {
-        NodeConnectFlow::PickingOutput { source_obj } => {
-            let sockets = obj_outputs[source_obj].clone();
+        NodeConnectFlow::PickingOutput { source } => {
+            let sockets = obj_outputs[source].clone();
             let popup_h = picker_h_for(sockets.len());
-            let obj_b = obj_bounds[source_obj];
-            let left = popup_left_for(source_obj);
-            let top =
-                (obj_b.top().as_f32() - 12.0).clamp(12.0, (stage_h - popup_h - 12.0).max(12.0));
+            let obj_b = obj_bounds[source];
+            let picker_pos = socket_picker_position(
+                obj_b,
+                size(px(740.0), px(stage_h)),
+                px(picker_w),
+                px(popup_h),
+                px(12.0),
+            );
             let selected = sockets
                 .iter()
                 .any(|s| s.key == app.state.island_source_socket)
                 .then(|| app.state.island_source_socket.clone());
 
-            let anchor_sockets = sockets.clone();
             let stage_cell_pick = stage_bounds_cell.clone();
             let v_pick = cx.entity();
 
@@ -2340,41 +2396,32 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 .width(px(picker_w))
                 .selected_key(selected)
                 .on_pick_down(move |key, global_pos, _, cx| {
-                    let (out_label, ty): (SharedString, SocketTypeUi) = OBJ_SPECS[source_obj]
+                    let (out_label, ty): (SharedString, SocketTypeUi) = OBJ_SPECS[source]
                         .outputs
                         .iter()
                         .find(|(k, _, _, _)| *k == key.as_ref())
                         .map(|(_, l, t, _)| (SharedString::from(*l), *t))
                         .unwrap_or_else(|| (key.clone(), SocketTypeUi::Color));
-                    let from = socket_wire_anchor_by_key_with_width(
-                        obj_b,
-                        SocketDirectionUi::Output,
-                        &anchor_sockets,
-                        key.as_ref(),
-                        stack_w,
-                    )
-                    .unwrap_or_else(|| point(obj_b.right(), obj_b.top() + obj_b.size.height * 0.5));
                     let local = match stage_cell_pick.get() {
                         Some(b) => point(global_pos.x - b.origin.x, global_pos.y - b.origin.y),
-                        None => from,
+                        None => point(obj_b.right(), obj_b.top() + obj_b.size.height * 0.5),
                     };
                     v_pick.update(cx, |this, cx| {
                         this.state.island_source_socket = key.clone();
                         this.state.node_demo_active_socket =
-                            Some((source_obj, SocketDirectionUi::Output, key.clone()));
+                            Some((source, SocketDirectionUi::Output, key.clone()));
                         this.state.node_demo_cut = None;
                         this.state.node_demo_hovered_wire = None;
-                        this.state.node_demo_flow = NodeConnectFlow::CarryingWire {
-                            source_obj,
-                            out_key: key,
-                            out_label: out_label.clone(),
+                        this.state.node_demo_flow.start_carrying(
+                            source,
+                            key,
+                            out_label.clone(),
                             ty,
-                            from,
-                            cursor: local,
-                        };
+                            local,
+                        );
                         this.state.island_last_action = SharedString::from(format!(
                             "Carrying {}.{} ({}) → click target object",
-                            OBJ_SPECS[source_obj].name,
+                            OBJ_SPECS[source].name,
                             out_label,
                             ty.label()
                         ));
@@ -2388,27 +2435,30 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 div()
                     .id("story-get-socket-popup")
                     .absolute()
-                    .left(px(left))
-                    .top(px(top))
+                    .left(picker_pos.x)
+                    .top(picker_pos.y)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(picker),
             );
         }
         NodeConnectFlow::PickingInput {
-            source_obj,
+            source,
             out_key,
             out_label,
             ty,
-            target_obj,
-            ..
+            target,
         } => {
-            let sockets = obj_inputs[target_obj].clone();
+            let sockets = obj_inputs[target].clone();
             let popup_h = picker_h_for(sockets.len());
-            let obj_b = obj_bounds[target_obj];
-            let left = popup_left_for(target_obj);
-            let top =
-                (obj_b.top().as_f32() - 12.0).clamp(12.0, (stage_h - popup_h - 12.0).max(12.0));
+            let obj_b = obj_bounds[target];
+            let picker_pos = socket_picker_position(
+                obj_b,
+                size(px(740.0), px(stage_h)),
+                px(picker_w),
+                px(popup_h),
+                px(12.0),
+            );
             let selected = sockets
                 .iter()
                 .any(|s| s.key == app.state.island_target_socket)
@@ -2424,7 +2474,7 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                     let out_key_c = out_key.clone();
                     let out_label_c = out_label.clone();
                     v_set.update(cx, |this, cx| {
-                        if let Some((_, in_label, in_ty, in_multi)) = OBJ_SPECS[target_obj]
+                        if let Some((_, in_label, in_ty, in_multi)) = OBJ_SPECS[target]
                             .inputs
                             .iter()
                             .find(|(k, _, _, _)| *k == key.as_ref())
@@ -2432,16 +2482,16 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                         {
                             if in_ty == ty {
                                 let added = this.state.connect_node_demo_wire(
-                                    source_obj,
+                                    source,
                                     out_key_c,
-                                    target_obj,
+                                    target,
                                     key.clone(),
                                     ty,
                                     in_multi,
                                 );
-                                this.state.node_demo_flow = NodeConnectFlow::Idle;
+                                this.state.node_demo_flow.cancel();
                                 this.state.node_demo_active_socket =
-                                    Some((target_obj, SocketDirectionUi::Input, key.clone()));
+                                    Some((target, SocketDirectionUi::Input, key.clone()));
                                 this.state.island_target_socket = key;
                                 this.state.island_fill_driven = true;
                                 this.state.island_wire_dashed = false;
@@ -2449,17 +2499,17 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                                 this.state.island_last_action = SharedString::from(if added {
                                     format!(
                                         "Connected {}.{} → {}.{}",
-                                        OBJ_SPECS[source_obj].name,
+                                        OBJ_SPECS[source].name,
                                         out_label_c,
-                                        OBJ_SPECS[target_obj].name,
+                                        OBJ_SPECS[target].name,
                                         in_label
                                     )
                                 } else {
                                     format!(
                                         "Already connected: {}.{} → {}.{}",
-                                        OBJ_SPECS[source_obj].name,
+                                        OBJ_SPECS[source].name,
                                         out_label_c,
-                                        OBJ_SPECS[target_obj].name,
+                                        OBJ_SPECS[target].name,
                                         in_label
                                     )
                                 });
@@ -2481,8 +2531,8 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                 div()
                     .id("story-set-socket-popup")
                     .absolute()
-                    .left(px(left))
-                    .top(px(top))
+                    .left(picker_pos.x)
+                    .top(picker_pos.y)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(picker),
@@ -2491,36 +2541,16 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
         NodeConnectFlow::Idle | NodeConnectFlow::CarryingWire { .. } => {}
     }
 
-    if let Some((cut_start, cut_end)) = cut_preview {
-        let cut_color = to_hsla(theme.status.error);
-        let slash = canvas(
-            |bounds, _, _| bounds,
-            move |bounds, _, window, _| {
-                let p0 = point(bounds.left() + cut_start.x, bounds.top() + cut_start.y);
-                let p1 = point(bounds.left() + cut_end.x, bounds.top() + cut_end.y);
-                let mut pb = PathBuilder::stroke(px(1.5)).dash_array(&[px(4.0), px(4.0)]);
-                pb.move_to(p0);
-                pb.line_to(p1);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, cut_color);
-                }
-            },
-        )
-        .absolute()
-        .inset_0();
-        let half = sizes.icon_xs * 0.5;
-        unified_stage = unified_stage.child(slash).child(
-            div()
-                .absolute()
-                .left(cut_end.x + px(6.0))
-                .top(cut_end.y - px(half))
-                .child(
-                    Icon::new("x")
-                        .size(px(sizes.icon_xs))
-                        .color(theme.status.error)
-                        .theme(theme.clone())
-                        .density(density),
-                ),
+    if let Some((cut_start, cut_end)) = app
+        .state
+        .node_demo_cut
+        .as_ref()
+        .and_then(NodeWireCut::preview_segment)
+    {
+        unified_stage = unified_stage.child(
+            WireCutOverlay::new(cut_start, cut_end)
+                .theme(theme.clone())
+                .density(density),
         );
     }
 
@@ -3022,9 +3052,21 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
             stroke: Color::TRANSPARENT,
             stroke_width: px(0.0),
             stroke_dashed: false,
+            dash_length: px(0.0),
+            dash_gap: px(0.0),
             image: None,
+            loading: None,
             label: None,
             outline: None,
+            strokes: Vec::new(),
+            line: None,
+            document: None,
+            todo: None,
+            scheduled_tasks: None,
+            copy_files: None,
+            ascii_artboard: None,
+            comic_grid: None,
+            shadow: false,
         });
         if app.state.canvas_selected.as_ref() == Some(id) {
             selections.push(CanvasSelection {
@@ -3032,6 +3074,9 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
                 origin: point(px(*x), px(*y)),
                 size: size(px(140.0), px(88.0)),
                 rotation_degrees: 0.0,
+                resizable: true,
+                rotatable: true,
+                line_endpoints: None,
             });
         }
     }
@@ -3066,8 +3111,20 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
             }
             cx.notify();
         }))
+        .on_new(bind0(cx, |this, _, cx| {
+            this.state.canvas_open_modal_open = false;
+            this.state.canvas_new_modal_open = true;
+            this.state.canvas_banner = "New File".into();
+            cx.notify();
+        }))
         .on_open(bind0(cx, |this, _, cx| {
+            this.state.canvas_new_modal_open = false;
+            this.state.canvas_open_modal_open = true;
             this.state.canvas_banner = "Open".into();
+            cx.notify();
+        }))
+        .on_open_recent(bind(cx, |this, id, _, cx| {
+            this.state.canvas_banner = SharedString::from(format!("Opened recent: {id}"));
             cx.notify();
         }))
         .on_save(bind0(cx, |this, _, cx| {
@@ -3106,23 +3163,296 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
         }))
         .theme(theme.clone())
         .density(density);
+    if app.state.canvas_topbar_recent {
+        workspace = workspace.recent_files([
+            RecentDocumentEntry::new(
+                "E:/Work/Boards/Architecture Board.duckx",
+                "Architecture Board",
+                "E:/Work/Boards/Architecture Board.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "E:/Work/Boards/Very Long Product Roadmap With Many Milestones.duckx",
+                "Very Long Product Roadmap With Many Milestones",
+                "E:/Work/Boards/Very Long Product Roadmap With Many Milestones.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "E:/Work/Boards/UI Kit.duckx",
+                "UI Kit",
+                "E:/Work/Boards/UI Kit.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "E:/Work/Boards/Wireframes.duckx",
+                "Wireframes",
+                "E:/Work/Boards/Wireframes.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "E:/Work/Boards/Release Notes.duckx",
+                "Release Notes",
+                "E:/Work/Boards/Release Notes.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "E:/Work/Boards/Sprint Plan.duckx",
+                "Sprint Plan",
+                "E:/Work/Boards/Sprint Plan.duckx",
+            ),
+        ]);
+    }
     if app.state.canvas_selected.is_some() {
-        workspace = workspace.object_bar(
-            ObjectBar::new(app.state.island_object_bar.clone())
+        match app.state.canvas_bar_mode {
+            1 => {
+                workspace = workspace.object_bar(
+                    ObjectBar::new(app.state.island_object_bar.clone())
+                        .id("canvas-story-docked-bar")
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+            2 => {
+                workspace = workspace
+                    .object_bar(
+                        ObjectBar::new(app.state.island_object_bar.clone())
+                            .id("canvas-story-docked-bar")
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .follow_object_bar(
+                        ObjectBar::empty()
+                            .id("canvas-story-follow-bar")
+                            .section([ObjectBarItem::badge("Follow").icon("square").filled(true)])
+                            .section([
+                                ObjectBarItem::icon_button("canvas-fl-dup", "copy")
+                                    .tooltip("Duplicate"),
+                                ObjectBarItem::icon_button("canvas-fl-del", "trash")
+                                    .danger(true)
+                                    .tooltip("Delete"),
+                            ])
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+            }
+            _ => {
+                workspace = workspace.follow_object_bar(
+                    ObjectBar::new(app.state.island_object_bar.clone())
+                        .id("canvas-story-follow-bar")
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+        }
+    }
+    if app.state.canvas_new_modal_open {
+        let sample_recent = [
+            RecentDocumentEntry::new(
+                "board",
+                "Architecture Board.duckx",
+                "E:/Work/Boards/Architecture Board.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "missing",
+                "Old Sketch.duckx",
+                "E:/Work/Archive/Old Sketch.duckx",
+            )
+            .missing(true),
+        ];
+        workspace = workspace.overlay(
+            NewDocumentModal::new()
+                .recent(sample_recent)
+                .on_close(bind0(cx, |this, _, cx| {
+                    this.state.canvas_new_modal_open = false;
+                    cx.notify();
+                }))
+                .on_new(bind0(cx, |this, _, cx| {
+                    this.state.canvas_new_modal_open = false;
+                    this.state.canvas_marks.clear();
+                    this.state.canvas_redo.clear();
+                    this.state.canvas_selected = None;
+                    this.state.canvas_banner = "Started New Document".into();
+                    cx.notify();
+                }))
+                .on_open_recent(bind(cx, |this, id, _, cx| {
+                    this.state.canvas_new_modal_open = false;
+                    this.state.canvas_banner = SharedString::from(format!("Opened recent: {id}"));
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density),
+        );
+    } else if app.state.canvas_open_modal_open {
+        let sample_recent = [
+            RecentDocumentEntry::new(
+                "board",
+                "Architecture Board.duckx",
+                "E:/Work/Boards/Architecture Board.duckx",
+            ),
+            RecentDocumentEntry::new(
+                "missing",
+                "Old Sketch.duckx",
+                "E:/Work/Archive/Old Sketch.duckx",
+            )
+            .missing(true),
+        ];
+        workspace = workspace.overlay(
+            OpenDocumentModal::new()
+                .recent(sample_recent)
+                .on_close(bind0(cx, |this, _, cx| {
+                    this.state.canvas_open_modal_open = false;
+                    cx.notify();
+                }))
+                .on_open_disk(bind0(cx, |this, _, cx| {
+                    this.state.canvas_open_modal_open = false;
+                    this.state.canvas_banner = "Opened file dialog from disk".into();
+                    cx.notify();
+                }))
+                .on_open_recent(bind(cx, |this, id, _, cx| {
+                    this.state.canvas_open_modal_open = false;
+                    this.state.canvas_banner = SharedString::from(format!("Opened recent: {id}"));
+                    cx.notify();
+                }))
                 .theme(theme.clone())
                 .density(density),
         );
     }
-    let stage = div().w_full().h(px(520.0)).child(workspace);
+    let controls = Frame::medium()
+        .transparent()
+        .row()
+        .wrap()
+        .align_center()
+        .theme(theme.clone())
+        .density(density)
+        .child(
+            Text::new("ObjectBar mode:")
+                .sm()
+                .secondary()
+                .theme(theme.clone()),
+        )
+        .child(
+            SegmentedControl::new(
+                "canvas-bar-mode-seg",
+                vec![
+                    SegmentedOption::new("Follow"),
+                    SegmentedOption::new("Docked"),
+                    SegmentedOption::new("Both"),
+                ],
+                app.state.canvas_bar_mode,
+            )
+            .on_select(bind(cx, |this, ix: usize, _, cx| {
+                this.state.canvas_bar_mode = ix;
+                cx.notify();
+            }))
+            .theme(theme.clone())
+            .density(density),
+        )
+        .child(
+            Switch::new("canvas-topbar-recent-sw", app.state.canvas_topbar_recent)
+                .label("Topbar recent")
+                .on_toggle(bind(cx, |this, on: bool, _, cx| {
+                    this.state.canvas_topbar_recent = on;
+                    cx.notify();
+                }))
+                .theme(theme.clone())
+                .density(density),
+        );
+    let stage = Column::new()
+        .fill()
+        .gap_medium()
+        .theme(theme.clone())
+        .child(controls)
+        .child(div().w_full().h(px(520.0)).child(workspace));
+
+    let inline_new_modals = Row::new()
+        .align_center(false)
+        .wrap()
+        .gap_large()
+        .theme(theme.clone())
+        .child(
+            NewDocumentModal::new()
+                .width(px(420.0))
+                .backdrop(false)
+                .recent([
+                    RecentDocumentEntry::new(
+                        "story-recovery",
+                        "Untitled",
+                        "Unsaved recovery from a previous session",
+                    )
+                    .badge("Recovery"),
+                    RecentDocumentEntry::new(
+                        "story-board",
+                        "Design System.duckx",
+                        "C:/Users/Duckx/Boards/Design System.duckx",
+                    ),
+                    RecentDocumentEntry::new(
+                        "story-missing",
+                        "Archived.duckx",
+                        "C:/Users/Duckx/Archive/Archived.duckx",
+                    )
+                    .missing(true),
+                ])
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            NewDocumentModal::new()
+                .width(px(420.0))
+                .backdrop(false)
+                .theme(theme.clone())
+                .density(density),
+        );
+
+    let inline_open_modals = Row::new()
+        .align_center(false)
+        .wrap()
+        .gap_large()
+        .theme(theme.clone())
+        .child(
+            OpenDocumentModal::new()
+                .width(px(420.0))
+                .backdrop(false)
+                .recent([
+                    RecentDocumentEntry::new(
+                        "story-open-board",
+                        "Design System.duckx",
+                        "C:/Users/Duckx/Boards/Design System.duckx",
+                    ),
+                    RecentDocumentEntry::new(
+                        "story-open-missing",
+                        "Archived.duckx",
+                        "C:/Users/Duckx/Archive/Archived.duckx",
+                    )
+                    .missing(true),
+                ])
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            OpenDocumentModal::new()
+                .width(px(420.0))
+                .backdrop(false)
+                .theme(theme.clone())
+                .density(density),
+        );
 
     vec![
         component_header_card(StoryId::CanvasWorkspace, app, cx),
         section_card(
             "Canvas page",
-            "Select clicks a shape. Rectangle places one. The page layout is CanvasWorkspace.",
+            "Select clicks a shape. Rectangle places one. Click New File or Open in the title strip to open NewDocumentModal / OpenDocumentModal.",
             theme,
             density,
             stage,
+        ),
+        section_card(
+            "NewDocumentModal (Recent Files & Empty State)",
+            "Inline modal previews for Light/Dark and Desktop/Touch token verification",
+            theme,
+            density,
+            inline_new_modals,
+        ),
+        section_card(
+            "OpenDocumentModal (Recent Files & Empty State)",
+            "Inline modal previews for Light/Dark and Desktop/Touch token verification",
+            theme,
+            density,
+            inline_open_modals,
         ),
     ]
 }
@@ -3141,9 +3471,21 @@ fn shapes_from_state(app: &StoryApp) -> Vec<CanvasShape> {
             stroke: Color::TRANSPARENT,
             stroke_width: px(0.0),
             stroke_dashed: false,
+            dash_length: px(0.0),
+            dash_gap: px(0.0),
             image: None,
+            loading: None,
             label: None,
             outline: None,
+            strokes: Vec::new(),
+            line: None,
+            document: None,
+            todo: None,
+            scheduled_tasks: None,
+            copy_files: None,
+            ascii_artboard: None,
+            comic_grid: None,
+            shadow: false,
         })
         .collect()
 }

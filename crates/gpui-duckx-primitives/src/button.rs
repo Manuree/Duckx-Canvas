@@ -8,10 +8,11 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     App, BoxShadow, ElementId, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
-    SharedString, Styled, Window, div, point, px,
+    SharedString, Styled, Window, canvas, div, point, px,
 };
 use gpui_duckx_theme::{Color, ControlSizes, Density, FrameTier, TextSize, Theme};
 
+use crate::activatable_press::remember_activatable_hitbox;
 use crate::feedback::Tooltip;
 use crate::icon::{Icon, IconSize, IconVariant};
 use crate::text::Text;
@@ -114,6 +115,7 @@ pub struct Button {
     width: Option<Pixels>,
     height: Option<Pixels>,
     padding: Option<Pixels>,
+    frame_tier: FrameTier,
     size: ButtonSize,
     fill_horizontal: bool,
     selected: bool,
@@ -123,6 +125,7 @@ pub struct Button {
     force_state: Option<InteractionState>,
     tooltip_title: Option<SharedString>,
     tooltip_shortcut: Option<SharedString>,
+    tooltip_description: Option<SharedString>,
     on_click: Option<ButtonCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -144,6 +147,7 @@ impl Button {
             width: None,
             height: None,
             padding: None,
+            frame_tier: FrameTier::Small,
             size: ButtonSize::Large,
             fill_horizontal: false,
             selected: false,
@@ -153,6 +157,7 @@ impl Button {
             force_state: None,
             tooltip_title: None,
             tooltip_shortcut: None,
+            tooltip_description: None,
             on_click: None,
             theme: None,
             density: None,
@@ -219,6 +224,7 @@ impl Button {
             width: None,
             height: None,
             padding: None,
+            frame_tier: FrameTier::Small,
             size: ButtonSize::Large,
             fill_horizontal: false,
             selected: false,
@@ -228,6 +234,7 @@ impl Button {
             force_state: None,
             tooltip_title: None,
             tooltip_shortcut: None,
+            tooltip_description: None,
             on_click: None,
             theme: None,
             density: None,
@@ -387,6 +394,11 @@ impl Button {
         self
     }
 
+    pub fn tooltip_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.tooltip_description = Some(description.into());
+        self
+    }
+
     pub fn on_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(cb));
         self
@@ -399,6 +411,15 @@ impl Button {
 
     pub fn density(mut self, density: Density) -> Self {
         self.density = Some(density);
+        self
+    }
+
+    /// Sets the [`FrameTier`] used for the button's corner radius (defaults to [`FrameTier::Small`]).
+    ///
+    /// Use [`FrameTier::Medium`] when a button sits directly inside a [`FrameTier::Large`] frame
+    /// without an intermediate padded Medium wrapper (such as `ToolDock`), preserving Nested Curves.
+    pub fn frame_tier(mut self, tier: FrameTier) -> Self {
+        self.frame_tier = tier;
         self
     }
 
@@ -606,6 +627,10 @@ impl Button {
         }
     }
 
+    fn resolved_radius(&self, theme: &Theme) -> Pixels {
+        px(theme.frame.radius(self.frame_tier))
+    }
+
     pub fn chrome_shadow(theme: &Theme) -> Option<Vec<BoxShadow>> {
         if theme.button.shadow_opacity <= 0.0 {
             None
@@ -623,15 +648,16 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme.clone(), self.density);
-        let sizes = density.sizes();
+        let sizes = theme.control_sizes(density);
         let colors = self.resolve_colors(&theme);
-        let small_radius = px(theme.frame.radius(FrameTier::Small));
+        let radius = self.resolved_radius(&theme);
         let inner_gap = px(theme.frame.gap(FrameTier::Small));
         let is_disabled = self.disabled || self.force_state == Some(InteractionState::Disabled);
         let is_driven = self.driven || self.force_state == Some(InteractionState::Driven);
         let is_danger = self.danger || self.force_state == Some(InteractionState::Danger);
         let is_active = self.selected || self.force_state == Some(InteractionState::Active);
         let interactive = !is_disabled && !is_driven && self.force_state.is_none();
+        let activatable = interactive && self.on_click.is_some();
         let id_prefix = format!("{}", self.id);
         let group_name: SharedString = format!("btn-grp-{id_prefix}").into();
 
@@ -650,7 +676,7 @@ impl RenderOnce for Button {
             .flex_row()
             .items_center()
             .gap(inner_gap)
-            .rounded(small_radius)
+            .rounded(radius)
             .bg(to_hsla(colors.bg))
             .opacity(colors.opacity);
 
@@ -724,6 +750,18 @@ impl RenderOnce for Button {
                 if let Some(w) = self.width {
                     base = base.w(w);
                 }
+            }
+        }
+
+        // Icon-only buttons have a definite box. Letting that box flex-shrink to 0
+        // gives the FillHeight icon a 0×0 paint size (`can't render at a zero size`).
+        if is_icon_only {
+            base = base.flex_shrink_0().min_h(height);
+            if matches!(
+                self.layout,
+                ButtonLayout::IconSquare | ButtonLayout::Toolbar
+            ) {
+                base = base.min_w(self.width.unwrap_or(height));
             }
         }
 
@@ -910,8 +948,23 @@ impl RenderOnce for Button {
             );
         }
 
+        if activatable {
+            // Registers this button so an open popup can hand the same left press here.
+            base = base.relative().child(
+                canvas(
+                    |bounds, window, cx| {
+                        remember_activatable_hitbox(bounds, window, cx);
+                        bounds
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
         if let Some(tip_title) = self.tooltip_title {
-            let tip_desc = self.tooltip_shortcut;
+            let tip_desc = self.tooltip_shortcut.or(self.tooltip_description);
             let tip_theme = theme;
             base = base.tooltip(move |_, cx| {
                 let mut t = Tooltip::new(tip_title.clone())
@@ -1193,5 +1246,44 @@ mod tests {
         assert_eq!(ghost_danger.border, Color::TRANSPARENT);
         assert_eq!(ghost_danger.border_hover, theme.button.danger_border_hover);
         assert_eq!(ghost_danger.fg, theme.button.danger_fg);
+    }
+
+    #[test]
+    fn frame_tier_defaults_to_small_and_resolves_theme_radii() {
+        let mut theme = Theme::duckx_light();
+        let constructors = [
+            Button::new("Save"),
+            Button::icon_square("copy"),
+            Button::toolbar_icon("pointer"),
+            Button::list_row("Item", "8"),
+            Button::tab_strip("Tab"),
+        ];
+        for btn in constructors {
+            assert_eq!(btn.frame_tier, FrameTier::Small);
+            assert_eq!(
+                btn.resolved_radius(&theme),
+                px(theme.frame.radius(FrameTier::Small))
+            );
+        }
+
+        let med = Button::toolbar_icon("pointer").frame_tier(FrameTier::Medium);
+        assert_eq!(
+            med.resolved_radius(&theme),
+            px(theme.frame.radius(FrameTier::Medium))
+        );
+        let large = Button::new("Action").frame_tier(FrameTier::Large);
+        assert_eq!(
+            large.resolved_radius(&theme),
+            px(theme.frame.radius(FrameTier::Large))
+        );
+
+        theme.set_frame_rules(gpui_duckx_theme::FrameRuleInputs {
+            small_radius: 4.0,
+            medium_padding: 5.0,
+            large_padding: 9.0,
+            radius_min: 2.0,
+        });
+        assert_eq!(med.resolved_radius(&theme), px(9.0));
+        assert_eq!(large.resolved_radius(&theme), px(18.0));
     }
 }
