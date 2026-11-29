@@ -22,14 +22,17 @@ pub enum SettingsTab {
     Canvas,
     AiProviders,
     Shortcuts,
+    /// App name, version, update check, and repository link. Always the last tab.
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 4] = [
+    pub const ALL: [SettingsTab; 5] = [
         SettingsTab::Appearance,
         SettingsTab::Canvas,
         SettingsTab::AiProviders,
         SettingsTab::Shortcuts,
+        SettingsTab::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +41,48 @@ impl SettingsTab {
             SettingsTab::Canvas => "Canvas",
             SettingsTab::AiProviders => "AI Providers",
             SettingsTab::Shortcuts => "Shortcuts",
+            SettingsTab::About => "About",
+        }
+    }
+}
+
+/// Tone of the update status line in Settings → About.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStatusTone {
+    #[default]
+    Neutral,
+    Success,
+    Info,
+    Error,
+}
+
+/// Settings → About content. The app owns the update check; this is display state only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsAboutProps {
+    pub app_name: SharedString,
+    /// Display version, such as `0.1.0`.
+    pub version: SharedString,
+    pub repo_url: SharedString,
+    /// A check is running; the Update button shows a busy label and is disabled.
+    pub checking: bool,
+    /// A newer release is known (display label such as `v0.3.2`).
+    pub update_available: Option<SharedString>,
+    /// Result of the last check started from this tab, such as "You're up to date".
+    pub status: Option<(UpdateStatusTone, SharedString)>,
+    /// Local-time label of the last successful check.
+    pub last_checked: Option<SharedString>,
+}
+
+impl Default for SettingsAboutProps {
+    fn default() -> Self {
+        Self {
+            app_name: "Duckx Canvas".into(),
+            version: "0.0.0".into(),
+            repo_url: SharedString::default(),
+            checking: false,
+            update_available: None,
+            status: None,
+            last_checked: None,
         }
     }
 }
@@ -53,6 +98,7 @@ pub struct SettingsModalProps {
     pub ollama_url: SharedString,
     pub accent_picker_open: bool,
     pub theme_editor: ThemeEditorProps,
+    pub about: SettingsAboutProps,
 }
 
 impl Default for SettingsModalProps {
@@ -67,6 +113,7 @@ impl Default for SettingsModalProps {
             ollama_url: "http://127.0.0.1:11434".into(),
             accent_picker_open: false,
             theme_editor: ThemeEditorProps::default(),
+            about: SettingsAboutProps::default(),
         }
     }
 }
@@ -99,6 +146,8 @@ pub struct SettingsModal {
     on_toggle_accent_picker: Option<ActionCallback>,
     on_theme_event: Option<ThemeEventCallback>,
     on_geometry_change: Option<GeometryCallback>,
+    on_check_update: Option<ActionCallback>,
+    on_open_url: Option<SharedStringCallback>,
     on_close: Option<ActionCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -130,6 +179,8 @@ impl SettingsModal {
             on_toggle_accent_picker: None,
             on_theme_event: None,
             on_geometry_change: None,
+            on_check_update: None,
+            on_open_url: None,
             on_close: None,
             theme: None,
             density: None,
@@ -215,6 +266,21 @@ impl SettingsModal {
         self
     }
 
+    /// About tab Update button: check for updates (or open the known update).
+    pub fn on_check_update(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_check_update = Some(Rc::new(cb));
+        self
+    }
+
+    /// About tab links (the repository URL). The app opens it in the browser.
+    pub fn on_open_url(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_url = Some(Rc::new(cb));
+        self
+    }
+
     pub fn on_close(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Rc::new(cb));
         self
@@ -229,6 +295,190 @@ impl SettingsModal {
         self.density = Some(density);
         self
     }
+}
+
+fn render_about_tab(
+    about: SettingsAboutProps,
+    on_check_update: Option<ActionCallback>,
+    on_open_url: Option<SharedStringCallback>,
+    theme: &Theme,
+    density: Density,
+) -> AnyElement {
+    let sizes = theme.control_sizes(density);
+    let small_r = px(theme.frame.radius(FrameTier::Small));
+
+    let identity = Row::new()
+        .fill()
+        .gap_medium()
+        .theme(theme.clone())
+        .child(
+            div()
+                .w(px(sizes.icon_button))
+                .h(px(sizes.icon_button))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(small_r)
+                .bg(to_hsla(theme.accent.opacity(0.16)))
+                .child(
+                    Icon::new("layout-grid")
+                        .size(px(sizes.icon))
+                        .color(theme.accent)
+                        .theme(theme.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    Text::new(about.app_name)
+                        .lg()
+                        .semibold()
+                        .primary()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Text::new(format!("Version {}", about.version))
+                        .sm()
+                        .secondary()
+                        .theme(theme.clone()),
+                ),
+        );
+
+    let (button_label, button_icon) = if about.checking {
+        ("Checking…", "refresh")
+    } else if about.update_available.is_some() {
+        ("Update", "download")
+    } else {
+        ("Check for Updates", "refresh")
+    };
+    let mut update_btn = Button::new(button_label)
+        .id("settings-about-update")
+        .icon(button_icon)
+        .disabled(about.checking)
+        .theme(theme.clone())
+        .density(density);
+    if about.update_available.is_some() {
+        update_btn = update_btn.primary();
+    }
+    if let Some(cb) = on_check_update
+        && !about.checking
+    {
+        update_btn = update_btn.on_click(move |w, cx| cb(w, cx));
+    }
+
+    let status_line = if let Some(version) = about.update_available.clone() {
+        Some((
+            UpdateStatusTone::Info,
+            SharedString::from(format!("{version} is available")),
+        ))
+    } else {
+        about.status.clone()
+    };
+    let mut status_col = div().flex_1().min_w_0().flex().flex_col();
+    status_col = match status_line {
+        Some((tone, message)) => {
+            let color = match tone {
+                UpdateStatusTone::Neutral => theme.text.secondary,
+                UpdateStatusTone::Success => theme.status.success,
+                UpdateStatusTone::Info => theme.status.info,
+                UpdateStatusTone::Error => theme.status.error,
+            };
+            status_col.child(
+                Text::new(message)
+                    .md()
+                    .medium()
+                    .color(color)
+                    .theme(theme.clone()),
+            )
+        }
+        None => status_col.child(
+            Text::new("Updates")
+                .md()
+                .medium()
+                .primary()
+                .theme(theme.clone()),
+        ),
+    };
+    status_col = status_col.child(
+        Text::new(match about.last_checked {
+            Some(at) => SharedString::from(format!("Last checked {at}")),
+            None => SharedString::from("Not checked yet"),
+        })
+        .xs()
+        .muted()
+        .theme(theme.clone()),
+    );
+
+    let update_row = Row::new()
+        .fill()
+        .justify_between()
+        .gap_medium()
+        .theme(theme.clone())
+        .child(status_col)
+        .child(update_btn);
+
+    let repo_label: SharedString = about
+        .repo_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string()
+        .into();
+    let mut repo_btn = Button::new(repo_label)
+        .id("settings-about-repo")
+        .icon("brand-github")
+        .ghost()
+        .tooltip("Open in browser")
+        .theme(theme.clone())
+        .density(density);
+    if let Some(cb) = on_open_url {
+        let url = about.repo_url.clone();
+        repo_btn = repo_btn.on_click(move |w, cx| cb(url.clone(), w, cx));
+    }
+    let repo_row = Row::new()
+        .fill()
+        .justify_between()
+        .gap_medium()
+        .theme(theme.clone())
+        .child(
+            Text::new("Source code")
+                .md()
+                .medium()
+                .primary()
+                .theme(theme.clone()),
+        )
+        .child(repo_btn);
+
+    Frame::medium()
+        .transparent()
+        .col()
+        .fill_width()
+        .theme(theme.clone())
+        .density(density)
+        .child(
+            Frame::medium()
+                .surface(SurfaceKind::Field)
+                .bordered(true)
+                .fill_width()
+                .theme(theme.clone())
+                .density(density)
+                .child(identity)
+                .child(update_row),
+        )
+        .child(
+            Frame::medium()
+                .surface(SurfaceKind::Field)
+                .bordered(true)
+                .fill_width()
+                .theme(theme.clone())
+                .density(density)
+                .child(repo_row),
+        )
+        .into_any_element()
 }
 
 impl RenderOnce for SettingsModal {
@@ -423,6 +673,13 @@ impl RenderOnce for SettingsModal {
                                 .density(density),
                         )
                         .into_any_element(),
+                    SettingsTab::About => render_about_tab(
+                        props.about.clone(),
+                        self.on_check_update.clone(),
+                        self.on_open_url.clone(),
+                        &theme,
+                        density,
+                    ),
                     SettingsTab::Appearance => unreachable!(),
                 };
                 if is_floating {
@@ -1365,7 +1622,7 @@ fn render_recent_documents_body(
         .into_any_element()
 }
 
-fn wrap_modal_backdrop(
+pub(crate) fn wrap_modal_backdrop(
     backdrop_id: &'static str,
     modal: AnyElement,
     on_close: Option<ActionCallback>,

@@ -549,6 +549,35 @@ fn render_markdown_preview_body(
         .into_any_element()
 }
 
+/// Colors and metrics for [`markdown_blocks`], for Markdown shown outside a canvas card
+/// (for example release notes in `UpdateModal`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkdownStyle {
+    pub font_family: SharedString,
+    pub font_size: Pixels,
+    pub line_height: Pixels,
+    pub text_color: Color,
+    pub muted_color: Color,
+    pub accent_color: Color,
+    pub code_block_bg: Color,
+}
+
+/// Renders Markdown with the same block parser as the Markdown card preview (headings, lists,
+/// quotes, rules, fenced code, and inline spans), at 1:1 scale.
+pub fn markdown_blocks(markdown: &str, style: &MarkdownStyle) -> Vec<AnyElement> {
+    markdown_preview_blocks(
+        markdown,
+        &style.font_family,
+        style.font_size,
+        style.line_height,
+        style.text_color,
+        style.muted_color,
+        style.accent_color,
+        style.code_block_bg,
+        1.0,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn markdown_preview_blocks(
     markdown: &str,

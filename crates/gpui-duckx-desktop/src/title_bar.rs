@@ -64,6 +64,8 @@ pub struct WindowTitleBar {
     left_slot: Option<AnyElement>,
     center_slot: Option<AnyElement>,
     right_slot: Option<AnyElement>,
+    /// Shown just left of the minimize button, in both the full bar and the drag strip.
+    controls_leading: Option<AnyElement>,
     interactive_window_controls: bool,
     /// Transparent strip used only to drag the window. Window controls stay on the right.
     drag_only: bool,
@@ -89,6 +91,7 @@ impl WindowTitleBar {
             left_slot: None,
             center_slot: None,
             right_slot: None,
+            controls_leading: None,
             interactive_window_controls: true,
             drag_only: false,
             on_minimize: None,
@@ -127,6 +130,14 @@ impl WindowTitleBar {
 
     pub fn right_slot(mut self, el: impl IntoElement) -> Self {
         self.right_slot = Some(el.into_any_element());
+        self
+    }
+
+    /// Places `el` immediately left of the window controls (minimize / maximize / close).
+    /// Unlike [`right_slot`](Self::right_slot), it also shows on the [`drag_zone`](Self::drag_zone)
+    /// strip. Used for the app's Update button.
+    pub fn controls_leading(mut self, el: impl IntoElement) -> Self {
+        self.controls_leading = Some(el.into_any_element());
         self
     }
 
@@ -192,6 +203,7 @@ impl RenderOnce for WindowTitleBar {
         let drag_only = self.drag_only;
         let document_title = self.title.clone();
         let mut leading_slot = self.left_slot.take();
+        let controls_leading = self.controls_leading.take();
 
         let brand = (!drag_only).then(|| {
             Row::new()
@@ -384,6 +396,10 @@ impl RenderOnce for WindowTitleBar {
                         .flex()
                         .items_center()
                         .justify_end()
+                        .gap(px(theme.frame.gap(FrameTier::Medium)))
+                        .when_some(controls_leading, |d, el| {
+                            d.child(wrap_occluded_slot(el, win_controls_enabled))
+                        })
                         .child(wrap_occluded_slot(win_buttons, win_controls_enabled)),
                 )
                 .when_some(title_pill, |d, pill| {
@@ -427,6 +443,9 @@ impl RenderOnce for WindowTitleBar {
                         .length(px(sizes.icon))
                         .theme(theme.clone()),
                 )
+                .when_some(controls_leading, |r, el| {
+                    r.child(wrap_occluded_slot(el, win_controls_enabled))
+                })
                 .child(wrap_occluded_slot(win_buttons, win_controls_enabled));
 
             let mut bar = div()

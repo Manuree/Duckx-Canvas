@@ -217,7 +217,8 @@ duckx-canvas/
 │   │       ├── context_menu.rs    #    Right-click menu & flyout submenus
 │   │       ├── selection.rs       #    SelectionOverlay & SelectionMarquee
 │   │       ├── nodes.rs           #    SocketPicker, WirePreview, DrivenBadge
-│   │       └── modals.rs          #    SettingsModal, AssetsPanel, FindModal
+│   │       ├── modals.rs          #    SettingsModal (incl. About tab), AssetsPanel, FindModal
+│   │       └── update_modal.rs    #    UpdateModal (release notes + download/install progress)
 │   │
 │   ├── gpui-duckx-mobile/         # 📱 (Future) Mobile/Tablet Touch UI layouts
 │   │   └── src/
@@ -260,8 +261,10 @@ duckx-canvas/
 │   └── duckx-app-desktop/         # 🚀 Full Desktop App (wires gpui-duckx + duckx-core)
 │       └── src/
 │           ├── platform_host.rs   #    GpuiTextMeasurer + GpuiClipboardHost
+│           ├── updater/           #    Headless self-update: GitHub release check, download,
+│           │                      #    zip / tar.gz extract, executable swap, relaunch (no GPUI)
 │           └── editor/            #    Modular domain submodules (mod, interaction, inline_edit,
-│                                  #    draw_drafts, path_edit, ascii, scheduled_todo, render, ...)
+│                                  #    draw_drafts, path_edit, ascii, scheduled_todo, render, update, ...)
 ├── scripts/
 │   └── fetch-icons.ps1            # Downloads pinned Tabler Icons (not committed)
 ├── .githooks/
