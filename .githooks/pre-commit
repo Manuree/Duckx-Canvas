@@ -3,7 +3,7 @@
 # Tabler Icons are fetched with scripts/fetch-icons.ps1 and must never enter the repo.
 # Enable once per clone:  git config core.hooksPath .githooks
 
-allowed_svg='^(Duckx-Logo-Dark\.svg|Duckx-Logo-Light\.svg)$'
+allowed_svg='^assets/icons/duckx/Duckx-Logo-(Dark|Light)\.svg$'
 
 blocked=$(git diff --cached --name-only --diff-filter=ACMR | while read -r path; do
     case "$path" in

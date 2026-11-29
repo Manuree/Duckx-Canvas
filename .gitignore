@@ -4,8 +4,8 @@
 # Third-party icons: fetched by scripts/fetch-icons.ps1, never committed
 /assets/icons/tabler/
 *.svg
-!/Duckx-Logo-Dark.svg
-!/Duckx-Logo-Light.svg
+!/assets/icons/duckx/Duckx-Logo-Dark.svg
+!/assets/icons/duckx/Duckx-Logo-Light.svg
 
 # OS / editor
 Thumbs.db

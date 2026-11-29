@@ -15,7 +15,7 @@ jobs:
         run: |
           blocked=$(git ls-files \
             | grep -E '(^assets/icons/tabler/|\.svg$)' \
-            | grep -Ev '^(Duckx-Logo-Dark\.svg|Duckx-Logo-Light\.svg)$' || true)
+            | grep -Ev '^assets/icons/duckx/Duckx-Logo-(Dark|Light)\.svg$' || true)
           if [ -n "$blocked" ]; then
             echo "::error::Icon/SVG files must not be committed (Tabler Icons are fetched by scripts/fetch-icons.ps1):"
             echo "$blocked" | sed 's/^/  - /'
