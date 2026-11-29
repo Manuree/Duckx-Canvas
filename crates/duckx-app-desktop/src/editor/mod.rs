@@ -22,6 +22,7 @@ mod rect_from_bounds;
 mod render;
 mod text_extract;
 mod scheduled_todo;
+mod update;
 mod wire_move;
 mod wire_place;
 
@@ -895,6 +896,7 @@ pub struct Editor {
     path_cache: PathGeometryCache,
     /// A Windows cursor poll is already running for the current left-button drag.
     drag_poll: bool,
+    pub(crate) update: update::UpdateUiState,
 }
 
 impl Editor {
@@ -941,8 +943,10 @@ impl Editor {
             asset_focus: None,
             path_cache: PathGeometryCache::new(),
             drag_poll: false,
+            update: update::UpdateUiState::load(),
         };
         editor.register_close_handler(window, cx);
+        editor.start_startup_update_check(cx);
         editor.sync_window_title(window);
         editor
     }

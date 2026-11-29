@@ -552,6 +552,9 @@ impl Render for Editor {
             })
             .theme(theme.clone())
             .density(density);
+        if let Some(update_button) = self.update_title_button(&theme, density, cx) {
+            workspace = workspace.window_controls_leading(update_button);
+        }
         if self.themes.topbar_recent_enabled {
             workspace = workspace.recent_files(self.chrome.topbar_recent_entries());
         }
@@ -925,6 +928,8 @@ impl Render for Editor {
                     .theme(theme)
                     .density(density),
             );
+        } else if let Some(update_modal) = self.update_modal_overlay(&theme, density, cx) {
+            workspace = workspace.overlay(update_modal);
         } else if self.chrome.settings_open {
             // Center in the window. The canvas screen size can stay short until the
             // stage reports a real height, which pins the modal to the top.
@@ -934,8 +939,10 @@ impl Render for Editor {
                 .settings_geometry
                 .clone()
                 .unwrap_or_else(|| SettingsModal::default_geometry(viewport));
+            let mut settings_props = self.themes.settings_props();
+            settings_props.about = self.update.about_props();
             workspace = workspace.overlay(
-                SettingsModal::new(self.themes.settings_props())
+                SettingsModal::new(settings_props)
                     .floating(geometry)
                     .on_close({
                         let view = cx.entity();
@@ -1018,6 +1025,13 @@ impl Render for Editor {
                             view.update(cx, |this, cx| this.on_theme_event(event, cx));
                         }
                     })
+                    .on_check_update({
+                        let view = cx.entity();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| this.about_update_clicked(cx));
+                        }
+                    })
+                    .on_open_url(|url, _, cx| cx.open_url(url.as_ref()))
                     .theme(theme)
                     .density(density),
             );

@@ -72,6 +72,7 @@ impl ThemeHost {
             ollama_url: "http://127.0.0.1:11434".into(),
             accent_picker_open: false,
             theme_editor: self.editor_props(),
+            about: Default::default(),
         }
     }
 
