@@ -1,0 +1,50 @@
+name: Windows Build
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: cargo check + build (windows-latest)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # Keep CI from calling the GitHub Releases API if a test starts the app logic.
+      DUCKX_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo check (workspace)
+        run: cargo check --workspace --locked
+
+      - name: cargo build (desktop app, debug)
+        run: cargo build -p duckx-app-desktop --locked
+
+      - name: Fetch Tabler Icons
+        shell: pwsh
+        run: ./scripts/fetch-icons.ps1
+
+      - name: Stage test build
+        shell: pwsh
+        run: |
+          $out = "dist-ci/duckx-canvas-windows-debug"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item target/debug/duckx-app-desktop.exe $out/
+          Copy-Item -Recurse assets $out/assets
+
+      - name: Upload test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckx-canvas-windows-debug
+          path: dist-ci/duckx-canvas-windows-debug
+          retention-days: 7
