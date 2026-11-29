@@ -283,7 +283,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 ### 9.4 Icons
 - **Source:** [Tabler Icons](https://github.com/tabler/tabler-icons) **only** (MIT) — no other icon sets, no hand-drawn UI icons. Need an icon Tabler lacks → pick the closest Tabler icon or raise it as a design decision.
 - **Version:** pinned in `scripts/fetch-icons.ps1` (currently `3.52.0`); upgrade deliberately and re-check used names.
-- **Never committed:** icons are downloaded to `assets/icons/tabler/` (`outline/`, `filled/`, `icons.json`, `LICENSE`). The folder is git-ignored and `.githooks/pre-commit` rejects any staged `.svg` except the two Duckx logos.
+- **Never committed:** icons are downloaded to `assets/icons/tabler/` (`outline/`, `filled/`, `icons.json`, `LICENSE`). The folder is git-ignored and `.githooks/pre-commit` rejects any staged `.svg` except the two Duckx logos in `assets/icons/duckx/`.
 - **Setup per clone:** `git config core.hooksPath .githooks` then `powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1`.
 - **Usage:** reference by Tabler name, e.g. `Icon::new("pointer")`, `Icon::new("star").variant(IconVariant::Filled)`. Default variant is `Outline`.
 - **Fill container sizing:** `Icon` supports `IconSize` via `.size(px)` (fixed), `.fill()` (`size_full()`), `.fill_height()` (`h_full().aspect_square()`), and `.fill_width()` (`w_full().aspect_square()`), allowing containers to drive icon scale strictly through padding.
