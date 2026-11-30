@@ -171,6 +171,7 @@ pub struct CanvasWorkspace {
     on_save: Option<RcAction>,
     on_save_as: Option<RcAction>,
     on_settings: Option<RcAction>,
+    window_controls_leading: Option<AnyElement>,
     assets: Option<AnyElement>,
     on_open_assets: Option<RcAction>,
     snackbar: Option<AnyElement>,
@@ -398,6 +399,7 @@ impl CanvasWorkspace {
             on_save: None,
             on_save_as: None,
             on_settings: None,
+            window_controls_leading: None,
             assets: None,
             on_open_assets: None,
             snackbar: None,
@@ -735,6 +737,12 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Title strip slot just left of the minimize button (for example the app's Update button).
+    pub fn window_controls_leading(mut self, el: impl IntoElement) -> Self {
+        self.window_controls_leading = Some(el.into_any_element());
+        self
+    }
+
     /// Object Info and Assets column, pinned to the right edge under the title strip.
     pub fn assets_panel(mut self, panel: impl IntoElement) -> Self {
         self.assets = Some(panel.into_any_element());
@@ -850,7 +858,7 @@ impl RenderOnce for CanvasWorkspace {
         );
 
         let title_pill_state = title_pill_left.downgrade();
-        let title = WindowTitleBar::drag_zone()
+        let mut title = WindowTitleBar::drag_zone()
             .title(self.title.clone())
             .dirty(self.dirty)
             .on_title_pill_left(move |left, _, cx| {
@@ -888,6 +896,9 @@ impl RenderOnce for CanvasWorkspace {
             .interactive_window_controls(self.interactive_window_controls)
             .theme(theme.clone())
             .density(density);
+        if let Some(el) = self.window_controls_leading {
+            title = title.controls_leading(el);
+        }
 
         let stage_bounds = Rc::new(Cell::new(None));
         let secondary = self

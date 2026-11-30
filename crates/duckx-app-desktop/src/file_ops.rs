@@ -32,6 +32,8 @@ pub(crate) enum PendingDocumentAction {
     OpenPath(PathBuf),
     RecoverPending,
     CloseWindow,
+    /// Relaunch the freshly installed build at this path, then close.
+    RestartForUpdate(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +320,13 @@ impl Editor {
                 recovery::clear_recovery();
                 self.doc_io.force_closing = true;
                 window.remove_window();
+            }
+            PendingDocumentAction::RestartForUpdate(exe) => {
+                if self.relaunch_after_update(exe, cx) {
+                    recovery::clear_recovery();
+                    self.doc_io.force_closing = true;
+                    window.remove_window();
+                }
             }
         }
     }

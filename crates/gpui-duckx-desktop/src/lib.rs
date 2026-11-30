@@ -22,6 +22,7 @@ pub mod selection;
 pub mod theme_editor;
 pub mod title_bar;
 pub mod tool_dock;
+pub mod update_modal;
 pub mod workspace;
 
 pub use canvas::{
@@ -38,8 +39,8 @@ pub use canvas_copy_files::{
     CopyFilesRowLayout, copy_files_list_window,
 };
 pub use canvas_document::{
-    CanvasDocument, CanvasDocumentKind, DocumentHeaderAction, DocumentHeaderLayout,
-    highlight_code_line, parse_inline_markdown_runs,
+    CanvasDocument, CanvasDocumentKind, DocumentHeaderAction, DocumentHeaderLayout, MarkdownStyle,
+    highlight_code_line, markdown_blocks, parse_inline_markdown_runs,
 };
 pub use canvas_scheduled_tasks::{
     CanvasScheduledBar, CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
@@ -53,7 +54,8 @@ pub use canvas_todo::{
 pub use context_menu::{ContextMenu, ContextMenuItem};
 pub use modals::{
     AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, NewDocumentModal,
-    OpenDocumentModal, RecentDocumentEntry, SettingsModal, SettingsModalProps, SettingsTab,
+    OpenDocumentModal, RecentDocumentEntry, SettingsAboutProps, SettingsModal, SettingsModalProps,
+    SettingsTab, UpdateStatusTone,
 };
 pub use node_card::{NodeCard, NodeFlowState, NodeFrameResize};
 pub use node_fields::{
@@ -92,6 +94,7 @@ pub use theme_editor::{
 };
 pub use title_bar::WindowTitleBar;
 pub use tool_dock::{ToolDock, ToolGroup, ToolItem};
+pub use update_modal::{UpdateModal, UpdateModalPhase};
 pub use workspace::{
     BookmarkEntry, CanvasGesture, CanvasLineEndpoint, CanvasSelection, CanvasWorkspace,
     GestureKeys, canvas_safe_insets,
