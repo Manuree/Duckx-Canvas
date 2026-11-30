@@ -220,6 +220,8 @@ pub mod layout {
     pub const SOCKET_STACK_BORDER: f32 = 1.0;
     pub const SOCKET_STACK_SLOT_HEIGHT: f32 = SOCKET_STACK_WIDTH - 2.0 * SOCKET_STACK_BORDER;
     pub const FIND_MODAL: (f32, f32) = (360.0, 132.0);
+    /// Width of an in-app message `Dialog` (clamped to the window by `max_w_full`).
+    pub const DIALOG_WIDTH: f32 = 400.0;
     /// Right-edge Assets / Object Info column, including the chrome inset.
     pub const ASSETS_PANEL_WIDTH: f32 = 236.0;
 

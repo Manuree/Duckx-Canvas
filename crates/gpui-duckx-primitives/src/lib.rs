@@ -7,6 +7,7 @@ mod activatable_press;
 pub mod button;
 pub mod color_picker;
 pub mod combobox;
+pub mod dialog;
 pub mod dropdown;
 pub mod feedback;
 pub mod icon;
@@ -30,6 +31,11 @@ pub use color_picker::{
 };
 pub use combobox::{
     Combobox, ComboboxCancelCallback, ComboboxOpenCallback, ComboboxSelectCallback,
+};
+pub use dialog::{
+    Dialog, DialogButton, DialogButtonRole, DialogFooterLayout, DialogIndexCallback,
+    DialogKeyAction, DialogLevel, ModalBackdrop, cycle_focus, dialog_key_action,
+    resolve_cancel_button, resolve_default_button,
 };
 pub use dropdown::{Dropdown, DropdownItem, DropdownOption};
 pub use feedback::{

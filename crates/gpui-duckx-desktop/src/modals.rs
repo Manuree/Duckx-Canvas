@@ -8,8 +8,9 @@ use gpui::{
     ScrollHandle, SharedString, Size, Styled, Window, div, px, size,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Frame, Icon, Modal, ModalGeometry, NumberInput, Row, SegmentedControl,
-    SegmentedOption, SurfaceKind, Switch, Text, TextInput, resolve_theme, to_hsla,
+    Badge, Button, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput, Row,
+    SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput, resolve_theme,
+    to_hsla,
 };
 use gpui_duckx_theme::{Color, Density, FrameTier, Theme, TokenValue, layout};
 
@@ -1622,37 +1623,6 @@ fn render_recent_documents_body(
         .into_any_element()
 }
 
-pub(crate) fn wrap_modal_backdrop(
-    backdrop_id: &'static str,
-    modal: AnyElement,
-    on_close: Option<ActionCallback>,
-    theme: &Theme,
-) -> AnyElement {
-    let mut backdrop = div()
-        .id(backdrop_id)
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(to_hsla(theme.backdrop()))
-        .occlude()
-        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-
-    if let Some(cb) = on_close {
-        backdrop = backdrop.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            cb(window, cx);
-        });
-    } else {
-        backdrop = backdrop.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    }
-
-    backdrop.child(modal).into_any_element()
-}
-
 impl RenderOnce for NewDocumentModal {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
@@ -1705,12 +1675,11 @@ impl RenderOnce for NewDocumentModal {
             return modal.into_any_element();
         }
 
-        wrap_modal_backdrop(
-            "new-document-backdrop",
-            modal.into_any_element(),
-            self.on_close,
-            &theme,
-        )
+        ModalBackdrop::new("new-document-backdrop")
+            .on_dismiss_rc(self.on_close)
+            .theme(theme)
+            .child(modal)
+            .into_any_element()
     }
 }
 
@@ -1850,11 +1819,10 @@ impl RenderOnce for OpenDocumentModal {
             return modal.into_any_element();
         }
 
-        wrap_modal_backdrop(
-            "open-document-backdrop",
-            modal.into_any_element(),
-            self.on_close,
-            &theme,
-        )
+        ModalBackdrop::new("open-document-backdrop")
+            .on_dismiss_rc(self.on_close)
+            .theme(theme)
+            .child(modal)
+            .into_any_element()
     }
 }

@@ -8,12 +8,11 @@ use gpui::{
     App, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, Styled, Window, div, px,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Frame, Modal, ProgressBar, Row, SurfaceKind, Text, resolve_theme,
+    Badge, Button, Frame, Modal, ModalBackdrop, ProgressBar, Row, SurfaceKind, Text, resolve_theme,
 };
 use gpui_duckx_theme::{Density, TextSize, Theme, UI_FONT_FAMILY};
 
 use crate::canvas_document::{MarkdownStyle, markdown_blocks};
-use crate::modals::wrap_modal_backdrop;
 
 type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -327,12 +326,11 @@ impl RenderOnce for UpdateModal {
         if !self.backdrop {
             return modal.into_any_element();
         }
-        wrap_modal_backdrop(
-            "update-modal-backdrop",
-            modal.into_any_element(),
-            on_cancel,
-            &theme,
-        )
+        ModalBackdrop::new("update-modal-backdrop")
+            .on_dismiss_rc(on_cancel)
+            .theme(theme)
+            .child(modal)
+            .into_any_element()
     }
 }
 

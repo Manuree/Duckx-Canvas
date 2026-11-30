@@ -177,6 +177,7 @@ pub struct CanvasWorkspace {
     snackbar: Option<AnyElement>,
     bottom_right: Option<AnyElement>,
     overlay: Option<AnyElement>,
+    dialog: Option<AnyElement>,
     /// Stage-local layer painted above shapes and selection chrome.
     stage_overlay: Option<AnyElement>,
     focus: Option<FocusHandle>,
@@ -405,6 +406,7 @@ impl CanvasWorkspace {
             snackbar: None,
             bottom_right: None,
             overlay: None,
+            dialog: None,
             stage_overlay: None,
             focus: None,
             theme: None,
@@ -770,6 +772,13 @@ impl CanvasWorkspace {
     /// Floating layer painted over the page, such as the settings modal.
     pub fn overlay(mut self, el: impl IntoElement) -> Self {
         self.overlay = Some(el.into_any_element());
+        self
+    }
+
+    /// Topmost layer for an in-app `Dialog` (painted above `.overlay`, so a
+    /// confirmation can sit on top of an open modal).
+    pub fn dialog(mut self, el: impl IntoElement) -> Self {
+        self.dialog = Some(el.into_any_element());
         self
     }
 
@@ -1356,6 +1365,9 @@ impl RenderOnce for CanvasWorkspace {
         }
         if let Some(overlay) = self.overlay {
             page = page.child(overlay);
+        }
+        if let Some(dialog) = self.dialog {
+            page = page.child(dialog);
         }
         if let Some(cb) = self.on_gesture_move {
             let bounds = stage_bounds.clone();
