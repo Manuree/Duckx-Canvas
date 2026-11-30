@@ -26,6 +26,7 @@ use gpui_duckx::{
 use super::helpers::parse_object_key;
 use super::{Drag, Editor, MoveDrag};
 use crate::images::upload_bgra;
+use crate::picker::{PickerOutcome, picker_outcome};
 use crate::tasks::{TaskId, TaskKind};
 
 pub(super) const PROCESS_PROMOTION_MS: u64 = 300;
@@ -1655,11 +1656,13 @@ impl Editor {
             }) else {
                 return;
             };
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
+            let path = match picker_outcome(rx.await).map_picked(|paths| paths.into_iter().next()) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             let _ = this.update(cx, |this, cx| {
                 let Some(Payload::Node(node)) = this.session.document().object_payload(node_id)
@@ -1709,8 +1712,13 @@ impl Editor {
             else {
                 return;
             };
-            let Ok(Ok(Some(mut chosen))) = rx.await else {
-                return;
+            let mut chosen = match picker_outcome(rx.await) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             if chosen.extension().is_none() {
                 chosen.set_extension("png");

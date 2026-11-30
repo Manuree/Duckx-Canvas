@@ -187,6 +187,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path semantics (backslash separators, verbatim prefixes)"
+    )]
     fn verbatim_prefix_and_display_helpers_work() {
         let verbatim = Path::new(r"\\?\C:\boards\alpha.duckx");
         assert_eq!(display_path(verbatim), r"C:\boards\alpha.duckx");

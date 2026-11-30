@@ -107,7 +107,16 @@ impl Editor {
             return;
         }
         let title = format!("Add to {}?", frames[index].1);
-        let rx = window.prompt(PromptLevel::Info, &title, None, &["Yes", "No"], cx);
+        let rx = self.show_dialog(
+            DialogSpec::new(title)
+                .level(DialogLevel::Question)
+                .button(DialogButton::primary("Yes"))
+                .button(DialogButton::cancel("No"))
+                .default_button(0)
+                .cancel_button(1),
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let answer = rx.await.unwrap_or(1);
             let _ = this.update_in(cx, |this, window, cx| {

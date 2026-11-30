@@ -144,8 +144,13 @@ impl Editor {
             else {
                 return;
             };
-            let Ok(Ok(Some(mut chosen))) = rx.await else {
-                return;
+            let mut chosen = match picker_outcome(rx.await) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             if chosen.extension().is_none() {
                 chosen.set_extension("png");
