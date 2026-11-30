@@ -3,6 +3,7 @@
 mod ascii;
 mod bento_clipboard;
 mod crop;
+mod dialogs;
 mod draw_drafts;
 mod flip;
 mod frame;
@@ -27,6 +28,7 @@ mod wire_move;
 mod wire_place;
 
 pub(crate) use bento_clipboard::COPY_IMAGE_ICON;
+pub(crate) use dialogs::DialogSpec;
 use focus::{asset_entries, selected_asset_entry_id};
 use helpers::*;
 pub(crate) use helpers::{core_rgba, read_image, reveal_stroke, ui_color};
@@ -62,25 +64,26 @@ use duckx_core::{
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathBuilder,
-    PathPromptOptions, Pixels, Point, PromptLevel, Render, ScrollHandle, SharedString, Size,
+    PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString, Size,
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, point, px, size,
 };
 use gpui_duckx::{
     AsciiHitZone, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture, CanvasHandle,
     CanvasLabel, CanvasLine, CanvasLineEndpoint, CanvasOutline, CanvasPointer, CanvasShape,
     CanvasStroke, CanvasTextAlign, CanvasWorkspace, Color, ColorPicker, ContextMenu,
-    ContextMenuItem, CopyFilesHitZone, Density, DocumentHeaderAction, DocumentHeaderLayout,
-    Elevation, Frame, FrameTier, GestureKeys, Icon, MONO_FONT_FAMILY, Modal, ModalGeometry,
-    NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton, ProcessManager,
-    RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal, Snackbar, SnackbarKind,
-    SurfaceKind, Text as UiText, Theme, ThemeEditorEvent, TodoHitZone, UI_FONT_FAMILY,
-    chrome_layout, set_ui_theme, to_hsla, ui_theme,
+    ContextMenuItem, CopyFilesHitZone, Density, DialogButton, DialogLevel, DocumentHeaderAction,
+    DocumentHeaderLayout, Elevation, Frame, FrameTier, GestureKeys, Icon, MONO_FONT_FAMILY, Modal,
+    ModalGeometry, NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton,
+    ProcessManager, RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal,
+    Snackbar, SnackbarKind, SurfaceKind, Text as UiText, Theme, ThemeEditorEvent, TodoHitZone,
+    UI_FONT_FAMILY, chrome_layout, set_ui_theme, to_hsla, ui_theme,
 };
 
 use crate::clipboard::{self, ClipboardPasteAction};
 use crate::comic::{ComicContentDrag, ComicEditState, ComicKnifeDrag, ComicSeamDrag};
 use crate::copy_files::{CopyFilesRuntime, CopyFilesScrollDrag, canvas_status_to_core};
 use crate::file_ops::{DocumentIoState, PendingDocumentAction};
+use crate::picker::{PickerOutcome, picker_outcome};
 use crate::tasks::{TaskId, TaskKind, TaskManager};
 use duckx_render::PathGeometryCache;
 
@@ -897,6 +900,8 @@ pub struct Editor {
     /// A Windows cursor poll is already running for the current left-button drag.
     drag_poll: bool,
     pub(crate) update: update::UpdateUiState,
+    /// In-app message dialogs (replace OS prompts).
+    pub(crate) dialogs: dialogs::DialogQueue,
 }
 
 impl Editor {
@@ -944,6 +949,7 @@ impl Editor {
             path_cache: PathGeometryCache::new(),
             drag_poll: false,
             update: update::UpdateUiState::load(),
+            dialogs: dialogs::DialogQueue::default(),
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
@@ -981,11 +987,14 @@ impl Editor {
                     prompt: Some("Import theme JSON".into()),
                 })
             });
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
+            let path = match picker_outcome(rx.await).map_picked(|paths| paths.into_iter().next())
+            {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             let _ = this.update(cx, |this, cx| {
                 if let Err(err) = this.themes.import_file(&path) {
@@ -1002,8 +1011,13 @@ impl Editor {
         let _ = std::fs::create_dir_all(&directory);
         cx.spawn(async move |this, cx| {
             let rx = cx.update(|cx| cx.prompt_for_new_path(&directory, Some(&suggested)));
-            let Ok(Ok(Some(mut path))) = rx.await else {
-                return;
+            let mut path = match picker_outcome(rx.await) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             if path.extension().is_none() {
                 path.set_extension("json");

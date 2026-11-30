@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::picker::{PickerOutcome, picker_outcome};
 use duckx_core::{
     CopyFiles, CopyFilesMode, CopyFilesNodeStatus, CopyFilesSummaryStatus, ObjectId, Payload,
     SetCopyFiles, Vec2,
@@ -1307,11 +1308,13 @@ impl Editor {
             let Ok(rx) = rx else {
                 return;
             };
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
+            let path = match picker_outcome(rx.await).map_picked(|paths| paths.into_iter().next()) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let modal_still_same_widget =

@@ -206,7 +206,8 @@ duckx-canvas/
 │   │       ├── panel.rs           #    Frame / Floating Island container (Large · Medium · Small tiers)
 │   │       ├── inputs.rs          #    Slider, Switch, ToggleButton, TextInput, NumberInput, SegmentedControl
 │   │       ├── color_picker.rs    #    Color swatch & picker popover
-│   │       └── feedback.rs        #    Tooltip, Snackbar, ProgressBar, Modal, Badge
+│   │       ├── feedback.rs        #    Tooltip, Snackbar, ProgressBar, Modal, Badge
+│   │       └── dialog.rs          #    Dialog (in-app message box), DialogButton roles, ModalBackdrop
 │   │
 │   ├── gpui-duckx-desktop/        # 🖥️ Desktop Floating Islands & Chrome layouts
 │   │   └── src/
@@ -218,7 +219,8 @@ duckx-canvas/
 │   │       ├── selection.rs       #    SelectionOverlay & SelectionMarquee
 │   │       ├── nodes.rs           #    SocketPicker, WirePreview, DrivenBadge
 │   │       ├── modals.rs          #    SettingsModal (incl. About tab), AssetsPanel, FindModal
-│   │       └── update_modal.rs    #    UpdateModal (release notes + download/install progress)
+│   │       ├── update_modal.rs    #    UpdateModal (release notes + download/install progress)
+│   │       └── dialog_host.rs     #    DuckxPromptView + install_dialog_prompts (window.prompt → Dialog on every OS)
 │   │
 │   ├── gpui-duckx-mobile/         # 📱 (Future) Mobile/Tablet Touch UI layouts
 │   │   └── src/
@@ -261,10 +263,12 @@ duckx-canvas/
 │   └── duckx-app-desktop/         # 🚀 Full Desktop App (wires gpui-duckx + duckx-core)
 │       └── src/
 │           ├── platform_host.rs   #    GpuiTextMeasurer + GpuiClipboardHost
+│           ├── picker.rs          #    Native file-picker result mapping (errors → Error snackbar)
 │           ├── updater/           #    Headless self-update: GitHub release check, download,
 │           │                      #    zip / tar.gz extract, executable swap, relaunch (no GPUI)
 │           └── editor/            #    Modular domain submodules (mod, interaction, inline_edit,
-│                                  #    draw_drafts, path_edit, ascii, scheduled_todo, render, update, ...)
+│                                  #    draw_drafts, path_edit, ascii, scheduled_todo, render, update,
+│                                  #    dialogs (DialogQueue + show_dialog), ...)
 ├── scripts/
 │   └── fetch-icons.ps1            # Downloads pinned Tabler Icons (not committed)
 ├── .githooks/

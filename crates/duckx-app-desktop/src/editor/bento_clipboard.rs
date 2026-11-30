@@ -22,8 +22,13 @@ impl Editor {
                     prompt: Some("Place images".into()),
                 })
             });
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
+            let paths = match picker_outcome(rx.await) {
+                PickerOutcome::Picked(paths) => paths,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
             };
             let _ = this.update(cx, |this, cx| this.place_image_files(world, &paths, cx));
         })

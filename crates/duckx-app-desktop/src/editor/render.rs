@@ -858,6 +858,10 @@ impl Render for Editor {
                     .density(density),
             );
         }
+        // Dialogs sit above every modal (for example Save? over the update modal).
+        if let Some(dialog) = self.dialog_overlay(&theme, density, window, cx) {
+            workspace = workspace.dialog(dialog);
+        }
         if let Some(file_op_modal) = self.file_op_overlay(&theme, density) {
             workspace = workspace.overlay(file_op_modal);
         } else if let Some(crop_modal) =

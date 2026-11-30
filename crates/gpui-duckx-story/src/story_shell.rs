@@ -17,7 +17,8 @@ use gpui_duckx::{
 use crate::device_frame::DeviceFrame;
 use crate::state::{DeviceMode, FloatingOverlayKind, StoryCategory, StoryId, StoryState};
 use crate::stories::{
-    bind, bind0, buttons, controls, copy_to_clipboard, islands, modals, typography, widget_gallery,
+    bind, bind0, buttons, controls, copy_to_clipboard, dialogs, islands, modals, typography,
+    widget_gallery,
 };
 use crate::theme_inspector::render_theme_inspector;
 
@@ -336,7 +337,15 @@ impl StoryApp {
                             prompt: Some("Load Duckx Theme JSON".into()),
                         })
                     });
-                    if let Ok(Ok(Some(paths))) = rx.await
+                    let result = rx.await;
+                    if let Ok(Err(err)) = &result {
+                        let message = format!("Couldn't open the file dialog: {err:#}");
+                        let _ = this.update(cx, |this, cx| {
+                            this.state.theme_status = Some(ThemeEditorStatus::error(message));
+                            cx.notify();
+                        });
+                    }
+                    if let Ok(Ok(Some(paths))) = result
                         && let Some(path) = paths.into_iter().next()
                     {
                         let _ = this.update(cx, |this, cx| {
@@ -377,7 +386,15 @@ impl StoryApp {
 
                 cx.spawn(async move |this, cx| {
                     let rx = cx.update(|cx| cx.prompt_for_new_path(&dir, Some(&suggested)));
-                    if let Ok(Ok(Some(mut path))) = rx.await {
+                    let result = rx.await;
+                    if let Ok(Err(err)) = &result {
+                        let message = format!("Couldn't open the file dialog: {err:#}");
+                        let _ = this.update(cx, |this, cx| {
+                            this.state.theme_status = Some(ThemeEditorStatus::error(message));
+                            cx.notify();
+                        });
+                    }
+                    if let Ok(Ok(Some(mut path))) = result {
                         if path.extension().is_none() {
                             path = path.with_extension("json");
                         }
@@ -717,6 +734,7 @@ impl Render for StoryApp {
             StoryId::Snackbar => controls::render_snackbar(self, cx),
             StoryId::ProgressBar => controls::render_progress_bar(self, cx),
             StoryId::Modal => controls::render_modal(self, cx),
+            StoryId::Dialog => dialogs::render(self, cx),
             StoryId::WindowTitleBar => islands::render_title_bar(self, cx),
             StoryId::ToolDock => islands::render_tool_dock(self, cx),
             StoryId::ObjectBar => islands::render_object_bar(self, cx),

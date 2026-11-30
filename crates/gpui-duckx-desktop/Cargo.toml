@@ -12,5 +12,8 @@ gpui-duckx-theme.workspace = true
 gpui-duckx-primitives.workspace = true
 lyon_tessellation = "1"
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

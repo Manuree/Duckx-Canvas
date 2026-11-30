@@ -1,0 +1,42 @@
+name: Linux Check
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: linux-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: cargo check + test (ubuntu-latest, x11 + wayland)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      DUCKX_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # System libraries for gpui_linux with the x11 + wayland backends.
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libvulkan-dev libzstd-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo check (workspace, all targets)
+        run: cargo check --workspace --all-targets --locked
+
+      - name: cargo check (gpui-duckx without desktop)
+        run: cargo check -p gpui-duckx --no-default-features --locked
+
+      - name: cargo test (workspace)
+        run: cargo test --workspace --locked

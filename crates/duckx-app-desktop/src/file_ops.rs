@@ -8,16 +8,14 @@ use duckx_core::{
     Document, DuckxSaveSnapshot, LoadedPackage, LoadedView, PackageOrigin, SaveOptions, SavedView,
     ToolKind, Vec2, Viewport, load_duckx_path,
 };
-use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathPromptOptions, PromptLevel, SharedString, Styled, Window, div, px,
-};
+use gpui::{AnyElement, Context, IntoElement, PathPromptOptions, SharedString, Window, px};
 use gpui_duckx::{
-    Density, Elevation, Frame, ProgressBar, RecentDocumentEntry, SnackbarKind, SurfaceKind,
-    Text as UiText, Theme, to_hsla,
+    Density, DialogButton, DialogLevel, Elevation, Frame, ModalBackdrop, ProgressBar,
+    RecentDocumentEntry, SnackbarKind, SurfaceKind, Text as UiText, Theme,
 };
 
-use crate::editor::Editor;
+use crate::editor::{DialogSpec, Editor};
+use crate::picker::{PickerOutcome, picker_outcome};
 use crate::recovery::{self, RecoveryManifest};
 use crate::tasks::TaskKind;
 
@@ -282,11 +280,16 @@ impl Editor {
 
         self.doc_io.file_op = Some(FileOpKind::Confirming);
         let prompt = format!("Save changes to {}?", self.document_title());
-        let rx = window.prompt(
-            PromptLevel::Warning,
-            &prompt,
-            Some("Your changes will be lost if you don't save them."),
-            &["Save", "Don't Save", "Cancel"],
+        let rx = self.show_dialog(
+            DialogSpec::new(prompt)
+                .level(DialogLevel::Warning)
+                .message("Your changes will be lost if you don't save them.")
+                .button(DialogButton::primary("Save"))
+                .button(DialogButton::destructive("Don't Save"))
+                .button(DialogButton::cancel("Cancel"))
+                .default_button(0)
+                .cancel_button(2),
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -373,18 +376,18 @@ impl Editor {
                     prompt: Some("Open .duckx".into()),
                 })
             }) {
-                Ok(rx) => rx
-                    .await
-                    .ok()
-                    .and_then(|res| res.ok())
-                    .flatten()
-                    .and_then(|paths| paths.into_iter().next()),
-                Err(_) => None,
+                Ok(rx) => picker_outcome(rx.await),
+                Err(_) => PickerOutcome::Cancelled,
             };
 
             let _ = this.update_in(cx, |this, window, cx| {
                 this.doc_io.file_op = None;
-                if let Some(path) = picked {
+                if let PickerOutcome::Failed(message) = &picked {
+                    this.report_picker_error(message.clone(), cx);
+                }
+                if let PickerOutcome::Picked(path) =
+                    picked.map_picked(|paths| paths.into_iter().next())
+                {
                     this.start_background_load(path, None, window, cx);
                 } else {
                     cx.notify();
@@ -430,12 +433,15 @@ impl Editor {
             let picked = match cx
                 .update(|_window, cx| cx.prompt_for_new_path(&directory, Some(&suggested)))
             {
-                Ok(rx) => rx.await.ok().and_then(|res| res.ok()).flatten(),
-                Err(_) => None,
+                Ok(rx) => picker_outcome(rx.await),
+                Err(_) => PickerOutcome::Cancelled,
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.doc_io.file_op = None;
-                if let Some(path) = picked {
+                if let PickerOutcome::Failed(message) = &picked {
+                    this.report_picker_error(message.clone(), cx);
+                }
+                if let PickerOutcome::Picked(path) = picked {
                     let path = with_duckx_extension(path);
                     this.start_background_save(path, after_save, window, cx);
                 } else {
@@ -692,11 +698,15 @@ impl Editor {
         };
         self.doc_io.file_op = Some(FileOpKind::Confirming);
         let title = format!("Recover unsaved changes for \"{}\"?", manifest.display_name);
-        let rx = window.prompt(
-            PromptLevel::Info,
-            &title,
-            Some("Duckx Canvas found an autosaved recovery copy from a previous session."),
-            &["Recover", "Discard"],
+        let rx = self.show_dialog(
+            DialogSpec::new(title)
+                .level(DialogLevel::Info)
+                .message("Duckx Canvas found an autosaved recovery copy from a previous session.")
+                .button(DialogButton::primary("Recover"))
+                .button(DialogButton::destructive("Discard"))
+                .default_button(0)
+                .cancel_button(1),
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -847,19 +857,8 @@ impl Editor {
     pub(crate) fn file_op_overlay(&self, theme: &Theme, density: Density) -> Option<AnyElement> {
         let (label, anim) = self.doc_io.file_op.as_ref()?.visible_progress()?;
         Some(
-            div()
-                .id("file-op-backdrop")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(to_hsla(theme.backdrop()))
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            ModalBackdrop::new("file-op-backdrop")
+                .theme(theme.clone())
                 .child(
                     Frame::large()
                         .surface(SurfaceKind::Floating)

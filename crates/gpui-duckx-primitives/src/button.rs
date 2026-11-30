@@ -122,6 +122,7 @@ pub struct Button {
     disabled: bool,
     danger: bool,
     driven: bool,
+    focused: bool,
     force_state: Option<InteractionState>,
     tooltip_title: Option<SharedString>,
     tooltip_shortcut: Option<SharedString>,
@@ -154,6 +155,7 @@ impl Button {
             disabled: false,
             danger: false,
             driven: false,
+            focused: false,
             force_state: None,
             tooltip_title: None,
             tooltip_shortcut: None,
@@ -231,6 +233,7 @@ impl Button {
             disabled: false,
             danger: false,
             driven: false,
+            focused: false,
             force_state: None,
             tooltip_title: None,
             tooltip_shortcut: None,
@@ -379,6 +382,23 @@ impl Button {
     }
 
     /// Forces a visual state (used by Storybook state matrices).
+    /// Keyboard focus ring (focus-visible). The parent decides which button is
+    /// focused, such as the active button of a `Dialog`.
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
+    /// Accent ring painted outside the button border for keyboard focus.
+    pub fn focus_ring(theme: &Theme) -> BoxShadow {
+        BoxShadow {
+            color: to_hsla(theme.accent.opacity(0.6)),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(2.0),
+        }
+    }
+
     pub fn force_state(mut self, state: Option<InteractionState>) -> Self {
         self.force_state = state;
         self
@@ -796,11 +816,18 @@ impl RenderOnce for Button {
             }
         }
 
+        let mut shadows = Vec::new();
         if matches!(self.layout, ButtonLayout::Pill | ButtonLayout::IconSquare)
             && self.variant != ButtonVariant::Ghost
             && !is_disabled
-            && let Some(shadows) = Self::chrome_shadow(&theme)
+            && let Some(chrome) = Self::chrome_shadow(&theme)
         {
+            shadows.extend(chrome);
+        }
+        if self.focused && !is_disabled {
+            shadows.push(Self::focus_ring(&theme));
+        }
+        if !shadows.is_empty() {
             base = base.shadow(shadows);
         }
 

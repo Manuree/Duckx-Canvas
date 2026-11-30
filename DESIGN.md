@@ -89,6 +89,7 @@ Frame padding and gap come **only** from the Frame System (§3). The tokens belo
 | `control.inset_icon` | `8px` (`10px` Touch) | Uniform padding inside `Large` icon-only buttons (`34px` Desktop / `44px` Touch) |
 | `control.inset_icon_medium` | `6px` (`8px` Touch) | Uniform padding inside `Medium` icon-only buttons (`28px` Desktop / `38px` Touch) |
 | `control.inset_icon_compact` | `4px` (`6px` Touch) | Uniform padding inside `Small`/compact icon-only buttons (`22px` Desktop / `32px` Touch, or height < `button_md`) |
+| `layout::DIALOG_WIDTH` | `400px` | Width of the centered message `Dialog` |
 | `modal.viewport_padding` | `40px` | Minimum distance between a modal and the window edge |
 | `modal.edge_grip` | `6px` (`5px` top edge) | Hit-strip thickness along modal edges for pointer resize |
 | `modal.corner_grip` | `14px` (`8px` top corners) | Corner resize hit target (`8px` on top corners clears the close button) |
@@ -233,7 +234,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Frame` / `Island` | Surface for a frame tier (`Large` / `Medium` / `Small`); radius, padding, and child gap come from §3 tokens; `visible` toggle |
 | `Text` | `size`, `weight`, `color` from tokens, `italic` |
 | `Icon` | By name + `variant(Outline | Filled)` + `IconSize` (`.size(px)`, `.fill()`, `.fill_height()`, `.fill_width()`) — Tabler only (§9.4); never raw paths |
-| `Button` | Single button type; layouts `Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`; 3-tier `ButtonSize` (`Large` default `34/44px`, `Medium` `28/38px`, `Small` `22/32px`) via `.size/.large/.medium/.small/.compact`; `.frame_tier(FrameTier)` (defaults to `Small`); `.width/.height/.fill/.padding/.icon_fill*`; icon-only buttons default inner icon to `.fill_height()` |
+| `Button` | Single button type; layouts `Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`; 3-tier `ButtonSize` (`Large` default `34/44px`, `Medium` `28/38px`, `Small` `22/32px`) via `.size/.large/.medium/.small/.compact`; `.frame_tier(FrameTier)` (defaults to `Small`); `.width/.height/.fill/.padding/.icon_fill*`; icon-only buttons default inner icon to `.fill_height()`; `.focused(bool)` adds the keyboard focus ring (`Button::focus_ring`) |
 | `ToggleButton` / `SegmentedControl` | Radio-group style, horizontal or vertical (`ToggleButton` supports `ButtonSize` `.size/.large/.medium/.small`) |
 | `Switch` | Binary state, `switch.active_bg` |
 | `Checkbox` | Binary & indeterminate (`minus` / `check`) checkbox using `Small` frame & contrast-safe icon foreground; supports `Driven` state |
@@ -251,6 +252,8 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Snackbar` | `Success | Warning | Error | Info`, auto-dismiss duration |
 | `ProgressBar` | Async jobs (crop, OCR, save) |
 | `Modal` | `title`, optional `icon` / `subtitle` / `title_actions` / `tab_bar`, `content` slot (any element), `actions`; header close button matches title-bar control size (`28px` Desktop / `44px` Touch). Supports static placement and non-blocking floating mode (`ModalGeometry`): drag title bar to move, 8-way edge/corner resize with `min_size` + viewport clamping, non-blocking canvas backdrop, and shell pointer shielding |
+| `Dialog` | Centered `400px` (`layout::DIALOG_WIDTH`) `Large` Modal-surface frame on `ModalBackdrop`: level icon (`info-circle` / `help-circle` / `alert-triangle` / `alert-circle`) + title + message, footer buttons by role (`Destructive` leading; `Cancel`, `Secondary`, `Primary` trailing). Replaces OS message boxes on every OS. Focus trap, Enter = default, Escape = cancel, Tab cycles. Stateless: the parent owns the queue and the focused index |
+| `ModalBackdrop` | Shared full-window `theme.backdrop()` dim layer that centers its child, occludes, swallows mouse/scroll, and optionally dismisses on click. Used by `UpdateModal`, New/Open document modals, `Dialog`, and the app's file-operation overlay |
 
 ### 9.2 `gpui-duckx-desktop`
 | Component | Notes |
@@ -264,6 +267,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `ThemeEditor` | Built-in vs User `ThemeCatalog` manager with swatch previews, duplicate/rename/delete/load/save, live colors/opacity/blur/shadow & Global Frame System editing |
 | `SettingsModal` | Tabs + sections (`Appearance · Canvas · AI Providers · Shortcuts · About`, About always last); Appearance hosts `ThemeEditor` (`framed(false)`); About shows app name/version, the update check button and status, and the repository link; supports floating move & resize via `ModalGeometry` |
 | `UpdateModal` | Centered `560px` modal over the shared backdrop: installed → new version badges, release notes rendered as Markdown (same block parser as the Markdown card) in a scrollable Field frame, progress/status line, footer `Cancel` + primary `Update` (label follows `UpdateModalPhase`: Update / Downloading… / Installing… / Restart Now / Open Release Page / Retry). Cannot be dismissed while busy |
+| `DuckxPromptView` / `install_dialog_prompts` | Routes GPUI `window.prompt` through `Dialog` on Windows, macOS, and Linux (`cx.set_prompt_builder`), so prompts match the theme everywhere. Native file pickers stay native |
 | `AssetsPanel` | Right-edge column: Object Info card, then `Assets / SVG / PNG / Emoji`. `AssetsReopenButton` (`scan-cube`) sits on that edge when the column is closed |
 | `FindModal` | `360 × 132` default; supports floating move & resize via `ModalGeometry` |
 | **`SocketStack`** (new) | Connected socket stack using `node.socket_stack.*` tokens (`11px` default width) and `frame.radius_min` (`2px`), growing dynamically in height by connected socket count and hidden when zero sockets are connected on a side; supports `.on_socket_click`, `.on_socket_down`, `.on_socket_up`, and `.on_socket_right_click` |
@@ -297,7 +301,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 
 - **Contrast:** WCAG AA — body ≥ 4.5:1, large/UI text ≥ 3:1. Check translucent islands and `text.muted` against tinted canvases. Every preset must pass independently.
 - **Reduced motion:** honor OS setting; crossfade/instant alternatives.
-- **Keyboard:** menus, dialogs, settings, and tool selection reachable by keyboard; tooltips show shortcuts.
+- **Keyboard:** menus, dialogs, settings, and tool selection reachable by keyboard; tooltips show shortcuts. A `Dialog` traps focus while open: Enter / Space choose the focused (else default) button, Escape chooses cancel, Tab / Shift-Tab / arrows move focus, and the focused button shows the focus ring (`accent` at 60%, `2px` spread).
 
 ## 11. Motion *(TBD)*
 

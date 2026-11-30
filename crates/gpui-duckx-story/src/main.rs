@@ -28,6 +28,7 @@ fn main() {
 
     let assets = FilesystemAssets::discover();
     application().with_assets(assets).run(|cx: &mut App| {
+        gpui_duckx::install_dialog_prompts(cx);
         if let Err(err) = gpui_duckx::load_ui_fonts(cx) {
             log::warn!("Failed to load UI fonts: {err:#}");
         }
