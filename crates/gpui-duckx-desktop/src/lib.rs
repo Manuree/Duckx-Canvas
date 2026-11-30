@@ -11,6 +11,7 @@ pub mod canvas_document;
 pub mod canvas_scheduled_tasks;
 pub mod canvas_todo;
 pub mod context_menu;
+pub mod dialog_host;
 pub mod modals;
 pub mod node_card;
 pub mod node_fields;
@@ -52,6 +53,9 @@ pub use canvas_todo::{
     TodoHitZone, TodoListLayout, TodoTaskRowLayout,
 };
 pub use context_menu::{ContextMenu, ContextMenuItem};
+pub use dialog_host::{
+    DuckxPromptView, dialog_buttons_for_prompt, dialog_level_for_prompt, install_dialog_prompts,
+};
 pub use modals::{
     AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, NewDocumentModal,
     OpenDocumentModal, RecentDocumentEntry, SettingsAboutProps, SettingsModal, SettingsModalProps,

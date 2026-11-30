@@ -61,6 +61,7 @@ pub enum StoryId {
     Snackbar,
     ProgressBar,
     Modal,
+    Dialog,
     // gpui-duckx-desktop
     WindowTitleBar,
     ToolDock,
@@ -76,7 +77,7 @@ pub enum StoryId {
 }
 
 impl StoryId {
-    pub const ALL: [StoryId; 35] = [
+    pub const ALL: [StoryId; 36] = [
         StoryId::WidgetGallery,
         // Primitives
         StoryId::Frame,
@@ -102,6 +103,7 @@ impl StoryId {
         StoryId::Snackbar,
         StoryId::ProgressBar,
         StoryId::Modal,
+        StoryId::Dialog,
         // Desktop
         StoryId::WindowTitleBar,
         StoryId::ToolDock,
@@ -141,7 +143,8 @@ impl StoryId {
             | StoryId::Badge
             | StoryId::Snackbar
             | StoryId::ProgressBar
-            | StoryId::Modal => StoryCategory::Primitives,
+            | StoryId::Modal
+            | StoryId::Dialog => StoryCategory::Primitives,
             StoryId::WindowTitleBar
             | StoryId::ToolDock
             | StoryId::ObjectBar
@@ -182,6 +185,7 @@ impl StoryId {
             StoryId::Snackbar => "Snackbar",
             StoryId::ProgressBar => "ProgressBar",
             StoryId::Modal => "Modal",
+            StoryId::Dialog => "Dialog",
             StoryId::WindowTitleBar => "WindowTitleBar",
             StoryId::ToolDock => "ToolDock",
             StoryId::ObjectBar => "ObjectBar",
@@ -230,6 +234,7 @@ impl StoryId {
             | StoryId::Snackbar
             | StoryId::ProgressBar
             | StoryId::Modal => "crates/gpui-duckx-primitives/src/feedback.rs",
+            StoryId::Dialog => "crates/gpui-duckx-primitives/src/dialog.rs",
             StoryId::WindowTitleBar => "crates/gpui-duckx-desktop/src/title_bar.rs",
             StoryId::ToolDock => "crates/gpui-duckx-desktop/src/tool_dock.rs",
             StoryId::ObjectBar => "crates/gpui-duckx-desktop/src/object_bar.rs",
@@ -270,6 +275,7 @@ impl StoryId {
             | StoryId::Snackbar
             | StoryId::ProgressBar
             | StoryId::Modal => "feedback.rs",
+            StoryId::Dialog => "dialog.rs",
             StoryId::WindowTitleBar => "title_bar.rs",
             StoryId::ToolDock => "tool_dock.rs",
             StoryId::ObjectBar => "object_bar.rs",
@@ -308,6 +314,7 @@ impl StoryId {
             StoryId::Snackbar => "bell",
             StoryId::ProgressBar => "progress",
             StoryId::Modal => "app-window",
+            StoryId::Dialog => "message-question",
             StoryId::WindowTitleBar => "app-window",
             StoryId::ToolDock => "tool",
             StoryId::ObjectBar => "layout-bottombar",
@@ -388,6 +395,9 @@ impl StoryId {
             }
             StoryId::ProgressBar => {
                 "Async task progress bar using frame.radius_min (2px) & status tint"
+            }
+            StoryId::Dialog => {
+                "In-app message dialog over a ModalBackdrop: level icon, title, message, role-tagged buttons, Enter / Esc / Tab focus trap"
             }
             StoryId::Modal => {
                 "Floating Modal shell (Large Frame, Elevation::Modal) with title-drag move, edge/corner resize, body & footer"
@@ -493,6 +503,9 @@ impl StoryId {
                 "Snackbar::new(SnackbarKind, msg).action(label, cb).on_dismiss(cb)"
             }
             StoryId::ProgressBar => "ProgressBar::new(0.0..=1.0).label(l).show_percent(b).color(c)",
+            StoryId::Dialog => {
+                "Dialog::new(id, title).level(l).message(m).button(DialogButton::primary(..)).focus_handle(h).focused(ix).on_choose(cb)"
+            }
             StoryId::Modal => {
                 "Modal::new(title).icon(ic).floating(geom).draggable(b).resizable(b).on_geometry_change(cb).on_close(cb)"
             }
@@ -686,6 +699,10 @@ pub struct StoryState {
     pub submenu_last_action: SharedString,
     pub ctrl_progress: f32,
     pub ctrl_snackbar_visible: bool,
+    /// Dialog story: (level, number of buttons) of the live dialog, focused button, last answer.
+    pub dialog_demo: Option<(gpui_duckx::DialogLevel, usize)>,
+    pub dialog_focused: Option<usize>,
+    pub dialog_last_answer: Option<String>,
     pub modal_demo_count: u32,
     pub modal_demo_open: bool,
     pub modal_demo_draggable: bool,
@@ -771,6 +788,7 @@ pub struct StoryState {
     pub assets_open: bool,
     pub find_query: String,
     pub find_focus: FocusHandle,
+    pub dialog_focus: FocusHandle,
     pub find_match_ix: usize,
     pub find_modal_open: bool,
     pub find_modal_geometry: ModalGeometry,
@@ -912,6 +930,9 @@ impl StoryState {
             submenu_last_action: "Ready".into(),
             ctrl_progress: 0.72,
             ctrl_snackbar_visible: true,
+            dialog_demo: None,
+            dialog_focused: None,
+            dialog_last_answer: None,
             modal_demo_count: 0,
             modal_demo_open: true,
             modal_demo_draggable: true,
@@ -994,6 +1015,7 @@ impl StoryState {
             assets_open: true,
             find_query: "Floating".into(),
             find_focus: cx.focus_handle(),
+            dialog_focus: cx.focus_handle(),
             find_match_ix: 3,
             find_modal_open: true,
             find_modal_geometry: Self::default_find_modal_geometry(),
