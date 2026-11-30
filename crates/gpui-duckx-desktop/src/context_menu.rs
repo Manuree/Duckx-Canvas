@@ -193,7 +193,7 @@ impl ContextMenu {
                 .with_icon("clipboard")
                 .with_shortcut("Ctrl+Alt+V")
                 .disabled(true),
-            ContextMenuItem::action("same_style", "Objects with Same Style")
+            ContextMenuItem::action("same_style", "Select Same Style")
                 .with_icon("color-swatch")
                 .with_submenu(vec![
                     ContextMenuItem::action("same_style_all", "Select all (2)")

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::ObjectId;
 use crate::context::Context;
-use crate::data::{expand_frame_members, frames_fully_containing, Document, DocumentError};
+use crate::data::{Document, DocumentError, expand_frame_members, frames_fully_containing};
 use crate::math::Vec2;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
@@ -51,7 +51,10 @@ impl OneShot for DuplicateObjects {
             clones.push(clone);
         }
         for (&source, &clone) in &source_to_clone {
-            let parent = session.document.object(source).and_then(|object| object.parent());
+            let parent = session
+                .document
+                .object(source)
+                .and_then(|object| object.parent());
             if let Some(parent) = parent
                 && let Some(&mapped) = source_to_clone.get(&parent)
             {
@@ -62,7 +65,10 @@ impl OneShot for DuplicateObjects {
                 transform.translation.y += OFFSET.y;
                 session.document.set_transform(clone, transform);
             }
-            let parent = session.document.object(clone).and_then(|object| object.parent());
+            let parent = session
+                .document
+                .object(clone)
+                .and_then(|object| object.parent());
             if let Some(parent) = parent
                 && !frames_fully_containing(&session.document, clone).contains(&parent)
             {

@@ -72,6 +72,8 @@ impl UpdateUiState {
         SettingsAboutProps {
             app_name: "Duckx Canvas".into(),
             version: updater::CURRENT_VERSION.into(),
+            description: "A fast, native node-based canvas for AI workflows, built in Rust.".into(),
+            author: "Made by Kanong (@Manuree)".into(),
             repo_url: updater::REPO_URL.into(),
             checking: self.checking,
             update_available: self

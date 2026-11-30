@@ -1,9 +1,9 @@
 //! Grouping frame: a labeled backdrop. Membership is an explicit parent link.
 
-use crate::data::payload::Rgba;
-use crate::data::Document;
-use crate::math::Aabb;
 use crate::ObjectId;
+use crate::data::Document;
+use crate::data::payload::Rgba;
+use crate::math::Aabb;
 
 const MAX_CORNER_RADIUS: f32 = 512.0;
 const MAX_STROKE_WIDTH: f32 = 255.0;
@@ -69,7 +69,10 @@ impl Frame {
 }
 
 pub fn is_frame(document: &Document, id: ObjectId) -> bool {
-    matches!(document.object_payload(id), Some(crate::data::Payload::Frame(_)))
+    matches!(
+        document.object_payload(id),
+        Some(crate::data::Payload::Frame(_))
+    )
 }
 
 /// Selected frames plus the objects already parented to them, in the given order.
@@ -108,7 +111,10 @@ pub fn frames_fully_containing(document: &Document, id: ObjectId) -> Vec<ObjectI
         .filter_map(|frame_id| {
             let outer = document.world_aabb(frame_id)?;
             aabb_contains(outer, inner).then(|| {
-                let z = document.object(frame_id).map(|object| object.z_index()).unwrap_or(0);
+                let z = document
+                    .object(frame_id)
+                    .map(|object| object.z_index())
+                    .unwrap_or(0);
                 (z, frame_id)
             })
         })

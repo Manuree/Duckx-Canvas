@@ -187,8 +187,7 @@ impl Editor {
             .unwrap_or_else(|| vec![active]);
         let mut updates = Vec::new();
         for id in ids {
-            let Some(Payload::Frame(mut frame)) = self.session.document().object_payload(id)
-            else {
+            let Some(Payload::Frame(mut frame)) = self.session.document().object_payload(id) else {
                 continue;
             };
             let before = frame.clone();

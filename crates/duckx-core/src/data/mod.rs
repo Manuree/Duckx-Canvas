@@ -5,9 +5,9 @@ mod asset;
 mod bookmark;
 mod comic_grid;
 mod copy_files;
-mod frame;
 mod document;
 mod document_block;
+mod frame;
 mod graph;
 mod node_payload;
 mod nodes;
@@ -33,13 +33,13 @@ pub use comic_grid::{
     seam_segment_on_poly, split_poly_by_line,
 };
 pub use copy_files::{CopyFiles, CopyFilesMode, CopyFilesNodeStatus, CopyFilesSummaryStatus};
-pub use frame::{Frame, expand_frame_members, frames_fully_containing, is_frame};
 pub use document::{Document, DocumentError};
 pub use document_block::{
     CodeBlock, DocumentTheme, Markdown, MarkdownFormat, code_extension_for_language,
     code_language_from_extension, code_language_from_filename, default_code_filename,
     default_markdown_filename, sanitize_code_filename, sanitize_markdown_filename,
 };
+pub use frame::{Frame, expand_frame_members, frames_fully_containing, is_frame};
 pub use graph::{ScalarValue, WireSplice};
 pub use node_payload::{
     BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, ImageInputSource, LogicOp,

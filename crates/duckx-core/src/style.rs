@@ -1283,7 +1283,10 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
                 ("stroke_width", StyleValue::F32(q_f32(frame.stroke_width))),
                 ("corner_radius", StyleValue::F32(q_f32(frame.corner_radius))),
                 ("border_dashed", StyleValue::Bool(frame.border_dashed)),
-                ("dash_length", StyleValue::F32(q_f32(frame.border_dash_length))),
+                (
+                    "dash_length",
+                    StyleValue::F32(q_f32(frame.border_dash_length)),
+                ),
                 ("dash_gap", StyleValue::F32(q_f32(frame.border_dash_gap))),
             ],
         }),
@@ -1323,7 +1326,7 @@ pub fn objects_sharing_style(
         .collect()
 }
 
-/// Representative swatch color for an object in the "Objects with Same Style" submenu.
+/// Representative swatch color for an object in the "Select Same Style" submenu.
 pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
     match payload {
         Payload::Path(path) => {

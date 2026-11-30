@@ -774,9 +774,8 @@ impl Editor {
             items.push(
                 ContextMenuItem::action("copy_image", "Copy Image").with_icon(COPY_IMAGE_ICON),
             );
-            items.push(
-                ContextMenuItem::action("save_image", "Save To…").with_icon("device-floppy"),
-            );
+            items
+                .push(ContextMenuItem::action("save_image", "Save To…").with_icon("device-floppy"));
             items.push(
                 ContextMenuItem::action("extract_text", "Extract Text")
                     .with_icon("text-scan-2")
@@ -851,7 +850,7 @@ impl Editor {
                 rows
             };
             items.push(
-                ContextMenuItem::action("same_style", "Objects with Same Style")
+                ContextMenuItem::action("same_style", "Select Same Style")
                     .with_icon("color-swatch")
                     .with_submenu(sub_items),
             );

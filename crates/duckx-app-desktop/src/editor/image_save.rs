@@ -56,8 +56,8 @@ pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> 
         ));
     }
     let format = format_for_path(path)?;
-    let decoded = image::load_from_memory(bytes)
-        .map_err(|_| "Image could not be opened".to_string())?;
+    let decoded =
+        image::load_from_memory(bytes).map_err(|_| "Image could not be opened".to_string())?;
     let image = if format == ImageFormat::Jpeg {
         DynamicImage::ImageRgb8(decoded.into_rgb8())
     } else {
@@ -75,7 +75,10 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("png");
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("png");
     let tmp = parent.join(format!(
         ".duckx_save_{}_{}.{}",
         std::process::id(),
@@ -168,10 +171,9 @@ impl Editor {
         thread::spawn(move || {
             let _ = tx.send(save_image_bytes(bytes.as_ref(), &write_path));
         });
-        self.image_saves.jobs.push(PendingImageSave {
-            path,
-            receiver: rx,
-        });
+        self.image_saves
+            .jobs
+            .push(PendingImageSave { path, receiver: rx });
         self.ensure_image_save_pump(cx);
     }
 

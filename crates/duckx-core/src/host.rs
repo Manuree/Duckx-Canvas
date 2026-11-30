@@ -71,10 +71,12 @@ impl Session {
             return Ok(0);
         };
         clipboard.write_bundle(bundle)?;
-        Ok(match self.exec(crate::ops::DeleteObjectIds { ids: expanded }) {
-            OpResult::Done(count) => count,
-            OpResult::Rejected(_) => 0,
-        })
+        Ok(
+            match self.exec(crate::ops::DeleteObjectIds { ids: expanded }) {
+                OpResult::Done(count) => count,
+                OpResult::Rejected(_) => 0,
+            },
+        )
     }
 }
 

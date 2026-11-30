@@ -52,7 +52,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Interactive Transform:** Select multiple items, scale, and rotate objects with real-time feedback. Maintain original aspect ratios by holding `Shift`.
 *   **Z-Order Controls:** Bring to Front / Forward / Send Backward / Back from the context menu.
 *   **Find:** Search text objects on the canvas with `Ctrl/Cmd+F`.
-*   **Style Clipboard:** Copy and paste styles between objects (`Ctrl/Cmd+Alt+C` / `V`), with Style Presets, recent styles per tool, and “Objects with Same Style” selection.
+*   **Style Clipboard:** Copy and paste styles between objects (`Ctrl/Cmd+Alt+C` / `V`), with Style Presets, recent styles per tool, and “Select Same Style” selection.
 *   **Global Screen Eyedropper:** Sample any color pixel from your screen globally and apply it instantly to canvas fills, strokes, or theme presets.
 *   **Undo / Redo:** Full history stack (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` / `Y`).
 

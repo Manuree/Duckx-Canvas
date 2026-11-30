@@ -6,8 +6,8 @@ mod crop;
 mod dialogs;
 mod draw_drafts;
 mod flip;
-mod frame;
 mod focus;
+mod frame;
 mod helpers;
 mod image_save;
 mod inline_edit;
@@ -21,8 +21,8 @@ mod path_edit;
 mod place_search;
 mod rect_from_bounds;
 mod render;
-mod text_extract;
 mod scheduled_todo;
+mod text_extract;
 mod update;
 mod wire_move;
 mod wire_place;
@@ -43,23 +43,21 @@ use duckx_core::{
     AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, CodeBlock, ComicGrid,
     CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
     DrawStroke, DuplicateObjects, EditorMode, Frame as CanvasFrame, HandleKeys, Line, LineEndpoint,
-    Markdown,
-    MarkdownFormat, ModalKind, NewObject, ObjectId, OneShot, OpReject, OpResult, PasteObjects,
-    PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReorderSelection, ReplaceImageBytes,
-    ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock,
-    SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetParents, SetPath, SetScheduledTasks, SetText,
-    SetTodoList,
-    StackMove, StyleClipboard, StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed,
-    ToolKind, Transform2D, Vec2, VectorPath, apply_preset_to_payload, apply_style_from_payload,
-    bento_transform_for_box, capture_preset_from_payload, code_language_from_extension,
-    compute_bento_layout_with, copy_style_from, default_code_filename, default_markdown_filename,
-    draw_filled_rect, expand_frame_members, frames_fully_containing,
+    Markdown, MarkdownFormat, ModalKind, NewObject, ObjectId, OneShot, OpReject, OpResult,
+    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReorderSelection,
+    ReplaceImageBytes, ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark,
+    SetCodeBlock, SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetParents, SetPath,
+    SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard, StylePresetPayload,
+    StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D, Vec2, VectorPath,
+    apply_preset_to_payload, apply_style_from_payload, bento_transform_for_box,
+    capture_preset_from_payload, code_language_from_extension, compute_bento_layout_with,
+    copy_style_from, default_code_filename, default_markdown_filename, draw_filled_rect,
     draw_ink::{
         INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
     },
     draw_line_styled, draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke,
-    flood_fill, objects_sharing_style, pen_stamp, pen_stroke, pick, primary_style_fill,
-    snap_to_nearest_boundary, style_signature,
+    expand_frame_members, flood_fill, frames_fully_containing, objects_sharing_style, pen_stamp,
+    pen_stroke, pick, primary_style_fill, snap_to_nearest_boundary, style_signature,
 };
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
@@ -73,10 +71,10 @@ use gpui_duckx::{
     CanvasStroke, CanvasTextAlign, CanvasWorkspace, Color, ColorPicker, ContextMenu,
     ContextMenuItem, CopyFilesHitZone, Density, DialogButton, DialogLevel, DocumentHeaderAction,
     DocumentHeaderLayout, Elevation, Frame, FrameTier, GestureKeys, Icon, MONO_FONT_FAMILY, Modal,
-    ModalGeometry, NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton,
-    ProcessManager, RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal,
-    Snackbar, SnackbarKind, SurfaceKind, Text as UiText, Theme, ThemeEditorEvent, TodoHitZone,
-    UI_FONT_FAMILY, chrome_layout, set_ui_theme, to_hsla, ui_theme,
+    ModalGeometry, NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton, ProcessManager,
+    RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal, Snackbar, SnackbarKind,
+    SurfaceKind, Text as UiText, Theme, ThemeEditorEvent, TodoHitZone, UI_FONT_FAMILY,
+    chrome_layout, set_ui_theme, to_hsla, ui_theme,
 };
 
 use crate::clipboard::{self, ClipboardPasteAction};
@@ -987,8 +985,7 @@ impl Editor {
                     prompt: Some("Import theme JSON".into()),
                 })
             });
-            let path = match picker_outcome(rx.await).map_picked(|paths| paths.into_iter().next())
-            {
+            let path = match picker_outcome(rx.await).map_picked(|paths| paths.into_iter().next()) {
                 PickerOutcome::Picked(path) => path,
                 PickerOutcome::Cancelled => return,
                 PickerOutcome::Failed(message) => {

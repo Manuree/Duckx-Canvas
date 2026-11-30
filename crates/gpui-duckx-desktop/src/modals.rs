@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, FocusHandle, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
-    ScrollHandle, SharedString, Size, Styled, Window, div, px, size,
+    ScrollHandle, SharedString, Size, Styled, Window, div, img, px, size,
 };
 use gpui_duckx_primitives::{
     Badge, Button, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput, Row,
@@ -63,6 +63,10 @@ pub struct SettingsAboutProps {
     pub app_name: SharedString,
     /// Display version, such as `0.1.0`.
     pub version: SharedString,
+    /// One-line tagline shown under the app name.
+    pub description: SharedString,
+    /// Attribution line, such as "Made by Kanong (@Manuree)".
+    pub author: SharedString,
     pub repo_url: SharedString,
     /// A check is running; the Update button shows a busy label and is disabled.
     pub checking: bool,
@@ -79,6 +83,8 @@ impl Default for SettingsAboutProps {
         Self {
             app_name: "Duckx Canvas".into(),
             version: "0.0.0".into(),
+            description: SharedString::default(),
+            author: SharedString::default(),
             repo_url: SharedString::default(),
             checking: false,
             update_available: None,
@@ -305,29 +311,27 @@ fn render_about_tab(
     theme: &Theme,
     density: Density,
 ) -> AnyElement {
-    let sizes = theme.control_sizes(density);
     let small_r = px(theme.frame.radius(FrameTier::Small));
 
-    let identity = Row::new()
-        .fill()
-        .gap_medium()
-        .theme(theme.clone())
+    let hero_logo = if theme.appearance.is_dark() {
+        "assets/icons/duckx/duckx_icon_128_w.png"
+    } else {
+        "assets/icons/duckx/duckx_icon_128_b.png"
+    };
+    let hero_mark = px(128.0);
+    let hero_gap = px(theme.frame.gap(FrameTier::Medium) * 2.0);
+    let hero = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .gap(hero_gap)
         .child(
-            div()
-                .w(px(sizes.icon_button))
-                .h(px(sizes.icon_button))
+            img(hero_logo)
+                .w(hero_mark)
+                .h(hero_mark)
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(small_r)
-                .bg(to_hsla(theme.accent.opacity(0.16)))
-                .child(
-                    Icon::new("layout-grid")
-                        .size(px(sizes.icon))
-                        .color(theme.accent)
-                        .theme(theme.clone()),
-                ),
+                .rounded(small_r),
         )
         .child(
             div()
@@ -335,6 +339,7 @@ fn render_about_tab(
                 .min_w_0()
                 .flex()
                 .flex_col()
+                .gap(px(4.0))
                 .child(
                     Text::new(about.app_name)
                         .lg()
@@ -343,9 +348,22 @@ fn render_about_tab(
                         .theme(theme.clone()),
                 )
                 .child(
-                    Text::new(format!("Version {}", about.version))
+                    Text::new(about.description)
                         .sm()
                         .secondary()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Text::new(about.author)
+                        .xs()
+                        .medium()
+                        .secondary()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Text::new(format!("Version {}", about.version))
+                        .xs()
+                        .muted()
                         .theme(theme.clone()),
                 ),
         );
@@ -467,7 +485,15 @@ fn render_about_tab(
                 .fill_width()
                 .theme(theme.clone())
                 .density(density)
-                .child(identity)
+                .child(hero),
+        )
+        .child(
+            Frame::medium()
+                .surface(SurfaceKind::Field)
+                .bordered(true)
+                .fill_width()
+                .theme(theme.clone())
+                .density(density)
                 .child(update_row),
         )
         .child(

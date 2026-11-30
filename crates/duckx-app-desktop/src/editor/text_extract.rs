@@ -338,8 +338,12 @@ impl Editor {
 
         let mut payload = Text::new(&text);
         self.styles.recent.apply_to_text(&mut payload);
-        let (width, height) =
-            text_frame_size(&text, payload.font_size, payload.line_height, payload.padding);
+        let (width, height) = text_frame_size(
+            &text,
+            payload.font_size,
+            payload.line_height,
+            payload.padding,
+        );
         payload.width = width;
         payload.height = height;
         payload.ensure_height_for_content();
@@ -457,12 +461,8 @@ mod tests {
             translation: Vec2::new(10.0, 20.0),
             ..Transform2D::IDENTITY
         };
-        let placed = extracted_text_transform(
-            source,
-            Vec2::new(100.0, 50.0),
-            Vec2::new(80.0, 40.0),
-            16.0,
-        );
+        let placed =
+            extracted_text_transform(source, Vec2::new(100.0, 50.0), Vec2::new(80.0, 40.0), 16.0);
         assert_eq!(placed.translation, Vec2::new(10.0, 86.0));
         let text_aabb = placed.world_aabb(Vec2::new(80.0, 40.0));
         let source_aabb = source.world_aabb(Vec2::new(100.0, 50.0));
@@ -488,10 +488,7 @@ mod tests {
 
     #[test]
     fn cached_download_skips_existing_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "duckx-ocr-cache-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("duckx-ocr-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let dest = dir.join("text-detection.rten");

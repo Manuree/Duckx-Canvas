@@ -1138,24 +1138,22 @@ impl Editor {
                 },
                 cx,
             )])
-            .section([ObjectBarItem::number(
-                "frame-radius",
-                frame.corner_radius,
-                0.0..=512.0,
-            )
-            .integer()
-            .icon("border-radius")
-            .tooltip("Corner radius")
-            .on_change({
-                let view = view;
-                move |value, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.edit_active_frame(cx, |frame| {
-                            frame.corner_radius = value.max(0.0);
-                        });
-                    });
-                }
-            })])
+            .section([
+                ObjectBarItem::number("frame-radius", frame.corner_radius, 0.0..=512.0)
+                    .integer()
+                    .icon("border-radius")
+                    .tooltip("Corner radius")
+                    .on_change({
+                        let view = view;
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_frame(cx, |frame| {
+                                    frame.corner_radius = value.max(0.0);
+                                });
+                            });
+                        }
+                    }),
+            ])
             .theme(theme.clone())
             .density(density)
     }

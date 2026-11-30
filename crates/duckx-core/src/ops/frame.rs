@@ -2,7 +2,7 @@
 
 use crate::ObjectId;
 use crate::context::Context;
-use crate::data::{is_frame, Document};
+use crate::data::{Document, is_frame};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
@@ -67,7 +67,7 @@ fn parent_is_allowed(document: &Document, id: ObjectId, parent: Option<ObjectId>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{frames_fully_containing, Frame};
+    use crate::data::{Frame, frames_fully_containing};
     use crate::math::{Transform2D, Vec2};
     use crate::ops::{AddObject, NewObject};
     use crate::session::Session;
@@ -103,8 +103,14 @@ mod tests {
             frames_fully_containing(session.document(), rect),
             vec![frame]
         );
-        assert_eq!(session.document().hit_test(Vec2::new(50.0, 50.0)), Some(rect));
-        assert_eq!(session.document().hit_test(Vec2::new(10.0, 10.0)), Some(frame));
+        assert_eq!(
+            session.document().hit_test(Vec2::new(50.0, 50.0)),
+            Some(rect)
+        );
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(frame)
+        );
 
         let OpResult::Done(outside) = session.exec(AddObject {
             name: "Out".into(),
