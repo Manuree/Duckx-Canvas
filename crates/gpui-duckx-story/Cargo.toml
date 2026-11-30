@@ -14,5 +14,10 @@ anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 
+# Linux needs real windowing backends; gpui_platform enables none by default
+# (the app would fall back to the headless client and fail to open a window).
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_platform = { workspace = true, features = ["x11", "wayland"] }
+
 [lints]
 workspace = true
