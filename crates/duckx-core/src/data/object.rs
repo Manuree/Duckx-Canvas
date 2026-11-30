@@ -3,8 +3,26 @@
 //! The object is the entity. Kind-specific fields live in a payload addressed
 //! by [`PayloadId`]. The [`ObjectId`] itself is the arena key, not a field.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::math::Transform2D;
 use crate::{ObjectId, PayloadId};
+
+/// Mints a process-unique identity that survives save/load.
+///
+/// Frame sync matches members across documents by this key, so it must be
+/// stable for the lifetime of an object and only change when the object is
+/// duplicated or pasted as an independent copy.
+pub(crate) fn new_object_key() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    format!("k{nanos:016x}{seq:08x}{pid:08x}")
+}
 
 /// One canvas entity.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +33,7 @@ pub struct Object {
     z_index: i32,
     payload: PayloadId,
     generation: u64,
+    key: String,
 }
 
 impl Object {
@@ -32,11 +51,30 @@ impl Object {
             z_index,
             payload,
             generation: 1,
+            key: new_object_key(),
+        }
+    }
+
+    /// Replaces the generated key with one read from a package. An empty key
+    /// leaves the generated identity in place.
+    pub(crate) fn with_key(mut self, key: String) -> Self {
+        self.set_key(key);
+        self
+    }
+
+    pub(crate) fn set_key(&mut self, key: String) {
+        if !key.is_empty() {
+            self.key = key;
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Stable identity used to match frame members across documents.
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
     pub fn parent(&self) -> Option<ObjectId> {

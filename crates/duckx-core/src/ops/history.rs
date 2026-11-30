@@ -54,6 +54,8 @@ pub enum CommittedEdit {
     Style,
     /// Explicit frame membership.
     Parent,
+    /// Frame sync merge (Append / Update From / Update To).
+    FrameSync,
 }
 
 /// One object's before/after record inside a commit.

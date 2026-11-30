@@ -12,6 +12,19 @@ const MAX_DASH_EXTENT: f32 = 256.0;
 
 const CONTAIN_EPSILON: f32 = 0.51;
 
+/// Linked `.duckx` package a frame synchronizes against.
+///
+/// [`FrameSource::frame_key`] is the [`crate::data::Object::key`] of the frame
+/// inside that package, which is how Append / Update From / Update To locate the
+/// counterpart frame instead of guessing by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameSource {
+    /// Path of the linked `.duckx` package, as chosen by the user.
+    pub path: String,
+    /// Key of the linked frame inside that package.
+    pub frame_key: String,
+}
+
 /// Backdrop rectangle that can own other objects after a confirmed drag-in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -24,6 +37,8 @@ pub struct Frame {
     pub border_dashed: bool,
     pub border_dash_length: f32,
     pub border_dash_gap: f32,
+    /// Package this frame was appended from and still syncs with.
+    pub source: Option<FrameSource>,
 }
 
 impl Frame {
@@ -48,6 +63,7 @@ impl Frame {
             border_dashed: false,
             border_dash_length: 8.0,
             border_dash_gap: 4.0,
+            source: None,
         }
     }
 
@@ -73,6 +89,27 @@ pub fn is_frame(document: &Document, id: ObjectId) -> bool {
         document.object_payload(id),
         Some(crate::data::Payload::Frame(_))
     )
+}
+
+/// Direct children of `frame_id` in back-to-front order.
+///
+/// Frames never nest, so members are exactly the non-frame objects parented to
+/// the frame. This is the matching scope used by frame sync.
+pub fn frame_members(document: &Document, frame_id: ObjectId) -> Vec<ObjectId> {
+    if !is_frame(document, frame_id) {
+        return Vec::new();
+    }
+    let mut members: Vec<(i32, ObjectId)> = document
+        .children(frame_id)
+        .into_iter()
+        .filter(|id| !is_frame(document, *id))
+        .filter_map(|id| {
+            let z = document.object(id)?.z_index();
+            Some((z, id))
+        })
+        .collect();
+    members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.index().cmp(&b.1.index())));
+    members.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Selected frames plus the objects already parented to them, in the given order.

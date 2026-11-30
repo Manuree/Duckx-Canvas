@@ -1144,13 +1144,42 @@ impl Editor {
                     .icon("border-radius")
                     .tooltip("Corner radius")
                     .on_change({
-                        let view = view;
+                        let view = view.clone();
                         move |value, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.edit_active_frame(cx, |frame| {
                                     frame.corner_radius = value.max(0.0);
                                 });
                             });
+                        }
+                    }),
+            ])
+            .section([
+                ObjectBarItem::icon_button("frame-append", "package-import")
+                    .tooltip("Append")
+                    .tooltip_description("Append frames from another .duckx file")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.append_frames_from_file(window, cx));
+                        }
+                    }),
+                ObjectBarItem::icon_button("frame-update-from", "refresh")
+                    .tooltip("Update from")
+                    .tooltip_description("Update this frame from its source .duckx file")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.update_frame_from_source(id, window, cx));
+                        }
+                    }),
+                ObjectBarItem::icon_button("frame-update-to", "package-export")
+                    .tooltip("Update to")
+                    .tooltip_description("Write this frame to its linked .duckx file")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.update_frame_to_source(id, window, cx));
                         }
                     }),
             ])

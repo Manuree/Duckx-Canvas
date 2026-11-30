@@ -17,4 +17,6 @@ pub struct ObjectState {
     pub generation: u64,
     pub payload_id: PayloadId,
     pub payload: Payload,
+    /// Stable identity restored with the object so frame sync keys survive undo.
+    pub key: String,
 }

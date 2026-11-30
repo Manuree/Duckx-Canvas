@@ -39,7 +39,7 @@ pub use document_block::{
     code_language_from_extension, code_language_from_filename, default_code_filename,
     default_markdown_filename, sanitize_code_filename, sanitize_markdown_filename,
 };
-pub use frame::{Frame, expand_frame_members, frames_fully_containing, is_frame};
+pub use frame::{Frame, FrameSource, expand_frame_members, frame_members, frames_fully_containing, is_frame};
 pub use graph::{ScalarValue, WireSplice};
 pub use node_payload::{
     BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, ImageInputSource, LogicOp,

@@ -35,7 +35,8 @@ pub use data::{
     BlankBackground, BlankUnit, BlendMode, Bookmark, ChannelMode, CodeBlock, ComicEvalResult,
     ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly, Connection, CopyFiles, CopyFilesMode,
     CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentError, DocumentTheme, Draw,
-    DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, Image, ImageInputSource,
+    DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, FrameSource, Image,
+    ImageInputSource,
     Line, LogicOp, Markdown, MarkdownFormat, MathOp, NodeCategory, NodeKind, NodeParams,
     NodePayload, Object, OutputSettings, PathPoint, Payload, PreviewResolution, ResizeFilter,
     ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask, ScheduledTasks,
@@ -47,7 +48,8 @@ pub use data::{
     current_local_timestamp, default_code_filename, default_markdown_filename, default_view_range,
     draw_filled_rect, draw_line, draw_line_styled, draw_rect, draw_table_template,
     draw_tree_template, erase, erase_stroke, expand_frame_members, flood_fill,
-    format_now_indicator_label, frames_fully_containing, group_time_columns, input_accepts,
+    format_now_indicator_label, frame_members, frames_fully_containing, group_time_columns,
+    input_accepts,
     inset_from_seam, inset_from_seam_right, inset_poly, is_frame, line_to_cut_params,
     node_socket_defs, pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb, poly_area,
     poly_centroid, rect_poly, round_convex_poly, row_lane_count, sanitize_code_filename,
@@ -67,11 +69,13 @@ pub use math::{Aabb, Affine2, Transform2D, Vec2};
 pub use ops::{
     AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms, AssignComicPanelImages,
     CommittedEdit, ConnectSockets, DeleteObjectIds, DeleteObjects, DisconnectSockets,
-    DuplicateObjects, HandleKeys, History, LineEndpoint, ModalKind, MoveConnection,
+    DuplicateObjects, FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire,
+    HandleKeys, History, ImportFrames, LineEndpoint, MergeFrameFrom, ModalKind, MoveConnection,
     MoveConnectionSource, NewObject, OneShot, OpReject, OpResult, PasteObjects, PlaceNodeOnWire,
     ReorderSelection, ReplaceImageBytes, ResizeHandle, RewireSocket, SelectionGroupFrame,
-    SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid, SetCopyFiles, SetDraw, SetLine,
-    SetMarkdown, SetNode, SetParents, SetPath, SetScheduledTasks, SetText, SetTodoList, StackMove,
+    SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid, SetCopyFiles, SetDraw,
+    SetFrameSource, SetLine, SetMarkdown, SetNode, SetParents, SetPath, SetScheduledTasks,
+    SetText, SetTodoList, StackMove, append_frame_snapshot, merge_frame_into_document,
 };
 pub use session::Session;
 pub use style::{

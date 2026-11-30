@@ -103,6 +103,8 @@ pub(crate) struct V2Object {
     pub(crate) id: String,
     pub(crate) kind: String,
     pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<String>,
     pub(crate) transform: V2Transform,
@@ -335,6 +337,8 @@ pub(crate) struct V2Node {
     pub(crate) kind: String,
     #[serde(default)]
     pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<String>,
     pub(crate) position: [f32; 2],
@@ -946,6 +950,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
                     id: readable_id,
                     kind,
                     name: object.name().to_string(),
+                    key: object.key().to_string(),
                     parent,
                     position: [
                         object.transform().translation.x,
@@ -987,6 +992,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
                     id: readable_id,
                     kind,
                     name: object.name().to_string(),
+                    key: object.key().to_string(),
                     parent,
                     transform: V2Transform::from(object.transform()),
                     data: serde_json::Value::Object(obj_map.clone()),
@@ -1194,6 +1200,7 @@ pub(crate) fn read_v2_archive(
     struct PendingRecord {
         str_id: String,
         name: String,
+        key: String,
         parent: Option<String>,
         transform: Transform2D,
         payload: Payload,
@@ -1235,6 +1242,7 @@ pub(crate) fn read_v2_archive(
             PendingRecord {
                 str_id: obj.id,
                 name: obj.name,
+                key: obj.key,
                 parent: obj.parent,
                 transform: obj.transform.into(),
                 payload,
@@ -1276,6 +1284,7 @@ pub(crate) fn read_v2_archive(
             PendingRecord {
                 str_id: node.id,
                 name,
+                key: node.key,
                 parent: node.parent,
                 transform: Transform2D {
                     translation: Vec2::new(node.position[0], node.position[1]),
@@ -1340,7 +1349,7 @@ pub(crate) fn read_v2_archive(
     for (z, str_id) in canvas.order.iter().enumerate() {
         let rec = records.remove(str_id).expect("validated in order");
         let obj_id = document
-            .objects_insert_loaded_v2(rec.name, rec.transform, z as i32, rec.payload)
+            .objects_insert_loaded_v2(rec.name, rec.key, rec.transform, z as i32, rec.payload)
             .ok_or(IoError::Invalid("could not insert v2 object"))?;
         str_to_obj.insert(rec.str_id, obj_id);
         if let Some(parent_str) = rec.parent {
@@ -1427,12 +1436,14 @@ impl Document {
     fn objects_insert_loaded_v2(
         &mut self,
         name: String,
+        key: String,
         transform: Transform2D,
         z_index: i32,
         payload: Payload,
     ) -> Option<ObjectId> {
         let payload_id = self.payloads_insert_loaded_v2(payload)?;
-        let id = self.insert_loaded_object_record(name, None, transform, z_index, payload_id);
+        let id =
+            self.insert_loaded_object_record(name, None, transform, z_index, payload_id, key);
         Some(id)
     }
 

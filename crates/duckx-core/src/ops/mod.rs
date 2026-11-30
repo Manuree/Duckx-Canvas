@@ -41,7 +41,10 @@ pub use delete::{DeleteObjectIds, DeleteObjects};
 pub use document_block::{SetCodeBlock, SetMarkdown};
 pub use draw::SetDraw;
 pub use duplicate::DuplicateObjects;
-pub use frame::SetParents;
+pub use frame::{
+    FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, ImportFrames,
+    MergeFrameFrom, SetFrameSource, SetParents, append_frame_snapshot, merge_frame_into_document,
+};
 pub use history::{CommittedEdit, History};
 pub use image::ReplaceImageBytes;
 pub use line::SetLine;

@@ -368,6 +368,14 @@ pub(crate) struct FileTransform {
     pub(crate) scale: [f32; 2],
 }
 
+/// Serialized form of [`crate::data::FrameSource`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileFrameSource {
+    pub(crate) path: String,
+    pub(crate) frame_key: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FilePayload {
@@ -644,6 +652,8 @@ pub(crate) enum FilePayload {
         border_dash_length: f32,
         #[serde(default = "default_dash")]
         border_dash_gap: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<FileFrameSource>,
     },
     Node {
         kind: String,
@@ -1474,6 +1484,7 @@ pub(crate) fn file_payload_into_payload(
             border_dashed,
             border_dash_length,
             border_dash_gap,
+            source,
         } => Payload::Frame(Frame {
             width: width.max(Frame::MIN_EXTENT),
             height: height.max(Frame::MIN_EXTENT),
@@ -1484,6 +1495,10 @@ pub(crate) fn file_payload_into_payload(
             border_dashed,
             border_dash_length,
             border_dash_gap,
+            source: source.map(|source| crate::data::FrameSource {
+                path: source.path,
+                frame_key: source.frame_key,
+            }),
         }),
         FilePayload::Node {
             kind,
@@ -1801,6 +1816,10 @@ impl From<Payload> for FilePayload {
                 border_dashed: frame.border_dashed,
                 border_dash_length: frame.border_dash_length,
                 border_dash_gap: frame.border_dash_gap,
+                source: frame.source.as_ref().map(|source| FileFrameSource {
+                    path: source.path.clone(),
+                    frame_key: source.frame_key.clone(),
+                }),
             },
             Payload::Node(node) => {
                 let (kind, collapsed, params, output) = node_to_serde_parts(&node);

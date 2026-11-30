@@ -69,6 +69,10 @@ pub enum SkipReason {
 /// legacy id `7` loads as `ObjectId(7:1)`.
 pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    // Deterministic per-package key prefix: reloading the same legacy file
+    // reproduces the same object keys, so frame sync can match its members.
+    let digest = crate::content_digest(bytes).to_string();
+    let key_prefix = format!("l{}", &digest[..16]);
     let manifest: Manifest = serde_json::from_slice(&read_entry(&mut archive, MANIFEST_PATH)?)?;
     if manifest.format != "duckx" {
         return Err(IoError::Invalid("not a duckx package"));
@@ -252,6 +256,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
                 generation: 1,
                 payload_id,
                 payload,
+                key: format!("{key_prefix}-{legacy_id}"),
             },
         );
         if !placed {
@@ -281,6 +286,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
                 generation: 1,
                 payload_id,
                 payload,
+                key: format!("{key_prefix}-{legacy_id}"),
             },
         );
         if !placed {

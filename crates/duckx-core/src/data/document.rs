@@ -123,7 +123,8 @@ impl Document {
             state.transform,
             state.z_index,
             payload_id,
-        );
+        )
+        .with_key(state.key);
         object.set_generation(state.generation);
         if !self.objects.insert_at(id, object) {
             self.payloads.remove(payload_id);
@@ -148,8 +149,9 @@ impl Document {
         transform: Transform2D,
         z_index: i32,
         payload_id: PayloadId,
+        key: String,
     ) -> ObjectId {
-        let object = Object::new(name, parent, transform, z_index, payload_id);
+        let object = Object::new(name, parent, transform, z_index, payload_id).with_key(key);
         let id = self.objects.insert(object);
         if z_index >= self.next_z {
             self.next_z = z_index.saturating_add(1);
@@ -420,6 +422,25 @@ impl Document {
         self.assets.insert(bytes)
     }
 
+    /// Like [`Self::insert_cloned_with_payload`] but keeps `key` so frame sync
+    /// can match the object against its counterpart in another document.
+    pub(crate) fn insert_cloned_with_payload_keyed(
+        &mut self,
+        name: String,
+        key: String,
+        payload: Payload,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        let id = self.insert_cloned_with_payload(name, payload, transform, parent)?;
+        if !key.is_empty()
+            && let Some(object) = self.objects.get_mut(id)
+        {
+            object.set_key(key);
+        }
+        Ok(id)
+    }
+
     /// Inserts a freehand draw layer with at least one non-empty stroke.
     pub fn add_draw(
         &mut self,
@@ -493,9 +514,15 @@ impl Document {
     }
 
     /// Copies the object record and payload. Image bytes stay in the same `Arc`.
+    ///
+    /// The copy gets a fresh [`Object::key`] and drops any frame source link, so
+    /// a duplicated frame is an independent instance rather than a sync target.
     pub fn clone_object(&mut self, id: ObjectId) -> Option<ObjectId> {
         let object = self.objects.get(id)?.clone();
-        let payload = self.payloads.get(object.payload())?.clone();
+        let mut payload = self.payloads.get(object.payload())?.clone();
+        if let Payload::Frame(frame) = &mut payload {
+            frame.source = None;
+        }
         if !self.retain_payload_checked(&payload) {
             return None;
         }
@@ -541,6 +568,7 @@ impl Document {
             generation: object.generation(),
             payload_id: object.payload(),
             payload,
+            key: object.key().to_string(),
         })
     }
 
@@ -573,7 +601,8 @@ impl Document {
             state.transform,
             state.z_index,
             state.payload_id,
-        );
+        )
+        .with_key(state.key.clone());
         object.set_generation(state.generation);
         if !self.objects.restore(id, object) {
             self.payloads.remove(state.payload_id);

@@ -8,6 +8,7 @@ mod draw_drafts;
 mod flip;
 mod focus;
 mod frame;
+mod frame_sync;
 mod helpers;
 mod image_save;
 mod inline_edit;
@@ -900,6 +901,8 @@ pub struct Editor {
     pub(crate) update: update::UpdateUiState,
     /// In-app message dialogs (replace OS prompts).
     pub(crate) dialogs: dialogs::DialogQueue,
+    /// Append / Update From / Update To runs.
+    pub(crate) frame_sync: frame_sync::FrameSyncState,
 }
 
 impl Editor {
@@ -948,6 +951,7 @@ impl Editor {
             drag_poll: false,
             update: update::UpdateUiState::load(),
             dialogs: dialogs::DialogQueue::default(),
+            frame_sync: frame_sync::FrameSyncState::default(),
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
@@ -1049,6 +1053,7 @@ impl Editor {
         self.stroke_dash_open = None;
         self.styles.close_popovers();
         self.bento.close();
+        self.frame_sync.close_popovers();
         self.cancel_rectangle_from_bounds();
         self.scheduled.close_popovers();
         self.ascii.close_popovers();
@@ -1090,6 +1095,7 @@ impl Editor {
         self.task_ui.reset_document_state();
         self.path_cache.clear();
         self.drop_text_edit();
+        self.frame_sync.reset();
     }
 
     pub(crate) fn note_recent_document(&mut self, path: &Path) {

@@ -24,21 +24,29 @@ impl OneShot for PasteObjects {
     }
 
     fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        let mut bundle = self.bundle;
+        // A pasted frame is an independent copy: fresh key (set by insert) and
+        // no link back to the package it came from.
+        for obj in &mut bundle.objects {
+            if let crate::data::Payload::Frame(frame) = &mut obj.payload {
+                frame.source = None;
+            }
+        }
         let bundle_center = Vec2::new(
-            self.bundle.bounds_min.x + self.bundle.bounds_size.x * 0.5,
-            self.bundle.bounds_min.y + self.bundle.bounds_size.y * 0.5,
+            bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+            bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
         );
         let shift = Vec2::new(
             self.anchor_center.x - bundle_center.x,
             self.anchor_center.y - bundle_center.y,
         );
 
-        for (_, bytes) in &self.bundle.assets {
+        for (_, bytes) in &bundle.assets {
             session.document.stage_asset(bytes);
         }
 
-        let mut inserted_ids: Vec<ObjectId> = Vec::with_capacity(self.bundle.objects.len());
-        for obj in &self.bundle.objects {
+        let mut inserted_ids: Vec<ObjectId> = Vec::with_capacity(bundle.objects.len());
+        for obj in &bundle.objects {
             let mut transform = obj.transform;
             transform.translation.x += shift.x;
             transform.translation.y += shift.y;
@@ -59,7 +67,7 @@ impl OneShot for PasteObjects {
         }
 
         // Apply remapped internal parents in a second pass (parent may follow child in z-order).
-        for (idx, obj) in self.bundle.objects.iter().enumerate() {
+        for (idx, obj) in bundle.objects.iter().enumerate() {
             if let Some(parent_idx) = obj.parent
                 && let (Some(&child_id), Some(&parent_id)) =
                     (inserted_ids.get(idx), inserted_ids.get(parent_idx))
@@ -76,7 +84,7 @@ impl OneShot for PasteObjects {
             })
             .collect();
 
-        for conn in &self.bundle.connections {
+        for conn in &bundle.connections {
             let (Some(&from_object), Some(&to_object)) = (
                 inserted_ids.get(conn.from_object),
                 inserted_ids.get(conn.to_object),
