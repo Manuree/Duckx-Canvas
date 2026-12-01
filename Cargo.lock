@@ -1594,7 +1594,7 @@ checksum = "7454e41ff9012c00d53cf7f475c5e3afa3b91b7c90568495495e8d9bf47a1055"
 
 [[package]]
 name = "duckx-app-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "duckx-core",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "criterion",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-render"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "duckx-core",
  "image",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "gpui",
  "gpui-duckx-desktop",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "gpui",
  "gpui-duckx-primitives",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-primitives"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "gpui",
  "gpui-duckx-theme",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-story"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-theme"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "serde",
