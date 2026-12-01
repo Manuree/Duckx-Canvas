@@ -463,6 +463,17 @@ pub fn render_theme_inspector(app: &StoryApp, cx: &mut Context<StoryApp>) -> imp
                                 .compact()
                                 .show_hex(true)
                                 .open(app.state.inspector_picker_open)
+                                .custom_colors(app.state.ctrl_saved_colors.clone())
+                                .on_add_color(bind(cx, |this, c: Color, _, cx| {
+                                    if this.state.add_saved_color(c) {
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_remove_color(bind(cx, |this, c: Color, _, cx| {
+                                    if this.state.remove_saved_color(c) {
+                                        cx.notify();
+                                    }
+                                }))
                                 .on_toggle_open(bind0(cx, |this, _, cx| {
                                     this.state.inspector_picker_open =
                                         !this.state.inspector_picker_open;

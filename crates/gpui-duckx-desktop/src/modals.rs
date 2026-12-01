@@ -856,7 +856,9 @@ pub struct AssetsPanel {
     object_rows: Vec<(SharedString, SharedString)>,
     items: Vec<AssetEntry>,
     selected: Option<SharedString>,
+    header_extension: Option<AnyElement>,
     body: Option<AnyElement>,
+    content_scroll: bool,
     width: f32,
     height: Option<Pixels>,
     on_tab: Option<AssetsTabCallback>,
@@ -873,7 +875,9 @@ impl AssetsPanel {
             object_rows: Vec::new(),
             items: Vec::new(),
             selected: None,
+            header_extension: None,
             body: None,
+            content_scroll: true,
             width: layout::ASSETS_PANEL_WIDTH,
             height: None,
             on_tab: None,
@@ -902,6 +906,20 @@ impl AssetsPanel {
 
     pub fn selected(mut self, id: Option<SharedString>) -> Self {
         self.selected = id;
+        self
+    }
+
+    /// Pinned header controls rendered between the tabs and the scrolling body.
+    pub fn header_extension(mut self, extension: impl IntoElement) -> Self {
+        self.header_extension = Some(extension.into_any_element());
+        self
+    }
+
+    /// Enables or disables the built-in vertical scroll container on the tab body.
+    ///
+    /// Set to `false` when `.body(...)` owns its own virtualized scroll handle.
+    pub fn content_scroll(mut self, enabled: bool) -> Self {
+        self.content_scroll = enabled;
         self
     }
 
@@ -1190,13 +1208,17 @@ impl RenderOnce for AssetsPanel {
                         .theme(theme.clone())
                         .density(density)
                         .child(tabs)
+                        .when_some(self.header_extension, |el, ext| {
+                            el.child(div().w_full().flex_shrink_0().child(ext))
+                        })
                         .child(
                             div()
                                 .id("assets-panel-body")
                                 .w_full()
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
+                                .when(self.content_scroll, |el| el.overflow_y_scroll())
+                                .when(!self.content_scroll, |el| el.overflow_hidden())
                                 .child(body),
                         ),
                 ),

@@ -126,6 +126,7 @@ pub struct ThemeEditorProps {
     pub theme_name_draft: SharedString,
     pub active_section: ThemeEditorSection,
     pub open_color_token: Option<SharedString>,
+    pub custom_palette_colors: Vec<Color>,
     pub status_message: Option<ThemeEditorStatus>,
     pub user_themes_dir: Option<SharedString>,
 }
@@ -153,6 +154,7 @@ impl Default for ThemeEditorProps {
                 .unwrap_or_else(|| SharedString::from("Duckx Light")),
             active_section: ThemeEditorSection::Overview,
             open_color_token: None,
+            custom_palette_colors: Vec::new(),
             status_message: None,
             user_themes_dir: None,
         }
@@ -178,6 +180,8 @@ pub enum ThemeEditorEvent {
     ResetFrame,
     ToggleColorPicker(SharedString),
     CloseColorPicker(SharedString),
+    AddPaletteColor(Color),
+    RemovePaletteColor(Color),
     Save,
     SaveAs,
     LoadFile,
@@ -290,19 +294,23 @@ fn color_token_row(
     label: &'static str,
     path: &'static str,
     color: Color,
-    open_token: &Option<SharedString>,
+    props: &ThemeEditorProps,
     on_event: &Option<ThemeEventCallback>,
     theme: &Theme,
     density: Density,
 ) -> AnyElement {
     let path_shared: SharedString = path.into();
-    let is_open = open_token.as_ref().is_some_and(|open| open == &path_shared);
+    let is_open = props
+        .open_color_token
+        .as_ref()
+        .is_some_and(|open| open == &path_shared);
     let picker_id: ElementId = SharedString::from(format!("te-cp-{path}")).into();
 
     let mut picker = ColorPicker::new(picker_id, color)
         .compact()
         .show_hex(true)
         .open(is_open)
+        .custom_colors(props.custom_palette_colors.clone())
         .theme(theme.clone())
         .density(density);
 
@@ -316,6 +324,14 @@ fn color_token_row(
         let cb_close = cb.clone();
         picker = picker.on_close(move |w, cx| {
             cb_close(ThemeEditorEvent::CloseColorPicker(p_close.clone()), w, cx);
+        });
+        let cb_add = cb.clone();
+        picker = picker.on_add_color(move |c, w, cx| {
+            cb_add(ThemeEditorEvent::AddPaletteColor(c), w, cx);
+        });
+        let cb_rm = cb.clone();
+        picker = picker.on_remove_color(move |c, w, cx| {
+            cb_rm(ThemeEditorEvent::RemovePaletteColor(c), w, cx);
         });
         let p_change = path_shared.clone();
         picker = picker.on_change(move |c, w, cx| {
@@ -660,6 +676,7 @@ fn render_overview_section(
         .compact()
         .show_hex(true)
         .open(accent_open)
+        .custom_colors(props.custom_palette_colors.clone())
         .theme(theme.clone())
         .density(density);
     if let Some(cb) = on_event.clone() {
@@ -670,6 +687,14 @@ fn render_overview_section(
         let cb2 = cb.clone();
         accent_picker = accent_picker.on_close(move |w, cx| {
             cb2(ThemeEditorEvent::CloseColorPicker("accent".into()), w, cx);
+        });
+        let cb_add = cb.clone();
+        accent_picker = accent_picker.on_add_color(move |c, w, cx| {
+            cb_add(ThemeEditorEvent::AddPaletteColor(c), w, cx);
+        });
+        let cb_rm = cb.clone();
+        accent_picker = accent_picker.on_remove_color(move |c, w, cx| {
+            cb_rm(ThemeEditorEvent::RemovePaletteColor(c), w, cx);
         });
         accent_picker = accent_picker.on_change(move |c, w, cx| {
             cb(ThemeEditorEvent::SetAccent(c), w, cx);
@@ -718,7 +743,7 @@ fn render_overview_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -741,7 +766,7 @@ fn render_overview_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -807,7 +832,7 @@ fn render_surfaces_section(
             "Panel Background",
             "panel.bg",
             theme.panel.bg,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -840,7 +865,7 @@ fn render_surfaces_section(
             "Panel Border",
             "panel.border",
             theme.panel.border,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -877,7 +902,7 @@ fn render_surfaces_section(
             "Floating Border",
             "floating.border",
             theme.floating.border,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -908,7 +933,7 @@ fn render_surfaces_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -925,7 +950,7 @@ fn render_surfaces_section(
         "Modal Background",
         "modal.bg",
         theme.modal.bg,
-        &props.open_color_token,
+        props,
         on_event,
         theme,
         density,
@@ -946,7 +971,7 @@ fn render_surfaces_section(
         "Modal Border",
         "modal.border",
         theme.modal.border,
-        &props.open_color_token,
+        props,
         on_event,
         theme,
         density,
@@ -967,7 +992,7 @@ fn render_surfaces_section(
         "Overlay Backdrop Color",
         "overlay.color",
         theme.overlay.color,
-        &props.open_color_token,
+        props,
         on_event,
         theme,
         density,
@@ -1000,7 +1025,7 @@ fn render_surfaces_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1021,7 +1046,7 @@ fn render_controls_section(
             "Button Background",
             "button.bg",
             theme.button.bg,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1042,7 +1067,7 @@ fn render_controls_section(
             "Button Hover Bg",
             "button.hover_bg",
             theme.button.hover_bg,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1063,7 +1088,7 @@ fn render_controls_section(
             "Button Active Bg",
             "button.active_bg",
             theme.button.active_bg,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1112,7 +1137,7 @@ fn render_controls_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1166,7 +1191,7 @@ fn render_controls_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1183,7 +1208,7 @@ fn render_controls_section(
         "Slider Active Track",
         "slider.active_bg",
         theme.slider.active_bg,
-        &props.open_color_token,
+        props,
         on_event,
         theme,
         density,
@@ -1192,7 +1217,7 @@ fn render_controls_section(
         "Slider Thumb Fill",
         "slider.thumb_bg",
         theme.slider.thumb_bg,
-        &props.open_color_token,
+        props,
         on_event,
         theme,
         density,
@@ -1213,7 +1238,7 @@ fn render_controls_section(
         "Switch Active Track",
         "switch.active_bg",
         theme.switch_active_bg,
-        &props.open_color_token,
+        props,
         on_event,
         theme,
         density,
@@ -1231,7 +1256,7 @@ fn render_controls_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1254,7 +1279,7 @@ fn render_controls_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1275,7 +1300,7 @@ fn render_canvas_nodes_section(
             "Handle Color",
             "handle.handle_color",
             theme.handle.handle_color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1284,7 +1309,7 @@ fn render_canvas_nodes_section(
             "Handle Border",
             "handle.handle_border",
             theme.handle.handle_border,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1309,7 +1334,7 @@ fn render_canvas_nodes_section(
             "Wire Color",
             "node.wire",
             theme.node.wire,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1330,7 +1355,7 @@ fn render_canvas_nodes_section(
             "Wire Drag Preview",
             "node.wire_preview",
             theme.node.wire_preview,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1351,7 +1376,7 @@ fn render_canvas_nodes_section(
             "Driven Property Foreground",
             "node.driven_fg",
             theme.node.driven_fg,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1364,7 +1389,7 @@ fn render_canvas_nodes_section(
             "Stack Background",
             "node.socket_stack.bg",
             theme.node.socket_stack.bg,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1373,7 +1398,7 @@ fn render_canvas_nodes_section(
             "Stack Border",
             "node.socket_stack.border",
             theme.node.socket_stack.border,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1382,7 +1407,7 @@ fn render_canvas_nodes_section(
             "Active Socket Border",
             "node.socket_stack.active_border",
             theme.node.socket_stack.active_border,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1422,7 +1447,7 @@ fn render_canvas_nodes_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,
@@ -1445,7 +1470,7 @@ fn render_canvas_nodes_section(
             label,
             path,
             color,
-            &props.open_color_token,
+            props,
             on_event,
             theme,
             density,

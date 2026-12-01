@@ -860,7 +860,9 @@ pub struct ObjectBarColor {
     on_change: Option<ColorCallback>,
     on_fill_change: Option<FillCallback>,
     on_add_color: Option<ColorCallback>,
+    on_remove_color: Option<ColorCallback>,
     on_add_gradient: Option<GradientCallback>,
+    on_remove_gradient: Option<GradientCallback>,
     on_eyedropper: Option<ActionCallback>,
     on_copy: Option<CopyCallback>,
     visible: bool,
@@ -893,7 +895,9 @@ impl ObjectBarColor {
             on_change: None,
             on_fill_change: None,
             on_add_color: None,
+            on_remove_color: None,
             on_add_gradient: None,
+            on_remove_gradient: None,
             on_eyedropper: None,
             on_copy: None,
             visible: true,
@@ -993,11 +997,24 @@ impl ObjectBarColor {
         self
     }
 
+    pub fn on_remove_color(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
+        self.on_remove_color = Some(Rc::new(cb));
+        self
+    }
+
     pub fn on_add_gradient(
         mut self,
         cb: impl Fn(LinearGradient, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_add_gradient = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_remove_gradient(
+        mut self,
+        cb: impl Fn(LinearGradient, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_remove_gradient = Some(Rc::new(cb));
         self
     }
 
@@ -1068,8 +1085,14 @@ impl ObjectBarColor {
         if let Some(cb) = self.on_add_color {
             picker = picker.on_add_color(move |c, w, cx| cb(c, w, cx));
         }
+        if let Some(cb) = self.on_remove_color {
+            picker = picker.on_remove_color(move |c, w, cx| cb(c, w, cx));
+        }
         if let Some(cb) = self.on_add_gradient {
             picker = picker.on_add_gradient(move |g, w, cx| cb(g, w, cx));
+        }
+        if let Some(cb) = self.on_remove_gradient {
+            picker = picker.on_remove_gradient(move |g, w, cx| cb(g, w, cx));
         }
         if let Some(cb) = self.on_eyedropper {
             picker = picker.on_eyedropper(move |w, cx| cb(w, cx));

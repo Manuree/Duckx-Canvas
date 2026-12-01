@@ -55,7 +55,7 @@ fn attach_window_control(
     }
 }
 
-/// Floating-chrome window title bar (`28px` row + `2 × 5px chrome.gap` on Desktop).
+/// Floating-chrome window title bar (`28px` row + `2 × 10px chrome.gap` on Desktop).
 #[derive(IntoElement)]
 pub struct WindowTitleBar {
     title: SharedString,

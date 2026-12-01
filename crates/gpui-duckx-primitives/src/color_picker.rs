@@ -16,7 +16,9 @@ use gpui::{
 };
 use gpui_duckx_theme::{
     ACCENT_PALETTE, Color, ColorFill, Density, Elevation, FrameTier, LinearGradient,
-    MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS, TextSize, Theme, layout, preset_gradients,
+    MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS, TextSize, Theme, is_builtin_gradient,
+    is_builtin_palette_color, layout, normalize_palette_color, preset_gradients,
+    same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
 };
 use image::{Frame as ImageFrame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
@@ -790,6 +792,8 @@ struct ColorPickerPanelState {
     last_solid: Color,
     last_gradient: LinearGradient,
     has_custom_gradient: bool,
+    remove_color_mode: bool,
+    remove_gradient_mode: bool,
     eyedropper_generation: u64,
     eyedropper_active: bool,
     eyedropper_alpha: f32,
@@ -818,6 +822,8 @@ impl ColorPickerPanelState {
             last_solid,
             last_gradient,
             has_custom_gradient,
+            remove_color_mode: false,
+            remove_gradient_mode: false,
             eyedropper_generation: 0,
             eyedropper_active: false,
             eyedropper_alpha: initial_color.a,
@@ -832,6 +838,8 @@ impl ColorPickerPanelState {
         self.eyedropper_preview = None;
         self.eyedropper_alpha = alpha;
         self.eyedropper_restore = restore;
+        self.remove_color_mode = false;
+        self.remove_gradient_mode = false;
         self.eyedropper_generation
     }
 
@@ -958,7 +966,13 @@ pub struct SwatchGrid {
     id: ElementId,
     colors: Vec<Color>,
     selected: Color,
+    locked_count: usize,
     on_select: Option<ColorCallback>,
+    on_remove: Option<ColorCallback>,
+    remove_mode: bool,
+    show_tooltips: bool,
+    locked_tooltip_description: Option<SharedString>,
+    tooltip_description: Option<SharedString>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -969,7 +983,13 @@ impl SwatchGrid {
             id: id.into(),
             colors,
             selected,
+            locked_count: 0,
             on_select: None,
+            on_remove: None,
+            remove_mode: false,
+            show_tooltips: false,
+            locked_tooltip_description: None,
+            tooltip_description: None,
             theme: None,
             density: None,
         }
@@ -980,8 +1000,44 @@ impl SwatchGrid {
         Self::new(id, colors, selected)
     }
 
+    /// Number of leading swatches that are built-in / immutable and cannot be removed.
+    pub fn locked_count(mut self, count: usize) -> Self {
+        self.locked_count = count;
+        self
+    }
+
     pub fn on_select(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(cb));
+        self
+    }
+
+    /// Invoked when removing a swatch (right-click, or left-click when `remove_mode(true)`).
+    pub fn on_remove(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
+        self.on_remove = Some(Rc::new(cb));
+        self
+    }
+
+    /// Marks removable swatches with a delete indicator and routes left-click to `on_remove`.
+    pub fn remove_mode(mut self, remove_mode: bool) -> Self {
+        self.remove_mode = remove_mode;
+        self
+    }
+
+    /// Shows each swatch's `#rrggbb` hex tooltip on hover.
+    pub fn show_tooltips(mut self, show: bool) -> Self {
+        self.show_tooltips = show;
+        self
+    }
+
+    /// Optional secondary tooltip description for locked (`index < locked_count`) swatches.
+    pub fn locked_tooltip_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.locked_tooltip_description = Some(description.into());
+        self
+    }
+
+    /// Optional secondary tooltip description shown beneath the swatch hex in normal mode.
+    pub fn tooltip_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.tooltip_description = Some(description.into());
         self
     }
 
@@ -1000,6 +1056,7 @@ impl RenderOnce for SwatchGrid {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let sizes = theme.control_sizes(density);
+        let grid_remove_mode = self.remove_mode && self.on_remove.is_some();
 
         let mut grid = div()
             .w_full()
@@ -1009,31 +1066,118 @@ impl RenderOnce for SwatchGrid {
             .gap(px(theme.frame.gap(FrameTier::Medium)));
 
         for (ix, swatch) in self.colors.into_iter().enumerate() {
-            let active = (swatch.r - self.selected.r).abs() < 0.02
-                && (swatch.g - self.selected.g).abs() < 0.02
-                && (swatch.b - self.selected.b).abs() < 0.02;
+            let is_locked = ix < self.locked_count;
+            let removable = !is_locked && self.on_remove.is_some();
+            let item_remove_active = grid_remove_mode && removable;
+            let active = !grid_remove_mode && same_palette_color(swatch, self.selected);
             let rim = swatch.mix(Color::BLACK, 0.18);
-            let cb = self.on_select.clone();
+            let cb_select = self.on_select.clone();
+            let cb_remove = self.on_remove.clone();
             let swatch_id: SharedString = format!("{}-{ix}", self.id).into();
-            grid = grid.child(
-                div()
-                    .id(swatch_id)
-                    .w(px(sizes.swatch))
-                    .h(px(sizes.swatch))
-                    .rounded_full()
-                    .bg(to_hsla(swatch))
-                    .when(active, |d| {
-                        d.border_2().border_color(to_hsla(theme.text.primary))
-                    })
-                    .when(!active, |d| d.border_1().border_color(to_hsla(rim)))
-                    .when_some(cb, |d, f| {
-                        d.cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                f(swatch, w, cx);
-                            })
-                    }),
-            );
+            let mut item = div()
+                .id(swatch_id)
+                .w(px(sizes.swatch))
+                .h(px(sizes.swatch))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(to_hsla(swatch))
+                .when(item_remove_active, |d| {
+                    let x_color = if swatch.relative_luminance() > 0.35 {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    };
+                    d.border_2()
+                        .border_color(to_hsla(theme.button.danger_fg))
+                        .child(
+                            Icon::new("x")
+                                .size(px((sizes.swatch * 0.55).round()))
+                                .color(x_color)
+                                .theme(theme.clone()),
+                        )
+                })
+                .when(grid_remove_mode && is_locked, |d| {
+                    d.opacity(0.42).border_1().border_color(to_hsla(rim))
+                })
+                .when(!grid_remove_mode && active, |d| {
+                    d.border_2().border_color(to_hsla(theme.text.primary))
+                })
+                .when(!grid_remove_mode && !active, |d| {
+                    d.border_1().border_color(to_hsla(rim))
+                });
+
+            if grid_remove_mode {
+                if removable && let Some(rm) = cb_remove.clone() {
+                    let rm_left = rm.clone();
+                    item = item
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            rm_left(swatch, w, cx);
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                            cx.stop_propagation();
+                            rm(swatch, w, cx);
+                        });
+                } else {
+                    item = item
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                }
+            } else {
+                if let Some(f) = cb_select {
+                    item = item
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            f(swatch, w, cx);
+                        });
+                }
+                if removable && let Some(rm) = cb_remove {
+                    item = item
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                            cx.stop_propagation();
+                            rm(swatch, w, cx);
+                        });
+                }
+            }
+
+            if self.show_tooltips {
+                let hex = normalize_palette_color(swatch).to_hex();
+                let (title, desc) = if item_remove_active {
+                    (
+                        SharedString::from(format!("Remove {hex}")),
+                        Some(SharedString::from("Click to delete")),
+                    )
+                } else if grid_remove_mode && is_locked {
+                    (
+                        SharedString::from(hex),
+                        Some(SharedString::from("Built-in · cannot be deleted")),
+                    )
+                } else if is_locked {
+                    (
+                        SharedString::from(hex),
+                        self.locked_tooltip_description.clone(),
+                    )
+                } else {
+                    (SharedString::from(hex), self.tooltip_description.clone())
+                };
+                let tip_theme = theme.clone();
+                item = item.tooltip(move |_, cx| {
+                    let mut tip = Tooltip::new(title.clone())
+                        .theme(tip_theme.clone())
+                        .density(density);
+                    if let Some(ref d) = desc {
+                        tip = tip.description(d.clone());
+                    }
+                    tip.into_view(cx)
+                });
+            }
+
+            grid = grid.child(item);
         }
 
         grid
@@ -1042,7 +1186,7 @@ impl RenderOnce for SwatchGrid {
 
 /// Swatch trigger + floating popover (or inline panel) supporting Solid colors and
 /// multi-stop Linear Gradients (per-stop color + opacity), editable hex input with copy button,
-/// transparency toggle, screen eyedropper, presets, and the 27-color saved palette.
+/// transparency toggle, screen eyedropper, presets, and Built-in + Custom color palettes.
 #[derive(IntoElement)]
 pub struct ColorPicker {
     id: ElementId,
@@ -1067,7 +1211,9 @@ pub struct ColorPicker {
     on_change: Option<ColorCallback>,
     on_fill_change: Option<FillCallback>,
     on_add_color: Option<ColorCallback>,
+    on_remove_color: Option<ColorCallback>,
     on_add_gradient: Option<GradientCallback>,
+    on_remove_gradient: Option<GradientCallback>,
     on_eyedropper: Option<ActionCallback>,
     on_copy: Option<CopyCallback>,
     theme: Option<Theme>,
@@ -1099,7 +1245,9 @@ impl ColorPicker {
             on_change: None,
             on_fill_change: None,
             on_add_color: None,
+            on_remove_color: None,
             on_add_gradient: None,
+            on_remove_gradient: None,
             on_eyedropper: None,
             on_copy: None,
             theme: None,
@@ -1132,7 +1280,9 @@ impl ColorPicker {
             on_change: None,
             on_fill_change: None,
             on_add_color: None,
+            on_remove_color: None,
             on_add_gradient: None,
+            on_remove_gradient: None,
             on_eyedropper: None,
             on_copy: None,
             theme: None,
@@ -1248,11 +1398,24 @@ impl ColorPicker {
         self
     }
 
+    pub fn on_remove_color(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
+        self.on_remove_color = Some(Rc::new(cb));
+        self
+    }
+
     pub fn on_add_gradient(
         mut self,
         cb: impl Fn(LinearGradient, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_add_gradient = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_remove_gradient(
+        mut self,
+        cb: impl Fn(LinearGradient, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_remove_gradient = Some(Rc::new(cb));
         self
     }
 
@@ -1890,7 +2053,9 @@ impl ColorPicker {
         on_change: Option<ColorCallback>,
         on_fill_change: Option<FillCallback>,
         on_add_color: Option<ColorCallback>,
+        on_remove_color: Option<ColorCallback>,
         on_add_gradient: Option<GradientCallback>,
+        on_remove_gradient: Option<GradientCallback>,
         on_eyedropper: Option<ActionCallback>,
         on_copy: Option<CopyCallback>,
         on_close: Option<ActionCallback>,
@@ -1946,6 +2111,8 @@ impl ColorPicker {
             draft,
             is_invalid,
             is_copied,
+            mut remove_color_mode,
+            mut remove_gradient_mode,
             eyedropper_active,
             eyedropper_preview,
         ) = {
@@ -1964,6 +2131,8 @@ impl ColorPicker {
                 st.draft.clone(),
                 st.invalid,
                 st.is_copied(),
+                st.remove_color_mode,
+                st.remove_gradient_mode,
                 st.eyedropper_active,
                 st.eyedropper_preview,
             )
@@ -2647,15 +2816,17 @@ impl ColorPicker {
         }
         let channel_rows = channel_shell.child(channel_rows);
 
-        // 3. Presets & Saved Colors
+        // 3. Unified Saved Colors & Gradient Presets (Built-in locked + Custom add/remove)
         let mut all_swatches: Vec<Color> = ACCENT_PALETTE.iter().copied().map(Color::hex).collect();
-        for &c in custom_colors {
-            let dup = all_swatches.iter().any(|x| {
-                (x.r - c.r).abs() < 0.02 && (x.g - c.g).abs() < 0.02 && (x.b - c.b).abs() < 0.02
-            });
-            if !dup {
-                all_swatches.push(c);
-            }
+        let builtin_count = all_swatches.len();
+        let custom_swatches = sanitize_custom_colors(custom_colors);
+        all_swatches.extend(custom_swatches.iter().copied());
+
+        if (custom_swatches.is_empty() || on_remove_color.is_none() || disabled)
+            && remove_color_mode
+        {
+            remove_color_mode = false;
+            panel_state.update(cx, |st, _| st.remove_color_mode = false);
         }
 
         let mut swatch_grid = SwatchGrid::new(
@@ -2663,8 +2834,17 @@ impl ColorPicker {
             all_swatches,
             display_color,
         )
+        .locked_count(builtin_count)
+        .show_tooltips(true)
+        .locked_tooltip_description("Built-in palette")
+        .remove_mode(remove_color_mode)
         .theme(theme.clone())
         .density(density);
+
+        if on_remove_color.is_some() {
+            swatch_grid = swatch_grid.tooltip_description("Right-click to remove");
+        }
+
         if let Some(ref emit) = effective_emit {
             let cb = emit.clone();
             let st_sw = panel_state.clone();
@@ -2680,45 +2860,228 @@ impl ColorPicker {
             });
         }
 
-        let palette_section = if let Some(active_grad) = fill.as_gradient() {
-            let mut all_gradients = preset_gradients();
-            for g in custom_gradients {
-                let css = g.to_css();
-                if !all_gradients
-                    .iter()
-                    .any(|existing| existing.to_css() == css)
-                {
-                    all_gradients.push(g.clone());
+        if !disabled
+            && let Some(rm_cb) = on_remove_color.clone()
+        {
+            swatch_grid = swatch_grid.on_remove(move |swatch, w, cx| {
+                let norm = normalize_palette_color(swatch);
+                if !is_builtin_palette_color(norm) {
+                    rm_cb(norm, w, cx);
                 }
+            });
+        }
+
+        let color_title = if fill.is_gradient() {
+            "Stop colors"
+        } else {
+            "Saved colors"
+        };
+        let mut color_actions = Row::new()
+            .gap_small()
+            .align_center(true)
+            .theme(theme.clone())
+            .density(density);
+
+        if let Some(add_cb) = on_add_color {
+            let active_opaque = normalize_palette_color(active_color);
+            let active_in_builtin = is_builtin_palette_color(active_opaque);
+            let active_in_custom = custom_swatches
+                .iter()
+                .any(|&c| same_palette_color(c, active_opaque));
+            let can_add_color = !disabled && !active_in_builtin && !active_in_custom;
+            let (add_tip, add_desc) = if active_in_builtin {
+                (
+                    SharedString::from("In built-in palette"),
+                    Some(SharedString::from(format!(
+                        "{} is already in the built-in palette",
+                        active_opaque.to_hex()
+                    ))),
+                )
+            } else if active_in_custom {
+                (
+                    SharedString::from("Already in saved colors"),
+                    Some(SharedString::from(format!(
+                        "{} is already saved",
+                        active_opaque.to_hex()
+                    ))),
+                )
+            } else {
+                (
+                    SharedString::from("Save to palette"),
+                    Some(SharedString::from(active_opaque.to_hex())),
+                )
+            };
+            let st_add = panel_state.clone();
+            let mut add_btn = Button::icon_square("plus")
+                .id(SharedString::from(format!("{id}-add-swatch")))
+                .compact()
+                .disabled(!can_add_color)
+                .tooltip(add_tip)
+                .on_click(move |w, cx| {
+                    st_add.update(cx, |st, _| st.remove_color_mode = false);
+                    add_cb(active_opaque, w, cx);
+                })
+                .theme(theme.clone())
+                .density(density);
+            if let Some(desc) = add_desc {
+                add_btn = add_btn.tooltip_description(desc);
+            }
+            color_actions = color_actions.child(add_btn);
+        }
+
+        if on_remove_color.is_some() {
+            let has_custom = !custom_swatches.is_empty();
+            let (del_tip, del_desc) = if !has_custom {
+                (
+                    "No custom colors",
+                    "Built-in colors cannot be deleted. Save a custom color first.",
+                )
+            } else if remove_color_mode {
+                ("Done removing", "Click a custom color to delete it")
+            } else {
+                (
+                    "Remove custom colors",
+                    "Toggle delete mode, or right-click a custom color",
+                )
+            };
+            let st_rm = panel_state.clone();
+            color_actions = color_actions.child(
+                Button::icon_square("trash")
+                    .id(SharedString::from(format!("{id}-del-swatch-mode")))
+                    .compact()
+                    .danger(remove_color_mode)
+                    .selected(remove_color_mode)
+                    .disabled(disabled || !has_custom)
+                    .tooltip(del_tip)
+                    .tooltip_description(del_desc)
+                    .on_click(move |_, cx| {
+                        st_rm.update(cx, |st, cx| {
+                            st.remove_color_mode = !st.remove_color_mode;
+                            cx.notify();
+                        });
+                    })
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        }
+
+        let colors_hdr = Row::new()
+            .fill()
+            .justify_between()
+            .align_center(true)
+            .theme(theme.clone())
+            .density(density)
+            .child(Text::new(color_title).sm().muted().theme(theme.clone()))
+            .child(color_actions);
+
+        let med_pad = px(theme.frame.padding(FrameTier::Medium));
+        let large_gap = px(theme.frame.gap(FrameTier::Large));
+        let palette_shell = div()
+            .w_full()
+            .px(med_pad)
+            .pb(med_pad)
+            .flex()
+            .flex_col()
+            .gap(large_gap);
+
+        let palette_section = if let Some(active_grad) = fill.as_gradient() {
+            let builtin_grads = preset_gradients();
+            let custom_grads = sanitize_custom_gradients(custom_gradients);
+            if (custom_grads.is_empty() || on_remove_gradient.is_none() || disabled)
+                && remove_gradient_mode
+            {
+                remove_gradient_mode = false;
+                panel_state.update(cx, |st, _| st.remove_gradient_mode = false);
             }
 
-            let mut presets_hdr = Row::new()
-                .fill()
-                .justify_between()
+            let active_css = active_grad.to_css();
+            let active_grad_builtin = is_builtin_gradient(active_grad);
+            let active_grad_custom = custom_grads.iter().any(|g| g.to_css() == active_css);
+            let mut grad_actions = Row::new()
+                .gap_small()
+                .align_center(true)
                 .theme(theme.clone())
-                .child(
-                    Text::new("Gradient presets:")
-                        .sm()
-                        .muted()
-                        .theme(theme.clone()),
-                );
+                .density(density);
+
             if let Some(add_grad_cb) = on_add_gradient {
+                let can_add_grad = !disabled && !active_grad_builtin && !active_grad_custom;
+                let add_grad_tip = if active_grad_builtin {
+                    "In built-in gradients"
+                } else if active_grad_custom {
+                    "Already in gradient presets"
+                } else {
+                    "Save gradient preset"
+                };
                 let grad_to_save = active_grad.clone();
-                presets_hdr = presets_hdr.child(
-                    Button::new("+ Add")
+                let st_add_g = panel_state.clone();
+                grad_actions = grad_actions.child(
+                    Button::icon_square("plus")
                         .id(SharedString::from(format!("{id}-add-grad")))
                         .compact()
-                        .ghost()
-                        .disabled(disabled)
-                        .on_click(move |w, cx| add_grad_cb(grad_to_save.clone(), w, cx))
+                        .disabled(!can_add_grad)
+                        .tooltip(add_grad_tip)
+                        .on_click(move |w, cx| {
+                            st_add_g.update(cx, |st, _| st.remove_gradient_mode = false);
+                            add_grad_cb(grad_to_save.clone(), w, cx);
+                        })
                         .theme(theme.clone())
                         .density(density),
                 );
             }
 
-            let active_css = active_grad.to_css();
+            if on_remove_gradient.is_some() {
+                let has_custom_grads = !custom_grads.is_empty();
+                let (del_tip, del_desc) = if !has_custom_grads {
+                    (
+                        "No custom gradients",
+                        "Built-in gradients cannot be deleted. Save a custom gradient first.",
+                    )
+                } else if remove_gradient_mode {
+                    ("Done removing", "Click a custom gradient to delete it")
+                } else {
+                    (
+                        "Remove custom gradients",
+                        "Toggle delete mode, or right-click a custom gradient",
+                    )
+                };
+                let st_rm_g = panel_state.clone();
+                grad_actions = grad_actions.child(
+                    Button::icon_square("trash")
+                        .id(SharedString::from(format!("{id}-del-grad-mode")))
+                        .compact()
+                        .danger(remove_gradient_mode)
+                        .selected(remove_gradient_mode)
+                        .disabled(disabled || !has_custom_grads)
+                        .tooltip(del_tip)
+                        .tooltip_description(del_desc)
+                        .on_click(move |_, cx| {
+                            st_rm_g.update(cx, |st, cx| {
+                                st.remove_gradient_mode = !st.remove_gradient_mode;
+                                cx.notify();
+                            });
+                        })
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+
+            let presets_hdr = Row::new()
+                .fill()
+                .justify_between()
+                .align_center(true)
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Text::new("Gradient presets")
+                        .sm()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .child(grad_actions);
+
             let preset_w = (sizes.swatch * 1.4).round();
             let preset_h = sizes.swatch;
+            let remove_grad_active = remove_gradient_mode && on_remove_gradient.is_some();
             let mut preset_row = div()
                 .w_full()
                 .flex()
@@ -2726,78 +3089,159 @@ impl ColorPicker {
                 .flex_wrap()
                 .gap(px(theme.frame.gap(FrameTier::Medium)));
 
-            for (ix, preset) in all_gradients.into_iter().enumerate() {
-                let is_active = preset.to_css() == active_css;
+            let builtin_grad_len = builtin_grads.len();
+            let all_gradients = builtin_grads.into_iter().chain(custom_grads);
+            for (ix, preset) in all_gradients.enumerate() {
+                let is_locked = ix < builtin_grad_len;
+                let removable = !is_locked && !disabled && on_remove_gradient.is_some();
+                let item_remove_active = remove_grad_active && removable;
+                let is_active = !remove_grad_active && preset.to_css() == active_css;
                 let preset_id = SharedString::from(format!("{id}-grad-preset-{ix}"));
-                let mut item = div().id(preset_id).w(px(preset_w)).h(px(preset_h)).child(
-                    FillPreview::new(preset.clone())
-                        .radius(small_r)
-                        .checkerboard(true)
-                        .bordered(true)
-                        .border_color(if is_active {
-                            theme.text.primary
-                        } else {
-                            theme.border
-                        })
-                        .fill_size()
-                        .theme(theme.clone())
-                        .density(density),
-                );
-                if let Some(ref emit) = effective_emit {
-                    let cb = emit.clone();
-                    let st_preset = panel_state.clone();
-                    item =
-                        item.cursor_pointer()
+                let mut chip = div()
+                    .id(preset_id)
+                    .relative()
+                    .w(px(preset_w))
+                    .h(px(preset_h))
+                    .child(
+                        FillPreview::new(preset.clone())
+                            .radius(small_r)
+                            .checkerboard(true)
+                            .bordered(true)
+                            .border_color(if item_remove_active {
+                                theme.button.danger_fg
+                            } else if is_active {
+                                theme.text.primary
+                            } else {
+                                theme.border
+                            })
+                            .fill_size()
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+
+                if remove_grad_active && is_locked {
+                    chip = chip.opacity(0.42);
+                }
+
+                if item_remove_active {
+                    let badge_side = (preset_h * 0.72).round();
+                    chip = chip.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(badge_side))
+                                    .h(px(badge_side))
+                                    .rounded_full()
+                                    .bg(to_hsla(Color::BLACK.opacity(0.55)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new("x")
+                                            .size(px((badge_side * 0.7).round()))
+                                            .color(Color::WHITE)
+                                            .theme(theme.clone()),
+                                    ),
+                            ),
+                    );
+                }
+
+                if remove_grad_active {
+                    if removable && let Some(ref rm_g) = on_remove_gradient {
+                        let rm_left = rm_g.clone();
+                        let rm_right = rm_g.clone();
+                        let preset_l = preset.clone();
+                        let preset_r = preset.clone();
+                        chip = chip
+                            .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                if !is_builtin_gradient(&preset_l) {
+                                    rm_left(preset_l.clone(), w, cx);
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                                cx.stop_propagation();
+                                if !is_builtin_gradient(&preset_r) {
+                                    rm_right(preset_r.clone(), w, cx);
+                                }
+                            });
+                    } else {
+                        chip = chip
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                    }
+                } else {
+                    if let Some(ref emit) = effective_emit {
+                        let cb = emit.clone();
+                        let st_preset = panel_state.clone();
+                        let preset_sel = preset.clone();
+                        chip = chip.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            move |_, w, cx| {
                                 cx.stop_propagation();
                                 w.blur();
                                 st_preset.update(cx, |st, cx| {
                                     st.selected_stop = 0;
-                                    st.last_gradient = preset.clone();
+                                    st.last_gradient = preset_sel.clone();
                                     cx.notify();
                                 });
-                                cb(ColorFill::LinearGradient(preset.clone()), w, cx);
-                            });
+                                cb(ColorFill::LinearGradient(preset_sel.clone()), w, cx);
+                            },
+                        );
+                    }
+                    if removable && let Some(ref rm_g) = on_remove_gradient {
+                        let rm_right = rm_g.clone();
+                        let preset_r = preset.clone();
+                        chip = chip.cursor_pointer().on_mouse_down(
+                            MouseButton::Right,
+                            move |_, w, cx| {
+                                cx.stop_propagation();
+                                if !is_builtin_gradient(&preset_r) {
+                                    rm_right(preset_r.clone(), w, cx);
+                                }
+                            },
+                        );
+                    }
                 }
-                preset_row = preset_row.child(item);
+
+                let tip_theme = theme.clone();
+                let (tip_title, tip_desc) = if item_remove_active {
+                    ("Remove gradient", Some("Click to delete"))
+                } else if remove_grad_active && is_locked {
+                    ("Built-in gradient", Some("Built-in · cannot be deleted"))
+                } else if is_locked {
+                    ("Built-in gradient", None)
+                } else if on_remove_gradient.is_some() {
+                    ("Custom gradient", Some("Right-click to remove"))
+                } else {
+                    ("Custom gradient", None)
+                };
+                chip = chip.tooltip(move |_, cx| {
+                    let mut tip = Tooltip::new(tip_title)
+                        .theme(tip_theme.clone())
+                        .density(density);
+                    if let Some(d) = tip_desc {
+                        tip = tip.description(d);
+                    }
+                    tip.into_view(cx)
+                });
+                preset_row = preset_row.child(chip);
             }
 
-            Frame::medium()
-                .transparent()
-                .fill_width()
-                .theme(theme.clone())
-                .density(density)
+            palette_shell
                 .child(presets_hdr)
                 .child(preset_row)
-                .child(Text::new("Stop colors:").sm().muted().theme(theme.clone()))
+                .child(Divider::horizontal().theme(theme.clone()))
+                .child(colors_hdr)
                 .child(swatch_grid)
         } else {
-            let mut saved_hdr = Row::new()
-                .fill()
-                .justify_between()
-                .theme(theme.clone())
-                .child(Text::new("Saved colors:").sm().muted().theme(theme.clone()));
-
-            if let Some(add_cb) = on_add_color {
-                saved_hdr = saved_hdr.child(
-                    Button::new("+ Add")
-                        .id(SharedString::from(format!("{id}-add-swatch")))
-                        .compact()
-                        .ghost()
-                        .disabled(disabled)
-                        .on_click(move |w, cx| add_cb(active_color.with_alpha(1.0), w, cx))
-                        .theme(theme.clone())
-                        .density(density),
-                );
-            }
-
-            Frame::medium()
-                .transparent()
-                .fill_width()
-                .theme(theme.clone())
-                .density(density)
-                .child(saved_hdr)
-                .child(swatch_grid)
+            palette_shell.child(colors_hdr).child(swatch_grid)
         };
 
         let panel = if floating {
@@ -2826,6 +3270,7 @@ impl ColorPicker {
 
         div()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .when_some(on_close, |d, close| {
                 // Capture-phase outside press. A left press on another activatable
                 // control closes this picker and is delivered to that control.
@@ -3024,7 +3469,9 @@ impl RenderOnce for ColorPicker {
                 self.on_change,
                 self.on_fill_change,
                 self.on_add_color,
+                self.on_remove_color,
                 self.on_add_gradient,
+                self.on_remove_gradient,
                 self.on_eyedropper,
                 self.on_copy,
                 None,
@@ -3228,7 +3675,9 @@ impl RenderOnce for ColorPicker {
                 self.on_change,
                 self.on_fill_change,
                 self.on_add_color,
+                self.on_remove_color,
                 self.on_add_gradient,
+                self.on_remove_gradient,
                 self.on_eyedropper,
                 self.on_copy,
                 close_cb,
@@ -3262,8 +3711,8 @@ mod tests {
 
     use super::{
         ColorModel, ColorPicker, FillPreview, HsvSliderState, PANEL_BORDER_WIDTH,
-        SAVED_SWATCH_COLUMNS, is_valid_hex_prefix, sanitize_hex_edit, shader_gradient_t, snap_dp,
-        snap_stroke_dp,
+        SAVED_SWATCH_COLUMNS, SwatchGrid, is_valid_hex_prefix, sanitize_hex_edit,
+        shader_gradient_t, snap_dp, snap_stroke_dp,
     };
 
     #[test]
@@ -3420,6 +3869,44 @@ mod tests {
             configured.tooltip_description.as_deref(),
             Some("Border color")
         );
+    }
+
+    #[test]
+    fn palette_remove_callbacks_default_to_none_and_wire_via_builders() {
+        let base = ColorPicker::fill("p", Color::WHITE);
+        assert!(base.on_add_color.is_none());
+        assert!(base.on_remove_color.is_none());
+        assert!(base.on_add_gradient.is_none());
+        assert!(base.on_remove_gradient.is_none());
+
+        let wired = base
+            .on_add_color(|_, _, _| {})
+            .on_remove_color(|_, _, _| {})
+            .on_add_gradient(|_, _, _| {})
+            .on_remove_gradient(|_, _, _| {});
+        assert!(wired.on_add_color.is_some());
+        assert!(wired.on_remove_color.is_some());
+        assert!(wired.on_add_gradient.is_some());
+        assert!(wired.on_remove_gradient.is_some());
+    }
+
+    #[test]
+    fn swatch_grid_locked_count_defaults_zero_and_sets_via_builder() {
+        let grid = SwatchGrid::accent_palette("sg", Color::WHITE);
+        assert_eq!(grid.locked_count, 0);
+        assert_eq!(grid.locked_tooltip_description, None);
+        assert!(!grid.remove_mode);
+
+        let configured = grid
+            .locked_count(27)
+            .locked_tooltip_description("Built-in palette")
+            .remove_mode(true);
+        assert_eq!(configured.locked_count, 27);
+        assert_eq!(
+            configured.locked_tooltip_description.as_deref(),
+            Some("Built-in palette")
+        );
+        assert!(configured.remove_mode);
     }
 
     #[test]

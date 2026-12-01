@@ -8,6 +8,7 @@ mod comic;
 mod decode;
 mod node_eval;
 mod node_ops;
+mod svg;
 mod tessellate;
 
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
@@ -15,5 +16,9 @@ pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage};
 pub use node_eval::{
     EvalNodeSpec, EvalResolution, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot, NodeJobLane,
     SourceImageInput,
+};
+pub use svg::{
+    MAX_SVG_BYTES, SvgTree, parse_svg_tree, rasterize_svg_bgra, rasterize_svg_thumbnail_bgra,
+    svg_intrinsic_size,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use duckx_core::{
     AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, ObjectId, Payload,
-    ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2, VectorPath, Viewport,
+    Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2, VectorPath, Viewport,
     assign_bar_lanes, column_tick_label, current_local_timestamp, format_now_indicator_label,
     group_time_columns, inset_poly, timestamp_to_timeline_x,
 };
@@ -136,17 +136,20 @@ pub fn project(
             ..DocumentViewState::default()
         },
         image_frame,
+        |_, _, _, _, _, _| None,
         |_| None,
         |_, _| None,
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn project_with_documents(
     session: &Session,
     placeholder_fills: (Color, Color),
     docs: DocumentViewState<'_>,
     mut image_frame: impl FnMut(AssetId, f32) -> Option<Arc<RenderImage>>,
+    mut svg_frame: impl FnMut(AssetId, f32, f32, f32, bool, Rgba) -> Option<Arc<RenderImage>>,
     mut image_loading: impl FnMut(AssetId) -> Option<Option<f32>>,
     mut comic_panel: impl FnMut(ObjectId, u32) -> Option<crate::images::BakedPanelImage>,
     mut path_cache: Option<&mut duckx_render::PathGeometryCache>,
@@ -218,6 +221,44 @@ pub fn project_with_documents(
                 };
                 (
                     image_fill,
+                    0.0,
+                    placeholder_stroke,
+                    placeholder_stroke_w,
+                    false,
+                    0.0,
+                    0.0,
+                    tex,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            Payload::Svg(svg) => {
+                let zoom = viewport.zoom();
+                let screen_w = (svg.width * object.transform().scale.x).abs() * zoom;
+                let screen_h = (svg.height * object.transform().scale.y).abs() * zoom;
+                let tex = svg_frame(
+                    svg.asset,
+                    screen_w,
+                    screen_h,
+                    object.transform().rotation.to_degrees(),
+                    svg.preserve_colors,
+                    svg.color,
+                );
+                let (placeholder_fill, placeholder_stroke, placeholder_stroke_w) = if tex.is_none()
+                {
+                    (image_fill, docs.image_loading_border, 1.0)
+                } else {
+                    (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
+                };
+                (
+                    placeholder_fill,
                     0.0,
                     placeholder_stroke,
                     placeholder_stroke_w,
@@ -788,6 +829,7 @@ pub fn project_with_documents(
                 ))
             }
             Payload::Image(_)
+            | Payload::Svg(_)
             | Payload::Text(_)
             | Payload::Draw(_)
             | Payload::Line(_)
@@ -2592,6 +2634,7 @@ mod tests {
             (Color::hex(0xff0000), Color::hex(0x00ff00)),
             docs,
             |_, _| None,
+            |_, _, _, _, _, _| None,
             |_| None,
             |_, _| None,
             None,
@@ -2748,6 +2791,7 @@ mod tests {
             (Color::hex(0xff0000), Color::hex(0x00ff00)),
             docs,
             |_, _| None,
+            |_, _, _, _, _, _| None,
             |_| None,
             |_, _| None,
             None,
@@ -2789,6 +2833,7 @@ mod tests {
             (Color::hex(0xff0000), Color::hex(0x00ff00)),
             docs,
             |_, _| None,
+            |_, _, _, _, _, _| None,
             |_| None,
             |_, _| None,
             None,
@@ -2934,6 +2979,7 @@ mod tests {
             (Color::hex(0xff0000), Color::hex(0x00ff00)),
             DocumentViewState::default(),
             |_, _| None,
+            |_, _, _, _, _, _| None,
             |_| None,
             |_obj_id, leaf_id| {
                 (leaf_id == first_leaf).then(|| (dummy_frame.clone(), (10.0, 20.0, 190.0, 280.0)))
@@ -2978,6 +3024,7 @@ mod tests {
             (Color::hex(0xff0000), Color::hex(0x00ff00)),
             DocumentViewState::default(),
             |_, _| None,
+            |_, _, _, _, _, _| None,
             |_| None,
             |_, _| None,
             Some(&mut cache),
@@ -3002,6 +3049,7 @@ mod tests {
             (Color::hex(0xff0000), Color::hex(0x00ff00)),
             DocumentViewState::default(),
             |_, _| None,
+            |_, _, _, _, _, _| None,
             |_| None,
             |_, _| None,
             Some(&mut cache),

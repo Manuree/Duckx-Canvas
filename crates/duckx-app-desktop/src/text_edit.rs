@@ -146,6 +146,10 @@ impl TextSession {
         self.selected_range.clone()
     }
 
+    pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, text, window, cx);
+    }
+
     fn emit(&self, range: Range<usize>, replacement: &str, window: &mut Window, cx: &mut App) {
         (self.on_change)(range, replacement, window, cx);
     }

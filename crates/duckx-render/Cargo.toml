@@ -11,6 +11,7 @@ duckx-core.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 lyon_path = "1"
 lyon_tessellation = "1"
+resvg = "0.45"
 
 [lints]
 workspace = true

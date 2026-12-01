@@ -173,6 +173,16 @@ impl StoryApp {
                     cx.notify();
                 }
             }
+            ThemeEditorEvent::AddPaletteColor(color) => {
+                if self.state.add_saved_color(color) {
+                    cx.notify();
+                }
+            }
+            ThemeEditorEvent::RemovePaletteColor(color) => {
+                if self.state.remove_saved_color(color) {
+                    cx.notify();
+                }
+            }
             ThemeEditorEvent::Save => {
                 if self.state.active_is_read_only() {
                     match self.state.catalog.duplicate_theme(&self.state.theme, None) {

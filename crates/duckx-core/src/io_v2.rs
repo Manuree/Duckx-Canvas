@@ -395,9 +395,22 @@ pub(crate) fn asset_extension(bytes: &[u8]) -> &'static str {
         "bmp"
     } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         "ico"
+    } else if is_svg_bytes(bytes) {
+        "svg"
     } else {
         "bin"
     }
+}
+
+fn is_svg_bytes(bytes: &[u8]) -> bool {
+    let trimmed = std::str::from_utf8(bytes)
+        .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').trim_start());
+    let Some(text) = trimmed else {
+        return false;
+    };
+    let lower = text.get(..512).unwrap_or(text).to_ascii_lowercase();
+    lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
 }
 
 pub(crate) fn v2_asset_filename(id: AssetId, bytes: &[u8]) -> String {
@@ -970,7 +983,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
             other => {
                 let mut fp = FilePayload::from(other);
                 match &mut fp {
-                    FilePayload::Image { asset, .. } => {
+                    FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
                         if let Ok(aid) = parse_asset_name(asset)
                             && let Some(filename) = asset_filenames.get(&aid)
                         {
@@ -1223,7 +1236,7 @@ pub(crate) fn read_v2_archive(
         map.insert("type".to_string(), serde_json::Value::String(obj.kind));
         let mut fp: FilePayload = serde_json::from_value(serde_json::Value::Object(map))?;
         match &mut fp {
-            FilePayload::Image { asset, .. } => {
+            FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
                 let id = blobs_by_filename
                     .get(asset.as_str())
                     .copied()

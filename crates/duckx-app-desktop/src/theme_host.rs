@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::SharedString;
 use gpui_duckx::{
-    AppConfig, FrameTokens, SettingsModalProps, SettingsTab, Theme, ThemeCatalog, ThemeEditorEvent,
-    ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry, ThemeListItem,
-    save_theme_file, slugify_theme_name,
+    AppConfig, Color, FrameTokens, SettingsModalProps, SettingsTab, Theme, ThemeCatalog,
+    ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry,
+    ThemeListItem, UserColorPalette, save_theme_file, slugify_theme_name,
 };
 
 pub enum ThemeEffect {
@@ -31,6 +31,7 @@ pub struct ThemeHost {
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
+    pub color_palette: UserColorPalette,
 }
 
 impl ThemeHost {
@@ -39,6 +40,7 @@ impl ThemeHost {
         let _ = std::fs::create_dir_all(&dir);
         let catalog = ThemeCatalog::discover(&dir);
         let config = AppConfig::load(AppConfig::default_path());
+        let color_palette = UserColorPalette::load(UserColorPalette::default_path());
         let mut host = Self {
             catalog,
             active_theme_id: String::new(),
@@ -54,6 +56,7 @@ impl ThemeHost {
             topbar_recent_enabled: config.topbar_recent_enabled,
             panel_opacity: 0.85,
             bento_gap: gpui_duckx::chrome_layout::CANVAS_BENTO_GAP,
+            color_palette,
         };
         if !host.select_theme(&config.active_theme_id) {
             host.select_theme("builtin:duckx-light");
@@ -79,6 +82,32 @@ impl ThemeHost {
     pub fn set_topbar_recent_enabled(&mut self, enabled: bool) {
         self.topbar_recent_enabled = enabled;
         self.remember();
+    }
+
+    pub fn custom_palette_colors(&self) -> Vec<Color> {
+        self.color_palette.colors().to_vec()
+    }
+
+    pub fn add_palette_color(&mut self, color: Color) -> bool {
+        if !self.color_palette.add_color(color) {
+            return false;
+        }
+        self.save_color_palette();
+        true
+    }
+
+    pub fn remove_palette_color(&mut self, color: Color) -> bool {
+        if !self.color_palette.remove_color(color) {
+            return false;
+        }
+        self.save_color_palette();
+        true
+    }
+
+    fn save_color_palette(&self) {
+        if let Err(err) = self.color_palette.save(UserColorPalette::default_path()) {
+            log::warn!("could not save user color palette: {err:#}");
+        }
     }
 
     pub fn handle(&mut self, event: ThemeEditorEvent) -> ThemeEffect {
@@ -150,6 +179,14 @@ impl ThemeHost {
                 if self.open_color_token.as_ref() == Some(&path) {
                     self.open_color_token = None;
                 }
+                ThemeEffect::Refresh
+            }
+            ThemeEditorEvent::AddPaletteColor(color) => {
+                self.add_palette_color(color);
+                ThemeEffect::Refresh
+            }
+            ThemeEditorEvent::RemovePaletteColor(color) => {
+                self.remove_palette_color(color);
                 ThemeEffect::Refresh
             }
             ThemeEditorEvent::Save => {
@@ -244,6 +281,7 @@ impl ThemeHost {
             theme_name_draft: SharedString::from(self.name_draft.clone()),
             active_section: self.section,
             open_color_token: self.open_color_token.clone(),
+            custom_palette_colors: self.custom_palette_colors(),
             status_message: self.status.clone(),
             user_themes_dir: self
                 .catalog

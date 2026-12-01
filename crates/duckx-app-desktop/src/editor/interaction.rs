@@ -26,6 +26,39 @@ impl Editor {
                 return;
             }
         }
+        if self.custom_svg.is_placing() {
+            if pointer.button == PointerButton::Secondary {
+                self.custom_svg.placing = None;
+                cx.notify();
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.complete_svg_place(screen, pointer.shift, cx);
+                return;
+            }
+        }
+        if self.custom_png.is_placing() {
+            if pointer.button == PointerButton::Secondary {
+                self.custom_png.placing = None;
+                cx.notify();
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.complete_png_place(screen, pointer.shift, cx);
+                return;
+            }
+        }
+        if self.emoji.is_placing() {
+            if pointer.button == PointerButton::Secondary {
+                self.emoji.placing = None;
+                cx.notify();
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.complete_emoji_place(screen, pointer.shift, cx);
+                return;
+            }
+        }
         if !self.nodes.flow.is_idle() {
             if pointer.button == PointerButton::Secondary {
                 self.nodes.flow.cancel();
@@ -459,6 +492,19 @@ impl Editor {
             return;
         }
         if self.cancel_output_image_place() {
+            cx.notify();
+            return;
+        }
+        if self.custom_svg.menu_open || self.custom_png.menu_open {
+            self.custom_svg.close_popovers();
+            self.custom_png.close_popovers();
+            cx.notify();
+            return;
+        }
+        if self.custom_svg.placing.take().is_some()
+            || self.custom_png.placing.take().is_some()
+            || self.emoji.placing.take().is_some()
+        {
             cx.notify();
             return;
         }

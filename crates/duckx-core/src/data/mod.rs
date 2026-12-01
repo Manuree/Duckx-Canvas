@@ -54,7 +54,7 @@ pub use nodes::{
 };
 pub use object::Object;
 pub use payload::{
-    Draw, DrawStroke, Image, Line, PathPoint, Payload, ResizeMode, Rgba, Text, TextAlign,
+    Draw, DrawStroke, Image, Line, PathPoint, Payload, ResizeMode, Rgba, Svg, Text, TextAlign,
     TextRunStyle, TextSpan, VectorPath,
 };
 pub use scheduled_tasks::{

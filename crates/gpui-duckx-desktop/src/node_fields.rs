@@ -33,6 +33,7 @@ type SharedCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type VoidCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type ColorCallback = Rc<dyn Fn(Color, &mut Window, &mut App)>;
 type FillCallback = Rc<dyn Fn(ColorFill, &mut Window, &mut App)>;
+type GradientCallback = Rc<dyn Fn(LinearGradient, &mut Window, &mut App)>;
 type VecFloatCallback = Rc<dyn Fn(Vec<f32>, &mut Window, &mut App)>;
 type RangeCallback = Rc<dyn Fn((f32, f32), &mut Window, &mut App)>;
 
@@ -2014,6 +2015,10 @@ pub struct NodeColor {
     custom_gradients: Vec<LinearGradient>,
     on_change: Option<ColorCallback>,
     on_fill_change: Option<FillCallback>,
+    on_add_color: Option<ColorCallback>,
+    on_remove_color: Option<ColorCallback>,
+    on_add_gradient: Option<GradientCallback>,
+    on_remove_gradient: Option<GradientCallback>,
     on_toggle_open: Option<ActionCallback>,
     on_close: Option<ActionCallback>,
     on_eyedropper: Option<ActionCallback>,
@@ -2038,6 +2043,10 @@ impl NodeColor {
             custom_gradients: Vec::new(),
             on_change: None,
             on_fill_change: None,
+            on_add_color: None,
+            on_remove_color: None,
+            on_add_gradient: None,
+            on_remove_gradient: None,
             on_toggle_open: None,
             on_close: None,
             on_eyedropper: None,
@@ -2090,6 +2099,32 @@ impl NodeColor {
         cb: impl Fn(ColorFill, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_fill_change = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_add_color(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
+        self.on_add_color = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_remove_color(mut self, cb: impl Fn(Color, &mut Window, &mut App) + 'static) -> Self {
+        self.on_remove_color = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_add_gradient(
+        mut self,
+        cb: impl Fn(LinearGradient, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_add_gradient = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_remove_gradient(
+        mut self,
+        cb: impl Fn(LinearGradient, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_remove_gradient = Some(Rc::new(cb));
         self
     }
 
@@ -2179,6 +2214,18 @@ impl NodeColor {
             }
             if let Some(cb) = self.on_fill_change {
                 picker = picker.on_fill_change(move |f, w, cx| cb(f, w, cx));
+            }
+            if let Some(cb) = self.on_add_color {
+                picker = picker.on_add_color(move |c, w, cx| cb(c, w, cx));
+            }
+            if let Some(cb) = self.on_remove_color {
+                picker = picker.on_remove_color(move |c, w, cx| cb(c, w, cx));
+            }
+            if let Some(cb) = self.on_add_gradient {
+                picker = picker.on_add_gradient(move |g, w, cx| cb(g, w, cx));
+            }
+            if let Some(cb) = self.on_remove_gradient {
+                picker = picker.on_remove_gradient(move |g, w, cx| cb(g, w, cx));
             }
             if let Some(cb) = self.on_toggle_open {
                 picker = picker.on_toggle_open(move |w, cx| cb(w, cx));

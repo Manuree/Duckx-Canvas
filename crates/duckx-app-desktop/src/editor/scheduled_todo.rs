@@ -662,6 +662,27 @@ impl Editor {
         )
         .inline_panel(true)
         .compact()
+        .custom_colors(self.themes.custom_palette_colors())
+        .on_add_color({
+            let view = view.clone();
+            move |color, _, cx| {
+                view.update(cx, |this, cx| {
+                    if this.themes.add_palette_color(color) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .on_remove_color({
+            let view = view.clone();
+            move |color, _, cx| {
+                view.update(cx, |this, cx| {
+                    if this.themes.remove_palette_color(color) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
         .theme(theme.clone())
         .density(density)
         .on_change(move |color, _, cx| {
@@ -686,6 +707,7 @@ impl Editor {
                 .left(px(left))
                 .top(px(top))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(picker)
                 .into_any_element(),
         )

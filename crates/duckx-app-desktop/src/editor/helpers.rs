@@ -49,6 +49,7 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
     let kind = match session.document().payload(object.payload()) {
         Some(Payload::Path(_)) => "Path",
         Some(Payload::Image(_)) => "Image",
+        Some(Payload::Svg(_)) => "SVG",
         Some(Payload::Text(_)) => "Text",
         Some(Payload::Draw(_)) => "Draw",
         Some(Payload::Line(line)) => {
@@ -78,6 +79,11 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
     ];
     if let Some((width, height)) = session.document().image_pixel_size(id) {
         rows.push(("Size".into(), format!("{width} × {height}").into()));
+    } else if let Some(Payload::Svg(svg)) = session.document().payload(object.payload()) {
+        rows.push((
+            "Size".into(),
+            format!("{} × {}", svg.width.round() as i32, svg.height.round() as i32).into(),
+        ));
     }
     rows
 }

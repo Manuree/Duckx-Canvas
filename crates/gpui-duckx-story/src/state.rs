@@ -8,6 +8,7 @@ use gpui_duckx::{
     NodeConnectFlow, NodeWireCut, ObjectBarPlacement, ObjectBarProps, PopoverPlacement,
     SelectionHandle, SettingsModalProps, SocketDirectionUi, SocketTypeUi, Theme, ThemeCatalog,
     ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry, ThemeListItem,
+    is_builtin_gradient, is_builtin_palette_color, normalize_palette_color, same_palette_color,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -951,7 +952,7 @@ impl StoryState {
             ctrl_combobox: Some("invert".into()),
             ctrl_color,
             ctrl_picker_open: false,
-            ctrl_saved_colors: Vec::new(),
+            ctrl_saved_colors: vec![Color::hex(0x1e293b), Color::hex(0xe11d48)],
             ctrl_fill,
             ctrl_fill_picker_open: false,
             ctrl_trigger_open: None,
@@ -1124,6 +1125,55 @@ impl StoryState {
         }
     }
 
+    pub fn add_saved_color(&mut self, color: Color) -> bool {
+        let norm = normalize_palette_color(color);
+        if is_builtin_palette_color(norm)
+            || self
+                .ctrl_saved_colors
+                .iter()
+                .any(|&existing| same_palette_color(existing, norm))
+        {
+            return false;
+        }
+        self.ctrl_saved_colors.push(norm);
+        true
+    }
+
+    pub fn remove_saved_color(&mut self, color: Color) -> bool {
+        if is_builtin_palette_color(color) {
+            return false;
+        }
+        let before = self.ctrl_saved_colors.len();
+        self.ctrl_saved_colors
+            .retain(|&existing| !same_palette_color(existing, color));
+        self.ctrl_saved_colors.len() < before
+    }
+
+    pub fn add_saved_gradient(&mut self, gradient: LinearGradient) -> bool {
+        let css = gradient.to_css();
+        if is_builtin_gradient(&gradient)
+            || self
+                .ctrl_saved_gradients
+                .iter()
+                .any(|existing| existing.to_css() == css)
+        {
+            return false;
+        }
+        self.ctrl_saved_gradients.push(gradient);
+        true
+    }
+
+    pub fn remove_saved_gradient(&mut self, gradient: &LinearGradient) -> bool {
+        if is_builtin_gradient(gradient) {
+            return false;
+        }
+        let css = gradient.to_css();
+        let before = self.ctrl_saved_gradients.len();
+        self.ctrl_saved_gradients
+            .retain(|existing| existing.to_css() != css);
+        self.ctrl_saved_gradients.len() < before
+    }
+
     pub fn theme_editor_props(&self) -> ThemeEditorProps {
         ThemeEditorProps {
             themes: self
@@ -1138,6 +1188,7 @@ impl StoryState {
             theme_name_draft: SharedString::from(self.theme_name_draft.clone()),
             active_section: self.theme_editor_section,
             open_color_token: self.open_color_token.clone(),
+            custom_palette_colors: self.ctrl_saved_colors.clone(),
             status_message: self.theme_status.clone(),
             user_themes_dir: self
                 .catalog

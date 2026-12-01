@@ -160,6 +160,7 @@ impl Editor {
             Payload::Image(_) if select_like => {
                 self.image_bar(id, bento_image_count, theme, density, cx)?
             }
+            Payload::Svg(svg) if select_like => self.svg_bar(&svg, theme, density, cx),
             Payload::CodeBlock(code) => self.code_bar(&code, theme, density, cx),
             Payload::Markdown(md) => self.markdown_bar(id, &md, theme, density, cx),
             Payload::Bookmark(bm) => self.bookmark_bar(&bm, theme, density, cx),
@@ -2012,6 +2013,39 @@ impl Editor {
         Some(bar.theme(theme.clone()).density(density))
     }
 
+    fn svg_bar(
+        &self,
+        svg: &duckx_core::Svg,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let items: [ObjectBarItem; 2] = [
+            ObjectBarItem::icon_button("svg-preserve-colors", "palette")
+                .selected(svg.preserve_colors)
+                .tooltip("Use original colors")
+                .tooltip_description(
+                    "Toggle between original SVG colors and single-color tint",
+                )
+                .on_click(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_active_svg(false, cx, |s| {
+                            s.preserve_colors = !s.preserve_colors;
+                        });
+                    });
+                })
+                .into(),
+            self.toolbar_color("svg-color", "Color", TextChrome::SvgColor, svg.color, cx)
+                .into(),
+        ];
+        ObjectBar::empty()
+            .id("canvas-svg-bar")
+            .section(items)
+            .theme(theme.clone())
+            .density(density)
+    }
+
     fn rect_from_bounds_item(&self, id: ObjectId, cx: &mut Context<Self>) -> ObjectBarPopover {
         let view = cx.entity();
         let open = self.rect_bounds_open_for(id);
@@ -2452,6 +2486,27 @@ impl Editor {
             ))
             .tooltip(tooltip)
             .open(self.picker == Some(which))
+            .custom_colors(self.themes.custom_palette_colors())
+            .on_add_color({
+                let view = view.clone();
+                move |color, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.themes.add_palette_color(color) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_remove_color({
+                let view = view.clone();
+                move |color, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.themes.remove_palette_color(color) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
             .on_toggle_open({
                 let view = view.clone();
                 move |_, cx| {
@@ -2556,6 +2611,10 @@ impl Editor {
                         if frame.stroke.a > 0.001 && frame.stroke_width <= 0.001 {
                             frame.stroke_width = 2.0;
                         }
+                    }),
+                    TextChrome::SvgColor => this.edit_active_svg(true, cx, |svg| {
+                        svg.color = core_rgba(color);
+                        svg.preserve_colors = false;
                     }),
                 });
             })

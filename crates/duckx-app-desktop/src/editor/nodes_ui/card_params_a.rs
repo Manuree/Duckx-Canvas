@@ -842,6 +842,27 @@ impl Editor {
                         NodeField::color("color", color)
                             .label("Color")
                             .tooltip("Custom page color. Kept when you switch background")
+                            .custom_colors(self.themes.custom_palette_colors())
+                            .on_add_color({
+                                let view = vc.clone();
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if this.themes.add_palette_color(next) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_remove_color({
+                                let view = vc.clone();
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if this.themes.remove_palette_color(next) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
                             .on_change(move |next, _, cx| {
                                 let [nr, ng, nb] = next.to_rgb8();
                                 vc.update(cx, |this, cx| {

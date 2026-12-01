@@ -34,6 +34,7 @@ fn valid_payload_for(existing: &Payload, next: &Payload) -> bool {
         (Payload::AsciiArtboard(_), Payload::AsciiArtboard(_)) => true,
         (Payload::ComicGrid(_), Payload::ComicGrid(_)) => true,
         (Payload::Image(_), Payload::Image(_)) => true,
+        (Payload::Svg(_), Payload::Svg(_)) => true,
         (Payload::Draw(_), Payload::Draw(draw)) => {
             !draw.strokes.is_empty() && draw.strokes.iter().all(|s| !s.points.is_empty())
         }
@@ -273,5 +274,84 @@ mod tests {
             };
             assert_eq!(text.fill, Rgba::TRANSPARENT);
         }
+    }
+
+    #[test]
+    fn svg_add_dedup_apply_payloads_and_undo_redo() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#;
+        let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+
+        let OpResult::Done(id1) = session.exec(AddObject {
+            name: "icon-1".into(),
+            object: NewObject::Svg {
+                width: 80.0,
+                height: 80.0,
+                color: red,
+                preserve_colors: true,
+                bytes: svg_bytes.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg 1");
+        };
+        let OpResult::Done(id2) = session.exec(AddObject {
+            name: "icon-2".into(),
+            object: NewObject::Svg {
+                width: 80.0,
+                height: 80.0,
+                color: red,
+                preserve_colors: true,
+                bytes: svg_bytes.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg 2");
+        };
+
+        let Payload::Svg(s1) = session.document().object_payload(id1).unwrap() else {
+            panic!("expected svg");
+        };
+        let Payload::Svg(s2) = session.document().object_payload(id2).unwrap() else {
+            panic!("expected svg");
+        };
+        assert_eq!(s1.asset, s2.asset);
+        assert_eq!(session.document().asset_count(), 1);
+        assert!(session.document().asset_refs(s1.asset) >= 2);
+
+        let mut next = s1;
+        next.color = blue;
+        next.preserve_colors = false;
+        assert!(
+            session
+                .exec(ApplyPayloads {
+                    updates: vec![(id1, Payload::Svg(next))],
+                    transforms: Vec::new(),
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        let Payload::Svg(updated) = session.document().object_payload(id1).unwrap() else {
+            panic!("expected svg");
+        };
+        assert!(!updated.preserve_colors);
+        assert_eq!(updated.color, blue);
+
+        assert!(session.undo());
+        let Payload::Svg(reverted) = session.document().object_payload(id1).unwrap() else {
+            panic!("expected svg");
+        };
+        assert!(reverted.preserve_colors);
+        assert_eq!(reverted.color, red);
+
+        assert!(session.redo());
+        let Payload::Svg(redone) = session.document().object_payload(id1).unwrap() else {
+            panic!("expected svg");
+        };
+        assert!(!redone.preserve_colors);
+        assert_eq!(redone.color, blue);
     }
 }

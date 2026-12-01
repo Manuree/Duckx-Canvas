@@ -246,6 +246,37 @@ impl Document {
         }
     }
 
+    /// Stores `bytes` in the asset store and creates an embedded SVG object.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_svg(
+        &mut self,
+        name: impl Into<String>,
+        width: f32,
+        height: f32,
+        color: crate::Rgba,
+        preserve_colors: bool,
+        bytes: &[u8],
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.require_parent(parent)?;
+        let asset = self.assets.insert(bytes);
+        let payload = Payload::Svg(crate::Svg {
+            asset,
+            width,
+            height,
+            color,
+            preserve_colors,
+        });
+        match self.insert_object(name.into(), payload, transform, parent) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                self.assets.release(asset);
+                Err(err)
+            }
+        }
+    }
+
     /// Inserts a text box. The string lives in the payload's [`Arc`](std::sync::Arc).
     pub fn add_text(
         &mut self,

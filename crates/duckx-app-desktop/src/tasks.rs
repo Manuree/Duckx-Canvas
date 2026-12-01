@@ -20,6 +20,7 @@ pub enum TaskKind {
     ImageDecode,
     CopyFiles,
     DocumentIo,
+    AssetDownload,
     #[allow(dead_code)]
     NodeCompute,
     #[allow(dead_code)]
@@ -32,6 +33,7 @@ impl TaskKind {
             Self::ImageImport | Self::ImageDecode => "photo",
             Self::CopyFiles => "copy",
             Self::DocumentIo => "device-floppy",
+            Self::AssetDownload => "download",
             Self::NodeCompute => "cpu",
             Self::AiRequest => "sparkles",
         }

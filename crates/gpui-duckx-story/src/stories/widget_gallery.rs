@@ -756,8 +756,14 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                     cx.notify();
                 }))
                 .on_add_color(bind(cx, |this, c, _, cx| {
-                    this.state.ctrl_saved_colors.push(c);
-                    cx.notify();
+                    if this.state.add_saved_color(c) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_color(bind(cx, |this, c, _, cx| {
+                    if this.state.remove_saved_color(c) {
+                        cx.notify();
+                    }
                 }))
                 .theme(theme.clone())
                 .density(density),
@@ -789,8 +795,14 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                     cx.notify();
                 }))
                 .on_add_color(bind(cx, |this, c, _, cx| {
-                    this.state.ctrl_saved_colors.push(c);
-                    cx.notify();
+                    if this.state.add_saved_color(c) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_color(bind(cx, |this, c, _, cx| {
+                    if this.state.remove_saved_color(c) {
+                        cx.notify();
+                    }
                 }))
                 .theme(theme.clone())
                 .density(density),
@@ -821,12 +833,24 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                     cx.notify();
                 }))
                 .on_add_color(bind(cx, |this, c, _, cx| {
-                    this.state.ctrl_saved_colors.push(c);
-                    cx.notify();
+                    if this.state.add_saved_color(c) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_color(bind(cx, |this, c, _, cx| {
+                    if this.state.remove_saved_color(c) {
+                        cx.notify();
+                    }
                 }))
                 .on_add_gradient(bind(cx, |this, g, _, cx| {
-                    this.state.ctrl_saved_gradients.push(g);
-                    cx.notify();
+                    if this.state.add_saved_gradient(g) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_gradient(bind(cx, |this, g, _, cx| {
+                    if this.state.remove_saved_gradient(&g) {
+                        cx.notify();
+                    }
                 }))
                 .theme(theme.clone())
                 .density(density),
@@ -848,8 +872,14 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                     cx.notify();
                 }))
                 .on_add_color(bind(cx, |this, c, _, cx| {
-                    this.state.ctrl_saved_colors.push(c);
-                    cx.notify();
+                    if this.state.add_saved_color(c) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_color(bind(cx, |this, c, _, cx| {
+                    if this.state.remove_saved_color(c) {
+                        cx.notify();
+                    }
                 }))
                 .theme(theme.clone())
                 .density(density),
@@ -872,12 +902,24 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                     cx.notify();
                 }))
                 .on_add_color(bind(cx, |this, c, _, cx| {
-                    this.state.ctrl_saved_colors.push(c);
-                    cx.notify();
+                    if this.state.add_saved_color(c) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_color(bind(cx, |this, c, _, cx| {
+                    if this.state.remove_saved_color(c) {
+                        cx.notify();
+                    }
                 }))
                 .on_add_gradient(bind(cx, |this, g, _, cx| {
-                    this.state.ctrl_saved_gradients.push(g);
-                    cx.notify();
+                    if this.state.add_saved_gradient(g) {
+                        cx.notify();
+                    }
+                }))
+                .on_remove_gradient(bind(cx, |this, g, _, cx| {
+                    if this.state.remove_saved_gradient(&g) {
+                        cx.notify();
+                    }
                 }))
                 .theme(theme.clone())
                 .density(density),

@@ -692,6 +692,19 @@ pub struct Image {
     pub height: f32,
 }
 
+/// Embedded SVG vector graphic. Raw UTF-8 SVG bytes live in [`crate::AssetStore`] under `asset`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Svg {
+    pub asset: AssetId,
+    pub width: f32,
+    pub height: f32,
+    /// Tint color applied when `preserve_colors` is `false`.
+    pub color: Rgba,
+    /// When `true`, renders the SVG with its embedded fill/stroke colors.
+    /// When `false`, tints all rendered alpha with `color`.
+    pub preserve_colors: bool,
+}
+
 /// One freehand ink stroke in local space of its owning [`Draw`] layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawStroke {
@@ -1596,6 +1609,7 @@ fn scale_border_style(
 pub enum Payload {
     Path(VectorPath),
     Image(Image),
+    Svg(Svg),
     Text(Text),
     CodeBlock(crate::data::CodeBlock),
     Markdown(crate::data::Markdown),
@@ -1616,6 +1630,7 @@ impl Payload {
         match self {
             Payload::Path(path) => path.size(),
             Payload::Image(image) => Vec2::new(image.width, image.height),
+            Payload::Svg(svg) => Vec2::new(svg.width, svg.height),
             Payload::Text(text) => Vec2::new(text.width, text.height),
             Payload::CodeBlock(code) => Vec2::new(code.width, code.height),
             Payload::Markdown(md) => Vec2::new(md.width, md.height),
@@ -1649,6 +1664,7 @@ impl Payload {
             | Payload::Line(_)
             | Payload::Node(_) => None,
             Payload::Image(image) => Some(image.asset),
+            Payload::Svg(svg) => Some(svg.asset),
         }
     }
 
@@ -1656,6 +1672,7 @@ impl Payload {
     pub fn for_each_asset(&self, f: &mut impl FnMut(AssetId)) {
         match self {
             Payload::Image(image) => f(image.asset),
+            Payload::Svg(svg) => f(svg.asset),
             Payload::ComicGrid(grid) => grid.for_each_asset(f),
             Payload::Frame(_)
             | Payload::Path(_)
@@ -1676,9 +1693,11 @@ impl Payload {
     /// Declares whether resizing mutates `Transform2D::scale` or payload frame bounds.
     pub fn resize_mode(&self) -> ResizeMode {
         match self {
-            Payload::Path(_) | Payload::Image(_) | Payload::Draw(_) | Payload::Line(_) => {
-                ResizeMode::TransformScale
-            }
+            Payload::Path(_)
+            | Payload::Image(_)
+            | Payload::Svg(_)
+            | Payload::Draw(_)
+            | Payload::Line(_) => ResizeMode::TransformScale,
             Payload::Text(_)
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
@@ -1704,7 +1723,11 @@ impl Payload {
     /// `AsciiArtboard`, `ComicGrid`, and `Node` rotation is locked.
     pub fn supports_rotation(&self) -> bool {
         match self {
-            Payload::Path(_) | Payload::Image(_) | Payload::Draw(_) | Payload::Line(_) => true,
+            Payload::Path(_)
+            | Payload::Image(_)
+            | Payload::Svg(_)
+            | Payload::Draw(_)
+            | Payload::Line(_) => true,
             Payload::Text(_)
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
@@ -1745,7 +1768,11 @@ impl Payload {
             Payload::ComicGrid(grid) => grid.set_frame_size(width, height),
             Payload::Frame(frame) => frame.set_frame_size(width, height),
             Payload::Node(node) => node.set_frame_size(width, height),
-            Payload::Path(_) | Payload::Image(_) | Payload::Draw(_) | Payload::Line(_) => {}
+            Payload::Path(_)
+            | Payload::Image(_)
+            | Payload::Svg(_)
+            | Payload::Draw(_)
+            | Payload::Line(_) => {}
         }
     }
 
@@ -1826,7 +1853,7 @@ impl Payload {
                     factor,
                 );
             }
-            Payload::Image(_) => {}
+            Payload::Image(_) | Payload::Svg(_) => {}
         }
     }
 }

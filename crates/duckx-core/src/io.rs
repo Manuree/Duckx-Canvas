@@ -411,6 +411,14 @@ pub(crate) enum FilePayload {
         width: f32,
         height: f32,
     },
+    Svg {
+        asset: String,
+        width: f32,
+        height: f32,
+        color: FileRgba,
+        #[serde(default)]
+        preserve_colors: bool,
+    },
     Text {
         content: String,
         width: f32,
@@ -985,6 +993,26 @@ pub(crate) fn file_payload_into_payload(
                 asset,
                 width,
                 height,
+            })
+        }
+        FilePayload::Svg {
+            asset,
+            width,
+            height,
+            color,
+            preserve_colors,
+        } => {
+            let asset = parse_asset_name(&asset)?;
+            if !blobs.contains_key(&asset) {
+                return Err(IoError::Invalid("missing asset"));
+            }
+            used_assets.insert(asset);
+            Payload::Svg(crate::Svg {
+                asset,
+                width,
+                height,
+                color: color.into(),
+                preserve_colors,
             })
         }
         FilePayload::Text {
@@ -1563,6 +1591,13 @@ impl From<Payload> for FilePayload {
                 asset: image.asset.to_string(),
                 width: image.width,
                 height: image.height,
+            },
+            Payload::Svg(svg) => FilePayload::Svg {
+                asset: svg.asset.to_string(),
+                width: svg.width,
+                height: svg.height,
+                color: svg.color.into(),
+                preserve_colors: svg.preserve_colors,
             },
             Payload::Text(text) => FilePayload::Text {
                 content: text.content.to_string(),
@@ -2643,5 +2678,73 @@ mod tests {
         );
         assert_eq!(loaded.selection.len(), 1);
         assert!(matches!(loaded.origin, PackageOrigin::LegacyV4(_)));
+    }
+
+    #[test]
+    fn v2_svg_round_trip_writes_svg_asset_and_preserves_flags() {
+        let mut doc = Document::new();
+        let svg_a = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>"#;
+        let svg_b = br#"  <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>"#;
+        let color_a = Rgba::new(0.2, 0.4, 0.8, 1.0);
+        let color_b = Rgba::new(0.9, 0.1, 0.3, 0.5);
+
+        let id_a = doc
+            .add_svg(
+                "badge",
+                80.0,
+                80.0,
+                color_a,
+                true,
+                svg_a,
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let id_b = doc
+            .add_svg(
+                "tint-icon",
+                48.0,
+                48.0,
+                color_b,
+                false,
+                svg_b,
+                Transform2D {
+                    translation: Vec2::new(120.0, 20.0),
+                    rotation: 0.5,
+                    scale: Vec2::new(1.5, 1.5),
+                },
+                None,
+            )
+            .unwrap();
+
+        let bytes = DuckxSaveSnapshot::capture(&doc, SaveOptions::default())
+            .encode_bytes()
+            .unwrap();
+
+        let archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let svg_entries: Vec<String> = archive
+            .file_names()
+            .filter(|n| n.starts_with("assets/") && n.ends_with(".svg"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(svg_entries.len(), 2);
+
+        let loaded = load_duckx_package(&bytes).unwrap();
+        assert_eq!(loaded.document.object_count(), 2);
+        let loaded_a = find_by_name(&loaded.document, "badge");
+        let loaded_b = find_by_name(&loaded.document, "tint-icon");
+        assert_eq!(
+            loaded.document.object_payload(loaded_a),
+            doc.object_payload(id_a)
+        );
+        assert_eq!(
+            loaded.document.object_payload(loaded_b),
+            doc.object_payload(id_b)
+        );
+        let Payload::Svg(pa) = loaded.document.object_payload(loaded_a).unwrap() else {
+            panic!("expected svg");
+        };
+        assert!(pa.preserve_colors);
+        assert_eq!(&loaded.document.asset_bytes(pa.asset).unwrap()[..], svg_a);
     }
 }

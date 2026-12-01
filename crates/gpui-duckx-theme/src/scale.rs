@@ -203,7 +203,7 @@ pub mod layout {
     use super::Density;
 
     /// Island distance from the window edge.
-    pub const CHROME_GAP: f32 = 5.0;
+    pub const CHROME_GAP: f32 = 10.0;
     pub const TITLE_BAR_ROW: f32 = 28.0;
     pub const CONTEXT_MENU_WIDTH: f32 = 180.0;
     pub const SUBMENU_WIDTH: f32 = 220.0;
@@ -291,7 +291,7 @@ mod tests {
     fn dock_width_matches_design() {
         assert_eq!(layout::tool_dock_width(8.0, 34.0), 52.0);
         assert_eq!(layout::tool_dock_width(8.0, 44.0), 62.0);
-        assert_eq!(layout::title_bar_height(), 38.0);
+        assert_eq!(layout::title_bar_height(), 48.0);
         assert_eq!(layout::title_bar_button_size(Density::Desktop), 28.0);
         assert_eq!(
             layout::title_bar_button_size(Density::Desktop),

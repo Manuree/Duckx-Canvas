@@ -22,7 +22,7 @@ All chrome (tool dock, object bar, panels, menus, modals) floats above the canva
 
 | Rule | Value | Notes |
 |------|-------|-------|
-| Window gutter (`chrome.gap`) | `5px` | Island distance from window edge; OS min/max/close buttons excepted |
+| Window gutter (`chrome.gap`) | `10px` | Island distance from window edge; OS min/max/close buttons excepted |
 | Title bar row | `28px` | Total title bar = `28 + 2 × chrome.gap` |
 | Tool dock width | derived: `2 × (large.padding + 1px border) + button` = `52px` with `34px` buttons | Vertical Large Frame → zero-padding Medium-gap tool groups → Medium-radius buttons (`Large` button tier; matches legacy `52px`) |
 | Top bar / object bar height | derived: `Medium` (`4`) floating shell → transparent `Small` groups → compact `Small` controls (height = `2 × medium.padding` + `Small` control) | Legacy single-layer bar was `36px`; Nested Curves groups + internal horizontal scroll + pinned trailing slot |

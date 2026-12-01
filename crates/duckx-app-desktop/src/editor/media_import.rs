@@ -13,6 +13,7 @@ impl Editor {
     ) -> bool {
         const MAX_DOC_BYTES: u64 = 512 * 1024;
         let mut image_paths = Vec::new();
+        let mut svg_items: Vec<(String, f32, f32, Vec<u8>)> = Vec::new();
         let mut doc_items: Vec<(bool, String, String, String)> = Vec::new();
         let mut skipped = 0usize;
 
@@ -23,6 +24,38 @@ impl Editor {
             }
             if is_image_path(path) {
                 image_paths.push(path.clone());
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "svg" {
+                let Ok(meta) = std::fs::metadata(path) else {
+                    skipped += 1;
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > duckx_render::MAX_SVG_BYTES as u64 {
+                    skipped += 1;
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(path) else {
+                    skipped += 1;
+                    continue;
+                };
+                let Some((iw, ih)) = duckx_render::svg_intrinsic_size(&bytes) else {
+                    skipped += 1;
+                    continue;
+                };
+                let (w, h) = fit_edge(iw.max(48.0), ih.max(48.0), IMAGE_MAX);
+                let name = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("SVG")
+                    .to_string();
+                svg_items.push((name, w, h, bytes));
                 continue;
             }
             let Ok(meta) = std::fs::metadata(path) else {
@@ -41,11 +74,6 @@ impl Editor {
                 skipped += 1;
                 continue;
             }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default();
             let filename = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -67,8 +95,27 @@ impl Editor {
 
         let mut doc_start_x = world.x;
         let mut doc_start_y = world.y;
-        let mut batch_items: Vec<AddObject> = Vec::with_capacity(doc_items.len());
+        let mut batch_items: Vec<AddObject> =
+            Vec::with_capacity(doc_items.len() + svg_items.len());
         let mut cur_y = doc_start_y;
+        for (name, w, h, bytes) in svg_items {
+            batch_items.push(AddObject {
+                name,
+                object: NewObject::Svg {
+                    width: w,
+                    height: h,
+                    color: DEFAULT_STROKE,
+                    preserve_colors: true,
+                    bytes,
+                },
+                transform: Transform2D {
+                    translation: Vec2::new(doc_start_x - w * 0.5, cur_y - h * 0.5),
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            });
+            cur_y += h + 24.0;
+        }
         for (is_md, filename, lang, content) in doc_items {
             if is_md {
                 let md = Markdown::new(content, &filename);

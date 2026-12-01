@@ -39,7 +39,7 @@ pub use data::{
     ImageInputSource, Line, LogicOp, Markdown, MarkdownFormat, MathOp, NodeCategory, NodeKind,
     NodeParams, NodePayload, Object, OutputSettings, PathPoint, Payload, PreviewResolution,
     ResizeFilter, ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask,
-    ScheduledTasks, SocketDef, SocketDir, SocketKey, SocketType, Text, TextAlign, TextRunStyle,
+    ScheduledTasks, SocketDef, SocketDir, SocketKey, SocketType, Svg, Text, TextAlign, TextRunStyle,
     TextSpan, TimeColumn, TimeColumnGroup, TimeGranularity, TodoList, TodoTask, TodoTaskSeed,
     VectorPath, VectorXyMode, WireSplice, assign_bar_lanes, clamp_content_offset,
     clip_poly_halfplane, code_extension_for_language, code_language_from_extension,

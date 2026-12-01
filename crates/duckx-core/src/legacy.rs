@@ -209,6 +209,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
         }
         let converted = match kind.as_str() {
             "image" => convert_image(&mut archive, &mut import.document, object),
+            "svg" => convert_svg(&mut archive, &mut import.document, object),
             "rectangle" => convert_rectangle(object),
             "ellipse" => convert_ellipse(object),
             "polygon" => convert_polygon(object),
@@ -332,6 +333,28 @@ fn convert_image(
             asset,
             width: size.x,
             height: size.y,
+        }),
+    ))
+}
+
+fn convert_svg(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    document: &mut Document,
+    object: serde_json::Value,
+) -> Option<(String, Transform2D, Payload)> {
+    let svg: LegacySvg = serde_json::from_value(object).ok()?;
+    let bytes = read_entry(archive, &svg.asset_path).ok()?;
+    let asset = document.stage_asset(&bytes);
+    let size = Vec2::new(svg.size.width, svg.size.height);
+    Some((
+        svg.name,
+        legacy_transform(&svg.transform, size),
+        Payload::Svg(crate::Svg {
+            asset,
+            width: size.x,
+            height: size.y,
+            color: svg.color.into(),
+            preserve_colors: svg.preserve_colors,
         }),
     ))
 }
@@ -1280,6 +1303,17 @@ struct LegacyImage {
     transform: LegacyTransform,
     asset_path: String,
     size: LegacySize,
+}
+
+#[derive(Deserialize)]
+struct LegacySvg {
+    name: String,
+    transform: LegacyTransform,
+    asset_path: String,
+    size: LegacySize,
+    color: LegacyRgba,
+    #[serde(default)]
+    preserve_colors: bool,
 }
 
 #[derive(Deserialize)]
@@ -2722,5 +2756,59 @@ mod tests {
         assert!(!curve.closed);
         assert_eq!(curve.points.len(), 2);
         assert_eq!(curve.points[0].handle_out, Some(Vec2::new(10.0, 0.0)));
+    }
+
+    #[test]
+    fn imports_legacy_svg_with_embedded_asset_and_skips_missing_asset() {
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
+        let ok_svg = format!(
+            r#"{{
+  "kind": "svg", "id": 1, "name": "Logo", {},
+  "asset_path": "assets/logo.svg",
+  "size": {{ "width": 64.0, "height": 64.0 }},
+  "color": {{ "r": 0.1, "g": 0.2, "b": 0.3, "a": 1.0 }},
+  "preserve_colors": true
+}}"#,
+            transform(10.0, 20.0, 15.0, 2.0, 2.0)
+        );
+        let missing_svg = format!(
+            r#"{{
+  "kind": "svg", "id": 2, "name": "Missing", {},
+  "asset_path": "assets/missing.svg",
+  "size": {{ "width": 32.0, "height": 32.0 }},
+  "color": {{ "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }},
+  "preserve_colors": false
+}}"#,
+            transform(0.0, 0.0, 0.0, 1.0, 1.0)
+        );
+        let manifest_json = format!(
+            r#"{{
+  "format": "duckx",
+  "version": 4,
+  "assets": [],
+  "objects": [{ok_svg}, {missing_svg}]
+}}"#
+        );
+        let pkg = package(&[
+            ("document.json", manifest_json.as_bytes()),
+            ("assets/logo.svg", svg_bytes),
+        ]);
+        let import = load_legacy_v4(&pkg).unwrap();
+        assert_eq!(import.document.object_count(), 1);
+        assert_eq!(import.skipped.len(), 1);
+        assert_eq!(import.skipped[0].kind, "svg");
+        assert_eq!(import.skipped[0].reason, SkipReason::Broken);
+
+        let id = ObjectId::from_parts(1, 1).unwrap();
+        let Payload::Svg(svg) = import.document.object_payload(id).unwrap() else {
+            panic!("expected svg");
+        };
+        assert_eq!(svg.width, 64.0);
+        assert_eq!(svg.height, 64.0);
+        assert!(svg.preserve_colors);
+        assert_eq!(
+            &import.document.asset_bytes(svg.asset).unwrap()[..],
+            svg_bytes
+        );
     }
 }

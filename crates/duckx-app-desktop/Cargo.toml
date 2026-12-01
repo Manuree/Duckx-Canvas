@@ -23,6 +23,7 @@ ocrs = "0.12"
 rten = { version = "0.24", features = ["rten_format"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 chrono.workspace = true
+emojis = "0.8"
 futures = "0.3"
 # In-app updater (src/updater): semver compare, archive extraction, executable swap.
 semver = "1"

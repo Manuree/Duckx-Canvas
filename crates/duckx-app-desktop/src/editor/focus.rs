@@ -76,6 +76,14 @@ pub(super) fn asset_entries(session: &Session) -> Vec<AssetEntry> {
                 let label = if label.is_empty() { "Image" } else { label };
                 rows.push(AssetEntry::new(asset_row_key(image.asset), label).icon("photo"));
             }
+            Payload::Svg(svg) => {
+                if !seen_assets.insert(svg.asset) {
+                    continue;
+                }
+                let label = object.name().trim();
+                let label = if label.is_empty() { "SVG" } else { label };
+                rows.push(AssetEntry::new(asset_row_key(svg.asset), label).icon("vector"));
+            }
             Payload::CodeBlock(code) => {
                 rows.push(
                     AssetEntry::new(
@@ -119,6 +127,7 @@ pub(super) fn selected_asset_entry_id(session: &Session) -> Option<SharedString>
     let id = session.selection().active()?;
     match session.document().object_payload(id)? {
         Payload::Image(image) => Some(asset_row_key(image.asset)),
+        Payload::Svg(svg) => Some(asset_row_key(svg.asset)),
         Payload::CodeBlock(_) | Payload::Markdown(_) => Some(super::object_key(id)),
         _ => None,
     }
@@ -129,11 +138,10 @@ fn object_ids_for_row(session: &Session, key: &AssetRowKey) -> Vec<ObjectId> {
         AssetRowKey::Image(asset) => session
             .document()
             .iter_objects()
-            .filter_map(|(id, object)| {
-                let Payload::Image(image) = session.document().payload(object.payload())? else {
-                    return None;
-                };
-                (image.asset == *asset).then_some(id)
+            .filter_map(|(id, object)| match session.document().payload(object.payload())? {
+                Payload::Image(image) => (image.asset == *asset).then_some(id),
+                Payload::Svg(svg) => (svg.asset == *asset).then_some(id),
+                _ => None,
             })
             .collect(),
         AssetRowKey::Object(id) => session
@@ -177,9 +185,15 @@ impl Editor {
     pub(super) fn handle_focus_key(
         &mut self,
         ev: &gpui::KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.custom_svg.search_focus.is_focused(window)
+            || self.custom_png.search_focus.is_focused(window)
+            || self.emoji.search_focus.is_focused(window)
+        {
+            return false;
+        }
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
         let chord = !mods.control && !mods.platform && !mods.alt && !mods.function;

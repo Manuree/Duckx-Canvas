@@ -421,7 +421,7 @@ pub fn socket_defs(payload: &Payload) -> &'static [SocketDef] {
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_) => TEXT,
-        Payload::Frame(_) => &[],
+        Payload::Frame(_) | Payload::Svg(_) => &[],
         Payload::Node(node) => node_socket_defs(&node.params),
     }
 }

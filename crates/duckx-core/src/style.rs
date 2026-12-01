@@ -251,6 +251,7 @@ impl RecentStyles {
                 self.comic_grid.gap = grid.gap;
             }
             Payload::Image(_)
+            | Payload::Svg(_)
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
@@ -518,6 +519,7 @@ pub fn capture_preset_from_payload(
             }
         }
         Payload::Image(_)
+        | Payload::Svg(_)
         | Payload::CodeBlock(_)
         | Payload::Markdown(_)
         | Payload::Bookmark(_)
@@ -538,6 +540,7 @@ pub fn preset_family_for_payload(payload: &Payload) -> Option<StylePresetFamily>
         Payload::Draw(_) | Payload::Line(_) => Some(StylePresetFamily::Line),
         Payload::Text(_) => Some(StylePresetFamily::Text),
         Payload::Image(_)
+        | Payload::Svg(_)
         | Payload::CodeBlock(_)
         | Payload::Markdown(_)
         | Payload::Bookmark(_)
@@ -775,6 +778,9 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         }),
         Payload::Frame(frame) => Some(StyleClipboard {
             source: Payload::Frame(frame.clone()),
+        }),
+        Payload::Svg(svg) => Some(StyleClipboard {
+            source: Payload::Svg(*svg),
         }),
         Payload::Image(_)
         | Payload::TodoList(_)
@@ -1076,6 +1082,11 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             dst.border_dash_gap = src.border_dash_gap.clamp(1.0, 256.0);
             true
         }
+        (Payload::Svg(src), Payload::Svg(dst)) => {
+            dst.color = src.color;
+            dst.preserve_colors = src.preserve_colors;
+            true
+        }
         _ => false,
     }
 }
@@ -1091,6 +1102,7 @@ pub enum StyleFamily {
     Bookmark,
     ComicGrid,
     Frame,
+    Svg,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1290,6 +1302,13 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
                 ("dash_gap", StyleValue::F32(q_f32(frame.border_dash_gap))),
             ],
         }),
+        Payload::Svg(svg) => Some(StyleSignature {
+            family: StyleFamily::Svg,
+            fields: vec![
+                ("preserve_colors", StyleValue::Bool(svg.preserve_colors)),
+                ("color", q_rgba(svg.color)),
+            ],
+        }),
         Payload::Image(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
@@ -1369,6 +1388,13 @@ pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
                 frame.fill
             } else {
                 frame.stroke
+            }
+        }
+        Payload::Svg(svg) => {
+            if !svg.preserve_colors && svg.color.a > 0.001 {
+                svg.color
+            } else {
+                Rgba::new(0.5, 0.5, 0.5, 1.0)
             }
         }
         Payload::Image(_)

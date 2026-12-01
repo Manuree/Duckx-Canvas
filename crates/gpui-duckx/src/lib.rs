@@ -32,8 +32,10 @@ pub use gpui_duckx_theme::{
     FrameViolation, GradientStop, LinearGradient, LoadWarning, MAX_GRADIENT_STOPS,
     MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, NodeTokens, ShadowSpec, SocketColors, SocketStackTokens,
     TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeSource, ThemeSwatches,
-    TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, VectorAxisColors, accent_palette,
-    builtin_presets, builtin_themes_dir, load_theme_file, parse_theme, preset_gradients,
+    TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, UserColorPalette, VectorAxisColors,
+    accent_palette, builtin_presets, builtin_themes_dir, is_builtin_gradient,
+    is_builtin_palette_color, load_theme_file, normalize_palette_color, parse_theme,
+    preset_gradients, same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
     save_theme_file, slugify_theme_name, to_json_string, token_info,
 };
 
@@ -131,9 +133,11 @@ pub mod prelude {
         SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
         Text, TextInput, TextSize, TextTone, Theme, ThemeCatalog, ThemeEntry, ThemeSource,
         ThemeSwatches, ToggleButton, Tooltip, TooltipPlacement, TooltipView, UI_FONT_FAMILY,
-        UiTheme, VectorAxisColors, VectorInput, VectorOrientation, builtin_presets,
-        builtin_themes_dir, chrome_layout, compute_popover_origin, elevation_shadows,
-        load_ui_fonts, paint_color_fill, paint_linear_gradient, preset_gradients, resolve_theme,
+        UiTheme, UserColorPalette, VectorAxisColors, VectorInput, VectorOrientation,
+        builtin_presets, builtin_themes_dir, chrome_layout, compute_popover_origin,
+        elevation_shadows, is_builtin_gradient, is_builtin_palette_color, load_ui_fonts,
+        normalize_palette_color, paint_color_fill, paint_linear_gradient, preset_gradients,
+        resolve_theme, same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
         set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
     };
 
@@ -211,7 +215,7 @@ mod tests {
         assert_eq!(sizes.button_md, 28.0);
         assert_eq!(sizes.button_lg, 34.0);
         assert_eq!(sizes.icon_button, 34.0);
-        assert_eq!(chrome_layout::title_bar_height(), 38.0);
+        assert_eq!(chrome_layout::title_bar_height(), 48.0);
     }
 
     #[test]
@@ -363,11 +367,11 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(insets.top, px(38.0));
+        assert_eq!(insets.top, px(48.0));
         let layout = prelude::compute_object_bar_follow_layout(
             anchor,
             size(px(200.0), px(32.0)),
-            Bounds::new(point(px(62.0), px(38.0)), size(px(800.0), px(600.0))),
+            Bounds::new(point(px(62.0), px(48.0)), size(px(800.0), px(600.0))),
             prelude::ObjectBarPlacement::BottomLeft,
             px(14.0),
             px(32.0),
@@ -469,5 +473,18 @@ mod tests {
         let _ws = prelude::CanvasWorkspace::new("Board").recent_files([entry]);
         assert!(!prelude::AppConfig::default().topbar_recent_enabled);
         assert_eq!(prelude::chrome_layout::TOPBAR_RECENT_FILE_COUNT, 6);
+    }
+
+    #[test]
+    fn prelude_exposes_user_color_palette_and_builtin_guards() {
+        let mut pal = prelude::UserColorPalette::default();
+        let builtin = prelude::Color::hex(ACCENT_PALETTE[0]);
+        assert!(prelude::is_builtin_palette_color(builtin));
+        assert!(!pal.add_color(builtin));
+        assert!(!pal.remove_color(builtin));
+
+        let custom = prelude::Color::hex(0x1e293b);
+        assert!(pal.add_color(custom));
+        assert!(pal.remove_color(custom));
     }
 }

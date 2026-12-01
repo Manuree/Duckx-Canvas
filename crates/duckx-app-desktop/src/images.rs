@@ -91,7 +91,9 @@ impl ImageGallery {
         self.decode.poll();
         let mut live: HashSet<AssetId> = HashSet::new();
         for (_, object) in document.iter_objects() {
-            if let Some(payload) = document.payload(object.payload()) {
+            if let Some(payload) = document.payload(object.payload())
+                && !matches!(payload, Payload::Svg(_))
+            {
                 payload.for_each_asset(&mut |asset| {
                     live.insert(asset);
                 });

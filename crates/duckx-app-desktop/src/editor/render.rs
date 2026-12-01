@@ -59,7 +59,9 @@ impl Render for Editor {
                 .document()
                 .query_viewport(viewport.world_bounds())
             {
-                if let Some(payload) = self.session.document().object_payload(id) {
+                if let Some(payload) = self.session.document().object_payload(id)
+                    && !matches!(payload, Payload::Svg(_))
+                {
                     payload.for_each_asset(&mut |asset| {
                         visible_assets.insert(asset);
                     });
@@ -72,6 +74,15 @@ impl Render for Editor {
         if let Some(asset) = self.crop_asset() {
             visible_assets.insert(asset);
         }
+        let mut live_svg_assets: HashSet<AssetId> = HashSet::new();
+        for (_, object) in self.session.document().iter_objects() {
+            if let Some(Payload::Svg(svg)) = self.session.document().payload(object.payload()) {
+                live_svg_assets.insert(svg.asset);
+            }
+        }
+        self.custom_svg
+            .canvas_cache
+            .retain_live(window, &live_svg_assets);
         let decoding = self
             .images
             .sync(window, self.session.document(), &visible_assets);
@@ -104,7 +115,6 @@ impl Render for Editor {
                     .map(|progress| (asset, progress))
             })
             .collect();
-        let images = &mut self.images;
         let doc_view = DocumentViewState {
             editing_body: self.inline_edit.target.and_then(EditTarget::body_object_id),
             editing_filename: self
@@ -162,16 +172,30 @@ impl Render for Editor {
             image_loading_border: placeholder_border,
         };
         self.path_cache.retain_live(self.session.document());
+        let images = &mut self.images;
+        let custom_svg_cache = &mut self.custom_svg.canvas_cache;
         let session = &self.session;
         let (mut shapes, mut selections, grid) = project_with_documents(
             session,
             (theme.accent, placeholder_fill),
             doc_view,
             |asset, degrees| images.frame(window, asset, degrees),
+            |asset, w, h, degrees, preserve_colors, color| {
+                custom_svg_cache.frame(
+                    session.document(),
+                    asset,
+                    w,
+                    h,
+                    degrees,
+                    preserve_colors,
+                    color,
+                )
+            },
             |asset| image_loading_map.get(&asset).copied(),
             |obj_id, leaf_id| comic_panels.get(&(obj_id, leaf_id)).cloned(),
             Some(&mut self.path_cache),
         );
+        self.custom_svg.canvas_cache.flush_drops(window);
         if matches!(
             self.session.context().mode(),
             EditorMode::EditPath | EditorMode::EditAscii | EditorMode::EditComicGrid
@@ -355,13 +379,15 @@ impl Render for Editor {
                         let screen =
                             Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
                         this.last_cursor_screen = Some(screen);
-                        let placing = this.nodes.output_place.is_some();
+                        let placing =
+                            this.nodes.output_place.is_some() || this.is_placing_asset();
                         if placing
-                            && this
-                                .nodes
-                                .output_place
-                                .as_ref()
-                                .is_some_and(|place| place.pending_screen.is_none())
+                            && (this.is_placing_asset()
+                                || this
+                                    .nodes
+                                    .output_place
+                                    .as_ref()
+                                    .is_some_and(|place| place.pending_screen.is_none()))
                             && this.placement_cursor != Some(screen)
                         {
                             this.placement_cursor = Some(screen);
@@ -703,6 +729,12 @@ impl Render for Editor {
             }
         } else if let Some(ghost) = self.output_image_place_overlay(&theme) {
             extra_stage_overlay = Some(ghost);
+        } else if let Some(ghost) = self.svg_place_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
+        } else if let Some(ghost) = self.png_place_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
+        } else if let Some(ghost) = self.emoji_place_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
         } else if self.menu.is_some() {
             // ContextMenu renders in `workspace.overlay(...)` below so it paints above ObjectBar.
         } else if let Some(popup) = self.scheduled_view_menu_overlay(&theme, density, cx) {
@@ -765,40 +797,55 @@ impl Render for Editor {
             let rows = object_info_rows(&self.session);
             let items = asset_entries(&self.session);
             let selected = selected_asset_entry_id(&self.session);
-            workspace.assets_panel(
-                AssetsPanel::new(tab)
-                    .object_rows(rows)
-                    .items(items)
-                    .selected(selected)
-                    .on_tab({
-                        let view = cx.entity();
-                        move |tab, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.chrome.assets_tab = tab;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .on_close({
-                        let view = cx.entity();
-                        move |_, cx| {
-                            view.update(cx, |this, cx| {
-                                this.chrome.assets_open = false;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .on_select({
-                        let view = cx.entity();
-                        move |id, window, cx| {
-                            view.update(cx, |this, cx| {
-                                this.focus_asset_entry(id.as_ref(), window, cx);
-                            });
-                        }
-                    })
-                    .theme(theme.clone())
-                    .density(density),
-            )
+            let mut panel = AssetsPanel::new(tab)
+                .object_rows(rows)
+                .items(items)
+                .selected(selected)
+                .on_tab({
+                    let view = cx.entity();
+                    move |tab, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.chrome.assets_tab = tab;
+                            this.custom_svg.close_popovers();
+                            this.custom_png.close_popovers();
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_close({
+                    let view = cx.entity();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.chrome.assets_open = false;
+                            this.custom_svg.close_popovers();
+                            this.custom_png.close_popovers();
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_select({
+                    let view = cx.entity();
+                    move |id, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.focus_asset_entry(id.as_ref(), window, cx);
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
+            let panel_parts = match tab {
+                AssetsTab::Svg => Some(self.build_svg_panel_parts(window, &theme, density, cx)),
+                AssetsTab::Png => Some(self.build_png_panel_parts(window, &theme, density, cx)),
+                AssetsTab::Emoji => Some(self.build_emoji_panel_parts(window, &theme, density, cx)),
+                AssetsTab::Assets => None,
+            };
+            if let Some((header_ext, body)) = panel_parts {
+                panel = panel
+                    .header_extension(header_ext)
+                    .body(body)
+                    .content_scroll(false);
+            }
+            workspace.assets_panel(panel)
         } else {
             workspace.on_open_assets({
                 let view = cx.entity();
@@ -1075,7 +1122,18 @@ impl Render for Editor {
         {
             workspace = workspace.overlay(picker_modal);
         }
-        workspace
+        div()
+            .size_full()
+            .on_drop(cx.listener(|this, drag: &custom_svg_ui::DragSvgAsset, window, cx| {
+                this.handle_svg_drop(drag, window, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &custom_png_ui::DragPngAsset, window, cx| {
+                this.handle_png_drop(drag, window, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &emoji_ui::DragEmojiAsset, window, cx| {
+                this.handle_emoji_drop(drag, window, cx);
+            }))
+            .child(workspace)
     }
 }
 

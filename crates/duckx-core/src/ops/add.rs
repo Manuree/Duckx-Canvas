@@ -4,7 +4,7 @@ use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
     AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, DocumentError, Draw, Frame,
-    Line, Markdown, NodePayload, ScheduledTasks, Text, TodoList, VectorPath,
+    Line, Markdown, NodePayload, Rgba, ScheduledTasks, Text, TodoList, VectorPath,
 };
 use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
@@ -18,6 +18,13 @@ pub enum NewObject {
     Image {
         width: f32,
         height: f32,
+        bytes: Vec<u8>,
+    },
+    Svg {
+        width: f32,
+        height: f32,
+        color: Rgba,
+        preserve_colors: bool,
         bytes: Vec<u8>,
     },
     Text(Text),
@@ -55,6 +62,22 @@ fn insert_new_object(document: &mut Document, item: AddObject) -> Result<ObjectI
             item.name,
             width,
             height,
+            &bytes,
+            item.transform,
+            item.parent,
+        ),
+        NewObject::Svg {
+            width,
+            height,
+            color,
+            preserve_colors,
+            bytes,
+        } => document.add_svg(
+            item.name,
+            width,
+            height,
+            color,
+            preserve_colors,
             &bytes,
             item.transform,
             item.parent,

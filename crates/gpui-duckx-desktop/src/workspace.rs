@@ -2105,32 +2105,32 @@ mod tests {
     fn canvas_safe_insets_match_chrome_corridor_desktop_and_touch() {
         let theme = Theme::duckx_light();
 
-        // Desktop: title=38, dock+2*gap=62, reopen=32, zoom=32
+        // Desktop: title=48, dock+2*gap=72, reopen=42, zoom=42
         let desktop_default =
             canvas_safe_insets(&theme, Density::Desktop, false, false, true, true);
-        assert_eq!(desktop_default.top, px(38.0));
-        assert_eq!(desktop_default.left, px(62.0));
-        assert_eq!(desktop_default.right, px(32.0));
-        assert_eq!(desktop_default.bottom, px(32.0));
+        assert_eq!(desktop_default.top, px(48.0));
+        assert_eq!(desktop_default.left, px(72.0));
+        assert_eq!(desktop_default.right, px(42.0));
+        assert_eq!(desktop_default.bottom, px(42.0));
 
         // Desktop with AssetsPanel open + docked ObjectBar simultaneously
         let desktop_both = canvas_safe_insets(&theme, Density::Desktop, true, true, false, true);
-        assert_eq!(desktop_both.top, px(38.0 + 36.0 + layout::CHROME_GAP));
-        assert_eq!(desktop_both.left, px(62.0));
+        assert_eq!(desktop_both.top, px(48.0 + 36.0 + layout::CHROME_GAP));
+        assert_eq!(desktop_both.left, px(72.0));
         assert_eq!(desktop_both.right, px(layout::ASSETS_PANEL_WIDTH));
-        assert_eq!(desktop_both.bottom, px(32.0));
+        assert_eq!(desktop_both.bottom, px(42.0));
 
         // Desktop bare (no assets, no zoom)
         let desktop_bare = canvas_safe_insets(&theme, Density::Desktop, false, false, false, false);
         assert_eq!(desktop_bare.right, px(layout::CHROME_GAP));
         assert_eq!(desktop_bare.bottom, px(layout::CHROME_GAP));
 
-        // Touch: title=44+10=54, dock=62+10=72, reopen=5+32+5=42, zoom=42
+        // Touch: title=44+20=64, dock=62+20=82, reopen=10+32+10=52, zoom=52
         let touch = canvas_safe_insets(&theme, Density::Touch, false, false, true, true);
-        assert_eq!(touch.top, px(54.0));
-        assert_eq!(touch.left, px(72.0));
-        assert_eq!(touch.right, px(42.0));
-        assert_eq!(touch.bottom, px(42.0));
+        assert_eq!(touch.top, px(64.0));
+        assert_eq!(touch.left, px(82.0));
+        assert_eq!(touch.right, px(52.0));
+        assert_eq!(touch.bottom, px(52.0));
     }
 
     #[test]

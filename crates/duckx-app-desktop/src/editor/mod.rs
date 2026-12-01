@@ -3,8 +3,11 @@
 mod ascii;
 mod bento_clipboard;
 mod crop;
+mod custom_png_ui;
+mod custom_svg_ui;
 mod dialogs;
 mod draw_drafts;
+mod emoji_ui;
 mod flip;
 mod focus;
 mod frame;
@@ -588,6 +591,7 @@ pub(crate) enum TextChrome {
     ComicStroke,
     FrameFill,
     FrameStroke,
+    SvgColor,
 }
 
 #[derive(Default)]
@@ -878,7 +882,7 @@ pub struct Editor {
     image_saves: image_save::ImageSaveRuntime,
     pub(crate) focus: FocusHandle,
     pub(crate) doc_io: DocumentIoState,
-    themes: ThemeHost,
+    pub(crate) themes: ThemeHost,
     pub(crate) chrome: ChromeModalsState,
     pub(crate) images: ImageGallery,
     pub(crate) tasks: TaskManager,
@@ -908,6 +912,9 @@ pub struct Editor {
     pub(crate) dialogs: dialogs::DialogQueue,
     /// Append / Update From / Update To runs.
     pub(crate) frame_sync: frame_sync::FrameSyncState,
+    pub(crate) custom_svg: custom_svg_ui::CustomSvgUiState,
+    pub(crate) custom_png: custom_png_ui::CustomPngUiState,
+    pub(crate) emoji: emoji_ui::EmojiUiState,
 }
 
 impl Editor {
@@ -957,6 +964,9 @@ impl Editor {
             update: update::UpdateUiState::load(),
             dialogs: dialogs::DialogQueue::default(),
             frame_sync: frame_sync::FrameSyncState::default(),
+            custom_svg: custom_svg_ui::CustomSvgUiState::new(cx.focus_handle()),
+            custom_png: custom_png_ui::CustomPngUiState::new(cx.focus_handle()),
+            emoji: emoji_ui::EmojiUiState::new(cx.focus_handle()),
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
@@ -1066,6 +1076,8 @@ impl Editor {
         self.comic.close_popovers();
         self.nodes.close_popovers();
         self.place_search.close();
+        self.custom_svg.close_popovers();
+        self.custom_png.close_popovers();
     }
 
     pub(crate) fn clear_document_transient_state(&mut self) {
@@ -1103,6 +1115,22 @@ impl Editor {
         self.path_cache.clear();
         self.drop_text_edit();
         self.frame_sync.reset();
+        self.custom_svg.reset_transient();
+        self.custom_png.reset_transient();
+        self.emoji.reset_transient();
+    }
+
+    pub(super) fn cancel_asset_placements(&mut self) {
+        self.cancel_output_image_place();
+        self.custom_svg.placing = None;
+        self.custom_png.placing = None;
+        self.emoji.placing = None;
+    }
+
+    pub(super) fn is_placing_asset(&self) -> bool {
+        self.custom_svg.is_placing()
+            || self.custom_png.is_placing()
+            || self.emoji.is_placing()
     }
 
     pub(crate) fn note_recent_document(&mut self, path: &Path) {
@@ -1349,6 +1377,16 @@ impl Editor {
             }
             TaskKind::NodeCompute => {
                 let _ = self.cancel_node_task(task_id, cx);
+            }
+            TaskKind::AssetDownload => {
+                if self
+                    .custom_png
+                    .fluent_download
+                    .as_ref()
+                    .is_some_and(|dl| dl.task_id == task_id)
+                {
+                    self.custom_png.fluent_download = None;
+                }
             }
             TaskKind::ImageImport | TaskKind::DocumentIo | TaskKind::AiRequest => {}
         }
