@@ -240,6 +240,7 @@ fn blank_shape(id: &'static str, x: f32, y: f32, w: f32, h: f32) -> CanvasShape 
         outline: None,
         strokes: Vec::new(),
         line: None,
+        hit_mask: None,
         document: None,
         todo: None,
         scheduled_tasks: None,

@@ -951,10 +951,9 @@ impl RenderOnce for CanvasWorkspace {
 
         let tool_id = self.active_tool.as_ref();
         // Node tool keeps the same outline and handles so a selected image or
-        // shape stays visible. The body does not capture clicks; Pull Socket
-        // and other node-tool hits still reach the stage.
+        // shape stays visible. Selection overlays keep handle clicks while
+        // letting body clicks pass through to CanvasStage hit-testing.
         let show_selection = tool_id == "select" || tool_id == "node";
-        let capture_selection_body = tool_id == "select";
         let effective_open_submenu = if self.active_tool.as_ref() == "bookmark" {
             Some(SharedString::from("bookmark"))
         } else {
@@ -1054,7 +1053,6 @@ impl RenderOnce for CanvasWorkspace {
                         selection,
                         stage_bounds.clone(),
                         self.on_gesture_down.clone(),
-                        capture_selection_body,
                         theme.clone(),
                         density,
                     ));
@@ -1830,7 +1828,6 @@ fn selection_layer(
     selection: CanvasSelection,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     on_down: Option<RcGesture>,
-    capture_body: bool,
     theme: Theme,
     density: Density,
 ) -> impl IntoElement {
@@ -1933,33 +1930,17 @@ fn selection_layer(
             );
         });
     }
-    let mut body = div()
+    // No rectangular body mouse-down handler: body clicks pass straight through
+    // to CanvasStage hit-testing so empty/transparent areas of paths and SVGs
+    // do not block clicks on objects underneath.
+    div()
         .id(SharedString::from(format!("selection-{}", selection.id)))
         .absolute()
         .left(selection.origin.x)
         .top(selection.origin.y)
         .w(selection.size.width)
-        .h(selection.size.height);
-    if capture_body && let Some(cb) = on_down {
-        body = body.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            let Some(stage) = bounds.get() else {
-                return;
-            };
-            cb(
-                CanvasGesture::Move {
-                    id: id.clone(),
-                    at: stage_point(stage, ev.position),
-                    shift: ev.modifiers.shift,
-                    alt: ev.modifiers.alt,
-                    click_count: ev.click_count,
-                },
-                window,
-                cx,
-            );
-        });
-    }
-    body.child(overlay)
+        .h(selection.size.height)
+        .child(overlay)
 }
 
 /// Computes the oriented `[TL, TR, BR, BL]` group frame corners in stage pixels and whether any

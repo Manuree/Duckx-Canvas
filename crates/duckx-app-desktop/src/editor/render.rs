@@ -181,15 +181,17 @@ impl Render for Editor {
             doc_view,
             |asset, degrees| images.frame(window, asset, degrees),
             |asset, w, h, degrees, preserve_colors, color| {
-                custom_svg_cache.frame(
-                    session.document(),
-                    asset,
-                    w,
-                    h,
-                    degrees,
-                    preserve_colors,
-                    color,
-                )
+                custom_svg_cache
+                    .frame(
+                        session.document(),
+                        asset,
+                        w,
+                        h,
+                        degrees,
+                        preserve_colors,
+                        color,
+                    )
+                    .map(|frame| (frame.texture, frame.hit_mask))
             },
             |asset| image_loading_map.get(&asset).copied(),
             |obj_id, leaf_id| comic_panels.get(&(obj_id, leaf_id)).cloned(),

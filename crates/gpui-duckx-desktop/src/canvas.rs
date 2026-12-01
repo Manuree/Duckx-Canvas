@@ -75,6 +75,10 @@ pub struct CanvasShape {
     pub strokes: Vec<CanvasStroke>,
     /// Stage-local straight line or arrow segment.
     pub line: Option<CanvasLine>,
+    /// Optional 1-bit alpha hit-mask (row-major, bit-packed LSB-first) in the
+    /// shape's image paint bounds. When set (and no `line`/`strokes`/`outline`
+    /// applies), hit-testing checks opaque mask texels instead of the quad.
+    pub hit_mask: Option<CanvasHitMask>,
     /// Code block or Markdown document card rendered inside the card frame.
     pub document: Option<CanvasDocument>,
     /// Interactive Todo List card rendered inside the card frame.
@@ -208,29 +212,99 @@ pub struct CanvasPointer {
     pub button: PointerButton,
 }
 
-/// Front-most shape whose bounds (or strokes/line, when present) contain `(x, y)`.
-pub fn hit_test_shapes(x: f32, y: f32, shapes: &[CanvasShape]) -> Option<SharedString> {
-    shapes.iter().rev().find_map(|shape| {
-        if let Some(line) = &shape.line {
-            if hit_test_line(x, y, line) {
-                Some(shape.id.clone())
-            } else {
-                None
-            }
-        } else if !shape.strokes.is_empty() {
-            if hit_test_strokes(x, y, &shape.strokes) {
-                Some(shape.id.clone())
-            } else {
-                None
-            }
+/// Compact 1-bit alpha hit mask (row-major, LSB-first bit-packed) for shapes
+/// with transparent regions such as rasterized SVGs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanvasHitMask {
+    pub width: u32,
+    pub height: u32,
+    pub bits: Arc<[u8]>,
+}
+
+impl CanvasHitMask {
+    /// Builds a downsampled 1-bit alpha hit mask from straight or premultiplied
+    /// BGRA pixel data (`[B, G, R, A]`), using OR-pooling so thin 1px strokes
+    /// survive downsampling up to `max_edge`.
+    pub fn from_bgra_alpha(
+        src_w: u32,
+        src_h: u32,
+        bgra: &[u8],
+        max_edge: u32,
+        alpha_threshold: u8,
+    ) -> Option<Self> {
+        if src_w == 0 || src_h == 0 || max_edge == 0 {
+            return None;
+        }
+        let expected_len = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+        if bgra.len() < expected_len {
+            return None;
+        }
+        let long = src_w.max(src_h);
+        let (dst_w, dst_h) = if long <= max_edge {
+            (src_w, src_h)
         } else {
-            let corners = shape_corners(shape);
-            if point_in_quad(x, y, corners) {
-                Some(shape.id.clone())
-            } else {
-                None
+            let scale = max_edge as f32 / long as f32;
+            (
+                ((src_w as f32 * scale).round() as u32).clamp(1, max_edge),
+                ((src_h as f32 * scale).round() as u32).clamp(1, max_edge),
+            )
+        };
+        let total_bits = (dst_w as usize).checked_mul(dst_h as usize)?;
+        let mut bits = vec![0u8; total_bits.div_ceil(8)];
+        let src_w_usize = src_w as usize;
+        let dst_w_u64 = dst_w as u64;
+        let dst_h_u64 = dst_h as u64;
+        let src_w_u64 = src_w as u64;
+        let src_h_u64 = src_h as u64;
+        for sy in 0..src_h as usize {
+            let dy = (((sy as u64 * dst_h_u64) / src_h_u64).min(dst_h_u64 - 1)) as usize;
+            let row_off = sy * src_w_usize;
+            let dst_row = dy * dst_w as usize;
+            for sx in 0..src_w_usize {
+                let a = bgra[(row_off + sx) * 4 + 3];
+                if a > alpha_threshold {
+                    let dx = (((sx as u64 * dst_w_u64) / src_w_u64).min(dst_w_u64 - 1)) as usize;
+                    let idx = dst_row + dx;
+                    bits[idx >> 3] |= 1 << (idx & 7);
+                }
             }
         }
+        Some(Self {
+            width: dst_w,
+            height: dst_h,
+            bits: Arc::from(bits),
+        })
+    }
+
+    /// Returns whether the texel at `(x, y)` is marked solid in this hit mask.
+    pub fn is_set(&self, x: u32, y: u32) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        let byte_idx = idx >> 3;
+        byte_idx < self.bits.len() && (self.bits[byte_idx] & (1 << (idx & 7))) != 0
+    }
+}
+
+/// Front-most shape whose geometry (line, ink strokes, vector outline, hit mask, or bounds)
+/// contains `(x, y)`.
+pub fn hit_test_shapes(x: f32, y: f32, shapes: &[CanvasShape]) -> Option<SharedString> {
+    shapes.iter().rev().find_map(|shape| {
+        let hit = if let Some(line) = &shape.line {
+            hit_test_line(x, y, line)
+        } else if !shape.strokes.is_empty() {
+            hit_test_strokes(x, y, &shape.strokes)
+        } else if let Some(outline) = &shape.outline
+            && shape.label.is_none()
+        {
+            hit_test_outline(x, y, shape, outline)
+        } else if let Some(mask) = &shape.hit_mask {
+            hit_test_mask(x, y, shape, mask)
+        } else {
+            point_in_quad(x, y, shape_corners(shape))
+        };
+        hit.then(|| shape.id.clone())
     })
 }
 
@@ -381,6 +455,244 @@ fn hit_test_strokes(x: f32, y: f32, strokes: &[CanvasStroke]) -> bool {
                 }
             }
             stroke_distance += segment_len;
+        }
+    }
+    false
+}
+
+fn dist_sq_segment_coords(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32, f32) {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= f32::EPSILON {
+        let qx = x - ax;
+        let qy = y - ay;
+        return (qx * qx + qy * qy, 0.0, 0.0);
+    }
+    let seg_len = len_sq.sqrt();
+    let t = (((x - ax) * dx + (y - ay) * dy) / len_sq).clamp(0.0, 1.0);
+    let qx = x - (ax + t * dx);
+    let qy = y - (ay + t * dy);
+    (qx * qx + qy * qy, t, seg_len)
+}
+
+fn point_in_polygon_evenodd(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = polygon.len() - 1;
+    for i in 0..polygon.len() {
+        let (xi, yi) = polygon[i];
+        let (xj, yj) = polygon[j];
+        let denom = yj - yi;
+        if denom.abs() > f32::EPSILON
+            && ((yi > y) != (yj > y))
+            && x < (xj - xi) * (y - yi) / denom + xi
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn sample_cubic_xy(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let t2 = t * t;
+    let b0 = u2 * u;
+    let b1 = 3.0 * u2 * t;
+    let b2 = 3.0 * u * t2;
+    let b3 = t2 * t;
+    (
+        b0 * p0.0 + b1 * p1.0 + b2 * p2.0 + b3 * p3.0,
+        b0 * p0.1 + b1 * p1.1 + b2 * p2.1 + b3 * p3.1,
+    )
+}
+
+fn flatten_outline_xy(outline: &CanvasOutline) -> Vec<(f32, f32)> {
+    let count = outline.points.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let to_xy = |p: Point<Pixels>| (p.x.as_f32(), p.y.as_f32());
+    let mut flattened = Vec::with_capacity(count * 4);
+    flattened.push(to_xy(outline.points[0].anchor));
+    let segments = if outline.closed {
+        count
+    } else {
+        count.saturating_sub(1)
+    };
+    for index in 0..segments {
+        let current = &outline.points[index];
+        let next = &outline.points[(index + 1) % count];
+        if current.handle_out.is_none() && next.handle_in.is_none() {
+            flattened.push(to_xy(next.anchor));
+        } else {
+            let p0 = to_xy(current.anchor);
+            let p1 = to_xy(current.handle_out.unwrap_or(current.anchor));
+            let p2 = to_xy(next.handle_in.unwrap_or(next.anchor));
+            let p3 = to_xy(next.anchor);
+            let poly_len = (p1.0 - p0.0).hypot(p1.1 - p0.1)
+                + (p2.0 - p1.0).hypot(p2.1 - p1.1)
+                + (p3.0 - p2.0).hypot(p3.1 - p2.1);
+            let steps = ((poly_len / 6.0).ceil() as usize).clamp(8, 64);
+            for step in 1..=steps {
+                flattened.push(sample_cubic_xy(p0, p1, p2, p3, step as f32 / steps as f32));
+            }
+        }
+    }
+    flattened
+}
+
+fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline) -> bool {
+    if outline.points.len() < 2 {
+        return false;
+    }
+    let has_fill = shape.fill.a > 0.001;
+    let has_stroke = shape.stroke.a > 0.001 && shape.stroke_width > px(0.0);
+    if !has_fill && !has_stroke {
+        return false;
+    }
+    let stroke_threshold = if has_stroke {
+        8.0_f32 + shape.stroke_width.as_f32() * 0.5
+    } else {
+        0.0
+    };
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut expand = |pt: Point<Pixels>| {
+        let px_f = pt.x.as_f32();
+        let py_f = pt.y.as_f32();
+        min_x = min_x.min(px_f);
+        min_y = min_y.min(py_f);
+        max_x = max_x.max(px_f);
+        max_y = max_y.max(py_f);
+    };
+    for pt in &outline.points {
+        expand(pt.anchor);
+        if let Some(h) = pt.handle_in {
+            expand(h);
+        }
+        if let Some(h) = pt.handle_out {
+            expand(h);
+        }
+    }
+    if x < min_x - stroke_threshold
+        || x > max_x + stroke_threshold
+        || y < min_y - stroke_threshold
+        || y > max_y + stroke_threshold
+    {
+        return false;
+    }
+
+    let flattened = flatten_outline_xy(outline);
+    if has_fill
+        && outline.closed
+        && flattened.len() >= 3
+        && point_in_polygon_evenodd(x, y, &flattened)
+    {
+        return true;
+    }
+    if !has_stroke {
+        return false;
+    }
+
+    let threshold_sq = stroke_threshold * stroke_threshold;
+    let dash_length = if shape.dash_length > px(0.0) {
+        shape.dash_length.as_f32().max(1.0)
+    } else {
+        6.0
+    };
+    let dash_gap = if shape.dash_gap > px(0.0) {
+        shape.dash_gap.as_f32().max(1.0)
+    } else {
+        4.0
+    };
+    let dash_period = dash_length + dash_gap;
+    let mut stroke_distance = 0.0_f32;
+
+    for seg in flattened.windows(2) {
+        let (ax, ay) = seg[0];
+        let (bx, by) = seg[1];
+        let (dist_sq, t, seg_len) = dist_sq_segment_coords(x, y, ax, ay, bx, by);
+        if dist_sq <= threshold_sq {
+            if !shape.stroke_dashed || dash_period <= f32::EPSILON {
+                return true;
+            }
+            let dash_pos = (stroke_distance + t * seg_len) % dash_period;
+            if dash_pos <= dash_length {
+                return true;
+            }
+        }
+        stroke_distance += seg_len;
+    }
+    false
+}
+
+fn hit_test_mask(x: f32, y: f32, shape: &CanvasShape, mask: &CanvasHitMask) -> bool {
+    const SVG_HIT_TOLERANCE_PX: f32 = 4.0;
+    if mask.width == 0 || mask.height == 0 {
+        return false;
+    }
+    let bounds = image_paint_bounds(Bounds::default(), shape);
+    let bx = bounds.origin.x.as_f32();
+    let by = bounds.origin.y.as_f32();
+    let bw = bounds.size.width.as_f32();
+    let bh = bounds.size.height.as_f32();
+    if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+        return false;
+    }
+    if x < bx - SVG_HIT_TOLERANCE_PX
+        || x > bx + bw + SVG_HIT_TOLERANCE_PX
+        || y < by - SVG_HIT_TOLERANCE_PX
+        || y > by + bh + SVG_HIT_TOLERANCE_PX
+    {
+        return false;
+    }
+
+    let mw = mask.width as f32;
+    let mh = mask.height as f32;
+    let mx = (x - bx) * mw / bw;
+    let my = (y - by) * mh / bh;
+    let rx = (SVG_HIT_TOLERANCE_PX * mw / bw).clamp(0.0, 6.0);
+    let ry = (SVG_HIT_TOLERANCE_PX * mh / bh).clamp(0.0, 6.0);
+    let x0 = ((mx - rx).floor().max(0.0) as u32).min(mask.width - 1);
+    let x1 = ((mx + rx).floor().max(0.0) as u32).min(mask.width - 1);
+    let y0 = ((my - ry).floor().max(0.0) as u32).min(mask.height - 1);
+    let y1 = ((my + ry).floor().max(0.0) as u32).min(mask.height - 1);
+
+    let cell_w = bw / mw;
+    let cell_h = bh / mh;
+    let tol_sq = SVG_HIT_TOLERANCE_PX * SVG_HIT_TOLERANCE_PX;
+    for iy in y0..=y1 {
+        let ty0 = by + iy as f32 * cell_h;
+        let ty1 = ty0 + cell_h;
+        let dy = (ty0 - y).max(0.0).max(y - ty1);
+        let dy_sq = dy * dy;
+        if dy_sq > tol_sq {
+            continue;
+        }
+        for ix in x0..=x1 {
+            if !mask.is_set(ix, iy) {
+                continue;
+            }
+            let tx0 = bx + ix as f32 * cell_w;
+            let tx1 = tx0 + cell_w;
+            let dx = (tx0 - x).max(0.0).max(x - tx1);
+            if dx * dx + dy_sq <= tol_sq {
+                return true;
+            }
         }
     }
     false
@@ -1702,6 +2014,7 @@ mod tests {
             outline: None,
             strokes: Vec::new(),
             line: None,
+            hit_mask: None,
             document: None,
             todo: None,
             scheduled_tasks: None,
@@ -1917,5 +2230,277 @@ mod tests {
             Some(to_hsla(red))
         );
         assert_eq!(runs[2].color, to_hsla(base));
+    }
+
+    #[test]
+    fn outline_hit_test_clicks_through_concave_cutout_and_unfilled_center() {
+        let back = shape("back", 0.0, 0.0, 200.0, 200.0);
+
+        // Concave C-shaped / boomerang polygon inside [0..200, 0..200]:
+        // right bay around (140, 100) is outside the polygon even though inside its AABB.
+        let mut concave = shape("concave", 0.0, 0.0, 200.0, 200.0);
+        concave.outline = Some(CanvasOutline {
+            closed: true,
+            points: vec![
+                CanvasOutlinePoint {
+                    anchor: point(px(10.0), px(10.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(190.0), px(10.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(80.0), px(100.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(190.0), px(190.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(10.0), px(190.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+        });
+
+        let shapes = vec![back.clone(), concave];
+        // Solid left spine -> hits concave front shape
+        assert_eq!(
+            hit_test_shapes(40.0, 100.0, &shapes).as_deref(),
+            Some("concave")
+        );
+        // Inside concave cutout on the right -> clicks through to back
+        assert_eq!(
+            hit_test_shapes(150.0, 100.0, &shapes).as_deref(),
+            Some("back")
+        );
+
+        // Unfilled closed outline -> hollow interior clicks through, stroke hits
+        let mut hollow = shape("hollow", 0.0, 0.0, 100.0, 100.0);
+        hollow.fill = Color::TRANSPARENT;
+        hollow.stroke = Color::hex(0x222222);
+        hollow.stroke_width = px(2.0);
+        hollow.outline = Some(CanvasOutline {
+            closed: true,
+            points: vec![
+                CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(100.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(100.0), px(100.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(100.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+        });
+        let hollow_stack = vec![back.clone(), hollow];
+        assert_eq!(
+            hit_test_shapes(50.0, 50.0, &hollow_stack).as_deref(),
+            Some("back")
+        );
+        assert_eq!(
+            hit_test_shapes(50.0, 2.0, &hollow_stack).as_deref(),
+            Some("hollow")
+        );
+
+        // Dashed unfilled outline -> dash hits, gap clicks through
+        let mut dashed = shape("dashed-outline", 0.0, 0.0, 100.0, 100.0);
+        dashed.fill = Color::TRANSPARENT;
+        dashed.stroke = Color::hex(0x222222);
+        dashed.stroke_width = px(2.0);
+        dashed.stroke_dashed = true;
+        dashed.dash_length = px(10.0);
+        dashed.dash_gap = px(20.0);
+        dashed.outline = Some(CanvasOutline {
+            closed: false,
+            points: vec![
+                CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(100.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+        });
+        let dashed_stack = vec![back.clone(), dashed];
+        assert_eq!(
+            hit_test_shapes(5.0, 0.0, &dashed_stack).as_deref(),
+            Some("dashed-outline")
+        );
+        assert_eq!(
+            hit_test_shapes(20.0, 0.0, &dashed_stack).as_deref(),
+            Some("back")
+        );
+
+        // Curved cubic Bezier outline -> hits inside curve belly, misses outside curve corner
+        let mut curved = shape("curved", 0.0, 0.0, 100.0, 100.0);
+        curved.outline = Some(CanvasOutline {
+            closed: true,
+            points: vec![
+                CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(100.0)),
+                    handle_in: None,
+                    handle_out: Some(point(px(0.0), px(0.0))),
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(100.0), px(100.0)),
+                    handle_in: Some(point(px(100.0), px(0.0))),
+                    handle_out: None,
+                },
+            ],
+        });
+        let curved_stack = vec![back, curved];
+        assert_eq!(
+            hit_test_shapes(50.0, 70.0, &curved_stack).as_deref(),
+            Some("curved")
+        );
+        assert_eq!(
+            hit_test_shapes(8.0, 8.0, &curved_stack).as_deref(),
+            Some("back")
+        );
+    }
+
+    #[test]
+    fn labeled_dashed_text_box_keeps_interior_hit_testing() {
+        let mut text = shape("text-box", 10.0, 10.0, 120.0, 60.0);
+        text.fill = Color::TRANSPARENT;
+        text.stroke = Color::hex(0x333333);
+        text.stroke_width = px(1.0);
+        text.stroke_dashed = true;
+        text.label = Some(CanvasLabel {
+            content: "Hello".into(),
+            font_family: "Google Sans".into(),
+            font_size: px(16.0),
+            line_height: px(20.0),
+            color: Color::hex(0x111111),
+            padding_x: px(4.0),
+            padding_y: px(4.0),
+            weight: 500.0,
+            italic: false,
+            strikethrough: false,
+            align: CanvasTextAlign::Left,
+            spans: Vec::new(),
+        });
+        text.outline = Some(CanvasOutline {
+            closed: true,
+            points: vec![
+                CanvasOutlinePoint {
+                    anchor: point(px(10.0), px(10.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(130.0), px(10.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(130.0), px(70.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(10.0), px(70.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+        });
+        assert_eq!(
+            hit_test_shapes(70.0, 40.0, &[text]).as_deref(),
+            Some("text-box")
+        );
+    }
+
+    #[test]
+    fn hit_mask_clicks_through_transparent_svg_regions_and_preserves_thin_strokes() {
+        let back = shape("back", 0.0, 0.0, 200.0, 200.0);
+
+        // 100x100 L-shaped opaque mask: left 40px and bottom 40px solid, top-right 60x60 transparent.
+        let mut l_bgra = vec![0u8; 100 * 100 * 4];
+        for y in 0..100usize {
+            for x in 0..100usize {
+                if x < 40 || y >= 60 {
+                    let i = (y * 100 + x) * 4;
+                    l_bgra[i + 3] = 255;
+                }
+            }
+        }
+        let l_mask = CanvasHitMask::from_bgra_alpha(100, 100, &l_bgra, 256, 8).unwrap();
+        let mut svg_l = shape("svg-l", 0.0, 0.0, 100.0, 100.0);
+        svg_l.fill = Color::TRANSPARENT;
+        svg_l.hit_mask = Some(l_mask);
+
+        let stack = vec![back.clone(), svg_l];
+        assert_eq!(hit_test_shapes(20.0, 20.0, &stack).as_deref(), Some("svg-l"));
+        assert_eq!(hit_test_shapes(80.0, 80.0, &stack).as_deref(), Some("svg-l"));
+        assert_eq!(hit_test_shapes(70.0, 25.0, &stack).as_deref(), Some("back"));
+
+        // 1px vertical line in 512x512 downsampled to max_edge=128 (4:1) survives OR-pooling
+        // and hits within the 4px screen tolerance.
+        let mut thin_bgra = vec![0u8; 512 * 512 * 4];
+        for y in 0..512usize {
+            let i = (y * 512 + 255) * 4;
+            thin_bgra[i + 3] = 255;
+        }
+        let thin_mask = CanvasHitMask::from_bgra_alpha(512, 512, &thin_bgra, 128, 8).unwrap();
+        assert_eq!((thin_mask.width, thin_mask.height), (128, 128));
+        let mut thin_svg = shape("thin-svg", 0.0, 0.0, 128.0, 128.0);
+        thin_svg.fill = Color::TRANSPARENT;
+        thin_svg.hit_mask = Some(thin_mask);
+        let thin_stack = vec![back.clone(), thin_svg];
+        // Line sits around x = 63.75 in 128px space: within 4px hits, far away clicks through.
+        assert_eq!(
+            hit_test_shapes(65.0, 64.0, &thin_stack).as_deref(),
+            Some("thin-svg")
+        );
+        assert_eq!(
+            hit_test_shapes(20.0, 64.0, &thin_stack).as_deref(),
+            Some("back")
+        );
+
+        // Rotated 45deg mask: center solid square hits, transparent corner of AABB clicks through.
+        let mut rot_bgra = vec![0u8; 64 * 64 * 4];
+        for y in 20..44usize {
+            for x in 20..44usize {
+                let i = (y * 64 + x) * 4;
+                rot_bgra[i + 3] = 255;
+            }
+        }
+        let rot_mask = CanvasHitMask::from_bgra_alpha(64, 64, &rot_bgra, 256, 8).unwrap();
+        let mut rot_svg = shape("rot-svg", 20.0, 20.0, 80.0, 80.0);
+        rot_svg.rotation_degrees = 45.0;
+        rot_svg.fill = Color::TRANSPARENT;
+        rot_svg.hit_mask = Some(rot_mask);
+        let rot_stack = vec![back, rot_svg];
+        assert_eq!(
+            hit_test_shapes(60.0, 60.0, &rot_stack).as_deref(),
+            Some("rot-svg")
+        );
+        // Rotated AABB extends out near (60 - 56, 60 - 56) = (4, 4) with transparent corners.
+        assert_eq!(hit_test_shapes(10.0, 10.0, &rot_stack).as_deref(), Some("back"));
     }
 }

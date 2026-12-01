@@ -17,7 +17,7 @@ use gpui::{
 use gpui_duckx::{
     AsciiArtboardLayout, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
     CanvasComicPanelImage, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasGrid,
-    CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline, CanvasOutlinePoint,
+    CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline, CanvasOutlinePoint,
     CanvasScheduledBar, CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
     CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStroke, CanvasTextAlign,
     CanvasTextSpan, CanvasTodoList, CanvasTodoTask, Color, CopyFilesLayout, MONO_FONT_FAMILY,
@@ -149,7 +149,14 @@ pub fn project_with_documents(
     placeholder_fills: (Color, Color),
     docs: DocumentViewState<'_>,
     mut image_frame: impl FnMut(AssetId, f32) -> Option<Arc<RenderImage>>,
-    mut svg_frame: impl FnMut(AssetId, f32, f32, f32, bool, Rgba) -> Option<Arc<RenderImage>>,
+    mut svg_frame: impl FnMut(
+        AssetId,
+        f32,
+        f32,
+        f32,
+        bool,
+        Rgba,
+    ) -> Option<(Arc<RenderImage>, Option<CanvasHitMask>)>,
     mut image_loading: impl FnMut(AssetId) -> Option<Option<f32>>,
     mut comic_panel: impl FnMut(ObjectId, u32) -> Option<crate::images::BakedPanelImage>,
     mut path_cache: Option<&mut duckx_render::PathGeometryCache>,
@@ -174,6 +181,7 @@ pub fn project_with_documents(
         let Some(payload) = session.document().object_payload(id) else {
             continue;
         };
+        let mut hit_mask: Option<CanvasHitMask> = None;
         let (
             fill,
             radius,
@@ -243,14 +251,16 @@ pub fn project_with_documents(
                 let zoom = viewport.zoom();
                 let screen_w = (svg.width * object.transform().scale.x).abs() * zoom;
                 let screen_h = (svg.height * object.transform().scale.y).abs() * zoom;
-                let tex = svg_frame(
+                let (tex, mask) = svg_frame(
                     svg.asset,
                     screen_w,
                     screen_h,
                     object.transform().rotation.to_degrees(),
                     svg.preserve_colors,
                     svg.color,
-                );
+                )
+                .map_or((None, None), |(tex, mask)| (Some(tex), mask));
+                hit_mask = mask;
                 let (placeholder_fill, placeholder_stroke, placeholder_stroke_w) = if tex.is_none()
                 {
                     (image_fill, docs.image_loading_border, 1.0)
@@ -875,6 +885,7 @@ pub fn project_with_documents(
             outline,
             strokes,
             line,
+            hit_mask,
             document,
             todo,
             scheduled_tasks,
@@ -3056,5 +3067,119 @@ mod tests {
         );
         assert_eq!(shapes2.len(), 1);
         assert_eq!(cache.build_count(), 1);
+    }
+
+    #[test]
+    fn projected_concave_path_and_svg_click_through_empty_areas() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(back_id) = session.exec(AddObject {
+            name: "back".into(),
+            object: NewObject::Path(VectorPath::rectangle(200.0, 200.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add back");
+        };
+
+        // Concave C-polygon in front of back_id
+        let concave = VectorPath::try_new(
+            vec![
+                duckx_core::PathPoint::corner(Vec2::new(10.0, 10.0)),
+                duckx_core::PathPoint::corner(Vec2::new(190.0, 10.0)),
+                duckx_core::PathPoint::corner(Vec2::new(80.0, 100.0)),
+                duckx_core::PathPoint::corner(Vec2::new(190.0, 190.0)),
+                duckx_core::PathPoint::corner(Vec2::new(10.0, 190.0)),
+            ],
+            true,
+        )
+        .unwrap();
+        let OpResult::Done(concave_id) = session.exec(AddObject {
+            name: "concave".into(),
+            object: NewObject::Path(concave),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add concave");
+        };
+
+        // SVG covering [250..350, 0..100] with solid left half [0..50] and transparent right half.
+        let OpResult::Done(svg_back_id) = session.exec(AddObject {
+            name: "svg-back".into(),
+            object: NewObject::Path(VectorPath::rectangle(120.0, 120.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(240.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add svg back");
+        };
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="0" y="0" width="40" height="100" fill="#ff0000"/></svg>"##;
+        let OpResult::Done(svg_id) = session.exec(AddObject {
+            name: "half-svg".into(),
+            object: NewObject::Svg {
+                width: 100.0,
+                height: 100.0,
+                bytes: svg_bytes.to_vec(),
+                color: Rgba::BLACK,
+                preserve_colors: true,
+            },
+            transform: Transform2D {
+                translation: Vec2::new(250.0, 10.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add svg");
+        };
+
+        let dummy_tex = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])),
+        )]));
+        let (shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |asset, w, h, rot, preserve, color| {
+                let bytes = session.document().asset_bytes(asset)?;
+                let tree = duckx_render::parse_svg_tree(&bytes).ok()?;
+                let tint = (!preserve).then(|| crate::custom_svg::rgba_to_u8(color));
+                let (rw, rh, bgra) =
+                    duckx_render::rasterize_svg_bgra(&tree, w, h, rot, tint, 256)?;
+                let mask = CanvasHitMask::from_bgra_alpha(rw, rh, &bgra, 256, 8);
+                Some((Arc::clone(&dummy_tex), mask))
+            },
+            |_| None,
+            |_, _| None,
+            None,
+        );
+
+        let viewport = session.context().viewport();
+        let to_screen = |x: f32, y: f32| viewport.world_to_screen(Vec2::new(x, y));
+
+        let p_solid_poly = to_screen(40.0, 100.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(p_solid_poly.x, p_solid_poly.y, &shapes).as_deref(),
+            Some(object_key(concave_id.index(), concave_id.generation()).as_str())
+        );
+
+        let p_cutout_poly = to_screen(150.0, 100.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(p_cutout_poly.x, p_cutout_poly.y, &shapes).as_deref(),
+            Some(object_key(back_id.index(), back_id.generation()).as_str())
+        );
+
+        let p_solid_svg = to_screen(270.0, 60.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(p_solid_svg.x, p_solid_svg.y, &shapes).as_deref(),
+            Some(object_key(svg_id.index(), svg_id.generation()).as_str())
+        );
+
+        let p_empty_svg = to_screen(330.0, 60.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(p_empty_svg.x, p_empty_svg.y, &shapes).as_deref(),
+            Some(object_key(svg_back_id.index(), svg_back_id.generation()).as_str())
+        );
     }
 }

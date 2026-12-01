@@ -16,6 +16,7 @@ use duckx_render::{
     MAX_SVG_BYTES, SvgTree, parse_svg_tree, rasterize_svg_bgra, rasterize_svg_thumbnail_bgra,
 };
 use gpui::{RenderImage, Window};
+use gpui_duckx::CanvasHitMask;
 use serde::{Deserialize, Serialize};
 
 use crate::images::upload_bgra;
@@ -33,6 +34,8 @@ const THUMB_LRU_CAP: usize = 512;
 const CANVAS_TEXTURE_LRU_CAP: usize = 128;
 const CANVAS_MAX_UNROTATED_EDGE: u32 = 2048;
 const CANVAS_MAX_ROTATED_EDGE: u32 = 1024;
+const CANVAS_HIT_MASK_MAX_EDGE: u32 = 256;
+const CANVAS_HIT_MASK_ALPHA_THRESHOLD: u8 = 8;
 
 pub fn custom_svg_dir() -> PathBuf {
     config_dir().join("svg")
@@ -648,10 +651,16 @@ struct SvgTextureKey {
     tint: Option<[u8; 4]>,
 }
 
+#[derive(Clone)]
+pub struct SvgCanvasFrame {
+    pub texture: Arc<RenderImage>,
+    pub hit_mask: Option<CanvasHitMask>,
+}
+
 #[derive(Default)]
 pub struct SvgCanvasCache {
     trees: HashMap<AssetId, Option<Arc<SvgTree>>>,
-    textures: HashMap<SvgTextureKey, Arc<RenderImage>>,
+    textures: HashMap<SvgTextureKey, SvgCanvasFrame>,
     lru: VecDeque<SvgTextureKey>,
     pending_drops: Vec<Arc<RenderImage>>,
 }
@@ -677,8 +686,8 @@ impl SvgCanvasCache {
             .filter(|k| !live.contains(&k.asset))
             .collect();
         for key in stale {
-            if let Some(tex) = self.textures.remove(&key) {
-                let _ = window.drop_image(tex);
+            if let Some(frame) = self.textures.remove(&key) {
+                let _ = window.drop_image(frame.texture);
             }
             self.lru.retain(|k| *k != key);
         }
@@ -694,7 +703,7 @@ impl SvgCanvasCache {
         rotation_degrees: f32,
         preserve_colors: bool,
         color: Rgba,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<SvgCanvasFrame> {
         if !screen_w.is_finite() || !screen_h.is_finite() || screen_w <= 0.0 || screen_h <= 0.0 {
             return None;
         }
@@ -716,10 +725,10 @@ impl SvgCanvasCache {
             rot_deg,
             tint,
         };
-        if let Some(tex) = self.textures.get(&key) {
-            let tex = Arc::clone(tex);
+        if let Some(frame) = self.textures.get(&key) {
+            let frame = frame.clone();
             touch_lru(&mut self.lru, key);
-            return Some(tex);
+            return Some(frame);
         }
 
         let tree = self.get_or_parse_tree(document, asset)?;
@@ -735,17 +744,25 @@ impl SvgCanvasCache {
             tint,
             max_edge,
         )?;
-        let tex = upload_bgra(w, h, bgra)?;
-        self.textures.insert(key, Arc::clone(&tex));
+        let hit_mask = CanvasHitMask::from_bgra_alpha(
+            w,
+            h,
+            &bgra,
+            CANVAS_HIT_MASK_MAX_EDGE,
+            CANVAS_HIT_MASK_ALPHA_THRESHOLD,
+        );
+        let texture = upload_bgra(w, h, bgra)?;
+        let frame = SvgCanvasFrame { texture, hit_mask };
+        self.textures.insert(key, frame.clone());
         touch_lru(&mut self.lru, key);
         while self.lru.len() > CANVAS_TEXTURE_LRU_CAP {
             if let Some(old_key) = self.lru.pop_front()
-                && let Some(old_tex) = self.textures.remove(&old_key)
+                && let Some(old_frame) = self.textures.remove(&old_key)
             {
-                self.pending_drops.push(old_tex);
+                self.pending_drops.push(old_frame.texture);
             }
         }
-        Some(tex)
+        Some(frame)
     }
 
     fn get_or_parse_tree(&mut self, document: &Document, asset: AssetId) -> Option<Arc<SvgTree>> {

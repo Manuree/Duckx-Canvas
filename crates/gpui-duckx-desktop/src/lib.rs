@@ -27,9 +27,9 @@ pub mod update_modal;
 pub mod workspace;
 
 pub use canvas::{
-    CanvasGrid, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline, CanvasOutlinePoint,
-    CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasTextAlign, CanvasTextSpan,
-    PointerButton, hit_test_shapes,
+    CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline,
+    CanvasOutlinePoint, CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasTextAlign,
+    CanvasTextSpan, PointerButton, hit_test_shapes,
 };
 pub use canvas_ascii::{AsciiArtboardLayout, AsciiHitZone, CanvasAsciiArtboard};
 pub use canvas_comic::{CanvasComicGrid, CanvasComicPanel, CanvasComicPanelImage};

@@ -674,6 +674,7 @@ pub(super) fn placed_outline_shape(
         outline: Some(outline),
         strokes: Vec::new(),
         line: None,
+        hit_mask: None,
         document: None,
         todo: None,
         scheduled_tasks: None,
