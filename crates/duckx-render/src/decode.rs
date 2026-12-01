@@ -337,6 +337,33 @@ impl DecodeCache {
         }
         cancelled
     }
+
+    /// Removes a cached or pending entry for `id` (cancelling if queued/decoding).
+    pub fn remove(&mut self, id: AssetId) -> bool {
+        if self.cancel(id) {
+            return true;
+        }
+        self.slots.remove(&id).is_some()
+    }
+
+    /// Cancels all pending jobs and drops all cached decoded buffers.
+    pub fn clear(&mut self) {
+        let _ = self.cancel_all_pending();
+        self.slots.clear();
+    }
+
+    /// Drops cached entries (and cancels pending jobs) whose [`AssetId`] is not in `live`.
+    pub fn retain_live(&mut self, live: &HashSet<AssetId>) {
+        let stale: Vec<AssetId> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in stale {
+            let _ = self.remove(id);
+        }
+    }
 }
 
 impl Drop for DecodeCache {
@@ -453,6 +480,14 @@ mod tests {
         assert_eq!(bgra, vec![7, 8, 9, 255]);
         assert!(cache.take_bgra(id).is_none());
         assert_eq!(cache.job_count(), 1);
+
+        let keep: HashSet<AssetId> = [id].into_iter().collect();
+        cache.retain_live(&keep);
+        assert_eq!(cache.counts().ready, 1);
+        cache.retain_live(&HashSet::new());
+        assert_eq!(cache.counts().ready, 0);
+        assert!(cache.state(id).is_none());
+        assert!(cache.get(id).is_none());
     }
 
     #[test]

@@ -491,12 +491,14 @@ impl Editor {
         self.arm_file_op_overlay_delay(seq, window, cx);
 
         let (task_id, _) = self.tasks.start_with_icon(
-            TaskKind::DocumentIo,
-            "device-floppy",
-            format!("Saving {}", file_display_name(&path)),
-            None,
-            None,
-            false,
+            crate::tasks::TaskStart {
+                kind: TaskKind::DocumentIo,
+                icon: "device-floppy",
+                title: format!("Saving {}", file_display_name(&path)),
+                detail: None,
+                progress: None,
+                cancellable: false,
+            },
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         self.request_task_pump(cx);
@@ -569,12 +571,14 @@ impl Editor {
         self.arm_file_op_overlay_delay(seq, window, cx);
 
         let (task_id, _) = self.tasks.start_with_icon(
-            TaskKind::DocumentIo,
-            "folder-open",
-            format!("Opening {}", file_display_name(&path)),
-            None,
-            None,
-            false,
+            crate::tasks::TaskStart {
+                kind: TaskKind::DocumentIo,
+                icon: "folder-open",
+                title: format!("Opening {}", file_display_name(&path)),
+                detail: None,
+                progress: None,
+                cancellable: false,
+            },
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         self.request_task_pump(cx);

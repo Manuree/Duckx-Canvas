@@ -1,8 +1,11 @@
-//! `.duckx` package version 1 (ROADMAP 2.8).
+//! `.duckx` package serializer and unified loader (v2 default write format, legacy v4 read-only import, and v1 read compatibility).
 //!
-//! A zip archive holds `duckx.json` plus one blob per content hash at
-//! `assets/<sha256>`. Unknown JSON fields and unknown zip entries are rejected
-//! so a newer package is not opened with data stripped out.
+//! Current v2 packages are zip archives written by `duckx_core::io_v2`
+//! (`manifest.json`, `canvas.json`, `objects.json`, `graph/nodes.json`,
+//! `graph/wires.json`, and content-addressed `assets/<sha256>.<ext>`).
+//! Legacy v1 zip archives (`duckx.json` + `assets/<sha256>`) remain readable via
+//! `load_duckx_package`. Unknown JSON fields and unknown zip entries are
+//! rejected strictly so a newer package is never opened with data stripped out.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -2154,8 +2157,10 @@ mod tests {
     #[test]
     fn locked_node_frame_and_content_scale_round_trip() {
         let mut doc = Document::new();
-        let mut settings = OutputSettings::default();
-        settings.preview = PreviewResolution::Percent(100);
+        let settings = OutputSettings {
+            preview: PreviewResolution::Percent(100),
+            ..Default::default()
+        };
         let mut locked = NodePayload::from_params(NodeParams::ImageOutput(settings), false);
         locked.set_frame_size(320.0, 280.0);
         locked.scale_metrics(1.5);

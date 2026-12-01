@@ -687,6 +687,12 @@ impl Document {
         ids.into_iter().map(|(_, id)| id).collect()
     }
 
+    pub(crate) fn set_name(&mut self, id: ObjectId, name: String) -> bool {
+        self.objects
+            .get_mut(id)
+            .is_some_and(|object| object.set_name(name))
+    }
+
     pub fn set_parent(
         &mut self,
         id: ObjectId,

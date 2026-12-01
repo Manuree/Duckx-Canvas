@@ -72,6 +72,9 @@ struct LaidLine {
     byte_start: usize,
 }
 
+type TextChangeCallback = Rc<dyn Fn(Range<usize>, &str, &mut Window, &mut App)>;
+type TextSessionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 pub struct TextSession {
     pub focus_handle: FocusHandle,
     content: gpui::SharedString,
@@ -79,9 +82,9 @@ pub struct TextSession {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
-    on_change: Rc<dyn Fn(Range<usize>, &str, &mut Window, &mut App)>,
-    on_finish: Rc<dyn Fn(&mut Window, &mut App)>,
-    on_cancel: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_change: TextChangeCallback,
+    on_finish: TextSessionCallback,
+    on_cancel: Option<TextSessionCallback>,
     pub frame: Bounds<Pixels>,
     pub appearance: TextPaint,
     pub single_line: bool,

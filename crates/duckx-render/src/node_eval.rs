@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -212,10 +212,7 @@ fn prepare_image_input(
             Ok((asset, SourceImageInput::File(path)))
         }
         ImageInputSource::Canvas { index, generation } => {
-            let Some((id, _)) = doc
-                .iter_objects()
-                .find(|(id, _)| id.index() == index && id.generation() == generation)
-            else {
+            let Some(id) = duckx_core::ObjectId::from_parts(index, generation) else {
                 return Err("Canvas image reference was not found".to_string());
             };
             let Some(Payload::Image(img)) = doc.object_payload(id) else {
@@ -535,40 +532,34 @@ impl NodeEvalEngine {
     /// Drains all pending worker events. Safe to call every UI frame.
     pub fn poll(&mut self) -> Vec<NodeEvalEvent> {
         let mut out = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(ev) => {
-                    match &ev {
-                        NodeEvalEvent::Finished {
-                            sink_id,
-                            job_id,
-                            lane,
-                            ..
-                        }
-                        | NodeEvalEvent::Cancelled {
-                            sink_id,
-                            job_id,
-                            lane,
-                        }
-                        | NodeEvalEvent::Failed {
-                            sink_id,
-                            job_id,
-                            lane,
-                            ..
-                        } => {
-                            if let Some((active_id, _)) =
-                                self.active_cancels.get(&(*sink_id, *lane))
-                                && *active_id == *job_id
-                            {
-                                self.active_cancels.remove(&(*sink_id, *lane));
-                            }
-                        }
-                        NodeEvalEvent::Progress { .. } => {}
-                    }
-                    out.push(ev);
+        while let Ok(ev) = self.rx.try_recv() {
+            match &ev {
+                NodeEvalEvent::Finished {
+                    sink_id,
+                    job_id,
+                    lane,
+                    ..
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                | NodeEvalEvent::Cancelled {
+                    sink_id,
+                    job_id,
+                    lane,
+                }
+                | NodeEvalEvent::Failed {
+                    sink_id,
+                    job_id,
+                    lane,
+                    ..
+                } => {
+                    if let Some((active_id, _)) = self.active_cancels.get(&(*sink_id, *lane))
+                        && *active_id == *job_id
+                    {
+                        self.active_cancels.remove(&(*sink_id, *lane));
+                    }
+                }
+                NodeEvalEvent::Progress { .. } => {}
             }
+            out.push(ev);
         }
         out
     }

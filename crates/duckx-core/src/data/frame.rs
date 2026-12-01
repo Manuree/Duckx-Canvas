@@ -73,6 +73,9 @@ impl Frame {
     }
 
     pub fn scale_metrics(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         self.corner_radius = (self.corner_radius * factor).clamp(0.0, MAX_CORNER_RADIUS);
         self.stroke_width = (self.stroke_width * factor).clamp(0.0, MAX_STROKE_WIDTH);
         if self.border_dashed {

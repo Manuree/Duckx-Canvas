@@ -7,7 +7,7 @@
 //! searchable. Add a [`PlaceAction`] variant when placement is neither a tool
 //! id nor a node kind.
 
-use duckx_core::{EditorMode, NodeCategory, NodeKind, ToolKind};
+use duckx_core::{EditorMode, NodeCategory, NodeKind};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
     Pixels, Point, SharedString, Size, Styled, Window, div, point, px,
@@ -283,15 +283,16 @@ impl Editor {
             && !self.chrome.settings_open
             && !self.chrome.new_doc_modal_open
             && !self.chrome.open_doc_modal_open
+            && !self.frame_sync.has_pending_append()
             && self.doc_io.file_op.is_none()
             && self.nodes.output_place.is_none()
             && self.nodes.flow.is_idle()
             && self.nodes.place_picker.is_none()
-            && !self
+            && self
                 .copy_files
                 .modal
                 .as_ref()
-                .is_some_and(|modal| !modal.headless)
+                .is_none_or(|modal| modal.headless)
     }
 
     fn toggle_place_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,9 +410,7 @@ fn place_search_origin(
     density: Density,
     stage_size: Size<Pixels>,
 ) -> Point<Pixels> {
-    let tool = editor.session.context().tool();
-    let docked_bar =
-        tool == ToolKind::Node || (tool == ToolKind::Draw && editor.selected_draw_id().is_none());
+    let docked_bar = editor.has_docked_object_bar();
     let assets_open = editor.chrome.assets_open;
     let insets = canvas_safe_insets(theme, density, docked_bar, assets_open, !assets_open, true);
     let safe_w =
@@ -430,6 +429,8 @@ fn place_search_origin(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
+    use duckx_core::ToolKind;
 
     use super::*;
 

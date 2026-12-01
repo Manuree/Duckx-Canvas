@@ -545,13 +545,13 @@ fn convolve_separable(
             for (k, &weight) in kernel.iter().enumerate() {
                 let sx = (x as i32 + k as i32 - r).clamp(0, w as i32 - 1) as usize;
                 let i = (y * w + sx) * 4;
-                for c in 0..4 {
-                    acc[c] += src.rgba[i + c] as f32 * weight;
+                for (c, slot) in acc.iter_mut().enumerate() {
+                    *slot += src.rgba[i + c] as f32 * weight;
                 }
             }
             let o = (y * w + x) * 4;
-            for c in 0..4 {
-                tmp[o + c] = acc[c].round().clamp(0.0, 255.0) as u8;
+            for (c, &val) in acc.iter().enumerate() {
+                tmp[o + c] = val.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -565,13 +565,13 @@ fn convolve_separable(
             for (k, &weight) in kernel.iter().enumerate() {
                 let sy = (y as i32 + k as i32 - r).clamp(0, h as i32 - 1) as usize;
                 let i = (sy * w + x) * 4;
-                for c in 0..4 {
-                    acc[c] += tmp[i + c] as f32 * weight;
+                for (c, slot) in acc.iter_mut().enumerate() {
+                    *slot += tmp[i + c] as f32 * weight;
                 }
             }
             let o = (y * w + x) * 4;
-            for c in 0..4 {
-                dst[o + c] = acc[c].round().clamp(0.0, 255.0) as u8;
+            for (c, &val) in acc.iter().enumerate() {
+                dst[o + c] = val.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -1228,7 +1228,7 @@ fn transform_canvas_size(
         (src_w as f32, src_h as f32),
     ];
     for (cx, cy) in corners {
-        let (mx, my) = map_forward(cx, cy, src_w, src_h, x, y, rotation, scale);
+        let (mx, my) = map_forward((cx, cy), (src_w, src_h), (x, y), rotation, scale);
         if mx.is_finite() {
             max_x = max_x.max(mx);
         }
@@ -1254,15 +1254,15 @@ fn extent_dim(extent: f32) -> u32 {
 /// Scale, then clockwise rotation, then translation. Pivot is the image center.
 /// Clockwise is in image space (Y grows downward), matching the on-screen turn.
 fn map_forward(
-    px: f32,
-    py: f32,
-    src_w: u32,
-    src_h: u32,
-    x: f32,
-    y: f32,
+    pt: (f32, f32),
+    src_size: (u32, u32),
+    offset: (f32, f32),
     rotation: f32,
     scale: f32,
 ) -> (f32, f32) {
+    let (px, py) = pt;
+    let (src_w, src_h) = src_size;
+    let (x, y) = offset;
     let cx = src_w as f32 * 0.5;
     let cy = src_h as f32 * 0.5;
     let dx = (px - cx) * scale;

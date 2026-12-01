@@ -87,6 +87,39 @@ pub fn render_toggle_button(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<A
                 .density(density),
         );
 
+    let mut matrix = Row::new().fill().gap_large().theme(theme.clone());
+    for st in INPUT_STATES {
+        matrix = matrix.child(
+            div().flex_1().child(
+                Frame::medium()
+                    .surface(SurfaceKind::Field)
+                    .bordered(true)
+                    .fill_width()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        Text::new(st.label())
+                            .xs()
+                            .semibold()
+                            .muted()
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        ToggleButton::new(
+                            SharedString::from(format!("mat-tb-{}", st.label())),
+                            "Pin",
+                            false,
+                        )
+                        .icon("pin")
+                        .force_state(Some(st))
+                        .theme(theme.clone())
+                        .density(density),
+                    ),
+            ),
+        );
+    }
+
     vec![
         component_header_card(StoryId::ToggleButton, app, cx),
         section_card_controls(
@@ -102,6 +135,13 @@ pub fn render_toggle_button(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<A
             theme,
             density,
             variants,
+        ),
+        section_card(
+            "State Matrix",
+            "Idle · Hover · Active · Disabled · Driven",
+            theme,
+            density,
+            matrix,
         ),
     ]
 }
@@ -201,6 +241,38 @@ pub fn render_segmented_control(app: &StoryApp, cx: &mut Context<StoryApp>) -> V
                 ),
         );
 
+    let mut matrix = Row::new().fill().gap_large().theme(theme.clone());
+    for st in INPUT_STATES {
+        matrix = matrix.child(
+            div().flex_1().child(
+                Frame::medium()
+                    .surface(SurfaceKind::Field)
+                    .bordered(true)
+                    .fill_width()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        Text::new(st.label())
+                            .xs()
+                            .semibold()
+                            .muted()
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        SegmentedControl::new(
+                            SharedString::from(format!("mat-seg-{}", st.label())),
+                            vec![SegmentedOption::new("A"), SegmentedOption::new("B")],
+                            0,
+                        )
+                        .force_state(Some(st))
+                        .theme(theme.clone())
+                        .density(density),
+                    ),
+            ),
+        );
+    }
+
     vec![
         component_header_card(StoryId::SegmentedControl, app, cx),
         section_card(
@@ -216,6 +288,13 @@ pub fn render_segmented_control(app: &StoryApp, cx: &mut Context<StoryApp>) -> V
             theme,
             density,
             vertical,
+        ),
+        section_card(
+            "State Matrix",
+            "Idle · Hover · Active · Disabled · Driven",
+            theme,
+            density,
+            matrix,
         ),
     ]
 }
@@ -2203,6 +2282,38 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
         )
         .child(hex_triggers);
 
+    let mut matrix = Row::new().fill().gap_large().theme(theme.clone());
+    for st in INPUT_STATES {
+        matrix = matrix.child(
+            div().flex_1().child(
+                Frame::medium()
+                    .surface(SurfaceKind::Field)
+                    .bordered(true)
+                    .fill_width()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        Text::new(st.label())
+                            .xs()
+                            .semibold()
+                            .muted()
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        ColorPicker::new(
+                            SharedString::from(format!("mat-cp-{}", st.label())),
+                            app.state.ctrl_color,
+                        )
+                        .show_hex(true)
+                        .force_state(Some(st))
+                        .theme(theme.clone())
+                        .density(density),
+                    ),
+            ),
+        );
+    }
+
     vec![
         component_header_card(StoryId::ColorPicker, app, cx),
         section_card(
@@ -2218,6 +2329,13 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
             theme,
             density,
             trigger_variants,
+        ),
+        section_card(
+            "State Matrix",
+            "Idle · Hover · Active · Disabled · Driven",
+            theme,
+            density,
+            matrix,
         ),
     ]
 }

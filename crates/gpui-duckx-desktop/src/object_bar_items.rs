@@ -1419,7 +1419,7 @@ pub struct ObjectBarPopover {
     auto_flip: bool,
     snap_to_window: bool,
     priority: usize,
-    frame: Option<Frame>,
+    frame: Option<Box<Frame>>,
     frame_tier: Option<FrameTier>,
     surface: Option<SurfaceKind>,
     elevation: Option<Elevation>,
@@ -1598,7 +1598,7 @@ impl ObjectBarPopover {
     }
 
     pub fn frame(mut self, frame: Frame) -> Self {
-        self.frame = Some(frame);
+        self.frame = Some(Box::new(frame));
         self
     }
 
@@ -1774,7 +1774,7 @@ impl ObjectBarPopover {
             .density(density);
 
         if let Some(frame) = self.frame {
-            popover = popover.frame(frame);
+            popover = popover.frame(*frame);
         }
         if let Some(tier) = self.frame_tier {
             popover = popover.frame_tier(tier);

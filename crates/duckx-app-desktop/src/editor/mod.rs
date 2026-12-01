@@ -45,8 +45,9 @@ use duckx_core::{
     CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
     DrawStroke, DuplicateObjects, EditorMode, Frame as CanvasFrame, HandleKeys, Line, LineEndpoint,
     Markdown, MarkdownFormat, ModalKind, NewObject, ObjectId, OneShot, OpReject, OpResult,
-    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReorderSelection,
-    ReplaceImageBytes, ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark,
+    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, RenameObject,
+    ReorderSelection, ReplaceImageBytes, ResizeHandle, Rgba, ScheduledTasks, Session,
+    SetAsciiArtboard, SetBookmark,
     SetCodeBlock, SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetParents, SetPath,
     SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard, StylePresetPayload,
     StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D, Vec2, VectorPath,
@@ -338,6 +339,7 @@ pub(crate) enum EditTarget {
     ScheduledBarName(ObjectId, u64, u64),
     AsciiTitle(ObjectId),
     CopyFilesLabel(ObjectId),
+    FrameName(ObjectId),
 }
 
 impl EditTarget {
@@ -356,7 +358,8 @@ impl EditTarget {
             | Self::ScheduledTaskName(id, _)
             | Self::ScheduledBarName(id, _, _)
             | Self::AsciiTitle(id)
-            | Self::CopyFilesLabel(id) => id,
+            | Self::CopyFilesLabel(id)
+            | Self::FrameName(id) => id,
         }
     }
 
@@ -374,7 +377,8 @@ impl EditTarget {
             | Self::ScheduledTaskName(_, _)
             | Self::ScheduledBarName(_, _, _)
             | Self::AsciiTitle(_)
-            | Self::CopyFilesLabel(_) => None,
+            | Self::CopyFilesLabel(_)
+            | Self::FrameName(_) => None,
         }
     }
 
@@ -392,7 +396,8 @@ impl EditTarget {
             | Self::ScheduledTaskName(_, _)
             | Self::ScheduledBarName(_, _, _)
             | Self::AsciiTitle(_)
-            | Self::CopyFilesLabel(_) => None,
+            | Self::CopyFilesLabel(_)
+            | Self::FrameName(_) => None,
         }
     }
 
@@ -812,7 +817,7 @@ pub(crate) struct AsciiEditState {
     /// Hovered cell `(object, (col, row))` while inside [`EditorMode::EditAscii`].
     hover_cell: Option<(ObjectId, (usize, usize))>,
     /// Cell-grid marquee/clipboard selection `(object, min, max)`.
-    pub(crate) selection: Option<(ObjectId, (usize, usize), (usize, usize))>,
+    pub(crate) selection: Option<crate::project::AsciiCellSelection>,
     /// Text-entry cursor `(object, col, row, anchor_col)` in [`AsciiEditTool::Text`].
     pub(crate) text_cursor: Option<(ObjectId, usize, usize, usize)>,
     /// Whether the floating Ascii Character Picker modal is open.
@@ -1051,6 +1056,7 @@ impl Editor {
     pub(crate) fn close_transient_popovers(&mut self) {
         self.picker = None;
         self.stroke_dash_open = None;
+        self.path_edit.round_open = false;
         self.styles.close_popovers();
         self.bento.close();
         self.frame_sync.close_popovers();
@@ -1066,6 +1072,7 @@ impl Editor {
         if self.session.active_modal().is_some() {
             let _ = self.session.modal_cancel();
         }
+        self.close_transient_popovers();
         self.drag = None;
         self.menu = None;
         self.polygon_pending = None;

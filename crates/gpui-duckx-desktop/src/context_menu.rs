@@ -362,8 +362,8 @@ impl ContextMenu {
                         .when_some(color_swatch, |r, swatch| {
                             r.child(
                                 div()
-                                    .w(px(14.0))
-                                    .h(px(14.0))
+                                    .w(px(sizes.icon_small))
+                                    .h(px(sizes.icon_small))
                                     .flex_shrink_0()
                                     .rounded(px(theme.frame.radius_min))
                                     .border_1()

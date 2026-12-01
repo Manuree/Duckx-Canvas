@@ -5,15 +5,14 @@
 //! Space toggles a full-window preview of the single selected image. Asset
 //! rows that share one image cycle through each placement.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use duckx_core::{AssetId, ObjectId, Payload, Session};
 use gpui::{
-    AnyElement, Context, ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, RenderImage, SharedString, Styled, StyledImage, Window, div, img, px,
+    AnyElement, Context, ImageSource, IntoElement, ObjectFit, ParentElement, RenderImage,
+    SharedString, Styled, StyledImage, Window, div, img, px,
 };
-use gpui_duckx::{AssetEntry, FrameTier, SnackbarKind, Theme, to_hsla};
+use gpui_duckx::{AssetEntry, FrameTier, ModalBackdrop, SnackbarKind, Theme};
 
 use super::Editor;
 
@@ -213,6 +212,7 @@ impl Editor {
             || self.chrome.settings_open
             || self.chrome.new_doc_modal_open
             || self.chrome.open_doc_modal_open
+            || self.frame_sync.has_pending_append()
             || self.doc_io.file_op.is_some()
             || self.session.active_modal().is_some()
             || self.place_search.is_open()
@@ -322,46 +322,25 @@ impl Editor {
         let asset = self.quick_look_asset()?;
         let image = self.images.frame(window, asset, 0.0);
         let inset = px(theme.frame.padding(FrameTier::Large) * QUICK_LOOK_INSET_STEPS);
-        let backdrop = theme.backdrop();
         let view = cx.entity();
-        let close = Rc::new(move |cx: &mut gpui::App| {
-            view.update(cx, |this, cx| {
-                this.quick_look = None;
-                cx.notify();
-            });
-        });
-        let mut layer = div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(to_hsla(backdrop))
-            .p(inset)
-            .on_mouse_down(MouseButton::Left, {
-                let close = Rc::clone(&close);
-                move |_, _, cx| {
-                    cx.stop_propagation();
-                    close(cx);
-                }
+        let mut layer = ModalBackdrop::new("quick-look-backdrop")
+            .on_dismiss(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.quick_look = None;
+                    cx.notify();
+                });
             })
-            .on_mouse_down(MouseButton::Right, {
-                let close = Rc::clone(&close);
-                move |_, _, cx| {
-                    cx.stop_propagation();
-                    close(cx);
-                }
-            })
-            .on_mouse_down(MouseButton::Middle, {
-                let close = close;
-                move |_, _, cx| {
-                    cx.stop_propagation();
-                    close(cx);
-                }
-            })
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .theme(theme.clone());
         if let Some(image) = image {
-            layer = layer.child(quick_look_image(image));
+            layer = layer.child(
+                div()
+                    .size_full()
+                    .p(inset)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(quick_look_image(image)),
+            );
         }
         Some(layer.into_any_element())
     }
@@ -449,11 +428,11 @@ mod tests {
 
         let mut state = None;
         assert_eq!(
-            advance_asset_focus(&mut state, key.clone(), object_ids.clone()),
+            advance_asset_focus(&mut state, key, object_ids.clone()),
             Some(ids[0])
         );
         assert_eq!(
-            advance_asset_focus(&mut state, key.clone(), object_ids.clone()),
+            advance_asset_focus(&mut state, key, object_ids.clone()),
             Some(ids[1])
         );
         assert_eq!(

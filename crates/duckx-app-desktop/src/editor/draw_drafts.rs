@@ -830,6 +830,7 @@ impl Editor {
             || self.chrome.settings_open
             || self.chrome.new_doc_modal_open
             || self.chrome.open_doc_modal_open
+            || self.frame_sync.has_pending_append()
         {
             return None;
         }
@@ -1001,25 +1002,35 @@ impl Editor {
         Some(
             div()
                 .absolute()
-                .left(px(corner.x + 8.0))
+                .left(px(corner.x + theme.frame.gap(FrameTier::Large)))
                 .top(px(corner.y))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    NumberInput::new("polygon-sides", sides as f32, 3.0..=64.0)
-                        .integer()
-                        .compact()
-                        .label("Sides")
-                        .width(px(120.0))
-                        .on_change(move |value, _, cx| {
-                            view.update(cx, |this, cx| {
-                                if let Some(pending) = this.polygon_pending.as_mut() {
-                                    pending.sides = value.round().clamp(3.0, 64.0) as u32;
-                                }
-                                cx.notify();
-                            });
-                        })
+                    Frame::medium()
+                        .surface(SurfaceKind::Floating)
+                        .bordered(true)
+                        .elevation(Elevation::Floating)
+                        .row()
+                        .align_center()
                         .theme(theme.clone())
-                        .density(density),
+                        .density(density)
+                        .child(
+                            NumberInput::new("polygon-sides", sides as f32, 3.0..=64.0)
+                                .integer()
+                                .compact()
+                                .label("Sides")
+                                .width(px(120.0))
+                                .on_change(move |value, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if let Some(pending) = this.polygon_pending.as_mut() {
+                                            pending.sides = value.round().clamp(3.0, 64.0) as u32;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
                 )
                 .into_any_element(),
         )

@@ -334,6 +334,9 @@ impl ScaleModal {
         let ratio_y = ratio(new_scale.y, baseline.scale.y);
         let style_scale = style_scale_factor(ratio_x, ratio_y);
         for entry in &self.baselines {
+            if !entry.payload.supports_resize() {
+                continue;
+            }
             let (target_scale, target_center) = if entry.id == reference {
                 (new_scale, new_center)
             } else {
@@ -3444,5 +3447,61 @@ mod tests {
         assert!(session.document().asset_bytes(asset).is_some());
         assert!(session.redo());
         assert!(session.document().asset_bytes(asset).is_some());
+    }
+
+    #[test]
+    fn scale_reference_skips_non_resizable_members_like_bookmark() {
+        use crate::data::VectorPath;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(rect_id) = session.exec(AddObject {
+            name: "rect".into(),
+            object: NewObject::Path(VectorPath::rectangle(100.0, 60.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rect");
+        };
+        let mut bm = crate::Bookmark::new(
+            "Pin",
+            crate::Bookmark::DEFAULT_FILL,
+            crate::Bookmark::DEFAULT_TEXT_COLOR,
+        );
+        bm.recompute_estimated_size();
+        let bm_transform_before = Transform2D {
+            translation: Vec2::new(200.0, 120.0),
+            ..Transform2D::IDENTITY
+        };
+        let OpResult::Done(bm_id) = session.exec(AddObject {
+            name: "bm".into(),
+            object: NewObject::Bookmark(bm),
+            transform: bm_transform_before,
+            parent: None,
+        }) else {
+            panic!("add bookmark");
+        };
+        let bm_size_before = session.document().object_payload(bm_id).unwrap().size();
+
+        session.select_set([rect_id, bm_id]);
+        assert!(
+            session
+                .invoke_scale(ResizeHandle::SouthEast, rect_id)
+                .is_done()
+        );
+        let target = session
+            .context()
+            .viewport()
+            .world_to_screen(Vec2::new(200.0, 120.0));
+        assert!(session.modal_update(target).is_done());
+        assert!(session.modal_confirm().is_done());
+
+        let bm_obj = session.document().object(bm_id).unwrap();
+        assert_eq!(bm_obj.transform(), bm_transform_before);
+        assert_eq!(
+            session.document().object_payload(bm_id).unwrap().size(),
+            bm_size_before
+        );
+        let rect_obj = session.document().object(rect_id).unwrap();
+        assert!((rect_obj.transform().scale.x - 2.0).abs() < 1e-3);
     }
 }

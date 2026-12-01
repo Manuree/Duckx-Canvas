@@ -41,6 +41,7 @@ impl Editor {
             && !self.chrome.settings_open
             && !self.chrome.new_doc_modal_open
             && !self.chrome.open_doc_modal_open
+            && !self.frame_sync.has_pending_append()
             && self.copy_files.modal.is_none()
             && !self.crop.is_open()
             && self.session.active_modal().is_none()

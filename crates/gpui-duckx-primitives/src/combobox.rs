@@ -245,50 +245,50 @@ fn selectable_values(items: &[DropdownItem]) -> Vec<SharedString> {
         .collect()
 }
 
-fn choose(
-    state: &gpui::Entity<ComboboxState>,
-    flags: &[bool],
-    values: &[SharedString],
+struct ComboboxChooseCtx<'a> {
+    flags: &'a [bool],
+    values: &'a [SharedString],
     expanded: bool,
     on_select: Option<ComboboxSelectCallback>,
     on_open: Option<ComboboxOpenCallback>,
+}
+
+fn choose(
+    state: &gpui::Entity<ComboboxState>,
+    ctx: &ComboboxChooseCtx<'_>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let idx = state
         .read(cx)
         .highlighted_idx
-        .filter(|&ix| flags.get(ix).copied() == Some(true))
-        .or_else(|| first_enabled_index(flags));
-    let Some(value) = idx.and_then(|ix| values.get(ix).cloned()) else {
+        .filter(|&ix| ctx.flags.get(ix).copied() == Some(true))
+        .or_else(|| first_enabled_index(ctx.flags));
+    let Some(value) = idx.and_then(|ix| ctx.values.get(ix).cloned()) else {
         return;
     };
-    if !expanded {
+    if !ctx.expanded {
         state.update(cx, |s, cx| {
             s.open = false;
             s.query.clear();
             s.highlighted_idx = None;
             cx.notify();
         });
-        if let Some(cb) = &on_open {
+        if let Some(cb) = &ctx.on_open {
             cb(false, window, cx);
         }
     }
-    if let Some(cb) = &on_select {
+    if let Some(cb) = &ctx.on_select {
         cb(value, window, cx);
     }
 }
 
 fn option_child_indices(items: &[DropdownItem]) -> Vec<usize> {
-    let mut indices = Vec::new();
-    let mut child = 0usize;
-    for item in items {
-        if matches!(item, DropdownItem::Option(_)) {
-            indices.push(child);
-        }
-        child += 1;
-    }
-    indices
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(child, item)| matches!(item, DropdownItem::Option(_)).then_some(child))
+        .collect()
 }
 
 fn navigate(
@@ -318,19 +318,29 @@ fn navigate(
     true
 }
 
-fn render_list(
-    combo: &Combobox,
-    filtered: &[DropdownItem],
-    flags: &[bool],
-    values: &[SharedString],
+struct ComboboxListCtx<'a> {
+    filtered: &'a [DropdownItem],
+    flags: &'a [bool],
+    values: &'a [SharedString],
     highlighted: Option<usize>,
     state: Option<gpui::Entity<ComboboxState>>,
     scroll: ScrollHandle,
-    chrome: &ListChrome,
+    chrome: &'a ListChrome,
+}
+
+fn render_list(
+    combo: &Combobox,
+    ctx: &ComboboxListCtx<'_>,
     theme: &Theme,
-    _density: Density,
     sizes: &ControlSizes,
 ) -> AnyElement {
+    let filtered = ctx.filtered;
+    let flags = ctx.flags;
+    let values = ctx.values;
+    let highlighted = ctx.highlighted;
+    let state = ctx.state.clone();
+    let scroll = ctx.scroll.clone();
+    let chrome = ctx.chrome;
     let mut list = div()
         .id(SharedString::from(format!("{}-list", combo.id)))
         .w_full()
@@ -484,11 +494,13 @@ fn render_list(
                                 });
                                 choose(
                                     st,
-                                    &choose_flags,
-                                    &choose_values,
-                                    expanded,
-                                    on_select.clone(),
-                                    on_open.clone(),
+                                    &ComboboxChooseCtx {
+                                        flags: &choose_flags,
+                                        values: &choose_values,
+                                        expanded,
+                                        on_select: on_select.clone(),
+                                        on_open: on_open.clone(),
+                                    },
                                     window,
                                     cx,
                                 );
@@ -637,11 +649,13 @@ impl RenderOnce for Combobox {
             field = field.on_submit(move |_, window, cx| {
                 choose(
                     &st_submit,
-                    &flags_submit,
-                    &values_submit,
-                    expanded,
-                    on_select.clone(),
-                    on_open.clone(),
+                    &ComboboxChooseCtx {
+                        flags: &flags_submit,
+                        values: &values_submit,
+                        expanded,
+                        on_select: on_select.clone(),
+                        on_open: on_open.clone(),
+                    },
                     window,
                     cx,
                 );
@@ -676,15 +690,16 @@ impl RenderOnce for Combobox {
         let list = (is_open && interactive).then(|| {
             render_list(
                 &self,
-                &filtered,
-                &flags,
-                &values,
-                highlighted,
-                state.clone(),
-                scroll,
-                &chrome,
+                &ComboboxListCtx {
+                    filtered: &filtered,
+                    flags: &flags,
+                    values: &values,
+                    highlighted,
+                    state: state.clone(),
+                    scroll,
+                    chrome: &chrome,
+                },
                 &theme,
-                density,
                 &sizes,
             )
         });
@@ -693,10 +708,10 @@ impl RenderOnce for Combobox {
         let flags_keys = flags.clone();
         let child_keys = child_indices.clone();
         let key_nav = move |ev: &KeyDownEvent, _: &mut Window, cx: &mut App| {
-            if let Some(st) = &st_keys {
-                if navigate(ev.keystroke.key.as_str(), &flags_keys, &child_keys, st, cx) {
-                    cx.stop_propagation();
-                }
+            if let Some(st) = &st_keys
+                && navigate(ev.keystroke.key.as_str(), &flags_keys, &child_keys, st, cx)
+            {
+                cx.stop_propagation();
             }
         };
 

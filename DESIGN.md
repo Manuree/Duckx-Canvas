@@ -56,8 +56,8 @@ All chrome (tool dock, object bar, panels, menus, modals) floats above the canva
 ### 3.3 Tier Mapping
 | Tier | Components |
 |------|------------|
-| Large | Tool dock, Popovers (Socket picker, Color picker, `Popover` when `.frame_tier(Large)`), Modals / Settings, Assets panel, Snackbar |
-| Medium | Object bar (floating shell), `Popover` (default, or `Large`/`Small` via `.frame`/`.frame_tier`), `Submenu` (default, or `Large`/`Small` via `.frame_tier`), `ContextMenu` (default, or `Large`/`Small` via `.frame_tier`), Tooltips (default), `ToolDock` buttons & brand mark (`.frame_tier(Medium)` radius), sections / groups inside a modal, cards, segmented-control track, field groups, list containers, tool groups in menus (may be transparent) |
+| Large | Tool dock, Popovers (Color picker, `Popover` when `.frame_tier(Large)`), Modals / Settings, Assets panel, Snackbar |
+| Medium | Object bar (floating shell), `Popover` (default, or `Large`/`Small` via `.frame`/`.frame_tier`), `Submenu` (default, or `Large`/`Small` via `.frame_tier`), `ContextMenu` (default, or `Large`/`Small` via `.frame_tier`), Socket picker, Tooltips (default), `ToolDock` buttons & brand mark (`.frame_tier(Medium)` radius), sections / groups inside a modal, cards, segmented-control track, field groups, list containers, tool groups in menus (may be transparent) |
 | Small | Object bar groups (transparent rows), `Popover` (optional compact), Buttons (all layouts), inputs, list rows, menu items, tabs, swatches, chips |
 | Min (`2`) | Transform handles, tab indicator, scrollbar thumb, progress fill, `SocketStack` |
 
@@ -132,82 +132,88 @@ Type scale tokens: `text.xs 11 · text.sm 11 · text.md 12 · text.base 13 · te
 
 ## 6. Color Tokens
 
-Theme files are JSON (`kind: "duckx-theme"`, `version: 2`), flattened to dotted paths (e.g. `button.hover_bg`).
-Color values are hex; opacity values are separate `*_opacity` numbers `0–1`.
+Theme files are designer-owned JSON in `assets/themes/*.json` (`kind: "duckx-theme"`, `version: 2`), flattened to dotted paths (e.g. `button.hover_bg`). Color values are hex; opacity values are separate `*_opacity` numbers `0–1`.
+
+**Single source of truth:** `assets/themes/*.json` holds all color, opacity, blur, and shadow values for every built-in preset. `DESIGN.md` documents only token paths/purpose and preset names — never hardcode or overwrite preset values from documentation or Rust fallback structs (`Theme::duckx_light()` / `Theme::duckx_dark()`).
 
 ### 6.1 Core
-| Token | Duckx Light | Duckx Dark |
-|-------|-------------|------------|
-| `accent` | `#f7995e` | `#f7995e` |
-| `border` | `#dcdce5` | `#2f2f43` |
-| `canvas.bg` | `#f2f2f7` | `#14141d` |
-| `canvas.grid` | `#d6d6df` | `#252536` |
-| `text.primary` | `#575964` | `#e4e5ec` |
-| `text.secondary` | `#888b97` | `#aeb4c6` |
-| `text.muted` | `#bcbec5` | `#898fa6` |
-| `text.active` | `#f7995e` | `#f7995e` |
-
-### 6.2 Surfaces
-| Token | Light | Dark |
-|-------|-------|------|
-| `panel.bg` / `opacity` / `blur` | `#ffffff` / `0.95` / `20` | `#1c1c29` / `0.9` / `14` |
-| `panel.border` / `border_opacity` | `#dcdce5` / `1.0` | `#2f2f43` / `1.0` |
-| `panel_shadow_opacity` | `0.1` | `0.35` |
-| `modal.bg` / `opacity` | `#ffffff` / `1.0` | `#1f1f2e` / `1.0` |
-| `modal.border` | `#dcdce5` | `#2f2f43` |
-| `toolbar.bg` | `#ffffff` | `#1c1c29` |
-| `floating.opacity` / `border` | `1.0` / `#dcdce5` | `1.0` / `#2f2f43` |
-| `field.bg` / `border` / `hover_bg` | `#efeff5` / `#d4d4df` / `#e4e4ee` | `#13131c` / `#2c2c40` / `#4a4d69` |
-| `snackbar.bg` | `#ffffff` | `#232334` |
-| `overlay.color` / `backdrop_opacity` | `#181a24` / `0.24` | `#05050a` / `0.5` |
-| `titlebar.button_hover_bg` | `#e4e4ee` | `#2f2f43` |
-
-### 6.3 Controls
-| Token | Light | Dark |
-|-------|-------|------|
-| `button.bg` / `bg_opacity` | `#ffffff` / `1.0` | `#262638` / `0.0` |
-| `button.hover_bg` / `hover_bg_opacity` | `#656874` / `0.05` | `#ffffff` / `0.08` |
-| `button.active_bg` / `active_bg_opacity` | `#ffebd8` / `1.0` | `#f7995e` / `0.12` |
-| `button.border_idle` / `border_hover` / `border_active` | `#f2f2f7` / `#d0d0dd` / `#f5c8a4` | `#28283b` / `#3e3e57` / `#5e3c2c` |
-| `button.idle_fg` / `active_fg` | `#656874` / `#50525c` | `#aeb4c6` / `#e4e5ec` |
-| `button.danger_fg` / `danger_border_idle` | `#c81e34` / `#e4a1ac` | `#f27885` / `#632c37` |
-| `button.danger_hover_bg` / `danger_border_hover` | `#d91a34` / `#d91a34` | `#d91f35` / `#d91f35` |
-| `button.danger_active_bg` | `#b8142a` | `#b8172b` |
-| `button.danger_hover_fg` / `danger_active_fg` | `#ffffff` / `#ffffff` | `#ffffff` / `#ffffff` |
-| `button.shadow_opacity` | `0.08` | `0.15` |
-| `slider.active_bg` / `thumb_bg` / `thumb_radius` | `#f7995e` / `#ffffff` / `999` | `#f7995e` / `#ffffff` / `999` |
-| `switch.active_bg` | `#f7995e` | `#f7995e` |
-| `scrollbar.track` / `thumb` / `thumb_hover` | `#efeff5` / `#858997` / `#656874` | `#13131c` / `#5f6480` / `#797f9c` |
-| `vector.x` / `y` / `z` / `w` | `#f38ba8` / `#a6e3a1` / `#89b4fa` / `#cba6f7` | `#f86b77` / `#5dd39e` / `#5ea3f8` / `#c77dff` |
-| `handle.handle_color` / `handle_border` | `#f7995e` / `#ffffff` | `#f7995e` / `#14141d` |
-| `handle.selection_width` | `1` | `1` |
-
-### 6.4 Node System (new) *(TBD)*
 | Token | Purpose |
 |-------|---------|
-| `node.wire` / `node.wire_opacity` | Connection line color |
+| `accent` | Primary brand/active highlight tint |
+| `border` | Default divider and hairline border color |
+| `canvas.bg` | Workspace background surface |
+| `canvas.grid` | Canvas lattice grid stroke color |
+| `text.primary` | Default body & heading foreground |
+| `text.secondary` | Secondary labels & subtitles |
+| `text.muted` | Placeholder, hint & disabled-tone foreground |
+| `text.active` | Active/selected label highlight |
+
+### 6.2 Surfaces
+| Token | Purpose |
+|-------|---------|
+| `panel.bg` / `opacity` / `blur` | Floating island / dock background color, alpha & backdrop blur |
+| `panel.border` / `border_opacity` | Panel/island border color & alpha |
+| `panel_shadow_opacity` | Alpha multiplier for dock/floating/modal elevation shadows |
+| `modal.bg` / `opacity` | Centered & floating modal surface color & alpha |
+| `modal.border` | Modal surface border color |
+| `toolbar.bg` | Toolbar background color |
+| `floating.opacity` / `border` | Floating popover/menu alpha & border |
+| `field.bg` / `border` / `hover_bg` | Input/well background, border & hover background |
+| `snackbar.bg` | Toast notification background |
+| `overlay.color` / `backdrop_opacity` | Modal scrim tint & opacity (`theme.backdrop()`) |
+| `titlebar.button_hover_bg` | Window control button hover tint |
+
+### 6.3 Controls
+| Token | Purpose |
+|-------|---------|
+| `button.bg` / `bg_opacity` | Idle button background & alpha |
+| `button.hover_bg` / `hover_bg_opacity` | Hover button background & alpha |
+| `button.active_bg` / `active_bg_opacity` | Selected/active button background & alpha |
+| `button.border_idle` / `border_hover` / `border_active` | Idle, hover & active button border colors |
+| `button.idle_fg` / `active_fg` | Idle & active button foreground colors |
+| `button.danger_fg` / `danger_border_idle` | Destructive idle text/icon & border colors |
+| `button.danger_hover_bg` / `danger_border_hover` | Destructive hover background & border |
+| `button.danger_active_bg` | Destructive pressed/active background |
+| `button.danger_hover_fg` / `danger_active_fg` | Destructive hover & active foreground colors |
+| `button.shadow_opacity` | Button drop shadow alpha (`> 0` enables shadow) |
+| `slider.active_bg` / `thumb_bg` / `thumb_radius` | Slider fill, thumb fill & thumb radius |
+| `switch.active_bg` | Active toggle track fill |
+| `scrollbar.track` / `thumb` / `thumb_hover` | Scrollbar track, thumb & hovered thumb colors |
+| `vector.x` / `y` / `z` / `w` | Vector axis indicator colors (`VectorInput`) |
+| `handle.handle_color` / `handle_border` | Selection/transform handle fill & outline |
+| `handle.selection_width` | Screen-space selection outline stroke width |
+
+### 6.4 Node System
+| Token | Purpose |
+|-------|---------|
+| `node.wire` / `node.wire_opacity` | Connection line color & alpha |
 | `node.wire_preview` | Wire while dragging |
-| `node.wire_width` | Default stroke width for `WirePreview` (`1.5px`) |
-| `node.socket_stack.bg` / `border` / `active_border` / `width` | Bounding-box `SocketStack` container background, border, active slot outline, and outer width (`11px`) |
-| `node.socket.<type>` | Per-`SocketType` color (Number, Text, Color, Image, Vec2, Bool, Path, Style; defaults use the 8 vivid colors from `ACCENT_PALETTE` §6.5) |
+| `node.wire_width` | Default stroke width for `WirePreview` |
+| `node.socket_stack.bg` / `border` / `active_border` / `width` | Bounding-box `SocketStack` container background, border, active slot outline, and outer width |
+| `node.socket.<type>` | Per-`SocketType` color (Number, Text, Color, Image, Vec2, Bool, Path, Style) |
 | `node.driven_fg` | Icon/label tint for a driven property |
 
 ### 6.5 Presets & Palette
-- Presets: **Duckx Light**, **Duckx Dark**, **Duckx Dark Deep**, **Catppuccin Mocha**.
-- User color palette (`duckx-palettes.json`): neutrals `#ffffff #40434c #6b6e78 #f2f2f7 #e5e5ea #d8d8dc`, Catppuccin pastels `#f5e0dc … #b4befe`, vivid set `#ff7f6e #ff9f43 #ffbf69 #b8de6f #5dd39e #56cfe1 #5a67d8 #c77dff`.
+- Built-in presets (`assets/themes/*.json`, auto-discovered at runtime):
+  - **Duckx Light** (`duckx-light.json`)
+  - **Duckx Dark** (`duckx-dark.json`)
+  - **Duckx Dark Deep** (`duckx-dark-deep.json`)
+  - **Catppuccin Mocha** (`catppuccin-mocha.json`)
+- Dropping or editing any `*.json` file in `assets/themes/` updates the built-in catalog on launch/reload without touching Rust code.
+- User color picker palette (`assets/colors/duckx-palettes.json`): 27-color swatch grid (Neutrals + Catppuccin Pastels + Vivid).
 
 ### 6.6 Token Derivation Rules
 - Final surface = base color × its `*_opacity` (e.g. panel surface = `panel.bg` with alpha `panel.opacity`).
-- Missing tokens fall back in `gpui-duckx-theme` (not in components): `modal.* ← panel.*`, `floating.border ← border`, `button.border_* ← button.*_bg`, `switch.active_bg ← accent`.
-- Accent drives all "active" tints unless overridden.
+- Missing tokens fall back structurally in `gpui-duckx-theme` via `Theme::base(Appearance)` (not in components): `modal.* ← panel.*`, `floating.border ← border`, `button.border_* ← button.*_bg`, `switch.active_bg ← accent`.
+- Accent drives active tints unless overridden in the theme JSON.
 
 ## 7. Elevation (Shadows)
 
-| Tier | Use | Light (x, y, blur) | Dark (x, y, blur) |
-|------|-----|--------------------|-------------------|
-| `dock` | Tool dock | `2, 0, 12` | `2, 0, 12` |
-| `floating` | Object bar, menus, popovers | `0, 10, 30` | `0, 12, 34` |
-| `modal` | Dialogs, Settings | `0, 16, 48` | `0, 16, 50` |
+| Tier | Token Keys | Use |
+|------|------------|-----|
+| `dock` | `shadow.dock_x`, `shadow.dock_y`, `shadow.dock_blur` | Tool dock |
+| `floating` | `shadow.floating_x`, `shadow.floating_y`, `shadow.floating_blur` | Object bar, menus, popovers |
+| `modal` | `shadow.modal_x`, `shadow.modal_y`, `shadow.modal_blur` | Dialogs, Settings, Modals |
 
 Shadow alpha = `panel_shadow_opacity`. Buttons get a shadow only when `button.shadow_opacity > 0`.
 
@@ -244,11 +250,12 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `TextInput` | Field tokens |
 | `Dropdown` | Field trigger + floating anchored popover (Large → Medium → Small) with optional search filter, groups/separators, icons/color dots, keyboard nav, auto-flip, compact & driven states |
 | `Combobox` | Editable search field plus filtered list. Field mode anchors the list under a Small `TextInput` (`Large` floating menu). Expanded mode is one `Large` floating island: transparent `Medium` frame around the field, divider, then the list. Groups, separators, icons, descriptions, keyboard nav, empty text, compact, driven, and invalid states. Scroll-wheel and middle-click on the menu stay in the menu |
-| `ColorPicker` | Swatch + popover / inline panel (`Solid` & multi-stop `LinearGradient` with per-stop color + opacity); presets, palette & eyedropper slot |
+| `ColorPicker` / `SwatchGrid` / `FillPreview` | Swatch + popover / inline panel (`Solid` & multi-stop `LinearGradient` with per-stop color + opacity); presets, palette & eyedropper slot |
 | `Popover` | Anchored floating popup (`Popover::new(id).trigger(el)` or `Popover::at(id, pt)`) with caller-supplied content, customizable `Frame` (`Large` / `Medium` default / `Small`), 12 placements (`TopLeft`, `TopCenter`, `BottomLeft`, `BottomCenter`, etc.), auto-flip, viewport clamp, and optional outside-click/Escape dismiss |
 | `Submenu` | Anchored floating flyout submenu built on `Popover` (`Submenu::new(id, items).trigger(el)`), supporting selectable actions (`SubmenuAction` / `SubmenuItem`), icons, shortcuts, descriptions, sections, separators, optional header/footer slots, scrollable `max_height` list, and empty state (`empty_text`) |
 | `Divider` | Horizontal / vertical |
 | `Tooltip` | `title` + optional `description` (shortcut), placement `Right | Bottom`, default `Medium` Frame (`.frame_tier(FrameTier)` override) |
+| `Badge` | Compact status/label pill (`Badge::new(label)`), optional icon, `.filled(bool)`, `.mono()`, `.color(...)` |
 | `Snackbar` | `Success | Warning | Error | Info`, auto-dismiss duration |
 | `ProgressBar` | Async jobs (crop, OCR, save) |
 | `Modal` | `title`, optional `icon` / `subtitle` / `title_actions` / `tab_bar`, `content` slot (any element), `actions`; header close button matches title-bar control size (`28px` Desktop / `44px` Touch). Supports static placement and non-blocking floating mode (`ModalGeometry`): drag title bar to move, 8-way edge/corner resize with `min_size` + viewport clamping, non-blocking canvas backdrop, and shell pointer shielding |
@@ -264,19 +271,24 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `ContextMenu` | `180px` floating menu (`Medium` Frame default, `.frame_tier(FrameTier)` override) with items, flyout submenus, separators, shortcuts |
 | `SelectionMarquee` | 1px border regardless of zoom; fill + border from handle tokens (supports `.origin()` / `::from_bounds()`) |
 | `SelectionOverlay` | Borderless canvas `PathBuilder` outline (`handle.selection_width`) + 8 scale handles (`10px`, `frame.radius_min`), `22px` rotation handle, optional 4 corner-radius handles, oriented corners (`::from_corners`) & line mode (`::line`); `CanvasHandle` supports selected (`handle_color` fill + `1px` `handle_border`), unselected (`handle_border` fill + `1px` `handle_color`, e.g. `[]` path anchors), and active (`2px` border) states |
+| `CanvasStage` | Full-size vector/image/card paint & pointer surface (`CanvasShape` + `CanvasGrid`) preserving z-order across canvas layers and interactive card overlays |
+| `CanvasWorkspace` | Full desktop canvas shell composing transparent title strip, `ToolDock::sidebar`, `CanvasStage`, `SelectionOverlay`, docked/follow `ObjectBar`, `AssetsPanel`, zoom reset, snackbar, and top-level `Dialog` slot; owns no document state |
+| `CanvasDocument` / `CanvasTodoList` / `CanvasScheduledTasks` / `CanvasCopyFiles` / `CanvasAsciiArtboard` / `CanvasComicGrid` | Core-agnostic canvas card view models, layouts, hit-testers, and renderers mounted on `CanvasStage` (`CanvasDocument` covers Code & Markdown blocks) |
 | `ThemeEditor` | Built-in vs User `ThemeCatalog` manager with swatch previews, duplicate/rename/delete/load/save, live colors/opacity/blur/shadow & Global Frame System editing |
 | `SettingsModal` | Tabs + sections (`Appearance · Canvas · AI Providers · Shortcuts · About`, About always last); Appearance hosts `ThemeEditor` (`framed(false)`); About shows app name/version, the update check button and status, and the repository link; supports floating move & resize via `ModalGeometry` |
 | `UpdateModal` | Centered `560px` modal over the shared backdrop: installed → new version badges, release notes rendered as Markdown (same block parser as the Markdown card) in a scrollable Field frame, progress/status line, footer `Cancel` + primary `Update` (label follows `UpdateModalPhase`: Update / Downloading… / Installing… / Restart Now / Open Release Page / Retry). Cannot be dismissed while busy |
+| `ProcessManager` | Bottom-right `Large` Floating Island (or collapsed `Small` status pill) monitoring background tasks (`ProcessItem`) with progress bars and cancel/dismiss callbacks |
+| `NewDocumentModal` / `OpenDocumentModal` | Centered document launcher modals on `ModalBackdrop` listing recent documents (`RecentDocumentEntry`) alongside new-canvas or open-from-disk actions |
 | `DuckxPromptView` / `install_dialog_prompts` | Routes GPUI `window.prompt` through `Dialog` on Windows, macOS, and Linux (`cx.set_prompt_builder`), so prompts match the theme everywhere. Native file pickers stay native |
 | `AssetsPanel` | Right-edge column: Object Info card, then `Assets / SVG / PNG / Emoji`. `AssetsReopenButton` (`scan-cube`) sits on that edge when the column is closed |
 | `FindModal` | `360 × 132` default; supports floating move & resize via `ModalGeometry` |
-| **`SocketStack`** (new) | Connected socket stack using `node.socket_stack.*` tokens (`11px` default width) and `frame.radius_min` (`2px`), growing dynamically in height by connected socket count and hidden when zero sockets are connected on a side; supports `.on_socket_click`, `.on_socket_down`, `.on_socket_up`, and `.on_socket_right_click` |
-| **`NodeSocketOverlay`** (new) | Bounding-box overlay placing input `SocketStack` at center-left and output `SocketStack` at center-right of any canvas object (`new(id, w, h, sockets)` / `from_bounds(id, bounds, sockets)` / `attached(id, sockets)`), with `socket_stack_bounds*` / `socket_wire_anchor*` geometry helpers and `.on_socket_down` / `.on_socket_up` / `.on_socket_right_click` |
-| **`SocketPicker`** (new) | `FrameTier::Medium` floating values-only popover listing sockets (`SocketPicker::new(id, sockets)`, `.width(px)`, `.height(px)`, `.highlight_compatible(bool)`, `.on_pick`, `.on_pick_down`, `.on_pick_up`); filters by compatible `SocketType` and marks connected rows |
-| **`WirePreview`** (new) | Cubic Bézier connection line between socket anchors or cursor (`.dashed(bool)`, `.show_endpoints(bool)` for drag preview dots), with `wire_bezier_controls` / `wire_bezier_point` / `wire_hit_test` / `wire_intersects_segment` helpers; always renders behind canvas objects/nodes (`WirePreview < per-object (Object/Node < own SocketStack) in z-order < SocketPicker`) |
-| **`DrivenBadge`** (new) | Marks a property fed by a connection |
-| **`NodeCard`** (new) | Composable Item-Builder node container (`FrameTier::Medium` shell, `FrameTier::Small` title bar, collapse/bypass states, border-centered `get_socket()` output rail, `NodeSocketOverlay::attached`, and automatic `driven` propagation) |
-| **`NodeField` / `NodeItem`** (new) | 20 Item-Builder node sub-components wrapping primitives across Core Inputs (`button`, `int`, `float`, `string`, `bool`, `dropdown`, `color`, `vec2`/`vec3`/`vec4`/`ivec2`, `segmented`), Extended Inputs (`range`, `file_path`, `matrix`), Display/Feedback (`display`, `preview`, `progress`, `status`), and Layout/Escape Hatch (`section`, `row`, `divider`, `custom`) |
+| `SocketStack` | Connected socket stack using `node.socket_stack.*` tokens (`11px` default width) and `frame.radius_min` (`2px`), growing dynamically in height by connected socket count and hidden when zero sockets are connected on a side; supports `.on_socket_click`, `.on_socket_down`, `.on_socket_up`, and `.on_socket_right_click` |
+| `NodeSocketOverlay` | Bounding-box overlay placing input `SocketStack` at center-left and output `SocketStack` at center-right of any canvas object (`new(id, w, h, sockets)` / `from_bounds(id, bounds, sockets)` / `attached(id, sockets)`), with `socket_stack_bounds*` / `socket_wire_anchor*` geometry helpers and `.on_socket_down` / `.on_socket_up` / `.on_socket_right_click` |
+| `SocketPicker` | `FrameTier::Medium` floating values-only popover listing sockets (`SocketPicker::new(id, sockets)`, `.width(px)`, `.height(px)`, `.highlight_compatible(bool)`, `.on_pick`, `.on_pick_down`, `.on_pick_up`); filters by compatible `SocketType` and marks connected rows |
+| `WirePreview` | Cubic Bézier connection line between socket anchors or cursor (`.dashed(bool)`, `.show_endpoints(bool)` for drag preview dots), with `wire_bezier_controls` / `wire_bezier_point` / `wire_hit_test` / `wire_intersects_segment` helpers; always renders behind canvas objects/nodes (`WirePreview < per-object (Object/Node < own SocketStack) in z-order < SocketPicker`) |
+| `DrivenBadge` | Marks a property fed by a connection |
+| `NodeCard` | Composable Item-Builder node container (`FrameTier::Medium` shell, `FrameTier::Small` title bar, collapse/bypass states, border-centered `get_socket()` output rail, `NodeSocketOverlay::attached`, and automatic `driven` propagation) |
+| `NodeField` / `NodeItem` | Item-Builder node sub-components wrapping primitives across Core Inputs (`button`, `int`, `float`, `string`, `bool`, `dropdown`, `color`, `vec2`/`vec3`/`vec4`/`ivec2`, `segmented`), Extended Inputs (`range`, `file_path`, `matrix`), Display/Feedback (`display`, `preview`, `progress`, `status`), and Layout/Escape Hatch (`section`, `row`, `divider`, `custom`) |
 
 ### 9.3 Canvas Visual Rules
 - The canvas paints `canvas.bg`, then a minor/major lattice from `canvas.grid` (base cell 24 world units, major every 10 minors, coarsened when zoomed out). Wheel zooms at the cursor. Middle-drag pans. A Small button at the bottom center shows the zoom percent (`zoom-reset` + label) and asks the parent to return to 100% (also Ctrl/Cmd+0).
@@ -299,7 +311,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 
 ## 10. Accessibility
 
-- **Contrast:** WCAG AA — body ≥ 4.5:1, large/UI text ≥ 3:1. Check translucent islands and `text.muted` against tinted canvases. Every preset must pass independently.
+- **Contrast:** WCAG AA guideline — body ≥ 4.5:1, large/UI text ≥ 3:1. Check translucent islands and `text.muted` against tinted canvases when authoring themes in `assets/themes/*.json` (manual design guideline; automated tests and agents must not overwrite or reset `assets/themes/*.json` values).
 - **Reduced motion:** honor OS setting; crossfade/instant alternatives.
 - **Keyboard:** menus, dialogs, settings, and tool selection reachable by keyboard; tooltips show shortcuts. A `Dialog` traps focus while open: Enter / Space choose the focused (else default) button, Escape chooses cancel, Tab / Shift-Tab / arrows move focus, and the focused button shows the focus ring (`accent` at 60%, `2px` spread).
 

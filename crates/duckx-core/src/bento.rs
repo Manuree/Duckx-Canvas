@@ -277,12 +277,12 @@ fn partition_rows_balanced(prefix: &[f32], n: usize, rows: usize) -> Vec<(usize,
         let max_k = n - (rows - r);
         let mut best_k = min_k;
         let mut best_err = f32::INFINITY;
-        for k in min_k..=max_k {
-            let err = (prefix[k] - desired).abs();
+        for (k, &val) in prefix.iter().enumerate().take(max_k + 1).skip(min_k) {
+            let err = (val - desired).abs();
             if err < best_err {
                 best_err = err;
                 best_k = k;
-            } else if prefix[k] > desired {
+            } else if val > desired {
                 break;
             }
         }
@@ -415,7 +415,7 @@ fn layout_masonry(items: &[BentoItem], gap: f32, total_area: f32) -> Vec<BentoPl
             col_count[best_col] += 1;
         }
 
-        if col_count.iter().any(|&c| c == 0) {
+        if col_count.contains(&0) {
             continue;
         }
 

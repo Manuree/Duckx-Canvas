@@ -8,7 +8,7 @@ use gpui::{
     ScrollHandle, SharedString, Size, Styled, Window, div, img, px, size,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput, Row,
+    Badge, Button, Column, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput, Row,
     SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput, resolve_theme,
     to_hsla,
 };
@@ -339,7 +339,7 @@ fn render_about_tab(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(theme.frame.gap(FrameTier::Small)))
                 .child(
                     Text::new(about.app_name)
                         .lg()
@@ -472,10 +472,9 @@ fn render_about_tab(
         )
         .child(repo_btn);
 
-    Frame::medium()
-        .transparent()
-        .col()
-        .fill_width()
+    Column::new()
+        .fill()
+        .gap_large()
         .theme(theme.clone())
         .density(density)
         .child(
@@ -957,6 +956,12 @@ pub struct AssetsReopenButton {
     density: Option<Density>,
 }
 
+impl Default for AssetsReopenButton {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AssetsReopenButton {
     pub fn new() -> Self {
         Self {
@@ -1082,10 +1087,12 @@ impl RenderOnce for AssetsPanel {
             body
         } else if self.active_tab == AssetsTab::Assets && !self.items.is_empty() {
             let on_select = self.on_select;
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
+            Frame::medium()
+                .transparent()
+                .col()
+                .fill_width()
+                .theme(theme.clone())
+                .density(density)
                 .children(self.items.into_iter().map(|item| {
                     let selected = self
                         .selected
@@ -1095,6 +1102,7 @@ impl RenderOnce for AssetsPanel {
                     let id = item.id.clone();
                     div()
                         .id(SharedString::from(format!("asset-row-{}", item.id)))
+                        .w_full()
                         .h(px(sizes.input))
                         .px(px(sizes.inset_x_compact))
                         .flex()
@@ -1508,7 +1516,7 @@ impl Default for NewDocumentModal {
     }
 }
 
-fn render_recent_documents_body(
+struct RecentDocsSpec<'a> {
     scroll_id: &'static str,
     row_id_prefix: &'static str,
     heading: &'static str,
@@ -1516,9 +1524,22 @@ fn render_recent_documents_body(
     recent: Vec<RecentDocumentEntry>,
     scroll_handle: Option<ScrollHandle>,
     on_open_recent: Option<SharedStringCallback>,
-    theme: &Theme,
+    theme: &'a Theme,
     density: Density,
-) -> AnyElement {
+}
+
+fn render_recent_documents_body(spec: RecentDocsSpec<'_>) -> AnyElement {
+    let RecentDocsSpec {
+        scroll_id,
+        row_id_prefix,
+        heading,
+        empty_text,
+        recent,
+        scroll_handle,
+        on_open_recent,
+        theme,
+        density,
+    } = spec;
     let sizes = density.sizes();
     let small_r = px(theme.frame.radius(FrameTier::Small));
     let row_gap = px(theme.frame.gap(FrameTier::Small));
@@ -1623,10 +1644,9 @@ fn render_recent_documents_body(
         row
     }));
 
-    Frame::medium()
-        .transparent()
-        .col()
-        .fill_width()
+    Column::new()
+        .fill()
+        .gap_large()
         .theme(theme.clone())
         .density(density)
         .child(
@@ -1652,17 +1672,17 @@ fn render_recent_documents_body(
 impl RenderOnce for NewDocumentModal {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let body = render_recent_documents_body(
-            "new-document-recent-scroll",
-            "new-doc-recent",
-            "OPEN RECENT",
-            "No recent files. Start a new blank document or open an existing .duckx file.",
-            self.recent,
-            self.scroll_handle,
-            self.on_open_recent,
-            &theme,
+        let body = render_recent_documents_body(RecentDocsSpec {
+            scroll_id: "new-document-recent-scroll",
+            row_id_prefix: "new-doc-recent",
+            heading: "OPEN RECENT",
+            empty_text: "No recent files. Start a new blank document or open an existing .duckx file.",
+            recent: self.recent,
+            scroll_handle: self.scroll_handle,
+            on_open_recent: self.on_open_recent,
+            theme: &theme,
             density,
-        );
+        });
 
         let mut cancel_btn = Button::new("Cancel")
             .id("new-doc-cancel")
@@ -1796,17 +1816,17 @@ impl Default for OpenDocumentModal {
 impl RenderOnce for OpenDocumentModal {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let body = render_recent_documents_body(
-            "open-document-recent-scroll",
-            "open-doc-recent",
-            "RECENT FILES",
-            "No recent files. Open an existing .duckx file from disk.",
-            self.recent,
-            self.scroll_handle,
-            self.on_open_recent,
-            &theme,
+        let body = render_recent_documents_body(RecentDocsSpec {
+            scroll_id: "open-document-recent-scroll",
+            row_id_prefix: "open-doc-recent",
+            heading: "RECENT FILES",
+            empty_text: "No recent files. Open an existing .duckx file from disk.",
+            recent: self.recent,
+            scroll_handle: self.scroll_handle,
+            on_open_recent: self.on_open_recent,
+            theme: &theme,
             density,
-        );
+        });
 
         let mut cancel_btn = Button::new("Cancel")
             .id("open-doc-cancel")

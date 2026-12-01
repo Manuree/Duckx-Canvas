@@ -1,0 +1,274 @@
+//! Node UI rendering inside `CanvasWorkspace`:
+//! - Fixed top-docked Node `ObjectBar` (`Pull Socket` + category dropdowns)
+//! - Shared Pull Socket icon button for any object's `ObjectBar`
+//! - Wire rendering + hover/slash-cut highlight + non-node `NodeSocketOverlay`s + interactive `NodeCard`s
+//! - Compact minimal icon controls and anchored popovers for Output Image
+//! - `SocketPicker` popovers for click-pick-click wiring (`PickingOutput` -> `CarryingWire` -> `PickingInput`)
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use duckx_core::{
+    BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, LogicOp, MathOp, NodeCategory,
+    NodeKind, NodeParams, NodePayload, ObjectId, Payload, PreviewResolution, ResizeFilter,
+    ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode,
+};
+use gpui::{
+    AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, ImageSource,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Point,
+    SharedString, Size, Styled, StyledImage, canvas, div, img, point, px, size,
+};
+use gpui_duckx::{
+    Button, CanvasGesture, Color, Density, DropdownOption, Elevation, Frame, Icon, NodeCard,
+    NodeConnectFlow, NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind,
+    NodeWireCut, NumberInput, ObjectBar, ObjectBarItem, PopoverPlacement, SegmentedOption,
+    SocketDirectionUi, SocketPicker, SocketTypeUi, SurfaceKind, Switch, Text as UiText, Theme,
+    WireCutOverlay, WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
+    socket_picker_position, wire_bezier_point,
+};
+
+use super::Editor;
+use super::nodes::{
+    NodeToolMode, OutputPopoverKind, SinkEvalUiState, driven_sources_ui, effective_scalar_input,
+    object_screen_bounds, object_sockets_ui, resolve_auto_save_path, socket_type_to_ui,
+};
+use gpui_duckx::desktop::node_card::NodeFrameResize;
+
+use crate::project::object_key;
+
+mod bar;
+mod card;
+mod card_params_a;
+mod card_params_b;
+mod popovers;
+
+pub(super) struct NodeCardParamCtx<'a> {
+    pub obj_id: ObjectId,
+    pub node: &'a NodePayload,
+    pub doc: &'a duckx_core::Document,
+    pub view: &'a gpui::Entity<Editor>,
+    pub stage_bounds: &'a Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub zoom: f32,
+    pub theme: &'a Theme,
+    pub density: Density,
+}
+
+pub(super) fn wire_insert_marker(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    theme: &Theme,
+    density: Density,
+) -> AnyElement {
+    let mid = wire_bezier_point(from, to, 0.5);
+    let icon_xs = theme.control_sizes(density).icon_xs;
+    let half = icon_xs * 0.5;
+    div()
+        .absolute()
+        .left(mid.x - px(half))
+        .top(mid.y - px(half))
+        .child(
+            Icon::new("plus")
+                .size(px(icon_xs))
+                .color(theme.accent)
+                .theme(theme.clone())
+                .density(density),
+        )
+        .into_any_element()
+}
+
+pub(super) fn to_stage_vec2(
+    global_pos: Point<Pixels>,
+    stage_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
+) -> Vec2 {
+    match stage_bounds.get() {
+        Some(b) => Vec2::new(
+            (global_pos.x - b.origin.x).as_f32(),
+            (global_pos.y - b.origin.y).as_f32(),
+        ),
+        None => Vec2::new(global_pos.x.as_f32(), global_pos.y.as_f32()),
+    }
+}
+
+pub(super) struct SocketMenuSafeArea<'a> {
+    pub stage_size: Size<Pixels>,
+    pub theme: &'a Theme,
+    pub density: Density,
+    pub docked_bar: bool,
+    pub assets_open: bool,
+}
+
+pub(super) fn socket_menu_origin(
+    cursor: Point<Pixels>,
+    row_count: usize,
+    picker_w: Pixels,
+    area: &SocketMenuSafeArea<'_>,
+) -> Point<Pixels> {
+    let insets = canvas_safe_insets(
+        area.theme,
+        area.density,
+        area.docked_bar,
+        area.assets_open,
+        !area.assets_open,
+        true,
+    );
+    let safe = Bounds::new(
+        point(insets.left, insets.top),
+        size(
+            (area.stage_size.width - insets.left - insets.right).max(px(0.0)),
+            (area.stage_size.height - insets.top - insets.bottom).max(px(0.0)),
+        ),
+    );
+    socket_picker_at_cursor(
+        cursor,
+        size(
+            picker_w,
+            socket_picker_height(row_count, area.theme, area.density),
+        ),
+        safe,
+    )
+}
+
+pub(super) fn node_key(id: ObjectId) -> String {
+    object_key(id.index(), id.generation())
+}
+
+/// Back-to-front paint order for node cards.
+///
+/// Unselected cards keep their incoming order. Selected cards move to the end
+/// and keep their relative order, so a selected node always paints above the
+/// others.
+pub(super) fn node_card_paint_order<T>(
+    items: impl IntoIterator<Item = (ObjectId, T)>,
+    selected: impl Fn(ObjectId) -> bool,
+) -> Vec<(ObjectId, T)> {
+    let mut back = Vec::new();
+    let mut front = Vec::new();
+    for (id, item) in items {
+        if selected(id) {
+            front.push((id, item));
+        } else {
+            back.push((id, item));
+        }
+    }
+    back.extend(front);
+    back
+}
+
+/// Operator buttons on the Math node. Tabler outline icons, icon-only.
+pub(super) fn math_op_segment(op: MathOp) -> SegmentedOption {
+    let (icon, tip) = match op {
+        MathOp::Add => ("plus", "Add"),
+        MathOp::Sub => ("minus", "Subtract"),
+        MathOp::Mul => ("x", "Multiply"),
+        MathOp::Div => ("divide", "Divide"),
+    };
+    SegmentedOption::icon_only(icon).tooltip(tip)
+}
+
+pub(super) fn blank_params(
+    dims: (f32, f32),
+    unit: BlankUnit,
+    ppi: f32,
+    background: BlankBackground,
+    rgb: (f32, f32, f32),
+) -> NodeParams {
+    let (width, height) = dims;
+    let (r, g, b) = rgb;
+    NodeParams::Blank {
+        width,
+        height,
+        unit,
+        ppi,
+        background,
+        r,
+        g,
+        b,
+    }
+}
+
+/// Stores a length typed in the resolved unit back into the authored unit.
+///
+/// Uses the same pixel count the card displayed, so a wired resolution does not
+/// change the stored length on the way back.
+pub(super) fn blank_length_to_stored(
+    typed: f32,
+    shown: BlankUnit,
+    stored: BlankUnit,
+    shown_ppi: f32,
+    stored_ppi: f32,
+) -> f32 {
+    if shown == stored {
+        typed
+    } else {
+        let pixels = shown.pixel_edge(typed, shown_ppi) as f32;
+        stored.from_pixels(pixels, stored_ppi)
+    }
+}
+
+pub(super) fn resize_image_params(
+    filter: ResizeFilter,
+    fit: ResizeFit,
+    width: u32,
+    height: u32,
+    scale: f32,
+    long_edge: u32,
+    lock_ratio: bool,
+) -> NodeParams {
+    NodeParams::ResizeImage {
+        filter,
+        fit,
+        width,
+        height,
+        scale,
+        long_edge,
+        lock_ratio,
+    }
+}
+
+pub(super) fn enum_dropdown_options<'a, T: Copy + 'a>(
+    items: impl IntoIterator<Item = &'a T>,
+    as_str: impl Fn(T) -> &'static str,
+    label: impl Fn(T) -> &'static str,
+) -> Vec<DropdownOption> {
+    items
+        .into_iter()
+        .map(|&item| DropdownOption::new(as_str(item), label(item)))
+        .collect()
+}
+
+pub(super) fn scalar_display(val: Option<duckx_core::ScalarValue>) -> String {
+    match val {
+        Some(duckx_core::ScalarValue::Number(n)) => format!("{n:.2}"),
+        Some(duckx_core::ScalarValue::Bool(b)) => b.to_string(),
+        Some(duckx_core::ScalarValue::Text(s)) => s,
+        Some(duckx_core::ScalarValue::Vec2(x, y)) => format!("{x:.2}, {y:.2}"),
+        None => "—".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(index: u32) -> ObjectId {
+        ObjectId::from_parts(index, 1).unwrap()
+    }
+
+    #[test]
+    fn selected_nodes_paint_after_unselected_and_keep_relative_order() {
+        let items = [(oid(1), "a"), (oid(2), "b"), (oid(3), "c"), (oid(4), "d")];
+        let selected = [oid(1), oid(3)];
+        let order = node_card_paint_order(items, |id| selected.contains(&id));
+        assert_eq!(
+            order,
+            vec![(oid(2), "b"), (oid(4), "d"), (oid(1), "a"), (oid(3), "c")]
+        );
+    }
+
+    #[test]
+    fn paint_order_is_unchanged_when_nothing_is_selected() {
+        let items = [(oid(1), ()), (oid(2), ())];
+        let order = node_card_paint_order(items, |_| false);
+        assert_eq!(order, vec![(oid(1), ()), (oid(2), ())]);
+    }
+}

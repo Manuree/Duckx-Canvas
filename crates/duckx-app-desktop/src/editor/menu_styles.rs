@@ -96,9 +96,7 @@ impl Editor {
     ) -> Option<Vec<ObjectId>> {
         let mut ids = Vec::new();
         for id in self.session.selection().iter() {
-            let Some(payload) = self.session.document().object_payload(id) else {
-                return None;
-            };
+            let payload = self.session.document().object_payload(id)?;
             if !pred(&payload) {
                 return None;
             }
@@ -532,6 +530,12 @@ impl Editor {
                 return;
             }
             "duplicate" => return self.exec_menu_op(DuplicateObjects, window, cx),
+            "rename_frame" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.begin_frame_name_edit(target, window, cx);
+                }
+                return;
+            }
             "bento_grid" => {
                 self.menu = None;
                 self.open_bento_arrange_popover(cx);
@@ -628,15 +632,14 @@ impl Editor {
                 return;
             }
             "copy_data" => {
-                if let Some(target) = self.menu.take().and_then(|m| m.target) {
-                    if let Some(Payload::TodoList(todo)) =
+                if let Some(target) = self.menu.take().and_then(|m| m.target)
+                    && let Some(Payload::TodoList(todo)) =
                         self.session.document().object_payload(target)
-                    {
-                        let seeds = todo.export_seeds();
-                        clipboard::write_todo_data_clipboard(seeds.clone(), cx);
-                        self.data_clipboard = Some(seeds);
-                        self.show_toast(SnackbarKind::Info, "Data copied", cx);
-                    }
+                {
+                    let seeds = todo.export_seeds();
+                    clipboard::write_todo_data_clipboard(seeds.clone(), cx);
+                    self.data_clipboard = Some(seeds);
+                    self.show_toast(SnackbarKind::Info, "Data copied", cx);
                 }
                 cx.notify();
                 return;
@@ -718,6 +721,10 @@ impl Editor {
         let bento_image_count = image_count;
 
         let mut items = Vec::new();
+        if !multi && matches!(payload, Some(Payload::Frame(_))) {
+            items.push(ContextMenuItem::action("rename_frame", "Rename Frame").with_icon("pencil"));
+            items.push(ContextMenuItem::Separator);
+        }
         if !multi && let Some(Payload::CopyFiles(cf)) = &payload {
             items.push(
                 ContextMenuItem::action("copy_files_open", "Open Copy Files…")

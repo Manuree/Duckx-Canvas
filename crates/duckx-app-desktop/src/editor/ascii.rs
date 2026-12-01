@@ -1,5 +1,7 @@
 //! ASCII Artboard edit mode, drawing tools, keyboard handling, and character picker modal.
 
+use gpui_duckx::Column;
+
 use super::*;
 
 impl Editor {
@@ -150,13 +152,15 @@ impl Editor {
         let content = ascii.title.to_string();
         self.exit_ascii_edit_mode();
         self.start_inline_session(
-            id,
-            EditTarget::AsciiTitle(id),
-            content,
-            true,
-            true,
-            false,
-            true,
+            super::inline_edit::InlineEditSpec {
+                id,
+                target: EditTarget::AsciiTitle(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -790,7 +794,7 @@ impl Editor {
 
         let view = cx.entity();
         let active_char = ascii.primary_char;
-        let geometry = self.ascii.char_picker_geometry.clone().unwrap_or_else(|| {
+        let geometry = self.ascii.char_picker_geometry.unwrap_or_else(|| {
             ModalGeometry::centered(
                 viewport,
                 size(px(372.0), px(420.0)),
@@ -804,7 +808,10 @@ impl Editor {
             .density(density);
 
         for (cat_idx, (label, chars)) in CATEGORIES.iter().enumerate() {
-            let mut grid = div().flex().flex_wrap().gap(px(4.0));
+            let mut grid = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(theme.frame.gap(FrameTier::Small)));
             for (char_idx, &ch) in chars.iter().enumerate() {
                 let selected = ch == active_char;
                 let btn = Button::new(ch.to_string())
@@ -841,8 +848,9 @@ impl Editor {
                 .density(density)
                 .child(grid);
             sections = sections.child(
-                Frame::small()
-                    .transparent()
+                Column::new()
+                    .fill()
+                    .gap_small()
                     .theme(theme.clone())
                     .density(density)
                     .child(

@@ -99,7 +99,7 @@ All slices have landed. The 10k pan/hit-test benchmark meets its budget.
 ### 2.9 Legacy v4 loader
 Imports images and rectangles. Other kinds, node connections, link relationships, and frames are reported as skipped; full parity moves to Phase 4.
 - [x] 2.9.1 Read legacy version 4 into the new document (`load_legacy_v4`, read-only)
-- [x] 2.9.2 Fixture test against `The Canvas.duckx` (set `DUCKX_LEGACY_SAMPLE` to its path; the file is not committed)
+- [x] 2.9.2 Fixture test against `The Canvas.duckx` (committed demo fixture at repository root; `DUCKX_LEGACY_SAMPLE` can override its path)
 - [ ] 2.9.3 v4 node socket → `SocketKey` mapping table — Phase 4, once node kinds exist
 
 ### 2.10 `duckx-render` — after 2.5
@@ -132,7 +132,7 @@ The work surface lives in `gpui-duckx` (`CanvasWorkspace`, `CanvasStage`). The a
 3. **Image tools** — Crop, Flip, Bento, Quick Look, PIP, OCR, Eyedropper
 4. **Vector** — Path edit mode, Draw/Ink, Boolean *(new)*
 5. **Utilities** — Todo, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files, Table *(new)*
-6. **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), Pass 1 nodes (`Output Image`, `Invert`, `Levels`, `Value`, `Math`), `ProcessManager` integration, `.duckx` v2 graph layout *(redesigned Pass 1 complete; additional image/channel nodes next)*
+6. **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), 21 `NodeKind`s (including `ImageOutput`, image adjustment/filter/channel/transform/blend/resize/blank nodes, plus 7 lightweight scalar/color/vector/compare/logic nodes), `ProcessManager` integration, `.duckx` v2 graph layout *(frame-based width/axis resize + `Ctrl` content scaling implemented)*
 7. **AI** — local providers, then cloud *(new)*
 
 Each ported kind also joins `load_legacy_v4`, so the legacy sample stops reporting it as skipped.

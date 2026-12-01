@@ -10,9 +10,9 @@ use gpui::{
     MouseUpEvent, Pixels, SharedString, Styled, div, px, relative,
 };
 use gpui_duckx::{
-    Button, Checkbox, Color, ContextMenu, ContextMenuItem, Density, Divider, Elevation, Frame,
-    FrameTier, Icon, Modal, NumberInput, SurfaceKind, Text as UiText, TextInput, Theme, Tooltip,
-    to_hsla,
+    Button, Checkbox, Color, ContextMenu, ContextMenuItem, Density, Divider, Frame, FrameTier,
+    Icon, Modal, NumberInput, Popover, PopoverPlacement, ProgressBar, Text as UiText, TextInput,
+    Theme, Tooltip, to_hsla,
 };
 
 use crate::copy_files::{
@@ -125,12 +125,18 @@ impl Editor {
         let error_fg = to_hsla(theme.status.error);
         let scroll_track = to_hsla(theme.scrollbar.track);
         let scroll_thumb = to_hsla(theme.scrollbar.thumb);
+        let sizes = theme.control_sizes(density);
+        let small_gap = px(theme.frame.gap(FrameTier::Small));
+        let medium_gap = px(theme.frame.gap(FrameTier::Medium));
+        let large_gap = px(theme.frame.gap(FrameTier::Large));
+        let min_radius = px(theme.frame.radius_min);
+        let dot_side = px(sizes.icon_xs * 0.8);
 
         let status_dot_color = |status: CopyFilesNodeStatus| -> Option<Color> {
             match status {
-                CopyFilesNodeStatus::Modified => Some(Color::hex(0x22c55e)),
-                CopyFilesNodeStatus::NewInFrom => Some(Color::hex(0x06b6d4)),
-                CopyFilesNodeStatus::Older => Some(Color::hex(0xf59e0b)),
+                CopyFilesNodeStatus::Modified => Some(theme.status.success),
+                CopyFilesNodeStatus::NewInFrom => Some(theme.status.info),
+                CopyFilesNodeStatus::Older => Some(theme.status.warning),
                 CopyFilesNodeStatus::Unchanged => None,
             }
         };
@@ -147,13 +153,31 @@ impl Editor {
             if let Some(color) = dot_color {
                 cell = cell.child(
                     div()
-                        .w(px(8.0))
-                        .h(px(8.0))
+                        .w(dot_side)
+                        .h(dot_side)
                         .rounded_full()
                         .bg(to_hsla(color)),
                 );
             }
             cell
+        };
+
+        let legend_row = |color: Option<Color>, label: &'static str| {
+            let dot = match color {
+                Some(c) => div().w(dot_side).h(dot_side).rounded_full().bg(to_hsla(c)),
+                None => div()
+                    .w(dot_side)
+                    .h(dot_side)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(text_muted),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(small_gap)
+                .child(dot)
+                .child(UiText::new(label).xs().muted().theme(theme.clone()))
         };
 
         let status_header_cell = |side: CopyFilesSide, cx: &mut Context<Self>| {
@@ -162,31 +186,73 @@ impl Editor {
                 CopyFilesSide::To => "copy-files-status-hint-to",
             };
             let active = state.status_legend_side == Some(side);
+            let trigger_btn = Button::icon_square("info-circle")
+                .id(id)
+                .small()
+                .ghost()
+                .selected(active)
+                .tooltip("Status legend")
+                .on_click({
+                    let view = cx.entity();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.copy_files_modal_toggle_status_legend(side);
+                            cx.notify();
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
+
+            let popover = Popover::new(format!("{id}-popover"))
+                .trigger(trigger_btn)
+                .open(active)
+                .placement(PopoverPlacement::BottomRight)
+                .frame_tier(FrameTier::Medium)
+                .col()
+                .on_close({
+                    let view = cx.entity();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            if let Some(modal) = this.copy_files.modal.as_mut()
+                                && modal.status_legend_side == Some(side)
+                            {
+                                modal.status_legend_side = None;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    UiText::new("Status")
+                        .xs()
+                        .semibold()
+                        .primary()
+                        .theme(theme.clone()),
+                )
+                .child(legend_row(
+                    Some(theme.status.success),
+                    "Modified — newer here",
+                ))
+                .child(legend_row(
+                    Some(theme.status.warning),
+                    "Older — newer at the other side",
+                ))
+                .child(legend_row(
+                    Some(theme.status.info),
+                    "New — only on this side",
+                ))
+                .child(legend_row(None, "Same"));
+
             div()
                 .w(status_col_width)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    Button::icon_square("info-circle")
-                        .id(id)
-                        .small()
-                        .ghost()
-                        .selected(active)
-                        .tooltip("Status legend")
-                        .on_click({
-                            let view = cx.entity();
-                            move |_, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.copy_files_modal_toggle_status_legend(side);
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .theme(theme.clone())
-                        .density(density),
-                )
+                .child(popover)
         };
 
         let path_field = |side: CopyFilesSide,
@@ -304,27 +370,50 @@ impl Editor {
                                  count: usize,
                                  cx: &mut Context<Self>| {
             let active = state.status_filter == Some(filter_status);
-            let border = if active {
-                to_hsla(color)
+            let label = if count > 0 {
+                SharedString::from(format!("{count}"))
             } else {
-                to_hsla(theme.button.border_idle)
+                SharedString::from("")
             };
-            let bg = if active {
-                to_hsla(color.opacity(0.18))
-            } else {
-                to_hsla(theme.button.bg)
-            };
+            let dot = div()
+                .w(dot_side)
+                .h(dot_side)
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(to_hsla(color));
+            let content = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(small_gap)
+                .child(dot)
+                .when(!label.is_empty(), |row| {
+                    row.child(
+                        UiText::new(label)
+                            .xs()
+                            .semibold()
+                            .color(if active { color } else { theme.text.muted })
+                            .theme(theme.clone()),
+                    )
+                });
             div()
                 .id(id)
-                .h(px(22.0))
-                .px(px(6.0))
+                .h(px(sizes.button_sm))
+                .px(px(sizes.inset_x_compact))
                 .flex()
                 .items_center()
-                .gap(px(4.0))
                 .rounded(px(theme.frame.radius(FrameTier::Small)))
                 .border_1()
-                .border_color(border)
-                .bg(bg)
+                .border_color(to_hsla(if active {
+                    color
+                } else {
+                    theme.button.border_idle
+                }))
+                .bg(to_hsla(if active {
+                    color.opacity(0.18)
+                } else {
+                    theme.button.bg
+                }))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .tooltip(move |_, cx| {
@@ -341,43 +430,33 @@ impl Editor {
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .bg(to_hsla(color)),
-                )
-                .when(count > 0, |cell| {
-                    cell.child(
-                        div()
-                            .text_xs()
-                            .text_color(if active { to_hsla(color) } else { text_muted })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(SharedString::from(format!("{count}"))),
-                    )
-                })
+                .child(content)
         };
 
         let from_header = {
-            let mut header = div().h(px(20.0)).flex().items_center().gap(px(6.0)).child(
-                UiText::new("FROM")
-                    .xs()
-                    .semibold()
-                    .muted()
-                    .theme(theme.clone()),
-            );
+            let mut header = div()
+                .h(px(sizes.button_sm))
+                .flex()
+                .items_center()
+                .gap(small_gap)
+                .child(
+                    UiText::new("FROM")
+                        .xs()
+                        .semibold()
+                        .muted()
+                        .theme(theme.clone()),
+                );
             if let Some(summary) = from_summary_status {
                 let canvas_summary = summary_to_canvas(summary);
                 header = header.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(small_gap)
                         .child(
                             div()
-                                .w(px(8.0))
-                                .h(px(8.0))
+                                .w(dot_side)
+                                .h(dot_side)
                                 .rounded_full()
                                 .bg(to_hsla(canvas_summary.dot_color())),
                         )
@@ -427,16 +506,6 @@ impl Editor {
                 } else {
                     "file"
                 };
-                let check_border = if checked {
-                    accent
-                } else {
-                    to_hsla(theme.text.muted)
-                };
-                let check_fill = if checked {
-                    accent
-                } else {
-                    gpui::transparent_black()
-                };
                 let tooltip_name = node.name.clone();
 
                 div()
@@ -468,12 +537,12 @@ impl Editor {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(small_gap)
                             .pl(indent)
                             .child(
                                 div()
-                                    .w(px(14.0))
-                                    .h(px(14.0))
+                                    .w(px(sizes.icon_small))
+                                    .h(px(sizes.icon_small))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -493,7 +562,7 @@ impl Editor {
                                                 } else {
                                                     "chevron-right"
                                                 })
-                                                .size(px(12.0))
+                                                .size(px(sizes.icon_xs))
                                                 .color(theme.text.muted)
                                                 .theme(theme.clone()),
                                             )
@@ -501,15 +570,7 @@ impl Editor {
                             )
                             .child(
                                 div()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(check_border)
-                                    .bg(check_fill)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                    .flex_shrink_0()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -523,18 +584,18 @@ impl Editor {
                                             cx.notify();
                                         }),
                                     )
-                                    .when(checked, |cell| {
-                                        cell.child(
-                                            Icon::new("check")
-                                                .size(px(12.0))
-                                                .color(Color::hex(0xffffff))
-                                                .theme(theme.clone()),
+                                    .child(
+                                        Checkbox::new(
+                                            ("copy-files-row-check", idx as u64),
+                                            checked,
                                         )
-                                    }),
+                                        .theme(theme.clone())
+                                        .density(density),
+                                    ),
                             )
                             .child(
                                 Icon::new(row_icon)
-                                    .size(px(14.0))
+                                    .size(px(sizes.icon_small))
                                     .color(theme.text.secondary)
                                     .theme(theme.clone()),
                             )
@@ -552,7 +613,7 @@ impl Editor {
                         div()
                             .w(modified_col_width)
                             .flex_shrink_0()
-                            .px(px(8.0))
+                            .px(px(sizes.inset_x_compact))
                             .min_w_0()
                             .overflow_x_hidden()
                             .text_ellipsis()
@@ -565,14 +626,12 @@ impl Editor {
                     .child(div().flex_1())
                     .when_some(progress, |row, p| {
                         row.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(2.0))
-                                .bg(border_color)
-                                .child(div().h_full().w(relative(p)).bg(accent)),
+                            div().absolute().left_0().right_0().bottom_0().child(
+                                ProgressBar::new(p)
+                                    .show_percent(false)
+                                    .theme(theme.clone())
+                                    .density(density),
+                            ),
                         )
                     })
             })
@@ -698,9 +757,9 @@ impl Editor {
                     .absolute()
                     .top(px(tree_header_h))
                     .bottom_0()
-                    .right(px(2.0))
-                    .w(px(6.0))
-                    .rounded_full()
+                    .right(min_radius)
+                    .w(px(sizes.scrollbar))
+                    .rounded(min_radius)
                     .bg(scroll_track)
                     .child(
                         div()
@@ -709,7 +768,7 @@ impl Editor {
                             .right_0()
                             .top(relative(top_ratio))
                             .h(relative(ratio))
-                            .rounded_full()
+                            .rounded(min_radius)
                             .bg(scroll_thumb),
                     )
             })
@@ -728,9 +787,9 @@ impl Editor {
                     .absolute()
                     .top(px(tree_header_h))
                     .bottom_0()
-                    .right(px(2.0))
-                    .w(px(6.0))
-                    .rounded_full()
+                    .right(min_radius)
+                    .w(px(sizes.scrollbar))
+                    .rounded(min_radius)
                     .bg(scroll_track)
                     .child(
                         div()
@@ -739,7 +798,7 @@ impl Editor {
                             .right_0()
                             .top(relative(top_ratio))
                             .h(relative(ratio))
-                            .rounded_full()
+                            .rounded(min_radius)
                             .bg(scroll_thumb),
                     )
             })
@@ -750,10 +809,10 @@ impl Editor {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pr(px(10.0))
+            .gap(large_gap)
+            .pr(large_gap)
             .child(from_header)
-            .child(div().pr(px(14.0)).child(path_field(
+            .child(div().pr(px(sizes.inset_x_medium)).child(path_field(
                 CopyFilesSide::From,
                 state.from_path.clone(),
                 is_scanning,
@@ -761,10 +820,10 @@ impl Editor {
             )))
             .child(
                 div()
-                    .h(px(24.0))
+                    .h(px(sizes.field_row))
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(medium_gap)
                     .child(
                         Button::icon_square("select-all")
                             .id("copy-files-select-all")
@@ -841,7 +900,7 @@ impl Editor {
                     )
                     .child(status_filter_dot(
                         "copy-files-filter-modified",
-                        Color::hex(0x22c55e),
+                        theme.status.success,
                         CopyFilesNodeStatus::Modified,
                         "Modified — newer in FROM",
                         from_modified_count,
@@ -849,7 +908,7 @@ impl Editor {
                     ))
                     .child(status_filter_dot(
                         "copy-files-filter-new",
-                        Color::hex(0x06b6d4),
+                        theme.status.info,
                         CopyFilesNodeStatus::NewInFrom,
                         "New — only in FROM",
                         from_new_count,
@@ -857,7 +916,7 @@ impl Editor {
                     ))
                     .child(status_filter_dot(
                         "copy-files-filter-older",
-                        Color::hex(0xf59e0b),
+                        theme.status.warning,
                         CopyFilesNodeStatus::Older,
                         "Older — newer in TO",
                         from_older_count,
@@ -867,7 +926,7 @@ impl Editor {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(2.0))
+                            .gap(min_radius)
                             .child(
                                 Button::icon_square(if state.background_scan_enabled {
                                     "time-duration-5"
@@ -1118,10 +1177,10 @@ impl Editor {
             })
             .child(
                 div()
-                    .h(px(34.0))
+                    .h(px(sizes.button_lg))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(small_gap)
                     .child(UiText::new("Copy").xs().muted().theme(theme.clone()))
                     .child(mode_pill("Modified", CopyFilesMode::Modified, cx))
                     .child(mode_pill("All", CopyFilesMode::All, cx))
@@ -1133,10 +1192,10 @@ impl Editor {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pl(px(10.0))
+            .gap(large_gap)
+            .pl(large_gap)
             .child(
-                div().h(px(20.0)).flex().items_center().child(
+                div().h(px(sizes.button_sm)).flex().items_center().child(
                     UiText::new("TO")
                         .xs()
                         .semibold()
@@ -1144,14 +1203,14 @@ impl Editor {
                         .theme(theme.clone()),
                 ),
             )
-            .child(div().pl(px(14.0)).child(path_field(
+            .child(div().pl(px(sizes.inset_x_medium)).child(path_field(
                 CopyFilesSide::To,
                 state.to_path.clone(),
                 is_scanning,
                 cx,
             )))
             .child(
-                div().h(px(24.0)).flex().items_center().child(
+                div().h(px(sizes.field_row)).flex().items_center().child(
                     Checkbox::new("copy-files-to-match-toggle", state.to_match_only)
                         .label("Match")
                         .on_toggle({
@@ -1325,11 +1384,11 @@ impl Editor {
             })
             .child(
                 div()
-                    .h(px(34.0))
+                    .h(px(sizes.button_lg))
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(6.0))
+                    .gap(small_gap)
                     .when_some(
                         state
                             .copy_error
@@ -1490,70 +1549,6 @@ impl Editor {
                             cx.stop_propagation();
                             cx.notify();
                         }),
-                    ),
-            );
-        }
-
-        if let Some(legend_side) = state.status_legend_side {
-            let legend_x = match legend_side {
-                CopyFilesSide::From => {
-                    geom.position.x + px(18.0) + name_divider_x + modified_col_width - px(220.0)
-                }
-                CopyFilesSide::To => geom.position.x + geom.size.width - px(280.0),
-            }
-            .max(px(8.0));
-            let legend_y = geom.position.y + px(176.0);
-            let legend_row = |color: Option<Color>, label: &'static str| {
-                let dot = match color {
-                    Some(c) => div().w(px(8.0)).h(px(8.0)).rounded_full().bg(to_hsla(c)),
-                    None => div()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(text_muted),
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(dot)
-                    .child(UiText::new(label).xs().muted().theme(theme.clone()))
-            };
-            modal = modal.overlay(
-                div()
-                    .absolute()
-                    .left(legend_x)
-                    .top(legend_y)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Frame::medium()
-                            .surface(SurfaceKind::Floating)
-                            .bordered(true)
-                            .elevation(Elevation::Floating)
-                            .col()
-                            .theme(theme.clone())
-                            .density(density)
-                            .child(
-                                UiText::new("Status")
-                                    .xs()
-                                    .semibold()
-                                    .primary()
-                                    .theme(theme.clone()),
-                            )
-                            .child(legend_row(
-                                Some(Color::hex(0x22c55e)),
-                                "Modified — newer here",
-                            ))
-                            .child(legend_row(
-                                Some(Color::hex(0xf59e0b)),
-                                "Older — newer at the other side",
-                            ))
-                            .child(legend_row(
-                                Some(Color::hex(0x06b6d4)),
-                                "New — only on this side",
-                            ))
-                            .child(legend_row(None, "Same")),
                     ),
             );
         }

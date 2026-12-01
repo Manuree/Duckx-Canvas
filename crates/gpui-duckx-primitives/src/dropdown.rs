@@ -827,6 +827,7 @@ impl RenderOnce for Dropdown {
                     .id(SharedString::from(format!("{}-clear", self.id)))
                     .w(px(clear_side))
                     .h(px(clear_side))
+                    .p(px(sizes.inset_icon_compact))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -845,7 +846,7 @@ impl RenderOnce for Dropdown {
                     })
                     .child(
                         Icon::new("x")
-                            .size(px(sizes.icon_xs))
+                            .fill_height()
                             .color(theme.text.muted)
                             .theme(theme.clone()),
                     ),
@@ -980,7 +981,7 @@ impl RenderOnce for Dropdown {
                                     div()
                                         .w_full()
                                         .px(px(sizes.inset_x_compact))
-                                        .pt(px(2.0))
+                                        .pt(px(theme.frame.radius_min))
                                         .child(
                                             Text::new(title.clone())
                                                 .xs()
@@ -1088,7 +1089,9 @@ impl RenderOnce for Dropdown {
                                     .w_full()
                                     .min_h(px(row_h))
                                     .px(px(sizes.inset_x_compact))
-                                    .when(opt.description.is_some(), |d| d.py(px(4.0)))
+                                    .when(opt.description.is_some(), |d| {
+                                        d.py(px(theme.frame.medium.padding))
+                                    })
                                     .flex()
                                     .flex_row()
                                     .items_center()

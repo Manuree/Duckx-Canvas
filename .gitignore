@@ -1,6 +1,9 @@
 # Rust
 /target/
 
+# Local release packages (scripts/package-windows.ps1)
+/dist/
+
 # Third-party icons: fetched by scripts/fetch-icons.ps1, never committed
 /assets/icons/tabler/
 *.svg

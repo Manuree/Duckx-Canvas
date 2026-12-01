@@ -1097,17 +1097,16 @@ pub(crate) fn write_v2_to<W: Write + std::io::Seek>(
     Ok(())
 }
 
+pub(crate) type V2ArchiveData = (
+    Document,
+    Option<SavedView>,
+    Vec<ObjectId>,
+    Option<DocumentMeta>,
+);
+
 pub(crate) fn read_v2_archive(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
-) -> Result<
-    (
-        Document,
-        Option<SavedView>,
-        Vec<ObjectId>,
-        Option<DocumentMeta>,
-    ),
-    IoError,
-> {
+) -> Result<V2ArchiveData, IoError> {
     let mut manifest_bytes = None;
     let mut canvas_bytes = None;
     let mut objects_bytes = None;
@@ -1442,8 +1441,7 @@ impl Document {
         payload: Payload,
     ) -> Option<ObjectId> {
         let payload_id = self.payloads_insert_loaded_v2(payload)?;
-        let id =
-            self.insert_loaded_object_record(name, None, transform, z_index, payload_id, key);
+        let id = self.insert_loaded_object_record(name, None, transform, z_index, payload_id, key);
         Some(id)
     }
 

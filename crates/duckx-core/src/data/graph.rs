@@ -84,7 +84,7 @@ impl ScalarValue {
 
 fn parse_blank_unit(text: &str) -> Option<BlankUnit> {
     let name = text.trim().to_ascii_lowercase();
-    BlankUnit::parse(&name).or_else(|| match name.as_str() {
+    BlankUnit::parse(&name).or(match name.as_str() {
         "pixel" | "pixels" => Some(BlankUnit::Pixels),
         "inch" | "inches" => Some(BlankUnit::Inches),
         "centimeter" | "centimeters" => Some(BlankUnit::Centimeters),
@@ -855,7 +855,7 @@ mod tests {
         let mut bytes = Vec::new();
         image::codecs::png::PngEncoder::new(&mut bytes)
             .write_image(
-                &vec![9, 8, 7, 255].repeat((width as usize) * (height as usize)),
+                &[9, 8, 7, 255].repeat((width as usize) * (height as usize)),
                 width,
                 height,
                 image::ExtendedColorType::Rgba8,

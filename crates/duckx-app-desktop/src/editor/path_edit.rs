@@ -378,13 +378,15 @@ impl Editor {
                 Grab::HandleOut
             };
             self.begin_point_drag(
-                id,
-                index,
-                grab,
-                screen,
-                Vec2::ZERO,
-                Vec::new(),
-                path,
+                PointDragSpec {
+                    id,
+                    index,
+                    grab,
+                    start_screen: screen,
+                    start_local: Vec2::ZERO,
+                    originals: Vec::new(),
+                    path,
+                },
                 window,
                 cx,
             );
@@ -406,13 +408,15 @@ impl Editor {
                 return;
             }
             self.begin_point_drag(
-                id,
-                index,
-                Grab::Anchor,
-                screen,
-                start_local,
-                originals,
-                path,
+                PointDragSpec {
+                    id,
+                    index,
+                    grab: Grab::Anchor,
+                    start_screen: screen,
+                    start_local,
+                    originals,
+                    path,
+                },
                 window,
                 cx,
             );
@@ -599,30 +603,36 @@ impl Editor {
 
     pub(super) fn begin_point_drag(
         &mut self,
-        id: ObjectId,
-        index: usize,
-        grab: Grab,
-        start_screen: Vec2,
-        start_local: Vec2,
-        originals: Vec<(usize, Vec2)>,
-        path: VectorPath,
+        spec: PointDragSpec,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.drag = Some(Drag::Point(PointDrag {
-            id,
-            index,
-            grab,
-            pivot: path.size(),
-            path,
-            start_screen,
-            start_local,
-            originals,
+            id: spec.id,
+            index: spec.index,
+            grab: spec.grab,
+            pivot: spec.path.size(),
+            path: spec.path,
+            start_screen: spec.start_screen,
+            start_local: spec.start_local,
+            originals: spec.originals,
         }));
         self.ensure_drag_poll(window, cx);
         cx.notify();
     }
+}
 
+pub(super) struct PointDragSpec {
+    pub(super) id: ObjectId,
+    pub(super) index: usize,
+    pub(super) grab: Grab,
+    pub(super) start_screen: Vec2,
+    pub(super) start_local: Vec2,
+    pub(super) originals: Vec<(usize, Vec2)>,
+    pub(super) path: VectorPath,
+}
+
+impl Editor {
     pub(super) fn path_edit_overlay(
         &self,
         theme: &Theme,

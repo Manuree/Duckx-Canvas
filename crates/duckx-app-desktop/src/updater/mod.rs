@@ -29,9 +29,9 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Executable name (without `.exe`) expected inside release archives.
 ///
-/// Release archives ship `duckx-canvas[.exe]`, while Cargo currently builds
-/// `duckx-app-desktop[.exe]`. The binary name is out of scope for this change, so the updater
-/// accepts either name inside the archive (see [`ARCHIVE_BINARY_FALLBACKS`]).
+/// Release archives ship `duckx-canvas[.exe]` (`scripts/package-windows.ps1` renames the
+/// Cargo binary). The updater still accepts `duckx-app-desktop[.exe]` for older archives
+/// (see [`ARCHIVE_BINARY_FALLBACKS`]).
 pub const RELEASE_BINARY_NAME: &str = "duckx-canvas";
 /// Other executable names accepted inside an archive, in priority order after
 /// [`RELEASE_BINARY_NAME`].

@@ -1566,6 +1566,30 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
         .theme(theme.clone())
         .density(density);
 
+    let update_preview = gpui_duckx::UpdateModal::new("0.3.2", "0.4.0", "- Theme WCAG AA pass")
+        .backdrop(false)
+        .notes_height(px(72.0))
+        .width(px(360.0))
+        .on_update(bind0(cx, |this, _, cx| {
+            this.state.active_story = StoryId::UpdateModal;
+            cx.notify();
+        }))
+        .theme(theme.clone())
+        .density(density);
+
+    let process_preview = div().w_full().flex().justify_end().child(
+        gpui_duckx::ProcessManager::new(vec![
+            gpui_duckx::ProcessItem::new("wg-pm", "Indexing workspace fonts")
+                .icon("typography")
+                .progress(Some(0.72))
+                .status(gpui_duckx::ProcessStatus::Running)
+                .cancellable(true),
+        ])
+        .expanded(true)
+        .theme(theme.clone())
+        .density(density),
+    );
+
     let desktop_rows = vec![
         widget_row(StoryId::WindowTitleBar, app, cx, titlebar_preview),
         widget_row(StoryId::ToolDock, app, cx, dock_preview),
@@ -1578,6 +1602,9 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
         widget_row(StoryId::SettingsModal, app, cx, settings_preview),
         widget_row(StoryId::AssetsPanel, app, cx, assets_preview),
         widget_row(StoryId::FindModal, app, cx, find_preview),
+        widget_row(StoryId::UpdateModal, app, cx, update_preview),
+        widget_row(StoryId::ProcessManager, app, cx, process_preview),
+        widget_row(StoryId::CanvasCards, app, cx, canvas_preview(app)),
     ];
 
     vec![
@@ -1590,7 +1617,7 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
         ),
         table_card(
             "Desktop Chrome & Islands — gpui-duckx-desktop",
-            "11 floating islands, overlays & modals",
+            "14 floating islands, overlays, modals & canvas cards",
             desktop_rows,
             app,
         ),

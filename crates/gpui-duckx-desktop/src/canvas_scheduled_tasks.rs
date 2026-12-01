@@ -544,7 +544,17 @@ pub(crate) fn render_canvas_scheduled_tasks(
             .with_alpha((theme.panel.border_opacity * 0.45).clamp(0.0, 1.0)),
     );
     let scrollbar_thumb = to_hsla(theme.text.secondary.with_alpha(0.55));
-    let white_text = gpui::rgb(0xffffff);
+    let on_accent_text = {
+        let light_fg = theme.button.danger_hover_fg;
+        let dark_fg = theme.text.primary;
+        if Color::contrast_ratio(light_fg, theme.accent)
+            >= Color::contrast_ratio(dark_fg, theme.accent)
+        {
+            to_hsla(light_fg)
+        } else {
+            to_hsla(dark_fg)
+        }
+    };
 
     let title_text = if grid.title.trim().is_empty() {
         SharedString::from("Scheduled Tasks")
@@ -766,7 +776,7 @@ pub(crate) fn render_canvas_scheduled_tasks(
                 .justify_center()
                 .text_size(now_pill_font)
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(white_text)
+                .text_color(on_accent_text)
                 .whitespace_nowrap()
                 .child(grid.now_label.clone())
                 .into_any_element(),
@@ -949,7 +959,17 @@ pub(crate) fn render_canvas_scheduled_tasks(
                                     .items_center()
                                     .overflow_hidden()
                                     .text_size(small_font)
-                                    .text_color(white_text)
+                                    .text_color({
+                                        let light_fg = theme.button.danger_hover_fg;
+                                        let dark_fg = theme.text.primary;
+                                        if Color::contrast_ratio(light_fg, task.color)
+                                            >= Color::contrast_ratio(dark_fg, task.color)
+                                        {
+                                            to_hsla(light_fg)
+                                        } else {
+                                            to_hsla(dark_fg)
+                                        }
+                                    })
                                     .text_ellipsis()
                                     .whitespace_nowrap()
                                     .child(bar.name.clone()),

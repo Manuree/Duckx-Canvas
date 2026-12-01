@@ -520,12 +520,7 @@ impl Editor {
         let crop_bottom = crop_top + crop_height;
         let handle_size = px(10.0);
         let half_handle = handle_size / 2.0;
-        let scrim = to_hsla(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.5,
-        });
+        let scrim = to_hsla(theme.backdrop());
         let border = to_hsla(theme.handle.handle_color);
         let field_bg = to_hsla(theme.field.bg);
         let field_border = to_hsla(theme.field.border);

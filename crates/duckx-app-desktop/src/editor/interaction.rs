@@ -405,6 +405,10 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.frame_sync.cancel_pending_append() {
+            cx.notify();
+            return;
+        }
         if self.place_search.is_open() {
             self.close_place_search(window, cx);
             return;

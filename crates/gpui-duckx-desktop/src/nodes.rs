@@ -643,16 +643,11 @@ fn on_segment_2d(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> bool {
         && py <= ay.max(by) + 1e-3
 }
 
-fn segments_intersect_2d(
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    cx: f32,
-    cy: f32,
-    dx: f32,
-    dy: f32,
-) -> bool {
+fn segments_intersect_2d(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> bool {
+    let (ax, ay) = a;
+    let (bx, by) = b;
+    let (cx, cy) = c;
+    let (dx, dy) = d;
     let o1 = orient_2d(ax, ay, bx, by, cx, cy);
     let o2 = orient_2d(ax, ay, bx, by, dx, dy);
     let o3 = orient_2d(cx, cy, dx, dy, ax, ay);
@@ -720,14 +715,10 @@ pub fn wire_intersects_segment(
     for i in 1..=WIRE_SAMPLE_STEPS {
         let next = wire_bezier_point(from, to, i as f32 / WIRE_SAMPLE_STEPS as f32);
         if segments_intersect_2d(
-            prev.x.as_f32(),
-            prev.y.as_f32(),
-            next.x.as_f32(),
-            next.y.as_f32(),
-            cx,
-            cy,
-            dx,
-            dy,
+            (prev.x.as_f32(), prev.y.as_f32()),
+            (next.x.as_f32(), next.y.as_f32()),
+            (cx, cy),
+            (dx, dy),
         ) {
             return true;
         }
@@ -1420,16 +1411,16 @@ impl RenderOnce for SocketPicker {
             // Single sockets are circles (exempt from tiers); multi-input sockets are small squares.
             let dot = if sock.multi {
                 div()
-                    .w(px(10.0))
-                    .h(px(10.0))
+                    .w(px(sizes.icon_xs))
+                    .h(px(sizes.icon_xs))
                     .rounded(px(theme.frame.radius_min))
                     .bg(to_hsla(dot_color))
                     .border_1()
                     .border_color(to_hsla(theme.panel.bg))
             } else {
                 div()
-                    .w(px(10.0))
-                    .h(px(10.0))
+                    .w(px(sizes.icon_xs))
+                    .h(px(sizes.icon_xs))
                     .rounded_full()
                     .bg(to_hsla(dot_color))
                     .border_1()

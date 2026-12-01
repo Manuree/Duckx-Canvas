@@ -15,8 +15,6 @@ use gpui_duckx_primitives::{
 };
 use gpui_duckx_theme::{Density, Elevation, FrameTier, Theme, layout};
 
-use crate::workspace::canvas_safe_insets;
-
 const PANEL_WIDTH: f32 = 320.0;
 const LIST_MAX_HEIGHT: f32 = 260.0;
 const PILL_MINI_BAR_WIDTH: f32 = 56.0;
@@ -310,7 +308,7 @@ impl RenderOnce for ProcessManager {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(theme.frame.gap(FrameTier::Medium)));
+                .gap(px(theme.frame.gap(FrameTier::Large)));
 
             for item in &self.items {
                 let status_color = match item.status {
@@ -581,7 +579,6 @@ impl RenderOnce for ProcessManager {
             pill_trigger = pill_trigger.on_click(move |_, window, cx| cb(window, cx));
         }
 
-        let _ = canvas_safe_insets(&theme, density, false, false, false, false);
         container.child(pill_trigger).into_any_element()
     }
 }

@@ -99,16 +99,26 @@ fn snap_45_ray(origin: Vec2, target: Vec2) -> Vec2 {
     Vec2::new(origin.x + cos_a * len, origin.y + sin_a * len)
 }
 
-fn paint_dashed_segment(
-    origin: Point<Pixels>,
-    a: Point<Pixels>,
-    b: Point<Pixels>,
+struct DashedSegmentStyle {
     dash_px: f32,
     gap_px: f32,
     width: Pixels,
     color: gpui::Hsla,
+}
+
+fn paint_dashed_segment(
+    origin: Point<Pixels>,
+    a: Point<Pixels>,
+    b: Point<Pixels>,
+    style: DashedSegmentStyle,
     window: &mut Window,
 ) {
+    let DashedSegmentStyle {
+        dash_px,
+        gap_px,
+        width,
+        color,
+    } = style;
     let dx = (b.x - a.x).as_f32();
     let dy = (b.y - a.y).as_f32();
     let len = dx.hypot(dy);
@@ -830,10 +840,7 @@ impl Editor {
             return true;
         }
 
-        let assignments: Vec<(u32, Vec<u8>)> = leaf_ids
-            .into_iter()
-            .zip(decoded_files.into_iter())
-            .collect();
+        let assignments: Vec<(u32, Vec<u8>)> = leaf_ids.into_iter().zip(decoded_files).collect();
         if let OpResult::Done(count) = self.session.exec(AssignComicPanelImages {
             id: grid_id,
             assignments,
@@ -1098,10 +1105,12 @@ impl Editor {
                             origin,
                             a,
                             b,
-                            6.0,
-                            4.0,
-                            px(2.0),
-                            to_hsla(accent),
+                            DashedSegmentStyle {
+                                dash_px: 6.0,
+                                gap_px: 4.0,
+                                width: px(2.0),
+                                color: to_hsla(accent),
+                            },
                             window,
                         );
                     }

@@ -392,6 +392,7 @@ pub struct ToggleButton {
     size: ButtonSize,
     selected: bool,
     disabled: bool,
+    force_state: Option<InteractionState>,
     on_toggle: Option<BoolCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -406,6 +407,7 @@ impl ToggleButton {
             size: ButtonSize::Large,
             selected,
             disabled: false,
+            force_state: None,
             on_toggle: None,
             theme: None,
             density: None,
@@ -439,6 +441,11 @@ impl ToggleButton {
         self
     }
 
+    pub fn force_state(mut self, state: Option<InteractionState>) -> Self {
+        self.force_state = state;
+        self
+    }
+
     pub fn on_toggle(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_toggle = Some(Rc::new(cb));
         self
@@ -462,7 +469,8 @@ impl RenderOnce for ToggleButton {
             .id(self.id)
             .size(self.size)
             .selected(self.selected)
-            .disabled(self.disabled);
+            .disabled(self.disabled)
+            .force_state(self.force_state);
         if let Some(ic) = self.icon {
             btn = btn.icon(ic);
         }
@@ -535,6 +543,7 @@ pub struct SegmentedControl {
     orientation: SegmentedOrientation,
     fill: bool,
     disabled: bool,
+    force_state: Option<InteractionState>,
     on_select: Option<IndexCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -549,6 +558,7 @@ impl SegmentedControl {
             orientation: SegmentedOrientation::Horizontal,
             fill: false,
             disabled: false,
+            force_state: None,
             on_select: None,
             theme: None,
             density: None,
@@ -571,6 +581,11 @@ impl SegmentedControl {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn force_state(mut self, state: Option<InteractionState>) -> Self {
+        self.force_state = state;
         self
     }
 
@@ -614,7 +629,9 @@ impl RenderOnce for SegmentedControl {
         }
 
         let on_select = self.on_select;
-        let disabled = self.disabled;
+        let force_state = self.force_state;
+        let disabled = self.disabled || matches!(force_state, Some(InteractionState::Disabled));
+        let is_driven = matches!(force_state, Some(InteractionState::Driven));
         let fill_horizontal = self.fill && self.orientation == SegmentedOrientation::Horizontal;
         let icon_pad = if item_h < sizes.button_md {
             sizes.inset_icon_compact
@@ -626,18 +643,36 @@ impl RenderOnce for SegmentedControl {
 
         for (ix, opt) in self.options.into_iter().enumerate() {
             let active = ix == self.selected;
-            let bg = if active {
+            let is_forced_hover = !active && matches!(force_state, Some(InteractionState::Hover));
+            let is_forced_danger = active && matches!(force_state, Some(InteractionState::Danger));
+            let bg = if is_forced_danger {
+                theme.button.danger_hover_bg
+            } else if active {
                 theme.button_active_bg()
+            } else if is_forced_hover {
+                theme.button_hover_bg()
             } else {
                 Color::TRANSPARENT
             };
-            let fg = if active {
+            let fg = if is_driven {
+                theme.node.driven_fg
+            } else if is_forced_danger {
+                theme.button.danger_hover_fg
+            } else if active {
                 theme.button.active_fg
+            } else if is_forced_hover {
+                theme.text.primary
             } else {
                 theme.text.secondary
             };
-            let border = if active {
+            let border = if is_driven && active {
+                theme.node.driven_fg.opacity(0.6)
+            } else if is_forced_danger {
+                theme.button.danger_border_hover
+            } else if active {
                 theme.button.border_active
+            } else if is_forced_hover {
+                theme.button.border_hover
             } else {
                 Color::TRANSPARENT
             };
@@ -675,10 +710,10 @@ impl RenderOnce for SegmentedControl {
                 .border_1()
                 .border_color(to_hsla(border))
                 .when(disabled, |d| d.opacity(0.42))
-                .when(!disabled && !active, |d| {
+                .when(!disabled && !is_driven && !active, |d| {
                     d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                 })
-                .when(!disabled, |d| {
+                .when(!disabled && !is_driven, |d| {
                     d.cursor_pointer().when_some(cb, |el, f| {
                         el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
@@ -1154,24 +1189,14 @@ fn insert_number_text(
     Some((next, next_cursor))
 }
 
-fn commit_and_exit_number_edit(
-    st: &Entity<NumberInputState>,
-    unit: &str,
-    min: f32,
-    max: f32,
-    allow_decimal: bool,
-    on_change: Option<&FloatCallback>,
-    focus_handle: Option<&FocusHandle>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let parsed = st.update(cx, |s, cx| {
+fn commit_and_exit_number_edit(ctx: &NumberKeyContext, window: &mut Window, cx: &mut App) {
+    let parsed = ctx.state.update(cx, |s, cx| {
         if !s.editing {
             return None;
         }
         let next = if s.dirty {
-            parse_number_draft(&s.draft, unit, min, max)
-                .map(|v| normalize_number_value(v, min, max, allow_decimal))
+            parse_number_draft(&s.draft, &ctx.unit, ctx.min, ctx.max)
+                .map(|v| normalize_number_value(v, ctx.min, ctx.max, ctx.allow_decimal))
         } else {
             None
         };
@@ -1179,16 +1204,15 @@ fn commit_and_exit_number_edit(
         cx.notify();
         next
     });
-    if let Some(handle) = focus_handle
-        && handle.is_focused(window)
-    {
+    if ctx.focus_handle.is_focused(window) {
         window.blur();
     }
-    if let (Some(next), Some(cb)) = (parsed, on_change) {
+    if let (Some(next), Some(cb)) = (parsed, ctx.on_change.as_ref()) {
         cb(next, window, cx);
     }
 }
 
+#[derive(Clone)]
 struct NumberKeyContext {
     state: Entity<NumberInputState>,
     focus_handle: FocusHandle,
@@ -1895,10 +1919,6 @@ impl RenderOnce for NumberInput {
             if let (Some(handle), Some(st)) = (active_focus, edit_state) {
                 let focus_target = handle.clone();
                 let mouse_state = st.clone();
-                let out_focus = handle.clone();
-                let out_state = st.clone();
-                let out_unit = unit_str.clone();
-                let out_cb = self.on_change.clone();
                 let key_ctx = NumberKeyContext {
                     state: st,
                     focus_handle: handle.clone(),
@@ -1911,6 +1931,7 @@ impl RenderOnce for NumberInput {
                     fallback_val: val,
                     on_change: self.on_change,
                 };
+                let out_ctx = key_ctx.clone();
 
                 field = field
                     .track_focus(&handle)
@@ -1924,17 +1945,7 @@ impl RenderOnce for NumberInput {
                         });
                     })
                     .on_mouse_down_out(move |_, window, cx| {
-                        commit_and_exit_number_edit(
-                            &out_state,
-                            &out_unit,
-                            min,
-                            max,
-                            allow_decimal,
-                            out_cb.as_ref(),
-                            Some(&out_focus),
-                            window,
-                            cx,
-                        );
+                        commit_and_exit_number_edit(&out_ctx, window, cx);
                     })
                     .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                         handle_number_key_down(ev, &key_ctx, window, cx);
@@ -2064,6 +2075,7 @@ impl RenderOnce for NumberInput {
                 .h(stepper_side)
                 .min_w(stepper_side)
                 .min_h(stepper_side)
+                .p(px(sizes.inset_icon_compact))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -2086,7 +2098,7 @@ impl RenderOnce for NumberInput {
                 })
                 .child(
                     Icon::new("minus")
-                        .size(px(sizes.icon_xs))
+                        .fill_height()
                         .color(theme.text.muted)
                         .theme(theme.clone()),
                 );
@@ -2098,6 +2110,7 @@ impl RenderOnce for NumberInput {
                 .h(stepper_side)
                 .min_w(stepper_side)
                 .min_h(stepper_side)
+                .p(px(sizes.inset_icon_compact))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -2120,7 +2133,7 @@ impl RenderOnce for NumberInput {
                 })
                 .child(
                     Icon::new("plus")
-                        .size(px(sizes.icon_xs))
+                        .fill_height()
                         .color(theme.text.muted)
                         .theme(theme.clone()),
                 );
@@ -2935,6 +2948,8 @@ impl RenderOnce for TextInput {
                     .id(SharedString::from(format!("{}-clear", self.id)))
                     .w(px(sizes.field_row))
                     .h(px(sizes.field_row))
+                    .p(px(sizes.inset_icon_compact))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2952,7 +2967,7 @@ impl RenderOnce for TextInput {
                     })
                     .child(
                         Icon::new("x")
-                            .size(px(sizes.icon_xs))
+                            .fill_height()
                             .color(theme.text.muted)
                             .theme(theme),
                     ),

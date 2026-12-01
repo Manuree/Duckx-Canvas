@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) struct InlineEditSpec {
+    pub(super) id: ObjectId,
+    pub(super) target: EditTarget,
+    pub(super) content: String,
+    pub(super) select_all: bool,
+    pub(super) single_line: bool,
+    pub(super) tab_inserts_spaces: bool,
+    pub(super) cancel_reverts: bool,
+}
+
 impl Editor {
     pub(super) fn drop_text_edit(&mut self) {
         self.inline_edit.subscription = None;
@@ -168,6 +178,15 @@ impl Editor {
                         }
                     }
                 }
+                EditTarget::FrameName(id) => {
+                    let trimmed = draft.trim();
+                    if !trimmed.is_empty() {
+                        let _ = self.session.exec(RenameObject {
+                            id,
+                            name: trimmed.to_string(),
+                        });
+                    }
+                }
                 EditTarget::Text(_)
                 | EditTarget::CodeBody(_)
                 | EditTarget::MarkdownBody(_)
@@ -191,13 +210,7 @@ impl Editor {
 
     pub(super) fn start_inline_session(
         &mut self,
-        id: ObjectId,
-        target: EditTarget,
-        content: String,
-        select_all: bool,
-        single_line: bool,
-        tab_inserts_spaces: bool,
-        cancel_reverts: bool,
+        spec: InlineEditSpec,
         on_change: impl Fn(
             &mut Editor,
             std::ops::Range<usize>,
@@ -208,6 +221,15 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let InlineEditSpec {
+            id,
+            target,
+            content,
+            select_all,
+            single_line,
+            tab_inserts_spaces,
+            cancel_reverts,
+        } = spec;
         self.session.select_only(id);
         self.session.set_mode(EditorMode::EditText);
         self.session.set_tool(ToolKind::Select);
@@ -271,13 +293,15 @@ impl Editor {
         };
         let content = text.content.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::Text(id),
-            content,
-            select_all,
-            false,
-            false,
-            false,
+            InlineEditSpec {
+                id,
+                target: EditTarget::Text(id),
+                content,
+                select_all,
+                single_line: false,
+                tab_inserts_spaces: false,
+                cancel_reverts: false,
+            },
             |editor, range, replacement, _, cx| editor.apply_text_splice(range, &replacement, cx),
             window,
             cx,
@@ -299,13 +323,15 @@ impl Editor {
         };
         let content = bm.label.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::Bookmark(id),
-            content,
-            select_all,
-            false,
-            false,
-            false,
+            InlineEditSpec {
+                id,
+                target: EditTarget::Bookmark(id),
+                content,
+                select_all,
+                single_line: false,
+                tab_inserts_spaces: false,
+                cancel_reverts: false,
+            },
             |editor, range, replacement, window, cx| {
                 editor.apply_bookmark_splice(range, &replacement, window, cx)
             },
@@ -329,13 +355,15 @@ impl Editor {
         };
         let content = code.code.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::CodeBody(id),
-            content,
-            select_all,
-            false,
-            true,
-            false,
+            InlineEditSpec {
+                id,
+                target: EditTarget::CodeBody(id),
+                content,
+                select_all,
+                single_line: false,
+                tab_inserts_spaces: true,
+                cancel_reverts: false,
+            },
             |editor, range, replacement, _, cx| editor.apply_code_splice(range, &replacement, cx),
             window,
             cx,
@@ -356,13 +384,15 @@ impl Editor {
         };
         let content = code.filename.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::CodeFilename(id),
-            content,
-            true,
-            true,
-            false,
-            true,
+            InlineEditSpec {
+                id,
+                target: EditTarget::CodeFilename(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -384,13 +414,15 @@ impl Editor {
         };
         let content = md.markdown.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::MarkdownBody(id),
-            content,
-            select_all,
-            false,
-            false,
-            false,
+            InlineEditSpec {
+                id,
+                target: EditTarget::MarkdownBody(id),
+                content,
+                select_all,
+                single_line: false,
+                tab_inserts_spaces: false,
+                cancel_reverts: false,
+            },
             |editor, range, replacement, _, cx| {
                 editor.apply_markdown_splice(range, &replacement, cx)
             },
@@ -413,13 +445,57 @@ impl Editor {
         };
         let content = md.filename.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::MarkdownFilename(id),
-            content,
-            true,
-            true,
-            false,
-            true,
+            InlineEditSpec {
+                id,
+                target: EditTarget::MarkdownFilename(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
+            |_, _, _, _, cx| cx.notify(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn begin_frame_name_edit(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active_modal().is_some() {
+            return;
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        if !matches!(
+            self.session.document().object_payload(id),
+            Some(Payload::Frame(_))
+        ) {
+            return;
+        }
+        let Some(content) = self
+            .session
+            .document()
+            .object(id)
+            .map(|object| object.name().to_string())
+        else {
+            return;
+        };
+        self.start_inline_session(
+            InlineEditSpec {
+                id,
+                target: EditTarget::FrameName(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -440,13 +516,15 @@ impl Editor {
         };
         let content = todo.title.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::TodoTitle(id),
-            content,
-            true,
-            true,
-            false,
-            true,
+            InlineEditSpec {
+                id,
+                target: EditTarget::TodoTitle(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -471,13 +549,15 @@ impl Editor {
         };
         let content = task.label.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::TodoTaskLabel(id, task_id),
-            content,
-            false,
-            true,
-            false,
-            true,
+            InlineEditSpec {
+                id,
+                target: EditTarget::TodoTaskLabel(id, task_id),
+                content,
+                select_all: false,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -502,13 +582,15 @@ impl Editor {
         };
         let content = TodoList::detail_for_edit(&task.detail).to_string();
         self.start_inline_session(
-            id,
-            EditTarget::TodoTaskDetail(id, task_id),
-            content,
-            false,
-            false,
-            false,
-            false,
+            InlineEditSpec {
+                id,
+                target: EditTarget::TodoTaskDetail(id, task_id),
+                content,
+                select_all: false,
+                single_line: false,
+                tab_inserts_spaces: false,
+                cancel_reverts: false,
+            },
             |editor, range, replacement, _, cx| {
                 editor.apply_todo_detail_splice(range, &replacement, cx);
             },
@@ -1205,13 +1287,15 @@ impl Editor {
         };
         let content = cf.label.to_string();
         self.start_inline_session(
-            id,
-            EditTarget::CopyFilesLabel(id),
-            content,
-            true,
-            true,
-            false,
-            true,
+            InlineEditSpec {
+                id,
+                target: EditTarget::CopyFilesLabel(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,

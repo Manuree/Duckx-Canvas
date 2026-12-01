@@ -55,6 +55,8 @@ pub fn object_key(index: u32, generation: u32) -> String {
     format!("{index}:{generation}")
 }
 
+pub type AsciiCellSelection = (ObjectId, (usize, usize), (usize, usize));
+
 /// Visible shapes, selection boxes, and the grid, all in stage pixels.
 /// Transient per-view state passed from the editor into [`project_with_documents`].
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +77,7 @@ pub struct DocumentViewState<'a> {
     pub ascii_edit_id: Option<ObjectId>,
     pub ascii_pan_cursor: bool,
     pub ascii_hover_cell: Option<(ObjectId, (usize, usize))>,
-    pub ascii_selection: Option<(ObjectId, (usize, usize), (usize, usize))>,
+    pub ascii_selection: Option<AsciiCellSelection>,
     pub ascii_text_cursor: Option<(ObjectId, (usize, usize))>,
     pub code_scroll: Option<&'a HashMap<ObjectId, usize>>,
     pub markdown_scroll_line: Option<&'a HashMap<ObjectId, usize>>,
@@ -128,8 +130,7 @@ pub fn project(
 ) -> (Vec<CanvasShape>, Vec<CanvasSelection>, CanvasGrid) {
     project_with_documents(
         session,
-        rectangle_fill,
-        image_fill,
+        (rectangle_fill, image_fill),
         DocumentViewState {
             editing_body: editing,
             ..DocumentViewState::default()
@@ -143,14 +144,14 @@ pub fn project(
 
 pub fn project_with_documents(
     session: &Session,
-    rectangle_fill: Color,
-    image_fill: Color,
+    placeholder_fills: (Color, Color),
     docs: DocumentViewState<'_>,
     mut image_frame: impl FnMut(AssetId, f32) -> Option<Arc<RenderImage>>,
     mut image_loading: impl FnMut(AssetId) -> Option<Option<f32>>,
-    mut comic_panel: impl FnMut(ObjectId, u32) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32))>,
+    mut comic_panel: impl FnMut(ObjectId, u32) -> Option<crate::images::BakedPanelImage>,
     mut path_cache: Option<&mut duckx_render::PathGeometryCache>,
 ) -> (Vec<CanvasShape>, Vec<CanvasSelection>, CanvasGrid) {
+    let (rectangle_fill, image_fill) = placeholder_fills;
     let editing = docs.editing_body;
     let viewport = session.context().viewport();
     let zoom = viewport.zoom();
@@ -477,41 +478,25 @@ pub fn project_with_documents(
                     None,
                 )
             }
-            Payload::Frame(frame) => {
-                let label = Some(CanvasLabel {
-                    content: object.name().to_string().into(),
-                    font_family: SharedString::from(UI_FONT_FAMILY),
-                    font_size: px((13.0 * zoom).max(1.0)),
-                    line_height: px((18.0 * zoom).max(1.0)),
-                    color: core_color(duckx_core::Rgba::new(0.15, 0.15, 0.17, 0.92)),
-                    padding_x: px(10.0 * zoom),
-                    padding_y: px(8.0 * zoom),
-                    weight: BOOKMARK_FONT_WEIGHT,
-                    italic: false,
-                    strikethrough: false,
-                    align: CanvasTextAlign::Left,
-                    spans: Vec::new(),
-                });
-                (
-                    core_color(frame.fill),
-                    frame.corner_radius * zoom,
-                    core_color(frame.stroke),
-                    frame.stroke_width * zoom,
-                    frame.border_dashed,
-                    frame.border_dash_length * zoom,
-                    frame.border_dash_gap * zoom,
-                    None,
-                    label,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
+            Payload::Frame(frame) => (
+                core_color(frame.fill),
+                frame.corner_radius * zoom,
+                core_color(frame.stroke),
+                frame.stroke_width * zoom,
+                frame.border_dashed,
+                frame.border_dash_length * zoom,
+                frame.border_dash_gap * zoom,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             Payload::Bookmark(bm) => {
                 let label = (editing != Some(id)).then(|| CanvasLabel {
                     content: bm.label.to_string().into(),
@@ -1225,9 +1210,6 @@ fn build_canvas_comic_grid(
     let eval = grid.evaluate();
     let zoom = viewport.zoom();
     let pivot = Vec2::new(grid.width * 0.5, grid.height * 0.5);
-    let scale_x = transform.scale.x.abs().max(0.01);
-    let scale_y = transform.scale.y.abs().max(0.01);
-    let avg_scale = ((scale_x + scale_y) * 0.5) * zoom;
     let map_poly = |poly: &[(f32, f32)]| -> Vec<Point<Pixels>> {
         poly.iter()
             .map(|&(lx, ly)| screen_point(viewport, transform, Vec2::new(lx, ly), pivot))
@@ -1276,7 +1258,7 @@ fn build_canvas_comic_grid(
                 });
             Some(CanvasComicPanel {
                 vertices,
-                corner_radius: px((grid.corner_radius * avg_scale).max(0.0)),
+                corner_radius: px((grid.corner_radius * zoom).max(0.0)),
                 image,
             })
         })
@@ -1286,7 +1268,7 @@ fn build_canvas_comic_grid(
         panels,
         fill: core_color(grid.fill),
         stroke: core_color(grid.stroke),
-        border_width: px((grid.border_width * avg_scale).max(0.0)),
+        border_width: px((grid.border_width * zoom).max(0.0)),
     }
 }
 
@@ -2607,8 +2589,7 @@ mod tests {
         session.select_set([code_id, md_id]);
         let (shapes, selections, _) = project_with_documents(
             &session,
-            Color::hex(0xff0000),
-            Color::hex(0x00ff00),
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
             docs,
             |_, _| None,
             |_| None,
@@ -2764,8 +2745,7 @@ mod tests {
         };
         let (shapes, selections, _) = project_with_documents(
             &session,
-            Color::hex(0xff0000),
-            Color::hex(0x00ff00),
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
             docs,
             |_, _| None,
             |_| None,
@@ -2806,8 +2786,7 @@ mod tests {
         };
         let (shapes, selections, _) = project_with_documents(
             &session,
-            Color::hex(0xff0000),
-            Color::hex(0x00ff00),
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
             docs,
             |_, _| None,
             |_| None,
@@ -2952,8 +2931,7 @@ mod tests {
         )]));
         let (shapes, selections, _) = project_with_documents(
             &session,
-            Color::hex(0xff0000),
-            Color::hex(0x00ff00),
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
             DocumentViewState::default(),
             |_, _| None,
             |_| None,
@@ -2997,8 +2975,7 @@ mod tests {
         let mut cache = duckx_render::PathGeometryCache::new();
         let (shapes1, _, _) = project_with_documents(
             &session,
-            Color::hex(0xff0000),
-            Color::hex(0x00ff00),
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
             DocumentViewState::default(),
             |_, _| None,
             |_| None,
@@ -3022,8 +2999,7 @@ mod tests {
 
         let (shapes2, _, _) = project_with_documents(
             &session,
-            Color::hex(0xff0000),
-            Color::hex(0x00ff00),
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
             DocumentViewState::default(),
             |_, _| None,
             |_| None,

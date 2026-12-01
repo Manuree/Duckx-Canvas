@@ -910,7 +910,19 @@ impl Editor {
                 coalesce: false,
             });
         } else {
-            self.session.sync_copy_files_runtime_state(widget_id, cf);
+            self.session.sync_copy_files_runtime_state(
+                widget_id,
+                duckx_core::CopyFilesRuntimePatch {
+                    from_summary_status: cf.from_summary_status,
+                    last_scan_at: cf.last_scan_at,
+                    scroll_y: cf.scroll_y,
+                    from_name_column_width: cf.from_name_column_width,
+                    modal_position: cf.modal_position,
+                    selected_paths: cf.selected_paths,
+                    from_folder_expansion_overrides: cf.from_folder_expansion_overrides,
+                    to_folder_expansion_overrides: cf.to_folder_expansion_overrides,
+                },
+            );
         }
     }
 
@@ -2157,12 +2169,14 @@ impl Editor {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         state.copy_cancel = Some(cancel_flag.clone());
         let (copy_task_id, _) = self.tasks.start_with_icon(
-            TaskKind::CopyFiles,
-            TaskKind::CopyFiles.default_icon(),
-            format!("Copying {total_files} file(s)"),
-            Some(format!("0 / {total_files}")),
-            Some(0.0),
-            true,
+            crate::tasks::TaskStart {
+                kind: TaskKind::CopyFiles,
+                icon: TaskKind::CopyFiles.default_icon(),
+                title: format!("Copying {total_files} file(s)"),
+                detail: Some(format!("0 / {total_files}")),
+                progress: Some(0.0),
+                cancellable: true,
+            },
             cancel_flag.clone(),
         );
         self.request_task_pump(cx);

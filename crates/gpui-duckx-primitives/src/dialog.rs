@@ -26,7 +26,8 @@ use gpui_duckx_theme::Elevation;
 
 /// Called with the chosen (or newly focused) button index.
 pub type DialogIndexCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-type DismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback invoked when a [`ModalBackdrop`] scrim is dismissed.
+pub type DismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Severity / intent shown by the dialog icon and its color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -260,7 +261,7 @@ impl ModalBackdrop {
     }
 
     /// Same as [`Self::on_dismiss`] for an already shared callback (or `None`).
-    pub fn on_dismiss_rc(mut self, cb: Option<Rc<dyn Fn(&mut Window, &mut App)>>) -> Self {
+    pub fn on_dismiss_rc(mut self, cb: Option<DismissCallback>) -> Self {
         self.on_dismiss = cb;
         self
     }

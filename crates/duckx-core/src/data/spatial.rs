@@ -125,7 +125,7 @@ impl SpatialIndex {
             .copied()
             .filter(|item| item.aabb().contains(point))
             .collect();
-        hits.sort_by(|a, b| b.rank().cmp(&a.rank()));
+        hits.sort_by_key(|b| std::cmp::Reverse(b.rank()));
         hits.into_iter().map(|item| item.id).collect()
     }
 }

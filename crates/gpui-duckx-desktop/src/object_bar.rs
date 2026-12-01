@@ -10,8 +10,7 @@ use gpui::{
     RenderOnce, SharedString, Size, Style, Styled, Window, div, point, px, size,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, ColorPicker, Divider, Frame, NumberInput, Slider, SurfaceKind, Text,
-    resolve_theme,
+    Button, ColorPicker, Divider, Frame, Slider, SurfaceKind, Text, resolve_theme,
 };
 use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
 
@@ -635,21 +634,6 @@ impl RenderOnce for ObjectBar {
         if let Some(props) = self.props {
             preset_zoom = props.zoom;
 
-            let kind_group = Frame::small()
-                .transparent()
-                .row()
-                .align_center()
-                .theme(theme.clone())
-                .density(density)
-                .child(
-                    Badge::new(props.object_kind)
-                        .icon(props.object_icon)
-                        .filled(true)
-                        .theme(theme.clone())
-                        .density(density),
-                );
-            main_groups.push(kind_group.into_any_element());
-
             let mut color_group = Frame::small()
                 .transparent()
                 .row()
@@ -710,28 +694,22 @@ impl RenderOnce for ObjectBar {
             main_groups.push(color_group.into_any_element());
 
             let mut stroke_num =
-                NumberInput::new("objbar-stroke-w", props.stroke_width, 0.0..=32.0)
-                    .compact()
-                    .label("W")
-                    .step(0.5)
-                    .precision(1)
-                    .width(px(88.0))
-                    .theme(theme.clone())
-                    .density(density);
+                ObjectBarItem::number("objbar-stroke-w", props.stroke_width, 0.0..=32.0)
+                    .icon("square-dashed")
+                    .integer()
+                    .step(1.0)
+                    .tooltip("Stroke width");
             if let Some(cb) = self.on_stroke_width {
                 stroke_num = stroke_num.on_change(move |v, w, cx| cb(v, w, cx));
             }
 
             let mut radius_num =
-                NumberInput::new("objbar-radius", props.corner_radius, 0.0..=120.0)
-                    .compact()
-                    .label("R")
+                ObjectBarItem::number("objbar-radius", props.corner_radius, 0.0..=120.0)
+                    .icon("border-radius")
+                    .integer()
                     .step(1.0)
-                    .precision(0)
-                    .width(px(84.0))
-                    .driven(props.radius_driven_by.is_some())
-                    .theme(theme.clone())
-                    .density(density);
+                    .tooltip("Corner radius")
+                    .driven(props.radius_driven_by.is_some());
             if let Some(cb) = self.on_corner_radius {
                 radius_num = radius_num.on_change(move |v, w, cx| cb(v, w, cx));
             }
@@ -741,9 +719,13 @@ impl RenderOnce for ObjectBar {
                 .row()
                 .align_center()
                 .theme(theme.clone())
-                .density(density)
-                .child(stroke_num)
-                .child(radius_num);
+                .density(density);
+            if let Some(el) = ObjectBarItem::from(stroke_num).render_into(&theme, density) {
+                geom_group = geom_group.child(el);
+            }
+            if let Some(el) = ObjectBarItem::from(radius_num).render_into(&theme, density) {
+                geom_group = geom_group.child(el);
+            }
 
             if let Some(driver) = props.radius_driven_by {
                 geom_group = geom_group.child(

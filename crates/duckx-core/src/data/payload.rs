@@ -98,7 +98,7 @@ pub struct VectorPath {
 }
 
 /// Quarter-circle cubic constant. Four of these cubics approximate an ellipse.
-const KAPPA: f32 = 0.5522847498;
+const KAPPA: f32 = 0.552_284_8;
 
 impl PathPoint {
     pub fn corner(anchor: Vec2) -> Self {
@@ -1753,6 +1753,9 @@ impl Payload {
     ///
     /// Called only while `Ctrl` is held during an interactive scale drag.
     pub fn scale_parameters(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         match self {
             Payload::Path(path) => {
                 if path.has_roundable_corners() && path.corner_radius > 0.0 {

@@ -125,13 +125,15 @@ impl Editor {
         self.scheduled.view_menu = None;
         self.scheduled.color_picker = None;
         self.start_inline_session(
-            id,
-            EditTarget::ScheduledTasksTitle(id),
-            content,
-            true,
-            true,
-            false,
-            true,
+            super::inline_edit::InlineEditSpec {
+                id,
+                target: EditTarget::ScheduledTasksTitle(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -158,13 +160,15 @@ impl Editor {
         self.scheduled.view_menu = None;
         self.scheduled.color_picker = None;
         self.start_inline_session(
-            id,
-            EditTarget::ScheduledTaskName(id, task_id),
-            content,
-            false,
-            true,
-            false,
-            true,
+            super::inline_edit::InlineEditSpec {
+                id,
+                target: EditTarget::ScheduledTaskName(id, task_id),
+                content,
+                select_all: false,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -192,13 +196,15 @@ impl Editor {
         self.scheduled.view_menu = None;
         self.scheduled.color_picker = None;
         self.start_inline_session(
-            id,
-            EditTarget::ScheduledBarName(id, task_id, bar_id),
-            content,
-            false,
-            true,
-            false,
-            true,
+            super::inline_edit::InlineEditSpec {
+                id,
+                target: EditTarget::ScheduledBarName(id, task_id, bar_id),
+                content,
+                select_all: false,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
             |_, _, _, _, cx| cx.notify(),
             window,
             cx,
@@ -562,14 +568,6 @@ impl Editor {
         let menu_w = px(124.0);
         let left = (right - menu_w).max(px(8.0));
         let current = grid.granularity;
-        let hover_bg = to_hsla(
-            theme
-                .button
-                .hover_bg
-                .with_alpha(theme.button.hover_bg_opacity),
-        );
-        let text_primary = to_hsla(theme.text.primary);
-        let text_secondary = to_hsla(theme.text.secondary);
         let view = cx.entity();
 
         let rows: Vec<AnyElement> = ALL_TIME_GRANULARITIES
@@ -578,24 +576,12 @@ impl Editor {
             .map(|option| {
                 let selected = option == current;
                 let view = view.clone();
-                let mut row = div()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(theme.frame.radius_min.max(4.0)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(if selected {
-                        text_primary
-                    } else {
-                        text_secondary
-                    })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
+                let mut row = Button::list_row(option.label(), "")
+                    .id(SharedString::from(format!("sched-gran-{}", option.label())))
+                    .small()
+                    .ghost()
+                    .selected(selected)
+                    .on_click(move |_, cx| {
                         view.update(cx, |this, cx| {
                             if let Some(Payload::ScheduledTasks(mut next_grid)) =
                                 this.session.document().object_payload(grid_id)
@@ -611,9 +597,10 @@ impl Editor {
                             cx.notify();
                         });
                     })
-                    .child(option.label());
+                    .theme(theme.clone())
+                    .density(density);
                 if selected {
-                    row = row.child(Icon::new("check").size(px(12.0)).color(theme.accent));
+                    row = row.icon("check");
                 }
                 row.into_any_element()
             })
@@ -681,15 +668,14 @@ impl Editor {
             view.update(cx, |this, cx| {
                 if let Some(Payload::ScheduledTasks(mut next_grid)) =
                     this.session.document().object_payload(grid_id)
+                    && next_grid.set_task_color(task_id, core_rgba(color))
                 {
-                    if next_grid.set_task_color(task_id, core_rgba(color)) {
-                        let _ = this.session.exec(SetScheduledTasks {
-                            id: grid_id,
-                            scheduled_tasks: next_grid,
-                            coalesce: true,
-                        });
-                        cx.notify();
-                    }
+                    let _ = this.session.exec(SetScheduledTasks {
+                        id: grid_id,
+                        scheduled_tasks: next_grid,
+                        coalesce: true,
+                    });
+                    cx.notify();
                 }
             });
         });

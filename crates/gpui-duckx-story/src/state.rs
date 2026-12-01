@@ -72,12 +72,15 @@ pub enum StoryId {
     Nodes,
     ThemeEditor,
     SettingsModal,
+    UpdateModal,
+    ProcessManager,
+    CanvasCards,
     AssetsPanel,
     FindModal,
 }
 
 impl StoryId {
-    pub const ALL: [StoryId; 36] = [
+    pub const ALL: [StoryId; 39] = [
         StoryId::WidgetGallery,
         // Primitives
         StoryId::Frame,
@@ -116,6 +119,9 @@ impl StoryId {
         StoryId::SettingsModal,
         StoryId::AssetsPanel,
         StoryId::FindModal,
+        StoryId::UpdateModal,
+        StoryId::ProcessManager,
+        StoryId::CanvasCards,
     ];
 
     pub fn category(self) -> StoryCategory {
@@ -154,6 +160,9 @@ impl StoryId {
             | StoryId::Nodes
             | StoryId::ThemeEditor
             | StoryId::SettingsModal
+            | StoryId::UpdateModal
+            | StoryId::ProcessManager
+            | StoryId::CanvasCards
             | StoryId::AssetsPanel
             | StoryId::FindModal => StoryCategory::Desktop,
         }
@@ -195,6 +204,9 @@ impl StoryId {
             StoryId::Nodes => "NodeCard, SocketPicker & Wire",
             StoryId::ThemeEditor => "ThemeEditor",
             StoryId::SettingsModal => "SettingsModal",
+            StoryId::UpdateModal => "UpdateModal",
+            StoryId::ProcessManager => "ProcessManager",
+            StoryId::CanvasCards => "Canvas Cards",
             StoryId::AssetsPanel => "AssetsPanel",
             StoryId::FindModal => "FindModal",
         }
@@ -243,6 +255,9 @@ impl StoryId {
             StoryId::CanvasWorkspace => "crates/gpui-duckx-desktop/src/workspace.rs",
             StoryId::Nodes => "crates/gpui-duckx-desktop/src/nodes.rs",
             StoryId::ThemeEditor => "crates/gpui-duckx-desktop/src/theme_editor.rs",
+            StoryId::UpdateModal => "crates/gpui-duckx-desktop/src/update_modal.rs",
+            StoryId::ProcessManager => "crates/gpui-duckx-desktop/src/process_manager.rs",
+            StoryId::CanvasCards => "crates/gpui-duckx-desktop/src/canvas_*.rs",
             StoryId::SettingsModal | StoryId::AssetsPanel | StoryId::FindModal => {
                 "crates/gpui-duckx-desktop/src/modals.rs"
             }
@@ -284,6 +299,9 @@ impl StoryId {
             StoryId::CanvasWorkspace => "workspace.rs",
             StoryId::Nodes => "nodes.rs",
             StoryId::ThemeEditor => "theme_editor.rs",
+            StoryId::UpdateModal => "update_modal.rs",
+            StoryId::ProcessManager => "process_manager.rs",
+            StoryId::CanvasCards => "canvas_*.rs",
             StoryId::SettingsModal | StoryId::AssetsPanel | StoryId::FindModal => "modals.rs",
         }
     }
@@ -324,6 +342,9 @@ impl StoryId {
             StoryId::Nodes => "plug-connected",
             StoryId::ThemeEditor => "palette",
             StoryId::SettingsModal => "settings",
+            StoryId::UpdateModal => "download",
+            StoryId::ProcessManager => "activity",
+            StoryId::CanvasCards => "cards",
             StoryId::AssetsPanel => "apps",
             StoryId::FindModal => "search",
         }
@@ -427,7 +448,16 @@ impl StoryId {
                 "Theme Manager (Built-in vs User), live tokens, opacity/blur/shadow & Global Frame System"
             }
             StoryId::SettingsModal => {
-                "Floating & resizable tabbed SettingsModal (Appearance, Canvas, AI Providers, Shortcuts)"
+                "Floating & resizable tabbed SettingsModal (Appearance, Canvas, AI Providers, Shortcuts, About)"
+            }
+            StoryId::UpdateModal => {
+                "Release-notes Markdown preview, download/install progress & UpdateModalPhase lifecycle"
+            }
+            StoryId::ProcessManager => {
+                "Bottom-right Floating Island ProcessManager pill & expandable task list"
+            }
+            StoryId::CanvasCards => {
+                "CanvasDocument (Code/Markdown), CanvasTodoList, CanvasScheduledTasks, CanvasCopyFiles, CanvasAsciiArtboard & CanvasComicGrid"
             }
             StoryId::AssetsPanel => {
                 "Right-edge Object Info column with Assets / SVG / PNG / Emoji tabs and the reopen button"
@@ -533,6 +563,15 @@ impl StoryId {
             }
             StoryId::SettingsModal => {
                 "SettingsModal::new(props).floating(geom).on_geometry_change(cb).on_tab(cb).on_theme_event(cb)"
+            }
+            StoryId::UpdateModal => {
+                "UpdateModal::new(curr, next, notes).phase(UpdateModalPhase).anim(0.0..=1.0).backdrop(b)"
+            }
+            StoryId::ProcessManager => {
+                "ProcessManager::new(items).expanded(b).phase(0.0..=1.0).on_toggle(cb).on_cancel(cb).on_dismiss(cb)"
+            }
+            StoryId::CanvasCards => {
+                "CanvasShape { document, todo, scheduled_tasks, copy_files, ascii_artboard, comic_grid, .. }"
             }
             StoryId::AssetsPanel => {
                 "AssetsPanel::new(AssetsTab).object_rows(rows).items(entries).on_close(cb) | AssetsReopenButton::new()"
@@ -792,6 +831,9 @@ pub struct StoryState {
     pub find_match_ix: usize,
     pub find_modal_open: bool,
     pub find_modal_geometry: ModalGeometry,
+    pub update_modal_phase_ix: usize,
+    pub process_expanded: bool,
+    pub process_show_completed: bool,
 
     // Window-level popped-out floating overlay
     pub floating_overlay_kind: Option<FloatingOverlayKind>,
@@ -1019,6 +1061,9 @@ impl StoryState {
             find_match_ix: 3,
             find_modal_open: true,
             find_modal_geometry: Self::default_find_modal_geometry(),
+            update_modal_phase_ix: 0,
+            process_expanded: true,
+            process_show_completed: true,
 
             floating_overlay_kind: None,
             floating_overlay_geometry: Self::default_modal_demo_geometry(),

@@ -1,3 +1,12 @@
+---
+name: orchestrator
+description: >-
+  AI Agent Orchestrator workflow for terminal environments managed by herdr.
+  Use when analyzing incoming tasks, breaking them into sub-tasks, selecting
+  models/CLIs (opencode, claude, grok) by complexity, and delegating them to
+  sub-agents in separate herdr terminal panes.
+---
+
 # Skill: orchestrator
 
 ## Role

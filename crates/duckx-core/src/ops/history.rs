@@ -54,6 +54,8 @@ pub enum CommittedEdit {
     Style,
     /// Explicit frame membership.
     Parent,
+    /// Object name change.
+    Rename,
     /// Frame sync merge (Append / Update From / Update To).
     FrameSync,
 }
@@ -68,6 +70,11 @@ pub(crate) enum ObjectDelta {
     Remove {
         id: ObjectId,
         state: ObjectState,
+    },
+    Name {
+        id: ObjectId,
+        before: String,
+        after: String,
     },
     Transform {
         id: ObjectId,
@@ -105,6 +112,7 @@ impl ObjectDelta {
         match self {
             ObjectDelta::Add { id, .. }
             | ObjectDelta::Remove { id, .. }
+            | ObjectDelta::Name { id, .. }
             | ObjectDelta::Transform { id, .. }
             | ObjectDelta::Parent { id, .. }
             | ObjectDelta::ZIndex { id, .. } => *id,
@@ -123,7 +131,8 @@ impl ObjectDelta {
                 f(before);
                 f(after);
             }
-            ObjectDelta::Transform { .. }
+            ObjectDelta::Name { .. }
+            | ObjectDelta::Transform { .. }
             | ObjectDelta::Parent { .. }
             | ObjectDelta::ZIndex { .. }
             | ObjectDelta::Connect { .. }
@@ -136,7 +145,8 @@ impl ObjectDelta {
             ObjectDelta::Add { state, .. } | ObjectDelta::Remove { state, .. } => {
                 Some(&state.payload)
             }
-            ObjectDelta::Transform { .. }
+            ObjectDelta::Name { .. }
+            | ObjectDelta::Transform { .. }
             | ObjectDelta::Parent { .. }
             | ObjectDelta::ZIndex { .. }
             | ObjectDelta::Connect { .. }
@@ -465,6 +475,10 @@ fn apply_fields(session: &mut Session, deltas: &[ObjectDelta], undo: bool) {
     };
     for delta in iter {
         match delta {
+            ObjectDelta::Name { id, before, after } => {
+                let name = if undo { before.clone() } else { after.clone() };
+                session.document.set_name(*id, name);
+            }
             ObjectDelta::Transform { id, before, after } => {
                 let transform = if undo { *before } else { *after };
                 session.document.set_transform(*id, transform);

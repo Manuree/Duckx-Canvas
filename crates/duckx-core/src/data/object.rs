@@ -102,6 +102,15 @@ impl Object {
         self.generation = generation;
     }
 
+    pub(crate) fn set_name(&mut self, name: String) -> bool {
+        if self.name == name {
+            return false;
+        }
+        self.name = name;
+        self.bump();
+        true
+    }
+
     pub(crate) fn set_parent(&mut self, parent: Option<ObjectId>) {
         if self.parent != parent {
             self.parent = parent;

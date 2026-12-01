@@ -17,8 +17,8 @@ use gpui_duckx::{
 use crate::device_frame::DeviceFrame;
 use crate::state::{DeviceMode, FloatingOverlayKind, StoryCategory, StoryId, StoryState};
 use crate::stories::{
-    bind, bind0, buttons, controls, copy_to_clipboard, dialogs, islands, modals, typography,
-    widget_gallery,
+    bind, bind0, buttons, controls, copy_to_clipboard, desktop_extras, dialogs, islands, modals,
+    typography, widget_gallery,
 };
 use crate::theme_inspector::render_theme_inspector;
 
@@ -746,6 +746,9 @@ impl Render for StoryApp {
             StoryId::SettingsModal => modals::render_settings_modal(self, cx),
             StoryId::AssetsPanel => modals::render_assets_panel(self, cx),
             StoryId::FindModal => modals::render_find_modal(self, cx),
+            StoryId::UpdateModal => desktop_extras::render_update_modal(self, cx),
+            StoryId::ProcessManager => desktop_extras::render_process_manager(self, cx),
+            StoryId::CanvasCards => desktop_extras::render_canvas_cards(self, cx),
         };
 
         let mut device_frame =

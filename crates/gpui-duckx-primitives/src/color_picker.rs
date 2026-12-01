@@ -29,7 +29,7 @@ use crate::inputs::{SegmentedControl, SegmentedOption, TextInput};
 use crate::layout::{Column, Divider, Row};
 use crate::panel::{Frame, SurfaceKind};
 use crate::text::Text;
-use crate::theme_ext::{resolve_theme, to_hsla};
+use crate::theme_ext::{InteractionState, resolve_theme, to_hsla};
 
 /// Neutrals (6 colors from the 27-color palette, DESIGN.md §6.5).
 pub const PALETTE_NEUTRALS: &[u32] = &[0xffffff, 0x40434c, 0x6b6e78, 0xf2f2f7, 0xe5e5ea, 0xd8d8dc];
@@ -1059,6 +1059,7 @@ pub struct ColorPicker {
     width: Option<Pixels>,
     disabled: bool,
     driven: bool,
+    force_state: Option<InteractionState>,
     custom_colors: Vec<Color>,
     custom_gradients: Vec<LinearGradient>,
     on_toggle_open: Option<ActionCallback>,
@@ -1090,6 +1091,7 @@ impl ColorPicker {
             width: None,
             disabled: false,
             driven: false,
+            force_state: None,
             custom_colors: Vec::new(),
             custom_gradients: Vec::new(),
             on_toggle_open: None,
@@ -1122,6 +1124,7 @@ impl ColorPicker {
             width: None,
             disabled: false,
             driven: false,
+            force_state: None,
             custom_colors: Vec::new(),
             custom_gradients: Vec::new(),
             on_toggle_open: None,
@@ -1273,6 +1276,11 @@ impl ColorPicker {
 
     pub fn density(mut self, density: Density) -> Self {
         self.density = Some(density);
+        self
+    }
+
+    pub fn force_state(mut self, state: Option<InteractionState>) -> Self {
+        self.force_state = state;
         self
     }
 
@@ -1520,7 +1528,7 @@ impl ColorPicker {
             .child(slider)
             .child(
                 div()
-                    .w(px(32.0))
+                    .w(px(sizes.button_md + sizes.inset_icon_compact))
                     .flex()
                     .justify_end()
                     .child(Text::new(readout).xs().mono().muted().theme(theme.clone())),
@@ -1789,7 +1797,7 @@ impl ColorPicker {
                 .ml(px(-thumb_size * 0.5))
                 .w(px(thumb_size))
                 .h(px(thumb_size))
-                .p(px(2.0))
+                .p(px(theme.frame.radius_min))
                 .rounded(thumb_radius)
                 .bg(to_hsla(ring_color))
                 .child(
@@ -2997,7 +3005,13 @@ impl RenderOnce for ColorPicker {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let sizes = theme.control_sizes(density);
         let small_r = px(theme.frame.radius(FrameTier::Small));
-        let interactive = !self.disabled && !self.driven;
+        let disabled =
+            self.disabled || matches!(self.force_state, Some(InteractionState::Disabled));
+        let driven = self.driven || matches!(self.force_state, Some(InteractionState::Driven));
+        let forced_hover = matches!(self.force_state, Some(InteractionState::Hover));
+        let forced_active = matches!(self.force_state, Some(InteractionState::Active));
+        let forced_danger = matches!(self.force_state, Some(InteractionState::Danger));
+        let interactive = !disabled && !driven;
 
         if self.inline_panel {
             return Self::build_panel(
@@ -3006,7 +3020,7 @@ impl RenderOnce for ColorPicker {
                 self.allow_gradient,
                 &self.custom_colors,
                 &self.custom_gradients,
-                self.disabled || self.driven,
+                disabled || driven,
                 self.on_change,
                 self.on_fill_change,
                 self.on_add_color,
@@ -3041,7 +3055,7 @@ impl RenderOnce for ColorPicker {
             .radius(px(theme.frame.radius_min))
             .checkerboard(true)
             .bordered(true)
-            .border_color(if self.open && !self.outline {
+            .border_color(if (self.open || forced_active) && !self.outline {
                 theme.accent
             } else {
                 theme.border
@@ -3053,7 +3067,7 @@ impl RenderOnce for ColorPicker {
 
         let tooltip_title = self.tooltip_title.filter(|t| !t.is_empty());
         let tooltip_description = self.tooltip_description.filter(|d| !d.is_empty());
-        let swatch_only = !self.show_hex && self.label.is_none() && !self.driven;
+        let swatch_only = !self.show_hex && self.label.is_none() && !driven;
         let hover_border = to_hsla(theme.button.border_hover);
         let has_explicit_width = self.width.is_some();
         let mut trigger = div()
@@ -3072,16 +3086,24 @@ impl RenderOnce for ColorPicker {
             .flex_row()
             .items_center()
             .rounded(small_r)
-            .bg(to_hsla(theme.field.bg))
+            .bg(to_hsla(if forced_hover {
+                theme.field.hover_bg
+            } else {
+                theme.field.bg
+            }))
             .border_1()
-            .border_color(to_hsla(if self.driven {
+            .border_color(to_hsla(if driven {
                 theme.node.driven_fg.opacity(0.6)
-            } else if self.open {
+            } else if forced_danger {
+                theme.button.danger_fg
+            } else if self.open || forced_active {
                 theme.accent
+            } else if forced_hover {
+                theme.button.border_hover
             } else {
                 theme.field.border
             }))
-            .when(self.disabled, |d| d.opacity(0.42))
+            .when(disabled, |d| d.opacity(0.42))
             .when(interactive, |d| {
                 d.cursor_pointer()
                     .hover(move |s| s.border_color(hover_border))
@@ -3114,8 +3136,10 @@ impl RenderOnce for ColorPicker {
                 Text::new(trigger_label).md()
             }
             .mono()
-            .color(if self.driven {
+            .color(if driven {
                 theme.node.driven_fg
+            } else if forced_danger {
+                theme.button.danger_fg
             } else {
                 theme.text.primary
             })

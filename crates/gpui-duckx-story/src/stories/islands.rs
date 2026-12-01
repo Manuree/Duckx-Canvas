@@ -1605,7 +1605,8 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
 
     let stage_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
 
-    let rendered_wires: Rc<Vec<(usize, NodeDemoWire, Point<Pixels>, Point<Pixels>)>> = Rc::new(
+    type RenderedWire = (usize, NodeDemoWire, Point<Pixels>, Point<Pixels>);
+    let rendered_wires: Rc<Vec<RenderedWire>> = Rc::new(
         wires
             .iter()
             .enumerate()

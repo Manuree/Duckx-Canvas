@@ -315,6 +315,9 @@ impl CodeBlock {
     }
 
     pub fn scale_metrics(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let ratio = if self.font_size > 0.0 {
             self.line_height / self.font_size
         } else {
@@ -460,6 +463,9 @@ impl Markdown {
     }
 
     pub fn scale_metrics(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let ratio = if self.font_size > 0.0 {
             self.line_height / self.font_size
         } else {

@@ -39,6 +39,27 @@ impl TessellationCache {
         self.builds
     }
 
+    pub fn len(&self) -> usize {
+        self.meshes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+    }
+
+    /// Drops cached meshes for deleted objects or superseded generations.
+    pub fn retain_live(&mut self, document: &Document) {
+        self.meshes.retain(|key, _| {
+            document
+                .object(key.id)
+                .is_some_and(|object| object.generation() == key.generation)
+        });
+    }
+
     /// Returns the local fill mesh for a path, building it on a cache miss.
     ///
     /// Image objects have no path mesh. A pure translation keeps the same
@@ -257,6 +278,11 @@ mod tests {
         assert!(doc.object(id).unwrap().generation() > 1);
         cache.mesh(&doc, id, 1.0).unwrap();
         assert_eq!(cache.build_count(), 2);
+        assert_eq!(cache.len(), 2);
+        cache.retain_live(&doc);
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 
     #[test]
@@ -273,6 +299,11 @@ mod tests {
         assert!(doc.object(id).unwrap().generation() > 1);
         cache.mesh(&doc, id, 1.0).unwrap();
         assert_eq!(cache.build_count(), 2);
+        assert_eq!(cache.len(), 2);
+        cache.retain_live(&doc);
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 
     #[test]
@@ -326,6 +357,11 @@ mod tests {
         assert!(doc.object(id).unwrap().generation() > generation);
         cache.mesh(&doc, id, 1.0).unwrap();
         assert_eq!(cache.build_count(), 2);
+        assert_eq!(cache.len(), 2);
+        cache.retain_live(&doc);
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 
     #[test]

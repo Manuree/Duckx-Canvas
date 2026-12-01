@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::AssetId;
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
@@ -16,7 +17,6 @@ use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
-use crate::AssetId;
 
 /// How a frame merge resolves members the target already has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,10 +319,8 @@ pub(crate) fn merge_snapshot_into(
 
     // 4. Internal wires, skipping any the target already has.
     for wire in &snapshot.wires {
-        let (Some(&from), Some(&to)) = (
-            key_to_id.get(&wire.from_key),
-            key_to_id.get(&wire.to_key),
-        ) else {
+        let (Some(&from), Some(&to)) = (key_to_id.get(&wire.from_key), key_to_id.get(&wire.to_key))
+        else {
             continue;
         };
         if let Ok(connection_id) = document.connect(from, wire.from_socket, to, wire.to_socket)
@@ -355,9 +353,7 @@ pub fn merge_frame_into_document(
         .filter(|delta| {
             matches!(
                 delta,
-                ObjectDelta::Add { .. }
-                    | ObjectDelta::Remove { .. }
-                    | ObjectDelta::Payload { .. }
+                ObjectDelta::Add { .. } | ObjectDelta::Remove { .. } | ObjectDelta::Payload { .. }
             )
         })
         .count()
@@ -451,10 +447,8 @@ fn insert_frame_snapshot(
     }
 
     for wire in &snapshot.wires {
-        let (Some(&from), Some(&to)) = (
-            key_to_id.get(&wire.from_key),
-            key_to_id.get(&wire.to_key),
-        ) else {
+        let (Some(&from), Some(&to)) = (key_to_id.get(&wire.from_key), key_to_id.get(&wire.to_key))
+        else {
             continue;
         };
         if let Ok(connection_id) = document.connect(from, wire.from_socket, to, wire.to_socket)
@@ -565,7 +559,10 @@ impl OneShot for SetFrameSource {
         let after = Payload::Frame(after);
         session.document.retain_payload(&state.payload);
         session.document.retain_payload(&after);
-        if !session.document.replace_payload(self.frame_id, after.clone()) {
+        if !session
+            .document
+            .replace_payload(self.frame_id, after.clone())
+        {
             session.document.release_payload(&state.payload);
             session.document.release_payload(&after);
             return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
@@ -613,7 +610,9 @@ impl OneShot for MergeFrameFrom {
             .filter(|delta| {
                 matches!(
                     delta,
-                    ObjectDelta::Add { .. } | ObjectDelta::Remove { .. } | ObjectDelta::Payload { .. }
+                    ObjectDelta::Add { .. }
+                        | ObjectDelta::Remove { .. }
+                        | ObjectDelta::Payload { .. }
                 )
             })
             .count();
@@ -969,10 +968,7 @@ mod tests {
         )
         .expect("append");
         assert_eq!(frame_members(&package, written).len(), 1);
-        assert_eq!(
-            package.object(written).unwrap().key(),
-            snapshot.frame_key
-        );
+        assert_eq!(package.object(written).unwrap().key(), snapshot.frame_key);
         assert_eq!(
             package.object_payload(written).unwrap(),
             Payload::Frame({
@@ -992,8 +988,13 @@ mod tests {
                 .is_done()
         );
         let updated = FrameSnapshot::capture(source.document(), source_frame).expect("capture");
-        let changed =
-            merge_frame_into_document(&mut package, written, &updated, FrameSyncMode::UpdateAll, None);
+        let changed = merge_frame_into_document(
+            &mut package,
+            written,
+            &updated,
+            FrameSyncMode::UpdateAll,
+            None,
+        );
         assert_eq!(changed, 1, "the new member is the only change");
         assert_eq!(frame_members(&package, written).len(), 2);
         assert_eq!(

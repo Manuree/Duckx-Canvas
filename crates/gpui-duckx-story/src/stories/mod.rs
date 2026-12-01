@@ -2,6 +2,7 @@
 
 pub mod buttons;
 pub mod controls;
+pub mod desktop_extras;
 pub mod dialogs;
 pub mod islands;
 pub mod modals;

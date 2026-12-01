@@ -247,12 +247,14 @@ impl Editor {
             return;
         }
         let (task_id, _) = self.tasks.start_with_icon(
-            TaskKind::NodeCompute,
-            "cpu",
-            job.title.clone(),
-            None,
-            None,
-            true,
+            crate::tasks::TaskStart {
+                kind: TaskKind::NodeCompute,
+                icon: "cpu",
+                title: job.title.clone(),
+                detail: None,
+                progress: None,
+                cancellable: true,
+            },
             Arc::clone(&job.cancel_flag),
         );
         job.task_id = Some(task_id);

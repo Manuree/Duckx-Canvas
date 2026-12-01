@@ -8,7 +8,7 @@ use gpui::{
     App, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, Styled, Window, div, px,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Frame, Modal, ModalBackdrop, ProgressBar, Row, SurfaceKind, Text, resolve_theme,
+    Badge, Button, Frame, Modal, ModalBackdrop, ProgressBar, SurfaceKind, Text, resolve_theme,
 };
 use gpui_duckx_theme::{Density, TextSize, Theme, UI_FONT_FAMILY};
 
@@ -162,10 +162,13 @@ impl RenderOnce for UpdateModal {
         // Busy: the download thread keeps running, so the dialog cannot be dismissed.
         let on_cancel = if busy { None } else { self.on_cancel.clone() };
 
-        let mut versions = Row::new()
-            .fill()
-            .gap_small()
+        let versions = Frame::medium()
+            .transparent()
+            .row()
+            .align_center()
+            .fill_width()
             .theme(theme.clone())
+            .density(density)
             .child(
                 Badge::new(format!("Installed v{}", self.current_version))
                     .color(theme.text.muted)
@@ -179,18 +182,18 @@ impl RenderOnce for UpdateModal {
                     .filled(true)
                     .theme(theme.clone())
                     .density(density),
-            );
-        if let Some(date) = self.published {
-            versions = versions.child(
-                div().flex_1().min_w_0().flex().justify_end().child(
-                    Text::new(format!("Published {date}"))
-                        .xs()
-                        .muted()
-                        .nowrap()
-                        .theme(theme.clone()),
-                ),
-            );
-        }
+            )
+            .when_some(self.published, |row, date| {
+                row.child(
+                    div().flex_1().min_w_0().flex().justify_end().child(
+                        Text::new(format!("Published {date}"))
+                            .xs()
+                            .muted()
+                            .nowrap()
+                            .theme(theme.clone()),
+                    ),
+                )
+            });
 
         let font_size = px(theme.typography.size(TextSize::Md));
         let style = MarkdownStyle {
@@ -317,7 +320,15 @@ impl RenderOnce for UpdateModal {
             .action(cancel_btn)
             .action(update_btn);
         if let Some(status) = status {
-            modal = modal.child(status);
+            modal = modal.child(
+                Frame::medium()
+                    .transparent()
+                    .col()
+                    .fill_width()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(status),
+            );
         }
         if let Some(cb) = on_cancel.clone() {
             modal = modal.on_close(move |w, cx| cb(w, cx));

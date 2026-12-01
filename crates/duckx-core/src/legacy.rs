@@ -1,10 +1,11 @@
 //! Read-only import of legacy `.duckx` version 4 (ROADMAP 2.9).
 //!
-//! Image, rectangle, and text objects map onto the current document. Every
-//! other kind, broken object file, node connection, link relationship, and
-//! frame archive is listed in [`LegacyImport`] instead of being dropped
-//! silently. Rectangle fill and stroke still have no payload field. Text keeps
-//! its typography, fill, and stroke. Hyperlinks on a text object are ignored.
+//! Imports 16 legacy object kinds into the current document model (including
+//! `Image`, `Rectangle`, `Ellipse`, `Polygon`, `Path`, `Draw`, `Line`, `Text`,
+//! `CodeBlock`, `Markdown`, `Frame`, `Bookmark`, `TodoList`, `ScheduledTasks`,
+//! `CopyFiles`, `AsciiArtboard`, and `ComicGrid`), while reporting any
+//! unsupported/broken entries, legacy node graphs, or link relationships in
+//! [`LegacyImport`] instead of dropping data silently.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -1004,14 +1005,12 @@ fn convert_copy_files(object: serde_json::Value) -> Option<(String, Transform2D,
         .from_summary_status
         .as_deref()
         .and_then(CopyFilesSummaryStatus::parse)
-        .or_else(|| {
-            if cf.new_in_from_count > 0 {
-                Some(CopyFilesSummaryStatus::New)
-            } else if cf.modified_in_from_count > 0 {
-                Some(CopyFilesSummaryStatus::Modified)
-            } else {
-                None
-            }
+        .or(if cf.new_in_from_count > 0 {
+            Some(CopyFilesSummaryStatus::New)
+        } else if cf.modified_in_from_count > 0 {
+            Some(CopyFilesSummaryStatus::Modified)
+        } else {
+            None
         });
     let mut payload = CopyFiles::with_label(label);
     payload.width = cf.size.width;

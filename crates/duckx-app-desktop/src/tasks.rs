@@ -104,43 +104,51 @@ impl TaskManager {
         cancellable: bool,
     ) -> (TaskId, Arc<AtomicBool>) {
         self.start_with_icon(
-            kind,
-            kind.default_icon(),
-            title,
-            detail,
-            progress,
-            cancellable,
+            TaskStart {
+                kind,
+                icon: kind.default_icon(),
+                title: title.into(),
+                detail,
+                progress,
+                cancellable,
+            },
             Arc::new(AtomicBool::new(false)),
         )
     }
 
     pub fn start_with_icon(
         &mut self,
-        kind: TaskKind,
-        icon: &'static str,
-        title: impl Into<String>,
-        detail: Option<String>,
-        progress: Option<f32>,
-        cancellable: bool,
+        spec: TaskStart,
         cancel_flag: Arc<AtomicBool>,
     ) -> (TaskId, Arc<AtomicBool>) {
         self.next_id = self.next_id.saturating_add(1);
         let id = TaskId(self.next_id);
         self.tasks.push(ManagedTask {
             id,
-            kind,
-            icon,
-            title: title.into(),
-            detail,
-            progress: progress.map(|p| p.clamp(0.0, 1.0)),
+            kind: spec.kind,
+            icon: spec.icon,
+            title: spec.title,
+            detail: spec.detail,
+            progress: spec.progress.map(|p| p.clamp(0.0, 1.0)),
             status: TaskStatus::Running,
-            cancellable,
+            cancellable: spec.cancellable,
             cancel_flag: Arc::clone(&cancel_flag),
             finished_at: None,
         });
         (id, cancel_flag)
     }
+}
 
+pub struct TaskStart {
+    pub kind: TaskKind,
+    pub icon: &'static str,
+    pub title: String,
+    pub detail: Option<String>,
+    pub progress: Option<f32>,
+    pub cancellable: bool,
+}
+
+impl TaskManager {
     pub fn parse_process_id(process_id: &str) -> Option<TaskId> {
         process_id
             .strip_prefix("task-")

@@ -187,7 +187,7 @@ impl Editor {
         std::thread::Builder::new()
             .name("duckx-image-import".to_string())
             .spawn(move || {
-                let worker_count = total.min(4).max(1);
+                let worker_count = total.clamp(1, 4);
                 let cursor = std::sync::Mutex::new(image_paths.into_iter().enumerate());
                 let done_counter = std::sync::atomic::AtomicUsize::new(0);
                 std::thread::scope(|scope| {

@@ -8,12 +8,12 @@ use duckx_core::{
 };
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, SharedString, Styled, div, prelude::*, px, rgba,
+    MouseDownEvent, ParentElement, Pixels, SharedString, Styled, div, prelude::*, px,
 };
 use gpui_duckx::{
-    Button, Density, Divider, DropdownOption, Frame, FrameTier, Icon, MONO_FONT_FAMILY,
+    Button, Color, Density, Divider, DropdownOption, Frame, FrameTier, Icon, MONO_FONT_FAMILY,
     NumberInput, ObjectBar, ObjectBarColor, ObjectBarFollow, ObjectBarItem, ObjectBarPopover,
-    PopoverPlacement, Row, Text as UiText, Theme, chrome_layout, to_hsla,
+    PopoverPlacement, Row, Text as UiText, TextSize, Theme, chrome_layout, to_hsla,
 };
 
 use crate::comic::ComicEditTool;
@@ -189,6 +189,13 @@ impl Editor {
         Some(bar.follow_with(follow))
     }
 
+    /// Whether the workspace is currently showing a top-docked (fixed) [`ObjectBar`].
+    pub(crate) fn has_docked_object_bar(&self) -> bool {
+        let tool = self.session.context().tool();
+        matches!(tool, ToolKind::Node | ToolKind::Frame)
+            || (tool == ToolKind::Draw && self.selected_draw_id().is_none())
+    }
+
     /// Top-docked [`ObjectBar`] when the Draw tool is active without a selected Draw layer.
     pub(crate) fn draw_tool_bar(
         &self,
@@ -217,6 +224,32 @@ impl Editor {
             density,
             cx,
         ))
+    }
+
+    /// Fixed top-docked [`ObjectBar`] when the Frame tool is active.
+    pub(crate) fn frame_tool_bar(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectBar> {
+        if self.session.context().tool() != ToolKind::Frame {
+            return None;
+        }
+        let view = cx.entity();
+        Some(
+            ObjectBar::empty()
+                .id("canvas-frame-tool-bar")
+                .section([ObjectBarItem::button("frame-append", "Append")
+                    .icon("package-import")
+                    .tooltip("Append")
+                    .tooltip_description("Append frames from another .duckx file")
+                    .on_click(move |window, cx| {
+                        view.update(cx, |this, cx| this.append_frames_from_file(window, cx));
+                    })])
+                .theme(theme.clone())
+                .density(density),
+        )
     }
 
     fn draw_bar(
@@ -910,6 +943,7 @@ impl Editor {
                             .show_steppers(false)
                             .show_label(false)
                             .width(NumberInput::compact_digits_width(3, theme, density))
+                            .tooltip("Corner radius")
                             .on_change({
                                 let view = view.clone();
                                 move |value, _, cx| {
@@ -1155,22 +1189,15 @@ impl Editor {
                     }),
             ])
             .section([
-                ObjectBarItem::icon_button("frame-append", "package-import")
-                    .tooltip("Append")
-                    .tooltip_description("Append frames from another .duckx file")
-                    .on_click({
-                        let view = view.clone();
-                        move |window, cx| {
-                            view.update(cx, |this, cx| this.append_frames_from_file(window, cx));
-                        }
-                    }),
                 ObjectBarItem::icon_button("frame-update-from", "refresh")
                     .tooltip("Update from")
                     .tooltip_description("Update this frame from its source .duckx file")
                     .on_click({
                         let view = view.clone();
                         move |window, cx| {
-                            view.update(cx, |this, cx| this.update_frame_from_source(id, window, cx));
+                            view.update(cx, |this, cx| {
+                                this.update_frame_from_source(id, window, cx)
+                            });
                         }
                     }),
                 ObjectBarItem::icon_button("frame-update-to", "package-export")
@@ -2588,25 +2615,14 @@ impl Editor {
                 }
             })
             .content(move |theme, density| {
-                let save_btn = div()
+                let save_btn = Button::icon_square("plus")
                     .id("style-preset-save")
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(STYLE_PRESET_SWATCH_SIZE))
-                    .rounded(px(theme.frame.radius(FrameTier::Small)))
-                    .border_1()
-                    .border_color(to_hsla(theme.border))
-                    .cursor_pointer()
-                    .hover({
-                        let hover_bg = to_hsla(theme.button_hover_bg());
-                        move |s| s.bg(hover_bg)
-                    })
-                    .on_mouse_down(MouseButton::Left, {
+                    .width(px(STYLE_PRESET_SWATCH_SIZE))
+                    .height(px(STYLE_PRESET_SWATCH_SIZE))
+                    .tooltip("Save style preset")
+                    .on_click({
                         let view = view.clone();
-                        move |_, _, cx| {
-                            cx.stop_propagation();
+                        move |_, cx| {
                             view.update(cx, |this, cx| {
                                 this.styles.preset_context_menu = None;
                                 this.save_style_preset_from_selected(cx);
@@ -2614,12 +2630,8 @@ impl Editor {
                             });
                         }
                     })
-                    .child(
-                        Icon::new("plus")
-                            .size(px(density.sizes().icon_small))
-                            .color(theme.text.secondary)
-                            .theme(theme.clone()),
-                    );
+                    .theme(theme.clone())
+                    .density(density);
 
                 let divider = Divider::vertical().length(px(28.0)).theme(theme.clone());
 
@@ -2635,7 +2647,7 @@ impl Editor {
                         )
                         .into_any_element()
                 } else {
-                    let gap = theme.frame.gap(FrameTier::Large);
+                    let gap = theme.frame.gap(FrameTier::Medium);
                     let swatches: Vec<AnyElement> = matching_presets
                         .iter()
                         .map(|preset| style_preset_swatch(preset, theme, &view))
@@ -2661,7 +2673,7 @@ impl Editor {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(theme.frame.gap(FrameTier::Large)))
+                    .gap(px(theme.frame.gap(FrameTier::Medium)))
                     .on_mouse_down(MouseButton::Left, {
                         let view = view.clone();
                         move |_, _, cx| {
@@ -2689,6 +2701,7 @@ fn style_preset_swatch(
     let swatch_radius = px(look.radius.min(STYLE_PRESET_SWATCH_SIZE * 0.5));
     let hover_pad = px(STYLE_PRESET_SWATCH_HOVER_PADDING);
     let ring_color = to_hsla(theme.button_hover_bg());
+    let text_lg = px(theme.typography.size(TextSize::Lg));
     let apply_id = preset.id.clone();
     let delete_id = preset.id.clone();
 
@@ -2701,7 +2714,7 @@ fn style_preset_swatch(
         .p(hover_pad)
         .rounded(swatch_radius + hover_pad)
         .border_2()
-        .border_color(rgba(0x00000000))
+        .border_color(to_hsla(Color::TRANSPARENT))
         .hover(move |s| s.border_color(ring_color))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, {
@@ -2740,7 +2753,7 @@ fn style_preset_swatch(
                 .when_some(look.text_color, |d, color| {
                     d.flex().items_center().justify_center().child(
                         div()
-                            .text_size(px(16.0))
+                            .text_size(text_lg)
                             .font_weight(FontWeight::BOLD)
                             .text_color(to_hsla(ui_color(color)))
                             .child("Aa"),

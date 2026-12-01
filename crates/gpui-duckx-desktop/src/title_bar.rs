@@ -291,7 +291,7 @@ impl RenderOnce for WindowTitleBar {
                         .map(|(id, icon, hover, area, cb)| {
                             let is_close = area == WindowControlArea::Close;
                             let mut ic = Icon::new(icon)
-                                .size(px(sizes.icon_small))
+                                .fill_height()
                                 .color(theme.text.secondary)
                                 .theme(theme.clone());
                             if is_close {
@@ -307,6 +307,7 @@ impl RenderOnce for WindowTitleBar {
                                 .id(id)
                                 .w(px(btn_side))
                                 .h(px(btn_side))
+                                .p(px(sizes.inset_icon_medium))
                                 .flex()
                                 .items_center()
                                 .justify_center()

@@ -1813,10 +1813,14 @@ fn render_frame_section(
         .theme(theme.clone())
         .density(density)
         .child(
-            Row::new()
-                .fill()
+            Frame::medium()
+                .transparent()
+                .row()
+                .align_center()
                 .justify_between()
+                .fill_width()
                 .theme(theme.clone())
+                .density(density)
                 .child(
                     Text::new(format!("Large R={:.0}", theme.frame.large.radius))
                         .xs()

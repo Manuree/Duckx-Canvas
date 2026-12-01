@@ -3358,10 +3358,11 @@ impl NodeDisplay {
             .items_center()
             .gap(px(gap))
             .when_some(self.socket_type, |d, ty| {
+                let dot_size = px(sizes.icon_xs * 0.8);
                 d.child(
                     div()
-                        .w(px(8.0))
-                        .h(px(8.0))
+                        .w(dot_size)
+                        .h(dot_size)
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(to_hsla(ty.color(theme))),

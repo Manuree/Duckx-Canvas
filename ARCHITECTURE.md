@@ -104,22 +104,22 @@ Inspired by Blender's architecture (`bpy`), the application is split into a **pl
 | **Pure UI & OS Window Integration** (GPU surface rendering, Floating Island animations, PIP topmost window, Screen Eyedropper, IME text input) | `gpui-duckx-*` / `duckx-app-*` | Handled natively by the platform UI kit and app shell; sends final values into Core via `ops`. |
 
 ### 3.5 Node System (Pull-Based Output Sinks & Object Sockets)
-- **Processing nodes (`Payload::Node`) & canvas object sockets:** Every object kind can participate in the graph. `Image` objects are source-only (`image`, `width`, `height`, `name`), while `Payload::Node` provides dedicated processing/sink nodes (`ImageOutput`, `Invert`, `Levels`, `Value`, `Math`). Nodes use click-to-place at standard fixed width with content-driven height (`supports_resize() == false`, `supports_rotation() == false`).
-- **Socket schema per object kind:** each kind declares its inputs/outputs statically: `SocketDef { key: SocketKey, ty: SocketType, dir: In | Out, multi: bool }`.
+- **Processing nodes (`Payload::Node`) & canvas object sockets:** Every object kind can participate in the graph. `Image` objects are source-only (`image`, `width`, `height`, `name`), while `Payload::Node` provides 21 `NodeKind` variants (including `ImageOutput`, image adjustment/filter/channel/transform/blend/resize/blank processing nodes, and 7 lightweight scalar/color/vector/compare/logic nodes: `Value`, `Math`, `Mix`, `Color`, `VectorXy`, `Compare`, `Logic`). Nodes use click-to-place and support frame resizing (`supports_resize() == true`, `ResizeMode::FrameBounds`, `supports_rotation() == false`): most nodes resize width only (`width_locked`), while `ImageOutput` resizes both axes (`height_locked`), and holding `Ctrl` scales `content_scale`.
+- **Socket schema per object kind:** each kind declares its inputs/outputs statically: `SocketDef { key: SocketKey, ty: SocketType, dir: In | Out, multi: bool, mask: bool, input_accepts: &[SocketType] }`.
   - `SocketKey` is a stable string (e.g. `"image"`, `"width"`, `"height"`, `"name"`, `"amount"`, `"result"`) — never an index — so `.duckx` files survive socket additions/removals.
-  - `SocketType`: `Number`, `Text`, `Color`, `Image`, `Vec2`, `Bool`, `Path`, `Vector`. Compatibility (and any implicit conversion) is defined by one table, `types_compatible` in `duckx-core::data::nodes`.
+  - `SocketType`: `Number`, `Text`, `Color`, `Image`, `Vec2`, `Bool`, `Path`, `Style`. Compatibility (and any implicit conversion) is defined by one table, `types_compatible` (plus `SocketDef::input_accepts` overrides) in `duckx-core::data::nodes`.
 - **Connection:** `Connection { id: ConnectionId, from: (ObjectId, SocketKey), to: (ObjectId, SocketKey) }`.
   - Distinct from visual `Link` (`LinkId`), which carries no data.
   - `node.connect` / `node.rewire` `poll()` reject type mismatches and cycles at creation time.
 - **Driven values are derived, not stored:** a connected input overrides the node's own parameter during evaluation; history records only connect/rewire/disconnect and node parameter edits, never evaluated buffers.
-- **Evaluation:** pull-based from `ImageOutput` sinks in `duckx-render::node_eval::NodeEvalEngine`, reading immutable `NodeEvalSnapshot`s off-thread with strip-level (`64`-row) `AtomicBool` cancellation, LRU intermediate caching, configurable auto debounce (default `150 ms`), preview downscaling (`100% / 75% / 50% / 25%` or custom longest-edge px), full-res auto-save without creating missing directories, and `ProcessManager` (`TaskKind::NodeCompute`) promotion (`>= 300 ms` or full-res) where cancelling also disables `auto_enabled` via `Session::exec(SetNode)`. Lightweight scalar nodes (`Value`, `Math`) evaluate synchronously.
+- **Evaluation:** pull-based from `ImageOutput` sinks in `duckx-render::node_eval::NodeEvalEngine`, reading immutable `NodeEvalSnapshot`s off-thread with strip-level (`64`-row) `AtomicBool` cancellation, LRU intermediate caching, configurable auto debounce (default `150 ms`), preview downscaling (`100% / 75% / 50% / 25%` or custom longest-edge px), full-res auto-save without creating missing directories, and `ProcessManager` (`TaskKind::NodeCompute`) promotion (`>= 300 ms` or full-res) where cancelling also disables `auto_enabled` via `Session::exec(SetNode)`. The 7 lightweight nodes evaluate synchronously.
 - **UI contract (fixed Node `ObjectBar` & `get_socket()`):** clicking the Node tool (`O`) opens a fixed top-docked `ObjectBar` with `get_socket()` and node placement triggers. Only connected sockets render as exterior socket chips unless `get_socket()` or an output rail opens `SocketPicker`.
 
 ### 3.6 Canvas Object Creation & Transform Contract
-- **Unified Box-Draw Creation (`BoxDraft`):** Rectangular/box objects (`Rectangle`, `Ellipse`, `Polygon`, `Text`, and future `Code`, `Markdown`, `Frame`, `Todo`, `Table`, etc.) share one drag-to-place interaction: dashed outline preview during drag, `Shift` constrains to a square, `Escape` cancels cleanly, a plain click (`< CLICK_PX`) falls back to centered default dimensions, and commit executes a single `AddObject` undo step before returning to `Select` (or entering inline edit for `Text`).
-- **Two Resize Modes (`ResizeMode`):** Every `Payload` variant must exhaustively implement `Payload::resize_mode()`, `Payload::set_frame_size()`, and `Payload::scale_parameters()`:
-  - `ResizeMode::TransformScale`: geometry/raster objects (`Path`, `Image`) resize via `Transform2D::scale`.
-  - `ResizeMode::FrameBounds`: container/content objects (`Text`, and future document/utility blocks) resize by updating payload `(width, height)` in world units and normalizing `Transform2D::scale` to unit magnitude so inner layout wraps and flows at authored proportions.
+- **Unified Box-Draw Creation (`BoxDraft`):** Rectangular/box objects (`Rectangle`, `Ellipse`, `Polygon`, `Text`, `CodeBlock`, `Markdown`, `Frame`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, `ComicGrid`, etc.) share one drag-to-place interaction: dashed outline preview during drag, `Shift` constrains to a square, `Escape` cancels cleanly, a plain click (`< CLICK_PX`) falls back to centered default dimensions, and commit executes a single `AddObject` undo step before returning to `Select` (or entering inline edit for `Text`).
+- **Two Resize Modes (`ResizeMode`):** Every `Payload` variant must exhaustively implement `Payload::resize_mode()`, `Payload::set_frame_size()`, and `Payload::scale_parameters()` (note `Bookmark` has `supports_resize() == false`):
+  - `ResizeMode::TransformScale`: geometry/raster objects (`Path`, `Draw`, `Line`, `Image`) resize via `Transform2D::scale`.
+  - `ResizeMode::FrameBounds`: container/content objects (`Text`, `CodeBlock`, `Markdown`, `Frame`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, `ComicGrid`, `Node`) resize by updating payload bounds/width in world units (`set_frame_size`) and normalizing `Transform2D::scale` to unit magnitude so inner layout wraps and flows at authored proportions.
 - **Frame-Only by Default, `Ctrl` for Proportional Scaling:** `ScaleModal` pins the opposite edge/corner and locks corner aspect ratio unless `Shift` is held. Without `Ctrl`, only the outer frame resizes while authored content metrics and border/corner styles stay unchanged. Holding `Ctrl` scales payload parameters (`Payload::scale_parameters(factor)`) from the gesture-start baseline (reverting cleanly if `Ctrl` is released mid-drag, rolling back on `Escape`, and recording one `TransformScale` undo delta on confirm).
 - **Zoom-Only Content Projection:** Projectors and editors scale authored typography and internal UI metrics strictly by `viewport.zoom()`, never by `transform.scale`.
 
@@ -163,7 +163,7 @@ From inspecting the legacy codebase (`Duckx-GPUI`), we adopt five critical perfo
 - **New Design:**
   - `duckx-core` maintains a 2D **Spatial Index (R-Tree / Grid BVH)** of world-space Axis-Aligned Bounding Boxes (AABB), updated incrementally when an object's transform or geometry changes.
   - **Viewport Culling:** On every frame, the UI queries `core.query_viewport(viewport_rect)` and only builds GPUI elements for objects actually visible on screen.
-  - **Fast Hit-Testing:** Click selection and marquee selection query the spatial index in $O(\log N)$ instead of scanning every object.
+  - **Fast Hit-Testing:** Click selection and marquee queries cull against the spatial index first, then desktop click hit-testing runs `gpui_duckx_desktop::hit_test_shapes` over the visible projected shapes in screen coordinates.
 
 ### 5.3 Dirty-Flag & Generation-Tracked Render Cache (`duckx-render`)
 - `PathGeometryCache` caches fillet-resolved local `Arc<[PathPoint]>` per `(ObjectId, generation)` for vector-path frontends such as GPUI's `PathBuilder`, while `TessellationCache` caches Lyon fill meshes per `(ObjectId, generation, quantized_zoom)` for raw-mesh GPU/Wasm backends, and `DecodeCache` caches decoded/rotated raster images by `AssetId`.
@@ -247,12 +247,17 @@ duckx-canvas/
 │   │       ├── lib.rs
 │   │       ├── id.rs              #    Generational IDs (ObjectId, AssetId, LinkId, ConnectionId)
 │   │       ├── host.rs            #    PlatformHost, TextMeasurer, ClipboardEffects traits
+│   │       ├── bento.rs           #    Automatic Bento Grid layout solver
+│   │       ├── clipboard.rs       #    OS-agnostic clipboard bundle & connection remap
+│   │       ├── draw_ink.rs        #    Freehand stroke simplification & smoothing
+│   │       ├── math.rs            #    2D affine transforms, AABB, snapping
+│   │       ├── session.rs         #    Editing session & active modal operator host
+│   │       ├── style.rs           #    Copy/paste style snapshot helpers
 │   │       ├── data/              #    Document, AssetStore, SpatialIndex, payloads,
 │   │       │                      #    nodes.rs (socket schema) + graph.rs (connections, cycle check, evaluator)
 │   │       ├── context/           #    Selection, EditorMode, ToolKind (as_id/from_id), Viewport
 │   │       ├── ops/               #    Operator trait, One-shot ops, Modal ops (incl. PayloadEdit),
 │   │       │                      #    view_state.rs (non-history setters), History, node connect/disconnect
-│   │       ├── math/              #    2D affine transforms, AABB, snapping, bento layout
 │   │       ├── io.rs              #    Unified .duckx loader + shared save/snapshot pipeline
 │   │       ├── io_v2.rs           #    .duckx v2 split-JSON zip archive reader/writer
 │   │       └── legacy.rs          #    Read-only legacy v4 import
@@ -305,20 +310,19 @@ duckx-canvas/
 
 ### Migration notes
 - **Format version 2 (current):** structured zip package written by `duckx-core::io_v2`:
-  - `manifest.json` (`format_version: 2`, metadata `DocumentMeta`, asset extensions/compression hints)
-  - `canvas.json` (`view` [`SavedView`], `selection` `Vec<[u32; 2]>`, `order` `Vec<[u32; 2]>`)
+  - `manifest.json` (`format: "duckx"`, `version: 2`, `app_name`, `app_version`, `saved_at`, `counts`)
+  - `canvas.json` (`view` [`SavedView`], `selection` `Vec<String>` (`"o1"`, `"n1"`), `order` `Vec<String>`)
   - `objects.json` (canvas objects & non-node payloads)
-  - `graph/nodes.json` (processing nodes `Payload::Node` — omitted or empty array when unused)
-  - `graph/wires.json` (connections formatted as `"o<idx>.<socket>" -> "o<idx>.<socket>"` using object/node IDs and stable `SocketKey`s)
+  - `graph/nodes.json` (processing nodes `Payload::Node` — always written, empty array when unused, and required on read)
+  - `graph/wires.json` (connections formatted as `"o<idx>.<socket>"` / `"n<idx>.<socket>"` using object/node IDs and stable `SocketKey`s)
   - `assets/<sha256>.<ext>` (content-addressed blobs, `Stored` when pre-compressed, `Deflated` otherwise).
   Writes stream via `DuckxSaveSnapshot::write_atomic` (temp file + `sync_all` + rename). Unknown JSON fields and unknown zip entries are rejected strictly.
-- **Unified loader (`load_duckx_package`):** auto-detects v2 (`manifest.json`) vs legacy v4 (`document.json`) and returns `LoadedPackage` with `PackageOrigin::V2` or `PackageOrigin::LegacyV4(LegacyReport)`. Old `.duckx` v1 archives are intentionally unsupported after the v2 redesign.
+- **Unified loader (`load_duckx_package`):** auto-detects v2 (`manifest.json`), v1 (`duckx.json`), and legacy v4 (`document.json`), returning `LoadedPackage` with `PackageOrigin::V2`, `PackageOrigin::V1`, or `PackageOrigin::LegacyV4(LegacyReport)`.
 - **Legacy v4 → new (`duckx-core::legacy`, read-only):**
   - Legacy object id `n` becomes `ObjectId(n:1)`; manifest order becomes z order.
   - Transform: legacy places the scaled box with its top-left at `position` and rotates around that box's center. Core translation = `position + size * (scale - 1) / 2`; `rotation_degrees` becomes radians.
-  - Images: `asset_path` bytes are re-hashed into `AssetId` (nanoid names are dropped). Shapes (`rectangle`, `ellipse`, `polygon`, `path`) keep geometry, corner radius, fill, stroke, and dash parameters.
-  - Every other kind, broken object file, `node_connections.json`, `link_relationship.json`, and `frames/` manifest is reported in `LegacyImport`, not dropped silently.
-  - Socket mapping: legacy `NodeObject` sockets (`u32` ids) → object-kind `SocketKey`s and `NodeConnection` → `Connection`. Table *(TBD, Phase 4, once node kinds exist)*.
+  - Imports **16** legacy object kinds (`Image`, `Rectangle`, `Ellipse`, `Polygon`, `Path`, `Draw`, `Line`, `Text`, `CodeBlock`, `Markdown`, `Frame`, `Bookmark`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, and `ComicGrid`) with geometry, fill/stroke/dash, assets (re-hashed into `AssetId`), and block payloads.
+  - Unsupported or broken object files, legacy node connections, link relationships, and frames manifests are reported in `LegacyImport`, not dropped silently.
 
 ## 9. UI Architecture Principles
 

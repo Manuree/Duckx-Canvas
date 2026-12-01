@@ -165,8 +165,7 @@ impl Render for Editor {
         let session = &self.session;
         let (mut shapes, mut selections, grid) = project_with_documents(
             session,
-            theme.accent,
-            placeholder_fill,
+            (theme.accent, placeholder_fill),
             doc_view,
             |asset, degrees| images.frame(window, asset, degrees),
             |asset| image_loading_map.get(&asset).copied(),
@@ -253,7 +252,13 @@ impl Render for Editor {
             .on_confirm({
                 let view = cx.entity();
                 move |_, cx| {
-                    view.update(cx, |this, cx| this.confirm_pen(cx));
+                    view.update(cx, |this, cx| {
+                        if this.frame_sync.has_pending_append() {
+                            this.confirm_pending_frame_append(cx);
+                        } else {
+                            this.confirm_pen(cx);
+                        }
+                    });
                 }
             })
             .on_toggle_edit({
@@ -679,6 +684,9 @@ impl Render for Editor {
                             .max(px(0.0));
                         Some((layout.label_bounds, paint))
                     }
+                    (EditTarget::FrameName(_), Payload::Frame(_)) => {
+                        frame::frame_name_edit_spec(bounds, &theme, density, zoom)
+                    }
                     _ => None,
                 }
             });
@@ -708,11 +716,15 @@ impl Render for Editor {
         } else if let Some(ghost) = self.placement_preview_overlay(&theme) {
             extra_stage_overlay = Some(ghost);
         }
+        let frame_labels_layer = self.frame_labels_stage_layer(&theme, density, cx);
         let place_search =
             self.place_search_overlay(&theme, density, size(px(screen.x), px(screen.y)), cx);
         let flip_progress = self.flip_progress_overlay(&theme, density);
         let text_extract_progress = self.text_extract_progress_overlay(&theme, density);
         let mut stage_layers = Vec::new();
+        if let Some(frame_labels) = frame_labels_layer {
+            stage_layers.push(frame_labels);
+        }
         if let Some(nodes) = node_stage_layer {
             stage_layers.push(nodes);
         }
@@ -735,6 +747,11 @@ impl Render for Editor {
             workspace = workspace.object_bar(bar);
             // Selected images, text, paths, and other non-node objects keep the
             // same follow bar they have on the Select tool.
+            if let Some(bar) = self.active_object_bar(&theme, density, cx) {
+                workspace = workspace.follow_object_bar(bar);
+            }
+        } else if let Some(bar) = self.frame_tool_bar(&theme, density, cx) {
+            workspace = workspace.object_bar(bar);
             if let Some(bar) = self.active_object_bar(&theme, density, cx) {
                 workspace = workspace.follow_object_bar(bar);
             }
@@ -932,6 +949,10 @@ impl Render for Editor {
                     .theme(theme)
                     .density(density),
             );
+        } else if let Some(frame_append_modal) =
+            self.frame_append_modal_overlay(&theme, density, cx)
+        {
+            workspace = workspace.overlay(frame_append_modal);
         } else if let Some(update_modal) = self.update_modal_overlay(&theme, density, cx) {
             workspace = workspace.overlay(update_modal);
         } else if self.chrome.settings_open {
@@ -941,7 +962,6 @@ impl Render for Editor {
             let geometry = self
                 .chrome
                 .settings_geometry
-                .clone()
                 .unwrap_or_else(|| SettingsModal::default_geometry(viewport));
             let mut settings_props = self.themes.settings_props();
             settings_props.about = self.update.about_props();

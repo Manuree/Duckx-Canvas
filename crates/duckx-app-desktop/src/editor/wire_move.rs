@@ -34,6 +34,15 @@ impl WireSocketDrag {
     }
 }
 
+/// Parameters for starting a wire drag from a socket chip.
+pub(crate) struct SocketWireDragSpec {
+    pub(crate) object_id: ObjectId,
+    pub(crate) dir: SocketDir,
+    pub(crate) key: SocketKey,
+    pub(crate) window_pos: Point<gpui::Pixels>,
+    pub(crate) stage: Vec2,
+}
+
 /// Rubber-band drawn while a wire endpoint is detached visually.
 pub(crate) struct WireMoveBand {
     pub(crate) connection: ConnectionId,
@@ -52,14 +61,17 @@ impl Editor {
 
     pub(crate) fn begin_socket_wire_drag(
         &mut self,
-        object_id: ObjectId,
-        dir: SocketDir,
-        key: SocketKey,
-        window_pos: Point<gpui::Pixels>,
-        stage: Vec2,
+        spec: SocketWireDragSpec,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let SocketWireDragSpec {
+            object_id,
+            dir,
+            key,
+            window_pos,
+            stage,
+        } = spec;
         let doc = self.session.document();
         let connections: Vec<ConnectionId> = match dir {
             SocketDir::In => doc

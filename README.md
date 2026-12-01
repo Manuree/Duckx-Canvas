@@ -117,7 +117,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ## 📥 Installation
 
-You can install Duckx Canvas instantly using our one-line installer scripts.
+You can install Duckx Canvas for the current user with the one-line installer. It downloads `duckx-canvas-windows-x64.zip` and the matching SHA-256 file from the latest GitHub release, then copies `duckx-canvas.exe` and `assets/` to `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can replace the app. Close Duckx Canvas before installing over an existing copy.
 
 ### 🪟 Windows (via PowerShell or curl)
 Open PowerShell and run:
@@ -149,6 +149,9 @@ powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1
 # 3. Run the gpui-duckx Storybook (Phase 1) or the desktop app
 cargo run -p gpui-duckx-story
 cargo run -p duckx-app-desktop --release
+
+# Optional: zip a Windows release (duckx-canvas.exe + assets/ + .sha256)
+powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
 
 > **Reusable UI Kit (`gpui-duckx`):** Duckx Canvas's Canvas & Floating Island component library lives in [`crates/gpui-duckx`](crates/gpui-duckx/README.md) so you can reuse the same UI kit in other GPUI applications.
@@ -158,21 +161,11 @@ Third-party licenses: see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 ---
 ### 🗑️ Uninstallation
 
-If you wish to remove Duckx Canvas:
+If you wish to remove Duckx Canvas, close the app first. The script removes `%USERPROFILE%\.duckx-canvas\bin`, the Start Menu shortcut, and the User PATH entry. Settings in `%APPDATA%\DuckxCanvas` stay on disk.
 
 #### Windows (PowerShell):
-Run this command in PowerShell to clean up everything automatically:
 ```powershell
 irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/uninstall.ps1 | iex
-```
-or
-
-```Remove-Item -Recurse -Force "$HOME\.duckx-canvas"
-Remove-Item -Force "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Duckx Canvas.lnk"
-$InstallDir = Join-Path $HOME ".duckx-canvas\bin"
-$UserPath = [Environment]::GetEnvironmentVariable("PATH", "User")
-$NewPath = ($UserPath -split ";" | Where-Object { $_ -ne $InstallDir }) -join ";"
-[Environment]::SetEnvironmentVariable("PATH", $NewPath, "User")
 ```
 
 ---

@@ -74,3 +74,9 @@ Machine folders for this computer live in `PATHS.md` at the repository root. Tha
    - **No duplicated context state:** Do not mirror `Session::context()` state on `Editor` (e.g., no `Editor::tool: String`); use `session.context().tool()` (`ToolKind::as_id()` / `ToolKind::from_id()`) and `session.context().mode()` as the single source of truth.
    - **No `Editor` flag soup or god-files:** Group UI state for new features/modes into domain sub-structs (each owning `.reset()` / `.close_popovers()` wired into `close_transient_popovers()` and `clear_document_transient_state()`), and place handlers in focused submodules under `crates/duckx-app-desktop/src/editor/` (keep individual files well under ~1,500–2,000 lines).
    - **OS services & generation-tracked caches:** Route Core-required OS services through `duckx_core::host` (`TextMeasurer`, `ClipboardEffects`, `PlatformHost`, implemented in `crates/duckx-app-desktop/src/platform_host.rs`), and place `object.generation()`-keyed render caches in `duckx-render` (`PathGeometryCache` for GPUI vector paths; `TessellationCache` for raw-mesh backends).
+
+10. **Built-in Themes Are Designer-Owned JSON (`assets/themes/*.json`):**
+   - `assets/themes/*.json` is the sole designer-owned source of truth for built-in theme color, opacity, blur, and shadow values.
+   - Never reset, overwrite, or auto-tune values in `assets/themes/*.json` (for WCAG adjustments, doc sync, or Rust fallback parity) unless the user explicitly instructs you to edit a specific theme file.
+   - `DESIGN.md` (§6–§7) documents only token paths, purpose, and built-in preset names — never hardcode per-theme color/shadow values in docs or contrast-enforcing tests over `assets/themes/*.json`.
+   - `Theme::duckx_light()` / `Theme::duckx_dark()` in `crates/gpui-duckx-theme/src/tokens.rs` exist strictly as structural fallback bases (`Theme::base(Appearance)`) when user JSON omits optional keys, not to override `assets/themes/*.json`.

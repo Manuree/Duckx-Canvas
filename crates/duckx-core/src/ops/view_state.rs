@@ -8,10 +8,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ObjectId;
-use crate::data::{CopyFiles, CopyFilesNodeStatus, CopyFilesSummaryStatus, Payload};
+use crate::data::{CopyFilesNodeStatus, CopyFilesSummaryStatus, Payload};
 use crate::host::TextMeasurer;
 use crate::math::Vec2;
 use crate::session::Session;
+
+/// Transient runtime/UI state fields for [`crate::data::CopyFiles`] that can
+/// be synchronized via [`Session::sync_copy_files_runtime_state`] without
+/// recording an undo entry or overwriting persisted configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyFilesRuntimePatch {
+    pub from_summary_status: Option<CopyFilesSummaryStatus>,
+    pub last_scan_at: Option<u64>,
+    pub scroll_y: f32,
+    pub from_name_column_width: f32,
+    pub modal_position: Option<Vec2>,
+    pub selected_paths: Vec<Arc<str>>,
+    pub from_folder_expansion_overrides: Vec<Arc<str>>,
+    pub to_folder_expansion_overrides: Vec<Arc<str>>,
+}
 
 impl Session {
     fn is_payload_locked_by_modal(&self, id: ObjectId) -> bool {
@@ -232,19 +247,29 @@ impl Session {
         self.document.replace_payload(id, Payload::CopyFiles(cf))
     }
 
-    /// Synchronizes runtime [`CopyFiles`] state without pushing an undo step.
-    pub fn sync_copy_files_runtime_state(&mut self, id: ObjectId, copy_files: CopyFiles) -> bool {
+    /// Synchronizes transient runtime [`crate::data::CopyFiles`] state without
+    /// pushing an undo step or touching persisted paths/mode/metrics.
+    pub fn sync_copy_files_runtime_state(
+        &mut self,
+        id: ObjectId,
+        patch: CopyFilesRuntimePatch,
+    ) -> bool {
         if self.is_payload_locked_by_modal(id) {
             return false;
         }
-        if !matches!(
-            self.document.object_payload(id),
-            Some(Payload::CopyFiles(_))
-        ) {
+        let Some(Payload::CopyFiles(mut cf)) = self.document.object_payload(id) else {
             return false;
-        }
-        self.document
-            .replace_payload(id, Payload::CopyFiles(copy_files))
+        };
+        cf.from_summary_status = patch.from_summary_status;
+        cf.last_scan_at = patch.last_scan_at;
+        cf.scroll_y = patch.scroll_y;
+        cf.from_name_column_width = patch.from_name_column_width;
+        cf.modal_position = patch.modal_position;
+        cf.selected_paths = patch.selected_paths;
+        cf.from_folder_expansion_overrides = patch.from_folder_expansion_overrides;
+        cf.to_folder_expansion_overrides = patch.to_folder_expansion_overrides;
+        cf.ensure_layout();
+        self.document.replace_payload(id, Payload::CopyFiles(cf))
     }
 }
 
@@ -329,11 +354,30 @@ mod tests {
             Some(12345),
         ));
         assert!(!session.clamp_copy_files_scroll_y(cf_id, 50, true));
-        let Some(Payload::CopyFiles(mut cf)) = session.document().object_payload(cf_id) else {
+        let Some(Payload::CopyFiles(existing_cf)) = session.document().object_payload(cf_id) else {
             panic!("copy files");
         };
-        cf.last_scan_at = Some(99999);
-        assert!(session.sync_copy_files_runtime_state(cf_id, cf));
+        let original_from_path = existing_cf.from_path.clone();
+        assert!(session.sync_copy_files_runtime_state(
+            cf_id,
+            super::CopyFilesRuntimePatch {
+                from_summary_status: existing_cf.from_summary_status,
+                last_scan_at: Some(99999),
+                scroll_y: existing_cf.scroll_y,
+                from_name_column_width: existing_cf.from_name_column_width,
+                modal_position: existing_cf.modal_position,
+                selected_paths: vec!["a.txt".into()],
+                from_folder_expansion_overrides:
+                    existing_cf.from_folder_expansion_overrides.clone(),
+                to_folder_expansion_overrides: existing_cf.to_folder_expansion_overrides.clone(),
+            },
+        ));
+        let Some(Payload::CopyFiles(updated_cf)) = session.document().object_payload(cf_id) else {
+            panic!("copy files");
+        };
+        assert_eq!(updated_cf.last_scan_at, Some(99999));
+        assert_eq!(updated_cf.selected_paths, vec!["a.txt".into()]);
+        assert_eq!(updated_cf.from_path, original_from_path);
 
         assert_eq!(session.epoch(), epoch_before);
         assert_eq!(session.history().len(), history_before);

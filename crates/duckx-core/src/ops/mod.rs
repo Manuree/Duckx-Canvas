@@ -18,6 +18,7 @@ mod line;
 mod node;
 mod paste;
 mod path;
+mod rename;
 mod reorder;
 mod result;
 mod scheduled_tasks;
@@ -51,6 +52,7 @@ pub use line::SetLine;
 pub use node::SetNode;
 pub use paste::PasteObjects;
 pub use path::SetPath;
+pub use rename::RenameObject;
 pub use reorder::{ReorderSelection, StackMove};
 pub use result::{OpReject, OpResult};
 pub use scheduled_tasks::SetScheduledTasks;
@@ -60,6 +62,7 @@ pub use todo::SetTodoList;
 pub use translate::{
     ActiveModalOp, HandleKeys, LineEndpoint, ModalKind, ResizeHandle, SelectionGroupFrame,
 };
+pub use view_state::CopyFilesRuntimePatch;
 
 use crate::context::Context;
 use crate::data::Document;

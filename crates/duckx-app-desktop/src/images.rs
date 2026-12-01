@@ -23,6 +23,8 @@ const MAX_UPLOADS_PER_FRAME: usize = 3;
 /// Maximum comic panel rasterizations baked per render frame.
 const MAX_COMIC_PANELS_PER_FRAME: usize = 2;
 
+pub type BakedPanelImage = (Arc<RenderImage>, (f32, f32, f32, f32));
+
 #[derive(Clone)]
 struct ComicPanelPaint {
     texture: Arc<RenderImage>,
@@ -273,9 +275,7 @@ impl ImageGallery {
         has_remaining
     }
 
-    pub fn comic_panel_map(
-        &self,
-    ) -> HashMap<(ObjectId, u32), (Arc<RenderImage>, (f32, f32, f32, f32))> {
+    pub fn comic_panel_map(&self) -> HashMap<(ObjectId, u32), BakedPanelImage> {
         self.comic_panels
             .iter()
             .map(|(&key, entry)| (key, (Arc::clone(&entry.texture), entry.aabb)))
@@ -328,6 +328,7 @@ impl ImageGallery {
                 self.spin_order.retain(|stored| *stored != key);
             }
         }
+        self.decode.retain_live(live);
     }
 
     fn remember_spin(&mut self, window: &mut Window, key: (AssetId, i32), image: Arc<RenderImage>) {

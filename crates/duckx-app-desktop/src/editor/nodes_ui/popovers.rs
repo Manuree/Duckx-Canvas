@@ -1,0 +1,838 @@
+use super::*;
+
+impl Editor {
+    /// Stage-local layer rendering wires, non-node object socket rails/chips,
+    /// `NodeCard` widgets, active connection wires, `SocketPicker`, cut slash, and Output popovers.
+    pub(crate) fn node_graph_stage_layer(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let doc = self.session.document();
+        let viewport = self.session.context().viewport();
+        let zoom = viewport.zoom();
+        let view = cx.entity();
+
+        let has_connections = doc.connection_count() > 0;
+        let has_nodes = doc
+            .iter_objects()
+            .any(|(id, _)| matches!(doc.object_payload(id), Some(Payload::Node(_))));
+        let get_socket_mode = self.session.context().tool() == ToolKind::Node
+            && self.nodes.tool_mode == NodeToolMode::GetSocket;
+
+        if !has_connections
+            && !has_nodes
+            && self.nodes.flow.is_idle()
+            && self.nodes.wire_cut.is_none()
+            && self.nodes.output_popover.is_none()
+            && !get_socket_mode
+        {
+            return None;
+        }
+
+        let is_carrying = self.nodes.flow.is_carrying();
+        let is_cutting = self.nodes.wire_cut.is_some();
+        let is_hover_wire =
+            self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire.is_some();
+        let is_placing = self.nodes.output_place.is_some();
+        let place_open = self.nodes.place_picker.is_some();
+        let hover_armed = self.socket_hover_armed();
+
+        let stage_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let tracker_bounds_cell = stage_bounds_cell.clone();
+        let tracker_entity = view.clone();
+        let stage_tracker = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                tracker_bounds_cell.set(Some(bounds));
+                if !place_open && (is_carrying || is_cutting || is_hover_wire || is_placing) {
+                    window.set_window_cursor_style(CursorStyle::Crosshair);
+                }
+                if is_placing {
+                    let move_active = Rc::new(Cell::new(true));
+                    let move_entity = tracker_entity.clone();
+                    window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || !move_active.get() {
+                            return;
+                        }
+                        let x = (ev.position.x - bounds.origin.x).as_f32();
+                        let y = (ev.position.y - bounds.origin.y).as_f32();
+                        let w = bounds.size.width.as_f32();
+                        let h = bounds.size.height.as_f32();
+                        if x < 0.0 || y < 0.0 || x > w || y > h {
+                            return;
+                        }
+                        let local = Vec2::new(x, y);
+                        move_entity.update(cx, |this, cx| {
+                            let Some(place) = &this.nodes.output_place else {
+                                move_active.set(false);
+                                return;
+                            };
+                            if place.pending_screen.is_some()
+                                || this.placement_cursor == Some(local)
+                            {
+                                return;
+                            }
+                            this.placement_cursor = Some(local);
+                            cx.notify();
+                        });
+                    });
+                }
+                if is_carrying && !place_open {
+                    let active = Rc::new(Cell::new(true));
+                    let move_active = active.clone();
+                    let move_entity = tracker_entity.clone();
+                    window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || !move_active.get() {
+                            return;
+                        }
+                        let local = point(
+                            ev.position.x - bounds.origin.x,
+                            ev.position.y - bounds.origin.y,
+                        );
+                        move_entity.update(cx, |this, cx| {
+                            if this.nodes.place_picker.is_some() {
+                                move_active.set(false);
+                                return;
+                            }
+                            if this.nodes.flow.update_cursor(local) {
+                                cx.notify();
+                            } else if !this.nodes.flow.is_carrying() {
+                                move_active.set(false);
+                            }
+                        });
+                    });
+                }
+                if hover_armed {
+                    let hover_active = Rc::new(Cell::new(true));
+                    let hover_entity = tracker_entity.clone();
+                    window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || !hover_active.get() {
+                            return;
+                        }
+                        let x = (ev.position.x - bounds.origin.x).as_f32();
+                        let y = (ev.position.y - bounds.origin.y).as_f32();
+                        let w = bounds.size.width.as_f32();
+                        let h = bounds.size.height.as_f32();
+                        let local = if x < 0.0 || y < 0.0 || x > w || y > h {
+                            Vec2::new(-1.0, -1.0)
+                        } else {
+                            Vec2::new(x, y)
+                        };
+                        hover_entity.update(cx, |this, cx| {
+                            if !this.socket_hover_armed() {
+                                hover_active.set(false);
+                            }
+                            this.update_socket_hover(local, cx);
+                        });
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let mut layer = div().absolute().inset_0().child(stage_tracker);
+
+        // 1. Committed Bezier wires (painted behind cards; red on hover or slash intersection).
+        let moving_wire = self.wire_move_band();
+        for (cid, conn) in doc.iter_connections() {
+            if moving_wire
+                .as_ref()
+                .is_some_and(|band| band.connection == cid)
+            {
+                continue;
+            }
+            let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
+                continue;
+            };
+            let sock_color = doc
+                .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                .map(|def| socket_type_to_ui(def.ty).color(theme))
+                .unwrap_or_else(|| theme.wire());
+            let is_cut_hit = self
+                .nodes
+                .wire_cut
+                .as_ref()
+                .is_some_and(|cut| cut.hits_wire(from_pt, to_pt));
+            let is_hover_hit =
+                self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire == Some(cid);
+            let insert_hit = is_hover_hit && self.place_wire_would_connect(cid);
+            layer = layer.child(
+                WirePreview::new(from_pt, to_pt)
+                    .dashed(false)
+                    .color(sock_color)
+                    .cut_hover(is_hover_hit && !insert_hit)
+                    .cut_slash_hit(is_cut_hit)
+                    .zoom(zoom)
+                    .show_endpoints(false)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+            if insert_hit {
+                layer = layer.child(wire_insert_marker(from_pt, to_pt, theme, density));
+            }
+        }
+        if let Some(band) = moving_wire {
+            layer = layer.child(
+                WirePreview::new(band.from, band.to)
+                    .dashed(true)
+                    .color(socket_type_to_ui(band.ty).color(theme))
+                    .zoom(zoom)
+                    .show_endpoints(true)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        }
+
+        // 2. Active dashed wire preview for `CarryingWire` or `PickingInput`.
+        let stack_width = (theme.node.socket_stack.width * zoom).max(3.0);
+        match &self.nodes.flow {
+            NodeConnectFlow::CarryingWire {
+                source,
+                out_key,
+                ty,
+                cursor,
+                ..
+            } => {
+                if let Some(from_bounds) = object_screen_bounds(doc, viewport, *source) {
+                    let from_sockets = object_sockets_ui(doc, *source);
+                    let from_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                        from_bounds,
+                        SocketDirectionUi::Output,
+                        &from_sockets,
+                        out_key.as_ref(),
+                        stack_width,
+                    )
+                    .unwrap_or_else(|| {
+                        point(
+                            from_bounds.right(),
+                            from_bounds.top() + from_bounds.size.height * 0.5,
+                        )
+                    });
+                    layer = layer.child(
+                        WirePreview::new(from_pt, *cursor)
+                            .dashed(true)
+                            .color(ty.color(theme))
+                            .zoom(zoom)
+                            .show_endpoints(true)
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                }
+            }
+            NodeConnectFlow::PickingInput {
+                source,
+                out_key,
+                ty,
+                target,
+                ..
+            } => {
+                if let (Some(from_bounds), Some(dst_b)) = (
+                    object_screen_bounds(doc, viewport, *source),
+                    object_screen_bounds(doc, viewport, *target),
+                ) {
+                    let from_sockets = object_sockets_ui(doc, *source);
+                    let from_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                        from_bounds,
+                        SocketDirectionUi::Output,
+                        &from_sockets,
+                        out_key.as_ref(),
+                        stack_width,
+                    )
+                    .unwrap_or_else(|| {
+                        point(
+                            from_bounds.right(),
+                            from_bounds.top() + from_bounds.size.height * 0.5,
+                        )
+                    });
+                    let anchor = point(dst_b.left(), dst_b.top() + dst_b.size.height * 0.5);
+                    layer = layer.child(
+                        WirePreview::new(from_pt, anchor)
+                            .dashed(true)
+                            .color(ty.color(theme))
+                            .zoom(zoom)
+                            .show_endpoints(true)
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                }
+            }
+            NodeConnectFlow::Idle | NodeConnectFlow::PickingOutput { .. } => {}
+        }
+
+        // 3. Connected socket chips on non-node canvas objects (e.g. source-only Image objects).
+        for (obj_id, _) in doc.iter_objects() {
+            let Some(payload) = doc.object_payload(obj_id) else {
+                continue;
+            };
+            if matches!(payload, Payload::Node(_)) {
+                continue;
+            }
+            let sockets = object_sockets_ui(doc, obj_id);
+            let any_connected = sockets.iter().any(|s| s.connected);
+            if !any_connected {
+                continue;
+            }
+            let Some(bounds) = object_screen_bounds(doc, viewport, obj_id) else {
+                continue;
+            };
+            let overlay = NodeSocketOverlay::from_bounds(
+                SharedString::from(format!("obj-sock-{}", node_key(obj_id))),
+                bounds,
+                sockets,
+            )
+            .zoom(zoom)
+            .on_socket_down({
+                let view = view.clone();
+                let sb = stage_bounds_cell.clone();
+                move |dir, key, pos, window, cx| {
+                    let p = to_stage_vec2(pos, &sb);
+                    view.update(cx, |this, cx| {
+                        if this.try_complete_output_image_place(p, cx) {
+                            return;
+                        }
+                        if this.nodes.flow.is_carrying() {
+                            if dir == SocketDirectionUi::Output
+                                && let Some(sk) = SocketKey::parse(key.as_ref())
+                            {
+                                this.start_carrying_wire(obj_id, sk, p, cx);
+                            }
+                            return;
+                        }
+                        let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                            return;
+                        };
+                        let socket_dir = match dir {
+                            SocketDirectionUi::Input => SocketDir::In,
+                            SocketDirectionUi::Output => SocketDir::Out,
+                        };
+                        this.begin_socket_wire_drag(
+                            crate::editor::wire_move::SocketWireDragSpec {
+                                object_id: obj_id,
+                                dir: socket_dir,
+                                key: sk,
+                                window_pos: pos,
+                                stage: p,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })
+            .on_socket_click({
+                let view = view.clone();
+                move |dir, key, _, cx| {
+                    if dir == SocketDirectionUi::Input
+                        && let Some(sk) = SocketKey::parse(key.as_ref())
+                    {
+                        view.update(cx, |this, cx| {
+                            if this.nodes.flow.is_carrying() {
+                                this.connect_carrying_to_input(obj_id, sk, cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .on_socket_right_click({
+                let view = view.clone();
+                move |dir, key, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.cancel_output_image_place() {
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(sk) = SocketKey::parse(key.as_ref()) {
+                            let d = match dir {
+                                SocketDirectionUi::Input => SocketDir::In,
+                                SocketDirectionUi::Output => SocketDir::Out,
+                            };
+                            this.disconnect_socket_wires(obj_id, d, sk, cx);
+                        }
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+            layer = layer.child(overlay);
+        }
+
+        // 4. Live NodeCard items. Document order, then the selection paints last
+        //    so a selected node always sits above other nodes.
+        let selection = self.session.selection();
+        let node_cards = node_card_paint_order(
+            doc.iter_objects()
+                .filter_map(|(obj_id, _)| match doc.object_payload(obj_id) {
+                    Some(Payload::Node(node)) => Some((obj_id, node)),
+                    _ => None,
+                }),
+            |id| selection.contains(id),
+        );
+        for (obj_id, node) in node_cards {
+            let Some(bounds) = object_screen_bounds(doc, viewport, obj_id) else {
+                continue;
+            };
+            let Some(card) = self.build_node_card(
+                obj_id,
+                &node,
+                &stage_bounds_cell,
+                selection.contains(obj_id),
+                zoom,
+                theme,
+                density,
+                cx,
+            ) else {
+                continue;
+            };
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(bounds.origin.x)
+                    .top(bounds.origin.y)
+                    .child(card),
+            );
+        }
+
+        if let Some(hover) = self.socket_hover_element(theme) {
+            layer = layer.child(hover);
+        }
+
+        // 5. SocketPicker popovers (PickingOutput / PickingInput).
+        let picker_w = px(220.0);
+        let stage_size = stage_bounds_cell.get().map(|b| b.size).unwrap_or_else(|| {
+            let screen = self.session.context().viewport().screen_size();
+            size(px(screen.x), px(screen.y))
+        });
+        let docked_bar = self.has_docked_object_bar();
+        let assets_open = self.chrome.assets_open;
+        match self.nodes.flow.clone() {
+            NodeConnectFlow::PickingOutput { source } => {
+                let raw_sockets = object_sockets_ui(doc, source);
+                let out_sockets: Vec<_> = raw_sockets
+                    .into_iter()
+                    .filter(|s| s.dir == SocketDirectionUi::Output)
+                    .collect();
+                if !out_sockets.is_empty()
+                    && let Some(obj_b) = object_screen_bounds(doc, viewport, source)
+                {
+                    let safe_area = SocketMenuSafeArea {
+                        stage_size,
+                        theme,
+                        density,
+                        docked_bar,
+                        assets_open,
+                    };
+                    let origin = self.nodes.picker_cursor.map_or_else(
+                        || socket_picker_position(obj_b, stage_size, picker_w, px(228.0), px(56.0)),
+                        |cursor| {
+                            socket_menu_origin(cursor, out_sockets.len(), picker_w, &safe_area)
+                        },
+                    );
+                    let sb = stage_bounds_cell.clone();
+                    let picker = SocketPicker::new(
+                        SharedString::from(format!("socket-out-picker-{}", node_key(source))),
+                        out_sockets,
+                    )
+                    .width(picker_w)
+                    .on_pick_down({
+                        let view = view.clone();
+                        move |key, pos, _, cx| {
+                            let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                                return;
+                            };
+                            let p = to_stage_vec2(pos, &sb);
+                            view.update(cx, |this, cx| {
+                                this.start_carrying_wire(source, sk, p, cx);
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+
+                    layer = layer.child(
+                        div()
+                            .id("canvas-get-socket-popup")
+                            .absolute()
+                            .left(origin.x)
+                            .top(origin.y)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(picker),
+                    );
+                }
+            }
+            NodeConnectFlow::PickingInput { target, ty, .. } => {
+                let raw_sockets = object_sockets_ui(doc, target);
+                let in_sockets: Vec<_> = raw_sockets
+                    .into_iter()
+                    .filter(|s| s.dir == SocketDirectionUi::Input)
+                    .collect();
+                if !in_sockets.is_empty()
+                    && let Some(obj_b) = object_screen_bounds(doc, viewport, target)
+                {
+                    let safe_area = SocketMenuSafeArea {
+                        stage_size,
+                        theme,
+                        density,
+                        docked_bar,
+                        assets_open,
+                    };
+                    let origin = self.nodes.picker_cursor.map_or_else(
+                        || socket_picker_position(obj_b, stage_size, picker_w, px(228.0), px(56.0)),
+                        |cursor| socket_menu_origin(cursor, in_sockets.len(), picker_w, &safe_area),
+                    );
+                    let picker = SocketPicker::new(
+                        SharedString::from(format!("socket-in-picker-{}", node_key(target))),
+                        in_sockets,
+                    )
+                    .width(picker_w)
+                    .filter_type(Some(ty))
+                    .highlight_compatible(true)
+                    .on_pick({
+                        let view = view.clone();
+                        move |key, _, cx| {
+                            let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                                return;
+                            };
+                            view.update(cx, |this, cx| {
+                                this.connect_carrying_to_input(target, sk, cx);
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+
+                    layer = layer.child(
+                        div()
+                            .id("canvas-set-socket-popup")
+                            .absolute()
+                            .left(origin.x)
+                            .top(origin.y)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(picker),
+                    );
+                }
+            }
+            NodeConnectFlow::Idle | NodeConnectFlow::CarryingWire { .. } => {}
+        }
+
+        if let Some(picker) = self.nodes.wire_move_picker.as_ref() {
+            let connection = picker.connection;
+            let end = picker.end;
+            let target = picker.target;
+            let cursor = picker.cursor;
+            if let Some(conn) = doc.connection(connection)
+                && object_screen_bounds(doc, viewport, target).is_some()
+            {
+                let allowed = self.retarget_sockets(&conn, end, target);
+                let side = match end {
+                    SocketDir::In => SocketDirectionUi::Input,
+                    SocketDir::Out => SocketDirectionUi::Output,
+                };
+                let sockets: Vec<_> = object_sockets_ui(doc, target)
+                    .into_iter()
+                    .filter(|sock| sock.dir == side)
+                    .map(|sock| {
+                        let compatible = allowed
+                            .iter()
+                            .any(|def| def.key.as_str() == sock.key.as_ref());
+                        sock.compatible(compatible)
+                    })
+                    .collect();
+                if !allowed.is_empty() {
+                    let safe_area = SocketMenuSafeArea {
+                        stage_size,
+                        theme,
+                        density,
+                        docked_bar,
+                        assets_open,
+                    };
+                    let origin = socket_menu_origin(cursor, sockets.len(), picker_w, &safe_area);
+                    let menu = SocketPicker::new(
+                        SharedString::from(format!("wire-move-picker-{}", node_key(target))),
+                        sockets,
+                    )
+                    .width(picker_w)
+                    .highlight_compatible(true)
+                    .on_pick({
+                        let view = view.clone();
+                        move |key, _, cx| {
+                            let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                                return;
+                            };
+                            view.update(cx, |this, cx| {
+                                this.commit_wire_move(connection, end, target, sk, cx);
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+                    layer = layer.child(
+                        div()
+                            .id("canvas-wire-move-popup")
+                            .absolute()
+                            .left(origin.x)
+                            .top(origin.y)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(menu),
+                    );
+                }
+            }
+        }
+
+        if let Some(menu) =
+            self.wire_place_combobox(theme, density, stage_size, docked_bar, assets_open, cx)
+        {
+            layer = layer.child(menu);
+        }
+
+        // 6. Red dashed wire-cutting slash line + `x` indicator.
+        if let Some((cut_start, cut_end)) = self
+            .nodes
+            .wire_cut
+            .as_ref()
+            .and_then(NodeWireCut::preview_segment)
+        {
+            layer = layer.child(
+                WireCutOverlay::new(cut_start, cut_end)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+        }
+
+        // 7. Anchored Output Image popovers (Auto delay ms / Preview resolution).
+        if let Some((sink_id, pop_kind)) = self.nodes.output_popover
+            && let Some(Payload::Node(node)) = doc.object_payload(sink_id)
+            && let NodeParams::ImageOutput(ref settings) = node.params
+            && let Some(bounds) = object_screen_bounds(doc, viewport, sink_id)
+        {
+            let popover =
+                self.build_output_popover(sink_id, pop_kind, settings, theme, density, cx);
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(bounds.origin.x)
+                    .top(bounds.origin.y + bounds.size.height + px(6.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(popover),
+            );
+        }
+
+        Some(layer.into_any_element())
+    }
+
+    fn build_output_popover(
+        &self,
+        sink_id: ObjectId,
+        kind: OutputPopoverKind,
+        settings: &duckx_core::OutputSettings,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity();
+        let mut frame = Frame::medium()
+            .surface(SurfaceKind::Floating)
+            .bordered(true)
+            .elevation(Elevation::Floating)
+            .width(px(236.0))
+            .theme(theme.clone())
+            .density(density);
+
+        match kind {
+            OutputPopoverKind::Delay => {
+                let mut toggle_settings = settings.clone();
+                toggle_settings.auto_enabled = !settings.auto_enabled;
+                let auto_btn = Button::new(if settings.auto_enabled {
+                    "Auto Process: On"
+                } else {
+                    "Auto Process: Off"
+                })
+                .id(SharedString::from(format!(
+                    "pop-auto-toggle-{}",
+                    node_key(sink_id)
+                )))
+                .small()
+                .icon("bolt")
+                .selected(settings.auto_enabled)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_node_params(
+                                sink_id,
+                                NodeParams::ImageOutput(toggle_settings.clone()),
+                                false,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .fill()
+                .theme(theme.clone())
+                .density(density);
+
+                let delay_input = NumberInput::new(
+                    SharedString::from(format!("pop-delay-ms-{}", node_key(sink_id))),
+                    settings.auto_delay_ms as f32,
+                    0.0..=5000.0,
+                )
+                .compact()
+                .step(25.0)
+                .precision(0)
+                .on_change({
+                    let view = view.clone();
+                    let base = settings.clone();
+                    move |val, _, cx| {
+                        let mut next = base.clone();
+                        next.auto_delay_ms = val.round().clamp(0.0, 5000.0) as u32;
+                        view.update(cx, |this, cx| {
+                            this.set_node_params(sink_id, NodeParams::ImageOutput(next), true, cx);
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
+
+                frame = frame.child(auto_btn).child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme.frame.gap(gpui_duckx::FrameTier::Large)))
+                        .child(
+                            div().flex_shrink_0().child(
+                                UiText::new("Delay (ms)")
+                                    .xs()
+                                    .secondary()
+                                    .nowrap()
+                                    .theme(theme.clone()),
+                            ),
+                        )
+                        .child(div().flex_1().min_w_0().child(delay_input)),
+                );
+            }
+            OutputPopoverKind::Resolution => {
+                let mut preset_row = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .gap(px(theme.frame.gap(gpui_duckx::FrameTier::Medium)));
+                for pct in PreviewResolution::PERCENT_PRESETS {
+                    let active = settings.preview == PreviewResolution::Percent(pct);
+                    let mut next = settings.clone();
+                    next.preview = PreviewResolution::Percent(pct);
+                    preset_row = preset_row.child(
+                        div().flex_1().min_w_0().child(
+                            Button::new(format!("{pct}%"))
+                                .id(SharedString::from(format!(
+                                    "pop-res-{pct}-{}",
+                                    node_key(sink_id)
+                                )))
+                                .small()
+                                .fill()
+                                .selected(active)
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.set_node_params(
+                                                sink_id,
+                                                NodeParams::ImageOutput(next.clone()),
+                                                false,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                    );
+                }
+
+                let width_on = matches!(settings.preview, PreviewResolution::LongEdge(_));
+                let width_px = match settings.preview {
+                    PreviewResolution::LongEdge(px) => px as f32,
+                    PreviewResolution::Percent(_) => 128.0,
+                };
+                let width_switch = Switch::new(
+                    SharedString::from(format!("pop-width-on-{}", node_key(sink_id))),
+                    width_on,
+                )
+                .on_toggle({
+                    let view = view.clone();
+                    let base = settings.clone();
+                    move |on, _, cx| {
+                        let mut next = base.clone();
+                        next.preview = if on {
+                            PreviewResolution::LongEdge(width_px.round().clamp(16.0, 8192.0) as u32)
+                        } else {
+                            PreviewResolution::Percent(100)
+                        };
+                        view.update(cx, |this, cx| {
+                            this.set_node_params(sink_id, NodeParams::ImageOutput(next), false, cx);
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
+                let width_input = NumberInput::new(
+                    SharedString::from(format!("pop-width-px-{}", node_key(sink_id))),
+                    width_px,
+                    16.0..=8192.0,
+                )
+                .compact()
+                .step(16.0)
+                .precision(0)
+                .disabled(!width_on)
+                .on_change({
+                    let view = view.clone();
+                    let base = settings.clone();
+                    move |val, _, cx| {
+                        let mut next = base.clone();
+                        next.preview =
+                            PreviewResolution::LongEdge(val.round().clamp(16.0, 8192.0) as u32);
+                        view.update(cx, |this, cx| {
+                            this.set_node_params(sink_id, NodeParams::ImageOutput(next), false, cx);
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
+
+                frame = frame
+                    .child(
+                        UiText::new("Preview Scale")
+                            .xs()
+                            .secondary()
+                            .theme(theme.clone()),
+                    )
+                    .child(preset_row)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme.frame.gap(gpui_duckx::FrameTier::Large)))
+                            .child(width_switch)
+                            .child(UiText::new("Width").xs().secondary().theme(theme.clone()))
+                            .child(div().flex_1().min_w_0().child(width_input)),
+                    );
+            }
+        }
+
+        frame.into_any_element()
+    }
+}
