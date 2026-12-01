@@ -15,8 +15,8 @@ use gpui::{
 };
 use gpui_duckx::{
     Button, Checkbox, Density, Divider, Elevation, Frame, FrameTier, Icon, Popover,
-    PopoverPlacement, SnackbarKind, SurfaceKind, Text as UiText, TextInput, Theme, Tooltip,
-    chrome_layout, to_hsla,
+    PopoverPlacement, Scrollbar, SnackbarKind, SurfaceKind, Text as UiText, TextInput, Theme,
+    Tooltip, chrome_layout, to_hsla,
 };
 
 use super::{DEFAULT_STROKE, Editor, centered_placement_bounds};
@@ -476,24 +476,14 @@ impl Editor {
                 .into_any_element()
         };
 
-        let body = Frame::medium()
-            .transparent()
-            .fill_width()
-            .fill_height()
-            .min_h_0()
-            .theme(theme.clone())
-            .density(density)
-            .child(
-                div()
-                    .id("svg-custom-grid-scroll")
-                    .track_scroll(&self.custom_svg.grid_scroll)
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(scroll_content),
-            )
-            .into_any_element();
+        let body = library_scrollable_body(
+            "svg-custom-grid-scroll",
+            "svg-custom-grid-scrollbar",
+            &self.custom_svg.grid_scroll,
+            scroll_content,
+            theme,
+            density,
+        );
 
         (header_extension, body)
     }
@@ -1170,5 +1160,49 @@ pub(super) fn library_more_menu_popover(
         )
         .children(extra_library_items)
         .children(recommended_items)
+        .into_any_element()
+}
+
+pub(super) fn library_scrollable_body(
+    scroll_id: &'static str,
+    scrollbar_id: &'static str,
+    handle: &ScrollHandle,
+    content: impl IntoElement,
+    theme: &Theme,
+    density: Density,
+) -> AnyElement {
+    let rail_pad = theme.control_sizes(density).scrollbar + 4.0;
+    Frame::medium()
+        .transparent()
+        .fill_width()
+        .fill_height()
+        .min_h_0()
+        .theme(theme.clone())
+        .density(density)
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id(scroll_id)
+                        .size_full()
+                        .pr(px(rail_pad))
+                        .overflow_y_scroll()
+                        .track_scroll(handle)
+                        .on_scroll_wheel(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.refresh();
+                        })
+                        .child(content),
+                )
+                .child(
+                    Scrollbar::vertical(scrollbar_id, handle)
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+        )
         .into_any_element()
 }

@@ -18,7 +18,8 @@ use gpui_duckx::{
 use super::Editor;
 use super::centered_placement_bounds;
 use super::custom_svg_ui::{
-    library_empty_state, library_grid_metrics, library_recent_section, library_visible_row_range,
+    library_empty_state, library_grid_metrics, library_recent_section, library_scrollable_body,
+    library_visible_row_range,
 };
 use crate::emoji_library::{EmojiLibrary, MAX_RECENT_EMOJIS, filter_emojis};
 
@@ -227,24 +228,14 @@ impl Editor {
                 .into_any_element()
         };
 
-        let body = Frame::medium()
-            .transparent()
-            .fill_width()
-            .fill_height()
-            .min_h_0()
-            .theme(theme.clone())
-            .density(density)
-            .child(
-                div()
-                    .id("emoji-grid-scroll")
-                    .track_scroll(&self.emoji.grid_scroll)
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(scroll_content),
-            )
-            .into_any_element();
+        let body = library_scrollable_body(
+            "emoji-grid-scroll",
+            "emoji-grid-scrollbar",
+            &self.emoji.grid_scroll,
+            scroll_content,
+            theme,
+            density,
+        );
 
         (header_extension, body)
     }

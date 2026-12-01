@@ -9,8 +9,8 @@ use gpui::{
 };
 use gpui_duckx_primitives::{
     Badge, Button, Column, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput, Row,
-    SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput, resolve_theme,
-    to_hsla,
+    Scrollbar, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput,
+    resolve_theme, to_hsla,
 };
 use gpui_duckx_theme::{Color, Density, FrameTier, Theme, TokenValue, layout};
 
@@ -1023,7 +1023,7 @@ impl RenderOnce for AssetsReopenButton {
 }
 
 impl RenderOnce for AssetsPanel {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let sizes = density.sizes();
         let small_r = px(theme.frame.radius(FrameTier::Small));
@@ -1174,6 +1174,48 @@ impl RenderOnce for AssetsPanel {
                 .into_any_element()
         };
 
+        let body_slot = if self.content_scroll {
+            let body_scroll = window
+                .use_keyed_state(SharedString::from("assets-panel-body-scroll"), cx, |_, _| {
+                    ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
+            div()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("assets-panel-body")
+                        .size_full()
+                        .pr(px(sizes.scrollbar + 4.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&body_scroll)
+                        .on_scroll_wheel(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.refresh();
+                        })
+                        .child(body),
+                )
+                .child(
+                    Scrollbar::vertical("assets-panel-body-scrollbar", &body_scroll)
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("assets-panel-body")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(body)
+                .into_any_element()
+        };
+
         let mut shell = div()
             .id("assets-panel")
             .w(px(self.width))
@@ -1182,7 +1224,11 @@ impl RenderOnce for AssetsPanel {
             .min_h_0()
             .p(px(layout::CHROME_GAP))
             .gap(px(layout::CHROME_GAP))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         shell = match self.height {
             Some(height) => shell.h(height),
             None => shell.h_full(),
@@ -1211,16 +1257,7 @@ impl RenderOnce for AssetsPanel {
                         .when_some(self.header_extension, |el, ext| {
                             el.child(div().w_full().flex_shrink_0().child(ext))
                         })
-                        .child(
-                            div()
-                                .id("assets-panel-body")
-                                .w_full()
-                                .flex_1()
-                                .min_h_0()
-                                .when(self.content_scroll, |el| el.overflow_y_scroll())
-                                .when(!self.content_scroll, |el| el.overflow_hidden())
-                                .child(body),
-                        ),
+                        .child(body_slot),
                 ),
             )
     }

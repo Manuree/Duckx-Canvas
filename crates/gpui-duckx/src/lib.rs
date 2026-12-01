@@ -49,13 +49,14 @@ pub use gpui_duckx_primitives::{
     FilesystemAssets, FillPreview, Frame, Icon, IconSize, IconVariant, InteractionState, Island,
     MONO_FONT_DIR, Modal, ModalBackdrop, ModalDrag, ModalDragKind, ModalGeometry, NumberInput,
     PALETTE_NEUTRALS, PALETTE_PASTELS, PALETTE_VIVID, Popover, PopoverPlacement, ProgressBar, Row,
-    SegmentedControl, SegmentedOption, SegmentedOrientation, Slider, Snackbar, SnackbarKind,
-    Submenu, SubmenuAction, SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind,
-    SwatchGrid, Switch, Text, TextInput, TextTone, ToggleButton, Tooltip, TooltipPlacement,
-    TooltipView, UI_FONT_DIR, UiTheme, VectorInput, VectorOrientation, compute_popover_origin,
+    Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics, ScrollbarVisibility, SegmentedControl,
+    SegmentedOption, SegmentedOrientation, Slider, Snackbar, SnackbarKind, Submenu, SubmenuAction,
+    SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
+    Text, TextInput, TextTone, ToggleButton, Tooltip, TooltipPlacement, TooltipView, UI_FONT_DIR,
+    UiTheme, VectorInput, VectorOrientation, compute_popover_origin, compute_scrollbar_thumb,
     cycle_focus, dialog_key_action, elevation_shadows, load_ui_fonts, paint_color_fill,
     paint_linear_gradient, resolve_cancel_button, resolve_default_button, resolve_theme,
-    set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
+    scroll_offset_for_thumb_position, set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
 };
 
 // Desktop Canvas & Floating Island chrome (`gpui-duckx-desktop`)
@@ -128,16 +129,17 @@ pub mod prelude {
         IconVariant, InteractionState, Island, LinearGradient, MAX_GRADIENT_STOPS,
         MIN_GRADIENT_STOPS, MONO_FONT_DIR, MONO_FONT_FAMILY, Modal, ModalBackdrop, ModalDrag,
         ModalDragKind, ModalGeometry, NodeTokens, NumberInput, Popover, PopoverPlacement,
-        ProgressBar, Row, SegmentedControl, SegmentedOption, SegmentedOrientation, Slider,
-        Snackbar, SnackbarKind, SocketColors, SocketStackTokens, Submenu, SubmenuAction,
-        SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
-        Text, TextInput, TextSize, TextTone, Theme, ThemeCatalog, ThemeEntry, ThemeSource,
-        ThemeSwatches, ToggleButton, Tooltip, TooltipPlacement, TooltipView, UI_FONT_FAMILY,
-        UiTheme, UserColorPalette, VectorAxisColors, VectorInput, VectorOrientation,
-        builtin_presets, builtin_themes_dir, chrome_layout, compute_popover_origin,
-        elevation_shadows, is_builtin_gradient, is_builtin_palette_color, load_ui_fonts,
-        normalize_palette_color, paint_color_fill, paint_linear_gradient, preset_gradients,
-        resolve_theme, same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
+        ProgressBar, Row, Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics, ScrollbarVisibility,
+        SegmentedControl, SegmentedOption, SegmentedOrientation, Slider, Snackbar, SnackbarKind,
+        SocketColors, SocketStackTokens, Submenu, SubmenuAction, SubmenuCloseCallback, SubmenuItem,
+        SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch, Text, TextInput, TextSize, TextTone,
+        Theme, ThemeCatalog, ThemeEntry, ThemeSource, ThemeSwatches, ToggleButton, Tooltip,
+        TooltipPlacement, TooltipView, UI_FONT_FAMILY, UiTheme, UserColorPalette, VectorAxisColors,
+        VectorInput, VectorOrientation, builtin_presets, builtin_themes_dir, chrome_layout,
+        compute_popover_origin, compute_scrollbar_thumb, elevation_shadows, is_builtin_gradient,
+        is_builtin_palette_color, load_ui_fonts, normalize_palette_color, paint_color_fill,
+        paint_linear_gradient, preset_gradients, resolve_theme, same_palette_color,
+        sanitize_custom_colors, sanitize_custom_gradients, scroll_offset_for_thumb_position,
         set_ui_theme, shadow_from_spec, to_hsla, to_rgba, ui_theme,
     };
 
@@ -305,6 +307,19 @@ mod tests {
         assert_eq!(
             prelude::PopoverPlacement::TopCenter.opposite(),
             prelude::PopoverPlacement::BottomCenter
+        );
+    }
+
+    #[test]
+    fn prelude_exposes_scrollbar_types() {
+        let handle = gpui::ScrollHandle::new();
+        let _sb = prelude::Scrollbar::vertical("sb-test", &handle)
+            .axis(prelude::ScrollbarAxis::Both)
+            .visibility(prelude::ScrollbarVisibility::Auto);
+        assert!(prelude::compute_scrollbar_thumb(200.0, 400.0, -50.0, 32.0).is_some());
+        assert_eq!(
+            prelude::scroll_offset_for_thumb_position(0.0, 200.0, 50.0, 400.0),
+            0.0
         );
     }
 

@@ -254,6 +254,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Popover` | Anchored floating popup (`Popover::new(id).trigger(el)` or `Popover::at(id, pt)`) with caller-supplied content, customizable `Frame` (`Large` / `Medium` default / `Small`), 12 placements (`TopLeft`, `TopCenter`, `BottomLeft`, `BottomCenter`, etc.), auto-flip, viewport clamp, and optional outside-click/Escape dismiss |
 | `Submenu` | Anchored floating flyout submenu built on `Popover` (`Submenu::new(id, items).trigger(el)`), supporting selectable actions (`SubmenuAction` / `SubmenuItem`), icons, shortcuts, descriptions, sections, separators, optional header/footer slots, scrollable `max_height` list, and empty state (`empty_text`) |
 | `Divider` | Horizontal / vertical |
+| `Scrollbar` | Overlay vertical, horizontal, or dual scrollbar bound to `ScrollHandle` (`ScrollbarAxis`, `ScrollbarVisibility::Auto | Always | OnHover`, `.show_track(bool)`), using `sizes.scrollbar`, `theme.scrollbar.*`, and `frame.radius_min`; supports click-to-jump and thumb drag |
 | `Tooltip` | `title` + optional `description` (shortcut), placement `Right | Bottom`, default `Medium` Frame (`.frame_tier(FrameTier)` override) |
 | `Badge` | Compact status/label pill (`Badge::new(label)`), optional icon, `.filled(bool)`, `.mono()`, `.color(...)` |
 | `Snackbar` | `Success | Warning | Error | Info`, auto-dismiss duration |

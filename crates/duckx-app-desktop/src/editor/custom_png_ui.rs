@@ -20,7 +20,8 @@ use gpui_duckx::{
 
 use super::custom_svg_ui::{
     RecommendedLibrary, library_empty_state, library_grid_metrics, library_group_header,
-    library_more_menu_popover, library_recent_section, library_visible_row_range,
+    library_more_menu_popover, library_recent_section, library_scrollable_body,
+    library_visible_row_range,
 };
 use super::{Editor, IMAGE_MAX, centered_placement_bounds, fit_edge, read_image};
 use crate::custom_png::{
@@ -540,24 +541,14 @@ impl Editor {
                 .into_any_element()
         };
 
-        let body = Frame::medium()
-            .transparent()
-            .fill_width()
-            .fill_height()
-            .min_h_0()
-            .theme(theme.clone())
-            .density(density)
-            .child(
-                div()
-                    .id("png-custom-grid-scroll")
-                    .track_scroll(&self.custom_png.grid_scroll)
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(scroll_content),
-            )
-            .into_any_element();
+        let body = library_scrollable_body(
+            "png-custom-grid-scroll",
+            "png-custom-grid-scrollbar",
+            &self.custom_png.grid_scroll,
+            scroll_content,
+            theme,
+            density,
+        );
 
         (header_extension, body)
     }

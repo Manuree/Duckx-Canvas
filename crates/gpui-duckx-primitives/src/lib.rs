@@ -16,6 +16,7 @@ pub mod layout;
 pub mod panel;
 pub mod popover;
 mod screen_sample;
+pub mod scrollbar;
 pub mod submenu;
 pub mod text;
 pub mod theme_ext;
@@ -50,6 +51,10 @@ pub use inputs::{
 pub use layout::{Column, Divider, DividerOrientation, Row};
 pub use panel::{Axis, Frame, Island, SurfaceKind};
 pub use popover::{Popover, PopoverPlacement, compute_popover_origin};
+pub use scrollbar::{
+    Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics, ScrollbarVisibility, compute_scrollbar_thumb,
+    scroll_offset_for_thumb_position,
+};
 pub use submenu::{
     Submenu, SubmenuAction, SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback,
 };
