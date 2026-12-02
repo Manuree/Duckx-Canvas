@@ -3,6 +3,7 @@
 //! Desktop Canvas and Floating Island chrome and Node System UI components (`DESIGN.md` §9.2).
 //! Depends only on `gpui-duckx-theme` and `gpui-duckx-primitives` (zero application-core coupling).
 
+pub mod ai_providers;
 pub mod canvas;
 pub mod canvas_ascii;
 pub mod canvas_comic;
@@ -26,6 +27,10 @@ pub mod tool_dock;
 pub mod update_modal;
 pub mod workspace;
 
+pub use ai_providers::{
+    AiKeyStatus, AiProtocolOption, AiProviderOption, AiProvidersEvent, AiProvidersEventCallback,
+    AiProvidersPanel, AiProvidersProps, AiStatusTone,
+};
 pub use canvas::{
     CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline,
     CanvasOutlinePoint, CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasTextAlign,

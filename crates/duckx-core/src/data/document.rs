@@ -236,6 +236,7 @@ impl Document {
             asset,
             width,
             height,
+            pip_state: None,
         });
         match self.insert_object(name.into(), payload, transform, parent) {
             Ok(id) => Ok(id),

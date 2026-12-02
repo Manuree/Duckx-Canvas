@@ -20,9 +20,9 @@ use zip::ZipArchive;
 use crate::data::{
     AsciiArtboard, Bookmark, CodeBlock, ComicGrid, ComicNode, CopyFiles, CopyFilesMode,
     CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentTheme, Draw, DrawStroke, Frame,
-    Line, Markdown, PathPoint, Payload, Rgba, ScheduledBar, ScheduledTask, ScheduledTasks, Text,
-    TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath, sanitize_code_filename,
-    sanitize_markdown_filename,
+    Line, Markdown, PathPoint, Payload, PipState, Rgba, ScheduledBar, ScheduledTask,
+    ScheduledTasks, Text, TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath,
+    sanitize_code_filename, sanitize_markdown_filename,
 };
 use crate::io_v2::{
     MANIFEST_PATH, V2OutputSettings, V2SnapshotData, build_v2_snapshot, node_from_serde_parts,
@@ -410,6 +410,8 @@ pub(crate) enum FilePayload {
         asset: String,
         width: f32,
         height: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pip_state: Option<FilePipState>,
     },
     Svg {
         asset: String,
@@ -781,6 +783,44 @@ fn comic_node_from_file(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FilePipState {
+    position: [f32; 2],
+    scale: f32,
+    opacity: f32,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    flipped_h: bool,
+}
+
+impl From<PipState> for FilePipState {
+    fn from(state: PipState) -> Self {
+        let s = state.sanitized();
+        Self {
+            position: [s.position.x, s.position.y],
+            scale: s.scale,
+            opacity: s.opacity,
+            locked: s.locked,
+            flipped_h: s.flipped_h,
+        }
+    }
+}
+
+impl From<FilePipState> for PipState {
+    fn from(state: FilePipState) -> Self {
+        Self {
+            position: Vec2::new(state.position[0], state.position[1]),
+            scale: state.scale,
+            opacity: state.opacity,
+            locked: state.locked,
+            flipped_h: state.flipped_h,
+        }
+        .sanitized()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileScheduledBar {
@@ -983,6 +1023,7 @@ pub(crate) fn file_payload_into_payload(
             asset,
             width,
             height,
+            pip_state,
         } => {
             let asset = parse_asset_name(&asset)?;
             if !blobs.contains_key(&asset) {
@@ -993,6 +1034,7 @@ pub(crate) fn file_payload_into_payload(
                 asset,
                 width,
                 height,
+                pip_state: pip_state.map(PipState::from),
             })
         }
         FilePayload::Svg {
@@ -1591,6 +1633,7 @@ impl From<Payload> for FilePayload {
                 asset: image.asset.to_string(),
                 width: image.width,
                 height: image.height,
+                pip_state: image.pip_state.map(FilePipState::from),
             },
             Payload::Svg(svg) => FilePayload::Svg {
                 asset: svg.asset.to_string(),
@@ -2161,8 +2204,13 @@ mod tests {
         let mut ids = Vec::new();
         for (idx, &kind) in NodeKind::ALL.iter().enumerate() {
             let mut payload = NodePayload::new(kind);
-            if let NodeParams::Channels { ref mut mode } = payload.params {
+            if let NodeParams::Channels {
+                ref mut mode,
+                ref mut custom_channels,
+            } = payload.params
+            {
                 *mode = crate::ChannelMode::Combine;
+                *custom_channels = vec!["Alpha 1".to_string(), "Roughness".to_string()];
             }
             if let NodeParams::VectorXy { ref mut mode, .. } = payload.params {
                 *mode = crate::VectorXyMode::Combine;
@@ -2746,5 +2794,122 @@ mod tests {
         };
         assert!(pa.preserve_colors);
         assert_eq!(&loaded.document.asset_bytes(pa.asset).unwrap()[..], svg_a);
+    }
+
+    #[test]
+    fn v2_channels_backward_compat_and_custom_socket_wires_roundtrip() {
+        // Legacy v2 channels JSON without `custom_channels` must deserialize cleanly.
+        let legacy = crate::io_v2::node_from_serde_parts(
+            "channels",
+            false,
+            serde_json::json!({ "mode": "separate" }),
+            None,
+        )
+        .expect("legacy channels deserialize");
+        assert_eq!(
+            legacy.params,
+            NodeParams::Channels {
+                mode: crate::ChannelMode::Separate,
+                custom_channels: Vec::new(),
+            }
+        );
+
+        let mut doc = Document::new();
+        let src_rgb = doc
+            .add_node(
+                "RGBSrc",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let src_alpha = doc
+            .add_node(
+                "RoughnessSrc",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ch = doc
+            .add_node(
+                "Channels",
+                NodePayload::from_params(
+                    NodeParams::Channels {
+                        mode: crate::ChannelMode::Combine,
+                        custom_channels: vec!["Alpha 1".to_string()],
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(src_rgb, SocketKey::IMAGE, ch, SocketKey::RGB)
+            .unwrap();
+        doc.connect(src_alpha, SocketKey::IMAGE, ch, SocketKey::CUSTOM_0)
+            .unwrap();
+
+        let bytes = save_duckx(&doc).expect("save");
+        let loaded = load_duckx(&bytes).expect("load");
+        let loaded_ch = find_by_name(&loaded, "Channels");
+        assert_eq!(loaded.object_payload(loaded_ch), doc.object_payload(ch));
+        assert_eq!(loaded.connection_count(), 2);
+        assert!(
+            loaded
+                .connection_to_input(loaded_ch, SocketKey::RGB)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .connection_to_input(loaded_ch, SocketKey::CUSTOM_0)
+                .is_some()
+        );
+
+        assert_eq!(
+            crate::io_v2::asset_extension(b"II\x2A\x00\x08\x00\x00\x00"),
+            "tif"
+        );
+        assert_eq!(
+            crate::io_v2::asset_extension(b"MM\x00\x2A\x00\x00\x00\x08"),
+            "tif"
+        );
+        assert_eq!(
+            crate::io_v2::asset_extension(&[0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]),
+            "exr"
+        );
+    }
+
+    #[test]
+    fn image_pip_state_round_trips_in_v2_package() {
+        let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
+        let crate::OpResult::Done(id) = session.exec(crate::AddObject {
+            name: "Ref".into(),
+            object: crate::NewObject::Image {
+                width: 200.0,
+                height: 150.0,
+                bytes: b"fake-png".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let expected = PipState {
+            position: Vec2::new(320.0, 140.0),
+            scale: 1.75,
+            opacity: 0.65,
+            locked: true,
+            flipped_h: true,
+        };
+        assert!(session.set_image_pip_state(id, Some(expected)));
+
+        let bytes = save_duckx(session.document()).expect("save");
+        let loaded = load_duckx(&bytes).expect("load");
+        let loaded_id = find_by_name(&loaded, "Ref");
+        let Some(Payload::Image(loaded_img)) = loaded.object_payload(loaded_id) else {
+            panic!("expected image");
+        };
+        assert_eq!(loaded_img.pip_state, Some(expected));
     }
 }

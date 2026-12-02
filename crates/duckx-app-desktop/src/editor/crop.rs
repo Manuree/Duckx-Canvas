@@ -300,11 +300,7 @@ fn live_preview_max(shell: Size<Pixels>) -> Size<Pixels> {
 }
 
 fn image_header_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
+    let (width, height) = duckx_render::image_dimensions_from_bytes(bytes)?;
     Some((width.max(1), height.max(1)))
 }
 
@@ -313,23 +309,54 @@ fn crop_png(
     decoded: Option<&duckx_render::DecodedImage>,
     rect: CropRect,
 ) -> Result<Vec<u8>, &'static str> {
-    let image = if let Some(decoded) = decoded {
-        image::RgbaImage::from_raw(
-            decoded.width,
-            decoded.height,
-            decoded.rgba.as_ref().to_vec(),
-        )
-        .ok_or("Crop failed: image could not be opened")?
-    } else {
-        image::load_from_memory(bytes)
-            .map_err(|_| "Crop failed: image could not be opened")?
-            .to_rgba8()
+    let owned_decoded;
+    let decoded_ref = match decoded {
+        Some(d) => d,
+        None => {
+            owned_decoded = duckx_render::decode_image_bytes(bytes)
+                .map_err(|_| "Crop failed: image could not be opened")?;
+            &owned_decoded
+        }
     };
+    let image = image::RgbaImage::from_raw(
+        decoded_ref.width,
+        decoded_ref.height,
+        decoded_ref.rgba.as_ref().to_vec(),
+    )
+    .ok_or("Crop failed: image could not be opened")?;
     let source = (image.width().max(1), image.height().max(1));
     let (x1, y1, x2, y2) = crop_rect_pixel_bounds(rect, source);
-    let cropped = imageops::crop_imm(&image, x1, y1, x2 - x1, y2 - y1).to_image();
-    encode_rgba_png(cropped.width(), cropped.height(), cropped.as_raw())
-        .ok_or("Crop failed: output could not be saved")
+    let cw = x2 - x1;
+    let ch_h = y2 - y1;
+    let cropped = imageops::crop_imm(&image, x1, y1, cw, ch_h).to_image();
+    if decoded_ref.extra_channels.is_empty() {
+        return encode_rgba_png(cropped.width(), cropped.height(), cropped.as_raw())
+            .ok_or("Crop failed: output could not be saved");
+    }
+    let mut extra_channels = Vec::with_capacity(decoded_ref.extra_channels.len());
+    for ch in &decoded_ref.extra_channels {
+        let mut plane = Vec::with_capacity((cw as usize) * (ch_h as usize));
+        for row in y1..y2 {
+            let start = (row as usize) * (source.0 as usize) + (x1 as usize);
+            let end = start + (cw as usize);
+            if end <= ch.data.len() {
+                plane.extend_from_slice(&ch.data[start..end]);
+            } else {
+                plane.resize(plane.len() + (cw as usize), 0);
+            }
+        }
+        extra_channels.push(duckx_render::ExtraChannel {
+            name: ch.name.clone(),
+            data: std::sync::Arc::<[u8]>::from(plane),
+        });
+    }
+    let out = duckx_render::DecodedImage {
+        width: cw,
+        height: ch_h,
+        rgba: std::sync::Arc::<[u8]>::from(cropped.into_raw()),
+        extra_channels,
+    };
+    duckx_render::encode_tiff(&out).map_err(|_| "Crop failed: output could not be saved")
 }
 
 impl Editor {

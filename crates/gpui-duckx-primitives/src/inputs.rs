@@ -2632,6 +2632,7 @@ pub struct TextInput {
     width: Option<Pixels>,
     clearable: bool,
     mono: bool,
+    masked: bool,
     compact: bool,
     select_all_on_focus: bool,
     invalid: bool,
@@ -2657,6 +2658,7 @@ impl TextInput {
             width: None,
             clearable: false,
             mono: false,
+            masked: false,
             compact: false,
             select_all_on_focus: false,
             invalid: false,
@@ -2699,6 +2701,12 @@ impl TextInput {
 
     pub fn mono(mut self, mono: bool) -> Self {
         self.mono = mono;
+        self
+    }
+
+    /// Mask characters as bullets (`•`) and prevent copying the value out.
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
         self
     }
 
@@ -2886,7 +2894,12 @@ impl RenderOnce for TextInput {
             }
             t.into_any_element()
         } else {
-            let mut t = Text::new(self.value.clone())
+            let display_value: SharedString = if self.masked {
+                SharedString::from("•".repeat(self.value.chars().count()))
+            } else {
+                self.value.clone()
+            };
+            let mut t = Text::new(display_value)
                 .size(text_size)
                 .color(if is_driven {
                     theme.node.driven_fg
@@ -3027,6 +3040,7 @@ impl RenderOnce for TextInput {
             let on_change = self.on_change;
             let on_submit = self.on_submit;
             let on_escape = self.on_escape;
+            let is_masked = self.masked;
             let key_state = edit_state;
             d = d.on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
@@ -3085,7 +3099,7 @@ impl RenderOnce for TextInput {
                 }
 
                 if primary_mod && key.eq_ignore_ascii_case("c") {
-                    if is_selected_all && !current.is_empty() {
+                    if !is_masked && is_selected_all && !current.is_empty() {
                         cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(current.clone()));
                     }
@@ -3095,7 +3109,9 @@ impl RenderOnce for TextInput {
                 if primary_mod && key.eq_ignore_ascii_case("x") {
                     if is_selected_all && !current.is_empty() {
                         cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(current.clone()));
+                        if !is_masked {
+                            cx.write_to_clipboard(ClipboardItem::new_string(current.clone()));
+                        }
                         clear_selected_all(false, cx);
                         if let Some(ref cb) = on_change {
                             cb(String::new(), window, cx);
@@ -3506,5 +3522,14 @@ mod tests {
             .on_click(|_, _| {});
         assert!(active_num.active);
         assert!(active_num.on_click.is_some());
+    }
+
+    #[test]
+    fn text_input_masked_defaults_false_and_toggles() {
+        let default_input = TextInput::new("txt-default", "secret");
+        assert!(!default_input.masked);
+
+        let masked_input = TextInput::new("txt-masked", "secret").masked(true);
+        assert!(masked_input.masked);
     }
 }

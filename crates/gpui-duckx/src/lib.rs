@@ -62,7 +62,9 @@ pub use gpui_duckx_primitives::{
 // Desktop Canvas & Floating Island chrome (`gpui-duckx-desktop`)
 #[cfg(feature = "desktop")]
 pub use gpui_duckx_desktop::{
-    AsciiArtboardLayout, AsciiHitZone, AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
+    AiKeyStatus, AiProtocolOption, AiProviderOption, AiProvidersEvent, AiProvidersEventCallback,
+    AiProvidersPanel, AiProvidersProps, AiStatusTone, AsciiArtboardLayout, AsciiHitZone, AssetEntry,
+    AssetsPanel, AssetsReopenButton, AssetsTab,
     BookmarkEntry, COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
     COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
     CanvasComicPanelImage, CanvasCopyFiles, CanvasCopyFilesPreviewEntry, CanvasCopyFilesStatus,
@@ -146,7 +148,9 @@ pub mod prelude {
 
     #[cfg(feature = "desktop")]
     pub use crate::{
-        AsciiArtboardLayout, AsciiHitZone, AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
+        AiKeyStatus, AiProtocolOption, AiProviderOption, AiProvidersEvent, AiProvidersEventCallback,
+        AiProvidersPanel, AiProvidersProps, AiStatusTone, AsciiArtboardLayout, AsciiHitZone,
+        AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
         BookmarkEntry, COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
         COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
         CanvasComicPanelImage, CanvasCopyFiles, CanvasCopyFilesPreviewEntry, CanvasCopyFilesStatus,

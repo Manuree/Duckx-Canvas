@@ -1137,6 +1137,7 @@ impl Editor {
                         });
                     }),
             ])
+            .section([self.text_translate_item(active_id, cx)])
             .theme(theme.clone())
             .density(density)
     }
@@ -2003,6 +2004,51 @@ impl Editor {
             );
             actions.extend(self.image_flip_bar_items(vec![id], cx));
             actions.push(self.rect_from_bounds_item(id, cx).into());
+            let pip_active = self.pip_is_active(id);
+            let pip_locked = pip_active && self.pip_is_locked(id, cx);
+            actions.push(
+                ObjectBarItem::icon_button("image-pip", "picture-in-picture")
+                    .selected(pip_active)
+                    .tooltip(if pip_active {
+                        "Close Picture-in-Picture"
+                    } else {
+                        "Picture-in-Picture"
+                    })
+                    .tooltip_description("Pin this image in a floating always-on-top window")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.toggle_pip_overlay(id, None, window, cx);
+                            });
+                        }
+                    })
+                    .into(),
+            );
+            if pip_active {
+                actions.push(
+                    ObjectBarItem::icon_button(
+                        "image-pip-lock",
+                        if pip_locked { "lock" } else { "lock-open" },
+                    )
+                    .selected(pip_locked)
+                    .tooltip(if pip_locked {
+                        "Unlock PIP"
+                    } else {
+                        "Lock PIP (Click-through)"
+                    })
+                    .tooltip_description("Toggle click-through lock on the floating PIP window")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.toggle_pip_lock(id, cx);
+                            });
+                        }
+                    })
+                    .into(),
+                );
+            }
             bar = bar.section(actions);
         } else {
             bar = bar.section(self.image_flip_bar_items(self.selected_image_ids_for_bento(), cx));

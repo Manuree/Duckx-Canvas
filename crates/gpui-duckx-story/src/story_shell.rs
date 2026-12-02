@@ -8,10 +8,10 @@ use gpui::{
     div, px,
 };
 use gpui_duckx::{
-    Badge, Button, Column, Divider, Elevation, Frame, FrameTokens, Row, SurfaceKind, Text,
-    TextInput, Theme, ThemeCatalog, ThemeEditorEvent, ThemeEditorStatus, UI_FONT_FAMILY,
-    WindowTitleBar, chrome_layout, init_with, save_theme_file, set_ui_theme, slugify_theme_name,
-    to_hsla,
+    AiKeyStatus, AiProvidersEvent, AiStatusTone, Badge, Button, Column, Divider, Elevation, Frame,
+    FrameTokens, Row, SurfaceKind, Text, TextInput, Theme, ThemeCatalog, ThemeEditorEvent,
+    ThemeEditorStatus, UI_FONT_FAMILY, WindowTitleBar, chrome_layout, init_with, save_theme_file,
+    set_ui_theme, slugify_theme_name, to_hsla,
 };
 
 use crate::device_frame::DeviceFrame;
@@ -35,6 +35,86 @@ impl StoryApp {
 
     pub fn sync_theme_global(&mut self, cx: &mut Context<Self>) {
         set_ui_theme(cx, self.state.theme.clone(), self.state.effective_density());
+        cx.notify();
+    }
+
+    pub fn handle_ai_provider_event(
+        &mut self,
+        event: AiProvidersEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ai = &mut self.state.settings_props.ai_providers;
+        match event {
+            AiProvidersEvent::SelectProvider(id) => {
+                ai.active_provider_id = id.clone();
+                let proto = id.strip_prefix("builtin:").unwrap_or("lmstudio");
+                ai.active_protocol_id = proto.to_string().into();
+                ai.active_is_local = matches!(proto, "lmstudio" | "ollama");
+                ai.show_ollama_options = proto == "ollama";
+                ai.show_openrouter_options = proto == "openrouter";
+                ai.default_server = match proto {
+                    "ollama" => "http://127.0.0.1:11434/v1".into(),
+                    "openai-compatible" => "https://api.openai.com/v1".into(),
+                    "openrouter" => "https://openrouter.ai/api/v1".into(),
+                    _ => "http://127.0.0.1:1234/v1".into(),
+                };
+                ai.status = None;
+            }
+            AiProvidersEvent::OpenAddProvider => {
+                ai.add_provider_open = true;
+                ai.add_provider_error = None;
+            }
+            AiProvidersEvent::CancelAddProvider => {
+                ai.add_provider_open = false;
+                ai.add_provider_draft = SharedString::default();
+                ai.add_provider_error = None;
+            }
+            AiProvidersEvent::AddProviderDraftChanged(v) => {
+                ai.add_provider_draft = v.into();
+                ai.add_provider_error = None;
+            }
+            AiProvidersEvent::ConfirmAddProvider => {
+                ai.add_provider_open = false;
+            }
+            AiProvidersEvent::CustomNameChanged(v) => ai.custom_name_draft = v.into(),
+            AiProvidersEvent::CustomNameCommit(v) => ai.custom_name_draft = v.into(),
+            AiProvidersEvent::SetCustomProtocol(v) => ai.active_protocol_id = v,
+            AiProvidersEvent::SetCustomKeyEnv(v) => ai.custom_key_env = v.into(),
+            AiProvidersEvent::DeleteCustomProvider => ai.active_is_custom = false,
+            AiProvidersEvent::ServerChanged(v) => ai.server = v.into(),
+            AiProvidersEvent::ResetServer => ai.server = SharedString::default(),
+            AiProvidersEvent::ModelChanged(v) => ai.model = v.into(),
+            AiProvidersEvent::SelectModel(v) => ai.model = v,
+            AiProvidersEvent::ApiKeyChanged(v) => {
+                ai.key_status = if v.trim().is_empty() {
+                    AiKeyStatus::None
+                } else {
+                    AiKeyStatus::Saved
+                };
+                ai.api_key = v.into();
+            }
+            AiProvidersEvent::ToggleApiKeyVisible => ai.api_key_revealed = !ai.api_key_revealed,
+            AiProvidersEvent::TestConnection => {
+                ai.available_models = vec!["qwen3-8b".into(), "gemma-3-12b".into()];
+                if ai.model.is_empty() {
+                    ai.model = "qwen3-8b".into();
+                }
+                ai.status = Some((
+                    AiStatusTone::Success,
+                    "Connected — 2 models available (mock)".into(),
+                ));
+            }
+            AiProvidersEvent::SetStreaming(on) => ai.streaming = on,
+            AiProvidersEvent::MaxTokensChanged(v) => ai.max_tokens = v.into(),
+            AiProvidersEvent::SetTimeoutSecs(s) => ai.timeout_secs = s,
+            AiProvidersEvent::SetRetries(r) => ai.retries = r,
+            AiProvidersEvent::ContextSizeChanged(v) => ai.context_size = v.into(),
+            AiProvidersEvent::SetThink(on) => ai.think = on,
+            AiProvidersEvent::OpenRouterAppNameChanged(v) => ai.openrouter_app_name = v.into(),
+            AiProvidersEvent::OpenRouterRefererChanged(v) => ai.openrouter_referer = v.into(),
+            AiProvidersEvent::OpenWebsite(url) => cx.open_url(url.as_ref()),
+        }
         cx.notify();
     }
 

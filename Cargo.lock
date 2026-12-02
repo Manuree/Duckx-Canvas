@@ -1620,6 +1620,7 @@ dependencies = [
  "tar",
  "tempfile",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
  "winresource",
  "zip",
 ]
@@ -1643,11 +1644,16 @@ dependencies = [
 name = "duckx-render"
 version = "0.4.2"
 dependencies = [
+ "cosmic-text",
  "duckx-core",
+ "exr",
+ "flate2",
  "image",
  "lyon_path",
  "lyon_tessellation",
  "resvg",
+ "tiff",
+ "weezl",
 ]
 
 [[package]]

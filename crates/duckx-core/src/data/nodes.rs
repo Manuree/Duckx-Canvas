@@ -4,7 +4,7 @@
 //! `object_outputs()`, and `compatible_inputs()` query this schema table.
 
 use crate::ObjectId;
-use crate::data::node_payload::{ChannelMode, NodeParams, VectorXyMode};
+use crate::data::node_payload::{ChannelMode, MAX_CUSTOM_CHANNELS, NodeParams, VectorXyMode};
 use crate::data::payload::Payload;
 
 /// One data wire from an output socket to an input socket.
@@ -65,6 +65,40 @@ impl SocketKey {
     pub const PPI: Self = Self("ppi");
     pub const BACKGROUND: Self = Self("background");
     pub const PIXELS: Self = Self("pixels");
+    pub const RGB: Self = Self("rgb");
+    pub const CUSTOM_0: Self = Self("custom_0");
+    pub const CUSTOM_1: Self = Self("custom_1");
+    pub const CUSTOM_2: Self = Self("custom_2");
+    pub const CUSTOM_3: Self = Self("custom_3");
+    pub const CUSTOM_4: Self = Self("custom_4");
+    pub const CUSTOM_5: Self = Self("custom_5");
+    pub const CUSTOM_6: Self = Self("custom_6");
+    pub const CUSTOM_7: Self = Self("custom_7");
+
+    pub const CUSTOM_CHANNELS: [SocketKey; MAX_CUSTOM_CHANNELS] = [
+        Self::CUSTOM_0,
+        Self::CUSTOM_1,
+        Self::CUSTOM_2,
+        Self::CUSTOM_3,
+        Self::CUSTOM_4,
+        Self::CUSTOM_5,
+        Self::CUSTOM_6,
+        Self::CUSTOM_7,
+    ];
+
+    pub fn custom_channel_index(self) -> Option<usize> {
+        match self.0 {
+            "custom_0" => Some(0),
+            "custom_1" => Some(1),
+            "custom_2" => Some(2),
+            "custom_3" => Some(3),
+            "custom_4" => Some(4),
+            "custom_5" => Some(5),
+            "custom_6" => Some(6),
+            "custom_7" => Some(7),
+            _ => None,
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         self.0
@@ -113,6 +147,15 @@ impl SocketKey {
             "ppi" => "Resolution",
             "background" => "Background",
             "pixels" => "Pixels",
+            "rgb" => "RGB",
+            "custom_0" => "Alpha 1",
+            "custom_1" => "Alpha 2",
+            "custom_2" => "Alpha 3",
+            "custom_3" => "Alpha 4",
+            "custom_4" => "Alpha 5",
+            "custom_5" => "Alpha 6",
+            "custom_6" => "Alpha 7",
+            "custom_7" => "Alpha 8",
             other => other,
         }
     }
@@ -160,6 +203,15 @@ impl SocketKey {
             "ppi" => Some(Self::PPI),
             "background" => Some(Self::BACKGROUND),
             "pixels" => Some(Self::PIXELS),
+            "rgb" => Some(Self::RGB),
+            "custom_0" => Some(Self::CUSTOM_0),
+            "custom_1" => Some(Self::CUSTOM_1),
+            "custom_2" => Some(Self::CUSTOM_2),
+            "custom_3" => Some(Self::CUSTOM_3),
+            "custom_4" => Some(Self::CUSTOM_4),
+            "custom_5" => Some(Self::CUSTOM_5),
+            "custom_6" => Some(Self::CUSTOM_6),
+            "custom_7" => Some(Self::CUSTOM_7),
             _ => None,
         }
     }
@@ -306,20 +358,37 @@ const NODE_RGB_COLOR: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
-const NODE_CHANNELS_SEPARATE: &[SocketDef] = &[
+const NODE_CHANNELS_SEPARATE_ALL: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_out(SocketKey::R, SocketType::Image),
     s_out(SocketKey::G, SocketType::Image),
     s_out(SocketKey::BL, SocketType::Image),
     s_out(SocketKey::ALPHA, SocketType::Image),
+    s_out(SocketKey::CUSTOM_0, SocketType::Image),
+    s_out(SocketKey::CUSTOM_1, SocketType::Image),
+    s_out(SocketKey::CUSTOM_2, SocketType::Image),
+    s_out(SocketKey::CUSTOM_3, SocketType::Image),
+    s_out(SocketKey::CUSTOM_4, SocketType::Image),
+    s_out(SocketKey::CUSTOM_5, SocketType::Image),
+    s_out(SocketKey::CUSTOM_6, SocketType::Image),
+    s_out(SocketKey::CUSTOM_7, SocketType::Image),
 ];
 
-const NODE_CHANNELS_COMBINE: &[SocketDef] = &[
+const NODE_CHANNELS_COMBINE_ALL: &[SocketDef] = &[
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::RGB, SocketType::Image),
     s_in(SocketKey::R, SocketType::Image),
     s_in(SocketKey::G, SocketType::Image),
     s_in(SocketKey::BL, SocketType::Image),
     s_in(SocketKey::ALPHA, SocketType::Image),
-    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::CUSTOM_0, SocketType::Image),
+    s_in(SocketKey::CUSTOM_1, SocketType::Image),
+    s_in(SocketKey::CUSTOM_2, SocketType::Image),
+    s_in(SocketKey::CUSTOM_3, SocketType::Image),
+    s_in(SocketKey::CUSTOM_4, SocketType::Image),
+    s_in(SocketKey::CUSTOM_5, SocketType::Image),
+    s_in(SocketKey::CUSTOM_6, SocketType::Image),
+    s_in(SocketKey::CUSTOM_7, SocketType::Image),
 ];
 
 const NODE_HSL: &[SocketDef] = &[
@@ -437,10 +506,16 @@ pub fn node_socket_defs(params: &NodeParams) -> &'static [SocketDef] {
         NodeParams::ImageInput { .. } => NODE_IMAGE_INPUT,
         NodeParams::Blank { .. } => NODE_BLANK,
         NodeParams::RgbColor { .. } => NODE_RGB_COLOR,
-        NodeParams::Channels { mode } => match mode {
-            ChannelMode::Separate => NODE_CHANNELS_SEPARATE,
-            ChannelMode::Combine => NODE_CHANNELS_COMBINE,
-        },
+        NodeParams::Channels {
+            mode,
+            custom_channels,
+        } => {
+            let extra = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+            match mode {
+                ChannelMode::Separate => &NODE_CHANNELS_SEPARATE_ALL[..5 + extra],
+                ChannelMode::Combine => &NODE_CHANNELS_COMBINE_ALL[..6 + extra],
+            }
+        }
         NodeParams::Hsl { .. } => NODE_HSL,
         NodeParams::Threshold { .. } => NODE_THRESHOLD,
         NodeParams::Filters { .. } => NODE_FILTERS,

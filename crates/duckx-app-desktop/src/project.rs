@@ -909,17 +909,19 @@ pub fn project_with_documents(
             Payload::Line(line) => Some(line_screen_endpoints(viewport, object.transform(), line)),
             _ => None,
         };
+        let is_node = matches!(payload, Payload::Node(_));
         selections.push(CanvasSelection {
             id: object_key(id.index(), id.generation()).into(),
             origin: placed.origin,
             size: placed.size,
             rotation_degrees: placed.rotation_degrees,
-            resizable: if matches!(payload, Payload::Node(_)) {
+            resizable: if is_node {
                 false
             } else {
                 payload.supports_resize()
             },
             rotatable: payload.supports_rotation(),
+            show_outline: !is_node,
             line_endpoints,
         });
     }
@@ -2751,6 +2753,7 @@ mod tests {
         assert_eq!(selections.len(), 1);
         assert!(!selections[0].resizable);
         assert!(!selections[0].rotatable);
+        assert!(selections[0].show_outline);
     }
 
     #[test]
@@ -2775,6 +2778,7 @@ mod tests {
         assert_eq!(selections.len(), 1);
         assert!(!selections[0].resizable);
         assert!(!selections[0].rotatable);
+        assert!(!selections[0].show_outline);
     }
 
     #[test]

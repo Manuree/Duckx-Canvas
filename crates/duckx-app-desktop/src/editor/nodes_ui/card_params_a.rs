@@ -315,6 +315,11 @@ impl Editor {
                     self.nodes.output_popover == Some((obj_id, OutputPopoverKind::Resolution));
                 let delay_open =
                     self.nodes.output_popover == Some((obj_id, OutputPopoverKind::Delay));
+                let auto_save_open =
+                    self.nodes.output_popover == Some((obj_id, OutputPopoverKind::AutoSave));
+                let has_image_input = doc.connection_to_input(obj_id, SocketKey::IMAGE).is_some();
+                let save_path_invalid = !has_path || path_missing;
+                let pair_gap = px(action_theme.frame.radius_min.max(1.0));
 
                 let preview_content: AnyElement =
                     if let Some(image) = sink.and_then(|s| s.preview_image.clone()) {
@@ -353,11 +358,45 @@ impl Editor {
                         .checkerboard(true),
                 );
 
-                // Minimal icon-only control row (`player-play`, `bolt`, `photo-scan`, `photo`, `device-floppy`, `folder`/`folder-x`).
-                let settings_clone = settings.clone();
+                // Minimal icon-only control row: `[Process][Auto Process]`, `photo-scan`, `photo`, `[Save][Auto Save]`, `folder`/`folder-x`.
+                let make_output_popover = |pop_id: String,
+                                           trigger: Button,
+                                           open: bool,
+                                           kind: OutputPopoverKind,
+                                           placement: PopoverPlacement| {
+                    let children = if open {
+                        self.build_output_popover_children(
+                            obj_id, kind, settings, view, theme, density,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    Popover::new(SharedString::from(pop_id))
+                        .trigger(trigger)
+                        .open(open)
+                        .placement(placement)
+                        .width(px(236.0))
+                        .col()
+                        .on_close({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.nodes.output_popover == Some((obj_id, kind)) {
+                                        this.nodes.output_popover = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .theme(theme.clone())
+                        .density(density)
+                        .children(children)
+                };
+
                 let play_btn = Button::icon_square("player-play")
                     .id(SharedString::from(format!("out-play-{}", node_key(obj_id))))
                     .small()
+                    .selected(settings.auto_enabled)
                     .tooltip("Process Output Image")
                     .on_click({
                         let view = view.clone();
@@ -370,18 +409,18 @@ impl Editor {
                     .theme(action_theme.clone())
                     .density(density);
 
-                let auto_btn = Button::icon_square("bolt")
+                let auto_process_btn = Button::icon_square("dots-vertical")
                     .id(SharedString::from(format!("out-auto-{}", node_key(obj_id))))
                     .small()
-                    .selected(settings.auto_enabled)
-                    .tooltip(if delay_open {
+                    .selected(settings.auto_enabled || delay_open)
+                    .tooltip(if settings.auto_enabled {
                         format!(
-                            "Auto Process: {} ms (configure below)",
+                            "Auto Process: On ({} ms — click to configure)",
                             settings.auto_delay_ms
                         )
                     } else {
                         format!(
-                            "Auto Process ({} ms — click to configure)",
+                            "Auto Process: Off ({} ms — click to configure)",
                             settings.auto_delay_ms
                         )
                     })
@@ -402,6 +441,23 @@ impl Editor {
                     })
                     .theme(action_theme.clone())
                     .density(density);
+
+                let auto_process_popover = make_output_popover(
+                    format!("out-auto-pop-{}", node_key(obj_id)),
+                    auto_process_btn,
+                    delay_open,
+                    OutputPopoverKind::Delay,
+                    PopoverPlacement::BottomLeft,
+                );
+
+                let process_group = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(pair_gap)
+                    .child(play_btn)
+                    .child(auto_process_popover);
 
                 let res_btn = Button::icon_square("photo-scan")
                     .id(SharedString::from(format!("out-res-{}", node_key(obj_id))))
@@ -425,6 +481,14 @@ impl Editor {
                     })
                     .theme(action_theme.clone())
                     .density(density);
+
+                let res_popover = make_output_popover(
+                    format!("out-res-pop-{}", node_key(obj_id)),
+                    res_btn,
+                    res_open,
+                    OutputPopoverKind::Resolution,
+                    PopoverPlacement::BottomCenter,
+                );
 
                 let place_armed = self
                     .nodes
@@ -462,39 +526,84 @@ impl Editor {
                     .theme(action_theme.clone())
                     .density(density);
 
-                let save_disabled = !has_path || path_missing;
                 let save_btn = Button::icon_square("device-floppy")
                     .id(SharedString::from(format!("out-save-{}", node_key(obj_id))))
                     .small()
-                    .selected(settings.auto_save_enabled && !save_disabled)
-                    .disabled(save_disabled)
-                    .tooltip(if save_disabled {
-                        "Auto-Save (choose a valid output path first)"
-                    } else if settings.auto_save_enabled {
-                        "Auto-Save Enabled (saves full resolution on every process)"
+                    .selected(settings.auto_save_enabled && !save_path_invalid)
+                    .disabled(!has_image_input)
+                    .tooltip(if !has_image_input {
+                        "Connect an image source before saving".to_string()
+                    } else if settings.auto_save_enabled && !save_path_invalid {
+                        "Save Output Image now (Auto-Save On)".to_string()
+                    } else if let (Some(p), false) = (&settings.auto_save_path, path_missing) {
+                        format!("Save Output Image ({p})")
+                    } else if path_missing {
+                        "Save Output Image… (output folder missing)".to_string()
                     } else {
-                        "Auto-Save Disabled"
+                        "Save Output Image…".to_string()
                     })
                     .on_click({
                         let view = view.clone();
-                        let mut next_settings = settings_clone.clone();
-                        next_settings.auto_save_enabled = !next_settings.auto_save_enabled;
-                        move |_, cx| {
-                            if save_disabled {
+                        move |window, cx| {
+                            if !has_image_input {
                                 return;
                             }
                             view.update(cx, |this, cx| {
-                                this.set_node_params(
-                                    obj_id,
-                                    NodeParams::ImageOutput(next_settings.clone()),
-                                    false,
-                                    cx,
-                                );
+                                this.trigger_sink_save(obj_id, window, cx);
                             });
                         }
                     })
                     .theme(action_theme.clone())
                     .density(density);
+
+                let auto_save_btn = Button::icon_square("dots-vertical")
+                    .id(SharedString::from(format!(
+                        "out-auto-save-{}",
+                        node_key(obj_id)
+                    )))
+                    .small()
+                    .selected((settings.auto_save_enabled && !save_path_invalid) || auto_save_open)
+                    .tooltip(if save_path_invalid {
+                        "Auto-Save: Off (choose a valid output path to enable)"
+                    } else if settings.auto_save_enabled {
+                        "Auto-Save: On (saves full resolution on every process)"
+                    } else {
+                        "Auto-Save: Off (click to configure)"
+                    })
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let target = (obj_id, OutputPopoverKind::AutoSave);
+                                this.nodes.output_popover =
+                                    if this.nodes.output_popover == Some(target) {
+                                        None
+                                    } else {
+                                        Some(target)
+                                    };
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .theme(action_theme.clone())
+                    .density(density);
+
+                let auto_save_popover = make_output_popover(
+                    format!("out-auto-save-pop-{}", node_key(obj_id)),
+                    auto_save_btn,
+                    auto_save_open,
+                    OutputPopoverKind::AutoSave,
+                    PopoverPlacement::BottomRight,
+                );
+
+                let save_group = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(pair_gap)
+                    .child(save_btn)
+                    .child(auto_save_popover);
 
                 let folder_icon = if path_missing { "folder-x" } else { "folder" };
                 let path_tip = match (&settings.auto_save_path, path_missing) {
@@ -537,11 +646,10 @@ impl Editor {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 }
                 let actions_row = actions_row
-                    .child(play_btn)
-                    .child(auto_btn)
-                    .child(res_btn)
+                    .child(process_group)
+                    .child(res_popover)
                     .child(place_btn)
-                    .child(save_btn)
+                    .child(save_group)
                     .child(path_btn);
 
                 card = card.child(NodeField::custom("output-actions", actions_row));
@@ -580,7 +688,7 @@ impl Editor {
                         }
                         SinkEvalUiState::Idle => {
                             if let Some((pw, ph)) = sink.preview_dims {
-                                let label = if let Some((fw, fh)) = sink.full_dims {
+                                let mut label = if let Some((fw, fh)) = sink.full_dims {
                                     if (pw, ph) != (fw, fh) {
                                         format!(
                                             "{}{}x{} (full {fw}x{fh})",
@@ -600,8 +708,34 @@ impl Editor {
                                 } else {
                                     format!("{pw}x{ph}")
                                 };
+                                if sink.extra_channel_names.len() == 1 {
+                                    label.push_str(&format!(
+                                        " • +1 ch ({})",
+                                        sink.extra_channel_names[0]
+                                    ));
+                                } else if sink.extra_channel_names.len() > 1 {
+                                    label.push_str(&format!(
+                                        " • +{} ch",
+                                        sink.extra_channel_names.len()
+                                    ));
+                                }
                                 card =
                                     card.child(NodeField::display("info", label).show_label(false));
+                            }
+                            if !sink.extra_channel_names.is_empty()
+                                && let Some(ref save_path) = settings.auto_save_path
+                            {
+                                let ext = std::path::Path::new(save_path)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|s| s.to_ascii_lowercase());
+                                if !matches!(ext.as_deref(), Some("tif" | "tiff" | "exr")) {
+                                    card = card.child(NodeField::status(
+                                        "ch-fmt-warn",
+                                        NodeStatusKind::Warning,
+                                        "Use .tif or .exr to keep custom channels",
+                                    ));
+                                }
                             }
                         }
                     }
@@ -629,7 +763,10 @@ impl Editor {
                             .placeholder("Choose an image file…")
                             .filters(vec![NodeFileFilter::new(
                                 "Images",
-                                ["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"],
+                                [
+                                    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tif",
+                                    "tiff", "exr",
+                                ],
                             )])
                             .on_change(move |next, _, cx| {
                                 v_path.update(cx, |this, cx| {

@@ -8,7 +8,7 @@ description = "Headless canvas engine for Duckx Canvas (data, context, operators
 
 [dependencies]
 chrono.workspace = true
-image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }
 indexmap = "2"
 rstar = "0.12"
 serde.workspace = true

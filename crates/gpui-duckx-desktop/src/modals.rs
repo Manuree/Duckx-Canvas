@@ -14,6 +14,7 @@ use gpui_duckx_primitives::{
 };
 use gpui_duckx_theme::{Color, Density, FrameTier, Theme, TokenValue, layout};
 
+use crate::ai_providers::{AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps};
 use crate::theme_editor::{ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEventCallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,7 +103,7 @@ pub struct SettingsModalProps {
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
-    pub ollama_url: SharedString,
+    pub ai_providers: AiProvidersProps,
     pub accent_picker_open: bool,
     pub theme_editor: ThemeEditorProps,
     pub about: SettingsAboutProps,
@@ -117,7 +118,7 @@ impl Default for SettingsModalProps {
             topbar_recent_enabled: false,
             panel_opacity: 0.85,
             bento_gap: layout::CANVAS_BENTO_GAP,
-            ollama_url: "http://127.0.0.1:11434".into(),
+            ai_providers: AiProvidersProps::default(),
             accent_picker_open: false,
             theme_editor: ThemeEditorProps::default(),
             about: SettingsAboutProps::default(),
@@ -152,6 +153,7 @@ pub struct SettingsModal {
     on_accent_change: Option<ColorCallback>,
     on_toggle_accent_picker: Option<ActionCallback>,
     on_theme_event: Option<ThemeEventCallback>,
+    on_ai_provider_event: Option<AiProvidersEventCallback>,
     on_geometry_change: Option<GeometryCallback>,
     on_check_update: Option<ActionCallback>,
     on_open_url: Option<SharedStringCallback>,
@@ -185,6 +187,7 @@ impl SettingsModal {
             on_accent_change: None,
             on_toggle_accent_picker: None,
             on_theme_event: None,
+            on_ai_provider_event: None,
             on_geometry_change: None,
             on_check_update: None,
             on_open_url: None,
@@ -270,6 +273,14 @@ impl SettingsModal {
         cb: impl Fn(ThemeEditorEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_theme_event = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_ai_provider_event(
+        mut self,
+        cb: impl Fn(AiProvidersEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_ai_provider_event = Some(Rc::new(cb));
         self
     }
 
@@ -637,37 +648,15 @@ impl RenderOnce for SettingsModal {
                             )
                             .into_any_element()
                     }
-                    SettingsTab::AiProviders => Frame::medium()
-                        .surface(SurfaceKind::Field)
-                        .bordered(true)
-                        .fill_width()
-                        .theme(theme.clone())
-                        .density(density)
-                        .child(
-                            Row::new()
-                                .fill()
-                                .justify_between()
-                                .child(
-                                    Text::new("Ollama Local Endpoint")
-                                        .md()
-                                        .medium()
-                                        .theme(theme.clone()),
-                                )
-                                .child(
-                                    Badge::new("Local-First")
-                                        .color(theme.status.success)
-                                        .filled(true)
-                                        .theme(theme.clone())
-                                        .density(density),
-                                ),
-                        )
-                        .child(
-                            TextInput::new("set-ollama-url", props.ollama_url)
-                                .icon("link")
-                                .theme(theme.clone())
-                                .density(density),
-                        )
-                        .into_any_element(),
+                    SettingsTab::AiProviders => {
+                        let mut panel = AiProvidersPanel::new(props.ai_providers)
+                            .theme(theme.clone())
+                            .density(density);
+                        if let Some(cb) = self.on_ai_provider_event {
+                            panel = panel.on_event(move |ev, w, cx| cb(ev, w, cx));
+                        }
+                        panel.into_any_element()
+                    }
                     SettingsTab::Shortcuts => Frame::medium()
                         .surface(SurfaceKind::Field)
                         .bordered(true)

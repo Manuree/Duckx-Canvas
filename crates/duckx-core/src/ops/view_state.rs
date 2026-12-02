@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ObjectId;
-use crate::data::{CopyFilesNodeStatus, CopyFilesSummaryStatus, Payload};
+use crate::data::{CopyFilesNodeStatus, CopyFilesSummaryStatus, Payload, PipState};
 use crate::host::TextMeasurer;
 use crate::math::Vec2;
 use crate::session::Session;
@@ -116,6 +116,22 @@ impl Session {
         }
         node.height = clamped;
         self.document.replace_payload(id, Payload::Node(node))
+    }
+
+    /// Updates persisted PIP window state on an [`crate::Image`] without history or epoch bump.
+    pub fn set_image_pip_state(&mut self, id: ObjectId, pip_state: Option<PipState>) -> bool {
+        if self.is_payload_locked_by_modal(id) {
+            return false;
+        }
+        let Some(Payload::Image(mut image)) = self.document.object_payload(id) else {
+            return false;
+        };
+        let next = pip_state.map(PipState::sanitized);
+        if image.pip_state == next {
+            return false;
+        }
+        image.pip_state = next;
+        self.document.replace_payload(id, Payload::Image(image))
     }
 
     /// Measures and updates monospace cell metrics across all unlocked [`AsciiArtboard`] objects.
@@ -423,5 +439,54 @@ mod tests {
         assert!((still.height - locked_height).abs() < 1e-3);
         assert_eq!(session.epoch(), ep);
         assert_eq!(session.history().len(), h_len);
+    }
+
+    #[test]
+    fn image_pip_state_setter_sanitizes_skips_history_and_respects_modal_lock() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(image_id) = session.exec(AddObject {
+            name: "img".into(),
+            object: NewObject::Image {
+                width: 120.0,
+                height: 80.0,
+                bytes: b"png-bytes".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let epoch_before = session.epoch();
+        let history_before = session.history().len();
+
+        let state = crate::PipState {
+            position: Vec2::new(f32::NAN, 42.0),
+            scale: 12.0,
+            opacity: 0.01,
+            locked: true,
+            flipped_h: true,
+        };
+        assert!(session.set_image_pip_state(image_id, Some(state)));
+        assert!(!session.set_image_pip_state(image_id, Some(state)));
+        assert_eq!(session.epoch(), epoch_before);
+        assert_eq!(session.history().len(), history_before);
+
+        let Some(Payload::Image(img)) = session.document().object_payload(image_id) else {
+            panic!("expected image");
+        };
+        let stored = img.pip_state.expect("pip_state stored");
+        assert_eq!(stored.position, Vec2::new(0.0, 42.0));
+        assert_eq!(stored.scale, crate::PipState::MAX_SCALE);
+        assert_eq!(stored.opacity, crate::PipState::MIN_OPACITY);
+        assert!(stored.locked);
+        assert!(stored.flipped_h);
+
+        assert!(
+            session
+                .invoke_payload_edit(image_id, CommittedEdit::Image)
+                .is_done()
+        );
+        assert!(!session.set_image_pip_state(image_id, None));
+        assert!(session.modal_cancel().is_done());
     }
 }

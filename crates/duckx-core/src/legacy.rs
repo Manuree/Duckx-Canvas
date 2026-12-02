@@ -326,6 +326,16 @@ fn convert_image(
     let bytes = read_entry(archive, &image.asset_path).ok()?;
     let asset = document.stage_asset(&bytes);
     let size = Vec2::new(image.size.width, image.size.height);
+    let pip_state = image.pip_state.map(|pip| {
+        crate::PipState {
+            position: Vec2::new(pip.position.x, pip.position.y),
+            scale: pip.scale,
+            opacity: pip.opacity,
+            locked: pip.locked,
+            flipped_h: false,
+        }
+        .sanitized()
+    });
     Some((
         image.name,
         legacy_transform(&image.transform, size),
@@ -333,6 +343,7 @@ fn convert_image(
             asset,
             width: size.x,
             height: size.y,
+            pip_state,
         }),
     ))
 }
@@ -1298,11 +1309,22 @@ struct LegacyTransform {
 }
 
 #[derive(Deserialize)]
+struct LegacyPipState {
+    position: LegacyVec2,
+    scale: f32,
+    opacity: f32,
+    #[serde(default)]
+    locked: bool,
+}
+
+#[derive(Deserialize)]
 struct LegacyImage {
     name: String,
     transform: LegacyTransform,
     asset_path: String,
     size: LegacySize,
+    #[serde(default)]
+    pip_state: Option<LegacyPipState>,
 }
 
 #[derive(Deserialize)]
@@ -2809,6 +2831,51 @@ mod tests {
         assert_eq!(
             &import.document.asset_bytes(svg.asset).unwrap()[..],
             svg_bytes
+        );
+    }
+
+    #[test]
+    fn imports_legacy_image_pip_state() {
+        let img = format!(
+            r#"{{
+  "kind": "image", "id": 10, "name": "RefImg", {},
+  "asset_path": "assets/ref.png",
+  "size": {{ "width": 120.0, "height": 90.0 }},
+  "pip_state": {{
+    "position": {{ "x": 180.0, "y": 240.0 }},
+    "scale": 1.5,
+    "opacity": 0.75,
+    "locked": true
+  }}
+}}"#,
+            transform(0.0, 0.0, 0.0, 1.0, 1.0)
+        );
+        let manifest_json = format!(
+            r#"{{
+  "format": "duckx",
+  "version": 4,
+  "assets": [],
+  "objects": [{img}]
+}}"#
+        );
+        let pkg = package(&[
+            ("document.json", manifest_json.as_bytes()),
+            ("assets/ref.png", b"png-data"),
+        ]);
+        let import = load_legacy_v4(&pkg).unwrap();
+        let id = ObjectId::from_parts(10, 1).unwrap();
+        let Payload::Image(loaded) = import.document.object_payload(id).unwrap() else {
+            panic!("expected image");
+        };
+        assert_eq!(
+            loaded.pip_state,
+            Some(crate::PipState {
+                position: Vec2::new(180.0, 240.0),
+                scale: 1.5,
+                opacity: 0.75,
+                locked: true,
+                flipped_h: false,
+            })
         );
     }
 }

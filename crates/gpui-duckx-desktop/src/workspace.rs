@@ -61,6 +61,9 @@ pub struct CanvasSelection {
     pub resizable: bool,
     /// When `false`, hides the rotation handle and stem on the selection overlay.
     pub rotatable: bool,
+    /// When `false`, hides the single-selection bounding-box outline (e.g., for
+    /// objects that already render their own active/selected border).
+    pub show_outline: bool,
     /// Stage-local endpoints `(start, end)` when this selection is a line/arrow.
     pub line_endpoints: Option<(Point<Pixels>, Point<Pixels>)>,
 }
@@ -1049,13 +1052,15 @@ impl RenderOnce for CanvasWorkspace {
                 }
             } else {
                 for selection in self.selections {
-                    surface = surface.child(selection_layer(
-                        selection,
-                        stage_bounds.clone(),
-                        self.on_gesture_down.clone(),
-                        theme.clone(),
-                        density,
-                    ));
+                    if should_render_single_selection(&selection) {
+                        surface = surface.child(selection_layer(
+                            selection,
+                            stage_bounds.clone(),
+                            self.on_gesture_down.clone(),
+                            theme.clone(),
+                            density,
+                        ));
+                    }
                 }
             }
         }
@@ -1824,6 +1829,10 @@ fn stage_point(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Point<Pixels>
     point(position.x - bounds.origin.x, position.y - bounds.origin.y)
 }
 
+pub(crate) fn should_render_single_selection(selection: &CanvasSelection) -> bool {
+    selection.show_outline || selection.resizable || selection.rotatable
+}
+
 fn selection_layer(
     selection: CanvasSelection,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1834,6 +1843,7 @@ fn selection_layer(
     let id = selection.id.clone();
     if let Some((start, end)) = selection.line_endpoints {
         let mut overlay = SelectionOverlay::line(start, end)
+            .show_outline(selection.show_outline)
             .show_rotation_handle(selection.rotatable)
             .theme(theme)
             .density(density);
@@ -1887,6 +1897,7 @@ fn selection_layer(
     }
     let mut overlay = SelectionOverlay::new(selection.size.width, selection.size.height)
         .rotation_degrees(selection.rotation_degrees)
+        .show_outline(selection.show_outline)
         .show_scale_handles(selection.resizable)
         .show_rotation_handle(selection.rotatable)
         .theme(theme)
@@ -2127,6 +2138,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: None,
         };
         let line_b = CanvasSelection {
@@ -2136,6 +2148,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: Some((point(px(40.0), px(30.0)), point(px(80.0), px(30.0)))),
         };
         let (corners, rotatable, resizable) =
@@ -2155,6 +2168,7 @@ mod tests {
             rotation_degrees: 45.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: None,
         };
         let locked_text = CanvasSelection {
@@ -2164,6 +2178,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: true,
             rotatable: false,
+            show_outline: true,
             line_endpoints: None,
         };
         let (rot_corners, rot_flag, res_flag) =
@@ -2182,6 +2197,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: false,
             rotatable: false,
+            show_outline: true,
             line_endpoints: None,
         };
         let (_, all_locked_rot, mixed_res) =
@@ -2200,6 +2216,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: Some((point(px(0.0), px(50.0)), point(px(40.0), px(50.0)))),
         };
         let h_line_2 = CanvasSelection {
@@ -2209,6 +2226,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: Some((point(px(60.0), px(50.0)), point(px(100.0), px(50.0)))),
         };
         let (collinear_corners, _, _) =
@@ -2227,6 +2245,7 @@ mod tests {
             rotation_degrees: 0.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: None,
         };
         let b1 = selection_union_bounds(&[unrotated]).unwrap();
@@ -2240,11 +2259,41 @@ mod tests {
             rotation_degrees: 45.0,
             resizable: true,
             rotatable: true,
+            show_outline: true,
             line_endpoints: None,
         };
         let b2 = selection_union_bounds(&[rotated]).unwrap();
         assert!(b2.size.width > px(140.0));
         assert!(b2.size.height > px(140.0));
+    }
+
+    #[test]
+    fn should_render_single_selection_checks_outline_and_handles() {
+        use super::should_render_single_selection;
+
+        let base = CanvasSelection {
+            id: "n".into(),
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(200.0), px(100.0)),
+            rotation_degrees: 0.0,
+            resizable: false,
+            rotatable: false,
+            show_outline: false,
+            line_endpoints: None,
+        };
+        assert!(!should_render_single_selection(&base));
+        assert!(should_render_single_selection(&CanvasSelection {
+            show_outline: true,
+            ..base.clone()
+        }));
+        assert!(should_render_single_selection(&CanvasSelection {
+            resizable: true,
+            ..base.clone()
+        }));
+        assert!(should_render_single_selection(&CanvasSelection {
+            rotatable: true,
+            ..base
+        }));
     }
 
     #[test]

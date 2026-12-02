@@ -8,10 +8,15 @@ description = "Tessellation and image-decode caches for Duckx Canvas. No UI fram
 
 [dependencies]
 duckx-core.workspace = true
-image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+cosmic-text = "0.17"
+exr = "1.74"
+flate2 = "1"
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }
 lyon_path = "1"
 lyon_tessellation = "1"
 resvg = "0.45"
+tiff = "0.11"
+weezl = "0.1"
 
 [lints]
 workspace = true

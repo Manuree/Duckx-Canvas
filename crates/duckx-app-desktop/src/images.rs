@@ -59,6 +59,10 @@ impl ImageGallery {
         self.gpu.contains_key(&asset)
     }
 
+    pub fn uploaded(&self, asset: AssetId) -> Option<Arc<RenderImage>> {
+        self.gpu.get(&asset).cloned()
+    }
+
     /// Returns `Some(progress)` while an image is queued, decoding, or waiting for GPU upload,
     /// or `None` when its GPU texture is uploaded or decoding permanently failed.
     pub fn asset_loading_progress(&self, asset: AssetId) -> Option<Option<f32>> {
@@ -357,7 +361,7 @@ pub fn is_image_path(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico"
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "exr"
             )
         })
 }

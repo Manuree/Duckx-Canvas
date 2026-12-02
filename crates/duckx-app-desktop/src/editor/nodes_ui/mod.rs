@@ -9,9 +9,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use duckx_core::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, LogicOp, MathOp, NodeCategory,
-    NodeKind, NodeParams, NodePayload, ObjectId, Payload, PreviewResolution, ResizeFilter,
-    ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode,
+    BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, LogicOp,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
+    NodePayload, ObjectId, Payload, PreviewResolution, ResizeFilter, ResizeFit, SocketDir,
+    SocketKey, ToolKind, Vec2, VectorXyMode, default_custom_channel_name,
+    next_custom_channel_name,
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, ImageSource,
@@ -19,11 +21,11 @@ use gpui::{
     SharedString, Size, Styled, StyledImage, canvas, div, img, point, px, size,
 };
 use gpui_duckx::{
-    Button, CanvasGesture, Color, Density, DropdownOption, Elevation, Frame, Icon, NodeCard,
-    NodeConnectFlow, NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind,
-    NodeWireCut, NumberInput, ObjectBar, ObjectBarItem, PopoverPlacement, SegmentedOption,
-    SocketDirectionUi, SocketPicker, SocketTypeUi, SurfaceKind, Switch, Text as UiText, Theme,
-    WireCutOverlay, WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
+    Button, CanvasGesture, Color, Density, DropdownOption, Frame, Icon, NodeCard, NodeConnectFlow,
+    NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut,
+    NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
+    SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,
+    WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
     socket_picker_position, wire_bezier_point,
 };
 

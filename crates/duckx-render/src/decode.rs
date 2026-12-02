@@ -12,12 +12,41 @@ use std::thread::JoinHandle;
 
 use duckx_core::AssetId;
 
-/// Decoded 8-bit RGBA image.
+/// One named 8-bit grayscale extra channel stored alongside RGBA pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraChannel {
+    pub name: String,
+    /// `width * height` 8-bit grayscale samples (row-major).
+    pub data: Arc<[u8]>,
+}
+
+/// Decoded 8-bit RGBA image, optionally carrying custom extra channels (from TIFF / EXR).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
+    pub extra_channels: Vec<ExtraChannel>,
+}
+
+impl DecodedImage {
+    pub fn new_rgba(width: u32, height: u32, rgba: Arc<[u8]>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            extra_channels: Vec::new(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.rgba.len()
+            + self
+                .extra_channels
+                .iter()
+                .map(|c| c.data.len())
+                .sum::<usize>()
+    }
 }
 
 /// Current lifecycle stage of an asset inside [`DecodeCache`].
@@ -418,23 +447,12 @@ fn worker_loop(shared: &Arc<(Mutex<QueueState>, Condvar)>, tx: &mpsc::Sender<Dec
 }
 
 fn decode_and_prepare(bytes: &[u8]) -> Result<DecodedPayload, String> {
-    let image = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
-    let rgba_img = image.to_rgba8();
-    let width = rgba_img.width();
-    let height = rgba_img.height();
-    let raw = rgba_img.into_raw();
-    let mut bgra = Vec::with_capacity(raw.len());
-    for chunk in raw.chunks_exact(4) {
+    let decoded = crate::multichannel::decode_image_bytes(bytes)?;
+    let mut bgra = Vec::with_capacity(decoded.rgba.len());
+    for chunk in decoded.rgba.chunks_exact(4) {
         bgra.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
     }
-    Ok(DecodedPayload {
-        decoded: DecodedImage {
-            width,
-            height,
-            rgba: Arc::<[u8]>::from(raw),
-        },
-        bgra,
-    })
+    Ok(DecodedPayload { decoded, bgra })
 }
 
 #[cfg(test)]

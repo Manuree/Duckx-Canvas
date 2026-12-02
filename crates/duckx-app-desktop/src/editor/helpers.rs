@@ -788,10 +788,7 @@ pub(super) fn fit_edge(width: f32, height: f32, max_edge: f32) -> (f32, f32) {
 
 pub(crate) fn read_image(path: &PathBuf) -> Option<(Vec<u8>, f32, f32)> {
     let bytes = std::fs::read(path).ok()?;
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes.clone()))
-        .with_guessed_format()
-        .ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
+    let (width, height) = duckx_render::image_dimensions_from_bytes(&bytes)?;
     if width == 0 || height == 0 {
         return None;
     }

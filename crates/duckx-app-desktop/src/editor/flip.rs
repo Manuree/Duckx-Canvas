@@ -3,6 +3,7 @@
 //! Decode, mirror, and re-encode run on a background thread. One selection
 //! shares a single undo step, applied when every image in that batch finishes.
 
+use std::sync::Arc;
 use std::thread;
 
 use duckx_render::DecodedImage;
@@ -55,24 +56,52 @@ pub(super) fn flip_encoded(
     decoded: Option<&DecodedImage>,
     axis: FlipAxis,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut image = if let Some(decoded) = decoded {
-        image::RgbaImage::from_raw(
-            decoded.width,
-            decoded.height,
-            decoded.rgba.as_ref().to_vec(),
-        )
-        .ok_or("Flip failed: image could not be opened")?
-    } else {
-        image::load_from_memory(bytes)
-            .map_err(|_| "Flip failed: image could not be opened")?
-            .to_rgba8()
+    let owned_decoded;
+    let decoded_ref = match decoded {
+        Some(d) => d,
+        None => {
+            owned_decoded = duckx_render::decode_image_bytes(bytes)
+                .map_err(|_| "Flip failed: image could not be opened")?;
+            &owned_decoded
+        }
     };
+    let mut image = image::RgbaImage::from_raw(
+        decoded_ref.width,
+        decoded_ref.height,
+        decoded_ref.rgba.as_ref().to_vec(),
+    )
+    .ok_or("Flip failed: image could not be opened")?;
     match axis {
         FlipAxis::Horizontal => imageops::flip_horizontal_in_place(&mut image),
         FlipAxis::Vertical => imageops::flip_vertical_in_place(&mut image),
     }
-    encode_rgba_png(image.width(), image.height(), image.as_raw())
-        .ok_or("Flip failed: output could not be saved")
+    if decoded_ref.extra_channels.is_empty() {
+        return encode_rgba_png(image.width(), image.height(), image.as_raw())
+            .ok_or("Flip failed: output could not be saved");
+    }
+    let w = image.width();
+    let h = image.height();
+    let mut extra_channels = Vec::with_capacity(decoded_ref.extra_channels.len());
+    for ch in &decoded_ref.extra_channels {
+        let Some(mut gray) = image::GrayImage::from_raw(w, h, ch.data.to_vec()) else {
+            return Err("Flip failed: invalid extra channel");
+        };
+        match axis {
+            FlipAxis::Horizontal => imageops::flip_horizontal_in_place(&mut gray),
+            FlipAxis::Vertical => imageops::flip_vertical_in_place(&mut gray),
+        }
+        extra_channels.push(duckx_render::ExtraChannel {
+            name: ch.name.clone(),
+            data: Arc::<[u8]>::from(gray.into_raw()),
+        });
+    }
+    let out = DecodedImage {
+        width: w,
+        height: h,
+        rgba: Arc::<[u8]>::from(image.into_raw()),
+        extra_channels,
+    };
+    duckx_render::encode_tiff(&out).map_err(|_| "Flip failed: output could not be saved")
 }
 
 impl Editor {

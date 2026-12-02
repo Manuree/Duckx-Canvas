@@ -6,13 +6,19 @@
 
 mod comic;
 mod decode;
+mod multichannel;
 mod node_eval;
 mod node_ops;
+mod rasterize;
 mod svg;
 mod tessellate;
 
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
-pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage};
+pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel};
+pub use multichannel::{
+    decode_image_bytes, encode_exr, encode_tiff, image_dimensions_from_bytes, is_exr_bytes,
+    is_tiff_bytes,
+};
 pub use node_eval::{
     EvalNodeSpec, EvalResolution, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot, NodeJobLane,
     SourceImageInput,
@@ -22,3 +28,7 @@ pub use svg::{
     svg_intrinsic_size,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
+pub use rasterize::{
+    MAX_RASTER_EDGE, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
+    rasterize_items,
+};

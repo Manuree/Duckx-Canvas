@@ -2,10 +2,14 @@
 
 use crate::ObjectId;
 use crate::context::Context;
-use crate::data::{Document, NodePayload, Payload};
+use crate::data::{
+    ChannelMode, Connection, Document, NodeParams, NodePayload, Payload, SocketDir, SocketKey,
+    socket_defs,
+};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
+use crate::ConnectionId;
 
 /// Replaces the [`NodePayload`] of `id`.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +39,27 @@ impl OneShot for SetNode {
         if before == after {
             return OpResult::Done(());
         }
-        if self.coalesce
+        let after_sockets = socket_defs(&after);
+        let mut pruned: Vec<(ConnectionId, Connection)> = Vec::new();
+        for (cid, conn) in session.document.connections_to(self.id) {
+            if !after_sockets
+                .iter()
+                .any(|s| s.dir == SocketDir::In && s.key == conn.to_socket)
+            {
+                pruned.push((cid, conn));
+            }
+        }
+        for (cid, conn) in session.document.connections_from(self.id) {
+            if !after_sockets
+                .iter()
+                .any(|s| s.dir == SocketDir::Out && s.key == conn.from_socket)
+            {
+                pruned.push((cid, conn));
+            }
+        }
+
+        if pruned.is_empty()
+            && self.coalesce
             && session.node_burst == Some(self.id)
             && session.history.amend_node(self.id, after.clone())
         {
@@ -45,15 +69,138 @@ impl OneShot for SetNode {
         if !session.document.replace_payload(self.id, after.clone()) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
-        session.commit(
-            CommittedEdit::Node,
-            vec![ObjectDelta::Payload {
-                id: self.id,
-                before,
-                after,
-            }],
-        );
-        session.node_burst = self.coalesce.then_some(self.id);
+        let mut deltas = Vec::with_capacity(pruned.len() + 1);
+        for (cid, connection) in &pruned {
+            if session.document.disconnect(*cid) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: *cid,
+                    connection: *connection,
+                });
+            }
+        }
+        deltas.push(ObjectDelta::Payload {
+            id: self.id,
+            before,
+            after,
+        });
+        session.commit(CommittedEdit::Node, deltas);
+        session.node_burst = (self.coalesce && pruned.is_empty()).then_some(self.id);
+        OpResult::Done(())
+    }
+}
+
+/// Removes custom channel `index` from a [`crate::data::NodeKind::Channels`] node,
+/// dropping any wires on that slot and shifting higher custom-channel wires down by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoveCustomChannel {
+    pub id: ObjectId,
+    pub index: usize,
+}
+
+impl OneShot for RemoveCustomChannel {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let Some(Payload::Node(node)) = document.object_payload(self.id) else {
+            return false;
+        };
+        matches!(
+            &node.params,
+            NodeParams::Channels { custom_channels, .. } if self.index < custom_channels.len()
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(before) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Payload::Node(mut node) = before.clone() else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let NodeParams::Channels {
+            mode,
+            ref mut custom_channels,
+        } = node.params
+        else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if self.index >= custom_channels.len() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        custom_channels.remove(self.index);
+        node.sync_height();
+        let after = Payload::Node(node);
+
+        let mut affected: Vec<(ConnectionId, Connection, Option<usize>)> = Vec::new();
+        for (cid, conn) in session.document.connections_to(self.id) {
+            if let Some(slot) = conn.to_socket.custom_channel_index()
+                && slot >= self.index
+            {
+                let next_slot = if mode == ChannelMode::Combine && slot > self.index {
+                    Some(slot - 1)
+                } else {
+                    None
+                };
+                affected.push((cid, conn, next_slot));
+            }
+        }
+        for (cid, conn) in session.document.connections_from(self.id) {
+            if let Some(slot) = conn.from_socket.custom_channel_index()
+                && slot >= self.index
+            {
+                let next_slot = if mode == ChannelMode::Separate && slot > self.index {
+                    Some(slot - 1)
+                } else {
+                    None
+                };
+                affected.push((cid, conn, next_slot));
+            }
+        }
+
+        let mut deltas = Vec::with_capacity(affected.len() * 2 + 1);
+        for (cid, conn, _) in &affected {
+            if session.document.disconnect(*cid) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: *cid,
+                    connection: *conn,
+                });
+            }
+        }
+        if !session.document.replace_payload(self.id, after.clone()) {
+            for (cid, conn, _) in affected {
+                session.document.restore_connection(cid, conn);
+            }
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        deltas.push(ObjectDelta::Payload {
+            id: self.id,
+            before,
+            after,
+        });
+        for (_, conn, next_slot) in affected {
+            let Some(next_idx) = next_slot else {
+                continue;
+            };
+            let Some(&next_key) = SocketKey::CUSTOM_CHANNELS.get(next_idx) else {
+                continue;
+            };
+            let (from_obj, from_sock, to_obj, to_sock) = if conn.to_object == self.id {
+                (conn.from_object, conn.from_socket, self.id, next_key)
+            } else {
+                (self.id, next_key, conn.to_object, conn.to_socket)
+            };
+            if let Ok(new_cid) = session
+                .document
+                .connect(from_obj, from_sock, to_obj, to_sock)
+                && let Some(new_conn) = session.document.connection(new_cid)
+            {
+                deltas.push(ObjectDelta::Connect {
+                    id: new_cid,
+                    connection: new_conn,
+                });
+            }
+        }
+        session.commit(CommittedEdit::Node, deltas);
         OpResult::Done(())
     }
 }
@@ -195,5 +342,120 @@ mod tests {
         assert!(undone.width_locked);
         assert!(!undone.height_locked);
         assert_eq!(undone.params, NodeParams::Invert { amount: 100.0 });
+    }
+
+    #[test]
+    fn set_node_prunes_dangling_wires_and_remove_custom_channel_shifts_wires_atomically() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(src_a) = session.exec(AddObject {
+            name: "SrcA".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::RgbColor)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        let OpResult::Done(src_b) = session.exec(AddObject {
+            name: "SrcB".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::RgbColor)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        let OpResult::Done(channels) = session.exec(AddObject {
+            name: "Channels".into(),
+            object: NewObject::Node(NodePayload::from_params(
+                NodeParams::Channels {
+                    mode: ChannelMode::Combine,
+                    custom_channels: vec!["Alpha 1".into(), "Roughness".into()],
+                },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        assert!(
+            session
+                .exec(crate::ops::ConnectSockets {
+                    from_object: src_a,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: channels,
+                    to_socket: SocketKey::CUSTOM_0,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(crate::ops::ConnectSockets {
+                    from_object: src_b,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: channels,
+                    to_socket: SocketKey::CUSTOM_1,
+                })
+                .is_done()
+        );
+
+        // Removing custom channel 0 drops wire on custom_0 and shifts custom_1 -> custom_0 in 1 undo step.
+        assert!(
+            session
+                .exec(RemoveCustomChannel {
+                    id: channels,
+                    index: 0,
+                })
+                .is_done()
+        );
+        assert_eq!(session.document().connection_count(), 1);
+        let (_, shifted) = session
+            .document()
+            .connection_to_input(channels, SocketKey::CUSTOM_0)
+            .expect("shifted wire");
+        assert_eq!(shifted.from_object, src_b);
+
+        assert!(session.undo());
+        assert_eq!(session.document().connection_count(), 2);
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(channels, SocketKey::CUSTOM_1)
+                .unwrap()
+                .1
+                .from_object,
+            src_b
+        );
+        assert!(session.redo());
+        assert_eq!(session.document().connection_count(), 1);
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(channels, SocketKey::CUSTOM_0)
+                .unwrap()
+                .1
+                .from_object,
+            src_b
+        );
+
+        // Switching mode from Combine -> Separate via SetNode prunes incompatible Combine input wires.
+        let Payload::Node(mut node) = session.document().object_payload(channels).unwrap() else {
+            panic!();
+        };
+        node.params = NodeParams::Channels {
+            mode: ChannelMode::Separate,
+            custom_channels: vec!["Roughness".into()],
+        };
+        assert!(
+            session
+                .exec(SetNode {
+                    id: channels,
+                    node,
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        assert_eq!(session.document().connection_count(), 0);
+        assert!(session.undo());
+        assert_eq!(session.document().connection_count(), 1);
     }
 }

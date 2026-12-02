@@ -79,6 +79,7 @@ impl Editor {
         let (pixel_w, pixel_h) = sink.preview_dims.unwrap_or((1, 1));
         let (full_w, full_h) = sink.full_dims.unwrap_or((pixel_w, pixel_h));
         let rgba = sink.preview_rgba.clone();
+        let extra_channels = sink.preview_extra_channels.clone();
         let (layout_w, layout_h) = output_place_layout(full_w as f32, full_h as f32, IMAGE_MAX);
         let pixels = if (pixel_w, pixel_h) == (full_w, full_h) {
             rgba.and_then(|buf| {
@@ -89,6 +90,7 @@ impl Editor {
                     width: pixel_w,
                     height: pixel_h,
                     rgba: buf,
+                    extra_channels,
                 })
             })
         } else {
@@ -412,7 +414,12 @@ impl Editor {
                 self.tasks.mark_cancelled(task_id, None);
             }
         }
-        let Some(bytes) = encode_rgba_png(pixels.width, pixels.height, &pixels.rgba) else {
+        let bytes = if !pixels.extra_channels.is_empty() {
+            duckx_render::encode_tiff(&pixels).ok()
+        } else {
+            encode_rgba_png(pixels.width, pixels.height, &pixels.rgba)
+        };
+        let Some(bytes) = bytes else {
             self.show_toast(SnackbarKind::Error, "Couldn't prepare the image", cx);
             return;
         };

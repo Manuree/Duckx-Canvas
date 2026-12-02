@@ -604,45 +604,19 @@ impl Editor {
             );
         }
 
-        // 7. Anchored Output Image popovers (Auto delay ms / Preview resolution).
-        if let Some((sink_id, pop_kind)) = self.nodes.output_popover
-            && let Some(Payload::Node(node)) = doc.object_payload(sink_id)
-            && let NodeParams::ImageOutput(ref settings) = node.params
-            && let Some(bounds) = object_screen_bounds(doc, viewport, sink_id)
-        {
-            let popover =
-                self.build_output_popover(sink_id, pop_kind, settings, theme, density, cx);
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(bounds.origin.x)
-                    .top(bounds.origin.y + bounds.size.height + px(6.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(popover),
-            );
-        }
-
         Some(layer.into_any_element())
     }
 
-    fn build_output_popover(
+    pub(super) fn build_output_popover_children(
         &self,
         sink_id: ObjectId,
         kind: OutputPopoverKind,
         settings: &duckx_core::OutputSettings,
+        view: &gpui::Entity<Editor>,
         theme: &Theme,
         density: Density,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let view = cx.entity();
-        let mut frame = Frame::medium()
-            .surface(SurfaceKind::Floating)
-            .bordered(true)
-            .elevation(Elevation::Floating)
-            .width(px(236.0))
-            .theme(theme.clone())
-            .density(density);
+    ) -> Vec<AnyElement> {
+        let mut children: Vec<AnyElement> = Vec::new();
 
         match kind {
             OutputPopoverKind::Delay => {
@@ -699,7 +673,8 @@ impl Editor {
                 .theme(theme.clone())
                 .density(density);
 
-                frame = frame.child(auto_btn).child(
+                children.push(auto_btn.into_any_element());
+                children.push(
                     div()
                         .w_full()
                         .min_w_0()
@@ -717,8 +692,104 @@ impl Editor {
                                     .theme(theme.clone()),
                             ),
                         )
-                        .child(div().flex_1().min_w_0().child(delay_input)),
+                        .child(div().flex_1().min_w_0().child(delay_input))
+                        .into_any_element(),
                 );
+            }
+            OutputPopoverKind::AutoSave => {
+                let has_path = settings.auto_save_path.is_some();
+                let path_missing = settings
+                    .auto_save_path
+                    .as_deref()
+                    .is_some_and(|p| !resolve_auto_save_path(p, self.doc_io.path.as_deref()).1);
+                let auto_save_disabled = !has_path || path_missing;
+                let auto_save_on = settings.auto_save_enabled && !auto_save_disabled;
+
+                let mut toggle_settings = settings.clone();
+                toggle_settings.auto_save_enabled = !settings.auto_save_enabled;
+                let toggle_btn = Button::new(if auto_save_on {
+                    "Auto Save: On"
+                } else {
+                    "Auto Save: Off"
+                })
+                .id(SharedString::from(format!(
+                    "pop-auto-save-toggle-{}",
+                    node_key(sink_id)
+                )))
+                .small()
+                .icon("bolt")
+                .selected(auto_save_on)
+                .disabled(auto_save_disabled)
+                .tooltip(if auto_save_disabled {
+                    "Choose a valid output file path first"
+                } else {
+                    "Automatically save full resolution after each process"
+                })
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        if auto_save_disabled {
+                            return;
+                        }
+                        view.update(cx, |this, cx| {
+                            this.set_node_params(
+                                sink_id,
+                                NodeParams::ImageOutput(toggle_settings.clone()),
+                                false,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .fill()
+                .theme(theme.clone())
+                .density(density);
+
+                let folder_icon = if path_missing { "folder-x" } else { "folder" };
+                let path_btn_label = if path_missing {
+                    "Missing Folder — Pick Path…"
+                } else if has_path {
+                    "Change Output Path…"
+                } else {
+                    "Choose Output Path…"
+                };
+                let path_btn = Button::new(path_btn_label)
+                    .id(SharedString::from(format!(
+                        "pop-auto-save-path-{}",
+                        node_key(sink_id)
+                    )))
+                    .small()
+                    .icon(folder_icon)
+                    .danger(path_missing)
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.prompt_output_save_path(sink_id, window, cx);
+                            });
+                        }
+                    })
+                    .fill()
+                    .theme(theme.clone())
+                    .density(density);
+
+                children.push(toggle_btn.into_any_element());
+                if let Some(ref p) = settings.auto_save_path {
+                    children.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                UiText::new(p.clone())
+                                    .xs()
+                                    .muted()
+                                    .truncate()
+                                    .theme(theme.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                children.push(path_btn.into_any_element());
             }
             OutputPopoverKind::Resolution => {
                 let mut preset_row = div()
@@ -810,29 +881,30 @@ impl Editor {
                 .theme(theme.clone())
                 .density(density);
 
-                frame = frame
-                    .child(
-                        UiText::new("Preview Scale")
-                            .xs()
-                            .secondary()
-                            .theme(theme.clone()),
-                    )
-                    .child(preset_row)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme.frame.gap(gpui_duckx::FrameTier::Large)))
-                            .child(width_switch)
-                            .child(UiText::new("Width").xs().secondary().theme(theme.clone()))
-                            .child(div().flex_1().min_w_0().child(width_input)),
-                    );
+                children.push(
+                    UiText::new("Preview Scale")
+                        .xs()
+                        .secondary()
+                        .theme(theme.clone())
+                        .into_any_element(),
+                );
+                children.push(preset_row.into_any_element());
+                children.push(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme.frame.gap(gpui_duckx::FrameTier::Large)))
+                        .child(width_switch)
+                        .child(UiText::new("Width").xs().secondary().theme(theme.clone()))
+                        .child(div().flex_1().min_w_0().child(width_input))
+                        .into_any_element(),
+                );
             }
         }
 
-        frame.into_any_element()
+        children
     }
 }

@@ -74,6 +74,9 @@ impl Render for Editor {
         if let Some(asset) = self.crop_asset() {
             visible_assets.insert(asset);
         }
+        for asset in self.pip_active_assets() {
+            visible_assets.insert(asset);
+        }
         let mut live_svg_assets: HashSet<AssetId> = HashSet::new();
         for (_, object) in self.session.document().iter_objects() {
             if let Some(Payload::Svg(svg)) = self.session.document().payload(object.payload()) {
@@ -86,6 +89,7 @@ impl Render for Editor {
         let decoding = self
             .images
             .sync(window, self.session.document(), &visible_assets);
+        self.sync_pip_window_textures(window, cx);
         let skip_comic_rebuild =
             matches!(self.drag, Some(Drag::ComicSeam(_) | Drag::ComicKnife(_)));
         let preview_leaf = match &self.drag {
@@ -579,6 +583,11 @@ impl Render for Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         this.chrome.toggle_settings();
+                        if this.chrome.settings_open
+                            && this.themes.settings_tab == gpui_duckx::SettingsTab::AiProviders
+                        {
+                            this.maybe_auto_probe_ai_provider(cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -751,13 +760,18 @@ impl Render for Editor {
             extra_stage_overlay = Some(ghost);
         }
         let frame_labels_layer = self.frame_labels_stage_layer(&theme, density, cx);
+        let pip_highlights_layer = self.pip_highlights_stage_layer(&theme, density, cx);
         let place_search =
             self.place_search_overlay(&theme, density, size(px(screen.x), px(screen.y)), cx);
         let flip_progress = self.flip_progress_overlay(&theme, density);
         let text_extract_progress = self.text_extract_progress_overlay(&theme, density);
+        let text_translate_progress = self.text_translate_progress_overlay(&theme, density);
         let mut stage_layers = Vec::new();
         if let Some(frame_labels) = frame_labels_layer {
             stage_layers.push(frame_labels);
+        }
+        if let Some(pip_highlights) = pip_highlights_layer {
+            stage_layers.push(pip_highlights);
         }
         if let Some(nodes) = node_stage_layer {
             stage_layers.push(nodes);
@@ -772,6 +786,9 @@ impl Render for Editor {
             stage_layers.push(progress);
         }
         if let Some(progress) = text_extract_progress {
+            stage_layers.push(progress);
+        }
+        if let Some(progress) = text_translate_progress {
             stage_layers.push(progress);
         }
         if let Some(layer) = stack_stage_layers(stage_layers) {
@@ -1013,6 +1030,7 @@ impl Render for Editor {
                 .settings_geometry
                 .unwrap_or_else(|| SettingsModal::default_geometry(viewport));
             let mut settings_props = self.themes.settings_props();
+            settings_props.ai_providers = self.ai.props();
             settings_props.about = self.update.about_props();
             workspace = workspace.overlay(
                 SettingsModal::new(settings_props)
@@ -1040,6 +1058,9 @@ impl Render for Editor {
                         move |tab, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.themes.settings_tab = tab;
+                                if tab == gpui_duckx::SettingsTab::AiProviders {
+                                    this.maybe_auto_probe_ai_provider(cx);
+                                }
                                 cx.notify();
                             });
                         }
@@ -1098,6 +1119,12 @@ impl Render for Editor {
                             view.update(cx, |this, cx| this.on_theme_event(event, cx));
                         }
                     })
+                    .on_ai_provider_event({
+                        let view = cx.entity();
+                        move |event, _, cx| {
+                            view.update(cx, |this, cx| this.on_ai_provider_event(event, cx));
+                        }
+                    })
                     .on_check_update({
                         let view = cx.entity();
                         move |_, cx| {
@@ -1108,6 +1135,10 @@ impl Render for Editor {
                     .theme(theme)
                     .density(density),
             );
+        } else if let Some(translate_modal) =
+            self.text_translate_modal_overlay(&theme, density, cx)
+        {
+            workspace = workspace.overlay(translate_modal);
         } else if let Some(copy_files_modal) =
             self.copy_files_modal_overlay(window.viewport_size(), &theme, density, cx)
         {

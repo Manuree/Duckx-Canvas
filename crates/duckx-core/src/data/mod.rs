@@ -45,8 +45,9 @@ pub use frame::{
 pub use graph::{ScalarValue, WireSplice};
 pub use node_payload::{
     BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, ImageInputSource, LogicOp,
-    MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, OutputSettings, PreviewResolution,
-    ResizeFilter, ResizeFit, VectorXyMode,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
+    NodePayload, OutputSettings, PreviewResolution, ResizeFilter, ResizeFit, VectorXyMode,
+    default_custom_channel_name, next_custom_channel_name, resolved_custom_channel_name,
 };
 pub use nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,
@@ -54,8 +55,8 @@ pub use nodes::{
 };
 pub use object::Object;
 pub use payload::{
-    Draw, DrawStroke, Image, Line, PathPoint, Payload, ResizeMode, Rgba, Svg, Text, TextAlign,
-    TextRunStyle, TextSpan, VectorPath,
+    Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState, ResizeMode, Rgba, Svg, Text,
+    TextAlign, TextRunStyle, TextSpan, VectorPath,
 };
 pub use scheduled_tasks::{
     ALL_TIME_GRANULARITIES, ScheduledBar, ScheduledTask, ScheduledTasks, TimeColumn,

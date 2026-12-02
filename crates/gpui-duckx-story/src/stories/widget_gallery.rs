@@ -1551,6 +1551,9 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                 .on_theme_event(bind(cx, |this, ev, w, cx| {
                     this.handle_theme_editor_event(ev, w, cx);
                 }))
+                .on_ai_provider_event(bind(cx, |this, ev, w, cx| {
+                    this.handle_ai_provider_event(ev, w, cx);
+                }))
                 .theme(theme.clone())
                 .density(density),
         );

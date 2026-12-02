@@ -508,6 +508,11 @@ impl Editor {
             }
             return;
         }
+        if let Some(format) = duckx_render::RasterFormat::from_menu_id(id) {
+            self.menu = None;
+            self.rasterize_selection(format, window, cx);
+            return;
+        }
         let movement = match id {
             "copy" => {
                 self.menu = None;
@@ -572,6 +577,32 @@ impl Editor {
                 }
                 return;
             }
+            "pip_toggle" => {
+                if let Some(menu) = self.menu.take()
+                    && let Some(target) = menu.target
+                {
+                    let anchor = window.bounds().origin + menu.at + point(px(16.0), px(16.0));
+                    self.toggle_pip_overlay(target, Some(anchor), window, cx);
+                }
+                return;
+            }
+            "pip_lock" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.toggle_pip_lock(target, cx);
+                }
+                return;
+            }
+            "pip_reset" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.reset_pip_overlay(target, cx);
+                }
+                return;
+            }
+            "pip_close_all" => {
+                self.menu = None;
+                self.close_all_pip_overlays(cx);
+                return;
+            }
             "flip_horizontal" => {
                 let multi = self.session.selection().len() > 1;
                 let target = self.menu.take().and_then(|menu| menu.target);
@@ -613,6 +644,11 @@ impl Editor {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.fit_text_bounds(target, window, cx);
                 }
+                return;
+            }
+            "translate_text" => {
+                self.menu = None;
+                self.open_text_translate_modal(cx);
                 return;
             }
             "delete" => {
@@ -719,6 +755,7 @@ impl Editor {
         let is_single_image = !multi && matches!(payload, Some(Payload::Image(_)));
         let image_count = self.selected_image_ids_for_bento().len();
         let bento_image_count = image_count;
+        let rasterize_count = self.selected_rasterizable_ids().len();
 
         let mut items = Vec::new();
         if !multi && matches!(payload, Some(Payload::Frame(_))) {
@@ -792,6 +829,38 @@ impl Editor {
                 ContextMenuItem::action("rectangle_from_bounds", "Rectangle from Bounds")
                     .with_icon("rectangle"),
             );
+            let pip_active = self.pip_is_active(target);
+            let pip_locked = pip_active && self.pip_is_locked(target, cx);
+            let mut pip_sub = vec![
+                ContextMenuItem::action("pip_toggle", if pip_active { "Hide PIP" } else { "Show PIP" })
+                    .with_icon(if pip_active {
+                        "picture-in-picture-off"
+                    } else {
+                        "picture-in-picture-on"
+                    }),
+                ContextMenuItem::action("pip_lock", if pip_locked { "Unlock" } else { "Lock" })
+                    .with_icon(if pip_locked { "lock-open" } else { "lock" })
+                    .disabled(!pip_active),
+                ContextMenuItem::action("pip_reset", "Reset")
+                    .with_icon("refresh")
+                    .disabled(!pip_active),
+            ];
+            let pip_count = self.pip_count();
+            if pip_count > 1 || (pip_count > 0 && !pip_active) {
+                pip_sub.push(ContextMenuItem::Separator);
+                pip_sub.push(
+                    ContextMenuItem::action(
+                        "pip_close_all",
+                        format!("Close All PIPs ({pip_count})"),
+                    )
+                    .with_icon("x"),
+                );
+            }
+            items.push(
+                ContextMenuItem::action("pip_menu", "PIP")
+                    .with_icon("picture-in-picture")
+                    .with_submenu(pip_sub),
+            );
         }
         if image_count > 0 {
             items.push(
@@ -802,6 +871,22 @@ impl Editor {
                 ContextMenuItem::action("flip_vertical", "Flip Vertical")
                     .with_icon("flip-vertical"),
             );
+        }
+        if rasterize_count > 0 {
+            let rasterize_items: Vec<ContextMenuItem> = duckx_render::RasterFormat::ALL
+                .into_iter()
+                .map(|format| {
+                    ContextMenuItem::action(format.menu_id(), format.label())
+                        .with_icon(format.icon())
+                })
+                .collect();
+            items.push(
+                ContextMenuItem::action("rasterize", "Rasterize")
+                    .with_icon("texture")
+                    .with_submenu(rasterize_items),
+            );
+        }
+        if image_count > 0 || rasterize_count > 0 {
             items.push(ContextMenuItem::Separator);
         }
 
@@ -865,9 +950,17 @@ impl Editor {
 
         items.push(ContextMenuItem::Separator);
         let is_text = !multi && matches!(payload, Some(Payload::Text(_)));
+        let all_text =
+            is_text || self.uniform_selected_ids(|p| matches!(p, Payload::Text(_))).is_some();
         if is_text {
             items.push(
                 ContextMenuItem::action("bounding_fit", "Bounding Fit").with_icon("text-resize"),
+            );
+        }
+        if all_text {
+            items.push(
+                ContextMenuItem::action("translate_text", "Translate Text…")
+                    .with_icon("language"),
             );
         }
         let is_todo_list = matches!(payload, Some(Payload::TodoList(_)));

@@ -72,7 +72,7 @@ impl ThemeHost {
             topbar_recent_enabled: self.topbar_recent_enabled,
             panel_opacity: self.panel_opacity,
             bento_gap: self.bento_gap,
-            ollama_url: "http://127.0.0.1:11434".into(),
+            ai_providers: Default::default(),
             accent_picker_open: false,
             theme_editor: self.editor_props(),
             about: Default::default(),

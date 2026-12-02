@@ -1,0 +1,929 @@
+//! Persisted AI provider preferences (`ai_providers.json`).
+//!
+//! Modeled after `Manuree/duckx-code` (`src/settings.rs`), with **Bionic
+//! LMStudio** (`http://127.0.0.1:1234/v1`) as the default local-first provider.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+const AI_CONFIG_FILE: &str = "ai_providers.json";
+
+pub const DEFAULT_TIMEOUT_SECS: u32 = 1800;
+pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u32> = 10..=7200;
+pub const DEFAULT_RETRIES: u32 = 3;
+pub const MAX_RETRIES: u32 = 10;
+pub const LOCAL_MAX_TOKENS: u32 = 16384;
+pub const MAX_TOKENS_LIMIT: u32 = 1_000_000;
+pub const PROVIDER_NAME_MAX: usize = 40;
+pub const RECENT_LIMIT: usize = 10;
+pub const DEFAULT_OPENROUTER_APP_NAME: &str = "Duckx Canvas";
+pub const DEFAULT_OPENROUTER_REFERER: &str = "https://github.com/Manuree/Duckx-Canvas";
+pub const DEFAULT_TRANSLATE_SOURCE: &str = "auto";
+pub const DEFAULT_TRANSLATE_TARGET: &str = "en";
+
+fn default_translate_source() -> String {
+    DEFAULT_TRANSLATE_SOURCE.to_string()
+}
+
+fn default_translate_target() -> String {
+    DEFAULT_TRANSLATE_TARGET.to_string()
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn default_context_size() -> String {
+    "16384".to_string()
+}
+
+fn default_timeout() -> u32 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+fn default_retries() -> u32 {
+    DEFAULT_RETRIES
+}
+
+fn default_app_name() -> String {
+    DEFAULT_OPENROUTER_APP_NAME.to_string()
+}
+
+fn default_referer() -> String {
+    DEFAULT_OPENROUTER_REFERER.to_string()
+}
+
+/// Built-in provider kind / protocol.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum AiProviderKind {
+    #[default]
+    #[serde(
+        rename = "lmstudio",
+        alias = "bionic",
+        alias = "bionic-lmstudio",
+        alias = "openai"
+    )]
+    LmStudio,
+    #[serde(rename = "ollama")]
+    Ollama,
+    #[serde(rename = "openai-compatible")]
+    OpenaiCompatible,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+impl AiProviderKind {
+    /// Picker order in Settings → AI Providers (Bionic LMStudio first as default).
+    pub const ALL: [Self; 4] = [
+        Self::LmStudio,
+        Self::Ollama,
+        Self::OpenaiCompatible,
+        Self::OpenRouter,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LmStudio => "Bionic LMStudio",
+            Self::Ollama => "Ollama",
+            Self::OpenaiCompatible => "OpenAI-compatible",
+            Self::OpenRouter => "OpenRouter",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::LmStudio => "Local OpenAI-compatible server (default :1234/v1)",
+            Self::Ollama => "Local Ollama daemon (:11434)",
+            Self::OpenaiCompatible => "OpenAI, vLLM, llama.cpp, Groq, or custom /v1",
+            Self::OpenRouter => "Cloud model router via openrouter.ai",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LmStudio => "lmstudio",
+            Self::Ollama => "ollama",
+            Self::OpenaiCompatible => "openai-compatible",
+            Self::OpenRouter => "openrouter",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "lmstudio" | "bionic" | "bionic-lmstudio" | "bionic_lmstudio" | "lm-studio"
+            | "lm_studio" => Some(Self::LmStudio),
+            "ollama" => Some(Self::Ollama),
+            "openai-compatible" | "openai" | "compatible" | "custom" => {
+                Some(Self::OpenaiCompatible)
+            }
+            "openrouter" | "open-router" => Some(Self::OpenRouter),
+            _ => None,
+        }
+    }
+
+    /// Default base URL when `server` is empty.
+    pub fn default_server(self) -> &'static str {
+        match self {
+            Self::LmStudio => "http://127.0.0.1:1234/v1",
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::OpenaiCompatible => "https://api.openai.com/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+        }
+    }
+
+    pub fn website_url(self) -> &'static str {
+        match self {
+            Self::LmStudio => "https://lmstudio.ai/",
+            Self::Ollama => "https://ollama.com/",
+            Self::OpenaiCompatible => "https://platform.openai.com/",
+            Self::OpenRouter => "https://openrouter.ai/",
+        }
+    }
+
+    /// Environment variable that takes precedence over a saved API key.
+    pub fn key_env(self) -> Option<&'static str> {
+        match self {
+            Self::LmStudio | Self::Ollama => None,
+            Self::OpenaiCompatible => Some("OPENAI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+        }
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::LmStudio | Self::Ollama)
+    }
+}
+
+/// Server, model, and key kept for a built-in provider while another one is selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+}
+
+impl ProviderProfile {
+    fn is_empty(&self) -> bool {
+        self.server.is_empty() && self.model.is_empty() && self.api_key.is_empty()
+    }
+}
+
+/// A user-added named provider profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedProvider {
+    pub name: String,
+    #[serde(default)]
+    pub kind: AiProviderKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key_env: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+/// Remembered servers and models per provider / endpoint (newest first).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRecent {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<AiProviderKind, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, Vec<String>>,
+}
+
+impl AiRecent {
+    pub fn is_empty(&self) -> bool {
+        self.servers.values().all(Vec::is_empty) && self.models.values().all(Vec::is_empty)
+    }
+
+    pub fn model_key(provider: AiProviderKind, server: &str) -> String {
+        format!(
+            "{} {}",
+            provider.as_str(),
+            server.trim().trim_end_matches('/')
+        )
+    }
+
+    fn push(list: &mut Vec<String>, value: &str) -> bool {
+        let value = value.trim();
+        if value.is_empty() || list.first().is_some_and(|first| first == value) {
+            return false;
+        }
+        list.retain(|item| item != value);
+        list.insert(0, value.to_string());
+        list.truncate(RECENT_LIMIT);
+        true
+    }
+
+    fn tidy(&mut self) {
+        for list in self.servers.values_mut().chain(self.models.values_mut()) {
+            let mut seen = BTreeSet::new();
+            list.retain(|item| !item.trim().is_empty() && seen.insert(item.clone()));
+            list.truncate(RECENT_LIMIT);
+        }
+        self.servers.retain(|_, list| !list.is_empty());
+        self.models.retain(|_, list| !list.is_empty());
+    }
+}
+
+/// Where the API key used on requests comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    None,
+    Saved,
+    Env(String),
+}
+
+/// Persisted preferences for the AI text translation tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTranslatePrefs {
+    #[serde(default = "default_translate_source")]
+    pub source_lang: String,
+    #[serde(default = "default_translate_target")]
+    pub target_lang: String,
+    /// Per-provider (`active_provider_id()`) translation model override.
+    /// Missing or empty means "use the active provider's main model".
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_by_provider: BTreeMap<String, String>,
+}
+
+impl Default for AiTranslatePrefs {
+    fn default() -> Self {
+        Self {
+            source_lang: default_translate_source(),
+            target_lang: default_translate_target(),
+            model_by_provider: BTreeMap::new(),
+        }
+    }
+}
+
+impl AiTranslatePrefs {
+    pub fn is_default(&self) -> bool {
+        self.source_lang == DEFAULT_TRANSLATE_SOURCE
+            && self.target_lang == DEFAULT_TRANSLATE_TARGET
+            && self.model_by_provider.is_empty()
+    }
+
+    fn sanitize(&mut self) {
+        self.source_lang = self.source_lang.trim().to_string();
+        if self.source_lang.is_empty() {
+            self.source_lang = default_translate_source();
+        }
+        self.target_lang = self.target_lang.trim().to_string();
+        if self.target_lang.is_empty() {
+            self.target_lang = default_translate_target();
+        }
+        let cleaned: BTreeMap<String, String> = std::mem::take(&mut self.model_by_provider)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                (!k.is_empty() && !v.is_empty()).then_some((k, v))
+            })
+            .collect();
+        self.model_by_provider = cleaned;
+    }
+}
+
+/// Persisted AI provider settings (`ai_providers.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConfig {
+    #[serde(default)]
+    pub provider: AiProviderKind,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "enabled")]
+    pub streaming: bool,
+    #[serde(default = "default_context_size")]
+    pub context_size: String,
+    #[serde(default = "enabled")]
+    pub think: bool,
+    #[serde(default)]
+    pub max_tokens: String,
+    #[serde(default = "default_timeout")]
+    pub request_timeout: u32,
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    #[serde(default = "default_app_name")]
+    pub openrouter_app_name: String,
+    #[serde(default = "default_referer")]
+    pub openrouter_referer: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<AiProviderKind, ProviderProfile>,
+    #[serde(default, skip_serializing_if = "AiRecent::is_empty")]
+    pub recent: AiRecent,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<NamedProvider>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active: String,
+    #[serde(default, skip_serializing_if = "AiTranslatePrefs::is_default")]
+    pub translate: AiTranslatePrefs,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiProviderKind::LmStudio,
+            server: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            streaming: true,
+            context_size: default_context_size(),
+            think: true,
+            max_tokens: String::new(),
+            request_timeout: DEFAULT_TIMEOUT_SECS,
+            retries: DEFAULT_RETRIES,
+            openrouter_app_name: default_app_name(),
+            openrouter_referer: default_referer(),
+            profiles: BTreeMap::new(),
+            recent: AiRecent::default(),
+            named: Vec::new(),
+            active: String::new(),
+            translate: AiTranslatePrefs::default(),
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn config_path() -> PathBuf {
+        crate::style_store::config_dir().join(AI_CONFIG_FILE)
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg
+            }
+            Err(err) => {
+                log::warn!("failed to parse {}: {err:#}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self) {
+        self.save_to(&Self::config_path());
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            log::warn!("failed to create {}: {err:#}", parent.display());
+            return;
+        }
+        match serde_json::to_string_pretty(self) {
+            Ok(json) => {
+                if let Err(err) = fs::write(path, json) {
+                    log::warn!("failed to write {}: {err:#}", path.display());
+                }
+            }
+            Err(err) => log::warn!("failed to serialize AI config: {err:#}"),
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.request_timeout = self.resolved_timeout();
+        self.retries = self.resolved_retries();
+        self.recent.tidy();
+        // Deduplicate named entries with empty/colliding names.
+        let mut seen = BTreeSet::new();
+        self.named.retain(|entry| {
+            let trimmed = entry.name.trim();
+            !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase())
+        });
+        if !self.active.is_empty() && self.active_named().is_none() {
+            self.active.clear();
+        }
+        self.translate.sanitize();
+    }
+
+    /// Effective endpoint URL (falls back to the active kind's default server).
+    pub fn endpoint(&self) -> String {
+        let server = self.server.trim();
+        if server.is_empty() {
+            self.provider.default_server().to_string()
+        } else {
+            server.to_string()
+        }
+    }
+
+    pub fn active_provider_id(&self) -> String {
+        match self.active_named() {
+            Some(index) => format!("named:{}", self.named[index].name),
+            None => format!("builtin:{}", self.provider.as_str()),
+        }
+    }
+
+    pub fn active_named(&self) -> Option<usize> {
+        if self.active.is_empty() {
+            return None;
+        }
+        self.named
+            .iter()
+            .position(|entry| entry.name == self.active)
+    }
+
+    pub fn find_named(&self, name: &str) -> Option<usize> {
+        let name = name.trim();
+        self.named
+            .iter()
+            .position(|entry| entry.name.eq_ignore_ascii_case(name))
+    }
+
+    fn stash(&mut self) {
+        let server = std::mem::take(&mut self.server);
+        let model = std::mem::take(&mut self.model);
+        let api_key = std::mem::take(&mut self.api_key);
+        if let Some(index) = self.active_named() {
+            let entry = &mut self.named[index];
+            entry.kind = self.provider;
+            entry.server = server;
+            entry.model = model;
+            entry.api_key = api_key;
+        } else {
+            let leaving = ProviderProfile {
+                server,
+                model,
+                api_key,
+            };
+            if leaving.is_empty() {
+                self.profiles.remove(&self.provider);
+            } else {
+                self.profiles.insert(self.provider, leaving);
+            }
+        }
+        self.active.clear();
+    }
+
+    pub fn switch_provider(&mut self, next: AiProviderKind) {
+        if next == self.provider && self.active_named().is_none() {
+            return;
+        }
+        self.stash();
+        let arriving = self.profiles.remove(&next).unwrap_or_default();
+        self.server = arriving.server;
+        self.model = arriving.model;
+        self.api_key = arriving.api_key;
+        self.provider = next;
+    }
+
+    pub fn switch_named(&mut self, name: &str) -> bool {
+        let Some(index) = self.find_named(name) else {
+            return false;
+        };
+        if self.active_named() == Some(index) {
+            return true;
+        }
+        self.stash();
+        let entry = self.named[index].clone();
+        self.server = entry.server;
+        self.model = entry.model;
+        self.api_key = entry.api_key;
+        self.provider = entry.kind;
+        self.active = entry.name;
+        true
+    }
+
+    pub fn select_by_id(&mut self, id: &str) -> bool {
+        if let Some(name) = id.strip_prefix("named:") {
+            return self.switch_named(name);
+        }
+        let token = id.strip_prefix("builtin:").unwrap_or(id);
+        if let Some(kind) = AiProviderKind::parse(token) {
+            self.switch_provider(kind);
+            return true;
+        }
+        false
+    }
+
+    fn name_problem(&self, name: &str, except: Option<usize>) -> Option<String> {
+        if name.is_empty() {
+            return Some("Type a name for the provider".to_string());
+        }
+        if name.chars().count() > PROVIDER_NAME_MAX {
+            return Some(format!(
+                "A provider name is at most {PROVIDER_NAME_MAX} characters"
+            ));
+        }
+        let builtin = AiProviderKind::ALL.iter().any(|provider| {
+            provider.label().eq_ignore_ascii_case(name)
+                || AiProviderKind::parse(name) == Some(*provider)
+        });
+        if builtin {
+            return Some(format!("{name} is a built-in provider name"));
+        }
+        if name.contains(':') {
+            return Some("A provider name cannot contain :".to_string());
+        }
+        if self
+            .find_named(name)
+            .is_some_and(|index| Some(index) != except)
+        {
+            return Some(format!("A provider named {name} already exists"));
+        }
+        None
+    }
+
+    pub fn add_named(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if let Some(problem) = self.name_problem(name, None) {
+            return Err(problem);
+        }
+        self.named.push(NamedProvider {
+            name: name.to_string(),
+            kind: self.provider,
+            server: self.server.trim().to_string(),
+            ..NamedProvider::default()
+        });
+        self.switch_named(name);
+        Ok(())
+    }
+
+    pub fn rename_named(&mut self, name: &str) -> Result<bool, String> {
+        let name = name.trim();
+        let Some(index) = self.active_named() else {
+            return Ok(false);
+        };
+        if self.named[index].name == name {
+            return Ok(false);
+        }
+        if let Some(problem) = self.name_problem(name, Some(index)) {
+            return Err(problem);
+        }
+        let old_key = format!("named:{}", self.named[index].name);
+        let new_key = format!("named:{name}");
+        if let Some(model) = self.translate.model_by_provider.remove(&old_key) {
+            self.translate.model_by_provider.insert(new_key, model);
+        }
+        self.named[index].name = name.to_string();
+        self.active = name.to_string();
+        Ok(true)
+    }
+
+    pub fn set_named_kind(&mut self, kind: AiProviderKind) -> bool {
+        let Some(index) = self.active_named() else {
+            return false;
+        };
+        self.provider = kind;
+        self.named[index].kind = kind;
+        true
+    }
+
+    pub fn set_named_key_env(&mut self, env_name: &str) -> bool {
+        let Some(index) = self.active_named() else {
+            return false;
+        };
+        self.named[index].api_key_env = env_name.trim().to_string();
+        true
+    }
+
+    pub fn delete_named(&mut self) -> Option<String> {
+        let index = self.active_named()?;
+        let removed = self.named.remove(index);
+        self.translate
+            .model_by_provider
+            .remove(&format!("named:{}", removed.name));
+        self.active.clear();
+        let arriving = self.profiles.remove(&removed.kind).unwrap_or_default();
+        self.server = arriving.server;
+        self.model = arriving.model;
+        self.api_key = arriving.api_key;
+        self.provider = removed.kind;
+        Some(removed.name)
+    }
+
+    pub fn key_env_name(&self) -> Option<String> {
+        match self.active_named() {
+            Some(index) => {
+                let name = self.named[index].api_key_env.trim();
+                (!name.is_empty()).then(|| name.to_string())
+            }
+            None => self.provider.key_env().map(str::to_string),
+        }
+    }
+
+    pub fn resolved_api_key(&self) -> (String, KeySource) {
+        self.resolved_api_key_with(|name| std::env::var(name).ok())
+    }
+
+    pub fn resolved_api_key_with(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> (String, KeySource) {
+        if let Some(name) = self.key_env_name()
+            && let Some(value) = env(&name).filter(|value| !value.trim().is_empty())
+        {
+            return (value.trim().to_string(), KeySource::Env(name));
+        }
+        let saved = self.api_key.trim();
+        if saved.is_empty() {
+            (String::new(), KeySource::None)
+        } else {
+            (saved.to_string(), KeySource::Saved)
+        }
+    }
+
+    pub fn recent_models(&self) -> &[String] {
+        self.recent
+            .models
+            .get(&AiRecent::model_key(self.provider, &self.endpoint()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn remember_current(&mut self) -> bool {
+        let mut changed = false;
+        if !self.server.trim().is_empty() {
+            let server = self.endpoint();
+            changed |= AiRecent::push(
+                self.recent.servers.entry(self.provider).or_default(),
+                &server,
+            );
+        }
+        if !self.model.trim().is_empty() {
+            let key = AiRecent::model_key(self.provider, &self.endpoint());
+            let model = self.model.clone();
+            changed |= AiRecent::push(self.recent.models.entry(key).or_default(), &model);
+        }
+        changed
+    }
+
+    pub fn remember_model(&mut self, model: &str) -> bool {
+        let model = model.trim();
+        if model.is_empty() {
+            return false;
+        }
+        let key = AiRecent::model_key(self.provider, &self.endpoint());
+        AiRecent::push(self.recent.models.entry(key).or_default(), model)
+    }
+
+    pub fn translate_model_override(&self) -> &str {
+        self.translate
+            .model_by_provider
+            .get(&self.active_provider_id())
+            .map(String::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    }
+
+    pub fn set_translate_model_override(&mut self, model: &str) {
+        let id = self.active_provider_id();
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            self.translate.model_by_provider.remove(&id);
+        } else {
+            self.translate
+                .model_by_provider
+                .insert(id, trimmed.to_string());
+        }
+    }
+
+    pub fn effective_translate_model(&self) -> &str {
+        let override_model = self.translate_model_override();
+        if !override_model.is_empty() {
+            override_model
+        } else {
+            self.model.trim()
+        }
+    }
+
+    pub fn resolved_max_tokens(&self) -> Option<u32> {
+        let raw = self.max_tokens.trim();
+        if raw.is_empty() {
+            return self.provider.is_local().then_some(LOCAL_MAX_TOKENS);
+        }
+        if matches!(raw.to_ascii_lowercase().as_str(), "off" | "none" | "0") {
+            return None;
+        }
+        match raw.parse::<u32>() {
+            Ok(n) if (1..=MAX_TOKENS_LIMIT).contains(&n) => Some(n),
+            _ => self.provider.is_local().then_some(LOCAL_MAX_TOKENS),
+        }
+    }
+
+    pub fn resolved_context_size(&self) -> u32 {
+        let raw = self.context_size.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+            return 16384;
+        }
+        raw.parse::<u32>()
+            .ok()
+            .filter(|n| (1024..=262_144).contains(n))
+            .unwrap_or(16384)
+    }
+
+    pub fn resolved_timeout(&self) -> u32 {
+        if TIMEOUT_RANGE.contains(&self.request_timeout) {
+            self.request_timeout
+        } else {
+            DEFAULT_TIMEOUT_SECS
+        }
+    }
+
+    pub fn resolved_retries(&self) -> u32 {
+        self.retries.min(MAX_RETRIES)
+    }
+
+    /// OpenRouter attribution headers; empty for all other providers.
+    pub fn extra_headers(&self) -> Vec<(String, String)> {
+        if self.provider != AiProviderKind::OpenRouter {
+            return Vec::new();
+        }
+        let mut headers = Vec::new();
+        let referer = self.openrouter_referer.trim();
+        if !referer.is_empty() {
+            headers.push(("HTTP-Referer".to_string(), referer.to_string()));
+        }
+        let title = self.openrouter_app_name.trim();
+        if !title.is_empty() {
+            headers.push(("X-Title".to_string(), title.to_string()));
+        }
+        headers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_provider_is_bionic_lmstudio() {
+        let cfg = AiConfig::default();
+        assert_eq!(cfg.provider, AiProviderKind::LmStudio);
+        assert_eq!(cfg.provider.label(), "Bionic LMStudio");
+        assert_eq!(cfg.endpoint(), "http://127.0.0.1:1234/v1");
+        assert_eq!(cfg.active_provider_id(), "builtin:lmstudio");
+        assert!(cfg.provider.is_local());
+    }
+
+    #[test]
+    fn switching_providers_preserves_each_profile() {
+        let mut cfg = AiConfig::default();
+        cfg.model = "qwen3-8b".into();
+        cfg.server = "http://127.0.0.1:1234/v1".into();
+
+        cfg.switch_provider(AiProviderKind::OpenRouter);
+        assert_eq!(cfg.provider, AiProviderKind::OpenRouter);
+        assert_eq!(cfg.endpoint(), "https://openrouter.ai/api/v1");
+        assert!(cfg.model.is_empty());
+
+        cfg.model = "anthropic/claude-sonnet-4".into();
+        cfg.api_key = "sk-or-test".into();
+
+        cfg.switch_provider(AiProviderKind::LmStudio);
+        assert_eq!(cfg.provider, AiProviderKind::LmStudio);
+        assert_eq!(cfg.model, "qwen3-8b");
+        assert!(cfg.api_key.is_empty());
+
+        cfg.switch_provider(AiProviderKind::OpenRouter);
+        assert_eq!(cfg.model, "anthropic/claude-sonnet-4");
+        assert_eq!(cfg.api_key, "sk-or-test");
+    }
+
+    #[test]
+    fn named_provider_lifecycle_validates_and_switches() {
+        let mut cfg = AiConfig::default();
+        assert!(cfg.add_named("").is_err());
+        assert!(cfg.add_named("Ollama").is_err());
+        assert!(cfg.add_named("bad:name").is_err());
+
+        cfg.server = "http://10.0.0.5:1234/v1".into();
+        cfg.add_named("Lab GPU").unwrap();
+        assert_eq!(cfg.active_provider_id(), "named:Lab GPU");
+        assert_eq!(cfg.provider, AiProviderKind::LmStudio);
+        assert_eq!(cfg.endpoint(), "http://10.0.0.5:1234/v1");
+
+        cfg.model = "llama-3.3-70b".into();
+        assert_eq!(cfg.rename_named("Office GPU"), Ok(true));
+        assert_eq!(cfg.active_provider_id(), "named:Office GPU");
+        assert!(cfg.set_named_kind(AiProviderKind::OpenaiCompatible));
+        assert!(cfg.set_named_key_env("OFFICE_AI_KEY"));
+
+        cfg.switch_provider(AiProviderKind::LmStudio);
+        assert_eq!(cfg.active_provider_id(), "builtin:lmstudio");
+        assert!(cfg.select_by_id("named:Office GPU"));
+        assert_eq!(cfg.model, "llama-3.3-70b");
+        assert_eq!(cfg.key_env_name().as_deref(), Some("OFFICE_AI_KEY"));
+
+        assert_eq!(cfg.delete_named().as_deref(), Some("Office GPU"));
+        assert!(cfg.active_named().is_none());
+    }
+
+    #[test]
+    fn env_key_overrides_saved_key() {
+        let mut cfg = AiConfig::default();
+        cfg.switch_provider(AiProviderKind::OpenRouter);
+        cfg.api_key = "saved-key".into();
+
+        assert_eq!(
+            cfg.resolved_api_key_with(|_| None),
+            ("saved-key".into(), KeySource::Saved)
+        );
+        assert_eq!(
+            cfg.resolved_api_key_with(|name| (name == "OPENROUTER_API_KEY")
+                .then(|| "env-key".into())),
+            ("env-key".into(), KeySource::Env("OPENROUTER_API_KEY".into()))
+        );
+    }
+
+    #[test]
+    fn legacy_and_partial_json_round_trip() {
+        let legacy = r#"{"provider":"bionic","model":"local-model"}"#;
+        let cfg: AiConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.provider, AiProviderKind::LmStudio);
+        assert_eq!(cfg.model, "local-model");
+        assert_eq!(cfg.request_timeout, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(cfg.retries, DEFAULT_RETRIES);
+
+        let dir = std::env::temp_dir().join(format!("duckx-ai-cfg-{}", std::process::id()));
+        let path = dir.join("ai_providers.json");
+        cfg.save_to(&path);
+        let back = AiConfig::load_from(&path);
+        assert_eq!(back, cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translate_prefs_defaults_and_per_provider_override() {
+        let mut cfg = AiConfig::default();
+        assert_eq!(cfg.translate.source_lang, DEFAULT_TRANSLATE_SOURCE);
+        assert_eq!(cfg.translate.target_lang, DEFAULT_TRANSLATE_TARGET);
+        assert!(cfg.translate.is_default());
+        assert_eq!(cfg.effective_translate_model(), "");
+
+        cfg.model = "qwen3-32b".into();
+        assert_eq!(cfg.effective_translate_model(), "qwen3-32b");
+
+        cfg.set_translate_model_override("qwen3-4b");
+        assert_eq!(cfg.translate_model_override(), "qwen3-4b");
+        assert_eq!(cfg.effective_translate_model(), "qwen3-4b");
+
+        cfg.switch_provider(AiProviderKind::OpenRouter);
+        cfg.model = "anthropic/claude-sonnet-4".into();
+        assert_eq!(cfg.translate_model_override(), "");
+        assert_eq!(cfg.effective_translate_model(), "anthropic/claude-sonnet-4");
+
+        cfg.set_translate_model_override("google/gemini-2.5-flash");
+        assert_eq!(cfg.effective_translate_model(), "google/gemini-2.5-flash");
+
+        cfg.switch_provider(AiProviderKind::LmStudio);
+        assert_eq!(cfg.effective_translate_model(), "qwen3-4b");
+
+        // Clearing override falls back to main model.
+        cfg.set_translate_model_override("   ");
+        assert_eq!(cfg.translate_model_override(), "");
+        assert_eq!(cfg.effective_translate_model(), "qwen3-32b");
+    }
+
+    #[test]
+    fn translate_override_follows_named_provider_rename_and_delete() {
+        let mut cfg = AiConfig::default();
+        cfg.add_named("Fast Local").unwrap();
+        cfg.model = "llama-3.3-70b".into();
+        cfg.set_translate_model_override("llama-3.2-3b");
+
+        assert_eq!(cfg.rename_named("Fast GPU"), Ok(true));
+        assert_eq!(cfg.translate_model_override(), "llama-3.2-3b");
+        assert!(!cfg.translate.model_by_provider.contains_key("named:Fast Local"));
+
+        assert_eq!(cfg.delete_named().as_deref(), Some("Fast GPU"));
+        assert!(!cfg.translate.model_by_provider.contains_key("named:Fast GPU"));
+    }
+
+    #[test]
+    fn translate_prefs_omitted_in_legacy_json_uses_defaults() {
+        let json = r#"{"provider":"ollama","model":"qwen3:8b"}"#;
+        let mut cfg: AiConfig = serde_json::from_str(json).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.translate.source_lang, "auto");
+        assert_eq!(cfg.translate.target_lang, "en");
+        assert!(cfg.translate.model_by_provider.is_empty());
+        assert_eq!(cfg.effective_translate_model(), "qwen3:8b");
+    }
+}

@@ -1,0 +1,1834 @@
+//! CPU scene rasterizer and bitmap format encoder for the Rasterize tool.
+//!
+//! Renders selected canvas items (images, vector paths, SVGs, text boxes,
+//! lines/arrows, and freehand draw layers) back-to-front into a single
+//! `tiny-skia` pixmap and encodes the result as PNG, JPEG, WebP, or BMP.
+
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cosmic_text::{
+    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
+    Weight, Wrap,
+};
+use duckx_core::{Aabb, Draw, Line, Rgba, Text, TextAlign, Transform2D, Vec2, VectorPath};
+use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
+use resvg::tiny_skia::{
+    BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
+    PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash, Transform as SkiaTransform,
+};
+
+use crate::decode::DecodedImage;
+use crate::svg::parse_svg_tree;
+
+/// Maximum pixel edge (width or height) produced by [`rasterize_items`].
+pub const MAX_RASTER_EDGE: u32 = 4096;
+
+/// Target HiDPI scale factor for vector/text rasterization when no higher-DPI
+/// image requires a denser pixel grid.
+const BASE_RASTER_SCALE: f32 = 2.0;
+
+/// Raw TTF/OTF font bytes passed into the rasterizer's font database.
+pub type RasterTextFont = Vec<u8>;
+
+/// Output bitmap format options exposed by the Rasterize menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterFormat {
+    Png,
+    Jpeg,
+    WebP,
+    Bmp,
+}
+
+impl RasterFormat {
+    /// Display order for menus and pickers.
+    pub const ALL: [Self; 4] = [Self::Png, Self::Jpeg, Self::WebP, Self::Bmp];
+
+    /// Human-readable label shown in the context submenu and status toasts.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::WebP => "WebP",
+            Self::Bmp => "BMP",
+        }
+    }
+
+    /// Canonical lowercase file extension without leading dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::WebP => "webp",
+            Self::Bmp => "bmp",
+        }
+    }
+
+    /// Context menu action identifier.
+    pub fn menu_id(self) -> &'static str {
+        match self {
+            Self::Png => "rasterize:png",
+            Self::Jpeg => "rasterize:jpg",
+            Self::WebP => "rasterize:webp",
+            Self::Bmp => "rasterize:bmp",
+        }
+    }
+
+    /// Parses a context menu action identifier back into a [`RasterFormat`].
+    pub fn from_menu_id(id: &str) -> Option<Self> {
+        match id {
+            "rasterize:png" => Some(Self::Png),
+            "rasterize:jpg" => Some(Self::Jpeg),
+            "rasterize:webp" => Some(Self::WebP),
+            "rasterize:bmp" => Some(Self::Bmp),
+            _ => None,
+        }
+    }
+
+    /// Tabler outline icon name for this format.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Png => "file-type-png",
+            Self::Jpeg => "file-type-jpg",
+            Self::WebP => "photo",
+            Self::Bmp => "file-type-bmp",
+        }
+    }
+
+    /// Encodes straight RGBA8 pixels (`width × height × 4`) into this format.
+    pub fn encode_rgba(self, width: u32, height: u32, straight_rgba: &[u8]) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("Rasterize failed: empty output image".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Rasterize failed: output dimensions overflow".to_string())?;
+        if straight_rgba.len() != expected {
+            return Err("Rasterize failed: invalid pixel buffer".to_string());
+        }
+
+        let mut encoded = Cursor::new(Vec::new());
+        match self {
+            Self::Png => {
+                let image = RgbaImage::from_raw(width, height, straight_rgba.to_vec())
+                    .ok_or_else(|| "Rasterize failed: invalid pixel buffer".to_string())?;
+                DynamicImage::ImageRgba8(image)
+                    .write_to(&mut encoded, ImageFormat::Png)
+                    .map_err(|err| format!("Rasterize failed: PNG encode error ({err})"))?;
+            }
+            Self::WebP => {
+                let image = RgbaImage::from_raw(width, height, straight_rgba.to_vec())
+                    .ok_or_else(|| "Rasterize failed: invalid pixel buffer".to_string())?;
+                DynamicImage::ImageRgba8(image)
+                    .write_to(&mut encoded, ImageFormat::WebP)
+                    .map_err(|err| format!("Rasterize failed: WebP encode error ({err})"))?;
+            }
+            Self::Bmp => {
+                let image = RgbaImage::from_raw(width, height, straight_rgba.to_vec())
+                    .ok_or_else(|| "Rasterize failed: invalid pixel buffer".to_string())?;
+                DynamicImage::ImageRgba8(image)
+                    .write_to(&mut encoded, ImageFormat::Bmp)
+                    .map_err(|err| format!("Rasterize failed: BMP encode error ({err})"))?;
+            }
+            Self::Jpeg => {
+                let rgb = composite_rgba_over_white(width, height, straight_rgba)?;
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92);
+                encoder
+                    .encode_image(&DynamicImage::ImageRgb8(rgb))
+                    .map_err(|err| format!("Rasterize failed: JPEG encode error ({err})"))?;
+            }
+        }
+        Ok(encoded.into_inner())
+    }
+}
+
+/// Composites straight RGBA8 pixels over opaque white `[255, 255, 255]` so
+/// transparent regions do not turn black when encoded as JPEG.
+fn composite_rgba_over_white(
+    width: u32,
+    height: u32,
+    straight_rgba: &[u8],
+) -> Result<RgbImage, String> {
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in straight_rgba.chunks_exact(4) {
+        let a = px[3] as u16;
+        let inv = 255 - a;
+        let r = ((px[0] as u16 * a + 255 * inv + 127) / 255) as u8;
+        let g = ((px[1] as u16 * a + 255 * inv + 127) / 255) as u8;
+        let b = ((px[2] as u16 * a + 255 * inv + 127) / 255) as u8;
+        rgb.push(r);
+        rgb.push(g);
+        rgb.push(b);
+    }
+    RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| "Rasterize failed: invalid RGB buffer".to_string())
+}
+
+/// Payload-specific snapshot for one object to rasterize.
+#[derive(Clone, Debug)]
+pub enum RasterItemKind {
+    Image {
+        width: f32,
+        height: f32,
+        bytes: Arc<[u8]>,
+        decoded: Option<DecodedImage>,
+    },
+    Path {
+        path: VectorPath,
+        fallback_fill: Rgba,
+    },
+    Svg {
+        width: f32,
+        height: f32,
+        bytes: Arc<[u8]>,
+        color: Rgba,
+        preserve_colors: bool,
+    },
+    Text {
+        text: Text,
+        default_font_family: String,
+    },
+    Line(Line),
+    Draw(Draw),
+}
+
+/// One canvas item queued for CPU rasterization, ordered back-to-front.
+#[derive(Clone, Debug)]
+pub struct RasterItem {
+    pub transform: Transform2D,
+    pub kind: RasterItemKind,
+}
+
+/// Result of [`rasterize_items`], ready to insert as a new `Payload::Image`.
+#[derive(Clone, Debug)]
+pub struct RasterOutput {
+    pub world_bounds: Aabb,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub encoded_bytes: Vec<u8>,
+}
+
+struct TextRasterState {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    loaded_extra_fonts: bool,
+}
+
+static TEXT_RASTER_STATE: OnceLock<Mutex<TextRasterState>> = OnceLock::new();
+
+fn with_text_raster_state<R>(
+    extra_fonts: &[RasterTextFont],
+    f: impl FnOnce(&mut FontSystem, &mut SwashCache) -> R,
+) -> Result<R, String> {
+    let lock = TEXT_RASTER_STATE.get_or_init(|| {
+        Mutex::new(TextRasterState {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+            loaded_extra_fonts: false,
+        })
+    });
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "Rasterize failed: text engine lock poisoned".to_string())?;
+    if !guard.loaded_extra_fonts && !extra_fonts.is_empty() {
+        for font_bytes in extra_fonts {
+            if !font_bytes.is_empty() {
+                guard
+                    .font_system
+                    .db_mut()
+                    .load_font_data(font_bytes.clone());
+            }
+        }
+        guard.loaded_extra_fonts = true;
+    }
+    let state = &mut *guard;
+    Ok(f(&mut state.font_system, &mut state.swash_cache))
+}
+
+struct DecodedSourceImage {
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+}
+
+enum PreparedKind {
+    Image {
+        width: f32,
+        height: f32,
+        image: DecodedSourceImage,
+    },
+    Path {
+        path: VectorPath,
+        fallback_fill: Rgba,
+    },
+    Svg {
+        width: f32,
+        height: f32,
+        bytes: Arc<[u8]>,
+        color: Rgba,
+        preserve_colors: bool,
+    },
+    Text {
+        text: Text,
+        default_font_family: String,
+    },
+    Line(Line),
+    Draw(Draw),
+}
+
+struct PreparedItem {
+    transform: Transform2D,
+    kind: PreparedKind,
+    bounds: Aabb,
+}
+
+/// Rasterizes `items` back-to-front into a single bitmap encoded as `format`.
+///
+/// `extra_fonts` supplies bundled application font files (TTF/OTF bytes) so
+/// text objects using bundled faces (such as `Google Sans`) match the canvas.
+pub fn rasterize_items(
+    items: &[RasterItem],
+    format: RasterFormat,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterOutput, String> {
+    if items.is_empty() {
+        return Err("Rasterize failed: no supported objects selected".to_string());
+    }
+
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut union_bounds: Option<Aabb> = None;
+
+    for item in items {
+        let (kind, bounds) = prepare_item(item)?;
+        union_bounds = Some(match union_bounds {
+            Some(acc) => union_aabb(acc, bounds),
+            None => bounds,
+        });
+        prepared.push(PreparedItem {
+            transform: item.transform,
+            kind,
+            bounds,
+        });
+    }
+
+    let mut world_bounds = union_bounds.ok_or_else(|| "Rasterize failed: empty bounds".to_string())?;
+    world_bounds = ensure_min_bounds(world_bounds, 1.0);
+
+    let mut target_scale = BASE_RASTER_SCALE;
+    for item in &prepared {
+        if let PreparedKind::Image { width, height, image } = &item.kind {
+            let world_w = (width * item.transform.scale.x).abs().max(1e-3);
+            let world_h = (height * item.transform.scale.y).abs().max(1e-3);
+            let native_density = (image.width as f32 / world_w).max(image.height as f32 / world_h);
+            if native_density.is_finite() {
+                target_scale = target_scale.max(native_density);
+            }
+        }
+    }
+
+    let longest = world_bounds.width().max(world_bounds.height()).max(1.0);
+    let scale = target_scale
+        .min(MAX_RASTER_EDGE as f32 / longest)
+        .max(1e-3);
+    let pixel_width = (world_bounds.width() * scale)
+        .round()
+        .clamp(1.0, MAX_RASTER_EDGE as f32) as u32;
+    let pixel_height = (world_bounds.height() * scale)
+        .round()
+        .clamp(1.0, MAX_RASTER_EDGE as f32) as u32;
+
+    let sx = pixel_width as f32 / world_bounds.width().max(1e-3);
+    let sy = pixel_height as f32 / world_bounds.height().max(1e-3);
+    let stroke_scale = 0.5 * (sx + sy);
+
+    let mut pixmap = Pixmap::new(pixel_width, pixel_height)
+        .ok_or_else(|| "Rasterize failed: could not allocate output image".to_string())?;
+
+    let ctx = RasterSpace {
+        world_bounds,
+        sx,
+        sy,
+        stroke_scale,
+    };
+
+    for item in &prepared {
+        match &item.kind {
+            PreparedKind::Image { width, height, image } => {
+                draw_image(&mut pixmap, ctx, item.transform, *width, *height, image)?;
+            }
+            PreparedKind::Path { path, fallback_fill } => {
+                draw_path(&mut pixmap, ctx, item.transform, path, *fallback_fill);
+            }
+            PreparedKind::Svg {
+                width,
+                height,
+                bytes,
+                color,
+                preserve_colors,
+            } => {
+                draw_svg(
+                    &mut pixmap,
+                    ctx,
+                    item.transform,
+                    *width,
+                    *height,
+                    bytes,
+                    *color,
+                    *preserve_colors,
+                    item.bounds,
+                )?;
+            }
+            PreparedKind::Text {
+                text,
+                default_font_family,
+            } => {
+                draw_text(
+                    &mut pixmap,
+                    ctx,
+                    item.transform,
+                    text,
+                    default_font_family,
+                    extra_fonts,
+                )?;
+            }
+            PreparedKind::Line(line) => {
+                draw_line(&mut pixmap, ctx, item.transform, line);
+            }
+            PreparedKind::Draw(draw) => {
+                draw_ink(&mut pixmap, ctx, item.transform, draw);
+            }
+        }
+    }
+
+    let straight_rgba = premul_rgba_to_straight_rgba(pixmap.data());
+    let encoded_bytes = format.encode_rgba(pixel_width, pixel_height, &straight_rgba)?;
+    Ok(RasterOutput {
+        world_bounds,
+        pixel_width,
+        pixel_height,
+        encoded_bytes,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct RasterSpace {
+    world_bounds: Aabb,
+    sx: f32,
+    sy: f32,
+    stroke_scale: f32,
+}
+
+impl RasterSpace {
+    fn world_to_pixel(self, world: Vec2) -> (f32, f32) {
+        (
+            (world.x - self.world_bounds.min.x) * self.sx,
+            (world.y - self.world_bounds.min.y) * self.sy,
+        )
+    }
+
+    fn world_to_pixel_transform(self) -> SkiaTransform {
+        SkiaTransform::from_translate(-self.world_bounds.min.x, -self.world_bounds.min.y)
+            .post_scale(self.sx, self.sy)
+    }
+}
+
+fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
+    let transform = item.transform;
+    match &item.kind {
+        RasterItemKind::Image {
+            width,
+            height,
+            bytes,
+            decoded,
+        } => {
+            let image = if let Some(cached) = decoded {
+                DecodedSourceImage {
+                    width: cached.width,
+                    height: cached.height,
+                    rgba: Arc::clone(&cached.rgba),
+                }
+            } else {
+                let dyn_img = image::load_from_memory(bytes)
+                    .map_err(|_| "Rasterize failed: image could not be opened".to_string())?;
+                let rgba = dyn_img.to_rgba8();
+                DecodedSourceImage {
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: Arc::from(rgba.into_raw()),
+                }
+            };
+            let bounds = abs_box_world_aabb(transform, Vec2::new(*width, *height));
+            Ok((
+                PreparedKind::Image {
+                    width: *width,
+                    height: *height,
+                    image,
+                },
+                bounds,
+            ))
+        }
+        RasterItemKind::Path { path, fallback_fill } => {
+            let bounds = path_visual_bounds(transform, path);
+            Ok((
+                PreparedKind::Path {
+                    path: path.clone(),
+                    fallback_fill: *fallback_fill,
+                },
+                bounds,
+            ))
+        }
+        RasterItemKind::Svg {
+            width,
+            height,
+            bytes,
+            color,
+            preserve_colors,
+        } => {
+            let bounds = abs_box_world_aabb(transform, Vec2::new(*width, *height));
+            Ok((
+                PreparedKind::Svg {
+                    width: *width,
+                    height: *height,
+                    bytes: Arc::clone(bytes),
+                    color: *color,
+                    preserve_colors: *preserve_colors,
+                },
+                bounds,
+            ))
+        }
+        RasterItemKind::Text {
+            text,
+            default_font_family,
+        } => {
+            let bounds = text_visual_bounds(transform, text);
+            Ok((
+                PreparedKind::Text {
+                    text: text.clone(),
+                    default_font_family: default_font_family.clone(),
+                },
+                bounds,
+            ))
+        }
+        RasterItemKind::Line(line) => {
+            let bounds = line_visual_bounds(transform, line);
+            Ok((PreparedKind::Line(line.clone()), bounds))
+        }
+        RasterItemKind::Draw(draw) => {
+            let bounds = draw_visual_bounds(transform, draw);
+            Ok((PreparedKind::Draw(draw.clone()), bounds))
+        }
+    }
+}
+
+/// Computes the world AABB of an axis-aligned/rotated box whose screen size uses
+/// `abs(scale)` centered on `translation + local * 0.5`, matching `project::place_box`.
+fn abs_box_world_aabb(transform: Transform2D, local: Vec2) -> Aabb {
+    let abs_scale = Vec2::new(transform.scale.x.abs(), transform.scale.y.abs());
+    let abs_transform = Transform2D {
+        translation: transform.translation,
+        rotation: transform.rotation,
+        scale: abs_scale,
+    };
+    abs_transform.world_aabb(local)
+}
+
+fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
+    let size = path.size();
+    let resolved = path.resolved_points(transform.scale);
+    let mut aabb = Aabb::from_points(
+        resolved
+            .iter()
+            .flat_map(|pt| pt.samples())
+            .map(|local| transform.map_point(local, size)),
+    )
+    .unwrap_or_else(|| transform.world_aabb(size));
+    aabb = union_aabb(aabb, transform.world_aabb(size));
+    if path.stroke_width > 0.0 && path.stroke.a > 0.001 {
+        aabb = expand_aabb(aabb, path.stroke_width * 0.5 + 1.0);
+    }
+    aabb
+}
+
+fn text_visual_bounds(transform: Transform2D, text: &Text) -> Aabb {
+    let mut aabb = abs_box_world_aabb(transform, Vec2::new(text.width, text.height));
+    if text.border_dashed && text.stroke_width > 0.0 && text.stroke.a > 0.001 {
+        aabb = expand_aabb(aabb, text.stroke_width * 0.5 + 1.0);
+    }
+    aabb
+}
+
+fn line_visual_bounds(transform: Transform2D, line: &Line) -> Aabb {
+    let (w_start, w_end) = line.world_endpoints(transform);
+    let mut aabb = Aabb::from_points([w_start, w_end]).unwrap_or(Aabb {
+        min: w_start,
+        max: w_start,
+    });
+    if line.stroke_width > 0.0 && line.stroke.a > 0.001 {
+        aabb = expand_aabb(aabb, line.stroke_width * 0.5 + 1.0);
+        if let Some((ux, uy, half_len, half_w)) = line_arrow_geometry_world(w_start, w_end, line) {
+            if line.arrow_start {
+                for pt in arrow_triangle_world(w_start, -ux, -uy, half_len, half_w) {
+                    aabb = union_point(aabb, pt);
+                }
+            }
+            if line.arrow_end {
+                for pt in arrow_triangle_world(w_end, ux, uy, half_len, half_w) {
+                    aabb = union_point(aabb, pt);
+                }
+            }
+        }
+    }
+    aabb
+}
+
+fn draw_visual_bounds(transform: Transform2D, draw: &Draw) -> Aabb {
+    let mut acc: Option<Aabb> = None;
+    for stroke in &draw.strokes {
+        let stroke_aabb = Aabb::from_points(
+            stroke
+                .points
+                .iter()
+                .map(|&pt| transform.map_point(pt, draw.size)),
+        );
+        if let Some(aabb) = stroke_aabb {
+            let expanded = expand_aabb(aabb, stroke.width.max(0.0) * 0.5 + 1.0);
+            acc = Some(match acc {
+                Some(prev) => union_aabb(prev, expanded),
+                None => expanded,
+            });
+        }
+    }
+    acc.unwrap_or_else(|| transform.world_aabb(draw.size))
+}
+
+fn union_aabb(a: Aabb, b: Aabb) -> Aabb {
+    Aabb {
+        min: Vec2::new(a.min.x.min(b.min.x), a.min.y.min(b.min.y)),
+        max: Vec2::new(a.max.x.max(b.max.x), a.max.y.max(b.max.y)),
+    }
+}
+
+fn union_point(a: Aabb, p: Vec2) -> Aabb {
+    Aabb {
+        min: Vec2::new(a.min.x.min(p.x), a.min.y.min(p.y)),
+        max: Vec2::new(a.max.x.max(p.x), a.max.y.max(p.y)),
+    }
+}
+
+fn expand_aabb(a: Aabb, pad: f32) -> Aabb {
+    let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+    Aabb {
+        min: Vec2::new(a.min.x - pad, a.min.y - pad),
+        max: Vec2::new(a.max.x + pad, a.max.y + pad),
+    }
+}
+
+fn ensure_min_bounds(mut aabb: Aabb, min_extent: f32) -> Aabb {
+    if aabb.width() < min_extent {
+        let cx = (aabb.min.x + aabb.max.x) * 0.5;
+        aabb.min.x = cx - min_extent * 0.5;
+        aabb.max.x = cx + min_extent * 0.5;
+    }
+    if aabb.height() < min_extent {
+        let cy = (aabb.min.y + aabb.max.y) * 0.5;
+        aabb.min.y = cy - min_extent * 0.5;
+        aabb.max.y = cy + min_extent * 0.5;
+    }
+    aabb
+}
+
+fn skia_color(c: Rgba) -> SkiaColor {
+    SkiaColor::from_rgba(
+        c.r.clamp(0.0, 1.0),
+        c.g.clamp(0.0, 1.0),
+        c.b.clamp(0.0, 1.0),
+        c.a.clamp(0.0, 1.0),
+    )
+    .unwrap_or(SkiaColor::TRANSPARENT)
+}
+
+fn straight_rgba_to_premul_pixmap(
+    width: u32,
+    height: u32,
+    straight_rgba: &[u8],
+) -> Result<Pixmap, String> {
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| "Rasterize failed: invalid source image size".to_string())?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Rasterize failed: image size overflow".to_string())?;
+    if straight_rgba.len() < expected {
+        return Err("Rasterize failed: truncated source image buffer".to_string());
+    }
+    let dst = pixmap.data_mut();
+    for (src, out) in straight_rgba[..expected]
+        .chunks_exact(4)
+        .zip(dst.chunks_exact_mut(4))
+    {
+        let a = src[3] as u16;
+        if a == 0 {
+            out.copy_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.copy_from_slice(src);
+        } else {
+            out[0] = ((src[0] as u16 * a + 127) / 255) as u8;
+            out[1] = ((src[1] as u16 * a + 127) / 255) as u8;
+            out[2] = ((src[2] as u16 * a + 127) / 255) as u8;
+            out[3] = src[3];
+        }
+    }
+    Ok(pixmap)
+}
+
+fn premul_rgba_to_straight_rgba(premul: &[u8]) -> Vec<u8> {
+    let mut straight = Vec::with_capacity(premul.len());
+    for px in premul.chunks_exact(4) {
+        let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+        if a == 0 {
+            straight.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            straight.extend_from_slice(&[r, g, b, 255]);
+        } else {
+            let a16 = a as u16;
+            let half = a16 / 2;
+            let ur = (((r as u16 * 255) + half) / a16).min(255) as u8;
+            let ug = (((g as u16 * 255) + half) / a16).min(255) as u8;
+            let ub = (((b as u16 * 255) + half) / a16).min(255) as u8;
+            straight.extend_from_slice(&[ur, ug, ub, a]);
+        }
+    }
+    straight
+}
+
+fn box_world_transform(
+    transform: Transform2D,
+    local_w: f32,
+    local_h: f32,
+    src_w: f32,
+    src_h: f32,
+) -> SkiaTransform {
+    let abs_w = (local_w * transform.scale.x).abs().max(1e-3);
+    let abs_h = (local_h * transform.scale.y).abs().max(1e-3);
+    let center_x = transform.translation.x + local_w * 0.5;
+    let center_y = transform.translation.y + local_h * 0.5;
+    let rot_deg = if transform.rotation.is_finite() {
+        transform.rotation.to_degrees()
+    } else {
+        0.0
+    };
+    SkiaTransform::from_scale(abs_w / src_w.max(1e-3), abs_h / src_h.max(1e-3))
+        .post_translate(-abs_w * 0.5, -abs_h * 0.5)
+        .post_rotate(rot_deg)
+        .post_translate(center_x, center_y)
+}
+
+fn draw_image(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    transform: Transform2D,
+    width: f32,
+    height: f32,
+    image: &DecodedSourceImage,
+) -> Result<(), String> {
+    if image.width == 0 || image.height == 0 {
+        return Ok(());
+    }
+    let src_pixmap = straight_rgba_to_premul_pixmap(image.width, image.height, &image.rgba)?;
+    let world_xform = box_world_transform(
+        transform,
+        width,
+        height,
+        image.width as f32,
+        image.height as f32,
+    );
+    let full_xform = world_xform.post_concat(ctx.world_to_pixel_transform());
+    let paint = PixmapPaint {
+        opacity: 1.0,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    pixmap.draw_pixmap(0, 0, src_pixmap.as_ref(), &paint, full_xform, None);
+    Ok(())
+}
+
+fn build_skia_path(
+    ctx: RasterSpace,
+    transform: Transform2D,
+    points: &[duckx_core::PathPoint],
+    closed: bool,
+    pivot: Vec2,
+) -> Option<Path> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    let (sx0, sy0) = ctx.world_to_pixel(transform.map_point(points[0].anchor, pivot));
+    pb.move_to(sx0, sy0);
+    let count = points.len();
+    let segments = if closed { count } else { count.saturating_sub(1) };
+    for index in 0..segments {
+        let current = &points[index];
+        let next = &points[(index + 1) % count];
+        let (to_x, to_y) = ctx.world_to_pixel(transform.map_point(next.anchor, pivot));
+        if current.handle_out.is_none() && next.handle_in.is_none() {
+            pb.line_to(to_x, to_y);
+        } else {
+            let control_out = current
+                .handle_out
+                .map(|off| Vec2::new(current.anchor.x + off.x, current.anchor.y + off.y))
+                .unwrap_or(current.anchor);
+            let control_in = next
+                .handle_in
+                .map(|off| Vec2::new(next.anchor.x + off.x, next.anchor.y + off.y))
+                .unwrap_or(next.anchor);
+            let (c1x, c1y) = ctx.world_to_pixel(transform.map_point(control_out, pivot));
+            let (c2x, c2y) = ctx.world_to_pixel(transform.map_point(control_in, pivot));
+            pb.cubic_to(c1x, c1y, c2x, c2y, to_x, to_y);
+        }
+    }
+    if closed {
+        pb.close();
+    }
+    pb.finish()
+}
+
+fn draw_path(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    transform: Transform2D,
+    vector_path: &VectorPath,
+    fallback_fill: Rgba,
+) {
+    let resolved = vector_path.resolved_points(transform.scale);
+    let Some(skia_path) = build_skia_path(
+        ctx,
+        transform,
+        &resolved,
+        vector_path.closed,
+        vector_path.size(),
+    ) else {
+        return;
+    };
+
+    let fill = vector_path.fill.unwrap_or(fallback_fill);
+    if fill.a > 0.001 {
+        let mut paint = Paint::default();
+        paint.set_color(skia_color(fill));
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &skia_path,
+            &paint,
+            FillRule::Winding,
+            SkiaTransform::identity(),
+            None,
+        );
+    }
+
+    if vector_path.stroke_width > 0.0 && vector_path.stroke.a > 0.001 {
+        let mut paint = Paint::default();
+        paint.set_color(skia_color(vector_path.stroke));
+        paint.anti_alias = true;
+        let mut stroke = Stroke {
+            width: (vector_path.stroke_width * ctx.stroke_scale).max(0.5),
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            ..Stroke::default()
+        };
+        if vector_path.border_dashed {
+            let dash = if vector_path.border_dash_length > 0.0 {
+                vector_path.border_dash_length
+            } else {
+                6.0
+            } * ctx.stroke_scale;
+            let gap = if vector_path.border_dash_gap > 0.0 {
+                vector_path.border_dash_gap
+            } else {
+                4.0
+            } * ctx.stroke_scale;
+            stroke.dash = StrokeDash::new(vec![dash.max(0.5), gap.max(0.5)], 0.0);
+        }
+        pixmap.stroke_path(
+            &skia_path,
+            &paint,
+            &stroke,
+            SkiaTransform::identity(),
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_svg(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    transform: Transform2D,
+    width: f32,
+    height: f32,
+    bytes: &[u8],
+    color: Rgba,
+    preserve_colors: bool,
+    bounds: Aabb,
+) -> Result<(), String> {
+    let tree = parse_svg_tree(bytes)?;
+    let vb = tree.size();
+    let vb_w = vb.width();
+    let vb_h = vb.height();
+    if !vb_w.is_finite() || !vb_h.is_finite() || vb_w <= 0.0 || vb_h <= 0.0 {
+        return Ok(());
+    }
+
+    let world_xform = box_world_transform(transform, width, height, vb_w, vb_h);
+    let full_xform = world_xform.post_concat(ctx.world_to_pixel_transform());
+
+    if preserve_colors {
+        resvg::render(&tree, full_xform, &mut pixmap.as_mut());
+        return Ok(());
+    }
+
+    let (px_min_x, px_min_y) = ctx.world_to_pixel(bounds.min);
+    let (px_max_x, px_max_y) = ctx.world_to_pixel(bounds.max);
+    let min_x = (px_min_x.floor() as i32 - 2).max(0);
+    let min_y = (px_min_y.floor() as i32 - 2).max(0);
+    let max_x = (px_max_x.ceil() as i32 + 2).min(pixmap.width() as i32);
+    let max_y = (px_max_y.ceil() as i32 + 2).min(pixmap.height() as i32);
+    if max_x <= min_x || max_y <= min_y {
+        return Ok(());
+    }
+
+    let scratch_w = (max_x - min_x) as u32;
+    let scratch_h = (max_y - min_y) as u32;
+    let Some(mut scratch) = Pixmap::new(scratch_w, scratch_h) else {
+        return Ok(());
+    };
+    let scratch_xform = full_xform.post_translate(-(min_x as f32), -(min_y as f32));
+    resvg::render(&tree, scratch_xform, &mut scratch.as_mut());
+
+    let tr = (color.r.clamp(0.0, 1.0) * 255.0).round() as u16;
+    let tg = (color.g.clamp(0.0, 1.0) * 255.0).round() as u16;
+    let tb = (color.b.clamp(0.0, 1.0) * 255.0).round() as u16;
+    let ta = (color.a.clamp(0.0, 1.0) * 255.0).round() as u16;
+    for px in scratch.data_mut().chunks_exact_mut(4) {
+        let mask_a = px[3] as u16;
+        if mask_a == 0 || ta == 0 {
+            px.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let out_a = (mask_a * ta + 127) / 255;
+            px[0] = ((tr * out_a + 127) / 255) as u8;
+            px[1] = ((tg * out_a + 127) / 255) as u8;
+            px[2] = ((tb * out_a + 127) / 255) as u8;
+            px[3] = out_a as u8;
+        }
+    }
+
+    let paint = PixmapPaint {
+        opacity: 1.0,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Nearest,
+    };
+    pixmap.draw_pixmap(
+        min_x,
+        min_y,
+        scratch.as_ref(),
+        &paint,
+        SkiaTransform::identity(),
+        None,
+    );
+    Ok(())
+}
+
+fn line_arrow_geometry_world(
+    start: Vec2,
+    end: Vec2,
+    line: &Line,
+) -> Option<(f32, f32, f32, f32)> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = dx.hypot(dy);
+    if len <= 0.01 {
+        return None;
+    }
+    let half_len = (line.stroke_width * line.arrow_size_ratio * 0.5).max(0.0);
+    let half_w = half_len * 2.0 / 3.0_f32.sqrt();
+    Some((dx / len, dy / len, half_len, half_w))
+}
+
+fn arrow_triangle_world(
+    anchor: Vec2,
+    out_x: f32,
+    out_y: f32,
+    half_len: f32,
+    half_w: f32,
+) -> [Vec2; 3] {
+    let tip = Vec2::new(anchor.x + half_len * out_x, anchor.y + half_len * out_y);
+    let base_c = Vec2::new(anchor.x - half_len * out_x, anchor.y - half_len * out_y);
+    let left = Vec2::new(base_c.x - out_y * half_w, base_c.y + out_x * half_w);
+    let right = Vec2::new(base_c.x + out_y * half_w, base_c.y - out_x * half_w);
+    [tip, left, right]
+}
+
+fn draw_line(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, line: &Line) {
+    if line.stroke_width <= 0.0 || line.stroke.a <= 0.001 {
+        return;
+    }
+    let (w_start, w_end) = line.world_endpoints(transform);
+    let (sx, sy) = ctx.world_to_pixel(w_start);
+    let (ex, ey) = ctx.world_to_pixel(w_end);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(sx, sy);
+    if (ex - sx).hypot(ey - sy) <= 1e-3 {
+        pb.line_to(sx + 0.01, sy);
+    } else {
+        pb.line_to(ex, ey);
+    }
+    let mut paint = Paint::default();
+    paint.set_color(skia_color(line.stroke));
+    paint.anti_alias = true;
+
+    if let Some(path) = pb.finish() {
+        let mut stroke = Stroke {
+            width: (line.stroke_width * ctx.stroke_scale).max(0.5),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        if line.stroke_dashed {
+            let dash = if line.stroke_dash_length > 0.0 {
+                line.stroke_dash_length
+            } else {
+                6.0
+            } * ctx.stroke_scale;
+            let gap = if line.stroke_dash_gap > 0.0 {
+                line.stroke_dash_gap
+            } else {
+                6.0
+            } * ctx.stroke_scale;
+            stroke.dash = StrokeDash::new(vec![dash.max(1.0), gap.max(1.0)], 0.0);
+        }
+        pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
+    }
+
+    if (line.arrow_start || line.arrow_end)
+        && let Some((ux, uy, half_len, half_w)) = line_arrow_geometry_world(w_start, w_end, line)
+        && half_len > 0.0
+    {
+        let mut fill_tri = |tri: [Vec2; 3]| {
+            let mut pb = PathBuilder::new();
+            let (x0, y0) = ctx.world_to_pixel(tri[0]);
+            let (x1, y1) = ctx.world_to_pixel(tri[1]);
+            let (x2, y2) = ctx.world_to_pixel(tri[2]);
+            pb.move_to(x0, y0);
+            pb.line_to(x1, y1);
+            pb.line_to(x2, y2);
+            pb.close();
+            if let Some(tri_path) = pb.finish() {
+                pixmap.fill_path(
+                    &tri_path,
+                    &paint,
+                    FillRule::Winding,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        };
+        if line.arrow_start {
+            fill_tri(arrow_triangle_world(w_start, -ux, -uy, half_len, half_w));
+        }
+        if line.arrow_end {
+            fill_tri(arrow_triangle_world(w_end, ux, uy, half_len, half_w));
+        }
+    }
+}
+
+fn draw_ink(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, draw: &Draw) {
+    for stroke_data in &draw.strokes {
+        if stroke_data.points.is_empty()
+            || stroke_data.width <= 0.0
+            || stroke_data.color.a <= 0.001
+        {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = ctx.world_to_pixel(transform.map_point(stroke_data.points[0], draw.size));
+        pb.move_to(x0, y0);
+        if stroke_data.points.len() == 1 {
+            pb.line_to(x0 + 0.01, y0);
+        } else {
+            let mut moved = false;
+            for &pt in stroke_data.points.iter().skip(1) {
+                let (px, py) = ctx.world_to_pixel(transform.map_point(pt, draw.size));
+                if (px - x0).hypot(py - y0) > 1e-3 {
+                    moved = true;
+                }
+                pb.line_to(px, py);
+            }
+            if !moved {
+                pb.line_to(x0 + 0.01, y0);
+            }
+        }
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(skia_color(stroke_data.color));
+        paint.anti_alias = true;
+        let mut stroke = Stroke {
+            width: (stroke_data.width * ctx.stroke_scale).max(0.5),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        if stroke_data.dashed {
+            let dash = if stroke_data.dash_length > 0.0 {
+                stroke_data.dash_length
+            } else {
+                6.0
+            } * ctx.stroke_scale;
+            let gap = if stroke_data.dash_gap > 0.0 {
+                stroke_data.dash_gap
+            } else {
+                6.0
+            } * ctx.stroke_scale;
+            stroke.dash = StrokeDash::new(vec![dash.max(1.0), gap.max(1.0)], 0.0);
+        }
+        pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
+    }
+}
+
+fn draw_text(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    transform: Transform2D,
+    text: &Text,
+    default_font_family: &str,
+    extra_fonts: &[RasterTextFont],
+) -> Result<(), String> {
+    let abs_w = (text.width * transform.scale.x).abs();
+    let abs_h = (text.height * transform.scale.y).abs();
+    if abs_w <= 0.0 || abs_h <= 0.0 {
+        return Ok(());
+    }
+
+    let center_x = transform.translation.x + text.width * 0.5;
+    let center_y = transform.translation.y + text.height * 0.5;
+    let box_world = Transform2D {
+        translation: Vec2::new(center_x - abs_w * 0.5, center_y - abs_h * 0.5),
+        rotation: 0.0,
+        scale: Vec2::new(1.0, 1.0),
+    };
+
+    let (box_x, box_y) = ctx.world_to_pixel(box_world.translation);
+    let box_w = abs_w * ctx.sx;
+    let box_h = abs_h * ctx.sy;
+
+    // Background fill.
+    if text.fill.a > 0.001 {
+        let rect = VectorPath::rectangle(abs_w, abs_h, text.corner_radius);
+        let resolved = rect.resolved_points(box_world.scale);
+        if let Some(fill_path) =
+            build_skia_path(ctx, box_world, &resolved, true, rect.size())
+        {
+            let mut paint = Paint::default();
+            paint.set_color(skia_color(text.fill));
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &fill_path,
+                &paint,
+                FillRule::Winding,
+                SkiaTransform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Border stroke.
+    if text.stroke_width > 0.0 && text.stroke.a > 0.001 {
+        let mut paint = Paint::default();
+        paint.set_color(skia_color(text.stroke));
+        paint.anti_alias = true;
+        if text.border_dashed {
+            let rect = VectorPath::rectangle(abs_w, abs_h, text.corner_radius);
+            let resolved = rect.resolved_points(box_world.scale);
+            if let Some(border_path) =
+                build_skia_path(ctx, box_world, &resolved, true, rect.size())
+            {
+                let dash = if text.border_dash_length > 0.0 {
+                    text.border_dash_length
+                } else {
+                    6.0
+                } * ctx.stroke_scale;
+                let gap = if text.border_dash_gap > 0.0 {
+                    text.border_dash_gap
+                } else {
+                    4.0
+                } * ctx.stroke_scale;
+                let stroke = Stroke {
+                    width: (text.stroke_width * ctx.stroke_scale).max(0.5),
+                    dash: StrokeDash::new(vec![dash.max(0.5), gap.max(0.5)], 0.0),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &border_path,
+                    &paint,
+                    &stroke,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        } else {
+            let inset = (text.stroke_width * 0.5)
+                .min(abs_w * 0.5 - 0.25)
+                .min(abs_h * 0.5 - 0.25)
+                .max(0.0);
+            let inner_w = (abs_w - inset * 2.0).max(0.5);
+            let inner_h = (abs_h - inset * 2.0).max(0.5);
+            let inner_r = (text.corner_radius - inset).max(0.0);
+            let inner_rect = VectorPath::rectangle(inner_w, inner_h, inner_r);
+            let inner_world = Transform2D {
+                translation: Vec2::new(
+                    box_world.translation.x + inset,
+                    box_world.translation.y + inset,
+                ),
+                rotation: 0.0,
+                scale: Vec2::new(1.0, 1.0),
+            };
+            let resolved = inner_rect.resolved_points(inner_world.scale);
+            if let Some(border_path) =
+                build_skia_path(ctx, inner_world, &resolved, true, inner_rect.size())
+            {
+                let stroke = Stroke {
+                    width: (text.stroke_width * ctx.stroke_scale).max(0.5),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &border_path,
+                    &paint,
+                    &stroke,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+
+    if text.content.is_empty() || text.font_size <= 0.0 {
+        return Ok(());
+    }
+
+    let font_size_px = (text.font_size * ctx.stroke_scale).max(1.0);
+    let line_height_px = (text.line_height * ctx.stroke_scale).max(1.0);
+    let pad_x_px = text.padding.max(0.0) * ctx.sx;
+    let pad_y_px = text.padding.max(0.0) * 0.6 * ctx.sy;
+    let wrap_w_px = (box_w - pad_x_px * 2.0).max(1.0);
+
+    let clip_x0 = (box_x.floor() as i32).max(0);
+    let clip_y0 = (box_y.floor() as i32).max(0);
+    let clip_x1 = ((box_x + box_w).ceil() as i32).min(pixmap.width() as i32);
+    let clip_y1 = ((box_y + box_h).ceil() as i32).min(pixmap.height() as i32);
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return Ok(());
+    }
+
+    let family_name = text
+        .font_family
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(default_font_family);
+    let runs = text.resolved_runs();
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let align = match text.align {
+        TextAlign::Left => Align::Left,
+        TextAlign::Center => Align::Center,
+        TextAlign::Right => Align::Right,
+    };
+
+    with_text_raster_state(extra_fonts, |font_system, swash_cache| {
+        let mut buffer = Buffer::new(font_system, Metrics::new(font_size_px, line_height_px));
+        buffer.set_size(font_system, Some(wrap_w_px), None);
+        buffer.set_wrap(font_system, Wrap::WordOrGlyph);
+
+        let default_attrs = Attrs::new()
+            .family(Family::Name(family_name))
+            .color(to_cosmic_color(text.color))
+            .weight(Weight(text.weight.round().clamp(100.0, 900.0) as u16))
+            .style(if text.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+
+        let spans: Vec<(&str, Attrs<'_>)> = runs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, run)| {
+                let slice = text.content.get(run.start..run.end)?;
+                let attrs = Attrs::new()
+                    .family(Family::Name(family_name))
+                    .color(to_cosmic_color(run.color))
+                    .weight(Weight(run.weight.round().clamp(100.0, 900.0) as u16))
+                    .style(if run.italic {
+                        Style::Italic
+                    } else {
+                        Style::Normal
+                    })
+                    .metadata(idx);
+                Some((slice, attrs))
+            })
+            .collect();
+
+        buffer.set_rich_text(
+            font_system,
+            spans,
+            &default_attrs,
+            Shaping::Advanced,
+            Some(align),
+        );
+        buffer.shape_until_scroll(font_system, false);
+
+        let origin_x = box_x + pad_x_px;
+        let origin_y = box_y + pad_y_px;
+        let strike_thickness = (1.0 * ctx.stroke_scale).max(font_size_px * 0.06);
+
+        for run in buffer.layout_runs() {
+            let mut strike_span: Option<(usize, f32, f32)> = None;
+
+            for glyph in run.glyphs {
+                let run_style = runs.get(glyph.metadata);
+                let base_color = glyph
+                    .color_opt
+                    .map(from_cosmic_color)
+                    .or_else(|| run_style.map(|r| rgba_to_u8(r.color)))
+                    .unwrap_or_else(|| rgba_to_u8(text.color));
+
+                if run_style.is_some_and(|r| r.strikethrough) {
+                    let gx0 = origin_x + glyph.x;
+                    let gx1 = gx0 + glyph.w.max(0.0);
+                    match &mut strike_span {
+                        Some((meta, min_x, max_x)) if *meta == glyph.metadata => {
+                            *min_x = min_x.min(gx0);
+                            *max_x = max_x.max(gx1);
+                        }
+                        Some((meta, min_x, max_x)) => {
+                            let prev_color = runs
+                                .get(*meta)
+                                .map(|r| rgba_to_u8(r.color))
+                                .unwrap_or(base_color);
+                            fill_clipped_rect(
+                                pixmap,
+                                *min_x,
+                                origin_y + run.line_y - font_size_px * 0.3,
+                                *max_x - *min_x,
+                                strike_thickness,
+                                prev_color,
+                                clip_x0,
+                                clip_y0,
+                                clip_x1,
+                                clip_y1,
+                            );
+                            *meta = glyph.metadata;
+                            *min_x = gx0;
+                            *max_x = gx1;
+                        }
+                        None => {
+                            strike_span = Some((glyph.metadata, gx0, gx1));
+                        }
+                    }
+                } else if let Some((meta, min_x, max_x)) = strike_span.take() {
+                    let prev_color = runs
+                        .get(meta)
+                        .map(|r| rgba_to_u8(r.color))
+                        .unwrap_or(base_color);
+                    fill_clipped_rect(
+                        pixmap,
+                        min_x,
+                        origin_y + run.line_y - font_size_px * 0.3,
+                        max_x - min_x,
+                        strike_thickness,
+                        prev_color,
+                        clip_x0,
+                        clip_y0,
+                        clip_x1,
+                        clip_y1,
+                    );
+                }
+
+                let physical = glyph.physical((origin_x, origin_y + run.line_y), 1.0);
+                let Some(img) = swash_cache.get_image(font_system, physical.cache_key) else {
+                    continue;
+                };
+                let gx = physical.x + img.placement.left;
+                let gy = physical.y - img.placement.top;
+                let gw = img.placement.width as i32;
+                let gh = img.placement.height as i32;
+                if gw <= 0 || gh <= 0 {
+                    continue;
+                }
+
+                match img.content {
+                    SwashContent::Mask => {
+                        let [cr, cg, cb, ca] = base_color;
+                        if ca == 0 {
+                            continue;
+                        }
+                        for py in 0..gh {
+                            let dy = gy + py;
+                            if dy < clip_y0 || dy >= clip_y1 {
+                                continue;
+                            }
+                            for px in 0..gw {
+                                let dx = gx + px;
+                                if dx < clip_x0 || dx >= clip_x1 {
+                                    continue;
+                                }
+                                let mask_a = img.data[(py * gw + px) as usize] as u16;
+                                if mask_a == 0 {
+                                    continue;
+                                }
+                                let alpha = (mask_a * ca as u16 + 127) / 255;
+                                if alpha == 0 {
+                                    continue;
+                                }
+                                blend_premul_pixel(
+                                    pixmap,
+                                    dx as u32,
+                                    dy as u32,
+                                    [cr, cg, cb, alpha as u8],
+                                );
+                            }
+                        }
+                    }
+                    SwashContent::Color => {
+                        for py in 0..gh {
+                            let dy = gy + py;
+                            if dy < clip_y0 || dy >= clip_y1 {
+                                continue;
+                            }
+                            for px in 0..gw {
+                                let dx = gx + px;
+                                if dx < clip_x0 || dx >= clip_x1 {
+                                    continue;
+                                }
+                                let idx = ((py * gw + px) * 4) as usize;
+                                let rgba = [
+                                    img.data[idx],
+                                    img.data[idx + 1],
+                                    img.data[idx + 2],
+                                    img.data[idx + 3],
+                                ];
+                                if rgba[3] == 0 {
+                                    continue;
+                                }
+                                blend_premul_pixel(pixmap, dx as u32, dy as u32, rgba);
+                            }
+                        }
+                    }
+                    SwashContent::SubpixelMask => {
+                        let [cr, cg, cb, ca] = base_color;
+                        if ca == 0 {
+                            continue;
+                        }
+                        for py in 0..gh {
+                            let dy = gy + py;
+                            if dy < clip_y0 || dy >= clip_y1 {
+                                continue;
+                            }
+                            for px in 0..gw {
+                                let dx = gx + px;
+                                if dx < clip_x0 || dx >= clip_x1 {
+                                    continue;
+                                }
+                                let idx = ((py * gw + px) * 3) as usize;
+                                let cov = (img.data[idx] as u16
+                                    + img.data[idx + 1] as u16
+                                    + img.data[idx + 2] as u16
+                                    + 1)
+                                    / 3;
+                                let alpha = (cov * ca as u16 + 127) / 255;
+                                if alpha == 0 {
+                                    continue;
+                                }
+                                blend_premul_pixel(
+                                    pixmap,
+                                    dx as u32,
+                                    dy as u32,
+                                    [cr, cg, cb, alpha as u8],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((meta, min_x, max_x)) = strike_span.take() {
+                let color = runs
+                    .get(meta)
+                    .map(|r| rgba_to_u8(r.color))
+                    .unwrap_or_else(|| rgba_to_u8(text.color));
+                fill_clipped_rect(
+                    pixmap,
+                    min_x,
+                    origin_y + run.line_y - font_size_px * 0.3,
+                    max_x - min_x,
+                    strike_thickness,
+                    color,
+                    clip_x0,
+                    clip_y0,
+                    clip_x1,
+                    clip_y1,
+                );
+            }
+        }
+    })?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_clipped_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    straight_rgba: [u8; 4],
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+) {
+    if w <= 0.0 || h <= 0.0 || straight_rgba[3] == 0 {
+        return;
+    }
+    let rx0 = (x.floor() as i32).max(clip_x0);
+    let ry0 = (y.floor() as i32).max(clip_y0);
+    let rx1 = ((x + w).ceil() as i32).min(clip_x1);
+    let ry1 = ((y + h).ceil() as i32).min(clip_y1);
+    for py in ry0..ry1 {
+        for px in rx0..rx1 {
+            blend_premul_pixel(pixmap, px as u32, py as u32, straight_rgba);
+        }
+    }
+}
+
+fn blend_premul_pixel(pixmap: &mut Pixmap, x: u32, y: u32, straight_rgba: [u8; 4]) {
+    let sa = straight_rgba[3] as u16;
+    if sa == 0 {
+        return;
+    }
+    let sr = (straight_rgba[0] as u16 * sa + 127) / 255;
+    let sg = (straight_rgba[1] as u16 * sa + 127) / 255;
+    let sb = (straight_rgba[2] as u16 * sa + 127) / 255;
+    let idx = ((y * pixmap.width() + x) * 4) as usize;
+    let dst = &mut pixmap.data_mut()[idx..idx + 4];
+    if sa == 255 {
+        dst[0] = sr as u8;
+        dst[1] = sg as u8;
+        dst[2] = sb as u8;
+        dst[3] = 255;
+    } else {
+        let inv = 255 - sa;
+        dst[0] = (sr + (dst[0] as u16 * inv + 127) / 255).min(255) as u8;
+        dst[1] = (sg + (dst[1] as u16 * inv + 127) / 255).min(255) as u8;
+        dst[2] = (sb + (dst[2] as u16 * inv + 127) / 255).min(255) as u8;
+        dst[3] = (sa + (dst[3] as u16 * inv + 127) / 255).min(255) as u8;
+    }
+}
+
+fn rgba_to_u8(c: Rgba) -> [u8; 4] {
+    [
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn to_cosmic_color(c: Rgba) -> cosmic_text::Color {
+    let [r, g, b, a] = rgba_to_u8(c);
+    cosmic_text::Color::rgba(r, g, b, a)
+}
+
+fn from_cosmic_color(c: cosmic_text::Color) -> [u8; 4] {
+    [c.r(), c.g(), c.b(), c.a()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_core::{DrawStroke, PathPoint, TextSpan};
+
+    fn solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Arc<[u8]> {
+        let img = RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        Arc::from(cursor.into_inner())
+    }
+
+    fn bundled_google_sans() -> Vec<RasterTextFont> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/Google_Sans/GoogleSans-Regular.ttf");
+        std::fs::read(path).ok().into_iter().collect()
+    }
+
+    #[test]
+    fn composites_image_over_path_preserving_z_order_and_stroke_overhang() {
+        let mut rect = VectorPath::rectangle(100.0, 80.0, 0.0);
+        rect.fill = Some(Rgba::new(0.0, 0.0, 1.0, 0.5));
+        rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        rect.stroke_width = 10.0;
+
+        let path_item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: rect,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let image_item = RasterItem {
+            transform: Transform2D {
+                translation: Vec2::new(40.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            kind: RasterItemKind::Image {
+                width: 40.0,
+                height: 40.0,
+                bytes: solid_png_bytes(40, 40, [0, 255, 0, 255]),
+                decoded: None,
+            },
+        };
+
+        let out = rasterize_items(&[path_item, image_item], RasterFormat::Png, &[]).unwrap();
+        // Stroke overhang (stroke_width = 10 -> +6px per side) expands bounds beyond 100x80.
+        assert!(out.world_bounds.min.x < 0.0);
+        assert!(out.world_bounds.max.x > 100.0);
+
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (out.pixel_width, out.pixel_height));
+
+        // Top-left stroke region should have strong red channel and not be clipped.
+        let sx = out.pixel_width as f32 / out.world_bounds.width();
+        let sy = out.pixel_height as f32 / out.world_bounds.height();
+        let stroke_px = decoded.get_pixel(
+            ((0.0 - out.world_bounds.min.x) * sx).round() as u32,
+            ((0.0 - out.world_bounds.min.y) * sy).round() as u32,
+        );
+        assert!(stroke_px[0] > 200 && stroke_px[3] > 200, "stroke={stroke_px:?}");
+
+        // Center of the green image on top should be opaque green.
+        let img_px = decoded.get_pixel(
+            ((60.0 - out.world_bounds.min.x) * sx).round() as u32,
+            ((40.0 - out.world_bounds.min.y) * sy).round() as u32,
+        );
+        assert_eq!(img_px.0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn rotated_image_and_rounded_dashed_path_expand_bounds() {
+        let mut rect = VectorPath::rectangle(80.0, 40.0, 12.0);
+        rect.fill = Some(Rgba::new(0.8, 0.2, 0.9, 1.0));
+        rect.stroke = Rgba::new(0.1, 0.1, 0.1, 1.0);
+        rect.stroke_width = 4.0;
+        rect.border_dashed = true;
+
+        let path_item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: rect,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let img_item = RasterItem {
+            transform: Transform2D {
+                translation: Vec2::new(10.0, 0.0),
+                rotation: std::f32::consts::FRAC_PI_4,
+                scale: Vec2::new(1.0, 1.0),
+            },
+            kind: RasterItemKind::Image {
+                width: 60.0,
+                height: 20.0,
+                bytes: solid_png_bytes(60, 20, [255, 220, 0, 255]),
+                decoded: None,
+            },
+        };
+
+        let out = rasterize_items(&[path_item, img_item], RasterFormat::Png, &[]).unwrap();
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (out.pixel_width, out.pixel_height));
+        assert!(out.world_bounds.width() > 80.0);
+        assert!(out.world_bounds.height() > 40.0);
+        // Verify non-empty pixels exist.
+        assert!(decoded.pixels().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn rasterizes_text_with_background_border_spans_and_strikethrough() {
+        let mut text = Text::new("Hello Duckx");
+        text.width = 220.0;
+        text.height = 64.0;
+        text.fill = Rgba::new(0.95, 0.95, 0.95, 1.0);
+        text.stroke = Rgba::new(0.2, 0.2, 0.8, 1.0);
+        text.stroke_width = 2.0;
+        text.color = Rgba::new(0.05, 0.05, 0.05, 1.0);
+        text.spans = vec![TextSpan {
+            start: 6,
+            end: 11,
+            color: Some(Rgba::new(0.9, 0.1, 0.1, 1.0)),
+            weight: Some(700.0),
+            italic: None,
+            strikethrough: Some(true),
+        }];
+
+        let fonts = bundled_google_sans();
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Text {
+                text,
+                default_font_family: "Google Sans".to_string(),
+            },
+        };
+
+        let out = rasterize_items(&[item], RasterFormat::Png, &fonts).unwrap();
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+
+        // Expect background pixels, border pixels, dark text pixels, and red span pixels.
+        let has_red_span = decoded
+            .pixels()
+            .any(|p| p[0] > 180 && p[1] < 100 && p[2] < 100 && p[3] > 200);
+        let has_dark_glyph = decoded
+            .pixels()
+            .any(|p| p[0] < 60 && p[1] < 60 && p[2] < 60 && p[3] > 200);
+        assert!(has_red_span, "expected red styled span or strikethrough pixels");
+        assert!(has_dark_glyph, "expected dark glyph pixels");
+    }
+
+    #[test]
+    fn rasterizes_svg_line_arrow_and_draw_strokes() {
+        let svg_bytes: Arc<[u8]> = Arc::from(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#ff0000"/></svg>"##
+                .as_slice(),
+        );
+        let svg_preserved = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Svg {
+                width: 40.0,
+                height: 40.0,
+                bytes: Arc::clone(&svg_bytes),
+                color: Rgba::new(0.0, 0.0, 1.0, 1.0),
+                preserve_colors: true,
+            },
+        };
+        let svg_tinted = RasterItem {
+            transform: Transform2D {
+                translation: Vec2::new(60.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            kind: RasterItemKind::Svg {
+                width: 40.0,
+                height: 40.0,
+                bytes: svg_bytes,
+                color: Rgba::new(0.0, 0.0, 1.0, 1.0),
+                preserve_colors: false,
+            },
+        };
+
+        let (mut line, line_origin) = Line::from_endpoints(
+            Vec2::new(0.0, 60.0),
+            Vec2::new(100.0, 60.0),
+            Rgba::new(0.0, 0.8, 0.2, 1.0),
+            4.0,
+        );
+        line.arrow_end = true;
+        let line_item = RasterItem {
+            transform: Transform2D {
+                translation: line_origin,
+                ..Transform2D::IDENTITY
+            },
+            kind: RasterItemKind::Line(line),
+        };
+
+        let (draw, draw_origin) = Draw::from_stroke(DrawStroke {
+            points: vec![Vec2::new(10.0, 80.0), Vec2::new(90.0, 95.0)],
+            color: Rgba::new(0.9, 0.5, 0.0, 1.0),
+            width: 6.0,
+            dashed: false,
+            dash_length: 6.0,
+            dash_gap: 6.0,
+        })
+        .unwrap();
+        let draw_item = RasterItem {
+            transform: Transform2D {
+                translation: draw_origin,
+                ..Transform2D::IDENTITY
+            },
+            kind: RasterItemKind::Draw(draw),
+        };
+
+        let out = rasterize_items(
+            &[svg_preserved, svg_tinted, line_item, draw_item],
+            RasterFormat::Png,
+            &[],
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let has_red = decoded.pixels().any(|p| p[0] > 200 && p[1] < 40 && p[2] < 40);
+        let has_blue = decoded.pixels().any(|p| p[2] > 200 && p[0] < 40 && p[1] < 40);
+        let has_green = decoded.pixels().any(|p| p[1] > 170 && p[0] < 40);
+        let has_orange = decoded
+            .pixels()
+            .any(|p| p[0] > 200 && p[1] > 100 && p[2] < 40);
+        assert!(has_red && has_blue && has_green && has_orange);
+    }
+
+    #[test]
+    fn encodes_all_formats_and_composites_jpeg_against_white() {
+        let mut path = VectorPath::from_parts(
+            vec![
+                PathPoint::corner(Vec2::new(20.0, 0.0)),
+                PathPoint::corner(Vec2::new(40.0, 40.0)),
+                PathPoint::corner(Vec2::new(0.0, 40.0)),
+            ],
+            true,
+        );
+        path.fill = Some(Rgba::new(0.0, 0.4, 1.0, 1.0));
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+
+        for format in RasterFormat::ALL {
+            let out = rasterize_items(std::slice::from_ref(&item), format, &[]).unwrap();
+            let decoded = image::load_from_memory(&out.encoded_bytes)
+                .unwrap_or_else(|err| panic!("failed decoding {format:?}: {err}"))
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (out.pixel_width, out.pixel_height));
+
+            // Top-left pixel `(0, 0)` is outside the triangle.
+            let corner = decoded.get_pixel(0, 0).0;
+            if format == RasterFormat::Jpeg {
+                assert!(
+                    corner[0] > 245 && corner[1] > 245 && corner[2] > 245,
+                    "JPEG transparent corner should be white, got {corner:?}"
+                );
+            } else {
+                assert_eq!(corner[3], 0, "{format:?} corner should stay transparent");
+            }
+        }
+    }
+}

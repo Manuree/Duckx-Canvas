@@ -684,12 +684,73 @@ fn fillet(
     ))
 }
 
+/// Persisted floating Picture-in-Picture window state for an [`Image`] object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipState {
+    pub position: Vec2,
+    pub scale: f32,
+    pub opacity: f32,
+    pub locked: bool,
+    pub flipped_h: bool,
+}
+
+impl PipState {
+    pub const MIN_SCALE: f32 = 0.1;
+    pub const MAX_SCALE: f32 = 8.0;
+    pub const MIN_OPACITY: f32 = 0.1;
+    pub const MAX_OPACITY: f32 = 1.0;
+
+    /// Clamps coordinates, scale, and opacity to valid finite ranges.
+    pub fn sanitized(self) -> Self {
+        let x = if self.position.x.is_finite() {
+            self.position.x
+        } else {
+            0.0
+        };
+        let y = if self.position.y.is_finite() {
+            self.position.y
+        } else {
+            0.0
+        };
+        let scale = if self.scale.is_finite() {
+            self.scale.clamp(Self::MIN_SCALE, Self::MAX_SCALE)
+        } else {
+            1.0
+        };
+        let opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(Self::MIN_OPACITY, Self::MAX_OPACITY)
+        } else {
+            1.0
+        };
+        Self {
+            position: Vec2::new(x, y),
+            scale,
+            opacity,
+            locked: self.locked,
+            flipped_h: self.flipped_h,
+        }
+    }
+}
+
+impl Default for PipState {
+    fn default() -> Self {
+        Self {
+            position: Vec2::ZERO,
+            scale: 1.0,
+            opacity: 1.0,
+            locked: false,
+            flipped_h: false,
+        }
+    }
+}
+
 /// Image placement data. Decoded pixels live in the asset store under `asset`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Image {
     pub asset: AssetId,
     pub width: f32,
     pub height: f32,
+    pub pip_state: Option<PipState>,
 }
 
 /// Embedded SVG vector graphic. Raw UTF-8 SVG bytes live in [`crate::AssetStore`] under `asset`.

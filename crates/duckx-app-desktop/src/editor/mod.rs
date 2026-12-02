@@ -1,5 +1,6 @@
 //! Desktop editor view. It owns a [`Session`] and renders only [`CanvasWorkspace`].
 
+mod ai_providers;
 mod ascii;
 mod bento_clipboard;
 mod crop;
@@ -22,11 +23,14 @@ mod nodes;
 mod nodes_ui;
 mod output_place;
 mod path_edit;
+mod pip;
 mod place_search;
+mod rasterize;
 mod rect_from_bounds;
 mod render;
 mod scheduled_todo;
 mod text_extract;
+mod text_translate;
 mod update;
 mod wire_move;
 mod wire_place;
@@ -878,6 +882,7 @@ pub struct Editor {
     rect_bounds: Option<rect_from_bounds::RectFromBoundsPreview>,
     crop: crop::CropUiState,
     flips: flip::FlipRuntime,
+    rasterize: rasterize::RasterizeRuntime,
     text_extract: text_extract::TextExtractRuntime,
     image_saves: image_save::ImageSaveRuntime,
     pub(crate) focus: FocusHandle,
@@ -908,6 +913,8 @@ pub struct Editor {
     /// A Windows cursor poll is already running for the current left-button drag.
     drag_poll: bool,
     pub(crate) update: update::UpdateUiState,
+    pub(crate) ai: ai_providers::AiProvidersUiState,
+    pub(crate) text_translate: text_translate::TextTranslateState,
     /// In-app message dialogs (replace OS prompts).
     pub(crate) dialogs: dialogs::DialogQueue,
     /// Append / Update From / Update To runs.
@@ -915,6 +922,7 @@ pub struct Editor {
     pub(crate) custom_svg: custom_svg_ui::CustomSvgUiState,
     pub(crate) custom_png: custom_png_ui::CustomPngUiState,
     pub(crate) emoji: emoji_ui::EmojiUiState,
+    pub(crate) pip: pip::PipRuntimeState,
 }
 
 impl Editor {
@@ -937,6 +945,7 @@ impl Editor {
             rect_bounds: None,
             crop: crop::CropUiState::default(),
             flips: flip::FlipRuntime::default(),
+            rasterize: rasterize::RasterizeRuntime::default(),
             text_extract: text_extract::TextExtractRuntime::default(),
             image_saves: image_save::ImageSaveRuntime::default(),
             focus: cx.focus_handle(),
@@ -962,11 +971,14 @@ impl Editor {
             path_cache: PathGeometryCache::new(),
             drag_poll: false,
             update: update::UpdateUiState::load(),
+            ai: ai_providers::AiProvidersUiState::load(),
+            text_translate: text_translate::TextTranslateState::default(),
             dialogs: dialogs::DialogQueue::default(),
             frame_sync: frame_sync::FrameSyncState::default(),
             custom_svg: custom_svg_ui::CustomSvgUiState::new(cx.focus_handle()),
             custom_png: custom_png_ui::CustomPngUiState::new(cx.focus_handle()),
             emoji: emoji_ui::EmojiUiState::new(cx.focus_handle()),
+            pip: pip::PipRuntimeState::default(),
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
@@ -976,6 +988,7 @@ impl Editor {
 
     fn publish_theme(&mut self, cx: &mut Context<Self>) {
         set_ui_theme(cx, self.themes.theme.clone(), Density::Desktop);
+        self.notify_pip_windows_theme(cx);
         cx.notify();
     }
 
@@ -1110,7 +1123,9 @@ impl Editor {
         self.cancel_rectangle_from_bounds();
         self.cancel_crop();
         self.cancel_flips();
+        self.rasterize.cancel();
         self.cancel_text_extractions();
+        self.text_translate.reset();
         self.task_ui.reset_document_state();
         self.path_cache.clear();
         self.drop_text_edit();
@@ -1166,6 +1181,7 @@ impl Editor {
                 self.exit_comic_edit_mode();
             }
             self.sync_copy_files_after_document_mutation();
+            self.reconcile_pip_windows(cx);
             cx.notify();
         }
     }
@@ -1195,6 +1211,7 @@ impl Editor {
                 self.exit_comic_edit_mode();
             }
             self.sync_copy_files_after_document_mutation();
+            self.reconcile_pip_windows(cx);
             cx.notify();
         }
     }
@@ -1388,7 +1405,10 @@ impl Editor {
                     self.custom_png.fluent_download = None;
                 }
             }
-            TaskKind::ImageImport | TaskKind::DocumentIo | TaskKind::AiRequest => {}
+            TaskKind::AiRequest => {
+                self.cancel_text_translation_task(task_id);
+            }
+            TaskKind::ImageImport | TaskKind::DocumentIo => {}
         }
         self.request_task_pump(cx);
         cx.notify();

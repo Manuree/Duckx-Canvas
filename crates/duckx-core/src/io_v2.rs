@@ -204,8 +204,10 @@ pub(crate) struct V2BlankParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct V2ModeParams {
+pub(crate) struct V2ChannelsParams {
     pub(crate) mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) custom_channels: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,6 +397,14 @@ pub(crate) fn asset_extension(bytes: &[u8]) -> &'static str {
         "bmp"
     } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         "ico"
+    } else if bytes.starts_with(b"II\x2A\x00")
+        || bytes.starts_with(b"MM\x00\x2A")
+        || bytes.starts_with(b"II\x2B\x00")
+        || bytes.starts_with(b"MM\x00\x2B")
+    {
+        "tif"
+    } else if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+        "exr"
     } else if is_svg_bytes(bytes) {
         "svg"
     } else {
@@ -531,9 +541,13 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize rgb"),
             None,
         ),
-        NodeParams::Channels { mode } => (
-            serde_json::to_value(V2ModeParams {
+        NodeParams::Channels {
+            mode,
+            custom_channels,
+        } => (
+            serde_json::to_value(V2ChannelsParams {
                 mode: mode.as_str().to_string(),
+                custom_channels: custom_channels.clone(),
             })
             .expect("serialize channels"),
             None,
@@ -720,10 +734,13 @@ pub(crate) fn node_from_serde_parts(
             }
         }
         NodeKind::Channels => {
-            let p: V2ModeParams = serde_json::from_value(params_val)?;
+            let p: V2ChannelsParams = serde_json::from_value(params_val)?;
             let mode =
                 ChannelMode::parse(&p.mode).ok_or(IoError::Invalid("unknown channel mode"))?;
-            NodeParams::Channels { mode }
+            NodeParams::Channels {
+                mode,
+                custom_channels: p.custom_channels,
+            }
         }
         NodeKind::Hsl => {
             let p: V2HslParams = serde_json::from_value(params_val)?;

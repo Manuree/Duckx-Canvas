@@ -54,7 +54,7 @@ Settled for the data model:
 - History records connect and disconnect only, never an evaluated result.
 
 ### AI Providers
-- **Local** — Ollama, Bionic *(TBD: confirm vs. LM Studio)*
+- **Local** — Bionic LMStudio (default), Ollama
 - **Cloud** *(new, optional)* — Gemini, Claude, Grok, GPT, open-weight models
 
 ### Appearance

@@ -980,6 +980,7 @@ impl RenderOnce for Dropdown {
                                 list_container = list_container.child(
                                     div()
                                         .w_full()
+                                        .flex_shrink_0()
                                         .px(px(sizes.inset_x_compact))
                                         .pt(px(theme.frame.radius_min))
                                         .child(
@@ -994,8 +995,12 @@ impl RenderOnce for Dropdown {
                                 direct_child_ix += 1;
                             }
                             DropdownItem::Separator => {
-                                list_container = list_container
-                                    .child(Divider::horizontal().theme(theme.clone()));
+                                list_container = list_container.child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .child(Divider::horizontal().theme(theme.clone())),
+                                );
                                 direct_child_ix += 1;
                             }
                             DropdownItem::Option(opt) => {
@@ -1011,8 +1016,15 @@ impl RenderOnce for Dropdown {
                                 let row_ctx = select_ctx.clone();
                                 let hover_st = st.clone();
 
-                                let mut left_info =
-                                    div().flex_1().min_w_0().flex().flex_col().child(
+                                let mut left_info = div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .when(opt.description.is_some(), |d| {
+                                        d.gap(px(theme.frame.radius_min))
+                                    })
+                                    .child(
                                         Text::new(opt.label.clone())
                                             .md()
                                             .color(if is_selected {
@@ -1087,10 +1099,11 @@ impl RenderOnce for Dropdown {
                                         self.id, opt.value
                                     )))
                                     .w_full()
+                                    .flex_shrink_0()
                                     .min_h(px(row_h))
                                     .px(px(sizes.inset_x_compact))
                                     .when(opt.description.is_some(), |d| {
-                                        d.py(px(theme.frame.medium.padding))
+                                        d.py(px(theme.frame.medium.padding + theme.frame.radius_min))
                                     })
                                     .flex()
                                     .flex_row()

@@ -170,6 +170,7 @@ impl Editor {
             self.request_document_action(PendingDocumentAction::CloseWindow, window, cx);
             return false;
         }
+        self.close_all_pip_overlays(cx);
         recovery::clear_recovery();
         true
     }
@@ -179,6 +180,7 @@ impl Editor {
             self.finish_text_edit(window, cx);
         }
         self.commit_gesture(window, cx);
+        self.sync_all_pip_states_to_document(cx);
     }
 
     pub(crate) fn open_new_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,12 +322,14 @@ impl Editor {
             }
             PendingDocumentAction::RecoverPending => self.recover_pending_unchecked(window, cx),
             PendingDocumentAction::CloseWindow => {
+                self.close_all_pip_overlays(cx);
                 recovery::clear_recovery();
                 self.doc_io.force_closing = true;
                 window.remove_window();
             }
             PendingDocumentAction::RestartForUpdate(exe) => {
                 if self.relaunch_after_update(exe, cx) {
+                    self.close_all_pip_overlays(cx);
                     recovery::clear_recovery();
                     self.doc_io.force_closing = true;
                     window.remove_window();
@@ -335,6 +339,7 @@ impl Editor {
     }
 
     fn reset_to_new_document(&mut self, cx: &mut Context<Self>) {
+        self.close_all_pip_overlays(cx);
         self.clear_document_transient_state();
         self.session.replace_document(Document::new());
         let screen = self.session.context().viewport().screen_size();
@@ -619,6 +624,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_all_pip_overlays(cx);
         self.clear_document_transient_state();
         self.session.replace_document(package.document);
 
@@ -741,7 +747,10 @@ impl Editor {
                     .timer(Duration::from_secs(AUTOSAVE_INTERVAL_SECS))
                     .await;
                 let job = this
-                    .update_in(cx, |this, _window, _cx| this.prepare_autosave_job())
+                    .update_in(cx, |this, _window, cx| {
+                        this.sync_all_pip_states_to_document(cx);
+                        this.prepare_autosave_job()
+                    })
                     .ok()
                     .flatten();
                 let Some((epoch, snapshot, manifest)) = job else {

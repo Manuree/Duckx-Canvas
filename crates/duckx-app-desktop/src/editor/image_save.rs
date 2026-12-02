@@ -8,20 +8,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageFormat, RgbaImage};
 
 use super::*;
 
 /// Default save-dialog name from the canvas object's name.
-pub(super) fn default_save_file_name(object_name: &str) -> String {
+pub(super) fn default_save_file_name_with_ext(object_name: &str, default_ext: &str) -> String {
     let name = object_name.trim();
     if name.is_empty() {
-        return "image.png".to_string();
+        return format!("image.{default_ext}");
     }
     if Path::new(name).extension().is_some() {
         name.to_string()
     } else {
-        format!("{name}.png")
+        format!("{name}.{default_ext}")
     }
 }
 
@@ -43,6 +43,7 @@ fn format_for_path(path: &Path) -> Result<ImageFormat, String> {
 
 /// Decodes `bytes` and writes them to `path` in the format implied by the extension.
 ///
+/// Supports `.tif`/`.tiff` and `.exr` with custom channels preserved alongside standard formats.
 /// The parent folder must already exist. An existing file at `path` is replaced.
 pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> {
     let parent = path
@@ -55,19 +56,42 @@ pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> 
             parent.display()
         ));
     }
-    let format = format_for_path(path)?;
-    let decoded =
-        image::load_from_memory(bytes).map_err(|_| "Image could not be opened".to_string())?;
-    let image = if format == ImageFormat::Jpeg {
-        DynamicImage::ImageRgb8(decoded.into_rgb8())
-    } else {
-        decoded
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let out_bytes = match ext.as_str() {
+        "tif" | "tiff" => {
+            let decoded = duckx_render::decode_image_bytes(bytes)
+                .map_err(|_| "Image could not be opened".to_string())?;
+            duckx_render::encode_tiff(&decoded)?
+        }
+        "exr" => {
+            let decoded = duckx_render::decode_image_bytes(bytes)
+                .map_err(|_| "Image could not be opened".to_string())?;
+            duckx_render::encode_exr(&decoded)?
+        }
+        _ => {
+            let format = format_for_path(path)?;
+            let decoded = duckx_render::decode_image_bytes(bytes)
+                .map_err(|_| "Image could not be opened".to_string())?;
+            let rgba = RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba.to_vec())
+                .ok_or_else(|| "Image buffer invalid".to_string())?;
+            let dyn_img = DynamicImage::ImageRgba8(rgba);
+            let image = if format == ImageFormat::Jpeg {
+                DynamicImage::ImageRgb8(dyn_img.into_rgb8())
+            } else {
+                dyn_img
+            };
+            let mut encoded = Cursor::new(Vec::new());
+            image
+                .write_to(&mut encoded, format)
+                .map_err(|err| format!("Encode failed: {err}"))?;
+            encoded.into_inner()
+        }
     };
-    let mut encoded = Cursor::new(Vec::new());
-    image
-        .write_to(&mut encoded, format)
-        .map_err(|err| format!("Encode failed: {err}"))?;
-    write_replacing(path, &encoded.into_inner())
+    write_replacing(path, &out_bytes)
 }
 
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -128,12 +152,24 @@ impl Editor {
             self.show_toast(SnackbarKind::Error, "Image data missing", cx);
             return;
         };
-        let suggested = default_save_file_name(
+        let has_extra = self
+            .images
+            .decoded(image.asset)
+            .is_some_and(|d| !d.extra_channels.is_empty());
+        let default_ext = if duckx_render::is_exr_bytes(&bytes) {
+            "exr"
+        } else if has_extra || duckx_render::is_tiff_bytes(&bytes) {
+            "tif"
+        } else {
+            "png"
+        };
+        let suggested = default_save_file_name_with_ext(
             self.session
                 .document()
                 .object(id)
                 .map(|object| object.name())
                 .unwrap_or(""),
+            default_ext,
         );
         let start_dir = self
             .doc_io
@@ -156,7 +192,7 @@ impl Editor {
                 }
             };
             if chosen.extension().is_none() {
-                chosen.set_extension("png");
+                chosen.set_extension(default_ext);
             }
             let _ = this.update(cx, |this, cx| {
                 this.start_image_save(bytes, chosen, cx);
@@ -236,7 +272,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_save_file_name, save_image_bytes};
+    use super::{default_save_file_name_with_ext, save_image_bytes};
     use image::{DynamicImage, ImageFormat, RgbaImage};
     use std::io::Cursor;
 
@@ -250,11 +286,15 @@ mod tests {
     }
 
     #[test]
-    fn default_save_name_keeps_an_extension_and_fills_png() {
-        assert_eq!(default_save_file_name(""), "image.png");
-        assert_eq!(default_save_file_name("   "), "image.png");
-        assert_eq!(default_save_file_name("photo"), "photo.png");
-        assert_eq!(default_save_file_name("photo.jpg"), "photo.jpg");
+    fn default_save_name_keeps_an_extension_and_fills_default() {
+        assert_eq!(default_save_file_name_with_ext("", "png"), "image.png");
+        assert_eq!(default_save_file_name_with_ext("   ", "png"), "image.png");
+        assert_eq!(default_save_file_name_with_ext("photo", "png"), "photo.png");
+        assert_eq!(default_save_file_name_with_ext("photo", "tif"), "photo.tif");
+        assert_eq!(
+            default_save_file_name_with_ext("photo.jpg", "tif"),
+            "photo.jpg"
+        );
     }
 
     #[test]
@@ -291,8 +331,20 @@ mod tests {
         assert!(!missing.exists());
 
         let tiff = dir.join("out.tiff");
-        assert!(save_image_bytes(&source, &tiff).is_err());
-        assert!(!tiff.exists());
+        save_image_bytes(&source, &tiff).unwrap();
+        let decoded_tiff =
+            duckx_render::decode_image_bytes(&std::fs::read(&tiff).unwrap()).unwrap();
+        assert_eq!((decoded_tiff.width, decoded_tiff.height), (2, 1));
+        assert_eq!(&decoded_tiff.rgba[0..4], &[10, 20, 30, 255]);
+
+        let exr = dir.join("out.exr");
+        save_image_bytes(&source, &exr).unwrap();
+        let decoded_exr = duckx_render::decode_image_bytes(&std::fs::read(&exr).unwrap()).unwrap();
+        assert_eq!((decoded_exr.width, decoded_exr.height), (2, 1));
+
+        let bad_ext = dir.join("out.xyz");
+        assert!(save_image_bytes(&source, &bad_ext).is_err());
+        assert!(!bad_ext.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -49,7 +49,7 @@ pub use frame::{
 pub use history::{CommittedEdit, History};
 pub use image::ReplaceImageBytes;
 pub use line::SetLine;
-pub use node::SetNode;
+pub use node::{RemoveCustomChannel, SetNode};
 pub use paste::PasteObjects;
 pub use path::SetPath;
 pub use rename::RenameObject;

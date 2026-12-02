@@ -17,12 +17,12 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use duckx_core::{
-    AssetId, ChannelMode, Document, ImageInputSource, NodeKind, NodeParams, ObjectId, Payload,
-    PreviewResolution, SocketDir, SocketKey, SocketType,
+    AssetId, ChannelMode, Document, ImageInputSource, MAX_CUSTOM_CHANNELS, NodeKind, NodeParams,
+    ObjectId, Payload, PreviewResolution, SocketDir, SocketKey, SocketType,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 
-use crate::decode::DecodedImage;
+use crate::decode::{DecodedImage, ExtraChannel};
 use crate::node_ops::{self, PixelRequest, RGB_NATIVE_SIZE};
 
 const STRIP_ROWS: u32 = 64;
@@ -328,7 +328,7 @@ impl NodeImageCache {
     }
 
     fn insert(&mut self, key: CacheKey, image: Arc<DecodedImage>, fingerprint: u64) {
-        let bytes = image.rgba.len();
+        let bytes = image.byte_len();
         if bytes > CACHE_MAX_BYTES {
             return;
         }
@@ -1064,13 +1064,30 @@ fn resize_plan(
 }
 
 const OUT_IMAGE: [SocketKey; 1] = [SocketKey::IMAGE];
-const OUT_CHANNELS: [SocketKey; 4] = [SocketKey::R, SocketKey::G, SocketKey::BL, SocketKey::ALPHA];
+const OUT_CHANNELS_ALL: [SocketKey; 12] = [
+    SocketKey::R,
+    SocketKey::G,
+    SocketKey::BL,
+    SocketKey::ALPHA,
+    SocketKey::CUSTOM_0,
+    SocketKey::CUSTOM_1,
+    SocketKey::CUSTOM_2,
+    SocketKey::CUSTOM_3,
+    SocketKey::CUSTOM_4,
+    SocketKey::CUSTOM_5,
+    SocketKey::CUSTOM_6,
+    SocketKey::CUSTOM_7,
+];
 
 fn output_sockets(params: &NodeParams) -> &'static [SocketKey] {
     match params {
         NodeParams::Channels {
             mode: ChannelMode::Separate,
-        } => &OUT_CHANNELS,
+            custom_channels,
+        } => {
+            let extra = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+            &OUT_CHANNELS_ALL[..4 + extra]
+        }
         _ => &OUT_IMAGE,
     }
 }
@@ -1097,16 +1114,11 @@ fn decode_encoded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Arc<Decode
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let decoded = crate::multichannel::decode_image_bytes(bytes)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let rgba_img = img.to_rgba8();
-    Ok(Some(Arc::new(DecodedImage {
-        width: rgba_img.width(),
-        height: rgba_img.height(),
-        rgba: Arc::<[u8]>::from(rgba_img.into_raw()),
-    })))
+    Ok(Some(Arc::new(decoded)))
 }
 
 fn hash_params_for_node(params: &NodeParams, node: &EvalNodeSpec) -> u64 {
@@ -1219,6 +1231,7 @@ fn eval_image_node(
         width: w,
         height: h,
         rgba: Arc::<[u8]>::from(dst),
+        extra_channels: input.extra_channels.clone(),
     }))
 }
 
@@ -1294,10 +1307,43 @@ fn resize_bilinear_cancellable(
         }
     }
 
+    let mut extra_channels = Vec::with_capacity(src.extra_channels.len());
+    for ch in &src.extra_channels {
+        let mut ch_out = vec![0u8; (dw as usize) * (dh as usize)];
+        for dy in 0..dh {
+            if dy % STRIP_ROWS == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let sy = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = sy.floor() as u32;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = sy - y0 as f32;
+            for dx in 0..dw {
+                let sx = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = sx.floor() as u32;
+                let x1 = (x0 + 1).min(sw - 1);
+                let fx = sx - x0 as f32;
+                let p00 = ch.data.get((y0 * sw + x0) as usize).copied().unwrap_or(0) as f32;
+                let p10 = ch.data.get((y0 * sw + x1) as usize).copied().unwrap_or(0) as f32;
+                let p01 = ch.data.get((y1 * sw + x0) as usize).copied().unwrap_or(0) as f32;
+                let p11 = ch.data.get((y1 * sw + x1) as usize).copied().unwrap_or(0) as f32;
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                ch_out[(dy * dw + dx) as usize] =
+                    (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        extra_channels.push(ExtraChannel {
+            name: ch.name.clone(),
+            data: Arc::<[u8]>::from(ch_out),
+        });
+    }
+
     Some(DecodedImage {
         width: dw,
         height: dh,
         rgba: Arc::<[u8]>::from(out),
+        extra_channels,
     })
 }
 
@@ -1350,20 +1396,30 @@ fn save_image_atomic_no_mkdir(
         return Ok(false);
     }
 
-    let rgba_buf = RgbaImage::from_raw(image.width, image.height, image.rgba.to_vec())
-        .ok_or_else(|| "Invalid output image buffer".to_string())?;
-    let format = image_format_for_path(path);
-    let dyn_img = match format {
-        ImageFormat::Jpeg => {
-            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba_buf).into_rgb8())
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let bytes = match ext_lower.as_deref() {
+        Some("tif" | "tiff") => crate::multichannel::encode_tiff(image)?,
+        Some("exr") => crate::multichannel::encode_exr(image)?,
+        _ => {
+            let rgba_buf = RgbaImage::from_raw(image.width, image.height, image.rgba.to_vec())
+                .ok_or_else(|| "Invalid output image buffer".to_string())?;
+            let format = image_format_for_path(path);
+            let dyn_img = match format {
+                ImageFormat::Jpeg => {
+                    DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba_buf).into_rgb8())
+                }
+                _ => DynamicImage::ImageRgba8(rgba_buf),
+            };
+            let mut encoded = Cursor::new(Vec::new());
+            dyn_img
+                .write_to(&mut encoded, format)
+                .map_err(|e| format!("Encode failed: {e}"))?;
+            encoded.into_inner()
         }
-        _ => DynamicImage::ImageRgba8(rgba_buf),
     };
-    let mut encoded = Cursor::new(Vec::new());
-    dyn_img
-        .write_to(&mut encoded, format)
-        .map_err(|e| format!("Encode failed: {e}"))?;
-    let bytes = encoded.into_inner();
 
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -1685,11 +1741,7 @@ mod tests {
 
     #[test]
     fn cancellation_aborts_mid_strip_and_new_submit_supersedes_old() {
-        let decoded = DecodedImage {
-            width: 512,
-            height: 512,
-            rgba: Arc::from(vec![128u8; 512 * 512 * 4]),
-        };
+        let decoded = DecodedImage::new_rgba(512, 512, Arc::from(vec![128u8; 512 * 512 * 4]));
         let cancel_mid = AtomicBool::new(true);
         let res =
             eval_image_node(&decoded, &NodeParams::Invert { amount: 100.0 }, &cancel_mid).unwrap();
@@ -2167,5 +2219,157 @@ mod tests {
         assert_eq!((w, h), (6, 10));
         assert_eq!(full, (6, 10));
         assert_eq!(px, [4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn channels_pack_saves_tiff_and_exr_and_reloads_with_custom_channels() {
+        let dir = std::env::temp_dir().join(format!("duckx-node-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::new();
+        let rgb_bytes = solid_png(4, 4, [20, 40, 60, 255]);
+        let a1_bytes = solid_png(4, 4, [180, 180, 180, 255]);
+        let rgb_img = doc
+            .add_image("rgb", 4.0, 4.0, &rgb_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let a1_img = doc
+            .add_image("alpha1", 4.0, 4.0, &a1_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let combine = doc
+            .add_node(
+                "Channels",
+                NodePayload::from_params(
+                    NodeParams::Channels {
+                        mode: ChannelMode::Combine,
+                        custom_channels: vec!["Alpha 1".to_string()],
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(rgb_img, SocketKey::IMAGE, combine, SocketKey::RGB)
+            .unwrap();
+        doc.connect(a1_img, SocketKey::IMAGE, combine, SocketKey::CUSTOM_0)
+            .unwrap();
+        doc.connect(combine, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        for ext in ["tif", "exr"] {
+            let save_path = dir.join(format!("packed.{ext}"));
+            let snap = NodeEvalSnapshot::capture(
+                &doc,
+                out,
+                EvalResolution::Full,
+                Some(save_path.clone()),
+                |_| None,
+            )
+            .unwrap();
+            let (job, _) = engine.submit(NodeJobLane::FullSave, snap);
+            let NodeEvalEvent::Finished {
+                image, saved_path, ..
+            } = drain_until_done(&mut engine, out, job)
+            else {
+                panic!("expected Finished for {ext}");
+            };
+            assert_eq!(saved_path.as_deref(), Some(save_path.as_path()));
+            assert_eq!(image.extra_channels.len(), 1);
+            assert_eq!(image.extra_channels[0].name, "Alpha 1");
+
+            // Load the saved file back into an ImageInput -> Channels(Separate) -> Output graph.
+            let mut reload_doc = Document::new();
+            let inp = reload_doc
+                .add_node(
+                    "In",
+                    NodePayload::from_params(
+                        NodeParams::ImageInput {
+                            source: save_path.display().to_string(),
+                        },
+                        false,
+                    ),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            let sep = reload_doc
+                .add_node(
+                    "Sep",
+                    NodePayload::from_params(
+                        NodeParams::Channels {
+                            mode: ChannelMode::Separate,
+                            custom_channels: vec!["Alpha 1".to_string()],
+                        },
+                        false,
+                    ),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            let out_r = reload_doc
+                .add_node(
+                    "OutR",
+                    NodePayload::new(NodeKind::ImageOutput),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            let out_a1 = reload_doc
+                .add_node(
+                    "OutA1",
+                    NodePayload::new(NodeKind::ImageOutput),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            reload_doc
+                .connect(inp, SocketKey::IMAGE, sep, SocketKey::IMAGE)
+                .unwrap();
+            reload_doc
+                .connect(sep, SocketKey::R, out_r, SocketKey::IMAGE)
+                .unwrap();
+            reload_doc
+                .connect(sep, SocketKey::CUSTOM_0, out_a1, SocketKey::IMAGE)
+                .unwrap();
+
+            let snap_r =
+                NodeEvalSnapshot::capture(&reload_doc, out_r, EvalResolution::Full, None, |_| None)
+                    .unwrap();
+            let (jr, _) = engine.submit(NodeJobLane::Preview, snap_r);
+            let NodeEvalEvent::Finished { image: img_r, .. } =
+                drain_until_done(&mut engine, out_r, jr)
+            else {
+                panic!("expected R");
+            };
+            assert_eq!(&img_r.rgba[..4], &[20, 20, 20, 255]);
+
+            let snap_a1 = NodeEvalSnapshot::capture(
+                &reload_doc,
+                out_a1,
+                EvalResolution::Full,
+                None,
+                |_| None,
+            )
+            .unwrap();
+            let (ja1, _) = engine.submit(NodeJobLane::Preview, snap_a1);
+            let NodeEvalEvent::Finished { image: img_a1, .. } =
+                drain_until_done(&mut engine, out_a1, ja1)
+            else {
+                panic!("expected Alpha 1");
+            };
+            assert_eq!(&img_a1.rgba[..4], &[180, 180, 180, 255]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

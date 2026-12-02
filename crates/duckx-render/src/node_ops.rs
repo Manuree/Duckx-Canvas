@@ -12,11 +12,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use duckx_core::{BlendMode, ChannelMode, FilterMode, NodeParams, ResizeFilter, SocketKey};
+use duckx_core::{
+    BlendMode, ChannelMode, FilterMode, MAX_CUSTOM_CHANNELS, NodeParams, ResizeFilter, SocketKey,
+    resolved_custom_channel_name,
+};
 use image::imageops::FilterType;
-use image::{RgbaImage, imageops};
+use image::{GrayImage, RgbaImage, imageops};
 
-use crate::decode::DecodedImage;
+use crate::decode::{DecodedImage, ExtraChannel};
 
 const STRIP_ROWS: u32 = 64;
 pub(crate) const RGB_NATIVE_SIZE: u32 = 64;
@@ -78,10 +81,21 @@ pub(crate) fn planned_output_size(
             .unwrap_or((1, 1)),
         NodeParams::Channels {
             mode: ChannelMode::Combine,
-        } => first_size(
-            images,
-            &[SocketKey::R, SocketKey::G, SocketKey::BL, SocketKey::ALPHA],
-        ),
+            custom_channels,
+        } => {
+            let mut keys = Vec::with_capacity(5 + custom_channels.len().min(MAX_CUSTOM_CHANNELS));
+            keys.extend_from_slice(&[
+                SocketKey::RGB,
+                SocketKey::R,
+                SocketKey::G,
+                SocketKey::BL,
+                SocketKey::ALPHA,
+            ]);
+            keys.extend_from_slice(
+                &SocketKey::CUSTOM_CHANNELS[..custom_channels.len().min(MAX_CUSTOM_CHANNELS)],
+            );
+            first_size(images, &keys)
+        }
         _ => images
             .get(&SocketKey::IMAGE)
             .map(|img| (img.width.max(1), img.height.max(1)))
@@ -109,27 +123,32 @@ pub(crate) fn apply(
             Ok(solid_rgba(fill, w.max(1), h.max(1), req.cancel)
                 .map(|img| vec![(SocketKey::IMAGE, img)]))
         }
-        NodeParams::Channels { mode } => match mode {
+        NodeParams::Channels {
+            mode,
+            custom_channels,
+        } => match mode {
             ChannelMode::Separate => {
                 let src = require(req, SocketKey::IMAGE)?;
-                Ok(separate_channels(src, req.cancel).map(|images| {
-                    vec![
-                        (SocketKey::R, images.0),
-                        (SocketKey::G, images.1),
-                        (SocketKey::BL, images.2),
-                        (SocketKey::ALPHA, images.3),
-                    ]
-                }))
+                Ok(separate_channels(src, custom_channels, req.cancel))
             }
             ChannelMode::Combine => {
-                if req.images.get(&SocketKey::R).is_none()
-                    && req.images.get(&SocketKey::G).is_none()
-                    && req.images.get(&SocketKey::BL).is_none()
-                    && req.images.get(&SocketKey::ALPHA).is_none()
-                {
+                let count = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+                let any_base = [
+                    SocketKey::RGB,
+                    SocketKey::R,
+                    SocketKey::G,
+                    SocketKey::BL,
+                    SocketKey::ALPHA,
+                ]
+                .iter()
+                .any(|k| req.images.contains_key(k));
+                let any_custom = SocketKey::CUSTOM_CHANNELS[..count]
+                    .iter()
+                    .any(|k| req.images.contains_key(k));
+                if !any_base && !any_custom {
                     return Err("No image connected".to_string());
                 }
-                Ok(combine_channels(req).map(|img| vec![(SocketKey::IMAGE, img)]))
+                Ok(combine_channels(req, custom_channels).map(|img| vec![(SocketKey::IMAGE, img)]))
             }
         },
         NodeParams::Hsl {
@@ -245,6 +264,7 @@ fn solid_rgba(px: [u8; 4], w: u32, h: u32, cancel: &AtomicBool) -> Option<Decode
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(rgba),
+        extra_channels: Vec::new(),
     })
 }
 
@@ -253,6 +273,7 @@ fn clone_image(src: &DecodedImage) -> DecodedImage {
         width: src.width,
         height: src.height,
         rgba: std::sync::Arc::clone(&src.rgba),
+        extra_channels: src.extra_channels.clone(),
     }
 }
 
@@ -285,13 +306,15 @@ fn map_pixels(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: src.extra_channels.clone(),
     })
 }
 
 fn separate_channels(
     src: &DecodedImage,
+    custom_channels: &[String],
     cancel: &AtomicBool,
-) -> Option<(DecodedImage, DecodedImage, DecodedImage, DecodedImage)> {
+) -> Option<Vec<(SocketKey, DecodedImage)>> {
     let mut r = vec![0u8; src.rgba.len()];
     let mut g = vec![0u8; src.rgba.len()];
     let mut b = vec![0u8; src.rgba.len()];
@@ -332,11 +355,46 @@ fn separate_channels(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(buf),
+        extra_channels: Vec::new(),
     };
-    Some((pack(r), pack(g), pack(b), pack(a)))
+    let count = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+    let mut out = Vec::with_capacity(4 + count);
+    out.push((SocketKey::R, pack(r)));
+    out.push((SocketKey::G, pack(g)));
+    out.push((SocketKey::BL, pack(b)));
+    out.push((SocketKey::ALPHA, pack(a)));
+
+    let pixels = (w as usize) * (h as usize);
+    for (idx, raw_name) in custom_channels.iter().take(count).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let target_name = resolved_custom_channel_name(raw_name, idx);
+        let found = src
+            .extra_channels
+            .iter()
+            .find(|ch| ch.name.trim().eq_ignore_ascii_case(&target_name))
+            .or_else(|| src.extra_channels.get(idx));
+        let mut buf = vec![0u8; pixels * 4];
+        if let Some(ch) = found {
+            for (i, px) in buf.chunks_exact_mut(4).enumerate() {
+                let v = ch.data.get(i).copied().unwrap_or(0);
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+                px[3] = 255;
+            }
+        } else {
+            for px in buf.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        out.push((SocketKey::CUSTOM_CHANNELS[idx], pack(buf)));
+    }
+    Some(out)
 }
 
-fn combine_channels(req: &PixelRequest<'_>) -> Option<DecodedImage> {
+fn combine_channels(req: &PixelRequest<'_>, custom_channels: &[String]) -> Option<DecodedImage> {
     let (w, h) = planned_output_size(
         req.params,
         req.images,
@@ -345,33 +403,52 @@ fn combine_channels(req: &PixelRequest<'_>) -> Option<DecodedImage> {
         req.blank_size,
         req.pixel_scale,
     );
+    let rgb = resized_channel(req, SocketKey::RGB, w, h)?;
     let r = resized_channel(req, SocketKey::R, w, h)?;
     let g = resized_channel(req, SocketKey::G, w, h)?;
     let b = resized_channel(req, SocketKey::BL, w, h)?;
     let a = resized_channel(req, SocketKey::ALPHA, w, h)?;
+
+    let count = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+    let mut wired_customs = Vec::with_capacity(count);
+    for &key in &SocketKey::CUSTOM_CHANNELS[..count] {
+        wired_customs.push(resized_channel(req, key, w, h)?);
+    }
+
     if req.cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut dst = vec![0u8; (w as usize) * (h as usize) * 4];
-    let fallback_alpha = r
+    let pixels = (w as usize) * (h as usize);
+    let mut dst = vec![0u8; pixels * 4];
+    let fallback_alpha = rgb
         .as_ref()
+        .or(r.as_ref())
         .or(g.as_ref())
         .or(b.as_ref())
         .map(|img| img.rgba.as_ref());
     for (i, px) in dst.chunks_exact_mut(4).enumerate() {
         let o = i * 4;
-        px[0] = r
-            .as_ref()
-            .map(|img| intensity(&img.rgba[o..o + 4]))
-            .unwrap_or(0);
-        px[1] = g
-            .as_ref()
-            .map(|img| intensity(&img.rgba[o..o + 4]))
-            .unwrap_or(0);
-        px[2] = b
-            .as_ref()
-            .map(|img| intensity(&img.rgba[o..o + 4]))
-            .unwrap_or(0);
+        px[0] = if let Some(img) = r.as_ref() {
+            intensity(&img.rgba[o..o + 4])
+        } else if let Some(base) = rgb.as_ref() {
+            base.rgba[o]
+        } else {
+            0
+        };
+        px[1] = if let Some(img) = g.as_ref() {
+            intensity(&img.rgba[o..o + 4])
+        } else if let Some(base) = rgb.as_ref() {
+            base.rgba[o + 1]
+        } else {
+            0
+        };
+        px[2] = if let Some(img) = b.as_ref() {
+            intensity(&img.rgba[o..o + 4])
+        } else if let Some(base) = rgb.as_ref() {
+            base.rgba[o + 2]
+        } else {
+            0
+        };
         px[3] = if let Some(img) = a.as_ref() {
             intensity(&img.rgba[o..o + 4])
         } else if let Some(buf) = fallback_alpha {
@@ -380,10 +457,41 @@ fn combine_channels(req: &PixelRequest<'_>) -> Option<DecodedImage> {
             255
         };
     }
+
+    let mut extra_channels = Vec::with_capacity(count);
+    for (idx, raw_name) in custom_channels.iter().take(count).enumerate() {
+        let name = resolved_custom_channel_name(raw_name, idx);
+        let data: Vec<u8> = if let Some(img) = wired_customs[idx].as_ref() {
+            (0..pixels)
+                .map(|i| {
+                    let o = i * 4;
+                    intensity(&img.rgba[o..o + 4])
+                })
+                .collect()
+        } else if let Some(base) = rgb.as_ref()
+            && let Some(inherited) = base
+                .extra_channels
+                .iter()
+                .find(|ch| ch.name.trim().eq_ignore_ascii_case(&name))
+                .or_else(|| base.extra_channels.get(idx))
+        {
+            let mut buf = inherited.data.to_vec();
+            buf.resize(pixels, 0);
+            buf
+        } else {
+            vec![0u8; pixels]
+        };
+        extra_channels.push(ExtraChannel {
+            name,
+            data: std::sync::Arc::<[u8]>::from(data),
+        });
+    }
+
     Some(DecodedImage {
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels,
     })
 }
 
@@ -579,6 +687,7 @@ fn convolve_separable(
         width: src.width,
         height: src.height,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: src.extra_channels.clone(),
     })
 }
 
@@ -616,6 +725,7 @@ fn unsharp(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: src.extra_channels.clone(),
     })
 }
 
@@ -667,6 +777,7 @@ fn convolve_rgb(
         width: src.width,
         height: src.height,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: src.extra_channels.clone(),
     })
 }
 
@@ -704,6 +815,7 @@ fn sobel_luma(src: &DecodedImage, cancel: &AtomicBool) -> Option<DecodedImage> {
         width: src.width,
         height: src.height,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: src.extra_channels.clone(),
     })
 }
 
@@ -736,7 +848,24 @@ fn resize_image(
     let Some(buf) = RgbaImage::from_raw(src.width, src.height, src.rgba.to_vec()) else {
         return Some(clone_image(src));
     };
-    let out = imageops::resize(&buf, w, h, filter_type(filter));
+    let ft = filter_type(filter);
+    let out = imageops::resize(&buf, w, h, ft);
+    let mut extra_channels = Vec::with_capacity(src.extra_channels.len());
+    for ch in &src.extra_channels {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let plane = if let Some(gray) = GrayImage::from_raw(src.width, src.height, ch.data.to_vec())
+        {
+            imageops::resize(&gray, w, h, ft).into_raw()
+        } else {
+            vec![0u8; (w as usize) * (h as usize)]
+        };
+        extra_channels.push(ExtraChannel {
+            name: ch.name.clone(),
+            data: std::sync::Arc::<[u8]>::from(plane),
+        });
+    }
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -744,6 +873,7 @@ fn resize_image(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(out.into_raw()),
+        extra_channels,
     })
 }
 
@@ -877,6 +1007,7 @@ fn paint_masked(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: base.extra_channels.clone(),
     })
 }
 
@@ -934,6 +1065,7 @@ fn place_on_canvas(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: base.extra_channels.clone(),
     })
 }
 
@@ -1015,6 +1147,7 @@ fn blend_on_canvas(
         width: w,
         height: h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: base.extra_channels.clone(),
     })
 }
 
@@ -1103,6 +1236,7 @@ fn map_zip(
         width: a.width,
         height: a.height,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels: a.extra_channels.clone(),
     })
 }
 
@@ -1280,16 +1414,26 @@ fn rotate_clockwise(x: f32, y: f32, degrees: f32) -> (f32, f32) {
 fn blit_translation(src: &DecodedImage, tx: i32, ty: i32) -> DecodedImage {
     let (out_w, out_h) =
         transform_canvas_size(src.width, src.height, tx as f32, ty as f32, 0.0, 1.0);
-    let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let out_pixels = (out_w as usize) * (out_h as usize);
+    let mut dst = vec![0u8; out_pixels * 4];
     let src_x0 = (-tx).max(0) as u32;
     let src_y0 = (-ty).max(0) as u32;
     let dest_x = tx.max(0) as u32;
     let dest_y = ty.max(0) as u32;
     if src_x0 >= src.width || src_y0 >= src.height || dest_x >= out_w || dest_y >= out_h {
+        let extra_channels = src
+            .extra_channels
+            .iter()
+            .map(|ch| ExtraChannel {
+                name: ch.name.clone(),
+                data: std::sync::Arc::<[u8]>::from(vec![0u8; out_pixels]),
+            })
+            .collect();
         return DecodedImage {
             width: out_w,
             height: out_h,
             rgba: std::sync::Arc::<[u8]>::from(dst),
+            extra_channels,
         };
     }
     let copy_w = (src.width - src_x0).min(out_w - dest_x);
@@ -1300,10 +1444,30 @@ fn blit_translation(src: &DecodedImage, tx: i32, ty: i32) -> DecodedImage {
         let d = ((dest_y + row) as usize * out_w as usize + dest_x as usize) * 4;
         dst[d..d + row_bytes].copy_from_slice(&src.rgba[s..s + row_bytes]);
     }
+    let extra_channels = src
+        .extra_channels
+        .iter()
+        .map(|ch| {
+            let mut ch_dst = vec![0u8; out_pixels];
+            for row in 0..copy_h {
+                let s = (src_y0 + row) as usize * src.width as usize + src_x0 as usize;
+                let d = (dest_y + row) as usize * out_w as usize + dest_x as usize;
+                let cw = copy_w as usize;
+                if s + cw <= ch.data.len() {
+                    ch_dst[d..d + cw].copy_from_slice(&ch.data[s..s + cw]);
+                }
+            }
+            ExtraChannel {
+                name: ch.name.clone(),
+                data: std::sync::Arc::<[u8]>::from(ch_dst),
+            }
+        })
+        .collect();
     DecodedImage {
         width: out_w,
         height: out_h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels,
     }
 }
 
@@ -1316,7 +1480,13 @@ fn resample_transform(
     cancel: &AtomicBool,
 ) -> Option<DecodedImage> {
     let (out_w, out_h) = transform_canvas_size(src.width, src.height, x, y, rotation, scale);
-    let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let out_pixels = (out_w as usize) * (out_h as usize);
+    let mut dst = vec![0u8; out_pixels * 4];
+    let mut extra_dsts: Vec<Vec<u8>> = src
+        .extra_channels
+        .iter()
+        .map(|_| vec![0u8; out_pixels])
+        .collect();
     let cx = src.width as f32 * 0.5;
     let cy = src.height as f32 * 0.5;
     let inv_scale = 1.0 / scale;
@@ -1334,18 +1504,61 @@ fn resample_transform(
                 let dy = py as f32 + 0.5 - cy - y;
                 let ux = (dx * c + dy * s) * inv_scale;
                 let uy = (-dx * s + dy * c) * inv_scale;
-                let sample = sample_bilinear(src, ux + cx - 0.5, uy + cy - 0.5);
-                let o = (py as usize * out_w as usize + px as usize) * 4;
+                let sx = ux + cx - 0.5;
+                let sy = uy + cy - 0.5;
+                let sample = sample_bilinear(src, sx, sy);
+                let pix = py as usize * out_w as usize + px as usize;
+                let o = pix * 4;
                 dst[o..o + 4].copy_from_slice(&sample);
+                for (ch, ch_dst) in src.extra_channels.iter().zip(extra_dsts.iter_mut()) {
+                    ch_dst[pix] = sample_plane_bilinear(&ch.data, src.width, src.height, sx, sy);
+                }
             }
         }
         row = row_end;
     }
+    let extra_channels = src
+        .extra_channels
+        .iter()
+        .zip(extra_dsts)
+        .map(|(ch, buf)| ExtraChannel {
+            name: ch.name.clone(),
+            data: std::sync::Arc::<[u8]>::from(buf),
+        })
+        .collect();
     Some(DecodedImage {
         width: out_w,
         height: out_h,
         rgba: std::sync::Arc::<[u8]>::from(dst),
+        extra_channels,
     })
+}
+
+fn sample_plane_bilinear(plane: &[u8], width: u32, height: u32, x: f32, y: f32) -> u8 {
+    if !x.is_finite() || !y.is_finite() || width == 0 || height == 0 {
+        return 0;
+    }
+    if x <= -1.0 || y <= -1.0 || x >= width as f32 || y >= height as f32 {
+        return 0;
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let fetch = |px: i32, py: i32| -> f32 {
+        if px < 0 || py < 0 || px >= w || py >= h {
+            return 0.0;
+        }
+        plane
+            .get(py as usize * width as usize + px as usize)
+            .copied()
+            .unwrap_or(0) as f32
+    };
+    let top = fetch(x0, y0) * (1.0 - fx) + fetch(x0 + 1, y0) * fx;
+    let bot = fetch(x0, y0 + 1) * (1.0 - fx) + fetch(x0 + 1, y0 + 1) * fx;
+    (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8
 }
 
 fn sample_bilinear(src: &DecodedImage, x: f32, y: f32) -> [u8; 4] {
@@ -1434,11 +1647,11 @@ mod tests {
         for _ in 0..(w as usize) * (h as usize) {
             rgba.extend_from_slice(&px);
         }
-        std::sync::Arc::new(DecodedImage {
-            width: w,
-            height: h,
-            rgba: std::sync::Arc::<[u8]>::from(rgba),
-        })
+        std::sync::Arc::new(DecodedImage::new_rgba(
+            w,
+            h,
+            std::sync::Arc::<[u8]>::from(rgba),
+        ))
     }
 
     fn run(params: NodeParams, images: HashMap<SocketKey, ArcImage>) -> DecodedImage {
@@ -1508,6 +1721,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let params = NodeParams::Channels {
             mode: ChannelMode::Separate,
+            custom_channels: Vec::new(),
         };
         let req = PixelRequest {
             images: &src,
@@ -1533,10 +1747,52 @@ mod tests {
         let merged = run(
             NodeParams::Channels {
                 mode: ChannelMode::Combine,
+                custom_channels: Vec::new(),
             },
             combine,
         );
         assert_eq!(&merged.rgba[..4], &[10, 20, 30, 40]);
+
+        // Game-dev channel packing: RGB + custom "Alpha 1" + "Roughness", then Separate back out.
+        let mut pack_in = HashMap::new();
+        pack_in.insert(SocketKey::RGB, solid_img(2, 2, [100, 150, 200, 255]));
+        pack_in.insert(SocketKey::CUSTOM_0, solid_img(2, 2, [77, 77, 77, 255]));
+        pack_in.insert(SocketKey::CUSTOM_1, solid_img(2, 2, [180, 180, 180, 255]));
+        let packed = run(
+            NodeParams::Channels {
+                mode: ChannelMode::Combine,
+                custom_channels: vec!["Alpha 1".into(), "Roughness".into()],
+            },
+            pack_in,
+        );
+        assert_eq!(&packed.rgba[..4], &[100, 150, 200, 255]);
+        assert_eq!(packed.extra_channels.len(), 2);
+        assert_eq!(packed.extra_channels[0].name, "Alpha 1");
+        assert_eq!(&packed.extra_channels[0].data[..], &[77, 77, 77, 77]);
+        assert_eq!(packed.extra_channels[1].name, "Roughness");
+        assert_eq!(&packed.extra_channels[1].data[..], &[180, 180, 180, 180]);
+
+        let mut sep_in = HashMap::new();
+        sep_in.insert(SocketKey::IMAGE, std::sync::Arc::new(packed));
+        let sep_params = NodeParams::Channels {
+            mode: ChannelMode::Separate,
+            custom_channels: vec!["Roughness".into(), "Alpha 1".into()],
+        };
+        let sep_req = PixelRequest {
+            images: &sep_in,
+            params: &sep_params,
+            resize_to: None,
+            rgb_size: (8, 8),
+            blank_size: (1, 1),
+            pixel_scale: 1.0,
+            cancel: &cancel,
+        };
+        let sep_outs = apply(&sep_req).unwrap().unwrap();
+        assert_eq!(sep_outs.len(), 6);
+        assert_eq!(sep_outs[4].0, SocketKey::CUSTOM_0);
+        assert_eq!(&sep_outs[4].1.rgba[..4], &[180, 180, 180, 255]);
+        assert_eq!(sep_outs[5].0, SocketKey::CUSTOM_1);
+        assert_eq!(&sep_outs[5].1.rgba[..4], &[77, 77, 77, 255]);
     }
 
     #[test]
@@ -1614,11 +1870,11 @@ mod tests {
         for px in pixels {
             rgba.extend_from_slice(px);
         }
-        std::sync::Arc::new(DecodedImage {
-            width: pixels.len() as u32,
-            height: 1,
-            rgba: std::sync::Arc::<[u8]>::from(rgba),
-        })
+        std::sync::Arc::new(DecodedImage::new_rgba(
+            pixels.len() as u32,
+            1,
+            std::sync::Arc::<[u8]>::from(rgba),
+        ))
     }
 
     #[test]
@@ -1684,11 +1940,11 @@ mod tests {
         wide.extend_from_slice(&[200, 0, 0, 255]);
         multiply.insert(
             SocketKey::IMAGE_A,
-            std::sync::Arc::new(DecodedImage {
-                width: 2,
-                height: 1,
-                rgba: std::sync::Arc::<[u8]>::from(wide),
-            }),
+            std::sync::Arc::new(DecodedImage::new_rgba(
+                2,
+                1,
+                std::sync::Arc::<[u8]>::from(wide),
+            )),
         );
         multiply.insert(SocketKey::IMAGE_B, solid_img(1, 1, [0, 0, 255, 255]));
         let product = run(
@@ -1741,11 +1997,11 @@ mod tests {
         rgba.extend_from_slice(&[20, 0, 0, 255]);
         clipped.insert(
             SocketKey::IMAGE,
-            std::sync::Arc::new(DecodedImage {
-                width: 2,
-                height: 1,
-                rgba: std::sync::Arc::<[u8]>::from(rgba),
-            }),
+            std::sync::Arc::new(DecodedImage::new_rgba(
+                2,
+                1,
+                std::sync::Arc::<[u8]>::from(rgba),
+            )),
         );
         let shifted = run(
             NodeParams::Transform {
@@ -1800,5 +2056,44 @@ mod tests {
         );
         assert!(bigger.width > 2 && bigger.height > 2);
         assert_eq!(pixel(&bigger, 1, 1), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn resize_and_transform_preserve_extra_channels() {
+        let src = std::sync::Arc::new(DecodedImage {
+            width: 2,
+            height: 2,
+            rgba: std::sync::Arc::from([
+                10, 20, 30, 255, 10, 20, 30, 255, //
+                10, 20, 30, 255, 10, 20, 30, 255,
+            ]),
+            extra_channels: vec![ExtraChannel {
+                name: "Alpha 1".to_string(),
+                data: std::sync::Arc::from([99, 99, 99, 99]),
+            }],
+        });
+
+        let cancel = AtomicBool::new(false);
+        let mut resize_in = HashMap::new();
+        resize_in.insert(SocketKey::IMAGE, std::sync::Arc::clone(&src));
+        let resized = resize_image(&src, 4, 4, ResizeFilter::Nearest, &cancel).unwrap();
+        assert_eq!(resized.extra_channels.len(), 1);
+        assert_eq!(resized.extra_channels[0].name, "Alpha 1");
+        assert_eq!(resized.extra_channels[0].data.len(), 16);
+        assert_eq!(resized.extra_channels[0].data[15], 99);
+
+        let moved = blit_translation(&src, 1, 1);
+        assert_eq!((moved.width, moved.height), (3, 3));
+        assert_eq!(moved.extra_channels[0].data.len(), 9);
+        assert_eq!(moved.extra_channels[0].data[0], 0);
+        assert_eq!(moved.extra_channels[0].data[4], 99);
+
+        let resampled = resample_transform(&src, 0.0, 0.0, 0.0, 2.0, &cancel).unwrap();
+        assert_eq!(resampled.extra_channels.len(), 1);
+        assert_eq!(
+            resampled.extra_channels[0].data.len(),
+            (resampled.width as usize) * (resampled.height as usize)
+        );
+        assert!(resampled.extra_channels[0].data.iter().any(|&v| v == 99));
     }
 }

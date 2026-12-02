@@ -416,6 +416,7 @@ impl Editor {
         self.scheduled.color_picker = None;
         let _ = self.session.exec(DeleteObjects);
         self.sync_copy_files_after_document_mutation();
+        self.reconcile_pip_windows(cx);
         cx.notify();
     }
 
@@ -440,6 +441,10 @@ impl Editor {
         }
         if self.frame_sync.cancel_pending_append() {
             cx.notify();
+            return;
+        }
+        if self.text_translate.modal_open {
+            self.close_text_translate_modal(cx);
             return;
         }
         if self.place_search.is_open() {

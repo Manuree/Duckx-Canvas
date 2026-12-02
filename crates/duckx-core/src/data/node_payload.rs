@@ -50,6 +50,42 @@ impl NodeCategory {
     }
 }
 
+/// Maximum number of custom channels supported on a [`NodeKind::Channels`] node.
+pub const MAX_CUSTOM_CHANNELS: usize = 8;
+
+/// Maximum UTF-8 character count for a custom channel name.
+pub const MAX_CUSTOM_CHANNEL_NAME_LEN: usize = 64;
+
+/// Default display name for custom channel slot `index` (`"Alpha 1"`, `"Alpha 2"`, ...).
+pub fn default_custom_channel_name(index: usize) -> String {
+    format!("Alpha {}", index + 1)
+}
+
+/// Picks the smallest `"Alpha N"` (`N >= 1`) not already present (case-insensitively) in `existing`.
+pub fn next_custom_channel_name(existing: &[String]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("Alpha {n}");
+        let taken = existing
+            .iter()
+            .any(|name| name.trim().eq_ignore_ascii_case(&candidate));
+        if !taken {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Resolves a stored custom channel name to a non-empty label, falling back to [`default_custom_channel_name`].
+pub fn resolved_custom_channel_name(name: &str, index: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        default_custom_channel_name(index)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Mode for [`NodeKind::Channels`] (split RGBA or combine channels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ChannelMode {
@@ -637,7 +673,9 @@ impl NodeKind {
             Self::RgbColor => "Constant R/G/B color image generator.",
             Self::Invert => "Invert RGB channels by 0–100%.",
             Self::Levels => "Adjust black/white input, gamma, and output tonal range.",
-            Self::Channels => "Split RGBA into R/G/B/A or combine channels back to RGBA.",
+            Self::Channels => {
+                "Split RGBA + custom channels or pack RGB, R/G/B/A, and custom channels (TIFF/EXR)."
+            }
             Self::Hsl => "Adjust Hue, Saturation, and Lightness.",
             Self::Threshold => "Convert image to binary black/white by luminance cutoff.",
             Self::Filters => "Apply blur, sharpen, emboss, or edge kernels.",
@@ -1118,6 +1156,7 @@ pub enum NodeParams {
     },
     Channels {
         mode: ChannelMode,
+        custom_channels: Vec<String>,
     },
     Hsl {
         hue: f32,
@@ -1209,6 +1248,7 @@ impl NodeParams {
             },
             NodeKind::Channels => Self::Channels {
                 mode: ChannelMode::Separate,
+                custom_channels: Vec::new(),
             },
             NodeKind::Hsl => Self::Hsl {
                 hue: 0.0,
@@ -1447,9 +1487,21 @@ impl NodeParams {
                 *rotation = clamp_finite(*rotation, -3_600.0, 3_600.0, 0.0);
                 *scale = clamp_finite(*scale, 0.01, 64.0, 1.0);
             }
+            Self::Channels {
+                custom_channels, ..
+            } => {
+                custom_channels.truncate(MAX_CUSTOM_CHANNELS);
+                for name in custom_channels.iter_mut() {
+                    let cleaned: String = name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(MAX_CUSTOM_CHANNEL_NAME_LEN)
+                        .collect();
+                    *name = cleaned;
+                }
+            }
             Self::Output
             | Self::ImageInput { .. }
-            | Self::Channels { .. }
             | Self::Sum
             | Self::Logic { .. }
             | Self::NodeGroup => {}
@@ -1509,7 +1561,13 @@ impl NodeParams {
                 g.to_bits().hash(state);
                 b.to_bits().hash(state);
             }
-            Self::Channels { mode } => mode.hash(state),
+            Self::Channels {
+                mode,
+                custom_channels,
+            } => {
+                mode.hash(state);
+                custom_channels.hash(state);
+            }
             Self::Hsl {
                 hue,
                 saturation,
@@ -1641,10 +1699,15 @@ impl NodePayload {
         match params.kind() {
             NodeKind::Value | NodeKind::Output | NodeKind::Sum => 76.0,
             NodeKind::Invert
-            | NodeKind::Channels
             | NodeKind::Threshold
             | NodeKind::Mix
             | NodeKind::NodeGroup => 104.0,
+            NodeKind::Channels => match params {
+                NodeParams::Channels {
+                    custom_channels, ..
+                } => 136.0 + (custom_channels.len().min(MAX_CUSTOM_CHANNELS) as f32) * 32.0,
+                _ => 136.0,
+            },
             NodeKind::Transform => 184.0,
             NodeKind::ImageInput | NodeKind::Filters | NodeKind::BlendingEffect => 124.0,
             NodeKind::Blank => match params {
@@ -2039,5 +2102,42 @@ mod tests {
 
         pixels.sanitize();
         assert_eq!(pixels.blank_pixel_size(), Some((100, 40)));
+    }
+
+    #[test]
+    fn channels_custom_names_helpers_and_sanitize() {
+        assert_eq!(default_custom_channel_name(0), "Alpha 1");
+        assert_eq!(default_custom_channel_name(2), "Alpha 3");
+        assert_eq!(next_custom_channel_name(&[]), "Alpha 1");
+        assert_eq!(
+            next_custom_channel_name(&["alpha 1".to_string(), "Roughness".to_string()]),
+            "Alpha 2"
+        );
+        assert_eq!(resolved_custom_channel_name("  ", 1), "Alpha 2");
+        assert_eq!(resolved_custom_channel_name(" Roughness ", 1), "Roughness");
+
+        let mut params = NodeParams::Channels {
+            mode: ChannelMode::Combine,
+            custom_channels: (0..12)
+                .map(|i| {
+                    if i == 0 {
+                        "\n\t".to_string()
+                    } else {
+                        format!("Ch{i}\x07")
+                    }
+                })
+                .collect(),
+        };
+        params.sanitize();
+        let NodeParams::Channels {
+            custom_channels, ..
+        } = &params
+        else {
+            panic!("channels");
+        };
+        assert_eq!(custom_channels.len(), MAX_CUSTOM_CHANNELS);
+        // Empty names are preserved during sanitize so users can clear & retype.
+        assert_eq!(custom_channels[0], "");
+        assert_eq!(custom_channels[1], "Ch1");
     }
 }

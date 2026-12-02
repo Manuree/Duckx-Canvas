@@ -3078,6 +3078,7 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
                 rotation_degrees: 0.0,
                 resizable: true,
                 rotatable: true,
+                show_outline: true,
                 line_endpoints: None,
             });
         }

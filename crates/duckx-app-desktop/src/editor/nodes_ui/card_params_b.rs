@@ -69,13 +69,18 @@ impl Editor {
                             }),
                     );
             }
-            NodeParams::Channels { mode } => {
+            NodeParams::Channels {
+                mode,
+                custom_channels,
+            } => {
                 let mode = *mode;
+                let custom = custom_channels.clone();
                 let idx = ChannelMode::ALL
                     .iter()
                     .position(|m| *m == mode)
                     .unwrap_or(0);
                 let v = view.clone();
+                let custom_for_mode = custom.clone();
                 card = card.child(
                     NodeField::segmented(
                         "mode",
@@ -89,16 +94,92 @@ impl Editor {
                     .show_label(false)
                     .on_select(move |next_idx, _, cx| {
                         if let Some(&next_mode) = ChannelMode::ALL.get(next_idx) {
+                            let next_custom = custom_for_mode.clone();
                             v.update(cx, |this, cx| {
                                 this.set_node_params(
                                     obj_id,
-                                    NodeParams::Channels { mode: next_mode },
+                                    NodeParams::Channels {
+                                        mode: next_mode,
+                                        custom_channels: next_custom,
+                                    },
                                     false,
                                     cx,
                                 );
                             });
                         }
                     }),
+                );
+
+                for (ch_idx, ch_name) in custom.iter().enumerate() {
+                    let vn = view.clone();
+                    let vd = view.clone();
+                    let custom_for_rename = custom.clone();
+                    card = card.child(
+                        NodeField::row(format!("ch-row-{ch_idx}"))
+                            .child(
+                                NodeField::string(format!("ch-name-{ch_idx}"), ch_name.clone())
+                                    .show_label(false)
+                                    .placeholder(default_custom_channel_name(ch_idx))
+                                    .max_len(MAX_CUSTOM_CHANNEL_NAME_LEN)
+                                    .on_change(move |next_name, _, cx| {
+                                        let mut next_custom = custom_for_rename.clone();
+                                        if let Some(slot) = next_custom.get_mut(ch_idx) {
+                                            *slot = next_name;
+                                        }
+                                        vn.update(cx, |this, cx| {
+                                            this.set_node_params(
+                                                obj_id,
+                                                NodeParams::Channels {
+                                                    mode,
+                                                    custom_channels: next_custom,
+                                                },
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .fixed_child(
+                                NodeField::button(format!("ch-del-{ch_idx}"), "Remove")
+                                    .icon("x")
+                                    .icon_only(true)
+                                    .fill_width(false)
+                                    .tooltip("Remove custom channel")
+                                    .on_click(move |_, cx| {
+                                        vd.update(cx, |this, cx| {
+                                            this.remove_node_custom_channel(obj_id, ch_idx, cx);
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+
+                let va = view.clone();
+                let custom_for_add = custom.clone();
+                let at_limit = custom.len() >= MAX_CUSTOM_CHANNELS;
+                card = card.child(
+                    NodeField::button("ch-add", "Add Channel")
+                        .icon("plus")
+                        .disabled(at_limit)
+                        .tooltip("Add custom channel (saved in TIFF / EXR)")
+                        .on_click(move |_, cx| {
+                            let mut next_custom = custom_for_add.clone();
+                            if next_custom.len() >= MAX_CUSTOM_CHANNELS {
+                                return;
+                            }
+                            next_custom.push(next_custom_channel_name(&next_custom));
+                            va.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::Channels {
+                                        mode,
+                                        custom_channels: next_custom,
+                                    },
+                                    false,
+                                    cx,
+                                );
+                            });
+                        }),
                 );
             }
             NodeParams::Hsl {

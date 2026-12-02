@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod clipboard;
 mod comic;
 mod copy_files;
@@ -14,6 +15,8 @@ mod emoji_library;
 mod file_ops;
 mod images;
 mod picker;
+mod pip_native;
+mod pip_window;
 mod platform_host;
 mod project;
 mod recent_docs;
