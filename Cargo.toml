@@ -31,7 +31,7 @@ anyhow = "1.0"
 log = "0.4"
 env_logger = "0.11"
 image = { version = "0.25", default-features = false }
-kurbo = "0.11"
+kurbo = "0.13"
 smallvec = "1"
 
 gpui-duckx = { path = "crates/gpui-duckx" }
