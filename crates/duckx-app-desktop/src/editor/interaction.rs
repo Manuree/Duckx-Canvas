@@ -872,6 +872,7 @@ impl Editor {
             Some(Drag::BoxDraft(draft)) => {
                 draft.current_screen = screen;
                 draft.constrain = keys.shift;
+                draft.from_center = keys.alt;
             }
             Some(Drag::Point(_)) => {}
             Some(Drag::PointMarquee { current, .. }) => *current = screen,
@@ -1116,6 +1117,7 @@ impl Editor {
             Some(Drag::BoxDraft(mut draft)) => {
                 draft.current_screen = screen;
                 draft.constrain = keys.shift;
+                draft.from_center = keys.alt;
                 self.snap.bypass = keys.alt;
                 self.commit_box_draft(draft, keys.control, window, cx);
                 self.end_snap();

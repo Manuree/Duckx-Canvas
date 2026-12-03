@@ -144,6 +144,7 @@ pub(super) fn placed_box(
     screen_distance: f32,
     default_w: f32,
     default_h: f32,
+    from_center: bool,
 ) -> (Vec2, f32, f32) {
     if screen_distance < CLICK_PX {
         return (
@@ -152,11 +153,28 @@ pub(super) fn placed_box(
             default_h,
         );
     }
+    if from_center {
+        let width = (2.0 * (current.x - origin.x).abs()).max(MIN_BOX_EXTENT);
+        let height = (2.0 * (current.y - origin.y).abs()).max(MIN_BOX_EXTENT);
+        return (
+            Vec2::new(origin.x - width * 0.5, origin.y - height * 0.5),
+            width,
+            height,
+        );
+    }
     (
         Vec2::new(origin.x.min(current.x), origin.y.min(current.y)),
         (origin.x - current.x).abs().max(MIN_BOX_EXTENT),
         (origin.y - current.y).abs().max(MIN_BOX_EXTENT),
     )
+}
+
+pub(super) fn shape_draft_from_center(kind: DraftKind, from_center: bool) -> bool {
+    from_center
+        && matches!(
+            kind,
+            DraftKind::Rectangle | DraftKind::Ellipse | DraftKind::Polygon
+        )
 }
 
 pub(super) fn has_placement_preview(tool: ToolKind) -> bool {

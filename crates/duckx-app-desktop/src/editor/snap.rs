@@ -323,6 +323,7 @@ impl Editor {
             origin_screen: draft.origin_screen,
             current_screen: draft.current_screen,
             constrain: draft.constrain,
+            from_center: draft.from_center,
         };
         let (_, _, _, guides) = self.box_draft_world_corners(&draft);
         self.snap.last_guides = guides;

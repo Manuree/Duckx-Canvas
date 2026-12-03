@@ -368,6 +368,7 @@ impl Editor {
             origin_screen: screen,
             current_screen: screen,
             constrain,
+            from_center: false,
         }));
         self.begin_snap(&[]);
         self.ensure_drag_poll(window, cx);
@@ -566,17 +567,19 @@ impl Editor {
             DraftKind::CopyFiles => (CopyFiles::DEFAULT_WIDTH, CopyFiles::DEFAULT_HEIGHT),
             DraftKind::Frame => (CanvasFrame::DEFAULT_WIDTH, CanvasFrame::DEFAULT_HEIGHT),
         };
-        placed_box(origin, current, distance, default_w, default_h)
+        let from_center = shape_draft_from_center(draft.kind, draft.from_center);
+        placed_box(origin, current, distance, default_w, default_h, from_center)
     }
 
     pub(super) fn push_previews(&self, shapes: &mut Vec<CanvasShape>, fill: Color) {
         let viewport = self.session.context().viewport();
         if let Some(Drag::BoxDraft(draft)) = &self.drag {
             let (origin, current, distance, _) = self.box_draft_world_corners(draft);
+            let from_center = shape_draft_from_center(draft.kind, draft.from_center);
             let (translation, width, height) = if distance < CLICK_PX {
                 (origin, 1.0, 1.0)
             } else {
-                placed_box(origin, current, distance, 1.0, 1.0)
+                placed_box(origin, current, distance, 1.0, 1.0, from_center)
             };
             let path = draft_path(
                 draft.kind,
