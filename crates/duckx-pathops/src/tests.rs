@@ -1,9 +1,12 @@
 use duckx_geom::hit::fill_contains;
-use duckx_geom::{FillRule, PathAnchor, PathData, Point, Rect, Shape, SubPath};
+use duckx_geom::{
+    FillRule, PathAnchor, PathData, Point, Rect, Shape, StrokeCap, StrokeJoin, SubPath,
+};
 
 use crate::sweep::MAX_SWEEP_SEGMENTS;
 use crate::{
-    BooleanEngine, BooleanOp, LinesweeperEngine, PathfinderOp, PolygonEngine, boolean, pathfinder,
+    BooleanEngine, BooleanOp, LinesweeperEngine, PathfinderOp, PolygonEngine, boolean,
+    outline_stroke, pathfinder,
 };
 
 fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> PathData {
@@ -131,4 +134,98 @@ fn oversized_input_falls_back_to_the_polygon_engine() {
 fn empty_input_is_rejected_without_a_fallback_path() {
     let err = boolean(BooleanOp::Union, &[], 0.1).unwrap_err();
     assert!(matches!(err, crate::PathOpError::EmptyInput));
+}
+
+fn contains(path: &PathData, x: f64, y: f64) -> bool {
+    fill_contains(&path.to_bezpath(), path.fill_rule, Point::new(x, y))
+}
+
+#[test]
+fn trim_drops_a_fully_covered_back_path() {
+    let back = rect_path(40.0, 40.0, 60.0, 60.0);
+    let front = rect_path(0.0, 0.0, 100.0, 100.0);
+    let divided = pathfinder(PathfinderOp::Divide, &[back.clone(), front.clone()], 1e-3).unwrap();
+    let trimmed = pathfinder(PathfinderOp::Trim, &[back.clone(), front.clone()], 1e-3).unwrap();
+    let merged = pathfinder(PathfinderOp::Merge, &[back, front], 1e-3).unwrap();
+    assert!(divided.len() > trimmed.len());
+    assert_eq!(trimmed.len(), 1);
+    assert_eq!(merged.len(), trimmed.len());
+    approx(abs_area(&trimmed[0]), 10_000.0);
+    approx(abs_area(&merged[0]), abs_area(&trimmed[0]));
+    assert!(contains(&trimmed[0], 50.0, 50.0));
+    assert!(contains(&trimmed[0], 10.0, 10.0));
+}
+
+#[test]
+fn trim_keeps_the_uncovered_back_and_the_whole_front() {
+    let back = rect_path(0.0, 0.0, 100.0, 100.0);
+    let front = rect_path(40.0, 40.0, 140.0, 140.0);
+    let divided = pathfinder(PathfinderOp::Divide, &[back.clone(), front.clone()], 1e-3).unwrap();
+    let trimmed = pathfinder(PathfinderOp::Trim, &[back.clone(), front.clone()], 1e-3).unwrap();
+    assert!(divided.len() > trimmed.len());
+    assert_eq!(trimmed.len(), 2);
+    let back_piece = trimmed
+        .iter()
+        .find(|path| contains(path, 10.0, 10.0))
+        .expect("uncovered back");
+    assert!(!contains(back_piece, 50.0, 50.0));
+    let front_piece = trimmed
+        .iter()
+        .find(|path| contains(path, 120.0, 120.0))
+        .expect("front");
+    assert!(contains(front_piece, 50.0, 50.0));
+    let union = boolean(BooleanOp::Union, &[back, front], 1e-3).unwrap();
+    let covered: f64 = trimmed.iter().map(abs_area).sum();
+    approx(covered, abs_area(&union));
+}
+
+#[test]
+fn crop_keeps_only_the_back_inside_the_front() {
+    let back = rect_path(0.0, 0.0, 100.0, 100.0);
+    let front = rect_path(40.0, 0.0, 140.0, 100.0);
+    for parts in [
+        pathfinder(PathfinderOp::Crop, &[back.clone(), front.clone()], 1e-3).unwrap(),
+        PolygonEngine
+            .pathfinder(PathfinderOp::Crop, &[back, front], 0.1)
+            .unwrap(),
+    ] {
+        assert_eq!(parts.len(), 1);
+        approx(abs_area(&parts[0]), 6_000.0);
+        assert!(contains(&parts[0], 50.0, 50.0));
+        assert!(!contains(&parts[0], 10.0, 50.0));
+        assert!(!contains(&parts[0], 120.0, 50.0));
+    }
+}
+
+#[test]
+fn outline_stroke_of_a_line_and_a_rect_has_positive_area() {
+    let line = PathData::single(
+        SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(0.0, 0.0)),
+                PathAnchor::corner(Point::new(100.0, 0.0)),
+            ],
+            false,
+        ),
+        FillRule::EvenOdd,
+    );
+    let stroked = outline_stroke(&line, 10.0, StrokeCap::Butt, StrokeJoin::Miter, 0.25).unwrap();
+    assert!(abs_area(&stroked) > 100.0);
+    approx(abs_area(&stroked), 1_000.0);
+
+    let rect = rect_path(0.0, 0.0, 100.0, 100.0);
+    let band = outline_stroke(&rect, 10.0, StrokeCap::Butt, StrokeJoin::Miter, 0.25).unwrap();
+    assert!(abs_area(&band) > 100.0);
+
+    let zero = outline_stroke(&line, 0.0, StrokeCap::Butt, StrokeJoin::Bevel, 0.25).unwrap_err();
+    assert!(matches!(zero, crate::PathOpError::EngineFailed(_)));
+    let empty = outline_stroke(
+        &PathData::default(),
+        4.0,
+        StrokeCap::Round,
+        StrokeJoin::Round,
+        0.25,
+    )
+    .unwrap_err();
+    assert!(matches!(empty, crate::PathOpError::EmptyInput));
 }

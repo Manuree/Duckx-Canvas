@@ -38,7 +38,15 @@ impl BooleanEngine for PolygonEngine {
     ) -> Result<Vec<PathData>, PathOpError> {
         let Some(boolean_op) = op.as_boolean() else {
             let (shapes, fill, eps) = flatten_inputs(inputs, tol)?;
-            return Ok(divide_shapes(shapes, fill, eps));
+            return Ok(match op {
+                PathfinderOp::Divide => divide_shapes(shapes, fill, eps),
+                PathfinderOp::Trim | PathfinderOp::Merge => trim_shapes(shapes, fill, eps),
+                PathfinderOp::Crop => crop_shapes(shapes, fill, eps),
+                PathfinderOp::Unite
+                | PathfinderOp::Subtract
+                | PathfinderOp::Intersect
+                | PathfinderOp::Exclude => Vec::new(),
+            });
         };
         self.boolean(boolean_op, inputs, tol).map(|path| {
             if path.subpaths.is_empty() {
@@ -134,36 +142,79 @@ fn fold_boolean(op: BooleanOp, shapes: Vec<Shapes>, fill: OverlayFill) -> Shapes
 }
 
 fn divide_shapes(shapes: Vec<Shapes>, fill: OverlayFill, eps: f64) -> Vec<PathData> {
-    let mut regions: Vec<Shapes> = Vec::new();
-    for shape in shapes {
+    arrange(shapes, fill)
+        .into_iter()
+        .map(|(shape, _)| shapes_to_path(&shape, eps))
+        .filter(|path| !path.subpaths.is_empty())
+        .collect()
+}
+
+fn trim_shapes(shapes: Vec<Shapes>, fill: OverlayFill, eps: f64) -> Vec<PathData> {
+    paths_by_owner(arrange(shapes, fill), fill, eps)
+}
+
+fn crop_shapes(mut shapes: Vec<Shapes>, fill: OverlayFill, eps: f64) -> Vec<PathData> {
+    let Some(front) = shapes.pop() else {
+        return Vec::new();
+    };
+    if !has_area(&front) {
+        return Vec::new();
+    }
+    let clipped = arrange(shapes, fill)
+        .into_iter()
+        .filter_map(|(shape, owner)| {
+            let hit = overlay(BooleanOp::Intersect, fill, &shape, &front);
+            has_area(&hit).then_some((hit, owner))
+        })
+        .collect();
+    paths_by_owner(clipped, fill, eps)
+}
+
+/// Non-overlapping regions tagged with the top-most input index that covers them.
+fn arrange(shapes: Vec<Shapes>, fill: OverlayFill) -> Vec<(Shapes, usize)> {
+    let mut regions: Vec<(Shapes, usize)> = Vec::new();
+    for (index, shape) in shapes.into_iter().enumerate() {
         if !has_area(&shape) {
             continue;
         }
         if regions.is_empty() {
-            regions.push(shape);
+            regions.push((shape, index));
             continue;
         }
         let mut next_regions = Vec::new();
         let mut remainder = shape;
-        for region in &regions {
+        for (region, owner) in &regions {
             let shared = overlay(BooleanOp::Intersect, fill, region, &remainder);
             let kept = overlay(BooleanOp::Subtract, fill, region, &remainder);
             if has_area(&shared) {
-                next_regions.push(shared);
+                next_regions.push((shared, index));
             }
             if has_area(&kept) {
-                next_regions.push(kept);
+                next_regions.push((kept, *owner));
             }
             remainder = overlay(BooleanOp::Subtract, fill, &remainder, region);
         }
         if has_area(&remainder) {
-            next_regions.push(remainder);
+            next_regions.push((remainder, index));
         }
         regions = next_regions;
     }
     regions
-        .iter()
-        .map(|shape| shapes_to_path(shape, eps))
+}
+
+fn paths_by_owner(regions: Vec<(Shapes, usize)>, fill: OverlayFill, eps: f64) -> Vec<PathData> {
+    let mut grouped: Vec<(usize, Shapes)> = Vec::new();
+    for (shape, owner) in regions {
+        if let Some((_, acc)) = grouped.iter_mut().find(|(id, _)| *id == owner) {
+            *acc = overlay(BooleanOp::Union, fill, acc, &shape);
+        } else {
+            grouped.push((owner, shape));
+        }
+    }
+    grouped.sort_by_key(|(owner, _)| *owner);
+    grouped
+        .into_iter()
+        .map(|(_, shape)| shapes_to_path(&shape, eps))
         .filter(|path| !path.subpaths.is_empty())
         .collect()
 }

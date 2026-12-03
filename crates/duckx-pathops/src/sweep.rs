@@ -36,7 +36,19 @@ impl BooleanEngine for LinesweeperEngine {
         tol: f64,
     ) -> Result<Vec<PathData>, PathOpError> {
         let Some(boolean_op) = op.as_boolean() else {
-            return with_topology(inputs, tol, |top, rules, eps| Ok(divide(top, rules, eps)));
+            return with_topology(inputs, tol, |top, rules, eps| {
+                Ok(match op {
+                    PathfinderOp::Divide => divide(top, rules, eps),
+                    PathfinderOp::Trim | PathfinderOp::Merge => {
+                        faces_by_owner(top, rules, eps, false)
+                    }
+                    PathfinderOp::Crop => faces_by_owner(top, rules, eps, true),
+                    PathfinderOp::Unite
+                    | PathfinderOp::Subtract
+                    | PathfinderOp::Intersect
+                    | PathfinderOp::Exclude => Vec::new(),
+                })
+            });
         };
         self.boolean(boolean_op, inputs, tol).map(single_or_empty)
     }
@@ -129,6 +141,47 @@ fn divide(top: &Topology<MultiWind>, rules: &[FillRule], eps: f64) -> Vec<PathDa
         push_groups(&contours, eps, &mut fragments);
     }
     fragments
+}
+
+/// One compound path per top-most input. `crop` keeps only faces inside the
+/// front-most path and assigns each face to the top-most lower input.
+fn faces_by_owner(
+    top: &Topology<MultiWind>,
+    rules: &[FillRule],
+    eps: f64,
+    crop: bool,
+) -> Vec<PathData> {
+    let owners = if crop {
+        rules.len().saturating_sub(1)
+    } else {
+        rules.len()
+    };
+    let mut out = Vec::new();
+    for owner in 0..owners {
+        let contours = top.contours(|wind| {
+            let inside = membership(wind, rules);
+            if crop {
+                inside.last().copied().unwrap_or(false)
+                    && topmost_before_last(&inside) == Some(owner)
+            } else {
+                topmost(&inside) == Some(owner)
+            }
+        });
+        let path = contours_to_path(&contours, eps);
+        if !path.subpaths.is_empty() {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn topmost(inside: &[bool]) -> Option<usize> {
+    inside.iter().rposition(|hit| *hit)
+}
+
+fn topmost_before_last(inside: &[bool]) -> Option<usize> {
+    let end = inside.len().saturating_sub(1);
+    inside[..end].iter().rposition(|hit| *hit)
 }
 
 fn remember(winds: &mut Vec<MultiWind>, wind: &MultiWind) {
