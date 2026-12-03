@@ -23,12 +23,19 @@ pub mod math;
 pub mod ops;
 pub mod session;
 pub mod snap_source;
+pub mod snap_targets;
 pub mod style;
 
+pub use duckx_geom::snap::{Axis, SnapKind};
 pub use duckx_geom::{
-    AnchorKind, AnchorRef, FillRule, PathAnchor, PathData, StrokeCap, StrokeJoin, SubPath,
+    AnchorKind, AnchorRef, FillRule, PathAnchor, PathData, Point as SnapPoint, Rect as SnapRect,
+    StrokeCap, StrokeJoin, SubPath,
 };
 pub use snap_source::{ObjectSnapGeometry, extract_object_snap_geometry};
+pub use snap_targets::{
+    SNAP_TARGET_BUDGET, SnapAnchor, SnapConfig, SnapGuideOverlay, SnapLine, SnapQuery, SnapResult,
+    SnapTargets,
+};
 
 pub use bento::{
     ALL_BENTO_PATTERNS, BentoItem, BentoPattern, BentoPlacement, DEFAULT_BENTO_GAP,

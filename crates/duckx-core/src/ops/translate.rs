@@ -130,6 +130,10 @@ struct DuplicateDrag {
 pub struct TranslateModal {
     last_world: Vec2,
     accumulated: Vec2,
+    /// Last gesture delta written before a snap correction.
+    placed: Vec2,
+    /// World-space correction from [`Session::modal_set_snap_offset`].
+    snap_offset: Vec2,
     baselines: Vec<(ObjectId, Transform2D)>,
     duplicated: Option<DuplicateDrag>,
 }
@@ -149,6 +153,15 @@ impl TranslateModal {
             snap_to_45_degree_ray(self.accumulated)
         } else {
             self.accumulated
+        }
+    }
+
+    fn place(&self, document: &mut Document, delta: Vec2) {
+        for (id, baseline) in &self.baselines {
+            let mut next = *baseline;
+            next.translation.x += delta.x;
+            next.translation.y += delta.y;
+            document.set_transform(*id, next);
         }
     }
 
@@ -902,6 +915,8 @@ impl Session {
         self.modal = Some(ActiveModalOp::Translate(TranslateModal {
             last_world: origin_world,
             accumulated: Vec2::ZERO,
+            placed: Vec2::ZERO,
+            snap_offset: Vec2::ZERO,
             baselines,
             duplicated: None,
         }));
@@ -1118,6 +1133,34 @@ impl Session {
         self.modal_update_keys(screen, HandleKeys::default())
     }
 
+    /// Adds a world-space correction on top of the current translate delta.
+    ///
+    /// The next [`Self::modal_update_keys`] sample replaces the gesture delta
+    /// and drops this correction until the caller sets it again.
+    pub fn modal_set_snap_offset(&mut self, offset: Vec2) -> OpResult<()> {
+        let Session {
+            document, modal, ..
+        } = self;
+        let Some(ActiveModalOp::Translate(modal)) = modal else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        modal.snap_offset = offset;
+        let delta = Vec2::new(
+            modal.placed.x + modal.snap_offset.x,
+            modal.placed.y + modal.snap_offset.y,
+        );
+        modal.place(document, delta);
+        OpResult::Done(())
+    }
+
+    /// The handle of the active scale gesture.
+    pub fn active_scale_handle(&self) -> Option<ResizeHandle> {
+        match self.modal.as_ref() {
+            Some(ActiveModalOp::Scale(modal)) => Some(modal.handle),
+            _ => None,
+        }
+    }
+
     /// Moves the gesture using the keys held on this sample.
     pub fn modal_update_keys(&mut self, screen: Vec2, keys: HandleKeys) -> OpResult<()> {
         let Session {
@@ -1136,12 +1179,9 @@ impl Session {
                     modal.spawn_duplicates(document, context);
                 }
                 let delta = modal.step_delta(viewport, screen, keys);
-                for (id, baseline) in &modal.baselines {
-                    let mut next = *baseline;
-                    next.translation.x += delta.x;
-                    next.translation.y += delta.y;
-                    document.set_transform(*id, next);
-                }
+                modal.placed = delta;
+                modal.snap_offset = Vec2::ZERO;
+                modal.place(document, delta);
             }
             ActiveModalOp::Scale(modal) => modal.apply(document, viewport, screen, keys),
             ActiveModalOp::Rotate(modal) => modal.apply(document, viewport, screen, keys.shift),
