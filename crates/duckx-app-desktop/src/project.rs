@@ -49,7 +49,7 @@ fn place_box(viewport: Viewport, transform: Transform2D, local: Vec2) -> PlacedB
 }
 
 /// Base world spacing of the canvas lattice. Minor lines double when zoomed out.
-const GRID_WORLD: f32 = 24.0;
+pub(crate) const GRID_WORLD: f32 = 24.0;
 const BOOKMARK_FONT_WEIGHT: f32 = 500.0;
 
 pub fn object_key(index: u32, generation: u32) -> String {

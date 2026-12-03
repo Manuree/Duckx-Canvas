@@ -369,6 +369,7 @@ impl Editor {
             current_screen: screen,
             constrain,
         }));
+        self.begin_snap(&[]);
         self.ensure_drag_poll(window, cx);
         cx.notify();
     }
@@ -507,13 +508,7 @@ impl Editor {
     }
 
     pub(super) fn box_draft_rect(&self, draft: &BoxDraft) -> (Vec2, f32, f32) {
-        let viewport = self.session.context().viewport();
-        let current_screen =
-            drag_corner(draft.origin_screen, draft.current_screen, draft.constrain);
-        let origin = viewport.screen_to_world(draft.origin_screen);
-        let current = viewport.screen_to_world(current_screen);
-        let distance = (current_screen.x - draft.origin_screen.x)
-            .hypot(current_screen.y - draft.origin_screen.y);
+        let (origin, current, distance, _) = self.box_draft_world_corners(draft);
         let (default_w, default_h) = match draft.kind {
             DraftKind::Rectangle => (RECT_W, RECT_H),
             DraftKind::Ellipse | DraftKind::Polygon => (RECT_W, RECT_W),
@@ -539,12 +534,7 @@ impl Editor {
     pub(super) fn push_previews(&self, shapes: &mut Vec<CanvasShape>, fill: Color) {
         let viewport = self.session.context().viewport();
         if let Some(Drag::BoxDraft(draft)) = &self.drag {
-            let current_screen =
-                drag_corner(draft.origin_screen, draft.current_screen, draft.constrain);
-            let origin = viewport.screen_to_world(draft.origin_screen);
-            let current = viewport.screen_to_world(current_screen);
-            let distance = (current_screen.x - draft.origin_screen.x)
-                .hypot(current_screen.y - draft.origin_screen.y);
+            let (origin, current, distance, _) = self.box_draft_world_corners(draft);
             let (translation, width, height) = if distance < CLICK_PX {
                 (origin, 1.0, 1.0)
             } else {

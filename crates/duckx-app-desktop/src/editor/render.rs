@@ -783,6 +783,9 @@ impl Render for Editor {
         if let Some(link_badge) = link_badge_layer {
             stage_layers.push(link_badge);
         }
+        if let Some(guides) = self.snap_guide_layer(&theme) {
+            stage_layers.push(guides);
+        }
         if let Some(extra) = extra_stage_overlay {
             stage_layers.push(extra);
         }

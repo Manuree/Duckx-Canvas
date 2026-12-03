@@ -30,6 +30,7 @@ mod rasterize;
 mod rect_from_bounds;
 mod render;
 mod scheduled_todo;
+mod snap;
 mod text_extract;
 mod text_translate;
 mod update;
@@ -879,6 +880,7 @@ impl AsciiEditState {
 pub struct Editor {
     pub(crate) session: Session,
     pub(crate) drag: Option<Drag>,
+    snap: snap::SnapState,
     pub(crate) menu: Option<OpenMenu>,
     pub(crate) inline_edit: InlineEditState,
     pub(crate) picker: Option<TextChrome>,
@@ -943,6 +945,7 @@ impl Editor {
         let mut editor = Self {
             session: Session::new(Vec2::new(1.0, 1.0)),
             drag: None,
+            snap: snap::SnapState::default(),
             menu: None,
             inline_edit: InlineEditState::default(),
             picker: None,
@@ -1140,6 +1143,7 @@ impl Editor {
         self.rasterize.cancel();
         self.cancel_text_extractions();
         self.text_translate.reset();
+        self.snap.reset();
         self.task_ui.reset_document_state();
         self.path_cache.clear();
         self.drop_text_edit();
@@ -1249,6 +1253,7 @@ impl Editor {
             let _ = self.session.modal_cancel();
         }
         self.drag = None;
+        self.snap.reset();
         self.cancel_output_image_place();
         if id != "path" {
             self.path_edit.pen = None;

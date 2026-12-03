@@ -592,6 +592,7 @@ impl Editor {
         if self.session.active_modal().is_some() {
             let _ = self.session.modal_cancel();
             self.drag = None;
+            self.end_snap();
             cx.notify();
             return;
         }
@@ -617,10 +618,12 @@ impl Editor {
                 | Some(Drag::ComicKnife(_))
         ) {
             self.drag = None;
+            self.end_snap();
             cx.notify();
             return;
         }
         if self.path_edit.pen.take().is_some() {
+            self.end_snap();
             cx.notify();
             return;
         }
@@ -845,17 +848,15 @@ impl Editor {
                 .map(|object| object.transform()),
             _ => None,
         };
+        self.snap.bypass = keys.alt;
+        let mut modal_duplicate = None;
         match self.drag.as_mut() {
             Some(Drag::Marquee(marquee)) => marquee.current = screen,
             Some(Drag::BoxDraft(draft)) => {
                 draft.current_screen = screen;
                 draft.constrain = keys.shift;
             }
-            Some(Drag::Point(drag)) => {
-                if let Some(transform) = point_transform {
-                    apply_point(drag, world, transform, keys);
-                }
-            }
+            Some(Drag::Point(_)) => {}
             Some(Drag::PointMarquee { current, .. }) => *current = screen,
             Some(Drag::Ink(draft)) => {
                 let min_d2 = INK_DECIMATE_MIN_DIST_CANVAS * INK_DECIMATE_MIN_DIST_CANVAS;
@@ -890,9 +891,7 @@ impl Editor {
                     }
                     drag.active = true;
                 }
-                let mut effective = handle_keys(keys);
-                effective.alt |= drag.duplicate;
-                let _ = self.session.modal_update_keys(screen, effective);
+                modal_duplicate = Some(drag.duplicate);
             }
             Some(Drag::TodoTaskReorder(drag)) => {
                 if !drag.active {
@@ -1062,6 +1061,18 @@ impl Editor {
             Some(Drag::WireSocket(_)) => self.update_wire_socket_drag(screen, cx),
             Some(Drag::Round { .. }) | None => return,
         }
+        if let Some(duplicate) = modal_duplicate {
+            self.update_active_modal(screen, keys, duplicate);
+        }
+        if matches!(self.drag, Some(Drag::BoxDraft(_))) {
+            self.sync_box_snap_guides();
+        }
+        if let Some(transform) = point_transform {
+            let (world, keys) = self.prepare_anchor_drag(world, transform, keys);
+            if let Some(Drag::Point(drag)) = self.drag.as_mut() {
+                apply_point(drag, world, transform, keys);
+            }
+        }
         cx.notify();
     }
 
@@ -1074,43 +1085,52 @@ impl Editor {
     ) {
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         if self.finish_pen_drag(cx) {
+            self.end_snap();
             cx.notify();
             return;
         }
         match self.drag.take() {
             Some(Drag::Move(drag)) if drag.active => {
-                let mut effective = handle_keys(keys);
-                effective.alt |= drag.duplicate;
-                let _ = self.session.modal_update_keys(screen, effective);
+                self.update_active_modal(screen, keys, drag.duplicate);
                 self.confirm_modal(window, cx);
+                self.end_snap();
             }
             Some(Drag::Marquee(marquee)) => self.apply_marquee(marquee),
             Some(Drag::BoxDraft(mut draft)) => {
                 draft.current_screen = screen;
                 draft.constrain = keys.shift;
+                self.snap.bypass = keys.alt;
                 self.commit_box_draft(draft, window, cx);
+                self.end_snap();
             }
-            Some(Drag::Point(mut drag)) => {
+            Some(Drag::Point(drag)) => {
                 let moved = (screen.x - drag.start_screen.x).hypot(screen.y - drag.start_screen.y)
                     >= CLICK_PX;
                 if moved {
                     let world = self.session.context().viewport().screen_to_world(screen);
-                    if let Some(transform) = self
+                    let transform = self
                         .session
                         .document()
                         .object(drag.id)
-                        .map(|object| object.transform())
-                    {
-                        apply_point(&mut drag, world, transform, keys);
+                        .map(|object| object.transform());
+                    self.drag = Some(Drag::Point(drag));
+                    if let Some(transform) = transform {
+                        let (world, keys) = self.prepare_anchor_drag(world, transform, keys);
+                        if let Some(Drag::Point(drag)) = self.drag.as_mut() {
+                            apply_point(drag, world, transform, keys);
+                        }
                     }
-                    let id = drag.id;
-                    let path = drag.path;
-                    let _ = self.session.exec(SetPath {
-                        id,
-                        path,
-                        coalesce: false,
-                    });
+                    if let Some(Drag::Point(drag)) = self.drag.take() {
+                        let id = drag.id;
+                        let path = drag.path;
+                        let _ = self.session.exec(SetPath {
+                            id,
+                            path,
+                            coalesce: false,
+                        });
+                    }
                 }
+                self.end_snap();
             }
             Some(Drag::PointMarquee { anchor, current }) => {
                 self.apply_point_marquee(anchor, current);

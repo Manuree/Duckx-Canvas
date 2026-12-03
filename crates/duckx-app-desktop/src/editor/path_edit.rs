@@ -139,12 +139,20 @@ impl Editor {
                 return;
             }
         }
+        let exclude: Vec<ObjectId> = draft.attach.into_iter().collect();
+        self.begin_snap(&exclude);
+        let siblings: Vec<Vec2> = draft.points.iter().map(|point| point.anchor).collect();
         let mut at = world;
-        if pointer.shift
-            && let Some(last) = draft.points.last()
-        {
-            at = snap_axis(last.anchor, world);
+        let locked = if pointer.shift {
+            draft.points.last().map(|point| point.anchor)
+        } else {
+            None
+        };
+        if let Some(origin) = locked {
+            at = snap_axis(origin, world);
         }
+        let axis = locked.map(|origin| Vec2::new(at.x - origin.x, at.y - origin.y));
+        at = self.snap_world(at, &siblings, axis, alt);
         draft.redo.clear();
         draft.close_hover = false;
         draft.points.push(PathPoint::corner(at));
@@ -168,9 +176,56 @@ impl Editor {
     pub(super) fn update_pen(&mut self, screen: Vec2, world: Vec2, keys: GestureKeys) -> bool {
         let viewport = self.session.context().viewport();
         let to_screen = move |at: Vec2| viewport.world_to_screen(at);
+        let Some(pen) = self.path_edit.pen.as_ref() else {
+            return false;
+        };
+        let anchors: Vec<Vec2> = pen.points.iter().map(|point| point.anchor).collect();
+        let drag = pen.drag;
+        let snapped_cursor = match drag {
+            Some(PenDrag::Move {
+                index,
+                start_world,
+                anchor,
+            }) => {
+                let next = Vec2::new(
+                    anchor.x + world.x - start_world.x,
+                    anchor.y + world.y - start_world.y,
+                );
+                let siblings: Vec<Vec2> = anchors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .map(|(_, point)| *point)
+                    .collect();
+                Some((index, self.snap_world(next, &siblings, None, keys.alt)))
+            }
+            None => {
+                let mut cursor = if keys.shift
+                    && let Some(last) = anchors.last()
+                {
+                    snap_axis(*last, world)
+                } else {
+                    world
+                };
+                let axis = anchors
+                    .last()
+                    .filter(|_| keys.shift)
+                    .map(|origin| Vec2::new(cursor.x - origin.x, cursor.y - origin.y));
+                cursor = self.snap_world(cursor, &anchors, axis, keys.alt);
+                Some((usize::MAX, cursor))
+            }
+            _ => None,
+        };
         let Some(pen) = self.path_edit.pen.as_mut() else {
             return false;
         };
+        if let Some((index, at)) = snapped_cursor {
+            if index == usize::MAX {
+                pen.cursor = Some(at);
+            } else if index < pen.points.len() {
+                pen.points[index].anchor = at;
+            }
+        }
         match pen.drag {
             Some(PenDrag::Place {
                 index,
@@ -217,26 +272,9 @@ impl Editor {
                     set_draft_handle(&mut pen.points[index], handle, inbound, !keys.control);
                 }
             }
-            Some(PenDrag::Move {
-                index,
-                start_world,
-                anchor,
-            }) => {
-                if index < pen.points.len() {
-                    pen.points[index].anchor = Vec2::new(
-                        anchor.x + world.x - start_world.x,
-                        anchor.y + world.y - start_world.y,
-                    );
-                }
-            }
+            Some(PenDrag::Move { .. }) => {}
             None => {
-                let mut cursor = if keys.shift
-                    && let Some(last) = pen.points.last()
-                {
-                    snap_axis(last.anchor, world)
-                } else {
-                    world
-                };
+                let mut cursor = pen.cursor.unwrap_or(world);
                 pen.close_hover = false;
                 if pen.attach.is_none()
                     && pen.points.len() >= 3
@@ -301,6 +339,7 @@ impl Editor {
             return;
         };
         if let Some(id) = draft.attach {
+            self.end_snap();
             self.append_pen(id, draft, closed, cx);
             return;
         }
@@ -308,6 +347,7 @@ impl Editor {
             self.path_edit.pen = Some(draft);
             return;
         }
+        self.end_snap();
         let mut path = VectorPath::from_parts(draft.points, closed);
         let shift = path.shift_to_origin();
         self.styles.recent.apply_to_path(&mut path);
@@ -750,6 +790,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_snap(&[spec.id]);
         self.drag = Some(Drag::Point(PointDrag {
             id: spec.id,
             contour: spec.contour,
