@@ -1469,7 +1469,7 @@ impl Editor {
         }
         let (_, path, _) = self.selected_path()?;
         let count = path.contour_count();
-        if count < 2 {
+        if count == 0 {
             return None;
         }
         let view = cx.entity();
