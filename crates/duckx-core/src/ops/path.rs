@@ -1,8 +1,10 @@
-//! `path.set`, compound path operations, and SVG-to-paths conversion.
+//! `path.set`, compound path operations, SVG-to-paths conversion, and pathfinder.
 
 use std::collections::HashSet;
 
 use duckx_geom::{FillRule, PathData};
+
+pub use duckx_pathops::PathfinderOp;
 
 use crate::ObjectId;
 use crate::context::Context;
@@ -231,6 +233,144 @@ impl OneShot for MakeCompoundPath {
             None => OpResult::Rejected(OpReject::PollFailed),
         }
     }
+}
+
+/// Replaces two or more `Payload::Path` objects with a pathfinder result in one undo step.
+///
+/// Ids are ordered by [`Document::stack_order`], back-most first, matching `duckx-pathops`.
+/// Unite, Intersect, and Exclude copy paint from the front-most input. Subtract copies
+/// paint from the back-most input. Divide copies the front-most paint onto every fragment.
+/// The operator does not test which input covers each fragment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathfinderApply {
+    pub op: PathfinderOp,
+    pub ids: Vec<ObjectId>,
+}
+
+impl OneShot for PathfinderApply {
+    type Output = Vec<ObjectId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        ordered_valid_paths(document, &self.ids).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        let Some(ordered) = ordered_valid_paths(&session.document, &self.ids) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let style_id = ordered[paint_source_index(self.op, ordered.len())];
+        let Some(style_object) = session.document.object(style_id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let parent = style_object.parent();
+        let base_name = style_object.name().to_string();
+        let Some(Payload::Path(style_path)) = session.document.object_payload(style_id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+
+        let mut world_geoms = Vec::with_capacity(ordered.len());
+        for &id in &ordered {
+            let Some(object) = session.document.object(id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            let Some(Payload::Path(path)) = session.document.object_payload(id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            let affine = object.transform().to_affine(path.size());
+            world_geoms.push(
+                path.resolved_geometry(object.transform().scale)
+                    .transformed(affine),
+            );
+        }
+
+        let geoms = match duckx_pathops::pathfinder(self.op, &world_geoms, 0.0) {
+            Ok(geoms) => geoms,
+            Err(_) => return OpResult::Rejected(OpReject::PollFailed),
+        };
+        let geoms: Vec<PathData> = geoms.into_iter().filter(PathData::is_valid).collect();
+        if geoms.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+
+        let items = geoms
+            .into_iter()
+            .enumerate()
+            .map(|(index, geometry)| {
+                let mut path = VectorPath::from_geometry(geometry);
+                copy_paint(&mut path, &style_path);
+                let shift = path.shift_to_origin();
+                let name = if index == 0 {
+                    base_name.clone()
+                } else {
+                    format!("{base_name} {}", index + 1)
+                };
+                (
+                    name,
+                    path,
+                    Transform2D {
+                        translation: shift,
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                )
+            })
+            .collect();
+
+        let created =
+            replace_objects_with_paths(session, &ordered, items, CommittedEdit::Pathfinder);
+        if created.is_empty() {
+            OpResult::Rejected(OpReject::PollFailed)
+        } else {
+            OpResult::Done(created)
+        }
+    }
+}
+
+/// Live path ids in stack order, back-most first. `None` when any id is missing,
+/// duplicated, not a valid path, or when fewer than two paths remain.
+fn ordered_valid_paths(document: &Document, ids: &[ObjectId]) -> Option<Vec<ObjectId>> {
+    let mut wanted = HashSet::new();
+    for &id in ids {
+        let Some(Payload::Path(path)) = document.object_payload(id) else {
+            return None;
+        };
+        if !path.is_valid() || !wanted.insert(id) {
+            return None;
+        }
+    }
+    if wanted.len() < 2 {
+        return None;
+    }
+    let ordered: Vec<ObjectId> = document
+        .stack_order()
+        .into_iter()
+        .filter(|id| wanted.contains(id))
+        .collect();
+    (ordered.len() == wanted.len()).then_some(ordered)
+}
+
+/// Back-most index is 0. Divide uses the front-most path for every fragment.
+fn paint_source_index(op: PathfinderOp, len: usize) -> usize {
+    match op {
+        PathfinderOp::Subtract => 0,
+        PathfinderOp::Unite
+        | PathfinderOp::Intersect
+        | PathfinderOp::Exclude
+        | PathfinderOp::Divide => len - 1,
+    }
+}
+
+fn copy_paint(dest: &mut VectorPath, src: &VectorPath) {
+    dest.fill = src.fill;
+    dest.stroke = src.stroke;
+    dest.stroke_width = src.stroke_width;
+    dest.stroke_cap = src.stroke_cap;
+    dest.stroke_join = src.stroke_join;
+    dest.stroke_miter_limit = src.stroke_miter_limit;
+    dest.border_dashed = src.border_dashed;
+    dest.border_dash_length = src.border_dash_length;
+    dest.border_dash_gap = src.border_dash_gap;
+    dest.url = src.url.clone();
 }
 
 /// Splits a compound `Payload::Path` into one object per contour in a single undo step.
@@ -909,5 +1049,314 @@ mod tests {
         };
         assert_eq!(restored_transform, initial_transform);
         assert_eq!(restored_path, teardrop);
+    }
+
+    fn add_filled_rect(
+        session: &mut Session,
+        name: &str,
+        width: f32,
+        height: f32,
+        at: Vec2,
+        fill: crate::Rgba,
+        stroke_width: f32,
+    ) -> ObjectId {
+        let mut path = VectorPath::rectangle(width, height, 0.0);
+        path.fill = Some(fill);
+        path.stroke_width = stroke_width;
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: name.into(),
+            object: NewObject::Path(path),
+            transform: Transform2D {
+                translation: at,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add {name}");
+        };
+        id
+    }
+
+    fn path_fill(session: &Session, id: ObjectId) -> Option<crate::Rgba> {
+        match session.document().object_payload(id) {
+            Some(Payload::Path(path)) => path.fill,
+            other => panic!("expected a path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pathfinder_unite_is_one_undo_step_and_restores_ids() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let back = add_filled_rect(&mut session, "Back", 100.0, 100.0, Vec2::ZERO, red, 1.0);
+        let front = add_filled_rect(
+            &mut session,
+            "Front",
+            100.0,
+            100.0,
+            Vec2::new(50.0, 0.0),
+            blue,
+            3.0,
+        );
+        let back_z = session.document().object(back).unwrap().z_index();
+        let front_z = session.document().object(front).unwrap().z_index();
+        assert!(back_z < front_z);
+        let history_before = session.history().len();
+
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Unite,
+            ids: vec![front, back],
+        }) else {
+            panic!("unite");
+        };
+        assert_eq!(created.len(), 1);
+        assert_eq!(session.document().object_count(), 1);
+        assert!(session.document().object(back).is_none());
+        assert!(session.document().object(front).is_none());
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::Pathfinder)
+        );
+        assert_eq!(session.selection().iter().collect::<Vec<_>>(), created);
+        assert_eq!(path_fill(&session, created[0]), Some(blue));
+        let Payload::Path(result) = session.document().object_payload(created[0]).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((result.stroke_width - 3.0).abs() < 1e-4);
+        assert!((result.size().x - 150.0).abs() < 1.0);
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(created[0])
+        );
+        assert_eq!(
+            session.document().hit_test(Vec2::new(120.0, 10.0)),
+            Some(created[0])
+        );
+
+        assert!(session.undo());
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.document().object(back).is_some());
+        assert!(session.document().object(front).is_some());
+        assert_eq!(session.document().object(back).unwrap().z_index(), back_z);
+        assert_eq!(session.document().object(front).unwrap().z_index(), front_z);
+        let order = session.document().stack_order();
+        let back_at = order.iter().position(|id| *id == back).unwrap();
+        let front_at = order.iter().position(|id| *id == front).unwrap();
+        assert!(back_at < front_at);
+
+        assert!(session.redo());
+        assert_eq!(session.document().object_count(), 1);
+        assert!(session.document().object(back).is_none());
+        assert!(session.document().object(front).is_none());
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::Pathfinder)
+        );
+        assert!(session.undo());
+        assert_eq!(session.document().object(back).unwrap().z_index(), back_z);
+        assert_eq!(session.document().object(front).unwrap().z_index(), front_z);
+    }
+
+    #[test]
+    fn pathfinder_subtract_cuts_a_hole_and_undoes() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let back = add_filled_rect(&mut session, "Back", 100.0, 100.0, Vec2::ZERO, red, 2.0);
+        let front = add_filled_rect(
+            &mut session,
+            "Front",
+            40.0,
+            40.0,
+            Vec2::new(30.0, 30.0),
+            blue,
+            8.0,
+        );
+        let history_before = session.history().len();
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Subtract,
+            ids: vec![front, back],
+        }) else {
+            panic!("subtract");
+        };
+        assert_eq!(created.len(), 1);
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(path_fill(&session, created[0]), Some(red));
+        let Payload::Path(result) = session.document().object_payload(created[0]).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!(result.contour_count() >= 2);
+        assert!((result.stroke_width - 2.0).abs() < 1e-4);
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(created[0])
+        );
+        assert_eq!(session.document().hit_test(Vec2::new(50.0, 50.0)), None);
+
+        assert!(session.undo());
+        assert!(session.document().object(back).is_some());
+        assert!(session.document().object(front).is_some());
+        assert!(session.redo());
+        assert_eq!(session.document().hit_test(Vec2::new(50.0, 50.0)), None);
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(created[0])
+        );
+        assert!(session.undo());
+        assert!(session.document().object(back).is_some());
+        assert!(session.document().object(front).is_some());
+    }
+
+    #[test]
+    fn pathfinder_poll_rejects_one_path_and_non_path_inputs() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let only = add_filled_rect(
+            &mut session,
+            "Only",
+            40.0,
+            40.0,
+            Vec2::ZERO,
+            crate::Rgba::BLACK,
+            0.0,
+        );
+        let history_before = session.history().len();
+        assert!(matches!(
+            session.exec(PathfinderApply {
+                op: PathfinderOp::Unite,
+                ids: vec![only],
+            }),
+            OpResult::Rejected(OpReject::PollFailed)
+        ));
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.document().object(only).is_some());
+
+        let other = add_filled_rect(
+            &mut session,
+            "Other",
+            40.0,
+            40.0,
+            Vec2::new(80.0, 0.0),
+            crate::Rgba::BLACK,
+            0.0,
+        );
+        let OpResult::Done(svg_id) = session.exec(AddObject {
+            name: "Icon".into(),
+            object: NewObject::Svg {
+                bytes: b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
+                width: 40.0,
+                height: 40.0,
+                color: crate::Rgba::BLACK,
+                preserve_colors: true,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg");
+        };
+        let history_before = session.history().len();
+        assert!(matches!(
+            session.exec(PathfinderApply {
+                op: PathfinderOp::Unite,
+                ids: vec![only, svg_id],
+            }),
+            OpResult::Rejected(OpReject::PollFailed)
+        ));
+        assert!(matches!(
+            session.exec(PathfinderApply {
+                op: PathfinderOp::Intersect,
+                ids: vec![only, other, svg_id],
+            }),
+            OpResult::Rejected(OpReject::PollFailed)
+        ));
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.document().object(only).is_some());
+        assert!(session.document().object(other).is_some());
+        assert!(session.document().object(svg_id).is_some());
+    }
+
+    #[test]
+    fn pathfinder_divide_yields_multiple_objects() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let back = add_filled_rect(&mut session, "Back", 100.0, 100.0, Vec2::ZERO, red, 1.0);
+        let front = add_filled_rect(
+            &mut session,
+            "Front",
+            100.0,
+            100.0,
+            Vec2::new(40.0, 40.0),
+            blue,
+            5.0,
+        );
+        let back_z = session.document().object(back).unwrap().z_index();
+        let front_z = session.document().object(front).unwrap().z_index();
+        let history_before = session.history().len();
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Divide,
+            ids: vec![back, front],
+        }) else {
+            panic!("divide");
+        };
+        assert!(created.len() > 1);
+        assert_eq!(session.document().object_count(), created.len());
+        assert!(session.document().object(back).is_none());
+        assert!(session.document().object(front).is_none());
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::Pathfinder)
+        );
+        for id in &created {
+            assert_eq!(path_fill(&session, *id), Some(blue));
+            let Payload::Path(path) = session.document().object_payload(*id).unwrap() else {
+                panic!("expected a path");
+            };
+            assert!((path.stroke_width - 5.0).abs() < 1e-4);
+        }
+
+        assert!(session.undo());
+        assert_eq!(session.document().object(back).unwrap().z_index(), back_z);
+        assert_eq!(session.document().object(front).unwrap().z_index(), front_z);
+        assert!(session.redo());
+        assert_eq!(session.document().object_count(), created.len());
+        assert!(session.document().object(back).is_none());
+    }
+
+    #[test]
+    fn pathfinder_empty_intersect_rejects_without_a_mutation() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let left = add_filled_rect(
+            &mut session,
+            "Left",
+            40.0,
+            40.0,
+            Vec2::ZERO,
+            crate::Rgba::BLACK,
+            0.0,
+        );
+        let right = add_filled_rect(
+            &mut session,
+            "Right",
+            40.0,
+            40.0,
+            Vec2::new(200.0, 0.0),
+            crate::Rgba::BLACK,
+            0.0,
+        );
+        let history_before = session.history().len();
+        assert!(matches!(
+            session.exec(PathfinderApply {
+                op: PathfinderOp::Intersect,
+                ids: vec![left, right],
+            }),
+            OpResult::Rejected(OpReject::PollFailed)
+        ));
+        assert_eq!(session.history().len(), history_before);
+        assert_eq!(session.document().object_count(), 2);
+        assert!(session.document().object(left).is_some());
+        assert!(session.document().object(right).is_some());
     }
 }

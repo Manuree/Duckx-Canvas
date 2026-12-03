@@ -1635,6 +1635,7 @@ dependencies = [
  "chrono",
  "criterion",
  "duckx-geom",
+ "duckx-pathops",
  "image",
  "indexmap",
  "rstar",

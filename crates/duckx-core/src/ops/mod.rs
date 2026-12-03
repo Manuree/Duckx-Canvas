@@ -53,8 +53,8 @@ pub use line::SetLine;
 pub use node::{RemoveCustomChannel, SetNode};
 pub use paste::PasteObjects;
 pub use path::{
-    ConvertSvgToPaths, MakeCompoundPath, ReleaseCompoundPath, SetPath, SetPathFillRule,
-    SetPathFromBase,
+    ConvertSvgToPaths, MakeCompoundPath, PathfinderApply, PathfinderOp, ReleaseCompoundPath,
+    SetPath, SetPathFillRule, SetPathFromBase,
 };
 pub use rename::RenameObject;
 pub use reorder::{ReorderSelection, StackMove};

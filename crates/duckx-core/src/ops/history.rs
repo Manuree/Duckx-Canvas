@@ -62,6 +62,8 @@ pub enum CommittedEdit {
     ObjectUrl,
     /// Convert an SVG object into one or more editable vector path objects.
     SvgToPaths,
+    /// Boolean pathfinder on two or more paths. One undo step replaces the inputs.
+    Pathfinder,
 }
 
 /// One object's before/after record inside a commit.
