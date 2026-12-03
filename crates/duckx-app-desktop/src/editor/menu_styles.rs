@@ -513,6 +513,11 @@ impl Editor {
             self.rasterize_selection(format, window, cx);
             return;
         }
+        if let Some(op) = super::path_edit::pathfinder_op(id) {
+            self.menu = None;
+            self.apply_pathfinder(op, cx);
+            return;
+        }
         let movement = match id {
             "copy" => {
                 self.menu = None;
@@ -807,6 +812,11 @@ impl Editor {
                 .with_shortcut("Ctrl+D"),
             ContextMenuItem::Separator,
         ]);
+
+        if let Some(item) = self.pathfinder_menu_item() {
+            items.push(item);
+            items.push(ContextMenuItem::Separator);
+        }
 
         if bento_image_count >= 2 {
             items

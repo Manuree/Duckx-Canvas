@@ -632,20 +632,22 @@ impl Editor {
                     }),
             ]);
         }
+        if !editing && self.pathfinder_ids().is_some() {
+            bar = bar.section(self.pathfinder_bar_items(cx));
+        }
         if !editing && self.session.selection().len() >= 2 {
-            bar = bar.section([ObjectBarItem::icon_button(
-                "path-make-compound",
-                "layers-union",
-            )
-            .tooltip("Make compound path")
-            .on_click({
-                let view = view;
-                move |_, cx| {
-                    view.update(cx, |this, cx| {
-                        this.make_compound_selection(cx);
-                    });
-                }
-            })]);
+            bar = bar.section([
+                ObjectBarItem::icon_button("path-make-compound", "layers-linked")
+                    .tooltip("Make compound path")
+                    .on_click({
+                        let view = view;
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.make_compound_selection(cx);
+                            });
+                        }
+                    }),
+            ]);
         } else if !editing && self.session.selection().len() == 1 {
             bar = bar.section([self.embed_link_item(active_id, cx)]);
         }

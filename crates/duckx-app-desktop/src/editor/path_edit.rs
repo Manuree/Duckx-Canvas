@@ -1,8 +1,57 @@
 //! Pen tool, path anchor/handle editing, corner rounding, and path overlays.
 
-use gpui_duckx::CanvasOutlineContour;
+use duckx_core::PathfinderOp;
+use gpui_duckx::{CanvasOutlineContour, ObjectBarItem};
 
 use super::*;
+
+struct PathfinderCommand {
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    op: PathfinderOp,
+}
+
+const PATHFINDER_COMMANDS: &[PathfinderCommand] = &[
+    PathfinderCommand {
+        id: "pathfinder_unite",
+        icon: "layers-union",
+        label: "Unite",
+        op: PathfinderOp::Unite,
+    },
+    PathfinderCommand {
+        id: "pathfinder_subtract",
+        icon: "layers-subtract",
+        label: "Subtract",
+        op: PathfinderOp::Subtract,
+    },
+    PathfinderCommand {
+        id: "pathfinder_intersect",
+        icon: "layers-intersect",
+        label: "Intersect",
+        op: PathfinderOp::Intersect,
+    },
+    PathfinderCommand {
+        id: "pathfinder_exclude",
+        icon: "layers-difference",
+        label: "Exclude",
+        op: PathfinderOp::Exclude,
+    },
+    PathfinderCommand {
+        id: "pathfinder_divide",
+        icon: "divide",
+        label: "Divide",
+        op: PathfinderOp::Divide,
+    },
+];
+
+fn pathfinder_command(id: &str) -> Option<&'static PathfinderCommand> {
+    PATHFINDER_COMMANDS.iter().find(|cmd| cmd.id == id)
+}
+
+pub(super) fn pathfinder_op(id: &str) -> Option<PathfinderOp> {
+    pathfinder_command(id).map(|cmd| cmd.op)
+}
 
 impl Editor {
     pub(super) fn pen_down(
@@ -1110,6 +1159,60 @@ impl Editor {
         cx.notify();
     }
 
+    /// Two or more selected paths. Mixed selections return `None`.
+    pub(crate) fn pathfinder_ids(&self) -> Option<Vec<ObjectId>> {
+        let ids = self.uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))?;
+        (ids.len() >= 2).then_some(ids)
+    }
+
+    pub(crate) fn apply_pathfinder(&mut self, op: PathfinderOp, cx: &mut Context<Self>) {
+        let Some(ids) = self.pathfinder_ids() else {
+            return;
+        };
+        if self
+            .session
+            .exec(duckx_core::PathfinderApply { op, ids })
+            .is_done()
+        {
+            self.path_edit.reset();
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Warning, "Couldn't apply pathfinder", cx);
+        }
+    }
+
+    pub(crate) fn pathfinder_bar_items(&self, cx: &mut Context<Self>) -> Vec<ObjectBarItem> {
+        let view = cx.entity();
+        PATHFINDER_COMMANDS
+            .iter()
+            .map(|cmd| {
+                let op = cmd.op;
+                let view = view.clone();
+                ObjectBarItem::icon_button(cmd.id, cmd.icon)
+                    .tooltip(cmd.label)
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| this.apply_pathfinder(op, cx));
+                    })
+                    .into()
+            })
+            .collect()
+    }
+
+    pub(super) fn pathfinder_menu_item(&self) -> Option<ContextMenuItem> {
+        if self.pathfinder_ids().is_none() {
+            return None;
+        }
+        let children = PATHFINDER_COMMANDS
+            .iter()
+            .map(|cmd| ContextMenuItem::action(cmd.id, cmd.label).with_icon(cmd.icon))
+            .collect();
+        Some(
+            ContextMenuItem::action("pathfinder", "Pathfinder")
+                .with_icon("slice")
+                .with_submenu(children),
+        )
+    }
+
     pub(crate) fn make_compound_selection(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<ObjectId> = self.session.selection().iter().collect();
         if self
@@ -1187,5 +1290,60 @@ fn trace_contour_guide(
     }
     if contour.closed {
         path.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PATHFINDER_COMMANDS, pathfinder_command};
+    use duckx_core::PathfinderOp;
+
+    #[test]
+    fn pathfinder_menu_ids_map_to_stage_2a_ops() {
+        let rows: Vec<_> = PATHFINDER_COMMANDS
+            .iter()
+            .map(|cmd| {
+                let resolved = pathfinder_command(cmd.id).expect("id resolves");
+                assert_eq!(super::pathfinder_op(cmd.id), Some(cmd.op));
+                (resolved.id, resolved.icon, resolved.label, resolved.op)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "pathfinder_unite",
+                    "layers-union",
+                    "Unite",
+                    PathfinderOp::Unite
+                ),
+                (
+                    "pathfinder_subtract",
+                    "layers-subtract",
+                    "Subtract",
+                    PathfinderOp::Subtract
+                ),
+                (
+                    "pathfinder_intersect",
+                    "layers-intersect",
+                    "Intersect",
+                    PathfinderOp::Intersect
+                ),
+                (
+                    "pathfinder_exclude",
+                    "layers-difference",
+                    "Exclude",
+                    PathfinderOp::Exclude
+                ),
+                (
+                    "pathfinder_divide",
+                    "divide",
+                    "Divide",
+                    PathfinderOp::Divide
+                ),
+            ]
+        );
+        assert!(pathfinder_command("pathfinder").is_none());
+        assert!(pathfinder_command("layers-union").is_none());
     }
 }
