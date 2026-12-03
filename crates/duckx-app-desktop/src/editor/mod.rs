@@ -473,6 +473,8 @@ pub(crate) struct BoxDraft {
     current_screen: Vec2,
     /// Shift keeps the drag box square, matching the old creation drag.
     constrain: bool,
+    /// Alt expands shape drafts from the click as center (Rectangle/Ellipse/Polygon).
+    from_center: bool,
 }
 
 /// Bounds of a polygon drag, waiting for the side-count popup to close.
@@ -1578,6 +1580,7 @@ mod tests {
             1.4,
             Text::DEFAULT_WIDTH,
             Text::DEFAULT_HEIGHT,
+            false,
         );
         assert_eq!(w, 150.0);
         assert_eq!(h, 50.0);
@@ -1590,6 +1593,7 @@ mod tests {
             134.0,
             Text::DEFAULT_WIDTH,
             Text::DEFAULT_HEIGHT,
+            false,
         );
         assert_eq!(pos, Vec2::new(80.0, 90.0));
         assert_eq!(w, 120.0);
@@ -1602,6 +1606,7 @@ mod tests {
             90.0,
             Text::DEFAULT_WIDTH,
             Text::DEFAULT_HEIGHT,
+            false,
         );
         assert_eq!(w, 90.0);
         assert_eq!(h, MIN_BOX_EXTENT);
@@ -1611,6 +1616,40 @@ mod tests {
         assert!(preview.primary_closed());
         assert_eq!(preview.primary_points().len(), 4);
         assert_eq!(preview.size(), Vec2::new(120.0, 60.0));
+    }
+
+    #[test]
+    fn placed_box_from_center_mirrors_about_origin() {
+        let (pos, w, h) = placed_box(
+            Vec2::new(100.0, 80.0),
+            Vec2::new(140.0, 100.0),
+            44.7,
+            RECT_W,
+            RECT_H,
+            true,
+        );
+        assert_eq!(w, 80.0);
+        assert_eq!(h, 40.0);
+        assert_eq!(pos, Vec2::new(60.0, 60.0));
+    }
+
+    #[test]
+    fn placed_box_from_center_with_square_constraint_keeps_equal_sides() {
+        let corner = drag_corner(Vec2::new(50.0, 50.0), Vec2::new(80.0, 60.0), true);
+        assert_eq!(corner, Vec2::new(80.0, 80.0));
+        let (pos, w, h) = placed_box(Vec2::new(50.0, 50.0), corner, 42.4, RECT_W, RECT_W, true);
+        assert_eq!(w, 60.0);
+        assert_eq!(h, 60.0);
+        assert_eq!(pos, Vec2::new(20.0, 20.0));
+    }
+
+    #[test]
+    fn shape_draft_from_center_gates_non_shape_kinds() {
+        assert!(shape_draft_from_center(DraftKind::Rectangle, true));
+        assert!(shape_draft_from_center(DraftKind::Ellipse, true));
+        assert!(shape_draft_from_center(DraftKind::Polygon, true));
+        assert!(!shape_draft_from_center(DraftKind::Text, true));
+        assert!(!shape_draft_from_center(DraftKind::Rectangle, false));
     }
 
     #[test]
@@ -1809,6 +1848,7 @@ mod tests {
             0.0,
             TodoList::DEFAULT_WIDTH,
             TodoList::default_height(),
+            false,
         );
         let projected_origin = viewport.world_to_screen(box_pos);
         let zoom = viewport.zoom();
@@ -1845,7 +1885,7 @@ mod tests {
             (Markdown::DEFAULT_WIDTH, Markdown::DEFAULT_HEIGHT),
         ] {
             let (box_pos, box_w, box_h) =
-                placed_box(world_cursor, world_cursor, 0.0, default_w, default_h);
+                placed_box(world_cursor, world_cursor, 0.0, default_w, default_h, false);
             let projected_origin = viewport.world_to_screen(box_pos);
             let preview = centered_placement_bounds(cursor, Vec2::new(default_w, default_h), zoom);
 

@@ -497,7 +497,9 @@ impl Editor {
         };
 
         let can_round = path.has_roundable_corners();
-        let show_layers = editing && path.contour_count() > 1;
+        // Always available in Edit Path so users can open the contour list quickly
+        // (single-contour paths still show one row; compound paths list every subpath).
+        let show_layers = editing;
 
         let mut bar = bar
             .section_with(|g| {
