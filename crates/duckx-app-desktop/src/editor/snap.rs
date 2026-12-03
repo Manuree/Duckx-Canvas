@@ -6,7 +6,9 @@ use duckx_core::{
     Axis, SNAP_TARGET_BUDGET, SnapConfig, SnapGuideOverlay, SnapPoint, SnapQuery, SnapRect,
     SnapTargets,
 };
-use gpui::Hsla;
+use duckx_core::SnapKind;
+use gpui::{Hsla, hsla};
+use gpui_duckx::{Column, Popover, PopoverPlacement, Switch};
 
 use super::*;
 
@@ -15,6 +17,8 @@ pub(crate) struct SnapState {
     pub last_guides: Vec<SnapGuideOverlay>,
     /// Alt is held, so the current sample ignores targets.
     pub bypass: bool,
+    /// Options popover next to the bottom zoom control.
+    pub options_open: bool,
 }
 
 impl SnapState {
@@ -22,6 +26,10 @@ impl SnapState {
         self.targets = None;
         self.last_guides.clear();
         self.bypass = false;
+    }
+
+    pub fn close_popovers(&mut self) {
+        self.options_open = false;
     }
 }
 
@@ -31,6 +39,7 @@ impl Default for SnapState {
             targets: None,
             last_guides: Vec::new(),
             bypass: false,
+            options_open: false,
         }
     }
 }
@@ -73,13 +82,15 @@ impl Editor {
 
     fn snap_config(&self) -> SnapConfig {
         let zoom = f64::from(self.session.context().viewport().zoom().max(0.05));
+        let prefs = &self.themes;
         SnapConfig {
             threshold_world: 6.0 / zoom,
-            grid: self
-                .themes
-                .show_grid
+            grid: (prefs.snap_enabled && prefs.snap_to_grid)
                 .then_some(f64::from(crate::project::GRID_WORLD)),
-            enabled: true,
+            enabled: prefs.snap_enabled
+                && (prefs.smart_guides || prefs.snap_to_point || prefs.snap_to_grid),
+            smart_guides: prefs.snap_enabled && prefs.smart_guides,
+            snap_to_point: prefs.snap_enabled && prefs.snap_to_point,
         }
     }
 
@@ -356,12 +367,99 @@ impl Editor {
         )
     }
 
+    /// Bottom-center Snap control rendered left of the zoom pill.
+    pub(crate) fn snap_zoom_control(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity();
+        let enabled = self.themes.snap_enabled;
+        let open = self.snap.options_open;
+        let smart = self.themes.smart_guides;
+        let to_point = self.themes.snap_to_point;
+        let to_grid = self.themes.snap_to_grid;
+
+        let trigger = Button::icon_square(if enabled { "magnet" } else { "magnet-off" })
+            .id("canvas-snap")
+            .small()
+            .selected(enabled || open)
+            .tooltip(if enabled { "Snap on" } else { "Snap off" })
+            .tooltip_description("Snap options")
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.snap.options_open = !this.snap.options_open;
+                        cx.notify();
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+
+        Popover::new("canvas-snap-options")
+            .open(open)
+            .placement(PopoverPlacement::TopCenter)
+            .trigger(trigger)
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.snap.options_open {
+                            this.snap.options_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .child({
+                let view = view.clone();
+                let sw = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Editor, bool)| {
+                    let view = view.clone();
+                    Switch::new(id, on)
+                        .label(label)
+                        .on_toggle(move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                set(this, value);
+                                cx.notify();
+                            });
+                        })
+                        .theme(theme.clone())
+                        .density(density)
+                };
+                Column::new()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(sw("snap-master", "Snap", enabled, |ed, v| {
+                        ed.themes.snap_enabled = v;
+                        if !v {
+                            ed.snap.last_guides.clear();
+                        }
+                    }))
+                    .child(sw("snap-smart-guides", "Smart Guides", smart, |ed, v| {
+                        ed.themes.smart_guides = v;
+                    }))
+                    .child(sw("snap-to-point", "Snap to Point", to_point, |ed, v| {
+                        ed.themes.snap_to_point = v;
+                    }))
+                    .child(sw("snap-to-grid", "Snap to Grid", to_grid, |ed, v| {
+                        ed.themes.snap_to_grid = v;
+                    }))
+            })
+            .theme(theme.clone())
+            .density(density)
+            .into_any_element()
+    }
+
     pub(crate) fn snap_guide_layer(&self, theme: &Theme) -> Option<AnyElement> {
         if self.snap.bypass || self.snap.last_guides.is_empty() {
             return None;
         }
         let viewport = self.session.context().viewport();
-        let accent = to_hsla(theme.accent);
+        let grid_color = to_hsla(theme.text.muted.with_alpha(0.55));
         let mut marks = Vec::new();
         for guide in &self.snap.last_guides {
             match *guide {
@@ -370,7 +468,7 @@ impl Editor {
                     coord,
                     span_min,
                     span_max,
-                    ..
+                    kind,
                 } => {
                     let (from, to) = match axis {
                         Axis::X => (
@@ -382,11 +480,12 @@ impl Editor {
                             viewport.world_to_screen(Vec2::new(span_max as f32, coord as f32)),
                         ),
                     };
-                    marks.push(GuideMark::Line(from, to));
+                    marks.push(GuideMark::Line(from, to, guide_color(kind, grid_color)));
                 }
-                SnapGuideOverlay::TargetPoint { at, .. } => {
+                SnapGuideOverlay::TargetPoint { at, kind } => {
                     marks.push(GuideMark::Cross(
                         viewport.world_to_screen(Vec2::new(at.x as f32, at.y as f32)),
+                        guide_color(kind, grid_color),
                     ));
                 }
             }
@@ -394,14 +493,33 @@ impl Editor {
         if marks.is_empty() {
             return None;
         }
+        // Must fill the stage like CanvasStage paint (`absolute().inset_0()`):
+        // world_to_screen is stage-local, and paint adds `bounds.origin`.
         Some(
-            canvas(
-                |bounds, _, _| bounds,
-                move |bounds, _, window, _| paint_guides(bounds, &marks, accent, window),
-            )
-            .size_full()
-            .into_any_element(),
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, _| paint_guides(bounds, &marks, window),
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
         )
+    }
+}
+
+/// VectorCraft / Illustrator smart-guide magenta (`#FF2D95`).
+fn smart_guide_magenta() -> Hsla {
+    hsla(330.0 / 360.0, 1.0, 0.59, 1.0)
+}
+
+fn guide_color(kind: SnapKind, grid_color: Hsla) -> Hsla {
+    match kind {
+        SnapKind::Grid => grid_color,
+        _ => smart_guide_magenta(),
     }
 }
 
@@ -456,31 +574,31 @@ fn filter_guides_along(guides: Vec<SnapGuideOverlay>, axis: Vec2) -> Vec<SnapGui
 }
 
 enum GuideMark {
-    Line(Vec2, Vec2),
-    Cross(Vec2),
+    Line(Vec2, Vec2, Hsla),
+    Cross(Vec2, Hsla),
 }
 
-fn paint_guides(bounds: Bounds<Pixels>, marks: &[GuideMark], accent: Hsla, window: &mut Window) {
+fn paint_guides(bounds: Bounds<Pixels>, marks: &[GuideMark], window: &mut Window) {
     let origin = bounds.origin;
     for mark in marks {
         match mark {
-            GuideMark::Line(from, to) => {
-                stroke_line(origin, *from, *to, accent, window);
+            GuideMark::Line(from, to, color) => {
+                stroke_line(origin, *from, *to, *color, window);
             }
-            GuideMark::Cross(at) => {
+            GuideMark::Cross(at, color) => {
                 let arm = 4.0;
                 stroke_line(
                     origin,
                     Vec2::new(at.x - arm, at.y),
                     Vec2::new(at.x + arm, at.y),
-                    accent,
+                    *color,
                     window,
                 );
                 stroke_line(
                     origin,
                     Vec2::new(at.x, at.y - arm),
                     Vec2::new(at.x, at.y + arm),
-                    accent,
+                    *color,
                     window,
                 );
             }

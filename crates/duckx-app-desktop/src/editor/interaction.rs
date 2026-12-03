@@ -145,7 +145,9 @@ impl Editor {
                 self.begin_line_draft(true, screen, world, pointer.shift, window, cx)
             }
             ToolKind::Path => self.pen_down(pointer, world, window.modifiers().alt, window, cx),
-            ToolKind::Image => self.prompt_image(world, window, cx),
+            ToolKind::Image => {
+                self.prompt_image(world, window.modifiers().control, window, cx)
+            }
             ToolKind::Text => {
                 self.begin_box_draft(DraftKind::Text, screen, pointer.shift, window, cx)
             }
@@ -494,8 +496,18 @@ impl Editor {
             cx.notify();
             return;
         }
-        if self.path_edit.round_open {
+        if self.path_edit.round_open
+            || self.path_edit.point_tools_open
+            || self.path_edit.reshape_tools_open
+        {
             self.path_edit.round_open = false;
+            self.path_edit.point_tools_open = false;
+            self.path_edit.reshape_tools_open = false;
+            cx.notify();
+            return;
+        }
+        if self.snap.options_open {
+            self.snap.options_open = false;
             cx.notify();
             return;
         }
@@ -564,6 +576,11 @@ impl Editor {
         }
         if self.ascii.char_picker_open {
             self.ascii.char_picker_open = false;
+            cx.notify();
+            return;
+        }
+        if self.path_edit.layer_open {
+            self.path_edit.layer_open = false;
             cx.notify();
             return;
         }
@@ -1100,7 +1117,7 @@ impl Editor {
                 draft.current_screen = screen;
                 draft.constrain = keys.shift;
                 self.snap.bypass = keys.alt;
-                self.commit_box_draft(draft, window, cx);
+                self.commit_box_draft(draft, keys.control, window, cx);
                 self.end_snap();
             }
             Some(Drag::Point(drag)) => {
@@ -1135,7 +1152,14 @@ impl Editor {
             Some(Drag::PointMarquee { anchor, current }) => {
                 self.apply_point_marquee(anchor, current);
             }
-            Some(Drag::Round { .. }) => self.path_edit.round_open = self.path_edit.round.is_some(),
+            Some(Drag::Round { .. }) => {
+                let keep = self.path_edit.round.is_some();
+                self.path_edit.round_open = keep;
+                if keep {
+                    self.path_edit.reshape_tools_open = true;
+                    self.path_edit.point_tools_open = false;
+                }
+            }
             Some(Drag::Ink(draft)) => {
                 let world = self.session.context().viewport().screen_to_world(screen);
                 self.commit_ink_draft(draft, world, cx);

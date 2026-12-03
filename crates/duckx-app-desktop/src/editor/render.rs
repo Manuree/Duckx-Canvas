@@ -252,6 +252,7 @@ impl Render for Editor {
                     });
                 }
             })
+            .zoom_leading(self.snap_zoom_control(&theme, density, cx))
             .stage_size(size(px(screen.x), px(screen.y)))
             .on_tool({
                 let view = cx.entity();
@@ -368,7 +369,7 @@ impl Render for Editor {
                         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
                         this.last_cursor_screen = Some(screen);
                         let world = this.session.context().viewport().screen_to_world(screen);
-                        let _ = this.place_files_at(world, &paths, true, Some(window), cx);
+                        let _ = this.place_files_at(world, &paths, true, false, Some(window), cx);
                     });
                 }
             })
@@ -380,11 +381,12 @@ impl Render for Editor {
             })
             .on_pointer_move({
                 let view = cx.entity();
-                move |pointer, _, cx| {
+                move |pointer, window, cx| {
                     view.update(cx, |this, cx| {
                         let screen =
                             Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
                         this.last_cursor_screen = Some(screen);
+                        this.disarm_continuous_place_if_needed(window.modifiers().control, cx);
                         let placing =
                             this.nodes.output_place.is_some() || this.is_placing_asset();
                         if placing
@@ -1164,6 +1166,10 @@ impl Render for Editor {
             self.ascii_char_picker_overlay(window.viewport_size(), &theme, density, cx)
         {
             workspace = workspace.overlay(picker_modal);
+        } else if let Some(layer_modal) =
+            self.path_layer_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            workspace = workspace.overlay(layer_modal);
         }
         div()
             .size_full()
@@ -1181,15 +1187,15 @@ impl Render for Editor {
 }
 
 fn stack_stage_layers(layers: Vec<AnyElement>) -> Option<AnyElement> {
-    match layers.len() {
-        0 => None,
-        1 => layers.into_iter().next(),
-        _ => {
-            let mut layer = div().absolute().inset_0();
-            for child in layers {
-                layer = layer.child(child);
-            }
-            Some(layer.into_any_element())
-        }
+    if layers.is_empty() {
+        return None;
     }
+    // Always pin to the stage surface. A lone `size_full()` child without
+    // `absolute().inset_0()` can lay out outside the stage and shift overlays
+    // (smart guides) relative to painted shapes.
+    let mut layer = div().absolute().inset_0();
+    for child in layers {
+        layer = layer.child(div().absolute().inset_0().child(child));
+    }
+    Some(layer.into_any_element())
 }

@@ -264,6 +264,9 @@ impl Editor {
         if self.handle_group_shortcut(ev, cx) {
             return true;
         }
+        if self.handle_path_select_shortcut(ev, cx) {
+            return true;
+        }
         if self.handle_ascii_edit_key(ev, cx) {
             return true;
         }

@@ -8,6 +8,7 @@ impl Editor {
         world: Vec2,
         paths: &[PathBuf],
         from_drop: bool,
+        keep_tool: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -156,7 +157,7 @@ impl Editor {
             placed_count = ids.len();
             self.bento.popover_open = false;
             self.bento.session = None;
-            self.session.set_tool(ToolKind::Select);
+            self.finish_creation_tool(keep_tool);
         }
 
         if let Some(window) = window {
@@ -164,7 +165,15 @@ impl Editor {
         }
 
         if !comic_consumed_images && !image_paths.is_empty() {
-            self.start_async_image_import(world, image_paths, from_drop, skipped, placed_count, cx);
+            self.start_async_image_import(
+                world,
+                image_paths,
+                from_drop,
+                keep_tool,
+                skipped,
+                placed_count,
+                cx,
+            );
             return true;
         }
 
@@ -204,6 +213,7 @@ impl Editor {
         world: Vec2,
         image_paths: Vec<PathBuf>,
         from_drop: bool,
+        keep_tool: bool,
         initial_skipped: usize,
         doc_placed_count: usize,
         cx: &mut Context<Self>,
@@ -351,6 +361,7 @@ impl Editor {
                             world,
                             loaded_images,
                             from_drop,
+                            keep_tool,
                             initial_skipped + skipped_images,
                             doc_placed_count,
                             was_cancelled,
@@ -372,6 +383,7 @@ impl Editor {
         world: Vec2,
         loaded_images: Vec<(String, Vec<u8>, f32, f32)>,
         from_drop: bool,
+        keep_tool: bool,
         skipped: usize,
         doc_placed_count: usize,
         was_cancelled: bool,
@@ -477,7 +489,7 @@ impl Editor {
             }
             self.bento.popover_open = false;
             self.bento.session = None;
-            self.session.set_tool(ToolKind::Select);
+            self.finish_creation_tool(keep_tool);
         }
 
         if was_cancelled {

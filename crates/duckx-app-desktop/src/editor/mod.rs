@@ -481,6 +481,8 @@ struct PolygonPending {
     width: f32,
     height: f32,
     sides: u32,
+    /// Ctrl was held when the box draft finished — keep Polygon after commit.
+    keep_tool: bool,
 }
 
 #[cfg(test)]
@@ -776,7 +778,6 @@ impl TaskUiState {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct PathEditState {
     pub(crate) pen: Option<PenDraft>,
     points: Vec<usize>,
@@ -786,11 +787,49 @@ pub(crate) struct PathEditState {
     pub(crate) round: Option<RoundBase>,
     /// Radius popup, open after a corner click or drag is released.
     pub(crate) round_open: bool,
+    /// Point-edit tools popover (Add line / Add point / Delete point).
+    pub(crate) point_tools_open: bool,
+    /// Reshape tools popover (Corner / Curve / Round).
+    pub(crate) reshape_tools_open: bool,
     /// Pathfinder extras popover (Trim, Merge, Crop, Outline Stroke).
     pub(crate) pathfinder_more_open: bool,
+    /// Floating Path Layers modal (compound contour list).
+    pub(crate) layer_open: bool,
+    /// Floating geometry remembered for the Path Layers modal.
+    layer_geometry: Option<ModalGeometry>,
+    /// Scroll handle for the Path Layers body.
+    layer_scroll: ScrollHandle,
+}
+
+impl Default for PathEditState {
+    fn default() -> Self {
+        Self {
+            pen: None,
+            points: Vec::new(),
+            active_contour: 0,
+            tool: PathEditTool::Select,
+            round_radius: 0.0,
+            round: None,
+            round_open: false,
+            point_tools_open: false,
+            reshape_tools_open: false,
+            pathfinder_more_open: false,
+            layer_open: false,
+            layer_geometry: None,
+            layer_scroll: ScrollHandle::new(),
+        }
+    }
 }
 
 impl PathEditState {
+    fn close_popovers(&mut self) {
+        self.round_open = false;
+        self.point_tools_open = false;
+        self.reshape_tools_open = false;
+        self.pathfinder_more_open = false;
+        self.layer_open = false;
+    }
+
     fn reset(&mut self) {
         self.pen = None;
         self.points.clear();
@@ -798,8 +837,7 @@ impl PathEditState {
         self.tool = PathEditTool::Select;
         self.round = None;
         self.round_radius = 0.0;
-        self.round_open = false;
-        self.pathfinder_more_open = false;
+        self.close_popovers();
     }
 }
 
@@ -907,6 +945,9 @@ pub struct Editor {
     pub(crate) path_edit: PathEditState,
     /// Last stage-local cursor position for placement preview (Bookmark, Code, Markdown, TodoList, etc.).
     placement_cursor: Option<Vec2>,
+    /// Ctrl-held create/place for Image/Text/Shape: stay on the tool until Ctrl
+    /// is released (shape/text) or Escape / tool switch (image after file dialog).
+    continuous_place_armed: bool,
     scheduled: ScheduledUiState,
     pub(crate) ascii: AsciiEditState,
     pub(crate) comic: ComicEditState,
@@ -971,6 +1012,7 @@ impl Editor {
             polygon_pending: None,
             path_edit: PathEditState::default(),
             placement_cursor: None,
+            continuous_place_armed: false,
             scheduled: ScheduledUiState::default(),
             ascii: AsciiEditState::new(),
             comic: ComicEditState::default(),
@@ -1093,8 +1135,8 @@ impl Editor {
     pub(crate) fn close_transient_popovers(&mut self) {
         self.picker = None;
         self.stroke_dash_open = None;
-        self.path_edit.round_open = false;
-        self.path_edit.pathfinder_more_open = false;
+        self.path_edit.close_popovers();
+        self.snap.close_popovers();
         self.styles.close_popovers();
         self.bento.close();
         self.frame_sync.close_popovers();
@@ -1134,6 +1176,7 @@ impl Editor {
         self.quick_look = None;
         self.asset_focus = None;
         self.placement_cursor = None;
+        self.continuous_place_armed = false;
         self.last_paste = None;
         self.bento.close();
         self.cancel_rectangle_from_bounds();
@@ -1261,6 +1304,7 @@ impl Editor {
         if !has_placement_preview(next_tool) {
             self.placement_cursor = None;
         }
+        self.continuous_place_armed = false;
         if id == "draw" {
             self.draw_tool_mode = DrawToolMode::Pen;
         }
@@ -1661,6 +1705,7 @@ mod tests {
             width: 120.0,
             height: 120.0,
             sides: POLYGON_SIDES,
+            keep_tool: false,
         });
         let mut drag = None;
 
@@ -1696,6 +1741,7 @@ mod tests {
             width: 120.0,
             height: 120.0,
             sides: POLYGON_SIDES,
+            keep_tool: false,
         });
         let mut drag = None;
 

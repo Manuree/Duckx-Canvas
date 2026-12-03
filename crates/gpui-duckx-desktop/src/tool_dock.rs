@@ -321,9 +321,7 @@ impl ToolDock {
             SubmenuItem::action("line", "Line")
                 .icon("minus")
                 .shortcut("L"),
-            SubmenuItem::action("arrow", "Arrow")
-                .icon("arrow-right")
-                .shortcut("A"),
+            SubmenuItem::action("arrow", "Arrow").icon("arrow-right"),
         ])
     }
 

@@ -10,6 +10,7 @@ impl Editor {
     pub(super) fn prompt_image(
         &mut self,
         world: Vec2,
+        keep_tool: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -30,7 +31,9 @@ impl Editor {
                     return;
                 }
             };
-            let _ = this.update(cx, |this, cx| this.place_image_files(world, &paths, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.place_image_files(world, &paths, keep_tool, cx)
+            });
         })
         .detach();
     }
@@ -151,7 +154,7 @@ impl Editor {
                 true
             }
             ClipboardPasteAction::ExternalFiles(paths) => {
-                self.place_files_at(base_anchor, &paths, false, Some(window), cx)
+                self.place_files_at(base_anchor, &paths, false, false, Some(window), cx)
             }
             ClipboardPasteAction::ExternalImage {
                 bytes,
@@ -425,8 +428,9 @@ impl Editor {
         &mut self,
         world: Vec2,
         paths: &[PathBuf],
+        keep_tool: bool,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.place_files_at(world, paths, false, None, cx);
+        let _ = self.place_files_at(world, paths, false, keep_tool, None, cx);
     }
 }

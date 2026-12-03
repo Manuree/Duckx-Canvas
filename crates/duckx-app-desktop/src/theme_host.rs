@@ -27,6 +27,12 @@ pub struct ThemeHost {
     status: Option<ThemeEditorStatus>,
     pub settings_tab: SettingsTab,
     pub show_grid: bool,
+    /// Master snap toggle (gates Smart Guides / Snap to Point / Snap to Grid).
+    pub snap_enabled: bool,
+    /// Align to edges and centers while snapping.
+    pub smart_guides: bool,
+    /// Snap dragged points onto anchors.
+    pub snap_to_point: bool,
     pub snap_to_grid: bool,
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
@@ -52,7 +58,11 @@ impl ThemeHost {
             status: None,
             settings_tab: SettingsTab::Appearance,
             show_grid: true,
-            snap_to_grid: true,
+            // VectorCraft defaults: Smart Guides + Snap to Point on, Snap to Grid off.
+            snap_enabled: true,
+            smart_guides: true,
+            snap_to_point: true,
+            snap_to_grid: false,
             topbar_recent_enabled: config.topbar_recent_enabled,
             panel_opacity: 0.85,
             bento_gap: gpui_duckx::chrome_layout::CANVAS_BENTO_GAP,

@@ -51,6 +51,10 @@ pub struct SnapConfig {
     pub threshold_world: f64,
     pub grid: Option<f64>,
     pub enabled: bool,
+    /// Align to object edges / centers / path guides (Smart Guides).
+    pub smart_guides: bool,
+    /// Snap dragged points onto anchors.
+    pub snap_to_point: bool,
 }
 
 /// A guide the canvas paints for one winning snap.
@@ -420,95 +424,99 @@ fn best_axis(
     }
     let tol = cfg.threshold_world;
     let mut best: Option<AxisHit> = None;
-    let lines = match axis {
-        Axis::X => targets.x_lines.as_slice(),
-        Axis::Y => targets.y_lines.as_slice(),
-    };
-    let start = lines.partition_point(|line| line.coord < probe - tol);
-    for line in lines[start..]
-        .iter()
-        .take_while(|line| line.coord <= probe + tol)
-    {
-        offer(
-            &mut best,
-            AxisHit {
-                delta: line.coord - probe,
-                coord: line.coord,
-                kind: line.kind,
-                span_min: line.span_min,
-                span_max: line.span_max,
-                marker: None,
-            },
-        );
-    }
-    match axis {
-        Axis::X => {
-            let start = targets
-                .anchors
-                .partition_point(|anchor| anchor.at.x < probe - tol);
-            for anchor in targets.anchors[start..]
-                .iter()
-                .take_while(|anchor| anchor.at.x <= probe + tol)
-            {
-                offer(
-                    &mut best,
-                    AxisHit {
-                        delta: anchor.at.x - probe,
-                        coord: anchor.at.x,
-                        kind: SnapKind::Anchor,
-                        span_min: anchor.at.y,
-                        span_max: anchor.at.y,
-                        marker: Some(anchor.at),
-                    },
-                );
-            }
-        }
-        Axis::Y => {
-            let start = targets
-                .anchor_y_order
-                .partition_point(|&index| targets.anchors[index as usize].at.y < probe - tol);
-            for &index in targets.anchor_y_order[start..]
-                .iter()
-                .take_while(|&index| targets.anchors[*index as usize].at.y <= probe + tol)
-            {
-                let anchor = targets.anchors[index as usize];
-                offer(
-                    &mut best,
-                    AxisHit {
-                        delta: anchor.at.y - probe,
-                        coord: anchor.at.y,
-                        kind: SnapKind::Anchor,
-                        span_min: anchor.at.x,
-                        span_max: anchor.at.x,
-                        marker: Some(anchor.at),
-                    },
-                );
-            }
+    if cfg.smart_guides {
+        let lines = match axis {
+            Axis::X => targets.x_lines.as_slice(),
+            Axis::Y => targets.y_lines.as_slice(),
+        };
+        let start = lines.partition_point(|line| line.coord < probe - tol);
+        for line in lines[start..]
+            .iter()
+            .take_while(|line| line.coord <= probe + tol)
+        {
+            offer(
+                &mut best,
+                AxisHit {
+                    delta: line.coord - probe,
+                    coord: line.coord,
+                    kind: line.kind,
+                    span_min: line.span_min,
+                    span_max: line.span_max,
+                    marker: None,
+                },
+            );
         }
     }
-    for extra in extra_anchors {
-        let coord = match axis {
-            Axis::X => extra.x,
-            Axis::Y => extra.y,
-        };
-        if (coord - probe).abs() > tol {
-            continue;
+    if cfg.snap_to_point {
+        match axis {
+            Axis::X => {
+                let start = targets
+                    .anchors
+                    .partition_point(|anchor| anchor.at.x < probe - tol);
+                for anchor in targets.anchors[start..]
+                    .iter()
+                    .take_while(|anchor| anchor.at.x <= probe + tol)
+                {
+                    offer(
+                        &mut best,
+                        AxisHit {
+                            delta: anchor.at.x - probe,
+                            coord: anchor.at.x,
+                            kind: SnapKind::Anchor,
+                            span_min: anchor.at.y,
+                            span_max: anchor.at.y,
+                            marker: Some(anchor.at),
+                        },
+                    );
+                }
+            }
+            Axis::Y => {
+                let start = targets
+                    .anchor_y_order
+                    .partition_point(|&index| targets.anchors[index as usize].at.y < probe - tol);
+                for &index in targets.anchor_y_order[start..]
+                    .iter()
+                    .take_while(|&index| targets.anchors[*index as usize].at.y <= probe + tol)
+                {
+                    let anchor = targets.anchors[index as usize];
+                    offer(
+                        &mut best,
+                        AxisHit {
+                            delta: anchor.at.y - probe,
+                            coord: anchor.at.y,
+                            kind: SnapKind::Anchor,
+                            span_min: anchor.at.x,
+                            span_max: anchor.at.x,
+                            marker: Some(anchor.at),
+                        },
+                    );
+                }
+            }
         }
-        let (span_min, span_max) = match axis {
-            Axis::X => (extra.y, extra.y),
-            Axis::Y => (extra.x, extra.x),
-        };
-        offer(
-            &mut best,
-            AxisHit {
-                delta: coord - probe,
-                coord,
-                kind: SnapKind::Anchor,
-                span_min,
-                span_max,
-                marker: Some(*extra),
-            },
-        );
+        for extra in extra_anchors {
+            let coord = match axis {
+                Axis::X => extra.x,
+                Axis::Y => extra.y,
+            };
+            if (coord - probe).abs() > tol {
+                continue;
+            }
+            let (span_min, span_max) = match axis {
+                Axis::X => (extra.y, extra.y),
+                Axis::Y => (extra.x, extra.x),
+            };
+            offer(
+                &mut best,
+                AxisHit {
+                    delta: coord - probe,
+                    coord,
+                    kind: SnapKind::Anchor,
+                    span_min,
+                    span_max,
+                    marker: Some(*extra),
+                },
+            );
+        }
     }
     if let Some(spacing) = cfg
         .grid
@@ -585,6 +593,8 @@ mod tests {
             threshold_world: threshold,
             grid,
             enabled: true,
+            smart_guides: true,
+            snap_to_point: true,
         }
     }
 

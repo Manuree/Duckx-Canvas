@@ -448,7 +448,6 @@ impl Editor {
     fn path_bar(&self, theme: &Theme, density: Density, cx: &mut Context<Self>) -> ObjectBar {
         let view = cx.entity();
         let editing = self.session.context().mode() == EditorMode::EditPath;
-        let tool = self.path_edit.tool;
 
         let mode_btn =
             ObjectBarItem::icon_button("path-mode", if editing { "vector-bezier" } else { "box" })
@@ -471,73 +470,23 @@ impl Editor {
         let mut bar = ObjectBar::empty().id("canvas-path-bar").section([mode_btn]);
 
         if editing {
-            let edit_button =
-                |id: &'static str, icon: &'static str, tip: &'static str, kind: PathEditTool| {
+            let select_point = ObjectBarItem::icon_button("path-select-point", "click")
+                .selected(self.path_edit.tool == PathEditTool::Select)
+                .tooltip("Select points")
+                .tooltip_shortcut("A")
+                .on_click({
                     let view = view.clone();
-                    ObjectBarItem::icon_button(id, icon)
-                        .selected(tool == kind)
-                        .tooltip(tip)
-                        .on_click(move |_, cx| {
-                            view.update(cx, |this, cx| {
-                                let next = if this.path_edit.tool == kind {
-                                    PathEditTool::Select
-                                } else {
-                                    kind
-                                };
-                                this.path_edit.tool = next;
-                                if next != PathEditTool::AddLine {
-                                    this.path_edit.pen = None;
-                                }
-                                if next != PathEditTool::RoundCorner {
-                                    this.path_edit.round = None;
-                                    this.path_edit.round_open = false;
-                                }
-                                cx.notify();
-                            });
-                        })
-                };
-
-            bar = bar.section_with(|g| {
-                g.item(edit_button(
-                    "path-add-line",
-                    "pointer-bolt",
-                    "Add line",
-                    PathEditTool::AddLine,
-                ))
-                .item(edit_button(
-                    "path-add-point",
-                    "pointer-plus",
-                    "Add point",
-                    PathEditTool::AddPoint,
-                ))
-                .item(edit_button(
-                    "path-delete-point",
-                    "pointer-minus",
-                    "Delete point",
-                    PathEditTool::DeletePoint,
-                ))
-                .item(
-                    ObjectBarItem::icon_button("path-corner", "stroke-dynamic")
-                        .tooltip("Corner point")
-                        .on_click({
-                            let view = view.clone();
-                            move |_, cx| {
-                                view.update(cx, |this, cx| this.reshape_points(cx, false));
-                            }
-                        }),
-                )
-                .item(
-                    ObjectBarItem::icon_button("path-curve", "stroke-curved")
-                        .tooltip("Curved point")
-                        .on_click({
-                            let view = view.clone();
-                            move |_, cx| {
-                                view.update(cx, |this, cx| this.reshape_points(cx, true));
-                            }
-                        }),
-                )
-                .item(self.round_corner_item(cx))
-            });
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.activate_path_select_tool(cx);
+                        });
+                    }
+                });
+            bar = bar.section([
+                ObjectBarItem::from(select_point),
+                ObjectBarItem::from(self.path_point_tools_item(cx)),
+                ObjectBarItem::from(self.path_reshape_tools_item(cx)),
+            ]);
         }
 
         let Some(active_id) = self.session.context().selection().active() else {
@@ -548,6 +497,7 @@ impl Editor {
         };
 
         let can_round = path.has_roundable_corners();
+        let show_layers = editing && path.contour_count() > 1;
 
         let mut bar = bar
             .section_with(|g| {
@@ -632,21 +582,19 @@ impl Editor {
                     }),
             ]);
         }
-        if !editing && self.pathfinder_ids().is_some() {
-            bar = bar.section(self.pathfinder_bar_items(cx));
-        } else if !editing
+        if !editing
             && self
                 .uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))
                 .is_some()
         {
-            bar = bar.section([self.pathfinder_extras_item(cx)]);
+            bar = bar.section([self.pathfinder_item(cx)]);
         }
         if !editing && self.session.selection().len() >= 2 {
             bar = bar.section([
                 ObjectBarItem::icon_button("path-make-compound", "layers-linked")
                     .tooltip("Make compound path")
                     .on_click({
-                        let view = view;
+                        let view = view.clone();
                         move |_, cx| {
                             view.update(cx, |this, cx| {
                                 this.make_compound_selection(cx);
@@ -656,6 +604,24 @@ impl Editor {
             ]);
         } else if !editing && self.session.selection().len() == 1 {
             bar = bar.section([self.embed_link_item(active_id, cx)]);
+        }
+        if show_layers {
+            bar = bar.section([ObjectBarItem::icon_button("path-layers", "stack-2")
+                .selected(self.path_edit.layer_open)
+                .tooltip("Path Layers")
+                .on_click({
+                    let view = view;
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.path_edit.layer_open = !this.path_edit.layer_open;
+                            this.path_edit.point_tools_open = false;
+                            this.path_edit.reshape_tools_open = false;
+                            this.path_edit.round_open = false;
+                            this.path_edit.pathfinder_more_open = false;
+                            cx.notify();
+                        });
+                    }
+                })]);
         }
         bar.theme(theme.clone()).density(density)
     }
@@ -951,74 +917,302 @@ impl Editor {
             })
     }
 
-    fn round_corner_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
+    fn path_point_tools_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
         let view = cx.entity();
-        let open = self.path_edit.round_open && self.path_edit.round.is_some();
-        let radius = self.path_edit.round_radius;
+        let open = self.path_edit.point_tools_open;
+        let tool = self.path_edit.tool;
+        let active = matches!(
+            tool,
+            PathEditTool::AddLine | PathEditTool::AddPoint | PathEditTool::DeletePoint
+        );
+        let icon = match tool {
+            PathEditTool::AddLine => "pointer-bolt",
+            PathEditTool::DeletePoint => "pointer-minus",
+            _ => "pointer-plus",
+        };
+        let tip = match tool {
+            PathEditTool::AddLine => "Add line",
+            PathEditTool::DeletePoint => "Delete point",
+            PathEditTool::AddPoint => "Add point",
+            _ => "Point tools",
+        };
 
-        ObjectBarItem::popover("path-round", "border-corner-rounded")
-            .selected(self.path_edit.tool == PathEditTool::RoundCorner)
-            .tooltip("Round corner")
-            .open(open)
-            .placement(PopoverPlacement::BottomLeft)
-            .frame(Frame::medium().row().align_center())
+        let mut trigger = ObjectBarItem::icon_button("path-point-tools-btn", icon)
+            .selected(open || active)
             .on_click({
                 let view = view.clone();
                 move |_, cx| {
                     view.update(cx, |this, cx| {
-                        let next = if this.path_edit.tool == PathEditTool::RoundCorner {
-                            PathEditTool::Select
-                        } else {
-                            PathEditTool::RoundCorner
-                        };
-                        this.path_edit.tool = next;
-                        this.path_edit.pen = None;
-                        if next != PathEditTool::RoundCorner {
-                            this.path_edit.round = None;
-                            this.path_edit.round_open = false;
-                        }
+                        let opening = !this.path_edit.point_tools_open;
+                        this.path_edit.point_tools_open = opening;
+                        this.path_edit.reshape_tools_open = false;
+                        this.path_edit.round_open = false;
+                        this.path_edit.pathfinder_more_open = false;
+                        this.stroke_dash_open = None;
+                        this.picker = None;
+                        this.styles.presets_open = false;
                         cx.notify();
                     });
                 }
+            });
+        if !open {
+            trigger = trigger.tooltip(tip).tooltip_description("Point tools");
+        }
+
+        ObjectBarItem::popover_for("path-point-tools", trigger)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.path_edit.point_tools_open {
+                            this.path_edit.point_tools_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
             })
-            .content(move |theme, density| {
-                Frame::small()
-                    .transparent()
-                    .row()
-                    .align_center()
-                    .theme(theme.clone())
-                    .density(density)
-                    .child(
-                        UiText::new("Radius")
-                            .xs()
-                            .secondary()
-                            .nowrap()
-                            .theme(theme.clone())
-                            .density(density),
-                    )
-                    .child(
-                        NumberInput::new("path-round-radius", radius, 0.0..=512.0)
-                            .integer()
-                            .compact()
-                            .show_steppers(false)
-                            .show_label(false)
-                            .width(NumberInput::compact_digits_width(3, theme, density))
-                            .tooltip("Corner radius")
-                            .on_change({
-                                let view = view.clone();
-                                move |value, _, cx| {
+            .content({
+                let view = view.clone();
+                move |theme, density| {
+                    let tool_btn =
+                        |id: &'static str, icon: &'static str, tip: &'static str, kind: PathEditTool| {
+                            let selected = tool == kind;
+                            let view = view.clone();
+                            Button::icon_square(icon)
+                                .id(id)
+                                .small()
+                                .selected(selected)
+                                .tooltip(tip)
+                                .on_click(move |_, cx| {
                                     view.update(cx, |this, cx| {
-                                        this.path_edit.round_radius = value.max(0.0);
-                                        if let Some(base) = this.path_edit.round.clone() {
-                                            this.apply_round(base.id, base.indexes, cx);
+                                        let next = if this.path_edit.tool == kind {
+                                            PathEditTool::Select
+                                        } else {
+                                            kind
+                                        };
+                                        this.path_edit.tool = next;
+                                        this.path_edit.point_tools_open = false;
+                                        if next != PathEditTool::AddLine {
+                                            this.path_edit.pen = None;
                                         }
+                                        this.path_edit.round = None;
+                                        this.path_edit.round_open = false;
+                                        cx.notify();
                                     });
-                                }
-                            })
-                            .theme(theme.clone())
-                            .density(density),
-                    )
-                    .into_any_element()
+                                })
+                                .theme(theme.clone())
+                                .density(density)
+                        };
+                    Row::new()
+                        .gap_small()
+                        .align_center(true)
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(tool_btn(
+                            "path-add-line",
+                            "pointer-bolt",
+                            "Add line",
+                            PathEditTool::AddLine,
+                        ))
+                        .child(tool_btn(
+                            "path-add-point",
+                            "pointer-plus",
+                            "Add point",
+                            PathEditTool::AddPoint,
+                        ))
+                        .child(tool_btn(
+                            "path-delete-point",
+                            "pointer-minus",
+                            "Delete point",
+                            PathEditTool::DeletePoint,
+                        ))
+                        .into_any_element()
+                }
+            })
+    }
+
+    fn path_reshape_tools_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
+        let view = cx.entity();
+        let round_active = self.path_edit.tool == PathEditTool::RoundCorner;
+        let show_radius = self.path_edit.round_open && self.path_edit.round.is_some();
+        let open = self.path_edit.reshape_tools_open || show_radius;
+        let radius = self.path_edit.round_radius;
+        let icon = if round_active {
+            "border-corner-rounded"
+        } else {
+            "stroke-curved"
+        };
+        let tip = if round_active {
+            "Round corner"
+        } else {
+            "Reshape points"
+        };
+
+        let mut trigger = ObjectBarItem::icon_button("path-reshape-tools-btn", icon)
+            .selected(open || round_active)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let opening = !(this.path_edit.reshape_tools_open
+                            || (this.path_edit.round_open && this.path_edit.round.is_some()));
+                        this.path_edit.reshape_tools_open = opening;
+                        this.path_edit.round_open = opening && this.path_edit.round.is_some();
+                        this.path_edit.point_tools_open = false;
+                        this.path_edit.pathfinder_more_open = false;
+                        this.stroke_dash_open = None;
+                        this.picker = None;
+                        this.styles.presets_open = false;
+                        cx.notify();
+                    });
+                }
+            });
+        if !open {
+            trigger = trigger.tooltip(tip).tooltip_description("Reshape tools");
+        }
+
+        ObjectBarItem::popover_for("path-reshape-tools", trigger)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.path_edit.reshape_tools_open || this.path_edit.round_open {
+                            this.path_edit.reshape_tools_open = false;
+                            this.path_edit.round_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content({
+                let view = view.clone();
+                move |theme, density| {
+                    let action_btn =
+                        |id: &'static str, icon: &'static str, tip: &'static str, curve: bool| {
+                            let view = view.clone();
+                            Button::icon_square(icon)
+                                .id(id)
+                                .small()
+                                .tooltip(tip)
+                                .on_click(move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.path_edit.reshape_tools_open = false;
+                                        this.path_edit.round_open = false;
+                                        this.reshape_points(cx, curve);
+                                    });
+                                })
+                                .theme(theme.clone())
+                                .density(density)
+                        };
+                    let round_btn = Button::icon_square("border-corner-rounded")
+                        .id("path-round")
+                        .small()
+                        .selected(round_active)
+                        .tooltip("Round corner")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    let next = if this.path_edit.tool == PathEditTool::RoundCorner {
+                                        PathEditTool::Select
+                                    } else {
+                                        PathEditTool::RoundCorner
+                                    };
+                                    this.path_edit.tool = next;
+                                    this.path_edit.pen = None;
+                                    this.path_edit.reshape_tools_open = false;
+                                    if next != PathEditTool::RoundCorner {
+                                        this.path_edit.round = None;
+                                        this.path_edit.round_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .theme(theme.clone())
+                        .density(density);
+
+                    let mut row = Row::new()
+                        .gap_small()
+                        .align_center(true)
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(action_btn(
+                            "path-corner",
+                            "stroke-dynamic",
+                            "Corner point",
+                            false,
+                        ))
+                        .child(action_btn(
+                            "path-curve",
+                            "stroke-curved",
+                            "Curved point",
+                            true,
+                        ))
+                        .child(round_btn);
+
+                    if show_radius {
+                        row = row
+                            .child(
+                                Divider::vertical()
+                                    .length(px(density.sizes().chip))
+                                    .theme(theme.clone()),
+                            )
+                            .child(
+                                Frame::small()
+                                    .transparent()
+                                    .row()
+                                    .align_center()
+                                    .theme(theme.clone())
+                                    .density(density)
+                                    .child(
+                                        UiText::new("Radius")
+                                            .xs()
+                                            .secondary()
+                                            .nowrap()
+                                            .theme(theme.clone())
+                                            .density(density),
+                                    )
+                                    .child(
+                                        NumberInput::new("path-round-radius", radius, 0.0..=512.0)
+                                            .integer()
+                                            .compact()
+                                            .show_steppers(false)
+                                            .show_label(false)
+                                            .width(NumberInput::compact_digits_width(
+                                                3, theme, density,
+                                            ))
+                                            .tooltip("Corner radius")
+                                            .on_change({
+                                                let view = view.clone();
+                                                move |value, _, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.path_edit.round_radius = value.max(0.0);
+                                                        if let Some(base) =
+                                                            this.path_edit.round.clone()
+                                                        {
+                                                            this.apply_round(
+                                                                base.id,
+                                                                base.indexes,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            })
+                                            .theme(theme.clone())
+                                            .density(density),
+                                    ),
+                            );
+                    }
+                    row.into_any_element()
+                }
             })
     }
 

@@ -2,7 +2,10 @@
 
 use duckx_core::PathfinderOp;
 use gpui::AnyElement;
-use gpui_duckx::{Button, CanvasOutlineContour, Frame, ObjectBarItem, PopoverPlacement};
+use gpui_duckx::{
+    Button, CanvasOutlineContour, Column, Divider, Frame, ObjectBarItem, PopoverPlacement, Row,
+    chrome_layout,
+};
 
 use super::*;
 
@@ -410,6 +413,70 @@ impl Editor {
             .min(path.contour_count().saturating_sub(1))
     }
 
+    /// Switch to the path Select Points tool (Illustrator-style Direct Selection).
+    pub(crate) fn activate_path_select_tool(&mut self, cx: &mut Context<Self>) {
+        self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.pen = None;
+        self.path_edit.round = None;
+        self.path_edit.round_open = false;
+        self.path_edit.point_tools_open = false;
+        self.path_edit.reshape_tools_open = false;
+        self.path_edit.pathfinder_more_open = false;
+        cx.notify();
+    }
+
+    /// `A` activates Select Points while editing a path (or enters Edit Path first).
+    pub(super) fn handle_path_select_shortcut(
+        &mut self,
+        ev: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = ev.keystroke.modifiers;
+        if mods.control || mods.platform || mods.alt || mods.shift {
+            return false;
+        }
+        if !ev.keystroke.key.eq_ignore_ascii_case("a") {
+            return false;
+        }
+        if self.inline_edit.target.is_some()
+            || self.session.active_modal().is_some()
+            || self.place_search.is_open()
+            || self.chrome.settings_open
+        {
+            return false;
+        }
+        match self.session.context().mode() {
+            EditorMode::EditPath => {
+                self.activate_path_select_tool(cx);
+                true
+            }
+            EditorMode::Object if self.selected_path().is_some() => {
+                self.enter_path_edit(None);
+                self.activate_path_select_tool(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn select_path_contour(&mut self, contour: usize) {
+        let Some((_, path, _)) = self.selected_path() else {
+            return;
+        };
+        let count = path.contour_count();
+        if count == 0 {
+            return;
+        }
+        let next = contour.min(count - 1);
+        let point_count = path.contour_points(next).len();
+        self.path_edit.active_contour = next;
+        self.path_edit.points = (0..point_count).collect();
+        self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.round = None;
+        self.path_edit.round_open = false;
+        self.path_edit.pen = None;
+    }
+
     pub(crate) fn toggle_path_edit(&mut self, id: Option<ObjectId>) {
         if self.session.context().mode() == EditorMode::EditAscii {
             self.exit_ascii_edit_mode();
@@ -420,17 +487,6 @@ impl Editor {
             return;
         }
         if self.session.context().mode() == EditorMode::EditPath {
-            if id.is_none()
-                && let Some((_, path, _)) = self.selected_path()
-                && path.is_compound()
-                && self.path_edit.active_contour + 1 < path.contour_count()
-            {
-                self.path_edit.active_contour += 1;
-                self.path_edit.points.clear();
-                self.path_edit.round = None;
-                self.path_edit.round_open = false;
-                return;
-            }
             self.exit_path_edit();
             return;
         }
@@ -467,6 +523,7 @@ impl Editor {
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
         self.path_edit.round_open = false;
+        self.path_edit.layer_open = false;
         self.stroke_dash_open = None;
         self.path_edit.pen = None;
     }
@@ -481,6 +538,7 @@ impl Editor {
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
         self.path_edit.round_open = false;
+        self.path_edit.layer_open = false;
         self.stroke_dash_open = None;
     }
 
@@ -504,57 +562,18 @@ impl Editor {
             self.begin_select(pointer, window, cx);
             return;
         };
-        let mut contour = self.active_contour_for(&path);
         let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, path.size());
-        let hit_in_contour = |c: usize| {
-            (
-                hit_outline_handle(&outline, c, screen),
-                hit_outline_anchor(&outline, c, screen, ANCHOR_HIT),
-            )
-        };
-        let (mut hit_handle, mut hit_anchor) = hit_in_contour(contour);
-        if hit_handle.is_none() && hit_anchor.is_none() && outline.contours.len() > 1 {
-            for other in 0..outline.contours.len() {
-                if other == contour {
-                    continue;
-                }
-                let (h, a) = hit_in_contour(other);
-                if h.is_some() || a.is_some() {
-                    contour = other;
-                    self.path_edit.active_contour = other;
-                    self.path_edit.points.clear();
-                    self.path_edit.round = None;
-                    self.path_edit.round_open = false;
-                    hit_handle = h;
-                    hit_anchor = a;
-                    break;
-                }
-            }
+        let prefer = self.active_contour_for(&path);
+        let (contour, hit_handle, hit_anchor) = hit_edit_target(&outline, prefer, screen);
+        if contour != self.path_edit.active_contour {
+            self.path_edit.active_contour = contour;
+            self.path_edit.points.clear();
+            self.path_edit.round = None;
+            self.path_edit.round_open = false;
         }
-        if let Some((index, inbound)) = hit_handle {
-            let grab = if inbound {
-                Grab::HandleIn
-            } else {
-                Grab::HandleOut
-            };
-            self.begin_point_drag(
-                PointDragSpec {
-                    id,
-                    contour,
-                    index,
-                    grab,
-                    start_screen: screen,
-                    start_local: Vec2::ZERO,
-                    originals: Vec::new(),
-                    path,
-                },
-                window,
-                cx,
-            );
-            return;
-        }
+        // Anchors win over overlapping Bezier handles so short arms stay movable.
         if let Some(index) = hit_anchor {
             let extend = pointer.shift || window.modifiers().control;
             edit_point_selection(&mut self.path_edit.points, index, extend);
@@ -587,6 +606,28 @@ impl Editor {
             );
             return;
         }
+        if let Some((index, inbound)) = hit_handle {
+            let grab = if inbound {
+                Grab::HandleIn
+            } else {
+                Grab::HandleOut
+            };
+            self.begin_point_drag(
+                PointDragSpec {
+                    id,
+                    contour,
+                    index,
+                    grab,
+                    start_screen: screen,
+                    start_local: Vec2::ZERO,
+                    originals: Vec::new(),
+                    path,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         self.drag = Some(Drag::PointMarquee {
             anchor: screen,
             current: screen,
@@ -599,22 +640,45 @@ impl Editor {
         let Some((_, path, transform)) = self.selected_path() else {
             return;
         };
-        let contour = self.active_contour_for(&path);
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, path.size());
-        let Some(contour_outline) = outline.contours.get(contour) else {
-            return;
-        };
         let left = anchor.x.min(current.x);
         let right = anchor.x.max(current.x);
         let top = anchor.y.min(current.y);
         let bottom = anchor.y.max(current.y);
-        self.path_edit.points.clear();
-        for (index, point) in contour_outline.points.iter().enumerate() {
-            let at = px_vec(point.anchor);
-            if at.x >= left && at.x <= right && at.y >= top && at.y <= bottom {
-                self.path_edit.points.push(index);
+        let prefer = self.active_contour_for(&path);
+        let mut best: Option<(usize, Vec<usize>)> = None;
+        for (contour_idx, contour_outline) in outline.contours.iter().enumerate() {
+            let mut indexes = Vec::new();
+            for (index, point) in contour_outline.points.iter().enumerate() {
+                let at = px_vec(point.anchor);
+                if at.x >= left && at.x <= right && at.y >= top && at.y <= bottom {
+                    indexes.push(index);
+                }
             }
+            if indexes.is_empty() {
+                continue;
+            }
+            let take = match &best {
+                None => true,
+                Some((best_idx, best_pts)) => {
+                    indexes.len() > best_pts.len()
+                        || (indexes.len() == best_pts.len()
+                            && (*best_idx != prefer && contour_idx == prefer))
+                }
+            };
+            if take {
+                best = Some((contour_idx, indexes));
+            }
+        }
+        self.path_edit.points.clear();
+        if let Some((contour, indexes)) = best {
+            if contour != self.path_edit.active_contour {
+                self.path_edit.active_contour = contour;
+                self.path_edit.round = None;
+                self.path_edit.round_open = false;
+            }
+            self.path_edit.points = indexes;
         }
     }
 
@@ -679,12 +743,13 @@ impl Editor {
         let Some((id, mut path, transform)) = self.selected_path() else {
             return;
         };
-        let contour = self.active_contour_for(&path);
+        let prefer = self.active_contour_for(&path);
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, path.size());
-        let Some((index, t)) = hit_outline_segment(&outline, contour, screen) else {
+        let Some((contour, index, t)) = hit_any_outline_segment(&outline, prefer, screen) else {
             return;
         };
+        self.path_edit.active_contour = contour;
         if path.split_segment_in(contour, index, t) {
             let _ = self.session.exec(SetPath {
                 id,
@@ -699,12 +764,17 @@ impl Editor {
         let Some((id, mut path, transform)) = self.selected_path() else {
             return;
         };
-        let contour = self.active_contour_for(&path);
+        let prefer = self.active_contour_for(&path);
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, path.size());
-        let Some(index) = hit_outline_anchor(&outline, contour, screen, ANCHOR_HIT) else {
+        let Some((contour, index)) = hit_any_outline_anchor(&outline, prefer, screen, ANCHOR_HIT)
+        else {
             return;
         };
+        if contour != self.path_edit.active_contour {
+            self.path_edit.active_contour = contour;
+            self.path_edit.points.clear();
+        }
         let indexes = if self.path_edit.points.contains(&index) && self.path_edit.points.len() > 1 {
             self.path_edit.points.clone()
         } else {
@@ -848,53 +918,43 @@ impl Editor {
         let outline = path_outline(viewport, transform, &path, pivot);
         let selected = self.path_edit.points.clone();
         let accent = to_hsla(theme.handle.handle_color);
-        let muted_accent = to_hsla(theme.handle.handle_color.with_alpha(0.35));
+        let muted_accent = to_hsla(theme.handle.handle_color.with_alpha(0.45));
 
-        let mut inactive_contours = Vec::new();
-        let mut active_outline: Option<CanvasOutlineContour> = None;
-        let mut stems: Vec<(Point<Pixels>, Point<Pixels>)> = Vec::new();
-        let mut handle_positions: Vec<Point<Pixels>> = Vec::new();
-        let mut anchor_positions: Vec<(Point<Pixels>, bool)> = Vec::new();
+        let mut guide_contours: Vec<(CanvasOutlineContour, bool)> = Vec::new();
+        let mut stems: Vec<(Point<Pixels>, Point<Pixels>, bool)> = Vec::new();
+        let mut handle_positions: Vec<(Point<Pixels>, bool)> = Vec::new();
+        let mut anchor_positions: Vec<(Point<Pixels>, bool, bool)> = Vec::new();
 
         for (contour_idx, contour) in outline.contours.into_iter().enumerate() {
-            if contour_idx == active_contour {
-                for (index, point) in contour.points.iter().enumerate() {
-                    anchor_positions.push((point.anchor, selected.contains(&index)));
-                    for tip in [point.handle_in, point.handle_out].into_iter().flatten() {
-                        stems.push((point.anchor, tip));
-                        handle_positions.push(tip);
-                    }
+            let is_active = contour_idx == active_contour;
+            for (index, point) in contour.points.iter().enumerate() {
+                let selected_anchor = is_active && selected.contains(&index);
+                anchor_positions.push((point.anchor, selected_anchor, is_active));
+                for tip in [point.handle_in, point.handle_out].into_iter().flatten() {
+                    stems.push((point.anchor, tip, is_active));
+                    handle_positions.push((tip, is_active));
                 }
-                active_outline = Some(contour);
-            } else {
-                inactive_contours.push(contour);
             }
+            guide_contours.push((contour, is_active));
         }
 
         let guide_layer = canvas(
             |bounds, _, _| bounds,
             move |bounds, _, window, _| {
                 let origin = bounds.origin;
-                for inactive in &inactive_contours {
+                for (contour, is_active) in &guide_contours {
                     let mut path = PathBuilder::stroke(px(1.0));
-                    trace_contour_guide(&mut path, origin, inactive);
+                    trace_contour_guide(&mut path, origin, contour);
                     if let Ok(built) = path.build() {
-                        window.paint_path(built, muted_accent);
+                        window.paint_path(built, if *is_active { accent } else { muted_accent });
                     }
                 }
-                if let Some(active) = &active_outline {
-                    let mut path = PathBuilder::stroke(px(1.0));
-                    trace_contour_guide(&mut path, origin, active);
-                    if let Ok(built) = path.build() {
-                        window.paint_path(built, accent);
-                    }
-                }
-                for (from, to) in &stems {
+                for (from, to, is_active) in &stems {
                     let mut line = PathBuilder::stroke(px(1.0));
                     line.move_to(point(origin.x + from.x, origin.y + from.y));
                     line.line_to(point(origin.x + to.x, origin.y + to.y));
                     if let Ok(built) = line.build() {
-                        window.paint_path(built, accent);
+                        window.paint_path(built, if *is_active { accent } else { muted_accent });
                     }
                 }
             },
@@ -902,11 +962,26 @@ impl Editor {
         .size_full();
 
         let mut layer = div().absolute().inset_0().child(guide_layer);
-        for at in handle_positions {
-            layer = layer.child(handle_knob(at, false, false, theme, density));
+        // Paint inactive knobs first so the active contour stays on top.
+        for (at, is_active) in handle_positions.iter().copied() {
+            if !is_active {
+                layer = layer.child(handle_knob(at, false, false, theme, density));
+            }
         }
-        for (at, is_selected) in anchor_positions {
-            layer = layer.child(handle_knob(at, true, is_selected, theme, density));
+        for (at, is_selected, is_active) in anchor_positions.iter().copied() {
+            if !is_active {
+                layer = layer.child(handle_knob(at, true, is_selected, theme, density));
+            }
+        }
+        for (at, is_active) in handle_positions {
+            if is_active {
+                layer = layer.child(handle_knob(at, false, false, theme, density));
+            }
+        }
+        for (at, is_selected, is_active) in anchor_positions {
+            if is_active {
+                layer = layer.child(handle_knob(at, true, is_selected, theme, density));
+            }
         }
         Some(layer.into_any_element())
     }
@@ -1124,14 +1199,19 @@ impl Editor {
         let Some((id, path, transform)) = self.selected_path() else {
             return;
         };
-        let contour = self.active_contour_for(&path);
+        let prefer = self.active_contour_for(&path);
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, path.size());
-        let Some(index) = hit_outline_anchor(&outline, contour, screen, ANCHOR_HIT) else {
+        let Some((contour, index)) = hit_any_outline_anchor(&outline, prefer, screen, ANCHOR_HIT)
+        else {
             self.path_edit.round_open = false;
             cx.notify();
             return;
         };
+        if contour != self.path_edit.active_contour {
+            self.path_edit.active_contour = contour;
+            self.path_edit.points.clear();
+        }
         let indexes = if self.path_edit.points.contains(&index) && self.path_edit.points.len() > 1 {
             self.path_edit.points.clone()
         } else {
@@ -1247,32 +1327,12 @@ impl Editor {
         }
     }
 
-    pub(crate) fn pathfinder_bar_items(&self, cx: &mut Context<Self>) -> Vec<ObjectBarItem> {
-        let view = cx.entity();
-        let mut items: Vec<ObjectBarItem> = PATHFINDER_COMMANDS
-            .iter()
-            .map(|cmd| {
-                let op = cmd.op;
-                let view = view.clone();
-                ObjectBarItem::icon_button(cmd.id, cmd.icon)
-                    .tooltip(cmd.label)
-                    .on_click(move |_, cx| {
-                        view.update(cx, |this, cx| this.apply_pathfinder(op, cx));
-                    })
-                    .into()
-            })
-            .collect();
-        items.push(self.pathfinder_extras_item(cx));
-        items
-    }
-
-    /// Trim, Merge, and Crop need two paths. Outline Stroke needs one.
-    pub(crate) fn pathfinder_extras_item(&self, cx: &mut Context<Self>) -> ObjectBarItem {
+    /// Single Pathfinder ObjectBar control: one trigger, all ops in a popover.
+    pub(crate) fn pathfinder_item(&self, cx: &mut Context<Self>) -> ObjectBarItem {
         let view = cx.entity();
         let open = self.path_edit.pathfinder_more_open;
         let multi = self.pathfinder_ids().is_some();
-        let trigger = ObjectBarItem::icon_button("pathfinder-more-trigger", "dots")
-            .tooltip("More pathfinder")
+        let mut trigger = ObjectBarItem::icon_button("pathfinder-trigger", "layers-union")
             .selected(open)
             .on_click({
                 let view = view.clone();
@@ -1285,7 +1345,10 @@ impl Editor {
                     });
                 }
             });
-        ObjectBarItem::popover_for("pathfinder-more", trigger)
+        if !open {
+            trigger = trigger.tooltip("Pathfinder");
+        }
+        ObjectBarItem::popover_for("pathfinder", trigger)
             .open(open)
             .placement(PopoverPlacement::BottomLeft)
             .frame(Frame::medium().row().align_center())
@@ -1300,7 +1363,7 @@ impl Editor {
                     });
                 }
             })
-            .content(move |_theme, _density| pathfinder_extras_row(view, multi))
+            .content(move |theme, density| pathfinder_popover_row(view, multi, theme, density))
             .into()
     }
 
@@ -1393,26 +1456,293 @@ impl Editor {
             cx.notify();
         }
     }
+
+    pub(super) fn path_layer_overlay(
+        &self,
+        viewport: Size<Pixels>,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.path_edit.layer_open || self.session.context().mode() != EditorMode::EditPath {
+            return None;
+        }
+        let (_, path, _) = self.selected_path()?;
+        let count = path.contour_count();
+        if count < 2 {
+            return None;
+        }
+        let view = cx.entity();
+        let active = self.active_contour_for(&path);
+        let geometry = self.path_edit.layer_geometry.unwrap_or_else(|| {
+            initial_path_layer_geometry(viewport, density, self.chrome.assets_open)
+        });
+
+        let mut rows = Frame::medium()
+            .transparent()
+            .theme(theme.clone())
+            .density(density);
+        for contour in 0..count {
+            let points = path.contour_points(contour).len();
+            let closed = path.contour_closed(contour);
+            let selected = contour == active;
+            let label = format!(
+                "Path {} · {} pts{}",
+                contour + 1,
+                points,
+                if closed { " · closed" } else { " · open" }
+            );
+            let btn = Button::new(label)
+                .id(SharedString::from(format!("path-layer-{contour}")))
+                .small()
+                .ghost()
+                .selected(selected)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.select_path_contour(contour);
+                            cx.notify();
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
+            rows = rows.child(
+                Row::new()
+                    .fill()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(btn),
+            );
+        }
+
+        let scroll_body = div()
+            .id("path-layer-scroll")
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.path_edit.layer_scroll)
+            .child(
+                Column::new()
+                    .fill()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(rows),
+            );
+
+        Some(
+            Modal::new("Path Layers")
+                .id("path-layer-picker")
+                .icon("stack-2")
+                .floating(geometry)
+                .resizable(true)
+                .on_geometry_change({
+                    let view = view.clone();
+                    move |geometry, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.path_edit.layer_geometry = Some(geometry);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_close({
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.path_edit.layer_open = false;
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(scroll_body)
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element(),
+        )
+    }
 }
 
-fn pathfinder_extras_row(view: gpui::Entity<Editor>, multi: bool) -> AnyElement {
-    let mut row = Frame::medium().row().align_center();
-    for cmd in PATHFINDER_EXTRA_COMMANDS {
+/// Right-edge placement: vertically centered, left of the Assets reopen button
+/// (`padding + button + padding`) or Assets panel (`panel width + padding`).
+fn initial_path_layer_geometry(
+    viewport: Size<Pixels>,
+    density: Density,
+    assets_open: bool,
+) -> ModalGeometry {
+    let preferred = size(px(280.0), px(360.0));
+    let min_size = size(px(220.0), px(200.0));
+    let pad = px(chrome_layout::CHROME_GAP);
+    let right_inset = if assets_open {
+        px(chrome_layout::ASSETS_PANEL_WIDTH) + pad
+    } else {
+        pad + px(density.sizes().button_sm) + pad
+    };
+    let min_w = min_size.width.max(px(1.0));
+    let min_h = min_size.height.max(px(1.0));
+    let max_w = (viewport.width - right_inset - pad).max(min_w);
+    let max_h = (viewport.height - pad * 2.0).max(min_h);
+    let modal_size = size(
+        preferred.width.clamp(min_w, max_w),
+        preferred.height.clamp(min_h, max_h),
+    );
+    let position = point(
+        (viewport.width - modal_size.width - right_inset).max(px(0.0)),
+        ((viewport.height - modal_size.height) * 0.5).max(px(0.0)),
+    );
+    ModalGeometry::new(position, modal_size).min_size(size(min_w, min_h))
+}
+
+/// Prefer `prefer` contour when distances tie; otherwise nearest hit across all contours.
+fn hit_edit_target(
+    outline: &CanvasOutline,
+    prefer: usize,
+    screen: Vec2,
+) -> (usize, Option<(usize, bool)>, Option<usize>) {
+    let mut best_handle: Option<(usize, usize, bool, f32)> = None;
+    let mut best_anchor: Option<(usize, usize, f32)> = None;
+    for contour in 0..outline.contours.len() {
+        if let Some((index, inbound)) = hit_outline_handle(outline, contour, screen) {
+            let tip = &outline.contours[contour].points[index];
+            let at = if inbound {
+                tip.handle_in
+            } else {
+                tip.handle_out
+            };
+            if let Some(at) = at {
+                let dist = (at.x.as_f32() - screen.x).hypot(at.y.as_f32() - screen.y);
+                let take = match best_handle {
+                    None => true,
+                    Some((best_c, _, _, best_d)) => {
+                        dist < best_d - f32::EPSILON
+                            || ((dist - best_d).abs() <= f32::EPSILON
+                                && best_c != prefer
+                                && contour == prefer)
+                    }
+                };
+                if take {
+                    best_handle = Some((contour, index, inbound, dist));
+                }
+            }
+        }
+        if let Some(index) = hit_outline_anchor(outline, contour, screen, ANCHOR_HIT) {
+            let at = px_vec(outline.contours[contour].points[index].anchor);
+            let dist = (at.x - screen.x).hypot(at.y - screen.y);
+            let take = match best_anchor {
+                None => true,
+                Some((best_c, _, best_d)) => {
+                    dist < best_d - f32::EPSILON
+                        || ((dist - best_d).abs() <= f32::EPSILON
+                            && best_c != prefer
+                            && contour == prefer)
+                }
+            };
+            if take {
+                best_anchor = Some((contour, index, dist));
+            }
+        }
+    }
+    // Prefer anchors whenever both fall in range — short Bezier arms otherwise steal the drag.
+    if let Some((contour, index, _)) = best_anchor {
+        return (contour, None, Some(index));
+    }
+    if let Some((contour, index, inbound, _)) = best_handle {
+        return (contour, Some((index, inbound)), None);
+    }
+    (prefer.min(outline.contours.len().saturating_sub(1)), None, None)
+}
+
+fn hit_any_outline_anchor(
+    outline: &CanvasOutline,
+    prefer: usize,
+    screen: Vec2,
+    radius: f32,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, f32)> = None;
+    for contour in 0..outline.contours.len() {
+        let Some(index) = hit_outline_anchor(outline, contour, screen, radius) else {
+            continue;
+        };
+        let at = px_vec(outline.contours[contour].points[index].anchor);
+        let dist = (at.x - screen.x).hypot(at.y - screen.y);
+        let take = match best {
+            None => true,
+            Some((best_c, _, best_d)) => {
+                dist < best_d - f32::EPSILON
+                    || ((dist - best_d).abs() <= f32::EPSILON
+                        && best_c != prefer
+                        && contour == prefer)
+            }
+        };
+        if take {
+            best = Some((contour, index, dist));
+        }
+    }
+    best.map(|(c, i, _)| (c, i))
+}
+
+fn hit_any_outline_segment(
+    outline: &CanvasOutline,
+    prefer: usize,
+    screen: Vec2,
+) -> Option<(usize, usize, f32)> {
+    let mut best: Option<(usize, usize, f32, f32)> = None;
+    for contour in 0..outline.contours.len() {
+        let Some((index, t)) = hit_outline_segment(outline, contour, screen) else {
+            continue;
+        };
+        // Approximate distance via the chosen segment's sample at t isn't exposed;
+        // fall back to preferring the active contour, then first hit order.
+        let dist = if contour == prefer { 0.0 } else { 1.0 + contour as f32 };
+        let take = match best {
+            None => true,
+            Some((_, _, _, best_d)) => dist < best_d,
+        };
+        if take {
+            best = Some((contour, index, t, dist));
+        }
+    }
+    best.map(|(c, i, t, _)| (c, i, t))
+}
+
+fn pathfinder_popover_row(
+    view: gpui::Entity<Editor>,
+    multi: bool,
+    theme: &Theme,
+    density: Density,
+) -> AnyElement {
+    let op_btn = |cmd: &PathfinderCommand, enabled: bool| {
         let op = cmd.op;
         let view = view.clone();
-        row = row.child(
-            Button::icon_square(cmd.icon)
-                .id(cmd.id)
-                .small()
-                .tooltip(cmd.label)
-                .disabled(!multi)
-                .on_click(move |_, cx| {
-                    view.update(cx, |this, cx| {
-                        this.path_edit.pathfinder_more_open = false;
-                        this.apply_pathfinder(op, cx);
-                    });
-                }),
-        );
+        Button::icon_square(cmd.icon)
+            .id(cmd.id)
+            .small()
+            .tooltip(cmd.label)
+            .disabled(!enabled)
+            .on_click(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.path_edit.pathfinder_more_open = false;
+                    this.apply_pathfinder(op, cx);
+                });
+            })
+            .theme(theme.clone())
+            .density(density)
+    };
+
+    let mut row = Row::new()
+        .gap_small()
+        .align_center(true)
+        .theme(theme.clone())
+        .density(density);
+    for cmd in PATHFINDER_COMMANDS {
+        row = row.child(op_btn(cmd, multi));
+    }
+    row = row.child(
+        Divider::vertical()
+            .length(px(density.sizes().chip))
+            .theme(theme.clone()),
+    );
+    for cmd in PATHFINDER_EXTRA_COMMANDS {
+        row = row.child(op_btn(cmd, multi));
     }
     let view = view.clone();
     row = row.child(
@@ -1425,7 +1755,9 @@ fn pathfinder_extras_row(view: gpui::Entity<Editor>, multi: bool) -> AnyElement 
                     this.path_edit.pathfinder_more_open = false;
                     this.apply_outline_stroke(cx);
                 });
-            }),
+            })
+            .theme(theme.clone())
+            .density(density),
     );
     row.into_any_element()
 }

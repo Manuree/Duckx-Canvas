@@ -134,6 +134,8 @@ pub struct CanvasWorkspace {
     grid: Option<CanvasGrid>,
     zoom: Option<f32>,
     on_zoom_reset: Option<RcAction>,
+    /// Optional control rendered immediately left of the bottom zoom pill (e.g. Snap).
+    zoom_leading: Option<AnyElement>,
     stage_size: Size<Pixels>,
     object_bar: Option<AnyElement>,
     follow_object_bar: Option<ObjectBar>,
@@ -218,7 +220,6 @@ enum PageCommand {
     PathTool,
     DrawTool,
     LineTool,
-    ArrowTool,
     CodeTool,
     MarkdownTool,
     BookmarkTool,
@@ -320,6 +321,7 @@ fn selection_union_bounds(selections: &[CanvasSelection]) -> Option<Bounds<Pixel
 fn zoom_control(
     zoom: f32,
     on_reset: Option<RcAction>,
+    leading: Option<AnyElement>,
     theme: Theme,
     density: Density,
 ) -> impl IntoElement {
@@ -330,11 +332,17 @@ fn zoom_control(
         .icon("zoom-reset")
         .tooltip("Reset Zoom")
         .tooltip_shortcut("Ctrl+0")
-        .theme(theme)
+        .theme(theme.clone())
         .density(density);
     if let Some(cb) = on_reset {
         button = button.on_click(move |window, cx| cb(window, cx));
     }
+    let gap = px(theme.frame.gap(FrameTier::Small));
+    let mut row = div().flex().flex_row().items_center().gap(gap);
+    if let Some(leading) = leading {
+        row = row.child(leading);
+    }
+    row = row.child(button);
     div()
         .absolute()
         .bottom(px(layout::CHROME_GAP))
@@ -342,7 +350,7 @@ fn zoom_control(
         .w(px(0.0))
         .flex()
         .justify_center()
-        .child(button)
+        .child(row)
 }
 
 impl CanvasWorkspace {
@@ -362,6 +370,7 @@ impl CanvasWorkspace {
             grid: None,
             zoom: None,
             on_zoom_reset: None,
+            zoom_leading: None,
             stage_size: Size {
                 width: px(0.0),
                 height: px(0.0),
@@ -467,6 +476,12 @@ impl CanvasWorkspace {
     /// Click or Ctrl/Cmd+0. The parent resets the camera; this control does not own a viewport.
     pub fn on_zoom_reset(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_zoom_reset = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Places a control immediately left of the bottom-center zoom pill.
+    pub fn zoom_leading(mut self, el: impl IntoElement) -> Self {
+        self.zoom_leading = Some(el.into_any_element());
         self
     }
 
@@ -1236,13 +1251,6 @@ impl RenderOnce for CanvasWorkspace {
                                 cb("line".into(), window, cx);
                             }
                         }
-                        PageCommand::ArrowTool => {
-                            close_dock_submenu(cx);
-                            if let Some(cb) = &on_tool {
-                                cx.stop_propagation();
-                                cb("arrow".into(), window, cx);
-                            }
-                        }
                         PageCommand::CodeTool => {
                             close_dock_submenu(cx);
                             if let Some(cb) = &on_tool {
@@ -1318,6 +1326,7 @@ impl RenderOnce for CanvasWorkspace {
             page = page.child(zoom_control(
                 zoom,
                 self.on_zoom_reset.clone(),
+                self.zoom_leading,
                 theme.clone(),
                 density,
             ));
@@ -1742,9 +1751,6 @@ fn page_command_for(key: &str, mods: gpui::Modifiers) -> Option<PageCommand> {
         }
         if key.eq_ignore_ascii_case("l") {
             return Some(PageCommand::LineTool);
-        }
-        if key.eq_ignore_ascii_case("a") {
-            return Some(PageCommand::ArrowTool);
         }
         if key.eq_ignore_ascii_case("c") {
             return Some(PageCommand::CodeTool);
@@ -2386,18 +2392,16 @@ mod tests {
     }
 
     #[test]
-    fn l_and_a_trigger_line_and_arrow_tools_and_yield_to_child_focus() {
+    fn l_triggers_line_tool_and_a_is_reserved_for_path_select_points() {
         let plain = gpui::Modifiers::none();
-        for (key, expected) in [
-            ("l", PageCommand::LineTool),
-            ("L", PageCommand::LineTool),
-            ("a", PageCommand::ArrowTool),
-            ("A", PageCommand::ArrowTool),
-        ] {
-            let cmd = page_command_for(key, plain).expect("line/arrow command");
+        for (key, expected) in [("l", PageCommand::LineTool), ("L", PageCommand::LineTool)] {
+            let cmd = page_command_for(key, plain).expect("line command");
             assert_eq!(cmd, expected);
             assert!(!cmd.is_global_chord());
         }
+        // `A` is handled by Editor::handle_path_select_shortcut (Select Points).
+        assert_eq!(page_command_for("a", plain), None);
+        assert_eq!(page_command_for("A", plain), None);
     }
 
     #[test]

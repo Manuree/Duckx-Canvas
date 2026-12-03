@@ -86,7 +86,8 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 | Shortcut | Action |
 |----------|--------|
-| `V` `I` `T` `R` `E` `H` `P` `N` `L` `A` `C` `M` `B` | Select, Image, Text, Rect, Ellipse, Polygon, Path, Draw, Line, Arrow, Code, Markdown, Bookmark |
+| `V` `I` `T` `R` `E` `H` `P` `N` `L` `C` `M` `B` | Select, Image, Text, Rect, Ellipse, Polygon, Path, Draw, Line, Code, Markdown, Bookmark |
+| `A` | Select Points (path edit) |
 | `Shift+A` | Search canvas objects and nodes to place |
 | `Ctrl/Cmd+Z` / `Shift+Z` / `Y` | Undo / Redo |
 | `Ctrl/Cmd+S` / `O` | Save / Open |

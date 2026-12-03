@@ -377,6 +377,7 @@ impl Editor {
     pub(super) fn commit_box_draft(
         &mut self,
         draft: BoxDraft,
+        keep_tool: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -388,12 +389,13 @@ impl Editor {
                 width,
                 height,
                 sides: self.styles.recent.shapes.polygon_sides.clamp(3, 64),
+                keep_tool,
             });
             cx.notify();
             return;
         }
         if draft.kind == DraftKind::Text {
-            self.add_text_in_box(translation, width, height, window, cx);
+            self.add_text_in_box(translation, width, height, keep_tool, window, cx);
             return;
         }
         if draft.kind == DraftKind::Code {
@@ -446,6 +448,42 @@ impl Editor {
         });
         self.session.set_mode(EditorMode::Object);
         self.path_edit.points.clear();
+        self.finish_creation_tool(keep_tool);
+        cx.notify();
+    }
+
+    /// After Image / Text / Shape creation: keep the tool when Ctrl was held,
+    /// otherwise return to Select. Shape/Text also arm continuous place so
+    /// releasing Ctrl drops back to Select; Image stays sticky (file dialog).
+    pub(super) fn finish_creation_tool(&mut self, keep: bool) {
+        let tool = self.session.context().tool();
+        if keep && supports_ctrl_repeat_place(tool) {
+            // Image pickers drop Ctrl while the OS dialog is open — sticky keep.
+            self.continuous_place_armed = tool != ToolKind::Image;
+            return;
+        }
+        self.continuous_place_armed = false;
+        self.session.set_tool(ToolKind::Select);
+    }
+
+    /// While Ctrl-repeat is armed for shape/text, releasing Ctrl returns to Select.
+    pub(super) fn disarm_continuous_place_if_needed(
+        &mut self,
+        control: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.continuous_place_armed || control {
+            return;
+        }
+        if self.drag.is_some() || self.polygon_pending.is_some() {
+            return;
+        }
+        let tool = self.session.context().tool();
+        if !supports_ctrl_repeat_place(tool) || tool == ToolKind::Image {
+            self.continuous_place_armed = false;
+            return;
+        }
+        self.continuous_place_armed = false;
         self.session.set_tool(ToolKind::Select);
         cx.notify();
     }
@@ -976,7 +1014,7 @@ impl Editor {
         });
         self.session.set_mode(EditorMode::Object);
         self.path_edit.points.clear();
-        self.session.set_tool(ToolKind::Select);
+        self.finish_creation_tool(pending.keep_tool);
     }
 
     pub(super) fn polygon_popup(
@@ -1179,6 +1217,7 @@ impl Editor {
         translation: Vec2,
         width: f32,
         height: f32,
+        keep_tool: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1197,10 +1236,16 @@ impl Editor {
             parent: None,
         });
         let OpResult::Done(id) = added else {
-            self.session.set_tool(ToolKind::Select);
+            self.finish_creation_tool(false);
             cx.notify();
             return;
         };
+        if keep_tool {
+            self.session.select_only(id);
+            self.finish_creation_tool(true);
+            cx.notify();
+            return;
+        }
         self.begin_text_edit(id, true, window, cx);
     }
 }

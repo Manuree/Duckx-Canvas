@@ -174,6 +174,19 @@ pub(super) fn has_placement_preview(tool: ToolKind) -> bool {
     )
 }
 
+/// Creation tools that stay armed when Ctrl is held through commit, so the
+/// next click/drag places another object instead of returning to Select.
+pub(super) fn supports_ctrl_repeat_place(tool: ToolKind) -> bool {
+    matches!(
+        tool,
+        ToolKind::Rectangle
+            | ToolKind::Ellipse
+            | ToolKind::Polygon
+            | ToolKind::Text
+            | ToolKind::Image
+    )
+}
+
 pub(super) fn centered_placement_bounds(
     cursor: Vec2,
     world_size: Vec2,
@@ -527,7 +540,7 @@ pub(super) fn hit_outline_handle(
                 continue;
             };
             let dist = (at.x.as_f32() - screen.x).hypot(at.y.as_f32() - screen.y);
-            if dist <= ANCHOR_HIT && best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
+            if dist <= HANDLE_HIT && best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
                 best = Some((index, inbound, dist));
             }
         }
