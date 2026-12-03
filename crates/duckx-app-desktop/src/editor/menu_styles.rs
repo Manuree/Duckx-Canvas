@@ -518,6 +518,11 @@ impl Editor {
             self.apply_pathfinder(op, cx);
             return;
         }
+        if id == "pathfinder_outline_stroke" {
+            self.menu = None;
+            self.apply_outline_stroke(cx);
+            return;
+        }
         let movement = match id {
             "copy" => {
                 self.menu = None;

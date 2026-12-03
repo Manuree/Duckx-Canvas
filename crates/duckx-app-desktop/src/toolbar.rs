@@ -634,6 +634,12 @@ impl Editor {
         }
         if !editing && self.pathfinder_ids().is_some() {
             bar = bar.section(self.pathfinder_bar_items(cx));
+        } else if !editing
+            && self
+                .uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))
+                .is_some()
+        {
+            bar = bar.section([self.pathfinder_extras_item(cx)]);
         }
         if !editing && self.session.selection().len() >= 2 {
             bar = bar.section([

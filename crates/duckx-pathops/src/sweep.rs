@@ -35,22 +35,31 @@ impl BooleanEngine for LinesweeperEngine {
         inputs: &[PathData],
         tol: f64,
     ) -> Result<Vec<PathData>, PathOpError> {
-        let Some(boolean_op) = op.as_boolean() else {
-            return with_topology(inputs, tol, |top, rules, eps| {
-                Ok(match op {
-                    PathfinderOp::Divide => divide(top, rules, eps),
-                    PathfinderOp::Trim | PathfinderOp::Merge => {
-                        faces_by_owner(top, rules, eps, false)
-                    }
-                    PathfinderOp::Crop => faces_by_owner(top, rules, eps, true),
-                    PathfinderOp::Unite
-                    | PathfinderOp::Subtract
-                    | PathfinderOp::Intersect
-                    | PathfinderOp::Exclude => Vec::new(),
+        match op {
+            PathfinderOp::Unite => self
+                .boolean(BooleanOp::Union, inputs, tol)
+                .map(single_or_empty),
+            PathfinderOp::Subtract => self
+                .boolean(BooleanOp::Subtract, inputs, tol)
+                .map(single_or_empty),
+            PathfinderOp::Intersect => self
+                .boolean(BooleanOp::Intersect, inputs, tol)
+                .map(single_or_empty),
+            PathfinderOp::Exclude => self
+                .boolean(BooleanOp::Exclude, inputs, tol)
+                .map(single_or_empty),
+            PathfinderOp::Divide => {
+                with_topology(inputs, tol, |top, rules, eps| Ok(divide(top, rules, eps)))
+            }
+            PathfinderOp::Trim | PathfinderOp::Merge => {
+                with_topology(inputs, tol, |top, rules, eps| {
+                    Ok(faces_by_owner(top, rules, eps, false))
                 })
-            });
-        };
-        self.boolean(boolean_op, inputs, tol).map(single_or_empty)
+            }
+            PathfinderOp::Crop => with_topology(inputs, tol, |top, rules, eps| {
+                Ok(faces_by_owner(top, rules, eps, true))
+            }),
+        }
     }
 }
 

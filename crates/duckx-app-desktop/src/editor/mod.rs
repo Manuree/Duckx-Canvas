@@ -786,6 +786,8 @@ pub(crate) struct PathEditState {
     pub(crate) round: Option<RoundBase>,
     /// Radius popup, open after a corner click or drag is released.
     pub(crate) round_open: bool,
+    /// Pathfinder extras popover (Trim, Merge, Crop, Outline Stroke).
+    pub(crate) pathfinder_more_open: bool,
 }
 
 impl PathEditState {
@@ -797,6 +799,7 @@ impl PathEditState {
         self.round = None;
         self.round_radius = 0.0;
         self.round_open = false;
+        self.pathfinder_more_open = false;
     }
 }
 
@@ -1089,6 +1092,7 @@ impl Editor {
         self.picker = None;
         self.stroke_dash_open = None;
         self.path_edit.round_open = false;
+        self.path_edit.pathfinder_more_open = false;
         self.styles.close_popovers();
         self.bento.close();
         self.frame_sync.close_popovers();

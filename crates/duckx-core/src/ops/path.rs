@@ -89,19 +89,7 @@ fn execute_set_path(
         return OpResult::Rejected(crate::ops::OpReject::PollFailed);
     };
     let (ref_size, ref_transform) = reference.unwrap_or((before_path.size(), before_transform));
-    let old_pivot = Vec2::new(ref_size.x * 0.5, ref_size.y * 0.5);
-    let mut path = path;
-    let shift = path.shift_to_origin();
-    let new_pivot = Vec2::new(path.size().x * 0.5, path.size().y * 0.5);
-    // `map_point` scales around the box center, then adds `translation`.
-    // Moving the center by `pivot_delta` and the points by `shift` must
-    // cancel, including when scale is not 1.
-    let pivot_delta = Vec2::new(old_pivot.x - new_pivot.x, old_pivot.y - new_pivot.y);
-    let rotated =
-        ref_transform.map_vector(Vec2::new(shift.x - pivot_delta.x, shift.y - pivot_delta.y));
-    let mut after_transform = ref_transform;
-    after_transform.translation.x += pivot_delta.x + rotated.x;
-    after_transform.translation.y += pivot_delta.y + rotated.y;
+    let (path, after_transform) = place_path(path, ref_size, ref_transform);
     let after = Payload::Path(path);
     if after == Payload::Path(before_path.clone()) && after_transform == before_transform {
         return OpResult::Done(());
@@ -139,6 +127,29 @@ fn execute_set_path(
     session.commit(CommittedEdit::Path, deltas);
     session.path_burst = coalesce.then_some(id);
     OpResult::Done(())
+}
+
+/// Shifts `path` so its bounds minimum is the origin and moves `ref_transform`
+/// so world positions stay put, including when scale is not 1.
+fn place_path(
+    path: VectorPath,
+    ref_size: Vec2,
+    ref_transform: Transform2D,
+) -> (VectorPath, Transform2D) {
+    let old_pivot = Vec2::new(ref_size.x * 0.5, ref_size.y * 0.5);
+    let mut path = path;
+    let shift = path.shift_to_origin();
+    let new_pivot = Vec2::new(path.size().x * 0.5, path.size().y * 0.5);
+    // `map_point` scales around the box center, then adds `translation`.
+    // Moving the center by `pivot_delta` and the points by `shift` must
+    // cancel, including when scale is not 1.
+    let pivot_delta = Vec2::new(old_pivot.x - new_pivot.x, old_pivot.y - new_pivot.y);
+    let rotated =
+        ref_transform.map_vector(Vec2::new(shift.x - pivot_delta.x, shift.y - pivot_delta.y));
+    let mut after_transform = ref_transform;
+    after_transform.translation.x += pivot_delta.x + rotated.x;
+    after_transform.translation.y += pivot_delta.y + rotated.y;
+    (path, after_transform)
 }
 
 /// Merges two or more selected `Payload::Path` objects into one compound `VectorPath`.
@@ -240,7 +251,9 @@ impl OneShot for MakeCompoundPath {
 /// Ids are ordered by [`Document::stack_order`], back-most first, matching `duckx-pathops`.
 /// Unite, Intersect, and Exclude copy paint from the front-most input. Subtract copies
 /// paint from the back-most input. Divide copies the front-most paint onto every fragment.
-/// The operator does not test which input covers each fragment.
+/// Trim and crop copy paint from the top-most input that covers each result. Crop skips
+/// the front-most input, which is only the clip. Merge starts from trim faces and unions
+/// faces that share a fill color. Same-fill union is not done in `duckx-pathops`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathfinderApply {
     pub op: PathfinderOp,
@@ -258,17 +271,8 @@ impl OneShot for PathfinderApply {
         let Some(ordered) = ordered_valid_paths(&session.document, &self.ids) else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        let style_id = ordered[paint_source_index(self.op, ordered.len())];
-        let Some(style_object) = session.document.object(style_id) else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let parent = style_object.parent();
-        let base_name = style_object.name().to_string();
-        let Some(Payload::Path(style_path)) = session.document.object_payload(style_id) else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-
         let mut world_geoms = Vec::with_capacity(ordered.len());
+        let mut paints = Vec::with_capacity(ordered.len());
         for &id in &ordered {
             let Some(object) = session.document.object(id) else {
                 return OpResult::Rejected(OpReject::PollFailed);
@@ -281,6 +285,11 @@ impl OneShot for PathfinderApply {
                 path.resolved_geometry(object.transform().scale)
                     .transformed(affine),
             );
+            paints.push(InputPaint {
+                name: object.name().to_string(),
+                parent: object.parent(),
+                path: path.clone(),
+            });
         }
 
         let geoms = match duckx_pathops::pathfinder(self.op, &world_geoms, 0.0) {
@@ -292,29 +301,39 @@ impl OneShot for PathfinderApply {
             return OpResult::Rejected(OpReject::PollFailed);
         }
 
-        let items = geoms
-            .into_iter()
-            .enumerate()
-            .map(|(index, geometry)| {
-                let mut path = VectorPath::from_geometry(geometry);
-                copy_paint(&mut path, &style_path);
-                let shift = path.shift_to_origin();
-                let name = if index == 0 {
-                    base_name.clone()
-                } else {
-                    format!("{base_name} {}", index + 1)
+        let pairs = match self.op {
+            PathfinderOp::Merge => {
+                let Some(pairs) = merge_same_fill(&world_geoms, geoms, &paints) else {
+                    return OpResult::Rejected(OpReject::PollFailed);
                 };
-                (
-                    name,
-                    path,
-                    Transform2D {
-                        translation: shift,
-                        ..Transform2D::IDENTITY
-                    },
-                    parent,
-                )
-            })
-            .collect();
+                pairs
+            }
+            PathfinderOp::Trim => geoms
+                .into_iter()
+                .map(|geometry| {
+                    let source = face_source(&world_geoms, &geometry, false);
+                    (geometry, source)
+                })
+                .collect(),
+            PathfinderOp::Crop => geoms
+                .into_iter()
+                .map(|geometry| {
+                    let source = face_source(&world_geoms, &geometry, true);
+                    (geometry, source)
+                })
+                .collect(),
+            other => {
+                let source = paint_source_index(other, paints.len());
+                geoms
+                    .into_iter()
+                    .map(|geometry| (geometry, source))
+                    .collect()
+            }
+        };
+        if pairs.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let items = paint_items(pairs, &paints);
 
         let created =
             replace_objects_with_paths(session, &ordered, items, CommittedEdit::Pathfinder);
@@ -323,6 +342,122 @@ impl OneShot for PathfinderApply {
         } else {
             OpResult::Done(created)
         }
+    }
+}
+
+/// Replaces each path's stroke with the filled outline of that stroke. One undo step.
+///
+/// Fill becomes the old stroke color. Stroke width is cleared. A path with no
+/// stroke width is left unchanged. At least one selected path must have a stroke.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineStroke {
+    pub ids: Vec<ObjectId>,
+}
+
+impl OneShot for OutlineStroke {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        if self.ids.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut stroked = false;
+        for &id in &self.ids {
+            if !seen.insert(id) {
+                return false;
+            }
+            match document.object_payload(id) {
+                Some(Payload::Path(path)) if path.is_valid() => {
+                    stroked |= path.stroke_width > 0.0;
+                }
+                _ => return false,
+            }
+        }
+        stroked
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let wanted: HashSet<ObjectId> = self.ids.iter().copied().collect();
+        let ordered: Vec<ObjectId> = session
+            .document
+            .stack_order()
+            .into_iter()
+            .filter(|id| wanted.contains(id))
+            .collect();
+        if ordered.len() != wanted.len() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+
+        let mut planned = Vec::new();
+        for id in ordered {
+            let Some(object) = session.document.object(id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            let Some(Payload::Path(path)) = session.document.object_payload(id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            if path.stroke_width <= 0.0 {
+                continue;
+            }
+            let before_transform = object.transform();
+            let geometry = path.resolved_geometry(before_transform.scale).into_owned();
+            let outlined = match duckx_pathops::outline_stroke(
+                &geometry,
+                f64::from(path.stroke_width),
+                path.stroke_cap,
+                path.stroke_join,
+                0.25,
+            ) {
+                Ok(outlined) if outlined.is_valid() => outlined,
+                _ => return OpResult::Rejected(OpReject::PollFailed),
+            };
+            let mut next = VectorPath::from_geometry(outlined);
+            next.fill = Some(path.stroke);
+            next.stroke = crate::Rgba::TRANSPARENT;
+            next.stroke_width = 0.0;
+            next.url = path.url.clone();
+            let (after_path, after_transform) = place_path(next, path.size(), before_transform);
+            planned.push((
+                id,
+                path.clone(),
+                before_transform,
+                after_path,
+                after_transform,
+            ));
+        }
+        if planned.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+
+        let mut deltas = Vec::new();
+        for (id, before_path, before_transform, after_path, after_transform) in planned {
+            let after = Payload::Path(after_path);
+            let before = Payload::Path(before_path);
+            if after == before && after_transform == before_transform {
+                continue;
+            }
+            if !session.document.replace_payload(id, after.clone()) {
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+            if after_transform != before_transform {
+                session.document.set_transform(id, after_transform);
+            }
+            deltas.push(ObjectDelta::Payload { id, before, after });
+            if after_transform != before_transform {
+                deltas.push(ObjectDelta::Transform {
+                    id,
+                    before: before_transform,
+                    after: after_transform,
+                });
+            }
+        }
+        if deltas.is_empty() {
+            return OpResult::Done(());
+        }
+        session.commit(CommittedEdit::Path, deltas);
+        session.path_burst = None;
+        OpResult::Done(())
     }
 }
 
@@ -350,14 +485,141 @@ fn ordered_valid_paths(document: &Document, ids: &[ObjectId]) -> Option<Vec<Obje
 }
 
 /// Back-most index is 0. Divide uses the front-most path for every fragment.
+/// Trim, merge, and crop pick a source per face instead.
 fn paint_source_index(op: PathfinderOp, len: usize) -> usize {
     match op {
         PathfinderOp::Subtract => 0,
         PathfinderOp::Unite
         | PathfinderOp::Intersect
         | PathfinderOp::Exclude
-        | PathfinderOp::Divide => len - 1,
+        | PathfinderOp::Divide
+        | PathfinderOp::Trim
+        | PathfinderOp::Merge
+        | PathfinderOp::Crop => len - 1,
     }
+}
+
+struct InputPaint {
+    name: String,
+    parent: Option<ObjectId>,
+    path: VectorPath,
+}
+
+fn paint_items(
+    pairs: Vec<(PathData, usize)>,
+    paints: &[InputPaint],
+) -> Vec<(String, VectorPath, Transform2D, Option<ObjectId>)> {
+    pairs
+        .into_iter()
+        .enumerate()
+        .map(|(index, (geometry, source))| {
+            let paint = &paints[source];
+            let mut path = VectorPath::from_geometry(geometry);
+            copy_paint(&mut path, &paint.path);
+            let shift = path.shift_to_origin();
+            let name = if index == 0 {
+                paint.name.clone()
+            } else {
+                format!("{} {}", paint.name, index + 1)
+            };
+            (
+                name,
+                path,
+                Transform2D {
+                    translation: shift,
+                    ..Transform2D::IDENTITY
+                },
+                paint.parent,
+            )
+        })
+        .collect()
+}
+
+fn face_source(world: &[PathData], face: &PathData, crop: bool) -> usize {
+    let end = if crop {
+        world.len().saturating_sub(1)
+    } else {
+        world.len()
+    };
+    if end == 0 {
+        return 0;
+    }
+    if let Some(point) = interior_point(face) {
+        let mut found = None;
+        for (index, geom) in world.iter().enumerate().take(end) {
+            if duckx_geom::hit::fill_contains(&geom.to_bezpath(), geom.fill_rule, point) {
+                found = Some(index);
+            }
+        }
+        if let Some(index) = found {
+            return index;
+        }
+    }
+    end - 1
+}
+
+fn interior_point(path: &PathData) -> Option<duckx_geom::Point> {
+    use duckx_geom::{ParamCurve, Point};
+    let bez = path.to_bezpath();
+    for seg in bez.segments() {
+        let start = seg.start();
+        let end = seg.end();
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-8 {
+            continue;
+        }
+        let mid = seg.eval(0.5);
+        let nx = -dy / len;
+        let ny = dx / len;
+        for sign in [1.0, -1.0] {
+            for dist in [0.5, 2.0, 8.0] {
+                let point = Point::new(mid.x + nx * sign * dist, mid.y + ny * sign * dist);
+                if duckx_geom::hit::fill_contains(&bez, path.fill_rule, point) {
+                    return Some(point);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Unions trim faces that share a fill. The kept paint is the front-most face in the group.
+fn merge_same_fill(
+    world: &[PathData],
+    faces: Vec<PathData>,
+    paints: &[InputPaint],
+) -> Option<Vec<(PathData, usize)>> {
+    let mut groups: Vec<(Option<crate::Rgba>, Vec<PathData>, usize)> = Vec::new();
+    for face in faces {
+        let source = face_source(world, &face, false);
+        let fill = paints[source].path.fill;
+        if let Some(group) = groups.iter_mut().find(|group| group.0 == fill) {
+            group.1.push(face);
+            if source > group.2 {
+                group.2 = source;
+            }
+        } else {
+            groups.push((fill, vec![face], source));
+        }
+    }
+    let mut merged = Vec::with_capacity(groups.len());
+    for (_, geoms, source) in groups {
+        let geometry = if geoms.len() == 1 {
+            geoms.into_iter().next()?
+        } else {
+            let united =
+                duckx_pathops::boolean(duckx_pathops::BooleanOp::Union, &geoms, 0.0).ok()?;
+            if !united.is_valid() {
+                return None;
+            }
+            united
+        };
+        merged.push((geometry, source));
+    }
+    merged.sort_by_key(|(_, source)| *source);
+    Some(merged)
 }
 
 fn copy_paint(dest: &mut VectorPath, src: &VectorPath) {
@@ -889,7 +1151,10 @@ mod tests {
         };
         assert_eq!(session.document().object_count(), 1);
         assert_eq!(session.document().hit_test(Vec2::new(50.0, 50.0)), None);
-        assert_eq!(session.document().hit_test(Vec2::new(10.0, 10.0)), Some(compound_id));
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(compound_id)
+        );
 
         assert!(
             session
@@ -950,7 +1215,10 @@ mod tests {
         };
         assert_eq!(created.len(), 1);
         assert!(session.document().object(svg_id).is_none());
-        assert_eq!(session.history().last_edit(), Some(CommittedEdit::SvgToPaths));
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::SvgToPaths)
+        );
         assert!(session.undo());
         assert!(session.document().object(svg_id).is_some());
     }
@@ -1358,5 +1626,189 @@ mod tests {
         assert_eq!(session.document().object_count(), 2);
         assert!(session.document().object(left).is_some());
         assert!(session.document().object(right).is_some());
+    }
+
+    #[test]
+    fn pathfinder_trim_paints_each_visible_face_from_the_top_path() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let back = add_filled_rect(&mut session, "Back", 100.0, 100.0, Vec2::ZERO, red, 1.0);
+        let front = add_filled_rect(
+            &mut session,
+            "Front",
+            100.0,
+            100.0,
+            Vec2::new(40.0, 40.0),
+            blue,
+            4.0,
+        );
+        let history_before = session.history().len();
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Trim,
+            ids: vec![back, front],
+        }) else {
+            panic!("trim");
+        };
+        assert_eq!(created.len(), 2);
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::Pathfinder)
+        );
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(created[0])
+        );
+        assert_eq!(path_fill(&session, created[0]), Some(red));
+        assert_eq!(
+            session.document().hit_test(Vec2::new(50.0, 50.0)),
+            Some(created[1])
+        );
+        assert_eq!(path_fill(&session, created[1]), Some(blue));
+        assert_eq!(
+            session.document().hit_test(Vec2::new(120.0, 120.0)),
+            Some(created[1])
+        );
+        assert!(session.undo());
+        assert!(session.document().object(back).is_some());
+        assert!(session.document().object(front).is_some());
+    }
+
+    #[test]
+    fn pathfinder_merge_unites_faces_that_share_a_fill() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let back = add_filled_rect(&mut session, "Back", 100.0, 100.0, Vec2::ZERO, red, 0.0);
+        let front = add_filled_rect(
+            &mut session,
+            "Front",
+            100.0,
+            100.0,
+            Vec2::new(50.0, 0.0),
+            red,
+            0.0,
+        );
+        let history_before = session.history().len();
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Merge,
+            ids: vec![back, front],
+        }) else {
+            panic!("merge");
+        };
+        assert_eq!(created.len(), 1);
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(path_fill(&session, created[0]), Some(red));
+        let Payload::Path(result) = session.document().object_payload(created[0]).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((result.size().x - 150.0).abs() < 2.0);
+        assert_eq!(
+            session.document().hit_test(Vec2::new(10.0, 10.0)),
+            Some(created[0])
+        );
+        assert_eq!(
+            session.document().hit_test(Vec2::new(140.0, 10.0)),
+            Some(created[0])
+        );
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 2);
+    }
+
+    #[test]
+    fn pathfinder_crop_keeps_the_back_paint_inside_the_front() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let back = add_filled_rect(&mut session, "Back", 100.0, 100.0, Vec2::ZERO, red, 2.0);
+        let front = add_filled_rect(
+            &mut session,
+            "Front",
+            100.0,
+            100.0,
+            Vec2::new(40.0, 0.0),
+            blue,
+            6.0,
+        );
+        let history_before = session.history().len();
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Crop,
+            ids: vec![front, back],
+        }) else {
+            panic!("crop");
+        };
+        assert_eq!(created.len(), 1);
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(path_fill(&session, created[0]), Some(red));
+        let Payload::Path(result) = session.document().object_payload(created[0]).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((result.stroke_width - 2.0).abs() < 1e-4);
+        assert!((result.size().x - 60.0).abs() < 2.0);
+        assert_eq!(session.document().hit_test(Vec2::new(10.0, 50.0)), None);
+        assert_eq!(
+            session.document().hit_test(Vec2::new(50.0, 50.0)),
+            Some(created[0])
+        );
+        assert_eq!(session.document().hit_test(Vec2::new(120.0, 50.0)), None);
+        assert!(session.undo());
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.document().object(back).is_some());
+        assert!(session.document().object(front).is_some());
+    }
+
+    #[test]
+    fn outline_stroke_turns_the_stroke_into_a_fill_in_one_step() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let id = add_filled_rect(
+            &mut session,
+            "Box",
+            100.0,
+            40.0,
+            Vec2::new(10.0, 20.0),
+            blue,
+            8.0,
+        );
+        let Payload::Path(mut path) = session.document().object_payload(id).unwrap().clone() else {
+            panic!("expected a path");
+        };
+        path.stroke = red;
+        let OpResult::Done(()) = session.exec(SetPath {
+            id,
+            path,
+            coalesce: false,
+        }) else {
+            panic!("set stroke");
+        };
+        let history_before = session.history().len();
+        let OpResult::Done(()) = session.exec(OutlineStroke { ids: vec![id] }) else {
+            panic!("outline");
+        };
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(session.history().last_edit(), Some(CommittedEdit::Path));
+        assert!(session.document().object(id).is_some());
+        let Payload::Path(result) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(result.fill, Some(red));
+        assert_eq!(result.stroke, crate::Rgba::TRANSPARENT);
+        assert!(result.stroke_width.abs() < 1e-4);
+        assert!(result.size().x > 100.0);
+        assert!(session.undo());
+        let Payload::Path(restored) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(restored.fill, Some(blue));
+        assert!((restored.stroke_width - 8.0).abs() < 1e-4);
+
+        let bare = add_filled_rect(&mut session, "Bare", 40.0, 40.0, Vec2::ZERO, blue, 0.0);
+        let history_before = session.history().len();
+        assert!(matches!(
+            session.exec(OutlineStroke { ids: vec![bare] }),
+            OpResult::Rejected(OpReject::PollFailed)
+        ));
+        assert_eq!(session.history().len(), history_before);
     }
 }

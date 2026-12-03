@@ -65,21 +65,6 @@ pub enum PathfinderOp {
     Crop,
 }
 
-impl PathfinderOp {
-    fn as_boolean(self) -> Option<BooleanOp> {
-        match self {
-            PathfinderOp::Unite => Some(BooleanOp::Union),
-            PathfinderOp::Subtract => Some(BooleanOp::Subtract),
-            PathfinderOp::Intersect => Some(BooleanOp::Intersect),
-            PathfinderOp::Exclude => Some(BooleanOp::Exclude),
-            PathfinderOp::Divide
-            | PathfinderOp::Trim
-            | PathfinderOp::Merge
-            | PathfinderOp::Crop => None,
-        }
-    }
-}
-
 /// Failure from a boolean or pathfinder call.
 #[derive(Debug)]
 pub enum PathOpError {

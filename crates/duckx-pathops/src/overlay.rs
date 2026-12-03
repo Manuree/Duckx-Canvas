@@ -36,25 +36,31 @@ impl BooleanEngine for PolygonEngine {
         inputs: &[PathData],
         tol: f64,
     ) -> Result<Vec<PathData>, PathOpError> {
-        let Some(boolean_op) = op.as_boolean() else {
-            let (shapes, fill, eps) = flatten_inputs(inputs, tol)?;
-            return Ok(match op {
-                PathfinderOp::Divide => divide_shapes(shapes, fill, eps),
-                PathfinderOp::Trim | PathfinderOp::Merge => trim_shapes(shapes, fill, eps),
-                PathfinderOp::Crop => crop_shapes(shapes, fill, eps),
-                PathfinderOp::Unite
-                | PathfinderOp::Subtract
-                | PathfinderOp::Intersect
-                | PathfinderOp::Exclude => Vec::new(),
-            });
-        };
-        self.boolean(boolean_op, inputs, tol).map(|path| {
+        let single = |path: PathData| {
             if path.subpaths.is_empty() {
                 Vec::new()
             } else {
                 vec![path]
             }
-        })
+        };
+        match op {
+            PathfinderOp::Unite => self.boolean(BooleanOp::Union, inputs, tol).map(single),
+            PathfinderOp::Subtract => self.boolean(BooleanOp::Subtract, inputs, tol).map(single),
+            PathfinderOp::Intersect => self.boolean(BooleanOp::Intersect, inputs, tol).map(single),
+            PathfinderOp::Exclude => self.boolean(BooleanOp::Exclude, inputs, tol).map(single),
+            PathfinderOp::Divide => {
+                let (shapes, fill, eps) = flatten_inputs(inputs, tol)?;
+                Ok(divide_shapes(shapes, fill, eps))
+            }
+            PathfinderOp::Trim | PathfinderOp::Merge => {
+                let (shapes, fill, eps) = flatten_inputs(inputs, tol)?;
+                Ok(trim_shapes(shapes, fill, eps))
+            }
+            PathfinderOp::Crop => {
+                let (shapes, fill, eps) = flatten_inputs(inputs, tol)?;
+                Ok(crop_shapes(shapes, fill, eps))
+            }
+        }
     }
 }
 

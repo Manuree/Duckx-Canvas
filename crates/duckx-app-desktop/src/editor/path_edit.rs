@@ -1,7 +1,8 @@
 //! Pen tool, path anchor/handle editing, corner rounding, and path overlays.
 
 use duckx_core::PathfinderOp;
-use gpui_duckx::{CanvasOutlineContour, ObjectBarItem};
+use gpui::AnyElement;
+use gpui_duckx::{Button, CanvasOutlineContour, Frame, ObjectBarItem, PopoverPlacement};
 
 use super::*;
 
@@ -45,8 +46,34 @@ const PATHFINDER_COMMANDS: &[PathfinderCommand] = &[
     },
 ];
 
+const PATHFINDER_EXTRA_COMMANDS: &[PathfinderCommand] = &[
+    PathfinderCommand {
+        id: "pathfinder_trim",
+        icon: "cut",
+        label: "Trim",
+        op: PathfinderOp::Trim,
+    },
+    PathfinderCommand {
+        id: "pathfinder_merge",
+        icon: "arrow-merge",
+        label: "Merge",
+        op: PathfinderOp::Merge,
+    },
+    PathfinderCommand {
+        id: "pathfinder_crop",
+        icon: "crop",
+        label: "Crop",
+        op: PathfinderOp::Crop,
+    },
+];
+
+const OUTLINE_STROKE_ID: &str = "pathfinder_outline_stroke";
+
 fn pathfinder_command(id: &str) -> Option<&'static PathfinderCommand> {
-    PATHFINDER_COMMANDS.iter().find(|cmd| cmd.id == id)
+    PATHFINDER_COMMANDS
+        .iter()
+        .chain(PATHFINDER_EXTRA_COMMANDS)
+        .find(|cmd| cmd.id == id)
 }
 
 pub(super) fn pathfinder_op(id: &str) -> Option<PathfinderOp> {
@@ -1123,24 +1150,22 @@ impl Editor {
             return;
         }
         let contour = self.active_contour_for(&current);
-        let (base, target_contour, base_transform) = if self
-            .path_edit
-            .round
-            .as_ref()
-            .is_some_and(|round| round.id == id && round.contour == contour && round.indexes == indexes)
-        {
-            let r = self.path_edit.round.as_ref().unwrap();
-            (r.path.clone(), r.contour, r.transform)
-        } else {
-            self.path_edit.round = Some(RoundBase {
-                id,
-                contour,
-                transform: current_transform,
-                path: current.clone(),
-                indexes: indexes.clone(),
-            });
-            (current, contour, current_transform)
-        };
+        let (base, target_contour, base_transform) =
+            if self.path_edit.round.as_ref().is_some_and(|round| {
+                round.id == id && round.contour == contour && round.indexes == indexes
+            }) {
+                let r = self.path_edit.round.as_ref().unwrap();
+                (r.path.clone(), r.contour, r.transform)
+            } else {
+                self.path_edit.round = Some(RoundBase {
+                    id,
+                    contour,
+                    transform: current_transform,
+                    path: current.clone(),
+                    indexes: indexes.clone(),
+                });
+                (current, contour, current_transform)
+            };
         let base_size = base.size();
         let mut path = base.clone();
         self.path_edit.points = path
@@ -1183,7 +1208,7 @@ impl Editor {
 
     pub(crate) fn pathfinder_bar_items(&self, cx: &mut Context<Self>) -> Vec<ObjectBarItem> {
         let view = cx.entity();
-        PATHFINDER_COMMANDS
+        let mut items: Vec<ObjectBarItem> = PATHFINDER_COMMANDS
             .iter()
             .map(|cmd| {
                 let op = cmd.op;
@@ -1195,17 +1220,86 @@ impl Editor {
                     })
                     .into()
             })
-            .collect()
+            .collect();
+        items.push(self.pathfinder_extras_item(cx));
+        items
+    }
+
+    /// Trim, Merge, and Crop need two paths. Outline Stroke needs one.
+    pub(crate) fn pathfinder_extras_item(&self, cx: &mut Context<Self>) -> ObjectBarItem {
+        let view = cx.entity();
+        let open = self.path_edit.pathfinder_more_open;
+        let multi = self.pathfinder_ids().is_some();
+        let trigger = ObjectBarItem::icon_button("pathfinder-more-trigger", "dots")
+            .tooltip("More pathfinder")
+            .selected(open)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let opening = !this.path_edit.pathfinder_more_open;
+                        this.close_transient_popovers();
+                        this.path_edit.pathfinder_more_open = opening;
+                        cx.notify();
+                    });
+                }
+            });
+        ObjectBarItem::popover_for("pathfinder-more", trigger)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.path_edit.pathfinder_more_open {
+                            this.path_edit.pathfinder_more_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content(move |_theme, _density| pathfinder_extras_row(view, multi))
+            .into()
+    }
+
+    pub(crate) fn apply_outline_stroke(&mut self, cx: &mut Context<Self>) {
+        let Some(ids) = self.uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))
+        else {
+            return;
+        };
+        if self
+            .session
+            .exec(duckx_core::OutlineStroke { ids })
+            .is_done()
+        {
+            self.path_edit.reset();
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Warning, "Couldn't outline stroke", cx);
+        }
     }
 
     pub(super) fn pathfinder_menu_item(&self) -> Option<ContextMenuItem> {
-        if self.pathfinder_ids().is_none() {
-            return None;
-        }
-        let children = PATHFINDER_COMMANDS
+        let paths = self.uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))?;
+        let multi = paths.len() >= 2;
+        let mut children: Vec<ContextMenuItem> = PATHFINDER_COMMANDS
             .iter()
-            .map(|cmd| ContextMenuItem::action(cmd.id, cmd.label).with_icon(cmd.icon))
+            .map(|cmd| {
+                ContextMenuItem::action(cmd.id, cmd.label)
+                    .with_icon(cmd.icon)
+                    .disabled(!multi)
+            })
             .collect();
+        children.push(ContextMenuItem::Separator);
+        children.extend(PATHFINDER_EXTRA_COMMANDS.iter().map(|cmd| {
+            ContextMenuItem::action(cmd.id, cmd.label)
+                .with_icon(cmd.icon)
+                .disabled(!multi)
+        }));
+        children.push(
+            ContextMenuItem::action(OUTLINE_STROKE_ID, "Outline Stroke").with_icon("vector-spline"),
+        );
         Some(
             ContextMenuItem::action("pathfinder", "Pathfinder")
                 .with_icon("slice")
@@ -1258,6 +1352,41 @@ impl Editor {
             cx.notify();
         }
     }
+}
+
+fn pathfinder_extras_row(view: gpui::Entity<Editor>, multi: bool) -> AnyElement {
+    let mut row = Frame::medium().row().align_center();
+    for cmd in PATHFINDER_EXTRA_COMMANDS {
+        let op = cmd.op;
+        let view = view.clone();
+        row = row.child(
+            Button::icon_square(cmd.icon)
+                .id(cmd.id)
+                .small()
+                .tooltip(cmd.label)
+                .disabled(!multi)
+                .on_click(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.path_edit.pathfinder_more_open = false;
+                        this.apply_pathfinder(op, cx);
+                    });
+                }),
+        );
+    }
+    let view = view.clone();
+    row = row.child(
+        Button::icon_square("vector-spline")
+            .id(OUTLINE_STROKE_ID)
+            .small()
+            .tooltip("Outline Stroke")
+            .on_click(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.path_edit.pathfinder_more_open = false;
+                    this.apply_outline_stroke(cx);
+                });
+            }),
+    );
+    row.into_any_element()
 }
 
 fn trace_contour_guide(
@@ -1345,5 +1474,20 @@ mod tests {
         );
         assert!(pathfinder_command("pathfinder").is_none());
         assert!(pathfinder_command("layers-union").is_none());
+        assert_eq!(
+            super::PATHFINDER_EXTRA_COMMANDS
+                .iter()
+                .map(|cmd| (cmd.id, cmd.icon, cmd.op))
+                .collect::<Vec<_>>(),
+            vec![
+                ("pathfinder_trim", "cut", PathfinderOp::Trim),
+                ("pathfinder_merge", "arrow-merge", PathfinderOp::Merge),
+                ("pathfinder_crop", "crop", PathfinderOp::Crop),
+            ]
+        );
+        assert!(pathfinder_command(super::OUTLINE_STROKE_ID).is_none());
+        for cmd in super::PATHFINDER_EXTRA_COMMANDS {
+            assert_eq!(super::pathfinder_op(cmd.id), Some(cmd.op));
+        }
     }
 }
