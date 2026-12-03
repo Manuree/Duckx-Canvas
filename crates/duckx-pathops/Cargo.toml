@@ -1,0 +1,16 @@
+[package]
+name = "duckx-pathops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pure PathData boolean and pathfinder operations (no document or UI dependencies)."
+
+[dependencies]
+duckx-geom.workspace = true
+kurbo.workspace = true
+linesweeper.workspace = true
+i_overlay.workspace = true
+
+[lints]
+workspace = true

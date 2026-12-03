@@ -38,6 +38,13 @@ Release packages must include this file plus the full license texts referenced h
 | `windows-sys` | Win32 bindings | MIT OR Apache-2.0 |
 | `serde`, `serde_json` | Serialization | MIT OR Apache-2.0 |
 | `zip` | `.duckx` package | MIT |
+| `linesweeper` 0.5.0 | Curve-preserving path booleans (`duckx-pathops`) | MIT OR Apache-2.0 |
+| `polycool` 0.4.0 | Transitive dependency of `linesweeper` | MIT OR Apache-2.0 |
+| `i_overlay` 9.2.1 | Polygon boolean fallback (`duckx-pathops`) | MIT OR Apache-2.0 |
+| `i_float` 5.0.0 | Transitive dependency of `i_overlay` | MIT |
+| `i_shape` 5.0.0 | Transitive dependency of `i_overlay` | MIT |
+| `i_tree` 0.20.0 | Transitive dependency of `i_overlay` | MIT |
+| `i_key_sort` 0.12.0 | Transitive dependency of `i_overlay` | MIT |
 
 OCR model files downloaded at runtime by `ocrs` keep their own license (check before bundling).
 
