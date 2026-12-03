@@ -68,6 +68,7 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
         Some(Payload::ComicGrid(_)) => "Comic Grid",
         Some(Payload::CopyFiles(_)) => "Copy Files",
         Some(Payload::Frame(_)) => "Frame",
+        Some(Payload::Group(_)) => "Group",
         Some(Payload::Node(n)) => n.kind().default_title(),
         None => "Object",
     };

@@ -260,6 +260,7 @@ impl RecentStyles {
             | Payload::CopyFiles(_)
             | Payload::AsciiArtboard(_)
             | Payload::Frame(_)
+            | Payload::Group(_)
             | Payload::Node(_) => {}
         }
     }
@@ -529,6 +530,7 @@ pub fn capture_preset_from_payload(
         | Payload::AsciiArtboard(_)
         | Payload::ComicGrid(_)
         | Payload::Frame(_)
+        | Payload::Group(_)
         | Payload::Node(_) => None,
     }
 }
@@ -550,6 +552,7 @@ pub fn preset_family_for_payload(payload: &Payload) -> Option<StylePresetFamily>
         | Payload::AsciiArtboard(_)
         | Payload::ComicGrid(_)
         | Payload::Frame(_)
+        | Payload::Group(_)
         | Payload::Node(_) => None,
     }
 }
@@ -787,6 +790,7 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_)
+        | Payload::Group(_)
         | Payload::Node(_) => None,
     }
 }
@@ -1314,6 +1318,7 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_)
+        | Payload::Group(_)
         | Payload::Node(_) => None,
     }
 }
@@ -1402,6 +1407,7 @@ pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_)
+        | Payload::Group(_)
         | Payload::Node(_) => Rgba::new(0.5, 0.5, 0.5, 1.0),
     }
 }

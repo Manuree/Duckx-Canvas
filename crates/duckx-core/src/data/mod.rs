@@ -8,6 +8,7 @@ mod copy_files;
 mod document;
 mod document_block;
 mod frame;
+mod group;
 mod graph;
 mod node_payload;
 mod nodes;
@@ -41,6 +42,10 @@ pub use document_block::{
 };
 pub use frame::{
     Frame, FrameSource, expand_frame_members, frame_members, frames_fully_containing, is_frame,
+};
+pub use group::{
+    Group, collect_group_tree, expand_to_path_ids, group_members, group_tight_aabb, is_group,
+    outermost_group, union_tight_aabb,
 };
 pub use graph::{ScalarValue, WireSplice};
 pub use node_payload::{

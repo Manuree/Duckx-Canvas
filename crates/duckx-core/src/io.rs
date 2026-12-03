@@ -21,9 +21,9 @@ use zip::ZipArchive;
 use crate::data::{
     AsciiArtboard, Bookmark, CodeBlock, ComicGrid, ComicNode, CopyFiles, CopyFilesMode,
     CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentTheme, Draw, DrawStroke, Frame,
-    Line, Markdown, Payload, PipState, Rgba, ScheduledBar, ScheduledTask, ScheduledTasks, Text,
-    TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath, sanitize_code_filename,
-    sanitize_embedded_url, sanitize_markdown_filename,
+    Group, Line, Markdown, Payload, PipState, Rgba, ScheduledBar, ScheduledTask, ScheduledTasks,
+    Text, TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath,
+    sanitize_code_filename, sanitize_embedded_url, sanitize_markdown_filename,
 };
 use crate::io_v2::{
     MANIFEST_PATH, V2OutputSettings, V2SnapshotData, build_v2_snapshot, node_from_serde_parts,
@@ -683,6 +683,10 @@ pub(crate) enum FilePayload {
         border_dash_gap: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<FileFrameSource>,
+    },
+    Group {
+        width: f32,
+        height: f32,
     },
     Node {
         kind: String,
@@ -1627,6 +1631,9 @@ pub(crate) fn file_payload_into_payload(
                 frame_key: source.frame_key,
             }),
         }),
+        FilePayload::Group { width, height } => {
+            Payload::Group(Group::new(width, height))
+        }
         FilePayload::Node {
             kind,
             collapsed,
@@ -1967,6 +1974,10 @@ impl From<Payload> for FilePayload {
                     path: source.path.clone(),
                     frame_key: source.frame_key.clone(),
                 }),
+            },
+            Payload::Group(group) => FilePayload::Group {
+                width: group.width,
+                height: group.height,
             },
             Payload::Node(node) => {
                 let (kind, collapsed, params, output) = node_to_serde_parts(&node);

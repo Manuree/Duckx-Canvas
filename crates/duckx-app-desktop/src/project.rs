@@ -786,7 +786,7 @@ pub fn project_with_documents(
                     Some(card),
                 )
             }
-            Payload::Node(_) => (
+            Payload::Node(_) | Payload::Group(_) => (
                 Color::TRANSPARENT,
                 0.0,
                 Color::TRANSPARENT,
@@ -855,6 +855,7 @@ pub fn project_with_documents(
             | Payload::ComicGrid(_)
             | Payload::CopyFiles(_)
             | Payload::Frame(_)
+            | Payload::Group(_)
             | Payload::Node(_) => None,
         };
         let loading = if image.is_none()

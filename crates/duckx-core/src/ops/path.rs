@@ -163,37 +163,47 @@ impl OneShot for MakeCompoundPath {
     type Output = ObjectId;
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        let mut unique = HashSet::new();
-        let mut count = 0usize;
-        for &id in &self.ids {
-            if unique.insert(id) && matches!(document.object_payload(id), Some(Payload::Path(_))) {
-                count += 1;
-            }
-        }
-        count >= 2
+        ordered_valid_paths(document, &self.ids).is_some()
     }
 
     fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
-        let wanted: HashSet<ObjectId> = self.ids.into_iter().collect();
-        let ordered_ids: Vec<ObjectId> = session
+        let Some(ordered_ids) = ordered_valid_paths(&session.document, &self.ids) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let mut remove_set = HashSet::new();
+        for &id in &self.ids {
+            crate::data::collect_group_tree(&session.document, id, &mut remove_set);
+        }
+        for &id in &ordered_ids {
+            remove_set.insert(id);
+        }
+        let remove_ids: Vec<ObjectId> = session
             .document
             .stack_order()
             .into_iter()
-            .filter(|id| {
-                wanted.contains(id)
-                    && matches!(session.document.object_payload(*id), Some(Payload::Path(_)))
-            })
+            .filter(|id| remove_set.contains(id))
             .collect();
-        if ordered_ids.len() < 2 {
-            return OpResult::Rejected(OpReject::PollFailed);
-        }
         let Some(&front_id) = ordered_ids.last() else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
         let Some(Payload::Path(front_path)) = session.document.object_payload(front_id) else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        let front_parent = session.document.object(front_id).and_then(|o| o.parent());
+        // Prefer the selection's top-level parent (group's parent), not a leaf under a dying group.
+        let front_parent = self
+            .ids
+            .iter()
+            .rev()
+            .find_map(|id| session.document.object(*id).map(|o| o.parent()))
+            .flatten()
+            .filter(|p| !remove_set.contains(p))
+            .or_else(|| {
+                session
+                    .document
+                    .object(front_id)
+                    .and_then(|o| o.parent())
+                    .filter(|p| !remove_set.contains(p))
+            });
         let front_name = session
             .document
             .object(front_id)
@@ -235,7 +245,7 @@ impl OneShot for MakeCompoundPath {
 
         let created = replace_objects_with_paths(
             session,
-            &ordered_ids,
+            &remove_ids,
             vec![(front_name, result, new_transform, front_parent)],
             CommittedEdit::Path,
         );
@@ -271,6 +281,19 @@ impl OneShot for PathfinderApply {
         let Some(ordered) = ordered_valid_paths(&session.document, &self.ids) else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
+        let mut remove_set = HashSet::new();
+        for &id in &self.ids {
+            crate::data::collect_group_tree(&session.document, id, &mut remove_set);
+        }
+        for &id in &ordered {
+            remove_set.insert(id);
+        }
+        let remove_ids: Vec<ObjectId> = session
+            .document
+            .stack_order()
+            .into_iter()
+            .filter(|id| remove_set.contains(id))
+            .collect();
         let mut world_geoms = Vec::with_capacity(ordered.len());
         let mut paints = Vec::with_capacity(ordered.len());
         for &id in &ordered {
@@ -336,7 +359,7 @@ impl OneShot for PathfinderApply {
         let items = paint_items(pairs, &paints);
 
         let created =
-            replace_objects_with_paths(session, &ordered, items, CommittedEdit::Pathfinder);
+            replace_objects_with_paths(session, &remove_ids, items, CommittedEdit::Pathfinder);
         if created.is_empty() {
             OpResult::Rejected(OpReject::PollFailed)
         } else {
@@ -464,12 +487,10 @@ impl OneShot for OutlineStroke {
 /// Live path ids in stack order, back-most first. `None` when any id is missing,
 /// duplicated, not a valid path, or when fewer than two paths remain.
 fn ordered_valid_paths(document: &Document, ids: &[ObjectId]) -> Option<Vec<ObjectId>> {
+    let expanded = crate::data::expand_to_path_ids(document, ids)?;
     let mut wanted = HashSet::new();
-    for &id in ids {
-        let Some(Payload::Path(path)) = document.object_payload(id) else {
-            return None;
-        };
-        if !path.is_valid() || !wanted.insert(id) {
+    for id in expanded {
+        if !wanted.insert(id) {
             return None;
         }
     }

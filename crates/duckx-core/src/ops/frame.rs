@@ -677,7 +677,10 @@ fn parent_is_allowed(document: &Document, id: ObjectId, parent: Option<ObjectId>
         return false;
     }
     match parent {
-        Some(parent) => document.object(parent).is_some() && is_frame(document, parent),
+        Some(parent) => {
+            document.object(parent).is_some()
+                && (is_frame(document, parent) || crate::data::is_group(document, parent))
+        }
         None => true,
     }
 }

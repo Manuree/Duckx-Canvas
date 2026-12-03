@@ -12,6 +12,7 @@ mod document_block;
 mod draw;
 mod duplicate;
 mod frame;
+mod group;
 mod history;
 mod image;
 mod line;
@@ -47,6 +48,7 @@ pub use frame::{
     FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, ImportFrames,
     MergeFrameFrom, SetFrameSource, SetParents, append_frame_snapshot, merge_frame_into_document,
 };
+pub use group::{GroupObjects, UngroupObjects};
 pub use history::{CommittedEdit, History};
 pub use image::ReplaceImageBytes;
 pub use line::SetLine;

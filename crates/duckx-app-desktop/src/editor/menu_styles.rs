@@ -105,6 +105,58 @@ impl Editor {
         if ids.is_empty() { None } else { Some(ids) }
     }
 
+    pub(crate) fn group_selection(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<ObjectId> = self.session.selection().iter().collect();
+        if self.session.exec(GroupObjects { ids }).is_done() {
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Info, "Couldn't group selection", cx);
+        }
+    }
+
+    pub(crate) fn ungroup_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.session.selection().active().filter(|&id| {
+            is_group(self.session.document(), id) && self.session.selection().len() == 1
+        }) else {
+            self.show_toast(SnackbarKind::Info, "Select one group to ungroup", cx);
+            return;
+        };
+        if self.session.exec(UngroupObjects { id }).is_done() {
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Info, "Couldn't ungroup", cx);
+        }
+    }
+
+    fn group_menu_item(&self) -> Option<ContextMenuItem> {
+        let ids: Vec<ObjectId> = self.session.selection().iter().collect();
+        let can_group = ids.len() >= 2
+            && ids.iter().all(|&id| {
+                self.session.document().object(id).is_some()
+                    && !matches!(
+                        self.session.document().object_payload(id),
+                        Some(Payload::Frame(_))
+                    )
+            });
+        let can_ungroup = ids.len() == 1 && is_group(self.session.document(), ids[0]);
+        if !can_group && !can_ungroup {
+            return None;
+        }
+        if can_ungroup {
+            Some(
+                ContextMenuItem::action("ungroup", "Ungroup")
+                    .with_icon("layers-linked")
+                    .with_shortcut("Ctrl+Shift+G"),
+            )
+        } else {
+            Some(
+                ContextMenuItem::action("group", "Group")
+                    .with_icon("layers-intersect")
+                    .with_shortcut("Ctrl+G"),
+            )
+        }
+    }
+
     /// True when the selection holds at least one object and all share a payload kind.
     pub(crate) fn selection_is_one_kind(&self) -> bool {
         let mut kind = None;
@@ -545,6 +597,16 @@ impl Editor {
                 return;
             }
             "duplicate" => return self.exec_menu_op(DuplicateObjects, window, cx),
+            "group" => {
+                self.menu = None;
+                self.group_selection(cx);
+                return;
+            }
+            "ungroup" => {
+                self.menu = None;
+                self.ungroup_selection(cx);
+                return;
+            }
             "rename_frame" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.begin_frame_name_edit(target, window, cx);
@@ -817,6 +879,11 @@ impl Editor {
                 .with_shortcut("Ctrl+D"),
             ContextMenuItem::Separator,
         ]);
+
+        if let Some(item) = self.group_menu_item() {
+            items.push(item);
+            items.push(ContextMenuItem::Separator);
+        }
 
         if let Some(item) = self.pathfinder_menu_item() {
             items.push(item);

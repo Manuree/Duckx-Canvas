@@ -4,7 +4,7 @@ use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
     AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, DocumentError, Draw, Frame,
-    Line, Markdown, NodePayload, Rgba, ScheduledTasks, Text, TodoList, VectorPath,
+    Group, Line, Markdown, NodePayload, Rgba, ScheduledTasks, Text, TodoList, VectorPath,
 };
 use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
@@ -37,6 +37,7 @@ pub enum NewObject {
     AsciiArtboard(AsciiArtboard),
     ComicGrid(ComicGrid),
     Frame(Frame),
+    Group(Group),
     Draw(Draw),
     Line(Line),
     Node(NodePayload),
@@ -109,6 +110,9 @@ fn insert_new_object(document: &mut Document, item: AddObject) -> Result<ObjectI
         }
         NewObject::Frame(frame) => {
             document.add_frame(item.name, frame, item.transform, item.parent)
+        }
+        NewObject::Group(group) => {
+            document.add_group(item.name, group, item.transform, item.parent)
         }
         NewObject::Draw(draw) => document.add_draw(item.name, draw, item.transform, item.parent),
         NewObject::Line(line) => document.add_line(item.name, line, item.transform, item.parent),

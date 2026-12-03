@@ -48,7 +48,8 @@ pub use data::{
     BlankBackground, BlankUnit, BlendMode, Bookmark, ChannelMode, CodeBlock, ComicEvalResult,
     ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly, Connection, CopyFiles, CopyFilesMode,
     CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentError, DocumentTheme, Draw,
-    DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, FrameSource, Image,
+    DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, FrameSource, Group,
+    Image,
     ImageInputSource, Line, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, Markdown,
     MarkdownFormat, MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, Object,
     OutputSettings, PathPoint, Payload, PipState, PreviewResolution, ResizeFilter, ResizeFit,
@@ -62,14 +63,15 @@ pub use data::{
     current_local_timestamp, default_code_filename, default_custom_channel_name,
     default_markdown_filename, default_view_range, draw_filled_rect, draw_line, draw_line_styled,
     draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke, expand_frame_members,
-    flood_fill, format_now_indicator_label, frame_members, frames_fully_containing,
-    group_time_columns, input_accepts, inset_from_seam, inset_from_seam_right, inset_poly,
-    is_frame, line_to_cut_params, next_custom_channel_name, node_socket_defs, normalize_open_url,
+    expand_to_path_ids, flood_fill, format_now_indicator_label, frame_members,
+    frames_fully_containing, group_members, group_tight_aabb, group_time_columns, input_accepts,
+    inset_from_seam, inset_from_seam_right, inset_poly, is_frame, is_group, line_to_cut_params,
+    next_custom_channel_name, node_socket_defs, normalize_open_url, outermost_group,
     pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb, poly_area, poly_centroid, rect_poly,
     resolved_custom_channel_name, round_convex_poly, row_lane_count, sanitize_code_filename,
     sanitize_embedded_url, sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly,
     snap_timestamp, snap_to_nearest_boundary, socket_defs, stamp_template, stamp_template_styled,
-    timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible,
+    timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible, union_tight_aabb,
 };
 pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
 pub use id::{Arena, AssetId, ConnectionId, GenerationalId, LinkId, ObjectId, PayloadId};
@@ -90,8 +92,8 @@ pub use ops::{
     ResizeHandle, RewireSocket, SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock,
     SetComicGrid, SetCopyFiles, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode,
     SetObjectUrl, SetParents, SetPath, SetPathFillRule, SetPathFromBase, SetScheduledTasks,
-    SetText, SetTodoList, StackMove, ConvertSvgToPaths, MakeCompoundPath, OutlineStroke,
-    PathfinderApply, PathfinderOp, ReleaseCompoundPath,
+    SetText, SetTodoList, StackMove, ConvertSvgToPaths, GroupObjects, MakeCompoundPath,
+    OutlineStroke, PathfinderApply, PathfinderOp, ReleaseCompoundPath, UngroupObjects,
     append_frame_snapshot, merge_frame_into_document,
 };
 pub use session::Session;

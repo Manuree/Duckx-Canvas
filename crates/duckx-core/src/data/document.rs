@@ -192,6 +192,7 @@ impl Document {
                     max: Vec2::new(r.x1 as f32, r.y1 as f32),
                 })
             }
+            Payload::Group(_) => crate::data::group_tight_aabb(self, id),
             _ => Some(transform.world_aabb(payload.size())),
         }
     }
@@ -212,10 +213,19 @@ impl Document {
             .into_iter()
             .filter(|id| self.object_hits_point(*id, point))
             .collect();
-        hits.iter()
+        let leaf = hits
+            .iter()
             .copied()
-            .find(|id| !crate::data::is_frame(self, *id))
-            .or_else(|| hits.first().copied())
+            .find(|id| !crate::data::is_frame(self, *id) && !crate::data::is_group(self, *id))
+            .or_else(|| {
+                hits.iter()
+                    .copied()
+                    .find(|id| !crate::data::is_frame(self, *id))
+            })
+            .or_else(|| hits.first().copied())?;
+        Some(
+            crate::data::outermost_group(self, leaf).unwrap_or(leaf),
+        )
     }
 
     fn object_hits_point(&self, id: ObjectId, point: Vec2) -> bool {
@@ -225,6 +235,10 @@ impl Document {
         let Some(payload) = self.payloads.get(object.payload()) else {
             return false;
         };
+        if matches!(payload, Payload::Group(_)) {
+            // Invisible: select only via children, then promote in hit_test.
+            return false;
+        }
         let Payload::Path(path) = payload else {
             return true;
         };
@@ -393,6 +407,17 @@ impl Document {
         parent: Option<ObjectId>,
     ) -> Result<ObjectId, DocumentError> {
         self.insert_object(name.into(), Payload::Frame(frame), transform, parent)
+    }
+
+    /// Inserts an invisible multi-object group.
+    pub fn add_group(
+        &mut self,
+        name: impl Into<String>,
+        group: crate::data::Group,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(name.into(), Payload::Group(group), transform, parent)
     }
 
     /// Inserts a Todo List card.

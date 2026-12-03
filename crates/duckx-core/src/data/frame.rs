@@ -115,13 +115,16 @@ pub fn frame_members(document: &Document, frame_id: ObjectId) -> Vec<ObjectId> {
     members.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Selected frames plus the objects already parented to them, in the given order.
+/// Selected frames/groups plus the objects already parented to them, in the given order.
+///
+/// Nested groups are expanded recursively. Frames never nest, so frame children that are
+/// frames are still skipped.
 pub fn expand_frame_members(document: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
     let mut out = ids.to_vec();
     let mut index = 0;
     while index < out.len() {
         let id = out[index];
-        if is_frame(document, id) {
+        if is_frame(document, id) || crate::data::is_group(document, id) {
             for child in document.children(id) {
                 if !out.contains(&child) && !is_frame(document, child) {
                     out.push(child);

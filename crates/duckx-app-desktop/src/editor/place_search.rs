@@ -261,10 +261,33 @@ impl Editor {
             self.toggle_place_search(window, cx);
             return true;
         }
+        if self.handle_group_shortcut(ev, cx) {
+            return true;
+        }
         if self.handle_ascii_edit_key(ev, cx) {
             return true;
         }
         self.handle_focus_key(ev, window, cx)
+    }
+
+    fn handle_group_shortcut(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = ev.keystroke.key.as_str();
+        let mods = ev.keystroke.modifiers;
+        if !(mods.control || mods.platform) || mods.alt || !key.eq_ignore_ascii_case("g") {
+            return false;
+        }
+        if self.inline_edit.target.is_some()
+            || self.session.active_modal().is_some()
+            || self.place_search.is_open()
+        {
+            return false;
+        }
+        if mods.shift {
+            self.ungroup_selection(cx);
+        } else {
+            self.group_selection(cx);
+        }
+        true
     }
 
     pub(crate) fn close_place_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

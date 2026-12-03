@@ -1522,6 +1522,7 @@ pub enum Payload {
     AsciiArtboard(crate::data::AsciiArtboard),
     ComicGrid(crate::data::ComicGrid),
     Frame(crate::data::Frame),
+    Group(crate::data::Group),
     Draw(Draw),
     Line(Line),
     Node(crate::data::NodePayload),
@@ -1543,6 +1544,7 @@ impl Payload {
             Payload::AsciiArtboard(ascii) => ascii.size(),
             Payload::ComicGrid(grid) => grid.size(),
             Payload::Frame(frame) => Vec2::new(frame.width, frame.height),
+            Payload::Group(group) => Vec2::new(group.width, group.height),
             Payload::Draw(draw) => Vec2::new(draw.size.x.max(1.0), draw.size.y.max(1.0)),
             Payload::Line(line) => line.size(),
             Payload::Node(node) => Vec2::new(node.width, node.height),
@@ -1562,6 +1564,7 @@ impl Payload {
             | Payload::AsciiArtboard(_)
             | Payload::ComicGrid(_)
             | Payload::Frame(_)
+            | Payload::Group(_)
             | Payload::Draw(_)
             | Payload::Line(_)
             | Payload::Node(_) => None,
@@ -1577,6 +1580,7 @@ impl Payload {
             Payload::Svg(svg) => f(svg.asset),
             Payload::ComicGrid(grid) => grid.for_each_asset(f),
             Payload::Frame(_)
+            | Payload::Group(_)
             | Payload::Path(_)
             | Payload::Text(_)
             | Payload::CodeBlock(_)
@@ -1610,6 +1614,7 @@ impl Payload {
             | Payload::AsciiArtboard(_)
             | Payload::ComicGrid(_)
             | Payload::Frame(_)
+            | Payload::Group(_)
             | Payload::Node(_) => ResizeMode::FrameBounds,
         }
     }
@@ -1639,8 +1644,7 @@ impl Payload {
             | Payload::CopyFiles(_)
             | Payload::AsciiArtboard(_)
             | Payload::ComicGrid(_)
-            | Payload::Frame(_)
-            | Payload::Node(_) => false,
+            |             Payload::Frame(_) | Payload::Group(_) | Payload::Node(_) => false,
         }
     }
 
@@ -1669,6 +1673,7 @@ impl Payload {
             Payload::AsciiArtboard(ascii) => ascii.set_frame_size(width, height),
             Payload::ComicGrid(grid) => grid.set_frame_size(width, height),
             Payload::Frame(frame) => frame.set_frame_size(width, height),
+            Payload::Group(group) => group.set_frame_size(width, height),
             Payload::Node(node) => node.set_frame_size(width, height),
             Payload::Path(_)
             | Payload::Image(_)
@@ -1755,7 +1760,7 @@ impl Payload {
                     factor,
                 );
             }
-            Payload::Image(_) | Payload::Svg(_) => {}
+            Payload::Image(_) | Payload::Svg(_) | Payload::Group(_) => {}
         }
     }
 

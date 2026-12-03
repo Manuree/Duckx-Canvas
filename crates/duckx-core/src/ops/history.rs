@@ -64,6 +64,10 @@ pub enum CommittedEdit {
     SvgToPaths,
     /// Boolean pathfinder on two or more paths. One undo step replaces the inputs.
     Pathfinder,
+    /// Create a multi-object group.
+    Group,
+    /// Dissolve a group and reparent its children.
+    Ungroup,
 }
 
 /// One object's before/after record inside a commit.
