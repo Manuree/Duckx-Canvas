@@ -1,0 +1,14 @@
+[package]
+name = "duckx-geom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pure 2D vector geometry kernel for Duckx Canvas (kurbo-backed, no UI or document dependencies)."
+
+[dependencies]
+kurbo.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

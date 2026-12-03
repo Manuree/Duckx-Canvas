@@ -117,6 +117,7 @@ impl OneShot for AssignComicPanelImages {
                         width: 1.0,
                         height: 1.0,
                         pip_state: None,
+                        url: None,
                     }));
             }
             return OpResult::Rejected(OpReject::PollFailed);
@@ -136,6 +137,7 @@ impl OneShot for AssignComicPanelImages {
                     width: 1.0,
                     height: 1.0,
                     pip_state: None,
+                    url: None,
                 }));
         }
         match result {

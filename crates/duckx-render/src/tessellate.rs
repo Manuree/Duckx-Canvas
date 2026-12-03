@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use duckx_core::{Document, ObjectId, PathPoint, Payload, Vec2, VectorPath};
+use duckx_core::{Document, FillRule, ObjectId, PathData, Payload, Vec2, VectorPath};
 use lyon_path::Path;
 use lyon_path::math::point;
 use lyon_tessellation::geometry_builder::simple_builder;
-use lyon_tessellation::{FillOptions, FillTessellator, VertexBuffers};
+use lyon_tessellation::{
+    FillOptions, FillRule as LyonFillRule, FillTessellator, VertexBuffers,
+};
 
 /// Local-space fill mesh. World translation is applied by the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,13 +95,13 @@ struct PathGeoKey {
     generation: u64,
 }
 
-/// Caches fillet-resolved local [`PathPoint`] lists per `(ObjectId, generation)`.
+/// Caches fillet-resolved local [`PathData`] per `(ObjectId, generation)`.
 ///
-/// Vector-path frontends (such as GPUI's `PathBuilder`) reuse these points across
+/// Vector-path frontends (such as GPUI's `PathBuilder`) reuse this geometry across
 /// pure translations and camera pan/zoom without re-running corner fillet math.
 #[derive(Debug, Default)]
 pub struct PathGeometryCache {
-    entries: HashMap<PathGeoKey, Arc<[PathPoint]>>,
+    entries: HashMap<PathGeoKey, Arc<PathData>>,
     builds: u64,
 }
 
@@ -133,12 +135,8 @@ impl PathGeometryCache {
         });
     }
 
-    /// Returns cached fillet-resolved points for `id`, computing them on a cache miss.
-    pub fn resolved_points(
-        &mut self,
-        document: &Document,
-        id: ObjectId,
-    ) -> Option<Arc<[PathPoint]>> {
+    /// Returns cached fillet-resolved geometry for `id`, computing it on a cache miss.
+    pub fn resolved_geometry(&mut self, document: &Document, id: ObjectId) -> Option<Arc<PathData>> {
         let object = document.object(id)?;
         let Payload::Path(path) = document.payload(object.payload())? else {
             return None;
@@ -147,14 +145,13 @@ impl PathGeometryCache {
             id,
             generation: object.generation(),
         };
-        if let Some(points) = self.entries.get(&key) {
-            return Some(Arc::clone(points));
+        if let Some(geom) = self.entries.get(&key) {
+            return Some(Arc::clone(geom));
         }
-        let points: Arc<[PathPoint]> =
-            Arc::from(path.resolved_points(object.transform().scale).as_ref());
+        let geom = Arc::new(path.resolved_geometry(object.transform().scale).into_owned());
         self.builds += 1;
-        self.entries.insert(key, Arc::clone(&points));
-        Some(points)
+        self.entries.insert(key, Arc::clone(&geom));
+        Some(geom)
     }
 }
 
@@ -168,43 +165,56 @@ fn zoom_bucket(zoom: f32) -> i32 {
 }
 
 fn tessellate_path(path: &VectorPath, scale: Vec2, zoom: f32) -> Option<Mesh> {
-    let points = path.resolved_points(scale);
-    if points.len() < 2 {
+    let resolved = path.resolved_geometry(scale);
+    if !resolved.is_valid() {
         return None;
     }
     let mut builder = Path::builder();
-    let start = points[0].anchor;
-    builder.begin(point(start.x, start.y));
-    let count = points.len();
-    let segments = if path.closed { count } else { count - 1 };
-    for index in 0..segments {
-        let current = &points[index];
-        let next = &points[(index + 1) % count];
-        let to = point(next.anchor.x, next.anchor.y);
-        if current.handle_out.is_none() && next.handle_in.is_none() {
-            builder.line_to(to);
-        } else {
-            let out = current.handle_out.unwrap_or(Vec2::ZERO);
-            let incoming = next.handle_in.unwrap_or(Vec2::ZERO);
-            builder.cubic_bezier_to(
-                point(current.anchor.x + out.x, current.anchor.y + out.y),
-                point(next.anchor.x + incoming.x, next.anchor.y + incoming.y),
-                to,
-            );
+    for sp in &resolved.subpaths {
+        if sp.points.len() < 2 {
+            continue;
         }
+        let start = sp.points[0].anchor;
+        builder.begin(point(start.x as f32, start.y as f32));
+        let count = sp.points.len();
+        let segments = if sp.closed { count } else { count - 1 };
+        for index in 0..segments {
+            let current = &sp.points[index];
+            let next = &sp.points[(index + 1) % count];
+            let to = point(next.anchor.x as f32, next.anchor.y as f32);
+            if current.handle_out.is_none() && next.handle_in.is_none() {
+                builder.line_to(to);
+            } else {
+                let c1 = current
+                    .handle_out
+                    .map_or(current.anchor, |off| current.anchor + off);
+                let c2 = next
+                    .handle_in
+                    .map_or(next.anchor, |off| next.anchor + off);
+                builder.cubic_bezier_to(
+                    point(c1.x as f32, c1.y as f32),
+                    point(c2.x as f32, c2.y as f32),
+                    to,
+                );
+            }
+        }
+        builder.end(sp.closed);
     }
-    builder.end(path.closed);
-    let path = builder.build();
+    let built_path = builder.build();
     let zoom = if zoom.is_finite() && zoom > 0.0 {
         zoom
     } else {
         1.0
     };
+    let lyon_rule = match resolved.fill_rule {
+        FillRule::EvenOdd => LyonFillRule::EvenOdd,
+        FillRule::NonZero => LyonFillRule::NonZero,
+    };
     let mut buffers: VertexBuffers<lyon_path::math::Point, u16> = VertexBuffers::new();
     FillTessellator::new()
         .tessellate_path(
-            &path,
-            &FillOptions::tolerance(0.25 / zoom),
+            &built_path,
+            &FillOptions::tolerance(0.25 / zoom).with_fill_rule(lyon_rule),
             &mut simple_builder(&mut buffers),
         )
         .ok()?;
@@ -294,7 +304,9 @@ mod tests {
         let duckx_core::Payload::Path(mut path) = doc.object_payload(id).unwrap() else {
             panic!("expected a path");
         };
-        path.points[1].anchor.x += 4.0;
+        let mut pts = path.primary_points();
+        pts[1].anchor.x += 4.0;
+        path.set_contour_points(0, pts, true);
         assert!(doc.replace_payload(id, duckx_core::Payload::Path(path)));
         assert!(doc.object(id).unwrap().generation() > 1);
         cache.mesh(&doc, id, 1.0).unwrap();
@@ -376,7 +388,7 @@ mod tests {
             )
             .unwrap();
         let mut cache = PathGeometryCache::new();
-        let first = cache.resolved_points(&doc, id).unwrap();
+        let first = cache.resolved_geometry(&doc, id).unwrap();
         assert_eq!(cache.build_count(), 1);
         assert_eq!(cache.len(), 1);
 
@@ -388,7 +400,7 @@ mod tests {
                 ..Transform2D::IDENTITY
             },
         );
-        let second = cache.resolved_points(&doc, id).unwrap();
+        let second = cache.resolved_geometry(&doc, id).unwrap();
         assert_eq!(cache.build_count(), 1);
         assert!(Arc::ptr_eq(&first, &second));
 
@@ -400,12 +412,95 @@ mod tests {
                 ..Transform2D::IDENTITY
             },
         );
-        let third = cache.resolved_points(&doc, id).unwrap();
+        let third = cache.resolved_geometry(&doc, id).unwrap();
         assert_eq!(cache.build_count(), 2);
         assert!(!Arc::ptr_eq(&first, &third));
         assert_eq!(cache.len(), 2);
 
         cache.retain_live(&doc);
         assert_eq!(cache.len(), 1);
+    }
+
+    fn point_in_tri(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+        let sign = |p1: [f32; 2], p2: [f32; 2], p3: [f32; 2]| {
+            (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1])
+        };
+        let d1 = sign(p, a, b);
+        let d2 = sign(p, b, c);
+        let d3 = sign(p, c, a);
+        let has_neg = (d1 < -1e-4) || (d2 < -1e-4) || (d3 < -1e-4);
+        let has_pos = (d1 > 1e-4) || (d2 > 1e-4) || (d3 > 1e-4);
+        !(has_neg && has_pos)
+    }
+
+    fn mesh_covers(mesh: &Mesh, pt: [f32; 2]) -> bool {
+        mesh.indices.chunks_exact(3).any(|tri| {
+            point_in_tri(
+                pt,
+                mesh.vertices[tri[0] as usize],
+                mesh.vertices[tri[1] as usize],
+                mesh.vertices[tri[2] as usize],
+            )
+        })
+    }
+
+    #[test]
+    fn ring_tessellation_leaves_hole_center_uncovered_under_evenodd_and_opposite_nonzero() {
+        use duckx_geom::{PathAnchor, Point, SubPath};
+        let outer = SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(0.0, 0.0)),
+                PathAnchor::corner(Point::new(100.0, 0.0)),
+                PathAnchor::corner(Point::new(100.0, 100.0)),
+                PathAnchor::corner(Point::new(0.0, 100.0)),
+            ],
+            true,
+        );
+        let hole_same = SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(25.0, 25.0)),
+                PathAnchor::corner(Point::new(75.0, 25.0)),
+                PathAnchor::corner(Point::new(75.0, 75.0)),
+                PathAnchor::corner(Point::new(25.0, 75.0)),
+            ],
+            true,
+        );
+        let mut hole_opp = hole_same.clone();
+        hole_opp.reverse();
+
+        // EvenOdd leaves center uncovered regardless of winding
+        let eo_mesh = tessellate_path(
+            &VectorPath::from_geometry(PathData::new(
+                vec![outer.clone(), hole_same.clone()],
+                FillRule::EvenOdd,
+            )),
+            Vec2::new(1.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        assert!(!mesh_covers(&eo_mesh, [50.0, 50.0]));
+        assert!(mesh_covers(&eo_mesh, [10.0, 10.0]));
+
+        // NonZero + same winding fills center
+        let nz_same_mesh = tessellate_path(
+            &VectorPath::from_geometry(PathData::new(
+                vec![outer.clone(), hole_same],
+                FillRule::NonZero,
+            )),
+            Vec2::new(1.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        assert!(mesh_covers(&nz_same_mesh, [50.0, 50.0]));
+
+        // NonZero + opposite winding leaves center uncovered
+        let nz_opp_mesh = tessellate_path(
+            &VectorPath::from_geometry(PathData::new(vec![outer, hole_opp], FillRule::NonZero)),
+            Vec2::new(1.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        assert!(!mesh_covers(&nz_opp_mesh, [50.0, 50.0]));
+        assert!(mesh_covers(&nz_opp_mesh, [10.0, 10.0]));
     }
 }

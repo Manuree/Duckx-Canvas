@@ -8,6 +8,7 @@ description = "Tessellation and image-decode caches for Duckx Canvas. No UI fram
 
 [dependencies]
 duckx-core.workspace = true
+duckx-geom.workspace = true
 cosmic-text = "0.17"
 exr = "1.74"
 flate2 = "1"

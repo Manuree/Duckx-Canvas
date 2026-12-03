@@ -21,7 +21,7 @@ use crate::data::{
     Line, Markdown, ObjectState, PathPoint, Payload, Rgba, ScheduledBar, ScheduledTask,
     ScheduledTasks, Text, TextAlign, TimeGranularity, TodoList, TodoTask, VectorPath,
     default_code_filename, default_markdown_filename, default_view_range, sanitize_code_filename,
-    sanitize_markdown_filename,
+    sanitize_embedded_url, sanitize_markdown_filename,
 };
 use crate::io::{DocumentMeta, IoError};
 use crate::math::{Transform2D, Vec2};
@@ -344,6 +344,7 @@ fn convert_image(
             width: size.x,
             height: size.y,
             pip_state,
+            url: image.url.as_deref().and_then(sanitize_embedded_url),
         }),
     ))
 }
@@ -366,6 +367,7 @@ fn convert_svg(
             height: size.y,
             color: svg.color.into(),
             preserve_colors: svg.preserve_colors,
+            url: svg.url.as_deref().and_then(sanitize_embedded_url),
         }),
     ))
 }
@@ -401,6 +403,7 @@ fn convert_text(object: serde_json::Value) -> Option<(String, Transform2D, Paylo
             .and_then(TextAlign::parse)
             .unwrap_or_default(),
         spans: Vec::new(),
+        url: text.url.as_deref().and_then(sanitize_embedded_url),
     };
     Some((
         text.name,
@@ -417,6 +420,7 @@ fn apply_legacy_shape_style(
     border_dashed: bool,
     border_dash_length: f32,
     border_dash_gap: f32,
+    url: Option<String>,
 ) {
     path.fill = fill.map(Rgba::from);
     if let Some(stroke) = stroke {
@@ -436,6 +440,7 @@ fn apply_legacy_shape_style(
     if border_dash_gap.is_finite() && border_dash_gap > 0.0 {
         path.border_dash_gap = border_dash_gap;
     }
+    path.url = url.as_deref().and_then(sanitize_embedded_url);
 }
 
 fn convert_frame(object: serde_json::Value) -> Option<(String, Transform2D, Payload)> {
@@ -476,6 +481,7 @@ fn convert_rectangle(object: serde_json::Value) -> Option<(String, Transform2D, 
         rect.border_dashed,
         rect.border_dash_length,
         rect.border_dash_gap,
+        rect.url,
     );
     Some((
         rect.name,
@@ -497,6 +503,7 @@ fn convert_ellipse(object: serde_json::Value) -> Option<(String, Transform2D, Pa
         ellipse.border_dashed,
         ellipse.border_dash_length,
         ellipse.border_dash_gap,
+        ellipse.url,
     );
     Some((
         ellipse.name,
@@ -522,6 +529,7 @@ fn convert_polygon(object: serde_json::Value) -> Option<(String, Transform2D, Pa
         poly.border_dashed,
         poly.border_dash_length,
         poly.border_dash_gap,
+        poly.url,
     );
     Some((
         poly.name,
@@ -550,6 +558,7 @@ fn convert_path(object: serde_json::Value) -> Option<(String, Transform2D, Paylo
         legacy.border_dashed,
         legacy.border_dash_length,
         legacy.border_dash_gap,
+        legacy.url,
     );
     let size = Vec2::new(legacy.size.width, legacy.size.height);
     Some((
@@ -1325,6 +1334,8 @@ struct LegacyImage {
     size: LegacySize,
     #[serde(default)]
     pip_state: Option<LegacyPipState>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1336,6 +1347,8 @@ struct LegacySvg {
     color: LegacyRgba,
     #[serde(default)]
     preserve_colors: bool,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1372,6 +1385,8 @@ struct LegacyRectangle {
     border_dash_gap: f32,
     #[serde(default)]
     radius: f32,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1391,6 +1406,8 @@ struct LegacyEllipse {
     border_dash_length: f32,
     #[serde(default = "default_dash")]
     border_dash_gap: f32,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1413,6 +1430,8 @@ struct LegacyPolygon {
     border_dash_gap: f32,
     #[serde(default)]
     radius: f32,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1443,6 +1462,8 @@ struct LegacyPath {
     #[serde(default = "default_dash")]
     border_dash_gap: f32,
     points: Vec<LegacyBezierPoint>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1492,6 +1513,8 @@ struct LegacyText {
     strikethrough: Option<bool>,
     #[serde(default)]
     align: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 fn default_dash() -> f32 {
@@ -2019,7 +2042,7 @@ mod tests {
         );
         match doc.object_payload(box_id) {
             Some(Payload::Path(path)) => {
-                assert!(path.closed);
+                assert!(path.primary_closed());
                 assert!((path.corner_radius - 3.0).abs() < 1e-4);
                 assert!(path.resolved_points(Vec2::new(1.0, 1.0)).len() > 4);
             }
@@ -2032,7 +2055,7 @@ mod tests {
             Vec2::new(7.0, 7.0),
         );
         match doc.object_payload(turned) {
-            Some(Payload::Path(path)) => assert_eq!(path.points.len(), 4),
+            Some(Payload::Path(path)) => assert_eq!(path.primary_points().len(), 4),
             other => panic!("expected a sharp path, got {other:?}"),
         }
         let photo = ObjectId::from_parts(4, 1).unwrap();
@@ -2760,7 +2783,7 @@ mod tests {
         let Payload::Path(orb) = import.document.object_payload(orb_id).unwrap() else {
             panic!("expected ellipse path");
         };
-        assert!(orb.closed);
+        assert!(orb.primary_closed());
         assert!(orb.border_dashed);
         assert_eq!(orb.stroke_width, 3.0);
 
@@ -2768,16 +2791,17 @@ mod tests {
         let Payload::Path(hex) = import.document.object_payload(hex_id).unwrap() else {
             panic!("expected polygon path");
         };
-        assert_eq!(hex.points.len(), 6);
+        assert_eq!(hex.primary_points().len(), 6);
         assert_eq!(hex.corner_radius, 4.0);
 
         let curve_id = ObjectId::from_parts(3, 1).unwrap();
         let Payload::Path(curve) = import.document.object_payload(curve_id).unwrap() else {
             panic!("expected bezier path");
         };
-        assert!(!curve.closed);
-        assert_eq!(curve.points.len(), 2);
-        assert_eq!(curve.points[0].handle_out, Some(Vec2::new(10.0, 0.0)));
+        assert!(!curve.primary_closed());
+        let curve_pts = curve.primary_points();
+        assert_eq!(curve_pts.len(), 2);
+        assert_eq!(curve_pts[0].handle_out, Some(Vec2::new(10.0, 0.0)));
     }
 
     #[test]
@@ -2876,6 +2900,84 @@ mod tests {
                 locked: true,
                 flipped_h: false,
             })
+        );
+    }
+
+    #[test]
+    fn imports_legacy_embedded_urls_for_text_image_and_svg() {
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"/>"#;
+        let text = format!(
+            r#"{{
+  "kind": "text", "id": 1, "name": "Note", {},
+  "text": "Click me",
+  "size": {{ "width": 120.0, "height": 40.0 }},
+  "font_size": 16.0,
+  "line_height": 22.0,
+  "color": {{ "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 }},
+  "fill": {{ "r": 0.0, "g": 0.0, "b": 0.0, "a": 0.0 }},
+  "stroke": {{ "r": 0.0, "g": 0.0, "b": 0.0, "a": 0.0 }},
+  "stroke_width": 0.0,
+  "radius": 0.0,
+  "padding": 4.0,
+  "font_weight": 500.0,
+  "italic": false,
+  "url": "  https://example.com/note  "
+}}"#,
+            transform(0.0, 0.0, 0.0, 1.0, 1.0)
+        );
+        let img = format!(
+            r#"{{
+  "kind": "image", "id": 2, "name": "Photo", {},
+  "asset_path": "assets/photo.png",
+  "size": {{ "width": 80.0, "height": 60.0 }},
+  "url": "example.com/photo"
+}}"#,
+            transform(20.0, 0.0, 0.0, 1.0, 1.0)
+        );
+        let svg = format!(
+            r#"{{
+  "kind": "svg", "id": 3, "name": "Badge", {},
+  "asset_path": "assets/badge.svg",
+  "size": {{ "width": 40.0, "height": 40.0 }},
+  "color": {{ "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 }},
+  "url": "   "
+}}"#,
+            transform(40.0, 0.0, 0.0, 1.0, 1.0)
+        );
+        let manifest_json = format!(
+            r#"{{
+  "format": "duckx",
+  "version": 4,
+  "assets": [],
+  "objects": [{text}, {img}, {svg}]
+}}"#
+        );
+        let pkg = package(&[
+            ("document.json", manifest_json.as_bytes()),
+            ("assets/photo.png", b"png"),
+            ("assets/badge.svg", svg_bytes),
+        ]);
+        let import = load_legacy_v4(&pkg).unwrap();
+        assert_eq!(
+            import
+                .document
+                .object_payload(ObjectId::from_parts(1, 1).unwrap())
+                .and_then(|p| p.url().map(str::to_string)),
+            Some("https://example.com/note".to_string())
+        );
+        assert_eq!(
+            import
+                .document
+                .object_payload(ObjectId::from_parts(2, 1).unwrap())
+                .and_then(|p| p.url().map(str::to_string)),
+            Some("example.com/photo".to_string())
+        );
+        assert_eq!(
+            import
+                .document
+                .object_payload(ObjectId::from_parts(3, 1).unwrap())
+                .and_then(|p| p.url().map(str::to_string)),
+            None
         );
     }
 }

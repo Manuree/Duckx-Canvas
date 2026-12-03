@@ -14,15 +14,16 @@ use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use duckx_geom::{AnchorKind, FillRule, PathAnchor, PathData, StrokeCap, StrokeJoin, SubPath};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::data::{
     AsciiArtboard, Bookmark, CodeBlock, ComicGrid, ComicNode, CopyFiles, CopyFilesMode,
     CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentTheme, Draw, DrawStroke, Frame,
-    Line, Markdown, PathPoint, Payload, PipState, Rgba, ScheduledBar, ScheduledTask,
-    ScheduledTasks, Text, TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath,
-    sanitize_code_filename, sanitize_markdown_filename,
+    Line, Markdown, Payload, PipState, Rgba, ScheduledBar, ScheduledTask, ScheduledTasks, Text,
+    TextAlign, TextSpan, TimeGranularity, TodoList, TodoTask, VectorPath, sanitize_code_filename,
+    sanitize_embedded_url, sanitize_markdown_filename,
 };
 use crate::io_v2::{
     MANIFEST_PATH, V2OutputSettings, V2SnapshotData, build_v2_snapshot, node_from_serde_parts,
@@ -389,8 +390,9 @@ pub(crate) enum FilePayload {
         corner_radius: f32,
     },
     Path {
-        points: Vec<FilePathPoint>,
-        closed: bool,
+        subpaths: Vec<FileSubPath>,
+        #[serde(default)]
+        fill_rule: FillRule,
         #[serde(default)]
         corner_radius: f32,
         #[serde(default)]
@@ -400,11 +402,19 @@ pub(crate) enum FilePayload {
         #[serde(default)]
         stroke_width: f32,
         #[serde(default)]
+        stroke_cap: StrokeCap,
+        #[serde(default)]
+        stroke_join: StrokeJoin,
+        #[serde(default = "default_miter_limit")]
+        stroke_miter_limit: f32,
+        #[serde(default)]
         border_dashed: bool,
         #[serde(default = "default_dash")]
         border_dash_length: f32,
         #[serde(default = "default_dash")]
         border_dash_gap: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     Image {
         asset: String,
@@ -412,6 +422,8 @@ pub(crate) enum FilePayload {
         height: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pip_state: Option<FilePipState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     Svg {
         asset: String,
@@ -420,6 +432,8 @@ pub(crate) enum FilePayload {
         color: FileRgba,
         #[serde(default)]
         preserve_colors: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     Text {
         content: String,
@@ -448,6 +462,8 @@ pub(crate) enum FilePayload {
         align: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spans: Vec<FileTextSpan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     Draw {
         size: [f32; 2],
@@ -960,6 +976,21 @@ fn default_rgba() -> FileRgba {
     }
 }
 
+fn default_miter_limit() -> f32 {
+    4.0
+}
+
+fn is_corner_kind(kind: &AnchorKind) -> bool {
+    *kind == AnchorKind::Corner
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileSubPath {
+    points: Vec<FilePathPoint>,
+    closed: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FilePathPoint {
@@ -968,6 +999,8 @@ pub(crate) struct FilePathPoint {
     handle_in: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handle_out: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "is_corner_kind")]
+    kind: AnchorKind,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -991,21 +1024,28 @@ pub(crate) fn file_payload_into_payload(
             corner_radius,
         } => Payload::Path(VectorPath::rectangle(width, height, corner_radius)),
         FilePayload::Path {
-            points,
-            closed,
+            subpaths,
+            fill_rule,
             corner_radius,
             fill,
             stroke,
             stroke_width,
+            stroke_cap,
+            stroke_join,
+            stroke_miter_limit,
             border_dashed,
             border_dash_length,
             border_dash_gap,
+            url,
         } => {
-            if points.len() < 2 {
-                return Err(IoError::Invalid("path needs at least two points"));
+            if subpaths.is_empty() || subpaths.iter().any(|sp| sp.points.len() < 2) {
+                return Err(IoError::Invalid("path needs at least one contour with two points"));
             }
-            let mut path =
-                VectorPath::from_parts(points.into_iter().map(PathPoint::from).collect(), closed);
+            let geom = PathData::new(
+                subpaths.into_iter().map(SubPath::from).collect(),
+                fill_rule,
+            );
+            let mut path = VectorPath::from_geometry(geom);
             path.corner_radius = if corner_radius.is_finite() {
                 corner_radius.max(0.0)
             } else {
@@ -1014,9 +1054,17 @@ pub(crate) fn file_payload_into_payload(
             path.fill = fill.map(Rgba::from);
             path.stroke = stroke.into();
             path.stroke_width = stroke_width;
+            path.stroke_cap = stroke_cap;
+            path.stroke_join = stroke_join;
+            path.stroke_miter_limit = if stroke_miter_limit.is_finite() && stroke_miter_limit > 0.0 {
+                stroke_miter_limit
+            } else {
+                4.0
+            };
             path.border_dashed = border_dashed;
             path.border_dash_length = border_dash_length;
             path.border_dash_gap = border_dash_gap;
+            path.url = url.as_deref().and_then(sanitize_embedded_url);
             Payload::Path(path)
         }
         FilePayload::Image {
@@ -1024,6 +1072,7 @@ pub(crate) fn file_payload_into_payload(
             width,
             height,
             pip_state,
+            url,
         } => {
             let asset = parse_asset_name(&asset)?;
             if !blobs.contains_key(&asset) {
@@ -1035,6 +1084,7 @@ pub(crate) fn file_payload_into_payload(
                 width,
                 height,
                 pip_state: pip_state.map(PipState::from),
+                url: url.as_deref().and_then(sanitize_embedded_url),
             })
         }
         FilePayload::Svg {
@@ -1043,6 +1093,7 @@ pub(crate) fn file_payload_into_payload(
             height,
             color,
             preserve_colors,
+            url,
         } => {
             let asset = parse_asset_name(&asset)?;
             if !blobs.contains_key(&asset) {
@@ -1055,6 +1106,7 @@ pub(crate) fn file_payload_into_payload(
                 height,
                 color: color.into(),
                 preserve_colors,
+                url: url.as_deref().and_then(sanitize_embedded_url),
             })
         }
         FilePayload::Text {
@@ -1078,6 +1130,7 @@ pub(crate) fn file_payload_into_payload(
             strikethrough,
             align,
             spans,
+            url,
         } => {
             let Some(align) = TextAlign::parse(&align) else {
                 return Err(IoError::Invalid("bad text align"));
@@ -1115,6 +1168,7 @@ pub(crate) fn file_payload_into_payload(
                         strikethrough: span.strikethrough,
                     })
                     .collect(),
+                url: url.as_deref().and_then(sanitize_embedded_url),
             };
             text.normalize_spans();
             Payload::Text(text)
@@ -1619,21 +1673,31 @@ impl From<Payload> for FilePayload {
     fn from(payload: Payload) -> Self {
         match payload {
             Payload::Path(path) => FilePayload::Path {
-                closed: path.closed,
-                points: path.points.into_iter().map(FilePathPoint::from).collect(),
+                subpaths: path
+                    .geometry
+                    .subpaths
+                    .into_iter()
+                    .map(FileSubPath::from)
+                    .collect(),
+                fill_rule: path.geometry.fill_rule,
                 corner_radius: path.corner_radius,
                 fill: path.fill.map(FileRgba::from),
                 stroke: path.stroke.into(),
                 stroke_width: path.stroke_width,
+                stroke_cap: path.stroke_cap,
+                stroke_join: path.stroke_join,
+                stroke_miter_limit: path.stroke_miter_limit,
                 border_dashed: path.border_dashed,
                 border_dash_length: path.border_dash_length,
                 border_dash_gap: path.border_dash_gap,
+                url: path.url.as_deref().map(str::to_string),
             },
             Payload::Image(image) => FilePayload::Image {
                 asset: image.asset.to_string(),
                 width: image.width,
                 height: image.height,
                 pip_state: image.pip_state.map(FilePipState::from),
+                url: image.url.as_deref().map(str::to_string),
             },
             Payload::Svg(svg) => FilePayload::Svg {
                 asset: svg.asset.to_string(),
@@ -1641,6 +1705,7 @@ impl From<Payload> for FilePayload {
                 height: svg.height,
                 color: svg.color.into(),
                 preserve_colors: svg.preserve_colors,
+                url: svg.url.as_deref().map(str::to_string),
             },
             Payload::Text(text) => FilePayload::Text {
                 content: text.content.to_string(),
@@ -1674,6 +1739,7 @@ impl From<Payload> for FilePayload {
                         strikethrough: span.strikethrough,
                     })
                     .collect(),
+                url: text.url.as_deref().map(str::to_string),
             },
             Payload::Draw(draw) => FilePayload::Draw {
                 size: [draw.size.x, draw.size.y],
@@ -1915,26 +1981,50 @@ impl From<Payload> for FilePayload {
     }
 }
 
-impl From<PathPoint> for FilePathPoint {
-    fn from(point: PathPoint) -> Self {
+impl From<SubPath> for FileSubPath {
+    fn from(subpath: SubPath) -> Self {
         Self {
-            anchor: [point.anchor.x, point.anchor.y],
-            handle_in: point.handle_in.map(|offset| [offset.x, offset.y]),
-            handle_out: point.handle_out.map(|offset| [offset.x, offset.y]),
+            points: subpath.points.into_iter().map(FilePathPoint::from).collect(),
+            closed: subpath.closed,
         }
     }
 }
 
-impl From<FilePathPoint> for PathPoint {
-    fn from(point: FilePathPoint) -> Self {
+impl From<FileSubPath> for SubPath {
+    fn from(subpath: FileSubPath) -> Self {
         Self {
-            anchor: Vec2::new(point.anchor[0], point.anchor[1]),
+            points: subpath.points.into_iter().map(PathAnchor::from).collect(),
+            closed: subpath.closed,
+        }
+    }
+}
+
+impl From<PathAnchor> for FilePathPoint {
+    fn from(point: PathAnchor) -> Self {
+        Self {
+            anchor: [point.anchor.x as f32, point.anchor.y as f32],
             handle_in: point
                 .handle_in
-                .map(|offset| Vec2::new(offset[0], offset[1])),
+                .map(|offset| [offset.x as f32, offset.y as f32]),
             handle_out: point
                 .handle_out
-                .map(|offset| Vec2::new(offset[0], offset[1])),
+                .map(|offset| [offset.x as f32, offset.y as f32]),
+            kind: point.kind,
+        }
+    }
+}
+
+impl From<FilePathPoint> for PathAnchor {
+    fn from(point: FilePathPoint) -> Self {
+        Self {
+            anchor: duckx_geom::Point::new(f64::from(point.anchor[0]), f64::from(point.anchor[1])),
+            handle_in: point
+                .handle_in
+                .map(|offset| duckx_geom::Vec2::new(f64::from(offset[0]), f64::from(offset[1]))),
+            handle_out: point
+                .handle_out
+                .map(|offset| duckx_geom::Vec2::new(f64::from(offset[0]), f64::from(offset[1]))),
+            kind: point.kind,
         }
     }
 }
@@ -2911,5 +3001,156 @@ mod tests {
             panic!("expected image");
         };
         assert_eq!(loaded_img.pip_state, Some(expected));
+    }
+
+    #[test]
+    fn embedded_url_round_trips_in_v2_package() {
+        let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
+        let crate::OpResult::Done(text_id) = session.exec(crate::AddObject {
+            name: "LinkText".into(),
+            object: crate::NewObject::Text(Text::new("Docs")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add text");
+        };
+        let crate::OpResult::Done(shape_id) = session.exec(crate::AddObject {
+            name: "LinkRect".into(),
+            object: crate::NewObject::Path(VectorPath::rectangle(120.0, 60.0, 8.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rect");
+        };
+        let crate::OpResult::Done(image_id) = session.exec(crate::AddObject {
+            name: "LinkImg".into(),
+            object: crate::NewObject::Image {
+                width: 100.0,
+                height: 80.0,
+                bytes: b"png-bytes".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let crate::OpResult::Done(svg_id) = session.exec(crate::AddObject {
+            name: "LinkSvg".into(),
+            object: crate::NewObject::Svg {
+                width: 48.0,
+                height: 48.0,
+                color: Rgba::BLACK,
+                preserve_colors: false,
+                bytes: br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg");
+        };
+
+        assert!(
+            session
+                .exec(crate::SetObjectUrl {
+                    id: text_id,
+                    url: Some("https://example.com/text".into()),
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(crate::SetObjectUrl {
+                    id: shape_id,
+                    url: Some("example.com/shape".into()),
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(crate::SetObjectUrl {
+                    id: image_id,
+                    url: Some("https://example.com/image".into()),
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(crate::SetObjectUrl {
+                    id: svg_id,
+                    url: Some("mailto:hi@example.com".into()),
+                })
+                .is_done()
+        );
+
+        let bytes = save_duckx(session.document()).expect("save");
+        let loaded = load_duckx(&bytes).expect("load");
+        assert_eq!(
+            loaded
+                .object_payload(find_by_name(&loaded, "LinkText"))
+                .and_then(|p| p.url().map(str::to_string)),
+            Some("https://example.com/text".to_string())
+        );
+        assert_eq!(
+            loaded
+                .object_payload(find_by_name(&loaded, "LinkRect"))
+                .and_then(|p| p.url().map(str::to_string)),
+            Some("example.com/shape".to_string())
+        );
+        assert_eq!(
+            loaded
+                .object_payload(find_by_name(&loaded, "LinkImg"))
+                .and_then(|p| p.url().map(str::to_string)),
+            Some("https://example.com/image".to_string())
+        );
+        assert_eq!(
+            loaded
+                .object_payload(find_by_name(&loaded, "LinkSvg"))
+                .and_then(|p| p.url().map(str::to_string)),
+            Some("mailto:hi@example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn compound_path_with_hole_round_trips_through_duckx_package() {
+        let mut doc = Document::new();
+        let outer = SubPath::new(
+            vec![
+                PathAnchor::corner(duckx_geom::Point::new(0.0, 0.0)),
+                PathAnchor::corner(duckx_geom::Point::new(80.0, 0.0)),
+                PathAnchor::corner(duckx_geom::Point::new(80.0, 80.0)),
+                PathAnchor::corner(duckx_geom::Point::new(0.0, 80.0)),
+            ],
+            true,
+        );
+        let hole = SubPath::new(
+            vec![
+                PathAnchor::corner(duckx_geom::Point::new(20.0, 20.0)),
+                PathAnchor::corner(duckx_geom::Point::new(20.0, 60.0)),
+                PathAnchor::corner(duckx_geom::Point::new(60.0, 60.0)),
+                PathAnchor::corner(duckx_geom::Point::new(60.0, 20.0)),
+            ],
+            true,
+        );
+        let mut compound = VectorPath::from_geometry(PathData::new(vec![outer, hole], FillRule::NonZero));
+        compound.stroke_cap = StrokeCap::Round;
+        compound.stroke_join = StrokeJoin::Bevel;
+        compound.stroke_miter_limit = 8.0;
+        let id = doc
+            .add_path("Donut", compound.clone(), Transform2D::IDENTITY, None)
+            .unwrap();
+
+        let bytes = save_duckx(&doc).expect("save");
+        let loaded = load_duckx(&bytes).expect("load");
+        let Some(Payload::Path(roundtrip)) = loaded.object_payload(find_by_name(&loaded, "Donut")) else {
+            panic!("expected compound path");
+        };
+        assert_eq!(roundtrip.contour_count(), 2);
+        assert_eq!(roundtrip.fill_rule(), FillRule::NonZero);
+        assert_eq!(roundtrip.stroke_cap, StrokeCap::Round);
+        assert_eq!(roundtrip.stroke_join, StrokeJoin::Bevel);
+        assert_eq!(roundtrip.stroke_miter_limit, 8.0);
+        assert_eq!(loaded.hit_test(Vec2::new(40.0, 40.0)), None);
+        assert_eq!(loaded.hit_test(Vec2::new(10.0, 10.0)), Some(find_by_name(&loaded, "Donut")));
+        let _ = id;
     }
 }

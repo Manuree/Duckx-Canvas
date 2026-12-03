@@ -535,12 +535,16 @@ fn abs_box_world_aabb(transform: Transform2D, local: Vec2) -> Aabb {
 
 fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
     let size = path.size();
-    let resolved = path.resolved_points(transform.scale);
+    let resolved = path.resolved_geometry(transform.scale);
     let mut aabb = Aabb::from_points(
         resolved
+            .subpaths
             .iter()
+            .flat_map(|sp| sp.points.iter())
             .flat_map(|pt| pt.samples())
-            .map(|local| transform.map_point(local, size)),
+            .map(|local| {
+                transform.map_point(Vec2::new(local.x as f32, local.y as f32), size)
+            }),
     )
     .unwrap_or_else(|| transform.world_aabb(size));
     aabb = union_aabb(aabb, transform.world_aabb(size));
@@ -753,43 +757,52 @@ fn draw_image(
     Ok(())
 }
 
-fn build_skia_path(
+fn build_skia_geometry(
     ctx: RasterSpace,
     transform: Transform2D,
-    points: &[duckx_core::PathPoint],
-    closed: bool,
+    geometry: &duckx_core::PathData,
     pivot: Vec2,
 ) -> Option<Path> {
-    if points.is_empty() {
+    if !geometry.is_valid() {
         return None;
     }
     let mut pb = PathBuilder::new();
-    let (sx0, sy0) = ctx.world_to_pixel(transform.map_point(points[0].anchor, pivot));
-    pb.move_to(sx0, sy0);
-    let count = points.len();
-    let segments = if closed { count } else { count.saturating_sub(1) };
-    for index in 0..segments {
-        let current = &points[index];
-        let next = &points[(index + 1) % count];
-        let (to_x, to_y) = ctx.world_to_pixel(transform.map_point(next.anchor, pivot));
-        if current.handle_out.is_none() && next.handle_in.is_none() {
-            pb.line_to(to_x, to_y);
-        } else {
-            let control_out = current
-                .handle_out
-                .map(|off| Vec2::new(current.anchor.x + off.x, current.anchor.y + off.y))
-                .unwrap_or(current.anchor);
-            let control_in = next
-                .handle_in
-                .map(|off| Vec2::new(next.anchor.x + off.x, next.anchor.y + off.y))
-                .unwrap_or(next.anchor);
-            let (c1x, c1y) = ctx.world_to_pixel(transform.map_point(control_out, pivot));
-            let (c2x, c2y) = ctx.world_to_pixel(transform.map_point(control_in, pivot));
-            pb.cubic_to(c1x, c1y, c2x, c2y, to_x, to_y);
+    for sp in &geometry.subpaths {
+        if sp.points.len() < 2 {
+            continue;
         }
-    }
-    if closed {
-        pb.close();
+        let p0 = sp.points[0].anchor;
+        let (sx0, sy0) =
+            ctx.world_to_pixel(transform.map_point(Vec2::new(p0.x as f32, p0.y as f32), pivot));
+        pb.move_to(sx0, sy0);
+        let count = sp.points.len();
+        let segments = if sp.closed { count } else { count - 1 };
+        for index in 0..segments {
+            let current = &sp.points[index];
+            let next = &sp.points[(index + 1) % count];
+            let next_local = Vec2::new(next.anchor.x as f32, next.anchor.y as f32);
+            let (to_x, to_y) = ctx.world_to_pixel(transform.map_point(next_local, pivot));
+            if current.handle_out.is_none() && next.handle_in.is_none() {
+                pb.line_to(to_x, to_y);
+            } else {
+                let c1 = current
+                    .handle_out
+                    .map_or(current.anchor, |off| current.anchor + off);
+                let c2 = next
+                    .handle_in
+                    .map_or(next.anchor, |off| next.anchor + off);
+                let (c1x, c1y) = ctx.world_to_pixel(
+                    transform.map_point(Vec2::new(c1.x as f32, c1.y as f32), pivot),
+                );
+                let (c2x, c2y) = ctx.world_to_pixel(
+                    transform.map_point(Vec2::new(c2.x as f32, c2.y as f32), pivot),
+                );
+                pb.cubic_to(c1x, c1y, c2x, c2y, to_x, to_y);
+            }
+        }
+        if sp.closed {
+            pb.close();
+        }
     }
     pb.finish()
 }
@@ -801,14 +814,8 @@ fn draw_path(
     vector_path: &VectorPath,
     fallback_fill: Rgba,
 ) {
-    let resolved = vector_path.resolved_points(transform.scale);
-    let Some(skia_path) = build_skia_path(
-        ctx,
-        transform,
-        &resolved,
-        vector_path.closed,
-        vector_path.size(),
-    ) else {
+    let resolved = vector_path.resolved_geometry(transform.scale);
+    let Some(skia_path) = build_skia_geometry(ctx, transform, &resolved, vector_path.size()) else {
         return;
     };
 
@@ -817,10 +824,14 @@ fn draw_path(
         let mut paint = Paint::default();
         paint.set_color(skia_color(fill));
         paint.anti_alias = true;
+        let fill_rule = match resolved.fill_rule {
+            duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
+            duckx_core::FillRule::NonZero => FillRule::Winding,
+        };
         pixmap.fill_path(
             &skia_path,
             &paint,
-            FillRule::Winding,
+            fill_rule,
             SkiaTransform::identity(),
             None,
         );
@@ -830,10 +841,21 @@ fn draw_path(
         let mut paint = Paint::default();
         paint.set_color(skia_color(vector_path.stroke));
         paint.anti_alias = true;
+        let line_cap = match vector_path.stroke_cap {
+            duckx_core::StrokeCap::Butt => LineCap::Butt,
+            duckx_core::StrokeCap::Round => LineCap::Round,
+            duckx_core::StrokeCap::Square => LineCap::Square,
+        };
+        let line_join = match vector_path.stroke_join {
+            duckx_core::StrokeJoin::Miter => LineJoin::Miter,
+            duckx_core::StrokeJoin::Round => LineJoin::Round,
+            duckx_core::StrokeJoin::Bevel => LineJoin::Bevel,
+        };
         let mut stroke = Stroke {
             width: (vector_path.stroke_width * ctx.stroke_scale).max(0.5),
-            line_cap: LineCap::Butt,
-            line_join: LineJoin::Miter,
+            line_cap,
+            line_join,
+            miter_limit: vector_path.stroke_miter_limit.max(1.0),
             ..Stroke::default()
         };
         if vector_path.border_dashed {
@@ -1126,10 +1148,8 @@ fn draw_text(
     // Background fill.
     if text.fill.a > 0.001 {
         let rect = VectorPath::rectangle(abs_w, abs_h, text.corner_radius);
-        let resolved = rect.resolved_points(box_world.scale);
-        if let Some(fill_path) =
-            build_skia_path(ctx, box_world, &resolved, true, rect.size())
-        {
+        let resolved = rect.resolved_geometry(box_world.scale);
+        if let Some(fill_path) = build_skia_geometry(ctx, box_world, &resolved, rect.size()) {
             let mut paint = Paint::default();
             paint.set_color(skia_color(text.fill));
             paint.anti_alias = true;
@@ -1150,9 +1170,9 @@ fn draw_text(
         paint.anti_alias = true;
         if text.border_dashed {
             let rect = VectorPath::rectangle(abs_w, abs_h, text.corner_radius);
-            let resolved = rect.resolved_points(box_world.scale);
+            let resolved = rect.resolved_geometry(box_world.scale);
             if let Some(border_path) =
-                build_skia_path(ctx, box_world, &resolved, true, rect.size())
+                build_skia_geometry(ctx, box_world, &resolved, rect.size())
             {
                 let dash = if text.border_dash_length > 0.0 {
                     text.border_dash_length
@@ -1194,9 +1214,9 @@ fn draw_text(
                 rotation: 0.0,
                 scale: Vec2::new(1.0, 1.0),
             };
-            let resolved = inner_rect.resolved_points(inner_world.scale);
+            let resolved = inner_rect.resolved_geometry(inner_world.scale);
             if let Some(border_path) =
-                build_skia_path(ctx, inner_world, &resolved, true, inner_rect.size())
+                build_skia_geometry(ctx, inner_world, &resolved, inner_rect.size())
             {
                 let stroke = Stroke {
                     width: (text.stroke_width * ctx.stroke_scale).max(0.5),
@@ -1830,5 +1850,46 @@ mod tests {
                 assert_eq!(corner[3], 0, "{format:?} corner should stay transparent");
             }
         }
+    }
+
+    #[test]
+    fn rasterized_donut_ring_leaves_hole_center_transparent() {
+        use duckx_geom::{FillRule as GeomFillRule, PathAnchor, PathData, Point, SubPath};
+        let outer = SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(0.0, 0.0)),
+                PathAnchor::corner(Point::new(80.0, 0.0)),
+                PathAnchor::corner(Point::new(80.0, 80.0)),
+                PathAnchor::corner(Point::new(0.0, 80.0)),
+            ],
+            true,
+        );
+        let hole = SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(20.0, 20.0)),
+                PathAnchor::corner(Point::new(60.0, 20.0)),
+                PathAnchor::corner(Point::new(60.0, 60.0)),
+                PathAnchor::corner(Point::new(20.0, 60.0)),
+            ],
+            true,
+        );
+        let mut donut =
+            VectorPath::from_geometry(PathData::new(vec![outer, hole], GeomFillRule::EvenOdd));
+        donut.fill = Some(Rgba::new(1.0, 0.2, 0.1, 1.0));
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: donut,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let out = rasterize_items(&[item], RasterFormat::Png, &[]).unwrap();
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let center = decoded.get_pixel(out.pixel_width / 2, out.pixel_height / 2).0;
+        assert_eq!(center[3], 0, "donut hole center must be transparent");
+        let ring = decoded.get_pixel(out.pixel_width / 8, out.pixel_height / 2).0;
+        assert_eq!(ring[3], 255, "donut ring must be opaque");
     }
 }

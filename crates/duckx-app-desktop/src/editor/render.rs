@@ -403,6 +403,7 @@ impl Render for Editor {
                             && this.drag.is_none()
                             && this.inline_edit.target.is_none()
                         {
+                            this.clear_hovered_link_object(cx);
                             let next = this.active_ascii_id().and_then(|id| {
                                 let Payload::AsciiArtboard(ascii) =
                                     this.session.document().object_payload(id)?
@@ -422,9 +423,11 @@ impl Render for Editor {
                             && this.drag.is_none()
                             && this.inline_edit.target.is_none()
                         {
+                            this.clear_hovered_link_object(cx);
                             this.update_comic_hover(pointer.position, cx);
                             return;
                         }
+                        this.update_hovered_link_object(&pointer, cx);
                         if this.inline_edit.target.is_none()
                             && this.session.context().mode() == EditorMode::Object
                         {
@@ -761,6 +764,7 @@ impl Render for Editor {
         }
         let frame_labels_layer = self.frame_labels_stage_layer(&theme, density, cx);
         let pip_highlights_layer = self.pip_highlights_stage_layer(&theme, density, cx);
+        let link_badge_layer = self.link_badge_stage_layer(&theme, density, cx);
         let place_search =
             self.place_search_overlay(&theme, density, size(px(screen.x), px(screen.y)), cx);
         let flip_progress = self.flip_progress_overlay(&theme, density);
@@ -775,6 +779,9 @@ impl Render for Editor {
         }
         if let Some(nodes) = node_stage_layer {
             stage_layers.push(nodes);
+        }
+        if let Some(link_badge) = link_badge_layer {
+            stage_layers.push(link_badge);
         }
         if let Some(extra) = extra_stage_overlay {
             stage_layers.push(extra);

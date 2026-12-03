@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, BorderStyle, Bounds, BoxShadow, Corners, CursorStyle, Edges, ExternalPaths, Font,
-    FontFeatures, FontStyle, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, RenderImage, RenderOnce,
-    ScrollDelta, ScrollWheelEvent, SharedString, Size, StrikethroughStyle, StrokeOptions, Styled,
-    TextAlign, TextRun, Window, canvas, div, fill, hsla, point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, BoxShadow, Corners, CursorStyle, Edges, ExternalPaths, FillOptions,
+    FillRule as GpuiFillRule, Font, FontFeatures, FontStyle, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels,
+    Point, RenderImage, RenderOnce, ScrollDelta, ScrollWheelEvent, SharedString, Size,
+    StrikethroughStyle, StrokeOptions, Styled, TextAlign, TextRun, Window, canvas, div, fill, hsla,
+    point, px, quad, size, transparent_black,
 };
 use gpui_duckx_primitives::{resolve_theme, to_hsla};
 use gpui_duckx_theme::{Color, Density, Theme};
@@ -121,6 +122,32 @@ pub struct CanvasStroke {
     pub dash_gap: Pixels,
 }
 
+/// Fill rule for multi-contour [`CanvasOutline`] painting and hit-testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasFillRule {
+    #[default]
+    EvenOdd,
+    NonZero,
+}
+
+/// Stroke endpoint cap style for [`CanvasOutline`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasStrokeCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+/// Stroke corner join style for [`CanvasOutline`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasStrokeJoin {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+
 /// One anchor in stage pixels. Handle fields are screen positions, not offsets.
 /// `None` means the handle sits on the anchor.
 #[derive(Clone, Debug, PartialEq)]
@@ -130,11 +157,38 @@ pub struct CanvasOutlinePoint {
     pub handle_out: Option<Point<Pixels>>,
 }
 
-/// Closed or open cubic outline in stage pixels, before the stage origin is added.
+/// One open or closed cubic contour inside a [`CanvasOutline`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct CanvasOutline {
+pub struct CanvasOutlineContour {
     pub points: Vec<CanvasOutlinePoint>,
     pub closed: bool,
+}
+
+/// Multi-contour cubic outline in stage pixels, before the stage origin is added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasOutline {
+    pub contours: Vec<CanvasOutlineContour>,
+    pub fill_rule: CanvasFillRule,
+    pub stroke_cap: CanvasStrokeCap,
+    pub stroke_join: CanvasStrokeJoin,
+    pub stroke_miter_limit: f32,
+}
+
+impl CanvasOutline {
+    /// Builds a single-contour outline with default fill rule (`EvenOdd`) and stroke styles.
+    pub fn single(points: Vec<CanvasOutlinePoint>, closed: bool) -> Self {
+        Self {
+            contours: vec![CanvasOutlineContour { points, closed }],
+            fill_rule: CanvasFillRule::EvenOdd,
+            stroke_cap: CanvasStrokeCap::Butt,
+            stroke_join: CanvasStrokeJoin::Miter,
+            stroke_miter_limit: 4.0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.contours.iter().all(|c| c.points.is_empty())
+    }
 }
 
 /// Inline style override covering a UTF-8 byte range `start..end` within [`CanvasLabel::content`].
@@ -497,6 +551,26 @@ fn point_in_polygon_evenodd(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
     inside
 }
 
+fn polygon_winding_number(x: f32, y: f32, polygon: &[(f32, f32)]) -> i32 {
+    if polygon.len() < 3 {
+        return 0;
+    }
+    let mut wn = 0i32;
+    let n = polygon.len();
+    for i in 0..n {
+        let (x0, y0) = polygon[i];
+        let (x1, y1) = polygon[(i + 1) % n];
+        if y0 <= y {
+            if y1 > y && (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0) > 0.0 {
+                wn += 1;
+            }
+        } else if y1 <= y && (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0) < 0.0 {
+            wn -= 1;
+        }
+    }
+    wn
+}
+
 fn sample_cubic_xy(
     p0: (f32, f32),
     p1: (f32, f32),
@@ -517,22 +591,22 @@ fn sample_cubic_xy(
     )
 }
 
-fn flatten_outline_xy(outline: &CanvasOutline) -> Vec<(f32, f32)> {
-    let count = outline.points.len();
+fn flatten_contour_xy(contour: &CanvasOutlineContour) -> Vec<(f32, f32)> {
+    let count = contour.points.len();
     if count == 0 {
         return Vec::new();
     }
     let to_xy = |p: Point<Pixels>| (p.x.as_f32(), p.y.as_f32());
     let mut flattened = Vec::with_capacity(count * 4);
-    flattened.push(to_xy(outline.points[0].anchor));
-    let segments = if outline.closed {
+    flattened.push(to_xy(contour.points[0].anchor));
+    let segments = if contour.closed {
         count
     } else {
         count.saturating_sub(1)
     };
     for index in 0..segments {
-        let current = &outline.points[index];
-        let next = &outline.points[(index + 1) % count];
+        let current = &contour.points[index];
+        let next = &contour.points[(index + 1) % count];
         if current.handle_out.is_none() && next.handle_in.is_none() {
             flattened.push(to_xy(next.anchor));
         } else {
@@ -553,7 +627,7 @@ fn flatten_outline_xy(outline: &CanvasOutline) -> Vec<(f32, f32)> {
 }
 
 fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline) -> bool {
-    if outline.points.len() < 2 {
+    if !outline.contours.iter().any(|c| c.points.len() >= 2) {
         return false;
     }
     let has_fill = shape.fill.a > 0.001;
@@ -579,13 +653,15 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
         max_x = max_x.max(px_f);
         max_y = max_y.max(py_f);
     };
-    for pt in &outline.points {
-        expand(pt.anchor);
-        if let Some(h) = pt.handle_in {
-            expand(h);
-        }
-        if let Some(h) = pt.handle_out {
-            expand(h);
+    for contour in &outline.contours {
+        for pt in &contour.points {
+            expand(pt.anchor);
+            if let Some(h) = pt.handle_in {
+                expand(h);
+            }
+            if let Some(h) = pt.handle_out {
+                expand(h);
+            }
         }
     }
     if x < min_x - stroke_threshold
@@ -596,13 +672,37 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
         return false;
     }
 
-    let flattened = flatten_outline_xy(outline);
-    if has_fill
-        && outline.closed
-        && flattened.len() >= 3
-        && point_in_polygon_evenodd(x, y, &flattened)
-    {
-        return true;
+    let flattened_contours: Vec<(bool, Vec<(f32, f32)>)> = outline
+        .contours
+        .iter()
+        .filter(|c| c.points.len() >= 2)
+        .map(|c| (c.closed, flatten_contour_xy(c)))
+        .collect();
+
+    if has_fill {
+        let inside = match outline.fill_rule {
+            CanvasFillRule::EvenOdd => {
+                let mut odd = false;
+                for (closed, poly) in &flattened_contours {
+                    if *closed && poly.len() >= 3 && point_in_polygon_evenodd(x, y, poly) {
+                        odd = !odd;
+                    }
+                }
+                odd
+            }
+            CanvasFillRule::NonZero => {
+                let mut winding = 0i32;
+                for (closed, poly) in &flattened_contours {
+                    if *closed && poly.len() >= 3 {
+                        winding += polygon_winding_number(x, y, poly);
+                    }
+                }
+                winding != 0
+            }
+        };
+        if inside {
+            return true;
+        }
     }
     if !has_stroke {
         return false;
@@ -620,22 +720,36 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
         4.0
     };
     let dash_period = dash_length + dash_gap;
-    let mut stroke_distance = 0.0_f32;
 
-    for seg in flattened.windows(2) {
-        let (ax, ay) = seg[0];
-        let (bx, by) = seg[1];
-        let (dist_sq, t, seg_len) = dist_sq_segment_coords(x, y, ax, ay, bx, by);
-        if dist_sq <= threshold_sq {
-            if !shape.stroke_dashed || dash_period <= f32::EPSILON {
-                return true;
+    for (closed, flattened) in &flattened_contours {
+        let mut stroke_distance = 0.0_f32;
+        let close_iter = closed
+            .then(|| {
+                flattened
+                    .last()
+                    .zip(flattened.first())
+                    .map(|(&a, &b)| [a, b])
+            })
+            .flatten();
+        for seg in flattened
+            .windows(2)
+            .map(|w| [w[0], w[1]])
+            .chain(close_iter)
+        {
+            let (ax, ay) = seg[0];
+            let (bx, by) = seg[1];
+            let (dist_sq, t, seg_len) = dist_sq_segment_coords(x, y, ax, ay, bx, by);
+            if dist_sq <= threshold_sq {
+                if !shape.stroke_dashed || dash_period <= f32::EPSILON {
+                    return true;
+                }
+                let dash_pos = (stroke_distance + t * seg_len) % dash_period;
+                if dash_pos <= dash_length {
+                    return true;
+                }
             }
-            let dash_pos = (stroke_distance + t * seg_len) % dash_period;
-            if dash_pos <= dash_length {
-                return true;
-            }
+            stroke_distance += seg_len;
         }
-        stroke_distance += seg_len;
     }
     false
 }
@@ -1747,7 +1861,7 @@ fn paint_outline(
     outline: &CanvasOutline,
     window: &mut Window,
 ) {
-    if outline.points.is_empty() {
+    if outline.is_empty() {
         return;
     }
     let fill = to_hsla(shape.fill);
@@ -1755,14 +1869,35 @@ fn paint_outline(
     let stroke_width = shape.stroke_width.max(px(0.0));
     let draw_stroke = stroke_width > px(0.0) && shape.stroke.a > 0.001;
     if shape.fill.a > 0.001 {
-        let mut fill_path = PathBuilder::fill();
+        let fill_rule = match outline.fill_rule {
+            CanvasFillRule::EvenOdd => GpuiFillRule::EvenOdd,
+            CanvasFillRule::NonZero => GpuiFillRule::NonZero,
+        };
+        let mut fill_path = PathBuilder::default()
+            .with_style(PathStyle::Fill(FillOptions::default().with_fill_rule(fill_rule)));
         trace_outline(&mut fill_path, stage, outline);
         if let Ok(path) = fill_path.build() {
             window.paint_path(path, fill);
         }
     }
     if draw_stroke {
-        let mut stroke_path = PathBuilder::stroke(stroke_width);
+        let cap = match outline.stroke_cap {
+            CanvasStrokeCap::Butt => LineCap::Butt,
+            CanvasStrokeCap::Round => LineCap::Round,
+            CanvasStrokeCap::Square => LineCap::Square,
+        };
+        let join = match outline.stroke_join {
+            CanvasStrokeJoin::Miter => LineJoin::Miter,
+            CanvasStrokeJoin::Round => LineJoin::Round,
+            CanvasStrokeJoin::Bevel => LineJoin::Bevel,
+        };
+        let mut stroke_path = PathBuilder::default().with_style(PathStyle::Stroke(
+            StrokeOptions::default()
+                .with_line_width(stroke_width.as_f32())
+                .with_line_cap(cap)
+                .with_line_join(join)
+                .with_miter_limit(outline.stroke_miter_limit.max(1.0)),
+        ));
         if shape.stroke_dashed {
             let dash = if shape.dash_length > px(0.0) {
                 shape.dash_length
@@ -1784,34 +1919,39 @@ fn paint_outline(
 }
 
 fn trace_outline(path: &mut PathBuilder, stage: Bounds<Pixels>, outline: &CanvasOutline) {
-    let start = stage_px(stage, outline.points[0].anchor);
-    path.move_to(start);
-    let count = outline.points.len();
-    let segments = if outline.closed {
-        count
-    } else {
-        count.saturating_sub(1)
-    };
-    for index in 0..segments {
-        let current = &outline.points[index];
-        let next = &outline.points[(index + 1) % count];
-        let to = stage_px(stage, next.anchor);
-        if current.handle_out.is_none() && next.handle_in.is_none() {
-            path.line_to(to);
-        } else {
-            let control_out = current.handle_out.unwrap_or(current.anchor);
-            let control_in = next.handle_in.unwrap_or(next.anchor);
-            // GPUI takes the end point first. Lyon takes the controls first.
-            let (end, control_a, control_b) = cubic_bezier_args(
-                to,
-                stage_px(stage, control_out),
-                stage_px(stage, control_in),
-            );
-            path.cubic_bezier_to(end, control_a, control_b);
+    for contour in &outline.contours {
+        if contour.points.len() < 2 {
+            continue;
         }
-    }
-    if outline.closed {
-        path.close();
+        let start = stage_px(stage, contour.points[0].anchor);
+        path.move_to(start);
+        let count = contour.points.len();
+        let segments = if contour.closed {
+            count
+        } else {
+            count.saturating_sub(1)
+        };
+        for index in 0..segments {
+            let current = &contour.points[index];
+            let next = &contour.points[(index + 1) % count];
+            let to = stage_px(stage, next.anchor);
+            if current.handle_out.is_none() && next.handle_in.is_none() {
+                path.line_to(to);
+            } else {
+                let control_out = current.handle_out.unwrap_or(current.anchor);
+                let control_in = next.handle_in.unwrap_or(next.anchor);
+                // GPUI takes the end point first. Lyon takes the controls first.
+                let (end, control_a, control_b) = cubic_bezier_args(
+                    to,
+                    stage_px(stage, control_out),
+                    stage_px(stage, control_in),
+                );
+                path.cubic_bezier_to(end, control_a, control_b);
+            }
+        }
+        if contour.closed {
+            path.close();
+        }
     }
 }
 
@@ -2239,9 +2379,8 @@ mod tests {
         // Concave C-shaped / boomerang polygon inside [0..200, 0..200]:
         // right bay around (140, 100) is outside the polygon even though inside its AABB.
         let mut concave = shape("concave", 0.0, 0.0, 200.0, 200.0);
-        concave.outline = Some(CanvasOutline {
-            closed: true,
-            points: vec![
+        concave.outline = Some(CanvasOutline::single(
+            vec![
                 CanvasOutlinePoint {
                     anchor: point(px(10.0), px(10.0)),
                     handle_in: None,
@@ -2268,7 +2407,8 @@ mod tests {
                     handle_out: None,
                 },
             ],
-        });
+            true,
+        ));
 
         let shapes = vec![back.clone(), concave];
         // Solid left spine -> hits concave front shape
@@ -2287,9 +2427,8 @@ mod tests {
         hollow.fill = Color::TRANSPARENT;
         hollow.stroke = Color::hex(0x222222);
         hollow.stroke_width = px(2.0);
-        hollow.outline = Some(CanvasOutline {
-            closed: true,
-            points: vec![
+        hollow.outline = Some(CanvasOutline::single(
+            vec![
                 CanvasOutlinePoint {
                     anchor: point(px(0.0), px(0.0)),
                     handle_in: None,
@@ -2311,7 +2450,8 @@ mod tests {
                     handle_out: None,
                 },
             ],
-        });
+            true,
+        ));
         let hollow_stack = vec![back.clone(), hollow];
         assert_eq!(
             hit_test_shapes(50.0, 50.0, &hollow_stack).as_deref(),
@@ -2330,9 +2470,8 @@ mod tests {
         dashed.stroke_dashed = true;
         dashed.dash_length = px(10.0);
         dashed.dash_gap = px(20.0);
-        dashed.outline = Some(CanvasOutline {
-            closed: false,
-            points: vec![
+        dashed.outline = Some(CanvasOutline::single(
+            vec![
                 CanvasOutlinePoint {
                     anchor: point(px(0.0), px(0.0)),
                     handle_in: None,
@@ -2344,7 +2483,8 @@ mod tests {
                     handle_out: None,
                 },
             ],
-        });
+            false,
+        ));
         let dashed_stack = vec![back.clone(), dashed];
         assert_eq!(
             hit_test_shapes(5.0, 0.0, &dashed_stack).as_deref(),
@@ -2357,9 +2497,8 @@ mod tests {
 
         // Curved cubic Bezier outline -> hits inside curve belly, misses outside curve corner
         let mut curved = shape("curved", 0.0, 0.0, 100.0, 100.0);
-        curved.outline = Some(CanvasOutline {
-            closed: true,
-            points: vec![
+        curved.outline = Some(CanvasOutline::single(
+            vec![
                 CanvasOutlinePoint {
                     anchor: point(px(0.0), px(100.0)),
                     handle_in: None,
@@ -2371,7 +2510,8 @@ mod tests {
                     handle_out: None,
                 },
             ],
-        });
+            true,
+        ));
         let curved_stack = vec![back, curved];
         assert_eq!(
             hit_test_shapes(50.0, 70.0, &curved_stack).as_deref(),
@@ -2404,9 +2544,8 @@ mod tests {
             align: CanvasTextAlign::Left,
             spans: Vec::new(),
         });
-        text.outline = Some(CanvasOutline {
-            closed: true,
-            points: vec![
+        text.outline = Some(CanvasOutline::single(
+            vec![
                 CanvasOutlinePoint {
                     anchor: point(px(10.0), px(10.0)),
                     handle_in: None,
@@ -2428,10 +2567,93 @@ mod tests {
                     handle_out: None,
                 },
             ],
-        });
+            true,
+        ));
         assert_eq!(
             hit_test_shapes(70.0, 40.0, &[text]).as_deref(),
             Some("text-box")
+        );
+    }
+
+    #[test]
+    fn multi_contour_outline_clicks_through_hole_under_evenodd_and_opposite_nonzero() {
+        let pt = |x: f32, y: f32| CanvasOutlinePoint {
+            anchor: point(px(x), px(y)),
+            handle_in: None,
+            handle_out: None,
+        };
+        let outer = CanvasOutlineContour {
+            points: vec![
+                pt(0.0, 0.0),
+                pt(100.0, 0.0),
+                pt(100.0, 100.0),
+                pt(0.0, 100.0),
+            ],
+            closed: true,
+        };
+        let inner_same = CanvasOutlineContour {
+            points: vec![
+                pt(25.0, 25.0),
+                pt(75.0, 25.0),
+                pt(75.0, 75.0),
+                pt(25.0, 75.0),
+            ],
+            closed: true,
+        };
+        let inner_opp = CanvasOutlineContour {
+            points: vec![
+                pt(25.0, 25.0),
+                pt(25.0, 75.0),
+                pt(75.0, 75.0),
+                pt(75.0, 25.0),
+            ],
+            closed: true,
+        };
+
+        let back = shape("back", 0.0, 0.0, 200.0, 200.0);
+
+        let mut eo = shape("eo-donut", 0.0, 0.0, 100.0, 100.0);
+        eo.outline = Some(CanvasOutline {
+            contours: vec![outer.clone(), inner_same.clone()],
+            fill_rule: CanvasFillRule::EvenOdd,
+            stroke_cap: CanvasStrokeCap::Butt,
+            stroke_join: CanvasStrokeJoin::Miter,
+            stroke_miter_limit: 4.0,
+        });
+        let eo_stack = vec![back.clone(), eo];
+        assert_eq!(
+            hit_test_shapes(10.0, 10.0, &eo_stack).as_deref(),
+            Some("eo-donut")
+        );
+        assert_eq!(
+            hit_test_shapes(50.0, 50.0, &eo_stack).as_deref(),
+            Some("back")
+        );
+
+        let mut nz_same = shape("nz-same", 0.0, 0.0, 100.0, 100.0);
+        nz_same.outline = Some(CanvasOutline {
+            contours: vec![outer.clone(), inner_same],
+            fill_rule: CanvasFillRule::NonZero,
+            stroke_cap: CanvasStrokeCap::Butt,
+            stroke_join: CanvasStrokeJoin::Miter,
+            stroke_miter_limit: 4.0,
+        });
+        assert_eq!(
+            hit_test_shapes(50.0, 50.0, &[back.clone(), nz_same]).as_deref(),
+            Some("nz-same")
+        );
+
+        let mut nz_opp = shape("nz-opp", 0.0, 0.0, 100.0, 100.0);
+        nz_opp.outline = Some(CanvasOutline {
+            contours: vec![outer, inner_opp],
+            fill_rule: CanvasFillRule::NonZero,
+            stroke_cap: CanvasStrokeCap::Butt,
+            stroke_join: CanvasStrokeJoin::Miter,
+            stroke_miter_limit: 4.0,
+        });
+        assert_eq!(
+            hit_test_shapes(50.0, 50.0, &[back, nz_opp]).as_deref(),
+            Some("back")
         );
     }
 

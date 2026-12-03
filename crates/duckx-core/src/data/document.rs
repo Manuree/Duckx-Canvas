@@ -175,21 +175,76 @@ impl Document {
         Some(object.transform().world_aabb(payload.size()))
     }
 
+    /// Exact world-space curve bounding box (`ParamCurveExtrema`) for path objects,
+    /// falling back to [`Self::world_aabb`] for box-based payloads.
+    pub fn object_tight_aabb(&self, id: ObjectId) -> Option<Aabb> {
+        use duckx_geom::Shape as _;
+        let object = self.objects.get(id)?;
+        let payload = self.payloads.get(object.payload())?;
+        let transform = object.transform();
+        match payload {
+            Payload::Path(path) => {
+                let mut bez = path.resolved_geometry(transform.scale).to_bezpath();
+                bez.apply_affine(transform.to_affine(path.size()));
+                let r = bez.bounding_box();
+                Some(Aabb {
+                    min: Vec2::new(r.x0 as f32, r.y0 as f32),
+                    max: Vec2::new(r.x1 as f32, r.y1 as f32),
+                })
+            }
+            _ => Some(transform.world_aabb(payload.size())),
+        }
+    }
+
     /// Objects whose world bounds meet `bounds`, ordered back-to-front.
     pub fn query_viewport(&self, bounds: Aabb) -> Vec<ObjectId> {
         self.index.query(bounds)
     }
 
-    /// Front-most object whose world bounds contain `point`.
+    /// Front-most object whose geometry (or bounds for non-vector objects) contains `point`.
     ///
-    /// A frame is chosen only when no other object contains the point, so a
-    /// frame can sit over objects without stealing their clicks.
+    /// Path objects perform exact compound-path fill/stroke hit-testing so clicks inside holes
+    /// pass through to objects behind them. A frame is chosen only when no other object matches.
     pub fn hit_test(&self, point: Vec2) -> Option<ObjectId> {
-        let hits = self.index.hits_at(point);
+        let hits: Vec<ObjectId> = self
+            .index
+            .hits_at(point)
+            .into_iter()
+            .filter(|id| self.object_hits_point(*id, point))
+            .collect();
         hits.iter()
             .copied()
             .find(|id| !crate::data::is_frame(self, *id))
             .or_else(|| hits.first().copied())
+    }
+
+    fn object_hits_point(&self, id: ObjectId, point: Vec2) -> bool {
+        let Some(object) = self.objects.get(id) else {
+            return false;
+        };
+        let Some(payload) = self.payloads.get(object.payload()) else {
+            return false;
+        };
+        let Payload::Path(path) = payload else {
+            return true;
+        };
+        let transform = object.transform();
+        let mut world_bez = path.resolved_geometry(transform.scale).to_bezpath();
+        world_bez.apply_affine(transform.to_affine(path.size()));
+        let pt = duckx_geom::Point::new(f64::from(point.x), f64::from(point.y));
+        let has_fill = path.fill.is_none_or(|c| c.a > 0.001);
+        let has_stroke = path.stroke_width > 0.001 && path.stroke.a > 0.001;
+        if has_fill && duckx_geom::hit::fill_contains(&world_bez, path.fill_rule(), pt) {
+            return true;
+        }
+        if has_stroke
+            && duckx_geom::hit::stroke_contains(&world_bez, f64::from(path.stroke_width), 2.0, pt)
+        {
+            return true;
+        }
+        !has_fill
+            && !has_stroke
+            && duckx_geom::hit::stroke_contains(&world_bez, 0.0, 2.0, pt)
     }
 
     pub fn asset_bytes(&self, id: AssetId) -> Option<Arc<[u8]>> {
@@ -211,7 +266,7 @@ impl Document {
         transform: Transform2D,
         parent: Option<ObjectId>,
     ) -> Result<ObjectId, DocumentError> {
-        if path.points.len() < 2 {
+        if !path.is_valid() {
             return Err(DocumentError::InvalidPath);
         }
         self.insert_object(name.into(), Payload::Path(path), transform, parent)
@@ -237,6 +292,7 @@ impl Document {
             width,
             height,
             pip_state: None,
+            url: None,
         });
         match self.insert_object(name.into(), payload, transform, parent) {
             Ok(id) => Ok(id),
@@ -268,6 +324,7 @@ impl Document {
             height,
             color,
             preserve_colors,
+            url: None,
         });
         match self.insert_object(name.into(), payload, transform, parent) {
             Ok(id) => Ok(id),
@@ -427,7 +484,7 @@ impl Document {
         parent: Option<ObjectId>,
     ) -> Result<ObjectId, DocumentError> {
         if let Payload::Path(path) = &payload
-            && path.points.len() < 2
+            && !path.is_valid()
         {
             return Err(DocumentError::InvalidPath);
         }
@@ -516,7 +573,7 @@ impl Document {
     /// replaced payload so shared or sole-owner assets are never evicted early.
     pub fn replace_payload(&mut self, id: ObjectId, payload: Payload) -> bool {
         if let Payload::Path(path) = &payload
-            && path.points.len() < 2
+            && !path.is_valid()
         {
             return false;
         }
@@ -1090,8 +1147,54 @@ mod tests {
             )),
         ));
         assert!(
-            matches!(doc.object_payload(id), Some(Payload::Path(path)) if path.points.len() == 4)
+            matches!(doc.object_payload(id), Some(Payload::Path(path)) if path.primary_points().len() == 4)
         );
+    }
+
+    #[test]
+    fn hit_test_clicks_through_compound_path_hole_to_object_behind() {
+        let mut doc = Document::new();
+        let behind = doc
+            .add_path(
+                "behind",
+                VectorPath::rectangle(100.0, 100.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let outer = duckx_geom::SubPath::new(
+            vec![
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(0.0, 0.0)),
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(100.0, 0.0)),
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(100.0, 100.0)),
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(0.0, 100.0)),
+            ],
+            true,
+        );
+        let hole = duckx_geom::SubPath::new(
+            vec![
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(25.0, 25.0)),
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(75.0, 25.0)),
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(75.0, 75.0)),
+                duckx_geom::PathAnchor::corner(duckx_geom::Point::new(25.0, 75.0)),
+            ],
+            true,
+        );
+        let donut = doc
+            .add_path(
+                "donut",
+                VectorPath::from_geometry(duckx_geom::PathData::new(
+                    vec![outer, hole],
+                    duckx_geom::FillRule::EvenOdd,
+                )),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        // Clicking the ring hits the front donut.
+        assert_eq!(doc.hit_test(Vec2::new(10.0, 10.0)), Some(donut));
+        // Clicking inside the hole passes through to `behind`.
+        assert_eq!(doc.hit_test(Vec2::new(50.0, 50.0)), Some(behind));
     }
 
     fn image_asset(doc: &Document, id: ObjectId) -> AssetId {

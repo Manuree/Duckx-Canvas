@@ -1,5 +1,11 @@
-//! SVG parsing and `resvg`-backed rasterization for canvas placement and thumbnails.
+//! SVG parsing, `resvg`-backed rasterization, SVG-to-vector conversion, and SVG export.
 
+use std::fmt::Write as _;
+
+use duckx_core::{
+    FillRule, PathData, Rgba, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath,
+};
+use duckx_geom::{Affine, BezPath, Point};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
 
@@ -184,6 +190,384 @@ fn premul_rgba_to_straight_bgra(premul: &[u8], tint: Option<[u8; 4]>) -> Vec<u8>
     bgra
 }
 
+/// Result of converting an SVG asset into editable [`VectorPath`] items.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgVectorImport {
+    pub items: Vec<(String, VectorPath, Transform2D)>,
+    pub skipped: Vec<String>,
+}
+
+/// Converts raw SVG bytes into editable [`VectorPath`] items scaled to `(target_width, target_height)`
+/// with local origin at `(0, 0)`.
+pub fn svg_to_vector(
+    bytes: &[u8],
+    target_width: f32,
+    target_height: f32,
+    tint: Option<Rgba>,
+) -> Result<SvgVectorImport, String> {
+    let tree = parse_svg_tree(bytes)?;
+    let vb = tree.size();
+    let vb_w = f64::from(vb.width().max(1e-4));
+    let vb_h = f64::from(vb.height().max(1e-4));
+    let sx = f64::from(target_width.max(1e-4)) / vb_w;
+    let sy = f64::from(target_height.max(1e-4)) / vb_h;
+    svg_tree_to_vector(&tree, Affine::scale_non_uniform(sx, sy), tint)
+}
+
+/// Converts raw SVG bytes into world-space [`VectorPath`] items positioned by an object's
+/// `(svg_width, svg_height)` box and `transform`.
+pub fn svg_to_vector_in_world(
+    bytes: &[u8],
+    svg_width: f32,
+    svg_height: f32,
+    transform: Transform2D,
+    tint: Option<Rgba>,
+) -> Result<SvgVectorImport, String> {
+    let tree = parse_svg_tree(bytes)?;
+    let vb = tree.size();
+    let vb_w = f64::from(vb.width().max(1e-4));
+    let vb_h = f64::from(vb.height().max(1e-4));
+    let sx = f64::from(svg_width.max(1e-4)) / vb_w;
+    let sy = f64::from(svg_height.max(1e-4)) / vb_h;
+    let world_affine =
+        transform.to_affine(Vec2::new(svg_width, svg_height)) * Affine::scale_non_uniform(sx, sy);
+    svg_tree_to_vector(&tree, world_affine, tint)
+}
+
+fn svg_tree_to_vector(
+    tree: &usvg::Tree,
+    world_affine: Affine,
+    tint: Option<Rgba>,
+) -> Result<SvgVectorImport, String> {
+    let mut out = SvgVectorImport {
+        items: Vec::new(),
+        skipped: Vec::new(),
+    };
+    collect_usvg_group(tree.root(), 1.0, world_affine, tint, &mut out);
+    if out.items.is_empty() {
+        return Err("SVG contains no convertible vector paths".to_string());
+    }
+    Ok(out)
+}
+
+fn push_skip_unique(skipped: &mut Vec<String>, reason: &str) {
+    if !skipped.iter().any(|existing| existing == reason) {
+        skipped.push(reason.to_string());
+    }
+}
+
+fn usvg_to_affine(t: usvg::Transform) -> Affine {
+    Affine::new([
+        f64::from(t.sx),
+        f64::from(t.ky),
+        f64::from(t.kx),
+        f64::from(t.sy),
+        f64::from(t.tx),
+        f64::from(t.ty),
+    ])
+}
+
+fn affine_avg_scale(a: Affine) -> f32 {
+    let c = a.as_coeffs();
+    let det = (c[0] * c[3] - c[1] * c[2]).abs();
+    if det.is_finite() && det > 1e-8 {
+        det.sqrt() as f32
+    } else {
+        1.0
+    }
+}
+
+fn collect_usvg_group(
+    group: &usvg::Group,
+    inherited_opacity: f32,
+    world_affine: Affine,
+    tint: Option<Rgba>,
+    out: &mut SvgVectorImport,
+) {
+    let group_opacity = (inherited_opacity * group.opacity().get()).clamp(0.0, 1.0);
+    if group.clip_path().is_some() {
+        push_skip_unique(&mut out.skipped, "clipPath is not supported in editable paths");
+    }
+    if group.mask().is_some() {
+        push_skip_unique(&mut out.skipped, "mask is not supported in editable paths");
+    }
+    if !group.filters().is_empty() {
+        push_skip_unique(&mut out.skipped, "SVG filters are not supported in editable paths");
+    }
+
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child_group) => {
+                collect_usvg_group(child_group, group_opacity, world_affine, tint, out);
+            }
+            usvg::Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                if let Some(item) = convert_usvg_path(
+                    path,
+                    group_opacity,
+                    world_affine,
+                    tint,
+                    out.items.len() + 1,
+                    &mut out.skipped,
+                ) {
+                    out.items.push(item);
+                }
+            }
+            usvg::Node::Image(_) => {
+                push_skip_unique(&mut out.skipped, "embedded raster <image> skipped");
+            }
+            usvg::Node::Text(text) => {
+                let flattened = text.flattened();
+                if flattened.children().is_empty() {
+                    push_skip_unique(&mut out.skipped, "<text> without glyph outlines skipped");
+                } else {
+                    collect_usvg_group(flattened, group_opacity, world_affine, tint, out);
+                }
+            }
+        }
+    }
+}
+
+fn paint_to_rgba(
+    paint: &usvg::Paint,
+    opacity: f32,
+    tint: Option<Rgba>,
+    skipped: &mut Vec<String>,
+) -> Rgba {
+    let base = match paint {
+        usvg::Paint::Color(c) => Rgba::new(
+            f32::from(c.red) / 255.0,
+            f32::from(c.green) / 255.0,
+            f32::from(c.blue) / 255.0,
+            1.0,
+        ),
+        usvg::Paint::LinearGradient(g) => {
+            push_skip_unique(skipped, "linearGradient approximated with first stop");
+            g.stops()
+                .first()
+                .map(|s| {
+                    let c = s.color();
+                    Rgba::new(
+                        f32::from(c.red) / 255.0,
+                        f32::from(c.green) / 255.0,
+                        f32::from(c.blue) / 255.0,
+                        s.opacity().get(),
+                    )
+                })
+                .unwrap_or(Rgba::BLACK)
+        }
+        usvg::Paint::RadialGradient(g) => {
+            push_skip_unique(skipped, "radialGradient approximated with first stop");
+            g.stops()
+                .first()
+                .map(|s| {
+                    let c = s.color();
+                    Rgba::new(
+                        f32::from(c.red) / 255.0,
+                        f32::from(c.green) / 255.0,
+                        f32::from(c.blue) / 255.0,
+                        s.opacity().get(),
+                    )
+                })
+                .unwrap_or(Rgba::BLACK)
+        }
+        usvg::Paint::Pattern(_) => {
+            push_skip_unique(skipped, "SVG pattern paint approximated");
+            Rgba::BLACK
+        }
+    };
+    let effective = match tint {
+        Some(t) => Rgba::new(t.r, t.g, t.b, t.a * base.a * opacity),
+        None => Rgba::new(base.r, base.g, base.b, base.a * opacity),
+    };
+    effective
+}
+
+fn convert_usvg_path(
+    path: &usvg::Path,
+    group_opacity: f32,
+    world_affine: Affine,
+    tint: Option<Rgba>,
+    ordinal: usize,
+    skipped: &mut Vec<String>,
+) -> Option<(String, VectorPath, Transform2D)> {
+    use resvg::tiny_skia::PathSegment as S;
+
+    let full_affine = world_affine * usvg_to_affine(path.abs_transform());
+    let pt = |p: resvg::tiny_skia::Point| Point::new(f64::from(p.x), f64::from(p.y));
+    let mut bez = BezPath::new();
+    for seg in path.data().segments() {
+        match seg {
+            S::MoveTo(p) => bez.move_to(pt(p)),
+            S::LineTo(p) => bez.line_to(pt(p)),
+            S::QuadTo(a, p) => bez.quad_to(pt(a), pt(p)),
+            S::CubicTo(a, b, p) => bez.curve_to(pt(a), pt(b), pt(p)),
+            S::Close => bez.close_path(),
+        }
+    }
+    bez.apply_affine(full_affine);
+
+    let fill_rule = match path.fill().map(|f| f.rule()) {
+        Some(usvg::FillRule::EvenOdd) => FillRule::EvenOdd,
+        Some(usvg::FillRule::NonZero) | None => FillRule::NonZero,
+    };
+    let geom = PathData::from_bezpath(&bez, fill_rule);
+    if !geom.is_valid() {
+        return None;
+    }
+
+    let mut vec_path = VectorPath::from_geometry(geom);
+    vec_path.fill = Some(match path.fill() {
+        Some(fill) => paint_to_rgba(
+            fill.paint(),
+            (fill.opacity().get() * group_opacity).clamp(0.0, 1.0),
+            tint,
+            skipped,
+        ),
+        None => Rgba::TRANSPARENT,
+    });
+
+    if let Some(stroke) = path.stroke() {
+        let scale = affine_avg_scale(full_affine);
+        vec_path.stroke = paint_to_rgba(
+            stroke.paint(),
+            (stroke.opacity().get() * group_opacity).clamp(0.0, 1.0),
+            tint,
+            skipped,
+        );
+        vec_path.stroke_width = (stroke.width().get() * scale).max(0.0);
+        vec_path.stroke_cap = match stroke.linecap() {
+            usvg::LineCap::Butt => StrokeCap::Butt,
+            usvg::LineCap::Round => StrokeCap::Round,
+            usvg::LineCap::Square => StrokeCap::Square,
+        };
+        vec_path.stroke_join = match stroke.linejoin() {
+            usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => StrokeJoin::Miter,
+            usvg::LineJoin::Round => StrokeJoin::Round,
+            usvg::LineJoin::Bevel => StrokeJoin::Bevel,
+        };
+        vec_path.stroke_miter_limit = stroke.miterlimit().get().max(1.0);
+        if let Some(dash) = stroke.dasharray()
+            && !dash.is_empty()
+        {
+            vec_path.border_dashed = true;
+            vec_path.border_dash_length = (dash[0] * scale).max(0.5);
+            vec_path.border_dash_gap = (dash.get(1).copied().unwrap_or(dash[0]) * scale).max(0.5);
+        }
+    }
+
+    let shift = vec_path.shift_to_origin();
+    let name = if path.id().is_empty() {
+        format!("SVG Path {ordinal}")
+    } else {
+        path.id().to_string()
+    };
+    Some((
+        name,
+        vec_path,
+        Transform2D {
+            translation: shift,
+            ..Transform2D::IDENTITY
+        },
+    ))
+}
+
+/// Exports one or more `(VectorPath, Transform2D)` items as a standalone SVG document.
+pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
+    let mut world_geoms: Vec<(PathData, &VectorPath)> = Vec::with_capacity(items.len());
+    let mut bounds: Option<duckx_geom::Rect> = None;
+
+    for (path, transform) in items {
+        let affine = transform.to_affine(path.size());
+        let world = path.resolved_geometry(transform.scale).transformed(affine);
+        if let Some(b) = world.tight_bounds().or_else(|| world.control_bounds()) {
+            bounds = Some(match bounds {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+        world_geoms.push((world, path));
+    }
+
+    let vb = bounds.unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let ox = vb.x0;
+    let oy = vb.y0;
+    let w = vb.width().max(1.0);
+    let h = vb.height().max(1.0);
+    let shift = Affine::translate((-ox, -oy));
+
+    let mut svg = String::new();
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.4} {h:.4}" width="{w:.4}" height="{h:.4}">"#
+    );
+
+    for (world, style) in world_geoms {
+        let shifted = world.transformed(shift);
+        let d = shifted.to_svg_d();
+        if d.is_empty() {
+            continue;
+        }
+        let fill_rule = match shifted.fill_rule {
+            FillRule::EvenOdd => "evenodd",
+            FillRule::NonZero => "nonzero",
+        };
+        let (fill_attr, fill_opacity) = match style.fill {
+            Some(c) if c.a > 0.001 => (rgba_hex(c), Some(c.a)),
+            Some(_) => ("none".to_string(), None),
+            None => ("#4c8dff".to_string(), None),
+        };
+
+        let _ = write!(svg, r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#);
+        if let Some(op) = fill_opacity
+            && op < 0.999
+        {
+            let _ = write!(svg, r#" fill-opacity="{op:.4}""#);
+        }
+        if style.stroke_width > 0.0 && style.stroke.a > 0.001 {
+            let stroke_hex = rgba_hex(style.stroke);
+            let cap = match style.stroke_cap {
+                StrokeCap::Butt => "butt",
+                StrokeCap::Round => "round",
+                StrokeCap::Square => "square",
+            };
+            let join = match style.stroke_join {
+                StrokeJoin::Miter => "miter",
+                StrokeJoin::Round => "round",
+                StrokeJoin::Bevel => "bevel",
+            };
+            let _ = write!(
+                svg,
+                r#" stroke="{stroke_hex}" stroke-width="{:.4}" stroke-linecap="{cap}" stroke-linejoin="{join}""#,
+                style.stroke_width
+            );
+            if style.stroke.a < 0.999 {
+                let _ = write!(svg, r#" stroke-opacity="{:.4}""#, style.stroke.a);
+            }
+            if style.border_dashed {
+                let _ = write!(
+                    svg,
+                    r#" stroke-dasharray="{:.4} {:.4}""#,
+                    style.border_dash_length, style.border_dash_gap
+                );
+            }
+        }
+        svg.push_str("/>\n");
+    }
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+fn rgba_hex(c: Rgba) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +629,66 @@ mod tests {
         assert_eq!(bgra[3], 0);
         let mid_idx = (32 * 64 + 32) * 4;
         assert_eq!(&bgra[mid_idx..mid_idx + 4], &[0xff, 0x88, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn svg_to_vector_preserves_evenodd_holes_transforms_arcs_and_quads() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <path id="donut" fill="#ff0000" fill-rule="evenodd" d="M 10 10 H 90 V 90 H 10 Z M 30 30 H 70 V 70 H 30 Z"/>
+            <g transform="translate(10, 20) scale(2)">
+                <rect x="0" y="0" width="10" height="5" fill="#00ff00"/>
+                <circle cx="15" cy="10" r="5" stroke="#0000ff" stroke-width="2" fill="none"/>
+            </g>
+            <path d="M 0 0 Q 25 50 50 0 A 10 10 0 0 1 70 0" stroke="#111111" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        </svg>"##;
+
+        let imported = svg_to_vector(svg, 200.0, 200.0, None).unwrap();
+        assert_eq!(imported.items.len(), 4);
+        assert!(imported.skipped.is_empty());
+
+        let (donut_name, donut, donut_xf) = &imported.items[0];
+        assert_eq!(donut_name, "donut");
+        assert_eq!(donut.contour_count(), 2);
+        assert_eq!(donut.fill_rule(), FillRule::EvenOdd);
+        assert!((donut_xf.translation.x - 20.0).abs() < 1e-3);
+        assert!((donut.size().x - 160.0).abs() < 1e-3);
+
+        let (_, circle, _) = &imported.items[2];
+        assert_eq!(circle.fill, Some(Rgba::TRANSPARENT));
+        assert!((circle.stroke_width - 8.0).abs() < 1e-2);
+
+        let (_, quad_arc, _) = &imported.items[3];
+        assert_eq!(quad_arc.stroke_cap, StrokeCap::Round);
+        assert_eq!(quad_arc.stroke_join, StrokeJoin::Round);
+
+        // Round-trip export -> import
+        let pairs: Vec<(VectorPath, Transform2D)> = imported
+            .items
+            .iter()
+            .map(|(_, p, t)| (p.clone(), *t))
+            .collect();
+        let exported = vector_paths_to_svg(&pairs);
+        let reimported = svg_to_vector(exported.as_bytes(), 200.0, 200.0, None).unwrap();
+        assert_eq!(reimported.items.len(), 4);
+        assert_eq!(reimported.items[0].1.contour_count(), 2);
+        assert_eq!(reimported.items[0].1.fill_rule(), FillRule::EvenOdd);
+    }
+
+    #[test]
+    fn svg_to_vector_reports_unsupported_features_without_failing() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+            <defs>
+                <linearGradient id="g"><stop offset="0" stop-color="#123456"/><stop offset="1" stop-color="#abcdef"/></linearGradient>
+                <clipPath id="c"><rect width="20" height="20"/></clipPath>
+            </defs>
+            <g clip-path="url(#c)">
+                <rect width="40" height="40" fill="url(#g)"/>
+            </g>
+        </svg>"##;
+
+        let imported = svg_to_vector(svg, 40.0, 40.0, None).unwrap();
+        assert_eq!(imported.items.len(), 1);
+        assert!(imported.skipped.iter().any(|s| s.contains("clipPath")));
+        assert!(imported.skipped.iter().any(|s| s.contains("linearGradient")));
     }
 }

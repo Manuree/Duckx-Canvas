@@ -56,7 +56,7 @@ pub use nodes::{
 pub use object::Object;
 pub use payload::{
     Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState, ResizeMode, Rgba, Svg, Text,
-    TextAlign, TextRunStyle, TextSpan, VectorPath,
+    TextAlign, TextRunStyle, TextSpan, VectorPath, normalize_open_url, sanitize_embedded_url,
 };
 pub use scheduled_tasks::{
     ALL_TIME_GRANULARITIES, ScheduledBar, ScheduledTask, ScheduledTasks, TimeColumn,

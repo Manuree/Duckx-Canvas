@@ -1,11 +1,15 @@
-//! `path.set` — replace a path and keep its bounds origin at `(0, 0)`.
+//! `path.set`, compound path operations, and SVG-to-paths conversion.
+
+use std::collections::HashSet;
+
+use duckx_geom::{FillRule, PathData};
 
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{Document, Payload, VectorPath};
-use crate::math::Vec2;
+use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
-use crate::ops::{CommittedEdit, OneShot, OpResult};
+use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
 
 /// Writes `path` onto `id` and shifts the local box so its bounds minimum is the origin.
@@ -24,73 +28,439 @@ impl OneShot for SetPath {
     type Output = ();
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        self.path.points.len() >= 2
+        self.path.is_valid()
             && matches!(document.object_payload(self.id), Some(Payload::Path(_)))
     }
 
     fn execute(self, session: &mut Session) -> OpResult<()> {
-        let Some(Payload::Path(before_path)) = session.document.object_payload(self.id) else {
-            return OpResult::Rejected(crate::ops::OpReject::PollFailed);
-        };
-        let Some(before_transform) = session
-            .document
-            .object(self.id)
-            .map(|object| object.transform())
-        else {
-            return OpResult::Rejected(crate::ops::OpReject::PollFailed);
-        };
-        let old_pivot = Vec2::new(before_path.size().x * 0.5, before_path.size().y * 0.5);
-        let mut path = self.path;
-        let shift = path.shift_to_origin();
-        let new_pivot = Vec2::new(path.size().x * 0.5, path.size().y * 0.5);
-        // `map_point` scales around the box center, then adds `translation`.
-        // Moving the center by `pivot_delta` and the points by `shift` must
-        // cancel, including when scale is not 1.
-        let pivot_delta = Vec2::new(old_pivot.x - new_pivot.x, old_pivot.y - new_pivot.y);
-        let rotated = before_transform
-            .map_vector(Vec2::new(shift.x - pivot_delta.x, shift.y - pivot_delta.y));
-        let mut after_transform = before_transform;
-        after_transform.translation.x += pivot_delta.x + rotated.x;
-        after_transform.translation.y += pivot_delta.y + rotated.y;
-        let after = Payload::Path(path);
-        if after == Payload::Path(before_path.clone()) && after_transform == before_transform {
-            return OpResult::Done(());
+        execute_set_path(session, self.id, self.path, None, self.coalesce)
+    }
+}
+
+/// Writes `path` onto `id` relative to a captured `(base_size, base_transform)` gesture baseline.
+///
+/// Prevents cumulative translation drift during coalesced drags (such as corner rounding scrubs)
+/// where each step regenerates `path` from an immutable gesture-start baseline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetPathFromBase {
+    pub id: ObjectId,
+    pub path: VectorPath,
+    pub base_size: Vec2,
+    pub base_transform: Transform2D,
+    pub coalesce: bool,
+}
+
+impl OneShot for SetPathFromBase {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        self.path.is_valid()
+            && matches!(document.object_payload(self.id), Some(Payload::Path(_)))
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        execute_set_path(
+            session,
+            self.id,
+            self.path,
+            Some((self.base_size, self.base_transform)),
+            self.coalesce,
+        )
+    }
+}
+
+fn execute_set_path(
+    session: &mut Session,
+    id: ObjectId,
+    path: VectorPath,
+    reference: Option<(Vec2, Transform2D)>,
+    coalesce: bool,
+) -> OpResult<()> {
+    let Some(Payload::Path(before_path)) = session.document.object_payload(id) else {
+        return OpResult::Rejected(crate::ops::OpReject::PollFailed);
+    };
+    let Some(before_transform) = session
+        .document
+        .object(id)
+        .map(|object| object.transform())
+    else {
+        return OpResult::Rejected(crate::ops::OpReject::PollFailed);
+    };
+    let (ref_size, ref_transform) = reference.unwrap_or((before_path.size(), before_transform));
+    let old_pivot = Vec2::new(ref_size.x * 0.5, ref_size.y * 0.5);
+    let mut path = path;
+    let shift = path.shift_to_origin();
+    let new_pivot = Vec2::new(path.size().x * 0.5, path.size().y * 0.5);
+    // `map_point` scales around the box center, then adds `translation`.
+    // Moving the center by `pivot_delta` and the points by `shift` must
+    // cancel, including when scale is not 1.
+    let pivot_delta = Vec2::new(old_pivot.x - new_pivot.x, old_pivot.y - new_pivot.y);
+    let rotated =
+        ref_transform.map_vector(Vec2::new(shift.x - pivot_delta.x, shift.y - pivot_delta.y));
+    let mut after_transform = ref_transform;
+    after_transform.translation.x += pivot_delta.x + rotated.x;
+    after_transform.translation.y += pivot_delta.y + rotated.y;
+    let after = Payload::Path(path);
+    if after == Payload::Path(before_path.clone()) && after_transform == before_transform {
+        return OpResult::Done(());
+    }
+    if coalesce
+        && session.path_burst == Some(id)
+        && session
+            .history
+            .amend_path(id, after.clone(), before_transform, after_transform)
+    {
+        session.document.replace_payload(id, after);
+        if after_transform != before_transform {
+            session.document.set_transform(id, after_transform);
         }
-        let transform_edit = (after_transform != before_transform).then_some(after_transform);
-        if self.coalesce
-            && session.path_burst == Some(self.id)
-            && session
-                .history
-                .amend_path(self.id, after.clone(), transform_edit)
-        {
-            session.document.replace_payload(self.id, after);
-            if let Some(transform) = transform_edit {
-                session.document.set_transform(self.id, transform);
+        return OpResult::Done(());
+    }
+    if !session.document.replace_payload(id, after.clone()) {
+        return OpResult::Rejected(crate::ops::OpReject::PollFailed);
+    }
+    if after_transform != before_transform {
+        session.document.set_transform(id, after_transform);
+    }
+    let mut deltas = vec![ObjectDelta::Payload {
+        id,
+        before: Payload::Path(before_path),
+        after,
+    }];
+    if after_transform != before_transform {
+        deltas.push(ObjectDelta::Transform {
+            id,
+            before: before_transform,
+            after: after_transform,
+        });
+    }
+    session.commit(CommittedEdit::Path, deltas);
+    session.path_burst = coalesce.then_some(id);
+    OpResult::Done(())
+}
+
+/// Merges two or more selected `Payload::Path` objects into one compound `VectorPath`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MakeCompoundPath {
+    pub ids: Vec<ObjectId>,
+    pub fill_rule: FillRule,
+}
+
+impl OneShot for MakeCompoundPath {
+    type Output = ObjectId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let mut unique = HashSet::new();
+        let mut count = 0usize;
+        for &id in &self.ids {
+            if unique.insert(id) && matches!(document.object_payload(id), Some(Payload::Path(_))) {
+                count += 1;
             }
+        }
+        count >= 2
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
+        let wanted: HashSet<ObjectId> = self.ids.into_iter().collect();
+        let ordered_ids: Vec<ObjectId> = session
+            .document
+            .stack_order()
+            .into_iter()
+            .filter(|id| {
+                wanted.contains(id)
+                    && matches!(session.document.object_payload(*id), Some(Payload::Path(_)))
+            })
+            .collect();
+        if ordered_ids.len() < 2 {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let Some(&front_id) = ordered_ids.last() else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(Payload::Path(front_path)) = session.document.object_payload(front_id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let front_parent = session.document.object(front_id).and_then(|o| o.parent());
+        let front_name = session
+            .document
+            .object(front_id)
+            .map(|o| o.name().to_string())
+            .unwrap_or_else(|| "Compound Path".to_string());
+
+        let mut world_geoms = Vec::with_capacity(ordered_ids.len());
+        for &id in &ordered_ids {
+            let Some(obj) = session.document.object(id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            let Some(Payload::Path(path)) = session.document.object_payload(id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            let affine = obj.transform().to_affine(path.size());
+            world_geoms.push(path.resolved_geometry(obj.transform().scale).transformed(affine));
+        }
+
+        let Some(compound_geom) = PathData::make_compound(world_geoms, self.fill_rule) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+
+        let mut result = VectorPath::from_geometry(compound_geom);
+        result.fill = front_path.fill;
+        result.stroke = front_path.stroke;
+        result.stroke_width = front_path.stroke_width;
+        result.stroke_cap = front_path.stroke_cap;
+        result.stroke_join = front_path.stroke_join;
+        result.stroke_miter_limit = front_path.stroke_miter_limit;
+        result.border_dashed = front_path.border_dashed;
+        result.border_dash_length = front_path.border_dash_length;
+        result.border_dash_gap = front_path.border_dash_gap;
+        result.url = front_path.url;
+        let shift = result.shift_to_origin();
+        let new_transform = Transform2D {
+            translation: shift,
+            ..Transform2D::IDENTITY
+        };
+
+        let created = replace_objects_with_paths(
+            session,
+            &ordered_ids,
+            vec![(front_name, result, new_transform, front_parent)],
+            CommittedEdit::Path,
+        );
+        match created.into_iter().next() {
+            Some(id) => OpResult::Done(id),
+            None => OpResult::Rejected(OpReject::PollFailed),
+        }
+    }
+}
+
+/// Splits a compound `Payload::Path` into one object per contour in a single undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseCompoundPath {
+    pub id: ObjectId,
+}
+
+impl OneShot for ReleaseCompoundPath {
+    type Output = Vec<ObjectId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(
+            document.object_payload(self.id),
+            Some(Payload::Path(path)) if path.is_compound()
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        let Some(obj) = session.document.object(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let parent = obj.parent();
+        let base_name = obj.name().to_string();
+        let transform = obj.transform();
+        let Some(Payload::Path(path)) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if !path.is_compound() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+
+        let affine = transform.to_affine(path.size());
+        let world_geom = path.resolved_geometry(transform.scale).transformed(affine);
+        let parts = world_geom.release_compound();
+        if parts.len() < 2 {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+
+        let items = parts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, geom)| {
+                let mut part = VectorPath::from_geometry(geom);
+                part.fill = path.fill;
+                part.stroke = path.stroke;
+                part.stroke_width = path.stroke_width;
+                part.stroke_cap = path.stroke_cap;
+                part.stroke_join = path.stroke_join;
+                part.stroke_miter_limit = path.stroke_miter_limit;
+                part.border_dashed = path.border_dashed;
+                part.border_dash_length = path.border_dash_length;
+                part.border_dash_gap = path.border_dash_gap;
+                let shift = part.shift_to_origin();
+                let name = if idx == 0 {
+                    base_name.clone()
+                } else {
+                    format!("{base_name} {}", idx + 1)
+                };
+                (
+                    name,
+                    part,
+                    Transform2D {
+                        translation: shift,
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                )
+            })
+            .collect();
+
+        let created = replace_objects_with_paths(session, &[self.id], items, CommittedEdit::Path);
+        if created.is_empty() {
+            OpResult::Rejected(OpReject::PollFailed)
+        } else {
+            OpResult::Done(created)
+        }
+    }
+}
+
+/// Sets the [`FillRule`] (`EvenOdd` or `NonZero`) on a `Payload::Path` object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetPathFillRule {
+    pub id: ObjectId,
+    pub fill_rule: FillRule,
+}
+
+impl OneShot for SetPathFillRule {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(document.object_payload(self.id), Some(Payload::Path(_)))
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(Payload::Path(before_path)) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if before_path.fill_rule() == self.fill_rule {
             return OpResult::Done(());
         }
+        let mut after_path = before_path.clone();
+        after_path.set_fill_rule(self.fill_rule);
+        let after = Payload::Path(after_path);
         if !session.document.replace_payload(self.id, after.clone()) {
-            return OpResult::Rejected(crate::ops::OpReject::PollFailed);
+            return OpResult::Rejected(OpReject::PollFailed);
         }
-        if after_transform != before_transform {
-            session.document.set_transform(self.id, after_transform);
-        }
-        let mut deltas = vec![ObjectDelta::Payload {
-            id: self.id,
-            before: Payload::Path(before_path),
-            after,
-        }];
-        if after_transform != before_transform {
-            deltas.push(ObjectDelta::Transform {
+        session.commit(
+            CommittedEdit::Path,
+            vec![ObjectDelta::Payload {
                 id: self.id,
-                before: before_transform,
-                after: after_transform,
-            });
-        }
-        session.commit(CommittedEdit::Path, deltas);
-        session.path_burst = self.coalesce.then_some(self.id);
+                before: Payload::Path(before_path),
+                after,
+            }],
+        );
         OpResult::Done(())
     }
+}
+
+/// Replaces a `Payload::Svg` object with converted `VectorPath` objects in a single undo step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertSvgToPaths {
+    pub svg_id: ObjectId,
+    pub items: Vec<(String, VectorPath, Transform2D)>,
+}
+
+impl OneShot for ConvertSvgToPaths {
+    type Output = Vec<ObjectId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(document.object_payload(self.svg_id), Some(Payload::Svg(_)))
+            && !self.items.is_empty()
+            && self.items.iter().all(|(_, p, _)| p.is_valid())
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        let Some(svg_obj) = session.document.object(self.svg_id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let parent = svg_obj.parent();
+        let items = self
+            .items
+            .into_iter()
+            .map(|(name, mut path, mut transform)| {
+                let shift = path.shift_to_origin();
+                if shift.x != 0.0 || shift.y != 0.0 {
+                    let mapped = transform.map_vector(shift);
+                    transform.translation.x += mapped.x;
+                    transform.translation.y += mapped.y;
+                }
+                (name, path, transform, parent)
+            })
+            .collect();
+        let created =
+            replace_objects_with_paths(session, &[self.svg_id], items, CommittedEdit::SvgToPaths);
+        if created.is_empty() {
+            OpResult::Rejected(OpReject::PollFailed)
+        } else {
+            OpResult::Done(created)
+        }
+    }
+}
+
+fn replace_objects_with_paths(
+    session: &mut Session,
+    remove_ids: &[ObjectId],
+    new_items: Vec<(String, VectorPath, Transform2D, Option<ObjectId>)>,
+    edit: CommittedEdit,
+) -> Vec<ObjectId> {
+    let remove_set: HashSet<ObjectId> = remove_ids.iter().copied().collect();
+    let mut deltas = Vec::new();
+    let mut parent_before = Vec::new();
+
+    for &id in remove_ids {
+        let Some(state) = session.document.snapshot(id) else {
+            continue;
+        };
+        for child in session.document.children(id) {
+            if !remove_set.contains(&child) {
+                let p = session.document.object(child).and_then(|o| o.parent());
+                parent_before.push((child, p));
+            }
+        }
+        deltas.push(ObjectDelta::Remove { id, state });
+    }
+    for (conn_id, connection) in session.document.connections_touching(&remove_set) {
+        deltas.push(ObjectDelta::Disconnect {
+            id: conn_id,
+            connection,
+        });
+    }
+
+    // Add new objects BEFORE removing old ones so arena slots stay disjoint across undo/redo.
+    let mut created = Vec::with_capacity(new_items.len());
+    for (name, path, transform, parent) in new_items {
+        let valid_parent = parent.filter(|p| session.document.object(*p).is_some());
+        if let Ok(id) = session
+            .document
+            .add_path(name, path, transform, valid_parent)
+            && let Some(state) = session.document.snapshot(id)
+        {
+            deltas.push(ObjectDelta::Add { id, state });
+            created.push(id);
+        }
+    }
+
+    for delta in &deltas {
+        if let Some(payload) = delta.retained_payload() {
+            session.document.retain_payload(payload);
+        }
+    }
+    for &id in remove_ids {
+        session.remove_object(id);
+    }
+    for (child, before) in parent_before {
+        let after = session.document.object(child).and_then(|o| o.parent());
+        if before != after {
+            deltas.push(ObjectDelta::Parent {
+                id: child,
+                before,
+                after,
+            });
+        }
+    }
+
+    if !created.is_empty() {
+        session.select_set(created.iter().copied());
+    }
+    session.commit_held(edit, deltas);
+    created
 }
 
 #[cfg(test)]
@@ -118,7 +488,9 @@ mod tests {
             Payload::Path(path) => path,
             other => panic!("expected a path, got {other:?}"),
         };
-        path.points[0].anchor = Vec2::new(-4.0, 1.0);
+        let mut pts = path.primary_points();
+        pts[0].anchor = Vec2::new(-4.0, 1.0);
+        path.set_contour_points(0, pts, true);
         assert!(
             session
                 .exec(SetPath {
@@ -151,7 +523,7 @@ mod tests {
         let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
             panic!("expected a path");
         };
-        assert_eq!(path.points[0].anchor, Vec2::new(0.0, 0.0));
+        assert_eq!(path.primary_points()[0].anchor, Vec2::new(0.0, 0.0));
     }
 
     #[test]
@@ -180,7 +552,9 @@ mod tests {
             .unwrap()
             .transform()
             .map_point(moved, path.size());
-        path.points[0].anchor = moved;
+        let mut pts = path.primary_points();
+        pts[0].anchor = moved;
+        path.set_contour_points(0, pts, true);
         assert!(
             session
                 .exec(SetPath {
@@ -196,7 +570,7 @@ mod tests {
         };
         let after = object
             .transform()
-            .map_point(path.points[0].anchor, path.size());
+            .map_point(path.primary_points()[0].anchor, path.size());
         assert!((after.x - before.x).abs() < 1e-3);
         assert!((after.y - before.y).abs() < 1e-3);
         assert!((after.x + 13.0).abs() < 1e-3);
@@ -236,7 +610,7 @@ mod tests {
         let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
             panic!("expected a path");
         };
-        assert_eq!(path.points.len(), 2);
+        assert_eq!(path.primary_points().len(), 2);
     }
 
     #[test]
@@ -342,5 +716,198 @@ mod tests {
             panic!("expected a path");
         };
         assert!((redone.corner_radius - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn make_release_compound_and_fill_rule_undo_cleanly() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(outer_id) = session.exec(AddObject {
+            name: "Outer".into(),
+            object: NewObject::Path(VectorPath::rectangle(100.0, 100.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add outer");
+        };
+        let OpResult::Done(inner_id) = session.exec(AddObject {
+            name: "Inner".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(30.0, 30.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add inner");
+        };
+
+        let OpResult::Done(compound_id) = session.exec(MakeCompoundPath {
+            ids: vec![outer_id, inner_id],
+            fill_rule: FillRule::EvenOdd,
+        }) else {
+            panic!("make compound");
+        };
+        assert_eq!(session.document().object_count(), 1);
+        assert_eq!(session.document().hit_test(Vec2::new(50.0, 50.0)), None);
+        assert_eq!(session.document().hit_test(Vec2::new(10.0, 10.0)), Some(compound_id));
+
+        assert!(
+            session
+                .exec(SetPathFillRule {
+                    id: compound_id,
+                    fill_rule: FillRule::NonZero,
+                })
+                .is_done()
+        );
+        // Same-direction rectangles under NonZero fill the hole center!
+        assert_eq!(
+            session.document().hit_test(Vec2::new(50.0, 50.0)),
+            Some(compound_id)
+        );
+
+        let OpResult::Done(released) = session.exec(ReleaseCompoundPath { id: compound_id }) else {
+            panic!("release compound");
+        };
+        assert_eq!(released.len(), 2);
+        assert_eq!(session.document().object_count(), 2);
+
+        // Undo release -> back to 1 compound path; undo fill rule; undo make compound -> back to 2 originals.
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 1);
+        assert!(session.undo());
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 2);
+        assert!(session.document().object(outer_id).is_some());
+        assert!(session.document().object(inner_id).is_some());
+    }
+
+    #[test]
+    fn convert_svg_to_paths_replaces_svg_in_one_undo_step() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(svg_id) = session.exec(AddObject {
+            name: "Icon".into(),
+            object: NewObject::Svg {
+                bytes: b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect width='10' height='10'/></svg>".to_vec(),
+                width: 40.0,
+                height: 40.0,
+                color: crate::Rgba::BLACK,
+                preserve_colors: true,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg");
+        };
+        let OpResult::Done(created) = session.exec(ConvertSvgToPaths {
+            svg_id,
+            items: vec![(
+                "Rect".into(),
+                VectorPath::rectangle(40.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+            )],
+        }) else {
+            panic!("convert svg");
+        };
+        assert_eq!(created.len(), 1);
+        assert!(session.document().object(svg_id).is_none());
+        assert_eq!(session.history().last_edit(), Some(CommittedEdit::SvgToPaths));
+        assert!(session.undo());
+        assert!(session.document().object(svg_id).is_some());
+    }
+
+    #[test]
+    fn repeated_set_path_from_base_does_not_drift_and_undoes_in_one_step() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let mut teardrop = VectorPath::try_new(
+            vec![
+                PathPoint {
+                    anchor: Vec2::new(20.0, 20.0),
+                    handle_in: Some(Vec2::new(-20.0, 20.0)),
+                    handle_out: Some(Vec2::new(25.0, -20.0)),
+                },
+                PathPoint {
+                    anchor: Vec2::new(80.0, 20.0),
+                    handle_in: Some(Vec2::new(-25.0, -20.0)),
+                    handle_out: Some(Vec2::new(20.0, 20.0)),
+                },
+                PathPoint::corner(Vec2::new(50.0, 100.0)),
+            ],
+            true,
+        )
+        .unwrap();
+        let shift = teardrop.shift_to_origin();
+        let initial_transform = Transform2D {
+            translation: Vec2::new(120.0 + shift.x, 80.0 + shift.y),
+            rotation: 0.35,
+            scale: Vec2::new(1.5, 1.25),
+        };
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Teardrop".into(),
+            object: NewObject::Path(teardrop.clone()),
+            transform: initial_transform,
+            parent: None,
+        }) else {
+            panic!("add teardrop");
+        };
+
+        let base_size = teardrop.size();
+        let expected_anchor0_world =
+            initial_transform.map_point(teardrop.primary_points()[0].anchor, base_size);
+        let history_before = session.history().len();
+
+        for step in 1..=20 {
+            let radius = if step == 20 { 0.0 } else { (step as f32) * 1.5 };
+            let mut next = teardrop.clone();
+            let _ = next.round_corners(&[2], radius);
+            assert!(
+                session
+                    .exec(SetPathFromBase {
+                        id,
+                        path: next,
+                        base_size,
+                        base_transform: initial_transform,
+                        coalesce: true,
+                    })
+                    .is_done()
+            );
+
+            let cur_transform = session.document().object(id).unwrap().transform();
+            let Payload::Path(cur_path) = session.document().object_payload(id).unwrap() else {
+                panic!("expected path");
+            };
+            let actual_anchor0_world =
+                cur_transform.map_point(cur_path.primary_points()[0].anchor, cur_path.size());
+            assert!(
+                (actual_anchor0_world.x - expected_anchor0_world.x).abs() < 1e-3
+                    && (actual_anchor0_world.y - expected_anchor0_world.y).abs() < 1e-3,
+                "step {step} drifted: expected {expected_anchor0_world}, got {actual_anchor0_world}"
+            );
+        }
+
+        // First edit committed 1 step and all subsequent updates amended it (last restored base).
+        assert_eq!(session.history().len(), history_before + 1);
+
+        // Apply a non-zero round again, then verify 1 undo restores exact original path & transform.
+        let mut rounded = teardrop.clone();
+        assert!(rounded.round_corners(&[2], 12.0).is_some());
+        assert!(
+            session
+                .exec(SetPathFromBase {
+                    id,
+                    path: rounded,
+                    base_size,
+                    base_transform: initial_transform,
+                    coalesce: true,
+                })
+                .is_done()
+        );
+        assert_eq!(session.history().len(), history_before + 1);
+        assert!(session.undo());
+        let restored_transform = session.document().object(id).unwrap().transform();
+        let Payload::Path(restored_path) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(restored_transform, initial_transform);
+        assert_eq!(restored_path, teardrop);
     }
 }

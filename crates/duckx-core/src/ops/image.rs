@@ -41,6 +41,7 @@ impl OneShot for ReplaceImageBytes {
                     width: image.width,
                     height: image.height,
                     pip_state: image.pip_state,
+                    url: image.url.clone(),
                 }));
                 continue;
             }
@@ -49,6 +50,7 @@ impl OneShot for ReplaceImageBytes {
                 width: image.width,
                 height: image.height,
                 pip_state: image.pip_state,
+                url: image.url.clone(),
             });
             let Some(before) = session.document.object_payload(id) else {
                 session.document.release_payload(&after);

@@ -146,6 +146,16 @@ impl Transform2D {
             max: self.translation,
         })
     }
+
+    /// Converts this local-to-world transform into a `duckx_geom::Affine` (`f64`) around `size`'s center.
+    pub fn to_affine(self, size: Vec2) -> duckx_geom::Affine {
+        let px = f64::from(size.x) * 0.5;
+        let py = f64::from(size.y) * 0.5;
+        duckx_geom::Affine::translate((px + f64::from(self.translation.x), py + f64::from(self.translation.y)))
+            * duckx_geom::Affine::rotate(f64::from(self.rotation))
+            * duckx_geom::Affine::scale_non_uniform(f64::from(self.scale.x), f64::from(self.scale.y))
+            * duckx_geom::Affine::translate((-px, -py))
+    }
 }
 
 impl Default for Transform2D {
@@ -221,5 +231,26 @@ mod tests {
         near(aabb.max.y, 6.0);
         near(aabb.width(), 10.0);
         near(aabb.height(), 2.0);
+    }
+
+    #[test]
+    fn to_affine_matches_map_point() {
+        let transform = Transform2D {
+            translation: Vec2::new(35.0, -18.0),
+            rotation: 0.73,
+            scale: Vec2::new(1.5, -0.75),
+        };
+        let size = Vec2::new(120.0, 80.0);
+        let affine = transform.to_affine(size);
+        for local in [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(120.0, 80.0),
+            Vec2::new(24.0, 61.0),
+        ] {
+            let expected = transform.map_point(local, size);
+            let mapped = affine * duckx_geom::Point::new(f64::from(local.x), f64::from(local.y));
+            near(mapped.x as f32, expected.x);
+            near(mapped.y as f32, expected.y);
+        }
     }
 }

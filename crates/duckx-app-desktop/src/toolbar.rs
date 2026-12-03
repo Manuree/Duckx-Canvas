@@ -160,7 +160,7 @@ impl Editor {
             Payload::Image(_) if select_like => {
                 self.image_bar(id, bento_image_count, theme, density, cx)?
             }
-            Payload::Svg(svg) if select_like => self.svg_bar(&svg, theme, density, cx),
+            Payload::Svg(svg) if select_like => self.svg_bar(id, &svg, theme, density, cx),
             Payload::CodeBlock(code) => self.code_bar(&code, theme, density, cx),
             Payload::Markdown(md) => self.markdown_bar(id, &md, theme, density, cx),
             Payload::Bookmark(bm) => self.bookmark_bar(&bm, theme, density, cx),
@@ -458,7 +458,11 @@ impl Editor {
                     let view = view.clone();
                     move |_, cx| {
                         view.update(cx, |this, cx| {
-                            this.toggle_path_edit(None);
+                            if this.session.context().mode() == EditorMode::EditPath {
+                                this.exit_path_edit();
+                            } else {
+                                this.enter_path_edit(None);
+                            }
                             cx.notify();
                         });
                     }
@@ -545,60 +549,107 @@ impl Editor {
 
         let can_round = path.has_roundable_corners();
 
-        bar.section_with(|g| {
-            g.item(self.style_presets_item(StylePresetFamily::Shape, cx))
-                .item(self.toolbar_color(
-                    "path-fill",
-                    "Fill",
-                    TextChrome::PathFill,
-                    path.fill.unwrap_or_else(|| core_rgba(theme.accent)),
-                    cx,
-                ))
-                .item(self.toolbar_color(
-                    "path-stroke",
-                    "Stroke",
-                    TextChrome::PathStroke,
-                    path.stroke,
-                    cx,
-                ))
-        })
-        .section([self.stroke_width_item(
-            StrokeDashTarget::Object(active_id),
-            StrokeTarget::Path,
-            StrokeFields {
-                stroke_width: path.stroke_width,
-                border_dashed: path.border_dashed,
-                border_dash_length: path.border_dash_length,
-                border_dash_gap: path.border_dash_gap,
-            },
-            cx,
-        )])
-        .section([ObjectBarItem::number(
-            "path-corner-radius",
-            if can_round { path.corner_radius } else { 0.0 },
-            0.0..=512.0,
-        )
-        .integer()
-        .icon("border-radius")
-        .tooltip("Border radius")
-        .tooltip_description(if can_round {
-            "Round sharp corners"
-        } else {
-            "No sharp corners"
-        })
-        .disabled(!can_round)
-        .on_change({
-            let view = view;
-            move |value, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.edit_path_style(cx, |path| {
-                        path.corner_radius = value.max(0.0);
+        let mut bar = bar
+            .section_with(|g| {
+                g.item(self.style_presets_item(StylePresetFamily::Shape, cx))
+                    .item(self.toolbar_color(
+                        "path-fill",
+                        "Fill",
+                        TextChrome::PathFill,
+                        path.fill.unwrap_or_else(|| core_rgba(theme.accent)),
+                        cx,
+                    ))
+                    .item(self.toolbar_color(
+                        "path-stroke",
+                        "Stroke",
+                        TextChrome::PathStroke,
+                        path.stroke,
+                        cx,
+                    ))
+            })
+            .section([self.stroke_width_item(
+                StrokeDashTarget::Object(active_id),
+                StrokeTarget::Path,
+                StrokeFields {
+                    stroke_width: path.stroke_width,
+                    border_dashed: path.border_dashed,
+                    border_dash_length: path.border_dash_length,
+                    border_dash_gap: path.border_dash_gap,
+                },
+                cx,
+            )])
+            .section([ObjectBarItem::number(
+                "path-corner-radius",
+                if can_round { path.corner_radius } else { 0.0 },
+                0.0..=512.0,
+            )
+            .integer()
+            .icon("border-radius")
+            .tooltip("Border radius")
+            .tooltip_description(if can_round {
+                "Round sharp corners"
+            } else {
+                "No sharp corners"
+            })
+            .disabled(!can_round)
+            .on_change({
+                let view = view.clone();
+                move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.edit_path_style(cx, |path| {
+                            path.corner_radius = value.max(0.0);
+                        });
                     });
-                });
-            }
-        })])
-        .theme(theme.clone())
-        .density(density)
+                }
+            })]);
+        if path.is_compound() {
+            let is_nonzero = path.fill_rule() == duckx_core::FillRule::NonZero;
+            bar = bar.section([
+                ObjectBarItem::icon_button("path-fill-rule", "circle-half")
+                    .selected(is_nonzero)
+                    .tooltip(if is_nonzero {
+                        "Fill rule: NonZero (click for EvenOdd)"
+                    } else {
+                        "Fill rule: EvenOdd (click for NonZero)"
+                    })
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.toggle_active_path_fill_rule(active_id, cx);
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("path-release-compound", "arrows-split")
+                    .tooltip("Release compound path")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.release_active_compound(active_id, cx);
+                            });
+                        }
+                    }),
+            ]);
+        }
+        if !editing && self.session.selection().len() >= 2 {
+            bar = bar.section([ObjectBarItem::icon_button(
+                "path-make-compound",
+                "layers-union",
+            )
+            .tooltip("Make compound path")
+            .on_click({
+                let view = view;
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.make_compound_selection(cx);
+                    });
+                }
+            })]);
+        } else if !editing && self.session.selection().len() == 1 {
+            bar = bar.section([self.embed_link_item(active_id, cx)]);
+        }
+        bar.theme(theme.clone()).density(density)
     }
 
     fn edit_stroke_fields(
@@ -1137,7 +1188,12 @@ impl Editor {
                         });
                     }),
             ])
-            .section([self.text_translate_item(active_id, cx)])
+            .section_with(|g| {
+                g.item(self.text_translate_item(active_id, cx)).when(
+                    self.session.selection().len() == 1,
+                    |g| g.item(self.embed_link_item(active_id, cx)),
+                )
+            })
             .theme(theme.clone())
             .density(density)
     }
@@ -2004,6 +2060,7 @@ impl Editor {
             );
             actions.extend(self.image_flip_bar_items(vec![id], cx));
             actions.push(self.rect_from_bounds_item(id, cx).into());
+            actions.push(self.embed_link_item(id, cx).into());
             let pip_active = self.pip_is_active(id);
             let pip_locked = pip_active && self.pip_is_locked(id, cx);
             actions.push(
@@ -2061,35 +2118,47 @@ impl Editor {
 
     fn svg_bar(
         &self,
+        active_id: ObjectId,
         svg: &duckx_core::Svg,
         theme: &Theme,
         density: Density,
         cx: &mut Context<Self>,
     ) -> ObjectBar {
         let view = cx.entity();
-        let items: [ObjectBarItem; 2] = [
+        let items: [ObjectBarItem; 3] = [
             ObjectBarItem::icon_button("svg-preserve-colors", "palette")
                 .selected(svg.preserve_colors)
                 .tooltip("Use original colors")
                 .tooltip_description(
                     "Toggle between original SVG colors and single-color tint",
                 )
-                .on_click(move |_, cx| {
-                    view.update(cx, |this, cx| {
-                        this.edit_active_svg(false, cx, |s| {
-                            s.preserve_colors = !s.preserve_colors;
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_svg(false, cx, |s| {
+                                s.preserve_colors = !s.preserve_colors;
+                            });
                         });
-                    });
+                    }
                 })
                 .into(),
             self.toolbar_color("svg-color", "Color", TextChrome::SvgColor, svg.color, cx)
                 .into(),
+            ObjectBarItem::icon_button("svg-to-paths", "vector-bezier")
+                .tooltip("Convert to editable paths")
+                .on_click(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.convert_active_svg_to_paths(active_id, cx);
+                    });
+                })
+                .into(),
         ];
-        ObjectBar::empty()
-            .id("canvas-svg-bar")
-            .section(items)
-            .theme(theme.clone())
-            .density(density)
+        let mut bar = ObjectBar::empty().id("canvas-svg-bar").section(items);
+        if self.session.selection().len() == 1 {
+            bar = bar.section([self.embed_link_item(active_id, cx)]);
+        }
+        bar.theme(theme.clone()).density(density)
     }
 
     fn rect_from_bounds_item(&self, id: ObjectId, cx: &mut Context<Self>) -> ObjectBarPopover {

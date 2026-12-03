@@ -64,7 +64,14 @@ pub fn render_update_modal(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
 - **Canvas Cards:** Dedicated Storybook showcase for Code, Markdown, Todo, Timeline, ASCII, and Comic grids.\n\n\
 ### Bug Fixes\n\
 - Preserved nested corner radii in Compact & Touch densities.\n\
-- Added indeterminate progress animation for un-sized downloads.\
+- Added indeterminate progress animation for un-sized downloads.\n\n\
+## Download\n\
+| Platform | File |\n\
+| --- | --- |\n\
+| Windows (x64) | `duckx-canvas-windows-x64.zip` |\n\
+| macOS | Coming soon, awaiting development |\n\
+| Linux | Coming soon, awaiting development |\n\n\
+**Full changelog:** https://github.com/Manuree/Duckx-Canvas/compare/v0.3.2...v0.4.0\
 ";
 
     let modal = UpdateModal::new("0.3.2", "0.4.0", notes)

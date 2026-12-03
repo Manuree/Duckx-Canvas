@@ -321,7 +321,10 @@ pub(super) fn apply_point(
     transform: Transform2D,
     keys: GestureKeys,
 ) {
-    if drag.index >= drag.path.points.len() {
+    let Some(sp) = drag.path.geometry.subpath_mut(drag.contour) else {
+        return;
+    };
+    if drag.index >= sp.points.len() {
         return;
     }
     let local = transform.unmap_point(world, drag.pivot);
@@ -329,32 +332,37 @@ pub(super) fn apply_point(
         Grab::Anchor => {
             let delta = anchor_delta(drag.start_local, local, keys.shift);
             for (index, original) in &drag.originals {
-                if let Some(point) = drag.path.points.get_mut(*index) {
-                    point.anchor = Vec2::new(original.x + delta.x, original.y + delta.y);
+                if let Some(point) = sp.points.get_mut(*index) {
+                    point.anchor.x = f64::from(original.x + delta.x);
+                    point.anchor.y = f64::from(original.y + delta.y);
                 }
             }
         }
         Grab::HandleIn | Grab::HandleOut => {
-            let point = &mut drag.path.points[drag.index];
+            let mut pt = PathPoint::from(sp.points[drag.index]);
             let tip = if keys.shift {
-                snap_axis(point.anchor, local)
+                snap_axis(pt.anchor, local)
             } else {
                 local
             };
-            let Some(handle) = handle_offset(point.anchor, tip) else {
-                if matches!(drag.grab, Grab::HandleIn) {
-                    point.handle_in = None;
-                } else {
-                    point.handle_out = None;
+            match handle_offset(pt.anchor, tip) {
+                Some(handle) => {
+                    set_draft_handle(
+                        &mut pt,
+                        handle,
+                        matches!(drag.grab, Grab::HandleIn),
+                        !keys.control,
+                    );
                 }
-                return;
-            };
-            set_draft_handle(
-                point,
-                handle,
-                matches!(drag.grab, Grab::HandleIn),
-                !keys.control,
-            );
+                None => {
+                    if matches!(drag.grab, Grab::HandleIn) {
+                        pt.handle_in = None;
+                    } else {
+                        pt.handle_out = None;
+                    }
+                }
+            }
+            sp.points[drag.index] = duckx_core::PathAnchor::from(pt);
         }
     }
 }
@@ -489,11 +497,13 @@ pub(super) fn cubic_at(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, t: f32) -> Vec2 {
 
 pub(super) fn hit_outline_anchor(
     outline: &CanvasOutline,
+    contour: usize,
     screen: Vec2,
     radius: f32,
 ) -> Option<usize> {
+    let points = &outline.contours.get(contour)?.points;
     let mut best: Option<(usize, f32)> = None;
-    for (index, point) in outline.points.iter().enumerate() {
+    for (index, point) in points.iter().enumerate() {
         let at = px_vec(point.anchor);
         let dist = (at.x - screen.x).hypot(at.y - screen.y);
         if dist <= radius && best.is_none_or(|(_, best_dist)| dist < best_dist) {
@@ -503,9 +513,14 @@ pub(super) fn hit_outline_anchor(
     best.map(|(index, _)| index)
 }
 
-pub(super) fn hit_outline_handle(outline: &CanvasOutline, screen: Vec2) -> Option<(usize, bool)> {
+pub(super) fn hit_outline_handle(
+    outline: &CanvasOutline,
+    contour: usize,
+    screen: Vec2,
+) -> Option<(usize, bool)> {
+    let points = &outline.contours.get(contour)?.points;
     let mut best: Option<(usize, bool, f32)> = None;
-    for (index, point) in outline.points.iter().enumerate() {
+    for (index, point) in points.iter().enumerate() {
         for (inbound, at) in [(true, point.handle_in), (false, point.handle_out)] {
             let Some(at) = at else {
                 continue;
@@ -546,16 +561,21 @@ pub(super) fn anchor_delta(start: Vec2, current: Vec2, shift: bool) -> Vec2 {
     }
 }
 
-pub(super) fn hit_outline_segment(outline: &CanvasOutline, screen: Vec2) -> Option<(usize, f32)> {
-    let count = outline.points.len();
+pub(super) fn hit_outline_segment(
+    outline: &CanvasOutline,
+    contour: usize,
+    screen: Vec2,
+) -> Option<(usize, f32)> {
+    let c = outline.contours.get(contour)?;
+    let count = c.points.len();
     if count < 2 {
         return None;
     }
-    let segments = if outline.closed { count } else { count - 1 };
+    let segments = if c.closed { count } else { count - 1 };
     let mut best: Option<(usize, f32, f32)> = None;
     for index in 0..segments {
-        let current = &outline.points[index];
-        let next = &outline.points[(index + 1) % count];
+        let current = &c.points[index];
+        let next = &c.points[(index + 1) % count];
         let p0 = px_vec(current.anchor);
         let p1 = px_vec(next.anchor);
         let straight = current.handle_out.is_none() && next.handle_in.is_none();
@@ -581,37 +601,59 @@ pub(super) fn hit_outline_segment(outline: &CanvasOutline, screen: Vec2) -> Opti
     best.map(|(index, t, _)| (index, t))
 }
 
-pub(super) fn corner_drag_radius(path: &VectorPath, index: usize, distance: f32) -> f32 {
-    let len = path.points.len();
+pub(super) fn corner_drag_radius(
+    path: &VectorPath,
+    contour: usize,
+    index: usize,
+    distance: f32,
+) -> f32 {
+    let points = path.contour_points(contour);
+    let closed = path.contour_closed(contour);
+    let len = points.len();
     if len < 3 || index >= len {
         return 0.0;
     }
     let prev = if index > 0 {
         Some(index - 1)
     } else {
-        path.closed.then_some(len - 1)
+        closed.then_some(len - 1)
     };
     let next = if index + 1 < len {
         Some(index + 1)
     } else {
-        path.closed.then_some(0)
+        closed.then_some(0)
     };
     let Some((prev, next)) = prev.zip(next) else {
         return 0.0;
     };
-    let corner = path.points[index].anchor;
-    let prev = path.points[prev].anchor;
-    let next = path.points[next].anchor;
-    let ux = prev.x - corner.x;
-    let uy = prev.y - corner.y;
-    let vx = next.x - corner.x;
-    let vy = next.y - corner.y;
-    let u_len = ux.hypot(uy);
-    let v_len = vx.hypot(vy);
+    let prev_pt = points[prev];
+    let curr_pt = points[index];
+    let next_pt = points[next];
+    let corner = curr_pt.anchor;
+
+    let incoming_vec = |anchor: Vec2, handle: Option<Vec2>, far_anchor: Vec2, far_handle: Option<Vec2>| -> Vec2 {
+        if let Some(h) = handle
+            && h.x.hypot(h.y) > 0.5
+        {
+            return h;
+        }
+        if let Some(fh) = far_handle {
+            let v = Vec2::new(far_anchor.x + fh.x - anchor.x, far_anchor.y + fh.y - anchor.y);
+            if v.x.hypot(v.y) > 0.5 {
+                return v;
+            }
+        }
+        Vec2::new(far_anchor.x - anchor.x, far_anchor.y - anchor.y)
+    };
+
+    let u = incoming_vec(corner, curr_pt.handle_in, prev_pt.anchor, prev_pt.handle_out);
+    let v = incoming_vec(corner, curr_pt.handle_out, next_pt.anchor, next_pt.handle_in);
+    let u_len = u.x.hypot(u.y);
+    let v_len = v.x.hypot(v.y);
     if u_len <= 0.5 || v_len <= 0.5 {
         return 0.0;
     }
-    let dot = ((ux / u_len) * (vx / v_len) + (uy / u_len) * (vy / v_len)).clamp(-0.999, 0.999);
+    let dot = ((u.x / u_len) * (v.x / v_len) + (u.y / u_len) * (v.y / v_len)).clamp(-0.999, 0.999);
     let angle = dot.acos();
     if angle <= 0.08 || angle >= std::f32::consts::PI - 0.08 {
         return 0.0;
@@ -734,7 +776,7 @@ pub(super) fn handle_knob(
     let handle = if anchor {
         CanvasHandle::anchor(selected)
     } else {
-        CanvasHandle::circle()
+        CanvasHandle::circle().selected(false).size(px(8.0))
     };
     div()
         .absolute()

@@ -16,10 +16,11 @@ use gpui::{
 };
 use gpui_duckx::{
     AsciiArtboardLayout, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
-    CanvasComicPanelImage, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasGrid,
-    CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline, CanvasOutlinePoint,
-    CanvasScheduledBar, CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
-    CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStroke, CanvasTextAlign,
+    CanvasComicPanelImage, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasFillRule,
+    CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline,
+    CanvasOutlineContour, CanvasOutlinePoint, CanvasScheduledBar, CanvasScheduledContextGroup,
+    CanvasScheduledTask, CanvasScheduledTasks, CanvasScheduledTickLabel, CanvasSelection,
+    CanvasShape, CanvasStroke, CanvasStrokeCap, CanvasStrokeJoin, CanvasTextAlign,
     CanvasTextSpan, CanvasTodoList, CanvasTodoTask, Color, CopyFilesLayout, MONO_FONT_FAMILY,
     ScheduledTasksLayout, TodoListLayout, UI_FONT_FAMILY,
 };
@@ -815,13 +816,15 @@ pub fn project_with_documents(
             Payload::Path(path) => {
                 let resolved = path_cache
                     .as_deref_mut()
-                    .and_then(|cache| cache.resolved_points(session.document(), id));
+                    .and_then(|cache| cache.resolved_geometry(session.document(), id));
                 Some(match resolved {
-                    Some(points) => points_outline(
+                    Some(geom) => geometry_outline(
                         viewport,
                         object.transform(),
-                        &points,
-                        path.closed,
+                        &geom,
+                        path.stroke_cap,
+                        path.stroke_join,
+                        path.stroke_miter_limit,
                         path.size(),
                     ),
                     None => resolved_path_outline(viewport, object.transform(), path, path.size()),
@@ -1170,7 +1173,15 @@ pub fn path_outline(
     path: &duckx_core::VectorPath,
     pivot: Vec2,
 ) -> CanvasOutline {
-    points_outline(viewport, transform, &path.points, path.closed, pivot)
+    geometry_outline(
+        viewport,
+        transform,
+        &path.geometry,
+        path.stroke_cap,
+        path.stroke_join,
+        path.stroke_miter_limit,
+        pivot,
+    )
 }
 
 /// Screen-space outline with [`duckx_core::VectorPath::corner_radius`] applied in scaled space.
@@ -1180,41 +1191,77 @@ pub fn resolved_path_outline(
     path: &duckx_core::VectorPath,
     pivot: Vec2,
 ) -> CanvasOutline {
-    let points = path.resolved_points(transform.scale);
-    points_outline(viewport, transform, &points, path.closed, pivot)
+    let geom = path.resolved_geometry(transform.scale);
+    geometry_outline(
+        viewport,
+        transform,
+        &geom,
+        path.stroke_cap,
+        path.stroke_join,
+        path.stroke_miter_limit,
+        pivot,
+    )
 }
 
-fn points_outline(
+pub fn geometry_outline(
     viewport: Viewport,
     transform: Transform2D,
-    points: &[duckx_core::PathPoint],
-    closed: bool,
+    geom: &duckx_core::PathData,
+    stroke_cap: duckx_core::StrokeCap,
+    stroke_join: duckx_core::StrokeJoin,
+    stroke_miter_limit: f32,
     pivot: Vec2,
 ) -> CanvasOutline {
+    let contours = geom
+        .subpaths
+        .iter()
+        .map(|sp| CanvasOutlineContour {
+            closed: sp.closed,
+            points: sp
+                .points
+                .iter()
+                .map(|pt| {
+                    let anchor = Vec2::new(pt.anchor.x as f32, pt.anchor.y as f32);
+                    CanvasOutlinePoint {
+                        anchor: screen_point(viewport, transform, anchor, pivot),
+                        handle_in: pt.handle_in.map(|offset| {
+                            screen_point(
+                                viewport,
+                                transform,
+                                Vec2::new(anchor.x + offset.x as f32, anchor.y + offset.y as f32),
+                                pivot,
+                            )
+                        }),
+                        handle_out: pt.handle_out.map(|offset| {
+                            screen_point(
+                                viewport,
+                                transform,
+                                Vec2::new(anchor.x + offset.x as f32, anchor.y + offset.y as f32),
+                                pivot,
+                            )
+                        }),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
     CanvasOutline {
-        closed,
-        points: points
-            .iter()
-            .map(|point| CanvasOutlinePoint {
-                anchor: screen_point(viewport, transform, point.anchor, pivot),
-                handle_in: point.handle_in.map(|offset| {
-                    screen_point(
-                        viewport,
-                        transform,
-                        Vec2::new(point.anchor.x + offset.x, point.anchor.y + offset.y),
-                        pivot,
-                    )
-                }),
-                handle_out: point.handle_out.map(|offset| {
-                    screen_point(
-                        viewport,
-                        transform,
-                        Vec2::new(point.anchor.x + offset.x, point.anchor.y + offset.y),
-                        pivot,
-                    )
-                }),
-            })
-            .collect(),
+        contours,
+        fill_rule: match geom.fill_rule {
+            duckx_core::FillRule::EvenOdd => CanvasFillRule::EvenOdd,
+            duckx_core::FillRule::NonZero => CanvasFillRule::NonZero,
+        },
+        stroke_cap: match stroke_cap {
+            duckx_core::StrokeCap::Butt => CanvasStrokeCap::Butt,
+            duckx_core::StrokeCap::Round => CanvasStrokeCap::Round,
+            duckx_core::StrokeCap::Square => CanvasStrokeCap::Square,
+        },
+        stroke_join: match stroke_join {
+            duckx_core::StrokeJoin::Miter => CanvasStrokeJoin::Miter,
+            duckx_core::StrokeJoin::Round => CanvasStrokeJoin::Round,
+            duckx_core::StrokeJoin::Bevel => CanvasStrokeJoin::Bevel,
+        },
+        stroke_miter_limit,
     }
 }
 
@@ -2082,10 +2129,15 @@ mod tests {
         assert!((shapes[0].origin.y.as_f32() - 100.0).abs() < 0.01);
         assert!((shapes[0].size.width.as_f32() - 10.0).abs() < 0.01);
         let outline = shapes[0].outline.as_ref().unwrap();
-        assert!(outline.closed);
-        assert_eq!(outline.points.len(), 4);
-        assert!(outline.points.iter().all(|point| point.handle_in.is_none()));
-        assert!((outline.points[0].anchor.x.as_f32() - 100.0).abs() < 0.01);
+        assert!(outline.contours[0].closed);
+        assert_eq!(outline.contours[0].points.len(), 4);
+        assert!(
+            outline.contours[0]
+                .points
+                .iter()
+                .all(|point| point.handle_in.is_none())
+        );
+        assert!((outline.contours[0].points[0].anchor.x.as_f32() - 100.0).abs() < 0.01);
         assert_eq!(selections.len(), 1);
     }
 
@@ -2106,8 +2158,8 @@ mod tests {
             &path,
             Vec2::new(10.0, 10.0),
         );
-        assert!((outline.points[0].anchor.x.as_f32() - 96.0).abs() < 0.01);
-        assert!((outline.points[1].anchor.x.as_f32() - 110.0).abs() < 0.01);
+        assert!((outline.contours[0].points[0].anchor.x.as_f32() - 96.0).abs() < 0.01);
+        assert!((outline.contours[0].points[1].anchor.x.as_f32() - 110.0).abs() < 0.01);
     }
 
     #[test]
@@ -2169,20 +2221,19 @@ mod tests {
         assert_eq!(shapes.len(), 1);
         let shape = &shapes[0];
         let outline = shape.outline.as_ref().unwrap();
-        assert_eq!(outline.points.len(), 8);
+        let pts = &outline.contours[0].points;
+        assert_eq!(pts.len(), 8);
         assert!(
-            outline
-                .points
-                .iter()
+            pts.iter()
                 .any(|pt| pt.handle_in.is_some() || pt.handle_out.is_some())
         );
 
         let left = shape.origin.x.as_f32();
         let top = shape.origin.y.as_f32();
-        assert!((outline.points[0].anchor.x.as_f32() - left).abs() < 0.05);
-        assert!((outline.points[0].anchor.y.as_f32() - (top + 20.0)).abs() < 0.05);
-        assert!((outline.points[1].anchor.x.as_f32() - (left + 20.0)).abs() < 0.05);
-        assert!((outline.points[1].anchor.y.as_f32() - top).abs() < 0.05);
+        assert!((pts[0].anchor.x.as_f32() - left).abs() < 0.05);
+        assert!((pts[0].anchor.y.as_f32() - (top + 20.0)).abs() < 0.05);
+        assert!((pts[1].anchor.x.as_f32() - (left + 20.0)).abs() < 0.05);
+        assert!((pts[1].anchor.y.as_f32() - top).abs() < 0.05);
     }
 
     #[test]

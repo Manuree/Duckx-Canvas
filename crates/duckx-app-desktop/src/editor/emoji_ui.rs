@@ -392,6 +392,7 @@ impl Editor {
             strikethrough: false,
             align: TextAlign::Center,
             spans: Vec::new(),
+            url: None,
         };
         let origin = Vec2::new(
             world_center.x - EMOJI_BOX_SIZE * 0.5,

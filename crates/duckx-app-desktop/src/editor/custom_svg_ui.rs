@@ -5,8 +5,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use duckx_core::{AddObject, NewObject, Payload, Rgba, ToolKind, Transform2D, Vec2};
-use duckx_render::{MAX_SVG_BYTES, parse_svg_tree, rasterize_svg_thumbnail_bgra, svg_intrinsic_size};
+use duckx_core::{
+    AddObject, ConvertSvgToPaths, NewObject, ObjectId, OpResult, Payload, Rgba, ToolKind,
+    Transform2D, Vec2,
+};
+use duckx_render::{
+    MAX_SVG_BYTES, parse_svg_tree, rasterize_svg_thumbnail_bgra, svg_intrinsic_size,
+    svg_to_vector_in_world,
+};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AppContext, Context, FocusHandle, ImageSource, InteractiveElement, IntoElement,
@@ -794,13 +800,64 @@ impl Editor {
             let Some(Payload::Svg(mut svg)) = self.session.document().object_payload(id) else {
                 continue;
             };
-            let before = svg;
+            let before = svg.clone();
             mutate(&mut svg);
             if svg != before {
                 updates.push((id, Payload::Svg(svg)));
             }
         }
         self.commit_style_updates(updates, coalesce, cx);
+    }
+
+    pub(crate) fn convert_active_svg_to_paths(&mut self, svg_id: ObjectId, cx: &mut Context<Self>) {
+        let Some(obj) = self.session.document().object(svg_id) else {
+            return;
+        };
+        let transform = obj.transform();
+        let Some(Payload::Svg(svg)) = self.session.document().object_payload(svg_id) else {
+            return;
+        };
+        let Some(bytes) = self.session.document().asset_bytes(svg.asset) else {
+            self.show_toast(SnackbarKind::Error, "SVG asset data missing", cx);
+            return;
+        };
+        let tint = (!svg.preserve_colors).then_some(svg.color);
+        match svg_to_vector_in_world(&bytes, svg.width, svg.height, transform, tint) {
+            Ok(imported) => {
+                let skipped_count = imported.skipped.len();
+                let count = imported.items.len();
+                let res = self.session.exec(ConvertSvgToPaths {
+                    svg_id,
+                    items: imported.items,
+                });
+                match res {
+                    OpResult::Done(_) => {
+                        if skipped_count > 0 {
+                            self.show_toast(
+                                SnackbarKind::Warning,
+                                format!(
+                                    "Converted {count} path(s); unsupported features skipped ({skipped_count})"
+                                ),
+                                cx,
+                            );
+                        } else {
+                            self.show_toast(
+                                SnackbarKind::Info,
+                                format!("Converted SVG to {count} editable path(s)"),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                    OpResult::Rejected(_) => {
+                        self.show_toast(SnackbarKind::Error, "Failed to convert SVG", cx);
+                    }
+                }
+            }
+            Err(err) => {
+                self.show_toast(SnackbarKind::Error, err, cx);
+            }
+        }
     }
 }
 

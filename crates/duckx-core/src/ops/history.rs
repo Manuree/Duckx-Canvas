@@ -58,6 +58,10 @@ pub enum CommittedEdit {
     Rename,
     /// Frame sync merge (Append / Update From / Update To).
     FrameSync,
+    /// Embedded hyperlink URL change on a Text, Image, SVG, or Path object.
+    ObjectUrl,
+    /// Convert an SVG object into one or more editable vector path objects.
+    SvgToPaths,
 }
 
 /// One object's before/after record inside a commit.
@@ -597,15 +601,20 @@ impl History {
         Some(std::mem::replace(slot, after))
     }
 
-    /// Rewrites the newest path step for `id`. `transform` is set only when this
-    /// amendment also moves the box, and only if that step already recorded one.
+    /// Rewrites the newest path step for `id`, updating or appending a transform delta when needed.
     pub(crate) fn amend_path(
         &mut self,
         id: ObjectId,
         after: Payload,
-        transform: Option<Transform2D>,
+        before_transform: Transform2D,
+        after_transform: Transform2D,
     ) -> bool {
-        self.amend_payload_step(CommittedEdit::Path, id, after, transform)
+        self.amend_payload_step(
+            CommittedEdit::Path,
+            id,
+            after,
+            Some((Some(before_transform), after_transform)),
+        )
     }
 
     /// Rewrites the newest draw step for `id`.
@@ -615,7 +624,12 @@ impl History {
         after: Payload,
         transform: Option<Transform2D>,
     ) -> bool {
-        self.amend_payload_step(CommittedEdit::Draw, id, after, transform)
+        self.amend_payload_step(
+            CommittedEdit::Draw,
+            id,
+            after,
+            transform.map(|next| (None, next)),
+        )
     }
 
     /// Rewrites the newest line step for `id`.
@@ -625,7 +639,12 @@ impl History {
         after: Payload,
         transform: Option<Transform2D>,
     ) -> bool {
-        self.amend_payload_step(CommittedEdit::Line, id, after, transform)
+        self.amend_payload_step(
+            CommittedEdit::Line,
+            id,
+            after,
+            transform.map(|next| (None, next)),
+        )
     }
 
     /// Rewrites the newest node step for `id`.
@@ -733,7 +752,7 @@ impl History {
         kind: CommittedEdit,
         id: ObjectId,
         after: Payload,
-        transform: Option<Transform2D>,
+        transform: Option<(Option<Transform2D>, Transform2D)>,
     ) -> bool {
         let Some(change) = self.undo.last_mut() else {
             return false;
@@ -742,7 +761,7 @@ impl History {
             return false;
         }
         let mut payload_ok = false;
-        let mut transform_ok = transform.is_none();
+        let mut transform_found = false;
         for delta in &mut change.deltas {
             match delta {
                 ObjectDelta::Payload {
@@ -758,14 +777,30 @@ impl History {
                     after: slot,
                     ..
                 } if *delta_id == id => {
-                    if let Some(next) = transform {
+                    if let Some((_, next)) = transform {
                         *slot = next;
-                        transform_ok = true;
+                        transform_found = true;
                     }
                 }
                 _ => {}
             }
         }
-        payload_ok && transform_ok
+        if !payload_ok {
+            return false;
+        }
+        match transform {
+            None => true,
+            Some((None, _)) => transform_found,
+            Some((Some(before), after_transform)) => {
+                if !transform_found && after_transform != before {
+                    change.deltas.push(ObjectDelta::Transform {
+                        id,
+                        before,
+                        after: after_transform,
+                    });
+                }
+                true
+            }
+        }
     }
 }

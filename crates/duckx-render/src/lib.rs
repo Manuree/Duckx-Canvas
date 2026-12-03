@@ -24,8 +24,9 @@ pub use node_eval::{
     SourceImageInput,
 };
 pub use svg::{
-    MAX_SVG_BYTES, SvgTree, parse_svg_tree, rasterize_svg_bgra, rasterize_svg_thumbnail_bgra,
-    svg_intrinsic_size,
+    MAX_SVG_BYTES, SvgTree, SvgVectorImport, parse_svg_tree, rasterize_svg_bgra,
+    rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector, svg_to_vector_in_world,
+    vector_paths_to_svg,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
 pub use rasterize::{

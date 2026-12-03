@@ -6,6 +6,7 @@ members = [
     "crates/gpui-duckx-primitives",
     "crates/gpui-duckx-desktop",
     "crates/gpui-duckx-story",
+    "crates/duckx-geom",
     "crates/duckx-core",
     "crates/duckx-render",
     "crates/duckx-app-desktop",
@@ -30,12 +31,14 @@ anyhow = "1.0"
 log = "0.4"
 env_logger = "0.11"
 image = { version = "0.25", default-features = false }
+kurbo = "0.11"
 smallvec = "1"
 
 gpui-duckx = { path = "crates/gpui-duckx" }
 gpui-duckx-theme = { path = "crates/gpui-duckx-theme" }
 gpui-duckx-primitives = { path = "crates/gpui-duckx-primitives" }
 gpui-duckx-desktop = { path = "crates/gpui-duckx-desktop" }
+duckx-geom = { path = "crates/duckx-geom" }
 duckx-core = { path = "crates/duckx-core" }
 duckx-render = { path = "crates/duckx-render" }
 duckx-app-desktop = { path = "crates/duckx-app-desktop" }

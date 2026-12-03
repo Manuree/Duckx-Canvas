@@ -26,6 +26,7 @@ mod style;
 mod text;
 mod todo;
 mod translate;
+mod url;
 mod view_state;
 
 pub use add::{AddObject, AddObjectsBatch, NewObject};
@@ -51,7 +52,10 @@ pub use image::ReplaceImageBytes;
 pub use line::SetLine;
 pub use node::{RemoveCustomChannel, SetNode};
 pub use paste::PasteObjects;
-pub use path::SetPath;
+pub use path::{
+    ConvertSvgToPaths, MakeCompoundPath, ReleaseCompoundPath, SetPath, SetPathFillRule,
+    SetPathFromBase,
+};
 pub use rename::RenameObject;
 pub use reorder::{ReorderSelection, StackMove};
 pub use result::{OpReject, OpResult};
@@ -62,6 +66,7 @@ pub use todo::SetTodoList;
 pub use translate::{
     ActiveModalOp, HandleKeys, LineEndpoint, ModalKind, ResizeHandle, SelectionGroupFrame,
 };
+pub use url::SetObjectUrl;
 pub use view_state::CopyFilesRuntimePatch;
 
 use crate::context::Context;

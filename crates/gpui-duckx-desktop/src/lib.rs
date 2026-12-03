@@ -32,8 +32,9 @@ pub use ai_providers::{
     AiProvidersPanel, AiProvidersProps, AiStatusTone,
 };
 pub use canvas::{
-    CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline,
-    CanvasOutlinePoint, CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasTextAlign,
+    CanvasFillRule, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine,
+    CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasPointer, CanvasShape,
+    CanvasStage, CanvasStroke, CanvasStrokeCap, CanvasStrokeJoin, CanvasTextAlign,
     CanvasTextSpan, PointerButton, hit_test_shapes,
 };
 pub use canvas_ascii::{AsciiArtboardLayout, AsciiHitZone, CanvasAsciiArtboard};

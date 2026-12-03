@@ -105,6 +105,9 @@ impl Editor {
         self.scheduled.view_menu = None;
         self.scheduled.color_picker = None;
         self.nodes.close_popovers();
+        self.embed_link.close_popovers();
+        self.embed_link.hovered_object = None;
+        self.embed_link.badge_hovered = false;
         let viewport = self.session.context().viewport();
         let world = viewport.screen_to_world(screen);
         if self.inline_edit.target.is_some() {
@@ -473,6 +476,10 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.embed_link.open_for.is_some() {
+            self.cancel_embed_link_popover(window, cx);
+            return;
+        }
         if self.styles.presets_open {
             self.styles.presets_open = false;
             cx.notify();
@@ -632,10 +639,7 @@ impl Editor {
             return;
         }
         if self.session.context().mode() == EditorMode::EditPath {
-            self.session.set_mode(EditorMode::Object);
-            self.path_edit.points.clear();
-            self.path_edit.tool = PathEditTool::Select;
-            self.path_edit.pen = None;
+            self.exit_path_edit();
             cx.notify();
             return;
         }

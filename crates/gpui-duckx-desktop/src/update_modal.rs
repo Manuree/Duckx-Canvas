@@ -5,12 +5,14 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, Styled, Window, div, px,
+    App, IntoElement, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Styled,
+    Window, div, px,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Frame, Modal, ModalBackdrop, ProgressBar, SurfaceKind, Text, resolve_theme,
+    Badge, Button, Frame, Modal, ModalBackdrop, ProgressBar, Scrollbar, SurfaceKind, Text,
+    resolve_theme,
 };
-use gpui_duckx_theme::{Density, TextSize, Theme, UI_FONT_FAMILY};
+use gpui_duckx_theme::{Density, FrameTier, TextSize, Theme, UI_FONT_FAMILY};
 
 use crate::canvas_document::{MarkdownStyle, markdown_blocks};
 
@@ -156,11 +158,21 @@ impl UpdateModal {
 }
 
 impl RenderOnce for UpdateModal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let sizes = theme.control_sizes(density);
         let busy = self.phase.is_busy();
         // Busy: the download thread keeps running, so the dialog cannot be dismissed.
         let on_cancel = if busy { None } else { self.on_cancel.clone() };
+
+        let scroll_handle = window
+            .use_keyed_state(
+                SharedString::from("update-notes-scroll-handle"),
+                cx,
+                |_, _| ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
 
         let versions = Frame::medium()
             .transparent()
@@ -216,24 +228,53 @@ impl RenderOnce for UpdateModal {
         } else {
             markdown_blocks(self.notes.as_ref(), &style)
         };
+        let inner_pad = px(theme.frame.padding(FrameTier::Large));
+        let scrollbar_gutter = px(sizes.scrollbar + theme.frame.gap(FrameTier::Medium));
+        let notes_content = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .pl(inner_pad)
+            .pr(inner_pad + scrollbar_gutter)
+            .py(inner_pad)
+            .flex()
+            .flex_col()
+            .children(notes_body);
+
+        let notes_viewport = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .id("update-notes-scroll")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(self.notes_height)
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .on_scroll_wheel(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    })
+                    .child(notes_content),
+            )
+            .child(
+                Scrollbar::vertical("update-notes-scrollbar", &scroll_handle)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+
         let notes = Frame::medium()
             .surface(SurfaceKind::Field)
             .bordered(true)
             .overflow_hidden()
             .fill_width()
+            .min_w_0()
             .theme(theme.clone())
             .density(density)
-            .child(
-                div()
-                    .id("update-notes-scroll")
-                    .w_full()
-                    .max_h(self.notes_height)
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(notes_body),
-            );
+            .child(notes_viewport);
 
         let status: Option<gpui::AnyElement> = match &self.phase {
             UpdateModalPhase::Available => None,

@@ -8,6 +8,7 @@ mod custom_png_ui;
 mod custom_svg_ui;
 mod dialogs;
 mod draw_drafts;
+mod embed_link;
 mod emoji_ui;
 mod flip;
 mod focus;
@@ -55,8 +56,9 @@ use duckx_core::{
     PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, RenameObject,
     ReorderSelection, ReplaceImageBytes, ResizeHandle, Rgba, ScheduledTasks, Session,
     SetAsciiArtboard, SetBookmark,
-    SetCodeBlock, SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetParents, SetPath,
-    SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard, StylePresetPayload,
+    SetCodeBlock, SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath,
+    SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard,
+    StylePresetPayload,
     StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D, Vec2, VectorPath,
     apply_preset_to_payload, apply_style_from_payload, bento_transform_for_box,
     capture_preset_from_payload, code_language_from_extension, compute_bento_layout_with,
@@ -498,6 +500,8 @@ pub(crate) enum PathEditTool {
 #[derive(Clone)]
 pub(crate) struct RoundBase {
     pub(crate) id: ObjectId,
+    pub(crate) contour: usize,
+    pub(crate) transform: Transform2D,
     pub(crate) path: VectorPath,
     pub(crate) indexes: Vec<usize>,
 }
@@ -543,6 +547,7 @@ enum Grab {
 
 pub(crate) struct PointDrag {
     id: ObjectId,
+    contour: usize,
     index: usize,
     grab: Grab,
     pivot: Vec2,
@@ -775,6 +780,7 @@ impl TaskUiState {
 pub(crate) struct PathEditState {
     pub(crate) pen: Option<PenDraft>,
     points: Vec<usize>,
+    pub(crate) active_contour: usize,
     pub(crate) tool: PathEditTool,
     pub(crate) round_radius: f32,
     pub(crate) round: Option<RoundBase>,
@@ -786,6 +792,7 @@ impl PathEditState {
     fn reset(&mut self) {
         self.pen = None;
         self.points.clear();
+        self.active_contour = 0;
         self.tool = PathEditTool::Select;
         self.round = None;
         self.round_radius = 0.0;
@@ -923,6 +930,7 @@ pub struct Editor {
     pub(crate) custom_png: custom_png_ui::CustomPngUiState,
     pub(crate) emoji: emoji_ui::EmojiUiState,
     pub(crate) pip: pip::PipRuntimeState,
+    pub(crate) embed_link: embed_link::EmbedLinkUiState,
 }
 
 impl Editor {
@@ -979,6 +987,7 @@ impl Editor {
             custom_png: custom_png_ui::CustomPngUiState::new(cx.focus_handle()),
             emoji: emoji_ui::EmojiUiState::new(cx.focus_handle()),
             pip: pip::PipRuntimeState::default(),
+            embed_link: embed_link::EmbedLinkUiState::new(cx.focus_handle()),
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
@@ -1091,6 +1100,7 @@ impl Editor {
         self.place_search.close();
         self.custom_svg.close_popovers();
         self.custom_png.close_popovers();
+        self.embed_link.close_popovers();
     }
 
     pub(crate) fn clear_document_transient_state(&mut self) {
@@ -1133,6 +1143,7 @@ impl Editor {
         self.custom_svg.reset_transient();
         self.custom_png.reset_transient();
         self.emoji.reset_transient();
+        self.embed_link.reset();
     }
 
     pub(super) fn cancel_asset_placements(&mut self) {
@@ -1545,8 +1556,8 @@ mod tests {
 
         // Text preview draft builds a closed rectangular outline.
         let preview = draft_path(DraftKind::Text, POLYGON_SIDES, 120.0, 60.0);
-        assert!(preview.closed);
-        assert_eq!(preview.points.len(), 4);
+        assert!(preview.primary_closed());
+        assert_eq!(preview.primary_points().len(), 4);
         assert_eq!(preview.size(), Vec2::new(120.0, 60.0));
     }
 
@@ -1600,9 +1611,8 @@ mod tests {
 
     #[test]
     fn a_long_straight_edge_is_hit_between_its_samples() {
-        let outline = CanvasOutline {
-            closed: false,
-            points: vec![
+        let outline = CanvasOutline::single(
+            vec![
                 gpui_duckx::CanvasOutlinePoint {
                     anchor: point(px(0.0), px(0.0)),
                     handle_in: None,
@@ -1614,8 +1624,9 @@ mod tests {
                     handle_out: None,
                 },
             ],
-        };
-        let hit = hit_outline_segment(&outline, Vec2::new(200.0, 4.0));
+            false,
+        );
+        let hit = hit_outline_segment(&outline, 0, Vec2::new(200.0, 4.0));
         assert_eq!(hit.map(|(index, _)| index), Some(0));
     }
 
@@ -1726,8 +1737,8 @@ mod tests {
         assert_eq!(shape.dash_length, px(18.0));
         assert_eq!(shape.dash_gap, px(10.0));
         let outline = shape.outline.expect("polygon preview should have outline");
-        assert!(outline.closed);
-        assert!(outline.points.len() > 6);
+        assert!(outline.contours[0].closed);
+        assert!(outline.contours[0].points.len() > 6);
     }
 
     #[test]

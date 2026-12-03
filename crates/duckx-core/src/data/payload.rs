@@ -78,23 +78,49 @@ pub struct PathPoint {
     pub handle_out: Option<Vec2>,
 }
 
-/// One cubic path in local space. `translation` on the object is the origin.
+impl From<PathPoint> for duckx_geom::PathAnchor {
+    fn from(point: PathPoint) -> Self {
+        let to_vec = |v: Vec2| duckx_geom::Vec2::new(f64::from(v.x), f64::from(v.y));
+        Self::with_handles(
+            duckx_geom::Point::new(f64::from(point.anchor.x), f64::from(point.anchor.y)),
+            point.handle_in.map(to_vec),
+            point.handle_out.map(to_vec),
+        )
+    }
+}
+
+impl From<duckx_geom::PathAnchor> for PathPoint {
+    fn from(anchor: duckx_geom::PathAnchor) -> Self {
+        let to_vec = |v: duckx_geom::Vec2| Vec2::new(v.x as f32, v.y as f32);
+        Self {
+            anchor: Vec2::new(anchor.anchor.x as f32, anchor.anchor.y as f32),
+            handle_in: anchor.handle_in.map(to_vec),
+            handle_out: anchor.handle_out.map(to_vec),
+        }
+    }
+}
+
+/// Compound or single-contour cubic vector object in local space.
 ///
-/// Fresh constructors place anchors in `0..width` by `0..height`. A path with
-/// fewer than two points is rejected when the document stores it.
+/// Pure geometry lives in [`Self::geometry`] (`duckx_geom::PathData`), decoupled from paint
+/// style so future non-destructive vector nodes can pass and transform `PathData` directly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorPath {
-    pub points: Vec<PathPoint>,
-    pub closed: bool,
+    pub geometry: duckx_geom::PathData,
     /// Non-destructive corner fillet radius applied to sharp straight-edge vertices at render time.
     pub corner_radius: f32,
     /// `None` keeps the canvas accent fill. `Some` is the chosen color, including transparent.
     pub fill: Option<Rgba>,
     pub stroke: Rgba,
     pub stroke_width: f32,
+    pub stroke_cap: duckx_geom::StrokeCap,
+    pub stroke_join: duckx_geom::StrokeJoin,
+    pub stroke_miter_limit: f32,
     pub border_dashed: bool,
     pub border_dash_length: f32,
     pub border_dash_gap: f32,
+    /// Optional embedded hyperlink attached to this vector shape.
+    pub url: Option<Arc<str>>,
 }
 
 /// Quarter-circle cubic constant. Four of these cubics approximate an ellipse.
@@ -121,6 +147,29 @@ impl PathPoint {
 }
 
 impl VectorPath {
+    /// Builds a `VectorPath` from existing `duckx_geom::PathData` without validating contour count.
+    pub fn from_geometry(geometry: duckx_geom::PathData) -> Self {
+        Self {
+            geometry,
+            corner_radius: 0.0,
+            fill: None,
+            stroke: Rgba::TRANSPARENT,
+            stroke_width: 0.0,
+            stroke_cap: duckx_geom::StrokeCap::default(),
+            stroke_join: duckx_geom::StrokeJoin::default(),
+            stroke_miter_limit: 4.0,
+            border_dashed: false,
+            border_dash_length: 6.0,
+            border_dash_gap: 6.0,
+            url: None,
+        }
+    }
+
+    /// `None` when `geometry` has no contours or any contour has fewer than two anchors.
+    pub fn try_from_geometry(geometry: duckx_geom::PathData) -> Option<Self> {
+        geometry.is_valid().then(|| Self::from_geometry(geometry))
+    }
+
     /// `None` when `points` has fewer than two anchors.
     pub fn try_new(points: Vec<PathPoint>, closed: bool) -> Option<Self> {
         if points.len() < 2 {
@@ -136,23 +185,17 @@ impl VectorPath {
     }
 
     fn bare(points: Vec<PathPoint>, closed: bool) -> Self {
-        Self {
-            points,
+        let subpath = duckx_geom::SubPath::new(
+            points.into_iter().map(duckx_geom::PathAnchor::from).collect(),
             closed,
-            corner_radius: 0.0,
-            fill: None,
-            stroke: Rgba::TRANSPARENT,
-            stroke_width: 0.0,
-            border_dashed: false,
-            border_dash_length: 6.0,
-            border_dash_gap: 6.0,
-        }
+        );
+        Self::from_geometry(duckx_geom::PathData::single(
+            subpath,
+            duckx_geom::FillRule::EvenOdd,
+        ))
     }
 
     /// Four-corner closed rectangle with non-destructive `corner_radius`.
-    ///
-    /// Sharp corners stay as the four base vertices so `corner_radius` can be
-    /// adjusted freely without distorting the box geometry.
     pub fn rectangle(width: f32, height: f32, corner_radius: f32) -> Self {
         let width = finite_extent(width);
         let height = finite_extent(height);
@@ -252,257 +295,167 @@ impl VectorPath {
         )
     }
 
-    /// Drop handles on the chosen anchors so those points become corners.
-    pub fn clear_handles(&mut self, indexes: &[usize]) -> bool {
-        let mut changed = false;
-        for index in indexes {
-            if let Some(point) = self.points.get_mut(*index) {
-                changed |= point.handle_in.is_some() || point.handle_out.is_some();
-                point.handle_in = None;
-                point.handle_out = None;
-            }
-        }
-        changed
+    pub fn is_valid(&self) -> bool {
+        self.geometry.is_valid()
     }
 
-    /// Give chosen anchors a handle toward each neighbor, one third of the way.
-    pub fn curve_handles(&mut self, indexes: &[usize]) -> bool {
-        let len = self.points.len();
-        if len < 2 {
+    pub fn is_compound(&self) -> bool {
+        self.geometry.is_compound()
+    }
+
+    pub fn contour_count(&self) -> usize {
+        self.geometry.subpaths.len()
+    }
+
+    pub fn fill_rule(&self) -> duckx_geom::FillRule {
+        self.geometry.fill_rule
+    }
+
+    pub fn set_fill_rule(&mut self, rule: duckx_geom::FillRule) {
+        self.geometry.fill_rule = rule;
+    }
+
+    /// Returns points of contour `index` as `f32` [`PathPoint`]s.
+    pub fn contour_points(&self, contour: usize) -> Vec<PathPoint> {
+        self.geometry
+            .subpath(contour)
+            .map(|sp| sp.points.iter().copied().map(PathPoint::from).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn contour_closed(&self, contour: usize) -> bool {
+        self.geometry
+            .subpath(contour)
+            .is_some_and(|sp| sp.closed)
+    }
+
+    pub fn set_contour_points(
+        &mut self,
+        contour: usize,
+        points: Vec<PathPoint>,
+        closed: bool,
+    ) -> bool {
+        let Some(sp) = self.geometry.subpath_mut(contour) else {
             return false;
-        }
-        let original: Vec<PathPoint> = self.points.clone();
-        let mut changed = false;
-        for index in indexes.iter().copied() {
-            if index >= len {
-                continue;
-            }
-            let prev = if index > 0 {
-                Some(index - 1)
-            } else {
-                self.closed.then_some(len - 1)
-            };
-            let next = if index + 1 < len {
-                Some(index + 1)
-            } else {
-                self.closed.then_some(0)
-            };
-            let anchor = original[index].anchor;
-            let point = &mut self.points[index];
-            if point.handle_in.is_none()
-                && let Some(prev) = prev
-            {
-                point.handle_in = third(original[prev].anchor, anchor);
-                changed |= point.handle_in.is_some();
-            }
-            if point.handle_out.is_none()
-                && let Some(next) = next
-            {
-                point.handle_out = third(original[next].anchor, anchor);
-                changed |= point.handle_out.is_some();
-            }
-        }
-        changed
+        };
+        sp.points = points.into_iter().map(duckx_geom::PathAnchor::from).collect();
+        sp.closed = closed;
+        true
     }
 
-    /// Replace each chosen corner with the two ends of a circular fillet.
-    ///
-    /// Returns the indexes of the points that stand in for the rounded corners.
-    /// `radius` of zero leaves the path alone.
+    pub fn primary_points(&self) -> Vec<PathPoint> {
+        self.contour_points(0)
+    }
+
+    pub fn primary_closed(&self) -> bool {
+        self.contour_closed(0)
+    }
+
+    pub fn to_bezpath(&self) -> duckx_geom::BezPath {
+        self.geometry.to_bezpath()
+    }
+
+    /// Drop handles on the chosen anchors of `contour`.
+    pub fn clear_handles_in(&mut self, contour: usize, indexes: &[usize]) -> bool {
+        self.geometry
+            .subpath_mut(contour)
+            .is_some_and(|sp| sp.clear_handles(indexes))
+    }
+
+    /// Drop handles on the chosen anchors of the primary contour.
+    pub fn clear_handles(&mut self, indexes: &[usize]) -> bool {
+        self.clear_handles_in(0, indexes)
+    }
+
+    /// Give chosen anchors of `contour` a handle toward each neighbor, one third of the way.
+    pub fn curve_handles_in(&mut self, contour: usize, indexes: &[usize]) -> bool {
+        self.geometry
+            .subpath_mut(contour)
+            .is_some_and(|sp| sp.curve_handles(indexes))
+    }
+
+    /// Give chosen anchors of the primary contour a handle toward each neighbor.
+    pub fn curve_handles(&mut self, indexes: &[usize]) -> bool {
+        self.curve_handles_in(0, indexes)
+    }
+
+    /// Replace each chosen corner of `contour` with the two ends of a circular fillet.
+    pub fn round_corners_in(&mut self, contour: usize, indexes: &[usize], radius: f32) -> Option<Vec<usize>> {
+        self.geometry
+            .subpath_mut(contour)?
+            .round_corners(indexes, f64::from(radius))
+    }
+
+    /// Replace each chosen corner of the primary contour with a circular fillet.
     pub fn round_corners(&mut self, indexes: &[usize], radius: f32) -> Option<Vec<usize>> {
-        if radius <= 0.0001 || self.points.len() < 3 {
-            return None;
-        }
-        let original = self.points.clone();
-        let len = original.len();
-        let chosen: std::collections::BTreeSet<usize> = indexes
-            .iter()
-            .copied()
-            .filter(|index| *index < len)
-            .collect();
-        if chosen.is_empty() {
-            return None;
-        }
-        let mut next_points: Vec<PathPoint> = Vec::with_capacity(len + chosen.len());
-        let mut selected = Vec::new();
-        let mut changed = false;
-        let mut previous_rounded = false;
-        let mut rounded_first = false;
-        let mut rounded_last = false;
-        for index in 0..len {
-            let prev = if index > 0 {
-                Some(index - 1)
-            } else {
-                self.closed.then_some(len - 1)
-            };
-            let next = if index + 1 < len {
-                Some(index + 1)
-            } else {
-                self.closed.then_some(0)
-            };
-            let fillet = if chosen.contains(&index) {
-                prev.zip(next).and_then(|(prev, next)| {
-                    let prev_len = length(delta(original[prev].anchor, original[index].anchor));
-                    let next_len = length(delta(original[index].anchor, original[next].anchor));
-                    let max_prev = if chosen.contains(&prev) {
-                        prev_len * 0.5
-                    } else {
-                        prev_len
-                    };
-                    let max_next = if chosen.contains(&next) {
-                        next_len * 0.5
-                    } else {
-                        next_len
-                    };
-                    fillet(
-                        original[prev].anchor,
-                        original[index].anchor,
-                        original[next].anchor,
-                        radius,
-                        max_prev,
-                        max_next,
-                    )
-                })
-            } else {
-                None
-            };
-            if let Some((before, after)) = fillet {
-                if let Some(previous) = next_points.last_mut() {
-                    previous.handle_out = None;
-                }
-                selected.push(next_points.len());
-                next_points.push(before);
-                selected.push(next_points.len());
-                next_points.push(after);
-                previous_rounded = true;
-                rounded_first |= index == 0;
-                rounded_last |= index + 1 == len;
-                changed = true;
-            } else {
-                let mut point = original[index];
-                if previous_rounded {
-                    point.handle_in = None;
-                    previous_rounded = false;
-                }
-                if chosen.contains(&index) {
-                    selected.push(next_points.len());
-                }
-                next_points.push(point);
-            }
-        }
-        if !changed || next_points.len() < 2 {
-            return None;
-        }
-        if self.closed
-            && rounded_first
-            && let Some(last) = next_points.last_mut()
-        {
-            last.handle_out = None;
-        }
-        if self.closed
-            && rounded_last
-            && let Some(first) = next_points.first_mut()
-        {
-            first.handle_in = None;
-        }
-        self.points = next_points;
-        Some(selected)
+        self.round_corners_in(0, indexes, radius)
     }
 
-    /// Indices of sharp, straight-edge, non-collinear vertices eligible for [`Self::corner_radius`].
+    /// Indices of sharp, straight-edge, non-collinear vertices on `contour` eligible for [`Self::corner_radius`].
+    pub fn sharp_corners_in(&self, contour: usize) -> Vec<usize> {
+        self.geometry
+            .subpath(contour)
+            .map(duckx_geom::SubPath::sharp_corners)
+            .unwrap_or_default()
+    }
+
+    /// Indices of sharp, straight-edge, non-collinear vertices on the primary contour.
     pub fn sharp_corners(&self) -> Vec<usize> {
-        let len = self.points.len();
-        if len < 3 {
-            return Vec::new();
-        }
-        let mut corners = Vec::new();
-        for index in 0..len {
-            let prev = if index > 0 {
-                Some(index - 1)
-            } else {
-                self.closed.then_some(len - 1)
-            };
-            let next = if index + 1 < len {
-                Some(index + 1)
-            } else {
-                self.closed.then_some(0)
-            };
-            let Some((prev, next)) = prev.zip(next) else {
-                continue;
-            };
-            let curr = &self.points[index];
-            if curr.handle_in.is_some() || curr.handle_out.is_some() {
-                continue;
-            }
-            if self.points[prev].handle_out.is_some() || self.points[next].handle_in.is_some() {
-                continue;
-            }
-            let Some(prev_dir) = unit(curr.anchor, self.points[prev].anchor) else {
-                continue;
-            };
-            let Some(next_dir) = unit(curr.anchor, self.points[next].anchor) else {
-                continue;
-            };
-            let dot = (prev_dir.x * next_dir.x + prev_dir.y * next_dir.y).clamp(-1.0, 1.0);
-            if (-0.999..=0.999).contains(&dot) {
-                corners.push(index);
-            }
-        }
-        corners
+        self.sharp_corners_in(0)
     }
 
-    /// True when this path has at least one sharp corner that [`Self::corner_radius`] can round.
+    /// True when any contour has at least one sharp corner that [`Self::corner_radius`] can round.
     pub fn has_roundable_corners(&self) -> bool {
-        !self.sharp_corners().is_empty()
-    }
-
-    /// Local-space points with [`Self::corner_radius`] applied to [`Self::sharp_corners`].
-    ///
-    /// Rounds in `scale`-space so corners stay circular under non-uniform `transform.scale`,
-    /// then maps the resulting points back into local coordinates.
-    pub fn resolved_points(&self, scale: Vec2) -> Cow<'_, [PathPoint]> {
-        if !self.corner_radius.is_finite() || self.corner_radius <= 0.0001 || self.points.len() < 3
-        {
-            return Cow::Borrowed(&self.points);
-        }
-        let corners = self.sharp_corners();
-        if corners.is_empty() {
-            return Cow::Borrowed(&self.points);
-        }
-        let sx = if scale.x.is_finite() && scale.x.abs() > 1e-4 {
-            scale.x.abs()
-        } else {
-            1.0
-        };
-        let sy = if scale.y.is_finite() && scale.y.abs() > 1e-4 {
-            scale.y.abs()
-        } else {
-            1.0
-        };
-        let scaled = self
-            .points
+        self.geometry
+            .subpaths
             .iter()
-            .map(|pt| scale_path_point(*pt, sx, sy))
-            .collect();
-        let mut scratch = Self::from_parts(scaled, self.closed);
-        if scratch
-            .round_corners(&corners, self.corner_radius)
-            .is_some()
-        {
-            let inv_x = 1.0 / sx;
-            let inv_y = 1.0 / sy;
-            for pt in &mut scratch.points {
-                *pt = scale_path_point(*pt, inv_x, inv_y);
-            }
-            Cow::Owned(scratch.points)
-        } else {
-            Cow::Borrowed(&self.points)
-        }
+            .any(|sp| !sp.sharp_corners().is_empty())
     }
 
-    /// Axis-aligned bounds of anchors and handle endpoints.
+    /// Geometry with [`Self::corner_radius`] applied per contour in `scale`-space.
+    pub fn resolved_geometry(&self, scale: Vec2) -> Cow<'_, duckx_geom::PathData> {
+        if !self.corner_radius.is_finite()
+            || self.corner_radius <= 0.0001
+            || !self.has_roundable_corners()
+        {
+            return Cow::Borrowed(&self.geometry);
+        }
+        Cow::Owned(self.geometry.with_rounded_corners(
+            f64::from(self.corner_radius),
+            duckx_geom::Vec2::new(f64::from(scale.x), f64::from(scale.y)),
+        ))
+    }
+
+    /// Local-space points of the primary contour with [`Self::corner_radius`] applied.
+    pub fn resolved_points(&self, scale: Vec2) -> Vec<PathPoint> {
+        self.resolved_geometry(scale)
+            .subpath(0)
+            .map(|sp| sp.points.iter().copied().map(PathPoint::from).collect())
+            .unwrap_or_default()
+    }
+
+    /// Axis-aligned bounds of anchors and handle endpoints across all contours.
     pub fn bounds(&self) -> crate::math::Aabb {
-        crate::math::Aabb::from_points(self.points.iter().flat_map(|point| point.samples()))
+        self.geometry
+            .control_bounds()
+            .map(|r| crate::math::Aabb {
+                min: Vec2::new(r.x0 as f32, r.y0 as f32),
+                max: Vec2::new(r.x1 as f32, r.y1 as f32),
+            })
+            .unwrap_or(crate::math::Aabb {
+                min: Vec2::ZERO,
+                max: Vec2::ZERO,
+            })
+    }
+
+    /// Exact curve bounding box across all contours via `ParamCurveExtrema`.
+    pub fn tight_bounds(&self) -> crate::math::Aabb {
+        self.geometry
+            .tight_bounds()
+            .map(|r| crate::math::Aabb {
+                min: Vec2::new(r.x0 as f32, r.y0 as f32),
+                max: Vec2::new(r.x1 as f32, r.y1 as f32),
+            })
             .unwrap_or(crate::math::Aabb {
                 min: Vec2::ZERO,
                 max: Vec2::ZERO,
@@ -515,173 +468,27 @@ impl VectorPath {
         Vec2::new(bounds.width().max(0.0), bounds.height().max(0.0))
     }
 
-    /// Shifts anchors so the bounds minimum is `(0, 0)`. Handle offsets are unchanged.
-    ///
-    /// Returns the local shift that was subtracted from each anchor.
+    /// Shifts anchors across all contours so bounds minimum is `(0, 0)`. Handle offsets are unchanged.
     pub fn shift_to_origin(&mut self) -> Vec2 {
-        let min = self.bounds().min;
-        if !min.x.is_finite() || !min.y.is_finite() || (min.x == 0.0 && min.y == 0.0) {
-            return Vec2::ZERO;
-        }
-        for point in &mut self.points {
-            point.anchor.x -= min.x;
-            point.anchor.y -= min.y;
-        }
-        min
+        let shift = self.geometry.shift_to_origin();
+        Vec2::new(shift.x as f32, shift.y as f32)
     }
 
-    /// Inserts one anchor that splits segment `index` at `t` and keeps the curve.
+    /// Inserts one anchor that splits segment `index` of `contour` at `t` and keeps the curve.
+    pub fn split_segment_in(&mut self, contour: usize, index: usize, t: f32) -> bool {
+        self.geometry
+            .subpath_mut(contour)
+            .is_some_and(|sp| sp.split_segment(index, f64::from(t)))
+    }
+
+    /// Inserts one anchor that splits segment `index` of the primary contour at `t`.
     pub fn split_segment(&mut self, index: usize, t: f32) -> bool {
-        let count = self.points.len();
-        let segments = if self.closed {
-            count
-        } else {
-            count.saturating_sub(1)
-        };
-        if index >= segments || !(0.0..=1.0).contains(&t) {
-            return false;
-        }
-        let next = (index + 1) % count;
-        let start = self.points[index].anchor;
-        let end = self.points[next].anchor;
-        let control_out = self.points[index]
-            .handle_out
-            .map(|offset| Vec2::new(start.x + offset.x, start.y + offset.y))
-            .unwrap_or(start);
-        let control_in = self.points[next]
-            .handle_in
-            .map(|offset| Vec2::new(end.x + offset.x, end.y + offset.y))
-            .unwrap_or(end);
-        let (left_out, point, right_in) = split_cubic(start, control_out, control_in, end, t);
-        self.points[index].handle_out = handle_offset(start, left_out);
-        self.points[next].handle_in = handle_offset(end, right_in);
-        self.points.insert(index + 1, point);
-        true
+        self.split_segment_in(0, index, t)
     }
-}
-
-fn handle_offset(anchor: Vec2, tip: Vec2) -> Option<Vec2> {
-    let offset = Vec2::new(tip.x - anchor.x, tip.y - anchor.y);
-    if offset.x.hypot(offset.y) < 1e-3 {
-        None
-    } else {
-        Some(offset)
-    }
-}
-
-fn lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
-    Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
-}
-
-/// Splits one cubic at `t`. Returns the left control tip, the new anchor, and the right control tip.
-fn split_cubic(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, t: f32) -> (Vec2, PathPoint, Vec2) {
-    let a = lerp(p0, c1, t);
-    let b = lerp(c1, c2, t);
-    let c = lerp(c2, p1, t);
-    let d = lerp(a, b, t);
-    let e = lerp(b, c, t);
-    let at = lerp(d, e, t);
-    (
-        a,
-        PathPoint {
-            anchor: at,
-            handle_in: handle_offset(at, d),
-            handle_out: handle_offset(at, e),
-        },
-        c,
-    )
 }
 
 fn finite_extent(value: f32) -> f32 {
     if value.is_finite() { value.abs() } else { 0.0 }
-}
-
-fn delta(from: Vec2, to: Vec2) -> Vec2 {
-    Vec2::new(to.x - from.x, to.y - from.y)
-}
-
-fn length(vector: Vec2) -> f32 {
-    vector.x.hypot(vector.y)
-}
-
-fn scale(vector: Vec2, factor: f32) -> Vec2 {
-    Vec2::new(vector.x * factor, vector.y * factor)
-}
-
-fn third(toward: Vec2, anchor: Vec2) -> Option<Vec2> {
-    let offset = delta(anchor, toward);
-    if length(offset) < 1e-4 {
-        None
-    } else {
-        Some(scale(offset, 1.0 / 3.0))
-    }
-}
-
-fn unit(from: Vec2, to: Vec2) -> Option<Vec2> {
-    let step = delta(from, to);
-    let span = length(step);
-    if span < 1e-4 {
-        None
-    } else {
-        Some(scale(step, 1.0 / span))
-    }
-}
-
-fn scale_path_point(point: PathPoint, sx: f32, sy: f32) -> PathPoint {
-    let scale_vec = |v: Vec2| Vec2::new(v.x * sx, v.y * sy);
-    PathPoint {
-        anchor: scale_vec(point.anchor),
-        handle_in: point.handle_in.map(scale_vec),
-        handle_out: point.handle_out.map(scale_vec),
-    }
-}
-
-/// Circular fillet of a corner. Handles point back toward the original corner.
-fn fillet(
-    prev: Vec2,
-    corner: Vec2,
-    next: Vec2,
-    radius: f32,
-    max_prev: f32,
-    max_next: f32,
-) -> Option<(PathPoint, PathPoint)> {
-    let prev_dir = unit(corner, prev)?;
-    let next_dir = unit(corner, next)?;
-    let dot = (prev_dir.x * next_dir.x + prev_dir.y * next_dir.y).clamp(-1.0, 1.0);
-    if !(-0.999..=0.999).contains(&dot) {
-        return None;
-    }
-    let angle = dot.acos();
-    let tan_half = (angle * 0.5).tan();
-    if tan_half.abs() < 1e-4 {
-        return None;
-    }
-    let reach = (radius / tan_half)
-        .min(max_prev)
-        .min(max_next)
-        .min(length(delta(corner, prev)))
-        .min(length(delta(corner, next)));
-    if reach < 1e-3 {
-        return None;
-    }
-    let effective = reach * tan_half;
-    let handle = (4.0 / 3.0) * effective * ((std::f32::consts::PI - angle) * 0.25).tan();
-    let start = Vec2::new(corner.x + prev_dir.x * reach, corner.y + prev_dir.y * reach);
-    let end = Vec2::new(corner.x + next_dir.x * reach, corner.y + next_dir.y * reach);
-    let back_start = unit(start, corner).map(|direction| scale(direction, handle));
-    let back_end = unit(end, corner).map(|direction| scale(direction, handle));
-    Some((
-        PathPoint {
-            anchor: start,
-            handle_in: None,
-            handle_out: back_start,
-        },
-        PathPoint {
-            anchor: end,
-            handle_in: back_end,
-            handle_out: None,
-        },
-    ))
 }
 
 /// Persisted floating Picture-in-Picture window state for an [`Image`] object.
@@ -745,16 +552,18 @@ impl Default for PipState {
 }
 
 /// Image placement data. Decoded pixels live in the asset store under `asset`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub asset: AssetId,
     pub width: f32,
     pub height: f32,
     pub pip_state: Option<PipState>,
+    /// Optional embedded hyperlink attached to this image.
+    pub url: Option<Arc<str>>,
 }
 
 /// Embedded SVG vector graphic. Raw UTF-8 SVG bytes live in [`crate::AssetStore`] under `asset`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Svg {
     pub asset: AssetId,
     pub width: f32,
@@ -764,6 +573,8 @@ pub struct Svg {
     /// When `true`, renders the SVG with its embedded fill/stroke colors.
     /// When `false`, tints all rendered alpha with `color`.
     pub preserve_colors: bool,
+    /// Optional embedded hyperlink attached to this SVG.
+    pub url: Option<Arc<str>>,
 }
 
 /// One freehand ink stroke in local space of its owning [`Draw`] layer.
@@ -1130,6 +941,8 @@ pub struct Text {
     pub align: TextAlign,
     /// Non-overlapping, sorted inline formatting overrides in UTF-8 byte offsets.
     pub spans: Vec<TextSpan>,
+    /// Optional embedded hyperlink attached to this text box.
+    pub url: Option<Arc<str>>,
 }
 
 impl Text {
@@ -1161,6 +974,7 @@ impl Text {
             strikethrough: false,
             align: TextAlign::Left,
             spans: Vec::new(),
+            url: None,
         };
         text.ensure_height_for_content();
         text
@@ -1665,6 +1479,33 @@ fn scale_border_style(
     }
 }
 
+/// Trims an embedded hyperlink string, returning `None` when blank.
+pub fn sanitize_embedded_url(raw: &str) -> Option<Arc<str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Arc::from(trimmed))
+    }
+}
+
+/// Normalizes an embedded URL before opening it in an external browser/handler.
+///
+/// Bare domains like `example.com` default to `https://`, while URLs that already
+/// carry a scheme (`https://`, `http://`, `mailto:`, `tel:`, etc.) pass through.
+pub fn normalize_open_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("://") || lower.starts_with("mailto:") || lower.starts_with("tel:") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
 /// Kind-specific data addressed by [`crate::PayloadId`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Payload {
@@ -1917,6 +1758,41 @@ impl Payload {
             Payload::Image(_) | Payload::Svg(_) => {}
         }
     }
+
+    /// Whether this object payload kind supports an embedded hyperlink URL.
+    pub fn supports_url(&self) -> bool {
+        matches!(
+            self,
+            Payload::Path(_) | Payload::Image(_) | Payload::Svg(_) | Payload::Text(_)
+        )
+    }
+
+    /// Returns the embedded hyperlink URL if present on this payload.
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Payload::Path(path) => path.url.as_deref(),
+            Payload::Image(image) => image.url.as_deref(),
+            Payload::Svg(svg) => svg.url.as_deref(),
+            Payload::Text(text) => text.url.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Replaces the embedded hyperlink URL when supported. Returns `true` iff it changed.
+    pub fn set_url(&mut self, url: Option<Arc<str>>) -> bool {
+        let slot = match self {
+            Payload::Path(path) => &mut path.url,
+            Payload::Image(image) => &mut image.url,
+            Payload::Svg(svg) => &mut svg.url,
+            Payload::Text(text) => &mut text.url,
+            _ => return false,
+        };
+        if *slot == url {
+            return false;
+        }
+        *slot = url;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1957,25 +1833,25 @@ mod tests {
     #[test]
     fn sharp_rectangle_is_four_corners() {
         let path = VectorPath::rectangle(30.0, 20.0, 0.0);
-        assert!(path.closed);
-        assert_eq!(path.points.len(), 4);
+        let pts = path.primary_points();
+        assert!(path.primary_closed());
+        assert_eq!(pts.len(), 4);
         assert!(
-            path.points
-                .iter()
+            pts.iter()
                 .all(|point| point.handle_in.is_none() && point.handle_out.is_none())
         );
         let size = path.size();
         near(size.x, 30.0);
         near(size.y, 20.0);
-        assert_eq!(path.points[0].anchor, Vec2::new(0.0, 0.0));
-        assert_eq!(path.points[2].anchor, Vec2::new(30.0, 20.0));
+        assert_eq!(pts[0].anchor, Vec2::new(0.0, 0.0));
+        assert_eq!(pts[2].anchor, Vec2::new(30.0, 20.0));
     }
 
     #[test]
     fn rounded_rectangle_resolves_quarter_circles_inside_the_box() {
         let path = VectorPath::rectangle(40.0, 20.0, 100.0);
-        assert!(path.closed);
-        assert_eq!(path.points.len(), 4);
+        assert!(path.primary_closed());
+        assert_eq!(path.primary_points().len(), 4);
         near(path.corner_radius, 100.0);
         assert!(path.has_roundable_corners());
         let resolved = path.resolved_points(Vec2::new(1.0, 1.0));
@@ -2019,8 +1895,8 @@ mod tests {
         path.corner_radius = 12.0;
         assert!(!path.has_roundable_corners());
         assert_eq!(
-            path.resolved_points(Vec2::new(1.0, 1.0)).as_ref(),
-            &path.points
+            path.resolved_points(Vec2::new(1.0, 1.0)),
+            path.primary_points()
         );
     }
 
@@ -2069,15 +1945,14 @@ mod tests {
     #[test]
     fn ellipse_uses_four_cubic_midpoints() {
         let path = VectorPath::ellipse(20.0, 10.0);
-        assert!(path.closed);
-        assert_eq!(path.points.len(), 4);
+        let pts = path.primary_points();
+        assert!(path.primary_closed());
+        assert_eq!(pts.len(), 4);
         assert!(
-            path.points
-                .iter()
+            pts.iter()
                 .all(|point| point.handle_in.is_some() && point.handle_out.is_some())
         );
-        let right = path
-            .points
+        let right = pts
             .iter()
             .find(|point| (point.anchor.x - 20.0).abs() < 1e-4)
             .unwrap();
@@ -2090,14 +1965,15 @@ mod tests {
     #[test]
     fn polygon_clamps_sides_and_fills_the_box() {
         let hex = VectorPath::polygon(6, 30.0, 18.0);
-        assert!(hex.closed);
-        assert_eq!(hex.points.len(), 6);
-        assert!(hex.points.iter().all(|point| point.handle_in.is_none()));
+        let pts = hex.primary_points();
+        assert!(hex.primary_closed());
+        assert_eq!(pts.len(), 6);
+        assert!(pts.iter().all(|point| point.handle_in.is_none()));
         let size = hex.size();
         near(size.x, 30.0);
         near(size.y, 18.0);
-        assert_eq!(VectorPath::polygon(1, 10.0, 10.0).points.len(), 3);
-        assert_eq!(VectorPath::polygon(200, 10.0, 10.0).points.len(), 64);
+        assert_eq!(VectorPath::polygon(1, 10.0, 10.0).primary_points().len(), 3);
+        assert_eq!(VectorPath::polygon(200, 10.0, 10.0).primary_points().len(), 64);
     }
 
     #[test]
@@ -2134,11 +2010,12 @@ mod tests {
         )
         .unwrap();
         let shift = path.shift_to_origin();
+        let pts = path.primary_points();
         near(shift.x, 3.0);
         near(shift.y, 2.0);
-        near(path.points[0].anchor.x, 0.0);
-        near(path.points[0].anchor.y, 2.0);
-        assert_eq!(path.points[0].handle_out, Some(Vec2::new(1.0, -2.0)));
+        near(pts[0].anchor.x, 0.0);
+        near(pts[0].anchor.y, 2.0);
+        assert_eq!(pts[0].handle_out, Some(Vec2::new(1.0, -2.0)));
         near(path.bounds().min.x, 0.0);
         near(path.bounds().min.y, 0.0);
     }
@@ -2154,10 +2031,11 @@ mod tests {
         )
         .unwrap();
         assert!(path.split_segment(0, 0.5));
-        assert_eq!(path.points.len(), 3);
-        near(path.points[1].anchor.x, 5.0);
-        near(path.points[1].anchor.y, 0.0);
-        for point in &path.points {
+        let pts = path.primary_points();
+        assert_eq!(pts.len(), 3);
+        near(pts[1].anchor.x, 5.0);
+        near(pts[1].anchor.y, 0.0);
+        for point in &pts {
             near(point.anchor.y, 0.0);
             if let Some(offset) = point.handle_in {
                 near(offset.y, 0.0);
@@ -2184,11 +2062,13 @@ mod tests {
         )
         .unwrap();
         assert!(path.clear_handles(&[1]));
-        assert!(path.points[1].handle_in.is_none());
-        assert!(path.points[1].handle_out.is_none());
+        let pts = path.primary_points();
+        assert!(pts[1].handle_in.is_none());
+        assert!(pts[1].handle_out.is_none());
         assert!(path.curve_handles(&[1]));
-        let incoming = path.points[1].handle_in.unwrap();
-        let outgoing = path.points[1].handle_out.unwrap();
+        let pts = path.primary_points();
+        let incoming = pts[1].handle_in.unwrap();
+        let outgoing = pts[1].handle_out.unwrap();
         near(incoming.x, (0.0 - 10.0) / 3.0);
         near(incoming.y, 0.0);
         near(outgoing.x, 0.0);
@@ -2207,14 +2087,15 @@ mod tests {
         )
         .unwrap();
         let selected = path.round_corners(&[1], 10.0).unwrap();
-        assert_eq!(path.points.len(), 4);
+        let pts = path.primary_points();
+        assert_eq!(pts.len(), 4);
         assert_eq!(selected, vec![1, 2]);
-        near(path.points[1].anchor.x, 0.0);
-        near(path.points[1].anchor.y, 10.0);
-        near(path.points[2].anchor.x, 10.0);
-        near(path.points[2].anchor.y, 0.0);
-        assert!(path.points[1].handle_out.is_some());
-        assert!(path.points[2].handle_in.is_some());
+        near(pts[1].anchor.x, 0.0);
+        near(pts[1].anchor.y, 10.0);
+        near(pts[2].anchor.x, 10.0);
+        near(pts[2].anchor.y, 0.0);
+        assert!(pts[1].handle_out.is_some());
+        assert!(pts[2].handle_in.is_some());
     }
 
     #[test]

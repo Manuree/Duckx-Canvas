@@ -398,6 +398,7 @@ mod tests {
             width: 10.0,
             height: 10.0,
             pip_state: None,
+            url: None,
         })));
         assert!(is_rasterizable(&Payload::Path(VectorPath::rectangle(
             10.0, 10.0, 0.0

@@ -302,7 +302,7 @@ impl RecentStyles {
     /// Applies the recent shape style to a newly created `VectorPath`.
     pub fn apply_to_path(&self, path: &mut VectorPath) {
         let s = &self.shapes;
-        if path.closed {
+        if path.primary_closed() {
             path.fill = Some(s.fill);
             path.stroke = s.stroke;
             path.stroke_width = s.border_width;
@@ -780,7 +780,7 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
             source: Payload::Frame(frame.clone()),
         }),
         Payload::Svg(svg) => Some(StyleClipboard {
-            source: Payload::Svg(*svg),
+            source: Payload::Svg(svg.clone()),
         }),
         Payload::Image(_)
         | Payload::TodoList(_)

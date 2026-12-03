@@ -22,7 +22,13 @@ pub mod legacy;
 pub mod math;
 pub mod ops;
 pub mod session;
+pub mod snap_source;
 pub mod style;
+
+pub use duckx_geom::{
+    AnchorKind, AnchorRef, FillRule, PathAnchor, PathData, StrokeCap, StrokeJoin, SubPath,
+};
+pub use snap_source::{ObjectSnapGeometry, extract_object_snap_geometry};
 
 pub use bento::{
     ALL_BENTO_PATTERNS, BentoItem, BentoPattern, BentoPlacement, DEFAULT_BENTO_GAP,
@@ -51,11 +57,11 @@ pub use data::{
     draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke, expand_frame_members,
     flood_fill, format_now_indicator_label, frame_members, frames_fully_containing,
     group_time_columns, input_accepts, inset_from_seam, inset_from_seam_right, inset_poly,
-    is_frame, line_to_cut_params, next_custom_channel_name, node_socket_defs, pen_stamp, pen_stroke,
-    pick, point_in_poly, poly_aabb, poly_area, poly_centroid, rect_poly,
+    is_frame, line_to_cut_params, next_custom_channel_name, node_socket_defs, normalize_open_url,
+    pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb, poly_area, poly_centroid, rect_poly,
     resolved_custom_channel_name, round_convex_poly, row_lane_count, sanitize_code_filename,
-    sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly, snap_timestamp,
-    snap_to_nearest_boundary, socket_defs, stamp_template, stamp_template_styled,
+    sanitize_embedded_url, sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly,
+    snap_timestamp, snap_to_nearest_boundary, socket_defs, stamp_template, stamp_template_styled,
     timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible,
 };
 pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
@@ -75,9 +81,10 @@ pub use ops::{
     MoveConnection, MoveConnectionSource, NewObject, OneShot, OpReject, OpResult, PasteObjects,
     PlaceNodeOnWire, RemoveCustomChannel, RenameObject, ReorderSelection, ReplaceImageBytes,
     ResizeHandle, RewireSocket, SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock,
-    SetComicGrid, SetCopyFiles, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode, SetParents,
-    SetPath, SetScheduledTasks, SetText, SetTodoList, StackMove, append_frame_snapshot,
-    merge_frame_into_document,
+    SetComicGrid, SetCopyFiles, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode,
+    SetObjectUrl, SetParents, SetPath, SetPathFillRule, SetPathFromBase, SetScheduledTasks,
+    SetText, SetTodoList, StackMove, ConvertSvgToPaths, MakeCompoundPath, ReleaseCompoundPath,
+    append_frame_snapshot, merge_frame_into_document,
 };
 pub use session::Session;
 pub use style::{

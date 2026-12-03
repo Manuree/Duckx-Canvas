@@ -578,6 +578,79 @@ pub fn markdown_blocks(markdown: &str, style: &MarkdownStyle) -> Vec<AnyElement>
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+fn split_unescaped_pipes(s: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            current.push('|');
+            chars.next();
+        } else if ch == '|' {
+            cells.push(current);
+            current = String::new();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current);
+    cells
+}
+
+fn parse_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let mut cells = split_unescaped_pipes(trimmed);
+    if trimmed.starts_with('|') && !cells.is_empty() {
+        cells.remove(0);
+    }
+    if cells.last().is_some_and(|c| c.is_empty()) && trimmed.ends_with('|') {
+        cells.pop();
+    }
+    let trimmed_cells: Vec<String> = cells.into_iter().map(|c| c.trim().to_string()).collect();
+    if trimmed_cells.is_empty() {
+        None
+    } else {
+        Some(trimmed_cells)
+    }
+}
+
+fn parse_table_separator(line: &str, expected_cols: usize) -> Option<Vec<TableAlign>> {
+    let cells = parse_table_row(line)?;
+    if cells.len() != expected_cols || expected_cols == 0 {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(expected_cols);
+    for cell in cells {
+        if cell.is_empty() {
+            return None;
+        }
+        let leading_colon = cell.starts_with(':');
+        let trailing_colon = cell.ends_with(':');
+        let core = cell.strip_prefix(':').unwrap_or(&cell);
+        let core = core.strip_suffix(':').unwrap_or(core);
+        if core.is_empty() || !core.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        let align = match (leading_colon, trailing_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        aligns.push(align);
+    }
+    Some(aligns)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn markdown_preview_blocks(
     markdown: &str,
@@ -602,6 +675,9 @@ fn markdown_preview_blocks(
         blocks.push(
             div()
                 .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
                 .my(px(5.0 * zoom))
                 .p(px(8.0 * zoom))
                 .rounded(px(6.0 * zoom))
@@ -616,8 +692,10 @@ fn markdown_preview_blocks(
         code_lines.clear();
     };
 
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim_end();
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim_end();
         if line.trim_start().starts_with("```") {
             if in_code {
                 push_code(&mut blocks, &mut code_lines);
@@ -625,16 +703,19 @@ fn markdown_preview_blocks(
             } else {
                 in_code = true;
             }
+            i += 1;
             continue;
         }
         if in_code {
             code_lines.push(line.to_string());
+            i += 1;
             continue;
         }
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            blocks.push(div().h(px(7.0 * zoom)).into_any_element());
+            blocks.push(div().h(px(7.0 * zoom)).flex_shrink_0().into_any_element());
+            i += 1;
             continue;
         }
 
@@ -642,11 +723,120 @@ fn markdown_preview_blocks(
             blocks.push(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .h(px(1.0))
                     .my(px(6.0 * zoom))
                     .bg(to_hsla(muted_color).opacity(0.3))
                     .into_any_element(),
             );
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < lines.len()
+            && let Some(header_cells) = parse_table_row(line)
+            && let Some(aligns) = parse_table_separator(lines[i + 1], header_cells.len())
+        {
+            i += 2;
+            let col_count = header_cells.len();
+            let mut body_rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() {
+                let row_line = lines[i].trim_end();
+                let row_trimmed = row_line.trim();
+                if row_trimmed.is_empty()
+                    || row_trimmed.starts_with("```")
+                    || row_trimmed.starts_with('#')
+                    || !row_trimmed.contains('|')
+                {
+                    break;
+                }
+                let Some(mut row_cells) = parse_table_row(row_line) else {
+                    break;
+                };
+                row_cells.resize(col_count, String::new());
+                body_rows.push(row_cells);
+                i += 1;
+            }
+
+            let cell_size = (font_size * 0.94).max(px(6.0));
+            let cell_line_height = (line_height * 0.94).max(px(8.0));
+            let cell_px = px(8.0 * zoom);
+            let cell_py = px(4.0 * zoom);
+            let outer_border = to_hsla(muted_color).opacity(0.28);
+            let inner_border = to_hsla(muted_color).opacity(0.18);
+
+            let build_cell = |text: &str,
+                              weight: FontWeight,
+                              align: TableAlign,
+                              col_ix: usize| {
+                let (plain, runs) = parse_inline_markdown_runs(
+                    text,
+                    font_family,
+                    cell_size,
+                    weight,
+                    text_color,
+                    accent_color,
+                    code_block_bg,
+                );
+                let mut cell = div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(cell_px)
+                    .py(cell_py)
+                    .text_color(to_hsla(text_color))
+                    .text_size(cell_size)
+                    .line_height(cell_line_height)
+                    .font_family(font_family.clone())
+                    .when(col_ix > 0, |el| el.border_l_1().border_color(inner_border));
+                cell = match align {
+                    TableAlign::Left => cell,
+                    TableAlign::Center => cell.text_center(),
+                    TableAlign::Right => cell.text_right(),
+                };
+                cell.child(StyledText::new(plain).with_runs(runs))
+            };
+
+            let header_row = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .bg(to_hsla(code_block_bg))
+                .when(!body_rows.is_empty(), |el| {
+                    el.border_b_1().border_color(outer_border)
+                })
+                .children(header_cells.iter().enumerate().map(|(col_ix, cell)| {
+                    build_cell(cell, FontWeight::SEMIBOLD, aligns[col_ix], col_ix)
+                }));
+
+            let mut table = div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .my(px(5.0 * zoom))
+                .rounded(px(6.0 * zoom))
+                .border_1()
+                .border_color(outer_border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(header_row);
+
+            for (row_ix, row) in body_rows.iter().enumerate() {
+                let row_el = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .when(row_ix > 0, |el| el.border_t_1().border_color(inner_border))
+                    .children(row.iter().enumerate().map(|(col_ix, cell)| {
+                        build_cell(cell, FontWeight::NORMAL, aligns[col_ix], col_ix)
+                    }));
+                table = table.child(row_el);
+            }
+
+            blocks.push(table.into_any_element());
             continue;
         }
 
@@ -661,6 +851,13 @@ fn markdown_preview_blocks(
             };
             let h_size = (font_size * factor).max(px(6.0));
             let h_line = (line_height * factor).max(px(8.0));
+            let top_mt = if blocks.is_empty() {
+                0.0
+            } else if hashes <= 2 {
+                8.0
+            } else {
+                5.0
+            };
             let (plain, runs) = parse_inline_markdown_runs(
                 heading_text,
                 font_family,
@@ -673,7 +870,9 @@ fn markdown_preview_blocks(
             blocks.push(
                 div()
                     .w_full()
-                    .mt(px(if hashes <= 2 { 8.0 } else { 5.0 } * zoom))
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .mt(px(top_mt * zoom))
                     .mb(px(3.0 * zoom))
                     .text_color(to_hsla(text_color))
                     .text_size(h_size)
@@ -682,6 +881,7 @@ fn markdown_preview_blocks(
                     .child(StyledText::new(plain).with_runs(runs))
                     .into_any_element(),
             );
+            i += 1;
             continue;
         }
 
@@ -729,6 +929,8 @@ fn markdown_preview_blocks(
         blocks.push(
             div()
                 .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .mb(px(2.0 * zoom))
                 .text_color(to_hsla(color))
                 .text_size(font_size.max(px(6.0)))
@@ -742,6 +944,7 @@ fn markdown_preview_blocks(
                 .child(StyledText::new(plain).with_runs(runs))
                 .into_any_element(),
         );
+        i += 1;
     }
 
     if in_code {
@@ -1385,5 +1588,36 @@ mod tests {
         assert!(runs.iter().any(|r| r.font.weight == FontWeight::BOLD));
         assert!(runs.iter().any(|r| r.background_color.is_some()));
         assert!(runs.iter().any(|r| r.underline.is_some()));
+    }
+
+    #[test]
+    fn markdown_table_parsers_handle_headers_alignments_and_reject_non_tables() {
+        assert_eq!(
+            parse_table_row("| Platform | File |"),
+            Some(vec!["Platform".to_string(), "File".to_string()])
+        );
+        assert_eq!(
+            parse_table_row("  a | b \\| c | d  "),
+            Some(vec!["a".to_string(), "b | c".to_string(), "d".to_string()])
+        );
+        assert_eq!(parse_table_row("plain paragraph without pipes"), None);
+        assert_eq!(parse_table_row("|"), None);
+
+        assert_eq!(
+            parse_table_separator("| --- | :---: | ---: | :--- |", 4),
+            Some(vec![
+                TableAlign::Left,
+                TableAlign::Center,
+                TableAlign::Right,
+                TableAlign::Left,
+            ])
+        );
+        assert_eq!(
+            parse_table_separator("| --- | --- |", 2),
+            Some(vec![TableAlign::Left, TableAlign::Left])
+        );
+        assert_eq!(parse_table_separator("| --- | --- |", 3), None);
+        assert_eq!(parse_table_separator("| --- | not-a-sep |", 2), None);
+        assert_eq!(parse_table_separator("| : | --- |", 2), None);
     }
 }

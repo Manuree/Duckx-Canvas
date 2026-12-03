@@ -23,7 +23,7 @@ pub struct ApplyPayloads {
 
 fn valid_payload_for(existing: &Payload, next: &Payload) -> bool {
     match (existing, next) {
-        (Payload::Path(_), Payload::Path(path)) => path.points.len() >= 2,
+        (Payload::Path(_), Payload::Path(path)) => path.is_valid(),
         (Payload::Text(_), Payload::Text(_)) => true,
         (Payload::CodeBlock(_), Payload::CodeBlock(_)) => true,
         (Payload::Markdown(_), Payload::Markdown(_)) => true,
