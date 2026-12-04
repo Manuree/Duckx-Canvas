@@ -30,6 +30,7 @@ impl Editor {
             .filter(|id| self.session.document().object(*id).is_some());
         self.picker = None;
         self.stroke_dash_open = None;
+        self.text_paragraph_open = false;
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
         self.bento.popover_open = false;
@@ -718,6 +719,11 @@ impl Editor {
                 }
                 return;
             }
+            "create_outline" => {
+                self.menu = None;
+                self.convert_selected_text_to_paths(cx);
+                return;
+            }
             "translate_text" => {
                 self.menu = None;
                 self.open_text_translate_modal(cx);
@@ -1040,6 +1046,10 @@ impl Editor {
             );
         }
         if all_text {
+            items.push(
+                ContextMenuItem::action("create_outline", "Create Outline")
+                    .with_icon("vector-bezier"),
+            );
             items.push(
                 ContextMenuItem::action("translate_text", "Translate Text…")
                     .with_icon("language"),

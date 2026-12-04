@@ -12,6 +12,7 @@ mod node_ops;
 mod rasterize;
 mod svg;
 mod tessellate;
+mod text_outline;
 
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
 pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel};
@@ -33,3 +34,4 @@ pub use rasterize::{
     MAX_RASTER_EDGE, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
     rasterize_items,
 };
+pub use text_outline::{TextVectorImport, text_to_vector_in_world, text_to_vector_local};

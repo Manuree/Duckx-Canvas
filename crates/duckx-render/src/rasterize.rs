@@ -217,7 +217,7 @@ struct TextRasterState {
 
 static TEXT_RASTER_STATE: OnceLock<Mutex<TextRasterState>> = OnceLock::new();
 
-fn with_text_raster_state<R>(
+pub(crate) fn with_text_raster_state<R>(
     extra_fonts: &[RasterTextFont],
     f: impl FnOnce(&mut FontSystem, &mut SwashCache) -> R,
 ) -> Result<R, String> {

@@ -1676,6 +1676,7 @@ dependencies = [
  "lyon_path",
  "lyon_tessellation",
  "resvg",
+ "swash",
  "tiff",
  "weezl",
 ]

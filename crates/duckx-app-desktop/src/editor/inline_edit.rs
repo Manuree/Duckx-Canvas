@@ -19,6 +19,7 @@ impl Editor {
         self.inline_edit.target = None;
         self.picker = None;
         self.stroke_dash_open = None;
+        self.text_paragraph_open = false;
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
         self.scheduled.view_menu = None;

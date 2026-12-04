@@ -256,9 +256,14 @@ impl OneShot for MakeCompoundPath {
     }
 }
 
-/// Replaces two or more `Payload::Path` objects with a pathfinder result in one undo step.
+/// Replaces path inputs with a pathfinder result in one undo step.
 ///
-/// Ids are ordered by [`Document::stack_order`], back-most first, matching `duckx-pathops`.
+/// Accepts either:
+/// - two or more `Payload::Path` objects (ordered by [`Document::stack_order`],
+///   back-most first), or
+/// - a single compound path, whose contours are expanded into pathfinder inputs
+///   (back-most contour first) so Pathfinder works after Create Outline / Make Compound.
+///
 /// Unite, Intersect, and Exclude copy paint from the front-most input. Subtract copies
 /// paint from the back-most input. Divide copies the front-most paint onto every fragment.
 /// Trim and crop copy paint from the top-most input that covers each result. Crop skips
@@ -274,19 +279,18 @@ impl OneShot for PathfinderApply {
     type Output = Vec<ObjectId>;
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        ordered_valid_paths(document, &self.ids).is_some()
+        pathfinder_inputs(document, &self.ids).is_some()
     }
 
     fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
-        let Some(ordered) = ordered_valid_paths(&session.document, &self.ids) else {
+        let Some((remove_ids, world_geoms, paints)) =
+            pathfinder_inputs(&session.document, &self.ids)
+        else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        let mut remove_set = HashSet::new();
+        let mut remove_set: HashSet<ObjectId> = remove_ids.iter().copied().collect();
         for &id in &self.ids {
             crate::data::collect_group_tree(&session.document, id, &mut remove_set);
-        }
-        for &id in &ordered {
-            remove_set.insert(id);
         }
         let remove_ids: Vec<ObjectId> = session
             .document
@@ -294,26 +298,6 @@ impl OneShot for PathfinderApply {
             .into_iter()
             .filter(|id| remove_set.contains(id))
             .collect();
-        let mut world_geoms = Vec::with_capacity(ordered.len());
-        let mut paints = Vec::with_capacity(ordered.len());
-        for &id in &ordered {
-            let Some(object) = session.document.object(id) else {
-                return OpResult::Rejected(OpReject::PollFailed);
-            };
-            let Some(Payload::Path(path)) = session.document.object_payload(id) else {
-                return OpResult::Rejected(OpReject::PollFailed);
-            };
-            let affine = object.transform().to_affine(path.size());
-            world_geoms.push(
-                path.resolved_geometry(object.transform().scale)
-                    .transformed(affine),
-            );
-            paints.push(InputPaint {
-                name: object.name().to_string(),
-                parent: object.parent(),
-                path: path.clone(),
-            });
-        }
 
         let geoms = match duckx_pathops::pathfinder(self.op, &world_geoms, 0.0) {
             Ok(geoms) => geoms,
@@ -505,6 +489,68 @@ fn ordered_valid_paths(document: &Document, ids: &[ObjectId]) -> Option<Vec<Obje
     (ordered.len() == wanted.len()).then_some(ordered)
 }
 
+/// Pathfinder inputs: either 2+ path objects, or one compound path expanded by contour.
+///
+/// Returns `(remove_ids, world_geoms, paints)` with `world_geoms.len() >= 2`.
+fn pathfinder_inputs(
+    document: &Document,
+    ids: &[ObjectId],
+) -> Option<(Vec<ObjectId>, Vec<PathData>, Vec<InputPaint>)> {
+    if let Some(ordered) = ordered_valid_paths(document, ids) {
+        let mut world_geoms = Vec::with_capacity(ordered.len());
+        let mut paints = Vec::with_capacity(ordered.len());
+        for &id in &ordered {
+            let object = document.object(id)?;
+            let Payload::Path(path) = document.object_payload(id)? else {
+                return None;
+            };
+            if !path.is_valid() {
+                return None;
+            }
+            let affine = object.transform().to_affine(path.size());
+            world_geoms.push(
+                path.resolved_geometry(object.transform().scale)
+                    .transformed(affine),
+            );
+            paints.push(InputPaint {
+                name: object.name().to_string(),
+                parent: object.parent(),
+                path: path.clone(),
+            });
+        }
+        return Some((ordered, world_geoms, paints));
+    }
+
+    // Single compound path → treat each contour as a pathfinder input.
+    let expanded = crate::data::expand_to_path_ids(document, ids)?;
+    if expanded.len() != 1 {
+        return None;
+    }
+    let id = expanded[0];
+    let object = document.object(id)?;
+    let Payload::Path(path) = document.object_payload(id)? else {
+        return None;
+    };
+    if !path.is_valid() || !path.is_compound() {
+        return None;
+    }
+    let affine = object.transform().to_affine(path.size());
+    let world = path
+        .resolved_geometry(object.transform().scale)
+        .transformed(affine);
+    let parts = world.release_compound();
+    if parts.len() < 2 {
+        return None;
+    }
+    let paint = InputPaint {
+        name: object.name().to_string(),
+        parent: object.parent(),
+        path: path.clone(),
+    };
+    let paints = vec![paint; parts.len()];
+    Some((vec![id], parts, paints))
+}
+
 /// Back-most index is 0. Divide uses the front-most path for every fragment.
 /// Trim, merge, and crop pick a source per face instead.
 fn paint_source_index(op: PathfinderOp, len: usize) -> usize {
@@ -520,6 +566,7 @@ fn paint_source_index(op: PathfinderOp, len: usize) -> usize {
     }
 }
 
+#[derive(Clone)]
 struct InputPaint {
     name: String,
     parent: Option<ObjectId>,
@@ -780,6 +827,20 @@ pub struct ConvertSvgToPaths {
     pub items: Vec<(String, VectorPath, Transform2D)>,
 }
 
+/// One Text object and the path items that replace it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextPathReplacement {
+    pub text_id: ObjectId,
+    pub items: Vec<(String, VectorPath, Transform2D)>,
+}
+
+/// Replaces one or more `Payload::Text` objects with converted glyph-outline
+/// `VectorPath` objects in a single undo step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertTextToPaths {
+    pub replacements: Vec<TextPathReplacement>,
+}
+
 impl OneShot for ConvertSvgToPaths {
     type Output = Vec<ObjectId>;
 
@@ -809,6 +870,62 @@ impl OneShot for ConvertSvgToPaths {
             .collect();
         let created =
             replace_objects_with_paths(session, &[self.svg_id], items, CommittedEdit::SvgToPaths);
+        if created.is_empty() {
+            OpResult::Rejected(OpReject::PollFailed)
+        } else {
+            OpResult::Done(created)
+        }
+    }
+}
+
+impl OneShot for ConvertTextToPaths {
+    type Output = Vec<ObjectId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        if self.replacements.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        for replacement in &self.replacements {
+            if !seen.insert(replacement.text_id) {
+                return false;
+            }
+            if !matches!(
+                document.object_payload(replacement.text_id),
+                Some(Payload::Text(_))
+            ) {
+                return false;
+            }
+            if replacement.items.is_empty()
+                || !replacement.items.iter().all(|(_, p, _)| p.is_valid())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        let mut remove_ids = Vec::with_capacity(self.replacements.len());
+        let mut new_items = Vec::new();
+        for replacement in self.replacements {
+            let Some(text_obj) = session.document.object(replacement.text_id) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            let parent = text_obj.parent();
+            remove_ids.push(replacement.text_id);
+            for (name, mut path, mut transform) in replacement.items {
+                let shift = path.shift_to_origin();
+                if shift.x != 0.0 || shift.y != 0.0 {
+                    let mapped = transform.map_vector(shift);
+                    transform.translation.x += mapped.x;
+                    transform.translation.y += mapped.y;
+                }
+                new_items.push((name, path, transform, parent));
+            }
+        }
+        let created =
+            replace_objects_with_paths(session, &remove_ids, new_items, CommittedEdit::TextToPaths);
         if created.is_empty() {
             OpResult::Rejected(OpReject::PollFailed)
         } else {
@@ -1245,6 +1362,86 @@ mod tests {
     }
 
     #[test]
+    fn convert_text_to_paths_replaces_texts_in_one_undo_step() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(text_a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Text(crate::Text::new("A")),
+            transform: Transform2D {
+                translation: Vec2::new(10.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add text a");
+        };
+        let OpResult::Done(text_b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Text(crate::Text::new("B")),
+            transform: Transform2D {
+                translation: Vec2::new(80.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add text b");
+        };
+
+        let OpResult::Done(created) = session.exec(ConvertTextToPaths {
+            replacements: vec![
+                TextPathReplacement {
+                    text_id: text_a,
+                    items: vec![(
+                        "Outline A".into(),
+                        VectorPath::rectangle(20.0, 20.0, 0.0),
+                        Transform2D {
+                            translation: Vec2::new(10.0, 20.0),
+                            ..Transform2D::IDENTITY
+                        },
+                    )],
+                },
+                TextPathReplacement {
+                    text_id: text_b,
+                    items: vec![
+                        (
+                            "Outline B1".into(),
+                            VectorPath::rectangle(12.0, 12.0, 0.0),
+                            Transform2D {
+                                translation: Vec2::new(80.0, 20.0),
+                                ..Transform2D::IDENTITY
+                            },
+                        ),
+                        (
+                            "Outline B2".into(),
+                            VectorPath::rectangle(8.0, 8.0, 0.0),
+                            Transform2D {
+                                translation: Vec2::new(96.0, 24.0),
+                                ..Transform2D::IDENTITY
+                            },
+                        ),
+                    ],
+                },
+            ],
+        }) else {
+            panic!("convert text");
+        };
+
+        assert_eq!(created.len(), 3);
+        assert!(session.document().object(text_a).is_none());
+        assert!(session.document().object(text_b).is_none());
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::TextToPaths)
+        );
+        assert!(session.undo());
+        assert!(session.document().object(text_a).is_some());
+        assert!(session.document().object(text_b).is_some());
+        for id in &created {
+            assert!(session.document().object(*id).is_none());
+        }
+    }
+
+    #[test]
     fn repeated_set_path_from_base_does_not_drift_and_undoes_in_one_step() {
         let mut session = Session::new(Vec2::new(400.0, 400.0));
         let mut teardrop = VectorPath::try_new(
@@ -1563,6 +1760,57 @@ mod tests {
         assert!(session.document().object(only).is_some());
         assert!(session.document().object(other).is_some());
         assert!(session.document().object(svg_id).is_some());
+    }
+
+    #[test]
+    fn pathfinder_unite_accepts_single_compound_path() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let left = add_filled_rect(
+            &mut session,
+            "Left",
+            60.0,
+            60.0,
+            Vec2::ZERO,
+            crate::Rgba::BLACK,
+            0.0,
+        );
+        let right = add_filled_rect(
+            &mut session,
+            "Right",
+            60.0,
+            60.0,
+            Vec2::new(40.0, 0.0),
+            crate::Rgba::BLACK,
+            1.0,
+        );
+        let OpResult::Done(compound_id) = session.exec(MakeCompoundPath {
+            ids: vec![left, right],
+            fill_rule: duckx_geom::FillRule::NonZero,
+        }) else {
+            panic!("make compound");
+        };
+        assert!(session.document().object(left).is_none());
+        assert!(session.document().object(right).is_none());
+        let Payload::Path(compound) = session.document().object_payload(compound_id).unwrap()
+        else {
+            panic!("expected path");
+        };
+        assert!(compound.is_compound());
+
+        let OpResult::Done(created) = session.exec(PathfinderApply {
+            op: PathfinderOp::Unite,
+            ids: vec![compound_id],
+        }) else {
+            panic!("unite compound");
+        };
+        assert_eq!(created.len(), 1);
+        assert!(session.document().object(compound_id).is_none());
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::Pathfinder)
+        );
+        assert!(session.undo());
+        assert!(session.document().object(compound_id).is_some());
     }
 
     #[test]

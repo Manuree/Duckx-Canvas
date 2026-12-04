@@ -10,6 +10,7 @@ description = "Tessellation and image-decode caches for Duckx Canvas. No UI fram
 duckx-core.workspace = true
 duckx-geom.workspace = true
 cosmic-text = "0.17"
+swash = "0.2"
 exr = "1.74"
 flate2 = "1"
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }

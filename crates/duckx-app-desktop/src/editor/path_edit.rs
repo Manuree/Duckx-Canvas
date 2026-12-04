@@ -1349,10 +1349,22 @@ impl Editor {
         cx.notify();
     }
 
-    /// Two or more selected paths. Mixed selections return `None`.
+    /// Pathfinder-eligible selection: 2+ paths, or one compound path (contour inputs).
+    /// Mixed non-path selections return `None`.
     pub(crate) fn pathfinder_ids(&self) -> Option<Vec<ObjectId>> {
         let ids = self.uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))?;
-        (ids.len() >= 2).then_some(ids)
+        if ids.len() >= 2 {
+            return Some(ids);
+        }
+        if ids.len() == 1 {
+            let Payload::Path(path) = self.session.document().object_payload(ids[0])? else {
+                return None;
+            };
+            if path.is_compound() {
+                return Some(ids);
+            }
+        }
+        None
     }
 
     pub(crate) fn apply_pathfinder(&mut self, op: PathfinderOp, cx: &mut Context<Self>) {
@@ -1429,21 +1441,22 @@ impl Editor {
     }
 
     pub(super) fn pathfinder_menu_item(&self) -> Option<ContextMenuItem> {
-        let paths = self.uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))?;
-        let multi = paths.len() >= 2;
+        // Show Pathfinder whenever the selection is path-only; ops enable for multi or compound.
+        self.uniform_selected_ids(|payload| matches!(payload, Payload::Path(_)))?;
+        let enabled = self.pathfinder_ids().is_some();
         let mut children: Vec<ContextMenuItem> = PATHFINDER_COMMANDS
             .iter()
             .map(|cmd| {
                 ContextMenuItem::action(cmd.id, cmd.label)
                     .with_icon(cmd.icon)
-                    .disabled(!multi)
+                    .disabled(!enabled)
             })
             .collect();
         children.push(ContextMenuItem::Separator);
         children.extend(PATHFINDER_EXTRA_COMMANDS.iter().map(|cmd| {
             ContextMenuItem::action(cmd.id, cmd.label)
                 .with_icon(cmd.icon)
-                .disabled(!multi)
+                .disabled(!enabled)
         }));
         children.push(
             ContextMenuItem::action(OUTLINE_STROKE_ID, "Outline Stroke").with_icon("vector-spline"),

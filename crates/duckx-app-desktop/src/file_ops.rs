@@ -195,6 +195,7 @@ impl Editor {
         self.styles.presets_open = false;
         self.picker = None;
         self.stroke_dash_open = None;
+        self.text_paragraph_open = false;
         self.chrome.settings_open = false;
         self.chrome.open_doc_modal_open = false;
         self.chrome.refresh_recent_existence();
@@ -215,6 +216,7 @@ impl Editor {
         self.styles.presets_open = false;
         self.picker = None;
         self.stroke_dash_open = None;
+        self.text_paragraph_open = false;
         self.chrome.settings_open = false;
         self.chrome.new_doc_modal_open = false;
         self.chrome.refresh_recent_existence();

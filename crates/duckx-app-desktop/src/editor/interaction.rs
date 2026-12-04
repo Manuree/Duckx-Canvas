@@ -515,6 +515,11 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.text_paragraph_open {
+            self.text_paragraph_open = false;
+            cx.notify();
+            return;
+        }
         if self.cancel_output_image_place() {
             cx.notify();
             return;

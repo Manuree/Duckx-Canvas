@@ -302,6 +302,7 @@ impl Editor {
         }
         self.picker = None;
         self.stroke_dash_open = None;
+        self.text_paragraph_open = false;
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
         self.cancel_rectangle_from_bounds();

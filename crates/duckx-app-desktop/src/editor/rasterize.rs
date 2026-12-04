@@ -96,7 +96,7 @@ fn collect_font_dir(source: &dyn AssetSource, dir: &str, out: &mut Vec<RasterTex
     }
 }
 
-fn collect_bundled_fonts(cx: &App) -> &'static [RasterTextFont] {
+pub(super) fn collect_bundled_fonts(cx: &App) -> &'static [RasterTextFont] {
     static BUNDLED_FONTS: OnceLock<Vec<RasterTextFont>> = OnceLock::new();
     BUNDLED_FONTS
         .get_or_init(|| {

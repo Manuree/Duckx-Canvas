@@ -32,6 +32,7 @@ mod render;
 mod scheduled_todo;
 mod snap;
 mod text_extract;
+mod text_outline;
 mod text_translate;
 mod update;
 mod wire_move;
@@ -945,6 +946,8 @@ pub struct Editor {
     pub(crate) inline_edit: InlineEditState,
     pub(crate) picker: Option<TextChrome>,
     pub(crate) stroke_dash_open: Option<StrokeDashTarget>,
+    /// Paragraph ObjectBar popover (alignment) for the active text object.
+    pub(crate) text_paragraph_open: bool,
     pub(crate) draw_tool_mode: DrawToolMode,
     pub(crate) styles: StyleState,
     data_clipboard: Option<Vec<TodoTaskSeed>>,
@@ -1013,6 +1016,7 @@ impl Editor {
             inline_edit: InlineEditState::default(),
             picker: None,
             stroke_dash_open: None,
+            text_paragraph_open: false,
             draw_tool_mode: DrawToolMode::Pen,
             styles: StyleState::load(),
             data_clipboard: None,
@@ -1158,6 +1162,7 @@ impl Editor {
     pub(crate) fn close_transient_popovers(&mut self) {
         self.picker = None;
         self.stroke_dash_open = None;
+        self.text_paragraph_open = false;
         self.path_edit.close_popovers();
         self.snap.close_popovers();
         self.styles.close_popovers();

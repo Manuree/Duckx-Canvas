@@ -62,6 +62,8 @@ pub enum CommittedEdit {
     ObjectUrl,
     /// Convert an SVG object into one or more editable vector path objects.
     SvgToPaths,
+    /// Convert one or more Text objects into editable glyph-outline path objects.
+    TextToPaths,
     /// Boolean pathfinder on two or more paths. One undo step replaces the inputs.
     Pathfinder,
     /// Create a multi-object group.

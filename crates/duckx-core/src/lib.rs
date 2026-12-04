@@ -92,8 +92,9 @@ pub use ops::{
     ResizeHandle, RewireSocket, SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock,
     SetComicGrid, SetCopyFiles, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode,
     SetObjectUrl, SetParents, SetPath, SetPathFillRule, SetPathFromBase, SetScheduledTasks,
-    SetText, SetTodoList, StackMove, ConvertSvgToPaths, GroupObjects, MakeCompoundPath,
-    OutlineStroke, PathfinderApply, PathfinderOp, ReleaseCompoundPath, UngroupObjects,
+    SetText, SetTodoList, StackMove, ConvertSvgToPaths, ConvertTextToPaths, GroupObjects,
+    MakeCompoundPath, OutlineStroke, PathfinderApply, PathfinderOp, ReleaseCompoundPath,
+    TextPathReplacement, UngroupObjects,
     append_frame_snapshot, merge_frame_into_document,
 };
 pub use session::Session;

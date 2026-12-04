@@ -749,10 +749,12 @@ impl Editor {
                     if this.stroke_dash_open != Some(dash_target)
                         || this.picker.is_some()
                         || this.styles.presets_open
+                        || this.text_paragraph_open
                     {
                         this.picker = None;
                         this.styles.presets_open = false;
                         this.styles.preset_context_menu = None;
+                        this.text_paragraph_open = false;
                         this.stroke_dash_open = Some(dash_target);
                         cx.notify();
                     }
@@ -769,6 +771,7 @@ impl Editor {
                         this.picker = None;
                         this.styles.presets_open = false;
                         this.styles.preset_context_menu = None;
+                        this.text_paragraph_open = false;
                     }
                     cx.notify();
                 });
@@ -951,6 +954,7 @@ impl Editor {
                         this.path_edit.round_open = false;
                         this.path_edit.pathfinder_more_open = false;
                         this.stroke_dash_open = None;
+                        this.text_paragraph_open = false;
                         this.picker = None;
                         this.styles.presets_open = false;
                         cx.notify();
@@ -1066,6 +1070,7 @@ impl Editor {
                         this.path_edit.point_tools_open = false;
                         this.path_edit.pathfinder_more_open = false;
                         this.stroke_dash_open = None;
+                        this.text_paragraph_open = false;
                         this.picker = None;
                         this.styles.presets_open = false;
                         cx.notify();
@@ -1240,100 +1245,81 @@ impl Editor {
         let ink = selected
             .as_ref()
             .map_or(text.color, |range| text.range_color(range.clone()));
-        let align_icon = match text.align {
-            TextAlign::Left => "align-left",
-            TextAlign::Center => "align-center",
-            TextAlign::Right => "align-right",
-        };
-        let align_tip = match text.align {
-            TextAlign::Left => "Align Center",
-            TextAlign::Center => "Align Right",
-            TextAlign::Right => "Align Left",
-        };
-
         ObjectBar::empty()
             .id("canvas-text-bar")
             .section([self.style_presets_item(StylePresetFamily::Text, cx)])
-            .section([
-                ObjectBarItem::icon_button("text-bold", "bold")
-                    .selected(bold)
-                    .tooltip("Bold")
-                    .on_click({
-                        let view = view.clone();
-                        move |_, cx| {
-                            view.update(cx, |this, cx| {
-                                let range = this.active_text_selection(active_id, cx);
-                                this.edit_active_text(cx, |text| {
-                                    if let Some(range) = range.clone() {
-                                        let next = if text.range_is_bold(range.clone()) {
-                                            500.0
+            .section_with(|g| {
+                g.item(
+                    ObjectBarItem::icon_button("text-bold", "bold")
+                        .selected(bold)
+                        .tooltip("Bold")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    let range = this.active_text_selection(active_id, cx);
+                                    this.edit_active_text(cx, |text| {
+                                        if let Some(range) = range.clone() {
+                                            let next = if text.range_is_bold(range.clone()) {
+                                                500.0
+                                            } else {
+                                                700.0
+                                            };
+                                            text.set_range_weight(range, next);
                                         } else {
-                                            700.0
-                                        };
-                                        text.set_range_weight(range, next);
-                                    } else {
-                                        let next = if text.weight >= 650.0 { 500.0 } else { 700.0 };
-                                        text.set_all_weight(next);
-                                    }
+                                            let next =
+                                                if text.weight >= 650.0 { 500.0 } else { 700.0 };
+                                            text.set_all_weight(next);
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    }),
-                ObjectBarItem::icon_button("text-italic", "italic")
-                    .selected(italic)
-                    .tooltip("Italic")
-                    .on_click({
-                        let view = view.clone();
-                        move |_, cx| {
-                            view.update(cx, |this, cx| {
-                                let range = this.active_text_selection(active_id, cx);
-                                this.edit_active_text(cx, |text| {
-                                    if let Some(range) = range.clone() {
-                                        let next = !text.range_is_italic(range.clone());
-                                        text.set_range_italic(range, next);
-                                    } else {
-                                        text.set_all_italic(!text.italic);
-                                    }
+                            }
+                        }),
+                )
+                .item(
+                    ObjectBarItem::icon_button("text-italic", "italic")
+                        .selected(italic)
+                        .tooltip("Italic")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    let range = this.active_text_selection(active_id, cx);
+                                    this.edit_active_text(cx, |text| {
+                                        if let Some(range) = range.clone() {
+                                            let next = !text.range_is_italic(range.clone());
+                                            text.set_range_italic(range, next);
+                                        } else {
+                                            text.set_all_italic(!text.italic);
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    }),
-                ObjectBarItem::icon_button("text-strike", "strikethrough")
-                    .selected(strikethrough)
-                    .tooltip("Strikethrough")
-                    .on_click({
-                        let view = view.clone();
-                        move |_, cx| {
-                            view.update(cx, |this, cx| {
-                                let range = this.active_text_selection(active_id, cx);
-                                this.edit_active_text(cx, |text| {
-                                    if let Some(range) = range.clone() {
-                                        let next = !text.range_is_strikethrough(range.clone());
-                                        text.set_range_strikethrough(range, next);
-                                    } else {
-                                        text.set_all_strikethrough(!text.strikethrough);
-                                    }
+                            }
+                        }),
+                )
+                .item(
+                    ObjectBarItem::icon_button("text-strike", "strikethrough")
+                        .selected(strikethrough)
+                        .tooltip("Strikethrough")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    let range = this.active_text_selection(active_id, cx);
+                                    this.edit_active_text(cx, |text| {
+                                        if let Some(range) = range.clone() {
+                                            let next = !text.range_is_strikethrough(range.clone());
+                                            text.set_range_strikethrough(range, next);
+                                        } else {
+                                            text.set_all_strikethrough(!text.strikethrough);
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    }),
-                ObjectBarItem::icon_button("text-align", align_icon)
-                    .tooltip(align_tip)
-                    .on_click({
-                        let view = view.clone();
-                        move |_, cx| {
-                            view.update(cx, |this, cx| {
-                                this.edit_active_text(cx, |text| {
-                                    text.align = match text.align {
-                                        TextAlign::Left => TextAlign::Center,
-                                        TextAlign::Center => TextAlign::Right,
-                                        TextAlign::Right => TextAlign::Left,
-                                    };
-                                });
-                            });
-                        }
-                    }),
-            ])
+                            }
+                        }),
+                )
+                .item(self.text_paragraph_item(text.align, text.line_height, cx))
+            })
             .section([
                 ObjectBarItem::number("text-size", text.font_size, 6.0..=512.0)
                     .integer()
@@ -1392,6 +1378,7 @@ impl Editor {
                         });
                     }),
             ])
+            .section([self.text_create_outline_item(cx)])
             .section_with(|g| {
                 g.item(self.text_translate_item(active_id, cx)).when(
                     self.session.selection().len() == 1,
@@ -1400,6 +1387,145 @@ impl Editor {
             })
             .theme(theme.clone())
             .density(density)
+    }
+
+    /// Paragraph tool: GPUI currently supports align (L/C/R) and line height.
+    /// Letter spacing is not available on the pinned GPUI yet.
+    fn text_paragraph_item(
+        &self,
+        align: TextAlign,
+        line_height: f32,
+        cx: &mut Context<Self>,
+    ) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.text_paragraph_open;
+
+        let mut trigger = ObjectBarItem::icon_button("text-paragraph-btn", "pilcrow")
+            .selected(open)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let opening = !this.text_paragraph_open;
+                        this.text_paragraph_open = opening;
+                        if opening {
+                            this.picker = None;
+                            this.stroke_dash_open = None;
+                            this.styles.presets_open = false;
+                            this.styles.preset_context_menu = None;
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        if !open {
+            trigger = trigger
+                .tooltip("Paragraph")
+                .tooltip_description(match align {
+                    TextAlign::Left => "Align left",
+                    TextAlign::Center => "Align center",
+                    TextAlign::Right => "Align right",
+                });
+        }
+
+        ObjectBarItem::popover_for("text-paragraph", trigger)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.text_paragraph_open {
+                            this.text_paragraph_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content({
+                let view = view.clone();
+                move |theme, density| {
+                    let align_btn =
+                        |id: &'static str, icon: &'static str, tip: &'static str, next: TextAlign| {
+                            let selected = align == next;
+                            let view = view.clone();
+                            Button::icon_square(icon)
+                                .id(id)
+                                .small()
+                                .selected(selected)
+                                .tooltip(tip)
+                                .on_click(move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.edit_active_text(cx, |text| {
+                                            text.align = next;
+                                        });
+                                        this.text_paragraph_open = false;
+                                        cx.notify();
+                                    });
+                                })
+                                .theme(theme.clone())
+                                .density(density)
+                        };
+                    Row::new()
+                        .gap_small()
+                        .align_center(true)
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(align_btn(
+                            "text-align-left",
+                            "align-left",
+                            "Align left",
+                            TextAlign::Left,
+                        ))
+                        .child(align_btn(
+                            "text-align-center",
+                            "align-center",
+                            "Align center",
+                            TextAlign::Center,
+                        ))
+                        .child(align_btn(
+                            "text-align-right",
+                            "align-right",
+                            "Align right",
+                            TextAlign::Right,
+                        ))
+                        .child(
+                            Divider::vertical()
+                                .length(px(density.sizes().chip))
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            Icon::new("line-height")
+                                .size(px(density.sizes().icon_small))
+                                .color(theme.text.secondary)
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            NumberInput::new("text-line-height", line_height, 1.0..=2048.0)
+                                .integer()
+                                .compact()
+                                .show_steppers(false)
+                                .show_label(false)
+                                .tooltip("Line height")
+                                .width(NumberInput::compact_digits_width(3, theme, density))
+                                .on_change({
+                                    let view = view.clone();
+                                    move |value, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.edit_active_text(cx, |text| {
+                                                text.line_height = value.max(1.0);
+                                                text.ensure_height_for_content();
+                                            });
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .into_any_element()
+                }
+            })
     }
 
     fn frame_bar(
@@ -1871,6 +1997,7 @@ impl Editor {
                     view.update(cx, |this, cx| {
                         this.picker = None;
                         this.stroke_dash_open = None;
+                        this.text_paragraph_open = false;
                         this.styles.presets_open = false;
                         this.styles.preset_context_menu = None;
                         this.comic.layout_popover_open = !this.comic.layout_popover_open;
@@ -2834,6 +2961,7 @@ impl Editor {
                             None
                         } else {
                             this.stroke_dash_open = None;
+                            this.text_paragraph_open = false;
                             this.styles.presets_open = false;
                             this.styles.preset_context_menu = None;
                             this.comic.layout_popover_open = false;
@@ -2972,6 +3100,7 @@ impl Editor {
                         if this.styles.presets_open {
                             this.picker = None;
                             this.stroke_dash_open = None;
+                            this.text_paragraph_open = false;
                         }
                         this.styles.preset_context_menu = None;
                         cx.notify();
