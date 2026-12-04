@@ -353,24 +353,27 @@ pub(super) fn apply_point(
     transform: Transform2D,
     keys: GestureKeys,
 ) {
-    let Some(sp) = drag.path.geometry.subpath_mut(drag.contour) else {
-        return;
-    };
-    if drag.index >= sp.points.len() {
-        return;
-    }
     let local = transform.unmap_point(world, drag.pivot);
     match drag.grab {
         Grab::Anchor => {
             let delta = anchor_delta(drag.start_local, local, keys.shift);
-            for (index, original) in &drag.originals {
-                if let Some(point) = sp.points.get_mut(*index) {
+            for (point_ref, original) in &drag.originals {
+                let Some(sp) = drag.path.geometry.subpath_mut(point_ref.contour) else {
+                    continue;
+                };
+                if let Some(point) = sp.points.get_mut(point_ref.index) {
                     point.anchor.x = f64::from(original.x + delta.x);
                     point.anchor.y = f64::from(original.y + delta.y);
                 }
             }
         }
         Grab::HandleIn | Grab::HandleOut => {
+            let Some(sp) = drag.path.geometry.subpath_mut(drag.contour) else {
+                return;
+            };
+            if drag.index >= sp.points.len() {
+                return;
+            }
             let mut pt = PathPoint::from(sp.points[drag.index]);
             let tip = if keys.shift {
                 snap_axis(pt.anchor, local)
@@ -566,19 +569,51 @@ pub(super) fn hit_outline_handle(
     best.map(|(index, inbound, _)| (index, inbound))
 }
 
-pub(super) fn edit_point_selection(selected: &mut Vec<usize>, index: usize, extend: bool) {
+pub(super) fn edit_point_selection(
+    selected: &mut Vec<PathPointRef>,
+    point: PathPointRef,
+    extend: bool,
+) {
     if extend {
-        if let Some(pos) = selected.iter().position(|item| *item == index) {
+        if let Some(pos) = selected.iter().position(|item| *item == point) {
             selected.remove(pos);
         } else {
-            selected.push(index);
+            selected.push(point);
         }
         return;
     }
-    if !selected.contains(&index) {
+    if !selected.contains(&point) {
         selected.clear();
-        selected.push(index);
+        selected.push(point);
     }
+}
+
+/// Every outline anchor inside the rubber-band rect, across all contours.
+pub(super) fn point_marquee_hits(
+    outline: &CanvasOutline,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+) -> Vec<PathPointRef> {
+    let mut hits = Vec::new();
+    for (contour, contour_outline) in outline.contours.iter().enumerate() {
+        for (index, point) in contour_outline.points.iter().enumerate() {
+            let at = px_vec(point.anchor);
+            if at.x >= left && at.x <= right && at.y >= top && at.y <= bottom {
+                hits.push(PathPointRef { contour, index });
+            }
+        }
+    }
+    hits
+}
+
+pub(super) fn indexes_on_contour(points: &[PathPointRef], contour: usize) -> Vec<usize> {
+    points
+        .iter()
+        .filter(|point| point.contour == contour)
+        .map(|point| point.index)
+        .collect()
 }
 
 pub(super) fn anchor_delta(start: Vec2, current: Vec2, shift: bool) -> Vec2 {

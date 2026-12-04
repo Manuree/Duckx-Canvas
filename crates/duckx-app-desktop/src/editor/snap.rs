@@ -537,14 +537,22 @@ fn scale_axis_mask(handle: ResizeHandle, shift: bool) -> (bool, bool, bool) {
 }
 
 fn sibling_anchors(drag: &PointDrag, transform: Transform2D) -> Vec<Vec2> {
-    let moving: HashSet<usize> = drag.originals.iter().map(|(index, _)| *index).collect();
-    drag.path
-        .contour_points(drag.contour)
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| !moving.contains(index))
-        .map(|(_, point)| transform.map_point(point.anchor, drag.pivot))
-        .collect()
+    let moving: HashSet<PathPointRef> = drag
+        .originals
+        .iter()
+        .map(|(point_ref, _)| *point_ref)
+        .collect();
+    let mut siblings = Vec::new();
+    for contour in 0..drag.path.contour_count() {
+        for (index, point) in drag.path.contour_points(contour).into_iter().enumerate() {
+            let point_ref = PathPointRef { contour, index };
+            if moving.contains(&point_ref) {
+                continue;
+            }
+            siblings.push(transform.map_point(point.anchor, drag.pivot));
+        }
+    }
+    siblings
 }
 
 fn project_onto(delta: Vec2, axis: Vec2) -> Vec2 {

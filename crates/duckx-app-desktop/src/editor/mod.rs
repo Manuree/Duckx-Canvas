@@ -141,6 +141,8 @@ pub(crate) enum Drag {
     PointMarquee {
         anchor: Vec2,
         current: Vec2,
+        mode: PointMarqueeMode,
+        previous: Vec<PathPointRef>,
     },
     /// Drag away from a corner to set its fillet radius. The popup opens on release.
     Round {
@@ -558,8 +560,8 @@ pub(crate) struct PointDrag {
     path: VectorPath,
     start_screen: Vec2,
     start_local: Vec2,
-    /// Anchors captured when a selection starts to move.
-    originals: Vec<(usize, Vec2)>,
+    /// Anchors captured when a selection starts to move (any contour).
+    originals: Vec<(PathPointRef, Vec2)>,
 }
 
 /// The canvas or object context menu. `at` is stage-local.
@@ -780,9 +782,28 @@ impl TaskUiState {
     }
 }
 
+/// Selected path edit anchor, addressed by contour then point index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PathPointRef {
+    pub(crate) contour: usize,
+    pub(crate) index: usize,
+}
+
+/// How a point rubber-band combines with the selection that existed at drag start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointMarqueeMode {
+    /// Replace the selection with hits inside the rect.
+    Replace,
+    /// Shift: union hits with the previous selection.
+    Add,
+    /// Ctrl: remove hits from the previous selection.
+    Subtract,
+}
+
 pub(crate) struct PathEditState {
     pub(crate) pen: Option<PenDraft>,
-    points: Vec<usize>,
+    /// Selected anchors across every contour of the edited compound path.
+    points: Vec<PathPointRef>,
     pub(crate) active_contour: usize,
     pub(crate) tool: PathEditTool,
     pub(crate) round_radius: f32,
@@ -1666,14 +1687,15 @@ mod tests {
 
     #[test]
     fn shift_or_control_toggles_a_point_in_the_edit_selection() {
-        let mut selected = vec![1usize];
-        edit_point_selection(&mut selected, 1, true);
+        let p = |contour, index| PathPointRef { contour, index };
+        let mut selected = vec![p(0, 1)];
+        edit_point_selection(&mut selected, p(0, 1), true);
         assert!(selected.is_empty());
-        edit_point_selection(&mut selected, 0, false);
-        edit_point_selection(&mut selected, 2, true);
-        assert_eq!(selected, vec![0, 2]);
-        edit_point_selection(&mut selected, 2, false);
-        assert_eq!(selected, vec![0, 2]);
+        edit_point_selection(&mut selected, p(0, 0), false);
+        edit_point_selection(&mut selected, p(1, 2), true);
+        assert_eq!(selected, vec![p(0, 0), p(1, 2)]);
+        edit_point_selection(&mut selected, p(1, 2), false);
+        assert_eq!(selected, vec![p(0, 0), p(1, 2)]);
     }
 
     #[test]

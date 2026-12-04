@@ -470,7 +470,12 @@ impl Editor {
         let next = contour.min(count - 1);
         let point_count = path.contour_points(next).len();
         self.path_edit.active_contour = next;
-        self.path_edit.points = (0..point_count).collect();
+        self.path_edit.points = (0..point_count)
+            .map(|index| PathPointRef {
+                contour: next,
+                index,
+            })
+            .collect();
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
         self.path_edit.round_open = false;
@@ -569,22 +574,25 @@ impl Editor {
         let (contour, hit_handle, hit_anchor) = hit_edit_target(&outline, prefer, screen);
         if contour != self.path_edit.active_contour {
             self.path_edit.active_contour = contour;
-            self.path_edit.points.clear();
             self.path_edit.round = None;
             self.path_edit.round_open = false;
         }
         // Anchors win over overlapping Bezier handles so short arms stay movable.
         if let Some(index) = hit_anchor {
+            let point_ref = PathPointRef { contour, index };
             let extend = pointer.shift || window.modifiers().control;
-            edit_point_selection(&mut self.path_edit.points, index, extend);
+            edit_point_selection(&mut self.path_edit.points, point_ref, extend);
             let pivot = path.size();
             let start_local = transform.unmap_point(world, pivot);
-            let pts = path.contour_points(contour);
             let originals = self
                 .path_edit
                 .points
                 .iter()
-                .filter_map(|index| pts.get(*index).map(|point| (*index, point.anchor)))
+                .filter_map(|selected| {
+                    path.contour_points(selected.contour)
+                        .get(selected.index)
+                        .map(|point| (*selected, point.anchor))
+                })
                 .collect::<Vec<_>>();
             if originals.is_empty() {
                 cx.notify();
@@ -628,15 +636,31 @@ impl Editor {
             );
             return;
         }
+        let ctrl = window.modifiers().control || window.modifiers().platform;
+        let mode = if ctrl {
+            PointMarqueeMode::Subtract
+        } else if pointer.shift {
+            PointMarqueeMode::Add
+        } else {
+            PointMarqueeMode::Replace
+        };
         self.drag = Some(Drag::PointMarquee {
             anchor: screen,
             current: screen,
+            mode,
+            previous: self.path_edit.points.clone(),
         });
         self.ensure_drag_poll(window, cx);
         cx.notify();
     }
 
-    pub(super) fn apply_point_marquee(&mut self, anchor: Vec2, current: Vec2) {
+    pub(super) fn apply_point_marquee(
+        &mut self,
+        anchor: Vec2,
+        current: Vec2,
+        mode: PointMarqueeMode,
+        previous: Vec<PathPointRef>,
+    ) {
         let Some((_, path, transform)) = self.selected_path() else {
             return;
         };
@@ -646,40 +670,31 @@ impl Editor {
         let right = anchor.x.max(current.x);
         let top = anchor.y.min(current.y);
         let bottom = anchor.y.max(current.y);
-        let prefer = self.active_contour_for(&path);
-        let mut best: Option<(usize, Vec<usize>)> = None;
-        for (contour_idx, contour_outline) in outline.contours.iter().enumerate() {
-            let mut indexes = Vec::new();
-            for (index, point) in contour_outline.points.iter().enumerate() {
-                let at = px_vec(point.anchor);
-                if at.x >= left && at.x <= right && at.y >= top && at.y <= bottom {
-                    indexes.push(index);
+        let hits = point_marquee_hits(&outline, left, right, top, bottom);
+        let next = match mode {
+            PointMarqueeMode::Replace => hits,
+            PointMarqueeMode::Add => {
+                let mut next = previous;
+                for hit in hits {
+                    if !next.contains(&hit) {
+                        next.push(hit);
+                    }
                 }
+                next
             }
-            if indexes.is_empty() {
-                continue;
-            }
-            let take = match &best {
-                None => true,
-                Some((best_idx, best_pts)) => {
-                    indexes.len() > best_pts.len()
-                        || (indexes.len() == best_pts.len()
-                            && (*best_idx != prefer && contour_idx == prefer))
-                }
-            };
-            if take {
-                best = Some((contour_idx, indexes));
-            }
-        }
-        self.path_edit.points.clear();
-        if let Some((contour, indexes)) = best {
-            if contour != self.path_edit.active_contour {
-                self.path_edit.active_contour = contour;
+            PointMarqueeMode::Subtract => previous
+                .into_iter()
+                .filter(|point| !hits.contains(point))
+                .collect(),
+        };
+        if let Some(point) = next.last() {
+            if point.contour != self.path_edit.active_contour {
+                self.path_edit.active_contour = point.contour;
                 self.path_edit.round = None;
                 self.path_edit.round_open = false;
             }
-            self.path_edit.points = indexes;
         }
+        self.path_edit.points = next;
     }
 
     pub(super) fn pen_edit_click(
@@ -771,30 +786,16 @@ impl Editor {
         else {
             return;
         };
-        if contour != self.path_edit.active_contour {
-            self.path_edit.active_contour = contour;
-            self.path_edit.points.clear();
-        }
-        let indexes = if self.path_edit.points.contains(&index) && self.path_edit.points.len() > 1 {
+        self.path_edit.active_contour = contour;
+        let hit = PathPointRef { contour, index };
+        let selected = if self.path_edit.points.contains(&hit) && self.path_edit.points.len() > 1 {
             self.path_edit.points.clone()
         } else {
-            vec![index]
+            vec![hit]
         };
-        let closed = path.contour_closed(contour);
-        let mut pts = path.contour_points(contour);
-        let minimum = if closed { 3 } else { 2 };
-        if pts.len().saturating_sub(indexes.len()) < minimum {
+        if !delete_selected_path_points(&mut path, &selected) {
             return;
         }
-        let mut indexes = indexes;
-        indexes.sort_unstable();
-        indexes.dedup();
-        for index in indexes.into_iter().rev() {
-            if index < pts.len() {
-                pts.remove(index);
-            }
-        }
-        path.set_contour_points(contour, pts, closed);
         self.path_edit.points.clear();
         let _ = self.session.exec(SetPath {
             id,
@@ -829,22 +830,10 @@ impl Editor {
         let Some(Payload::Path(mut path)) = self.session.document().object_payload(id) else {
             return false;
         };
-        let contour = self.active_contour_for(&path);
-        let closed = path.contour_closed(contour);
-        let mut pts = path.contour_points(contour);
-        let minimum = if closed { 3 } else { 2 };
-        let mut indexes = self.path_edit.points.clone();
-        indexes.sort_unstable();
-        indexes.dedup();
-        if pts.len().saturating_sub(indexes.len()) < minimum {
+        let selected = self.path_edit.points.clone();
+        if !delete_selected_path_points(&mut path, &selected) {
             return true;
         }
-        for index in indexes.into_iter().rev() {
-            if index < pts.len() {
-                pts.remove(index);
-            }
-        }
-        path.set_contour_points(contour, pts, closed);
         self.path_edit.points.clear();
         let _ = self.session.exec(SetPath {
             id,
@@ -884,8 +873,39 @@ pub(super) struct PointDragSpec {
     pub(super) grab: Grab,
     pub(super) start_screen: Vec2,
     pub(super) start_local: Vec2,
-    pub(super) originals: Vec<(usize, Vec2)>,
+    pub(super) originals: Vec<(PathPointRef, Vec2)>,
     pub(super) path: VectorPath,
+}
+
+/// Deletes selected anchors across every contour that still has enough points left.
+fn delete_selected_path_points(path: &mut VectorPath, selected: &[PathPointRef]) -> bool {
+    let mut by_contour: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for point in selected {
+        by_contour
+            .entry(point.contour)
+            .or_default()
+            .push(point.index);
+    }
+    let mut changed = false;
+    for (contour, mut indexes) in by_contour {
+        indexes.sort_unstable();
+        indexes.dedup();
+        let closed = path.contour_closed(contour);
+        let mut pts = path.contour_points(contour);
+        let minimum = if closed { 3 } else { 2 };
+        if pts.len().saturating_sub(indexes.len()) < minimum {
+            continue;
+        }
+        for index in indexes.into_iter().rev() {
+            if index < pts.len() {
+                pts.remove(index);
+            }
+        }
+        path.set_contour_points(contour, pts, closed);
+        changed = true;
+    }
+    changed
 }
 
 impl Editor {
@@ -928,7 +948,10 @@ impl Editor {
         for (contour_idx, contour) in outline.contours.into_iter().enumerate() {
             let is_active = contour_idx == active_contour;
             for (index, point) in contour.points.iter().enumerate() {
-                let selected_anchor = is_active && selected.contains(&index);
+                let selected_anchor = selected.contains(&PathPointRef {
+                    contour: contour_idx,
+                    index,
+                });
                 anchor_positions.push((point.anchor, selected_anchor, is_active));
                 for tip in [point.handle_in, point.handle_out].into_iter().flatten() {
                     stems.push((point.anchor, tip, is_active));
@@ -1171,12 +1194,22 @@ impl Editor {
         let Some((id, mut path, _)) = self.selected_path() else {
             return;
         };
-        let contour = self.active_contour_for(&path);
-        let changed = if curve {
-            path.curve_handles_in(contour, &self.path_edit.points)
-        } else {
-            path.clear_handles_in(contour, &self.path_edit.points)
-        };
+        let mut by_contour: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for point in &self.path_edit.points {
+            by_contour
+                .entry(point.contour)
+                .or_default()
+                .push(point.index);
+        }
+        let mut changed = false;
+        for (contour, indexes) in by_contour {
+            changed |= if curve {
+                path.curve_handles_in(contour, &indexes)
+            } else {
+                path.clear_handles_in(contour, &indexes)
+            };
+        }
         if changed {
             let _ = self.session.exec(SetPath {
                 id,
@@ -1208,14 +1241,15 @@ impl Editor {
             cx.notify();
             return;
         };
-        if contour != self.path_edit.active_contour {
-            self.path_edit.active_contour = contour;
-            self.path_edit.points.clear();
-        }
-        let indexes = if self.path_edit.points.contains(&index) && self.path_edit.points.len() > 1 {
-            self.path_edit.points.clone()
-        } else {
-            vec![index]
+        self.path_edit.active_contour = contour;
+        let hit = PathPointRef { contour, index };
+        let indexes = {
+            let on_contour = indexes_on_contour(&self.path_edit.points, contour);
+            if self.path_edit.points.contains(&hit) && on_contour.len() > 1 {
+                on_contour
+            } else {
+                vec![index]
+            }
         };
         self.path_edit.round = Some(RoundBase {
             id,
@@ -1226,7 +1260,10 @@ impl Editor {
         });
         self.path_edit.round_radius = 0.0;
         self.path_edit.round_open = false;
-        self.path_edit.points = indexes.clone();
+        self.path_edit.points = indexes
+            .iter()
+            .map(|&index| PathPointRef { contour, index })
+            .collect();
         self.drag = Some(Drag::Round {
             id,
             indexes,
@@ -1289,12 +1326,19 @@ impl Editor {
             };
         let base_size = base.size();
         let mut path = base.clone();
-        self.path_edit.points = path
+        let rounded = path
             .round_corners_in(target_contour, &indexes, self.path_edit.round_radius)
             .unwrap_or_else(|| {
                 path = base;
                 indexes.clone()
             });
+        self.path_edit.points = rounded
+            .into_iter()
+            .map(|index| PathPointRef {
+                contour: target_contour,
+                index,
+            })
+            .collect();
         let _ = self.session.exec(SetPathFromBase {
             id,
             path,

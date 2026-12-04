@@ -366,7 +366,7 @@ impl Editor {
     pub(super) fn marquee_bounds(&self) -> Option<Bounds<Pixels>> {
         let (anchor, current) = match self.drag.as_ref()? {
             Drag::Marquee(marquee) => (marquee.anchor, marquee.current),
-            Drag::PointMarquee { anchor, current } => (*anchor, *current),
+            Drag::PointMarquee { anchor, current, .. } => (*anchor, *current),
             _ => return None,
         };
         Some(screen_bounds(anchor, current))
@@ -1151,8 +1151,13 @@ impl Editor {
                 }
                 self.end_snap();
             }
-            Some(Drag::PointMarquee { anchor, current }) => {
-                self.apply_point_marquee(anchor, current);
+            Some(Drag::PointMarquee {
+                anchor,
+                current,
+                mode,
+                previous,
+            }) => {
+                self.apply_point_marquee(anchor, current, mode, previous);
             }
             Some(Drag::Round { .. }) => {
                 let keep = self.path_edit.round.is_some();
