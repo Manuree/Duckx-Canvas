@@ -1,11 +1,12 @@
-//! Context-menu Rasterize tool: composites selected images, vectors, and text
-//! into a new bitmap image object on a background thread.
+//! Context-menu Rasterize tool: composites selected images, vectors, text, and
+//! comic grids into a new bitmap image object on a background thread.
 
 use std::sync::OnceLock;
 use std::thread;
 
 use duckx_render::{
-    RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont, rasterize_items,
+    ComicRasterSource, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
+    rasterize_items,
 };
 use gpui::{App, AssetSource};
 use gpui_duckx::{FilesystemAssets, MONO_FONT_DIR, UI_FONT_DIR};
@@ -46,6 +47,7 @@ pub(super) fn is_rasterizable(payload: &Payload) -> bool {
             | Payload::Text(_)
             | Payload::Line(_)
             | Payload::Draw(_)
+            | Payload::ComicGrid(_)
     )
 }
 
@@ -150,7 +152,7 @@ impl Editor {
         if ids.is_empty() {
             self.show_toast(
                 SnackbarKind::Warning,
-                "Select an image, shape, text, or vector to rasterize",
+                "Select an image, shape, text, vector, or comic grid to rasterize",
                 cx,
             );
             return;
@@ -217,6 +219,35 @@ impl Editor {
                 }
                 Payload::Line(line) => RasterItemKind::Line(line),
                 Payload::Draw(draw) => RasterItemKind::Draw(draw),
+                Payload::ComicGrid(grid) => {
+                    let mut sources = HashMap::new();
+                    let mut missing = false;
+                    grid.for_each_asset(&mut |asset| {
+                        if sources.contains_key(&asset) {
+                            return;
+                        }
+                        let Some(bytes) = document.asset_bytes(asset) else {
+                            missing = true;
+                            return;
+                        };
+                        sources.insert(
+                            asset,
+                            ComicRasterSource {
+                                bytes,
+                                decoded: self.images.decoded(asset).cloned(),
+                            },
+                        );
+                    });
+                    if missing {
+                        self.show_toast(
+                            SnackbarKind::Error,
+                            "Rasterize failed: comic panel image data missing",
+                            cx,
+                        );
+                        return;
+                    }
+                    RasterItemKind::ComicGrid { grid, sources }
+                }
                 _ => continue,
             };
 
@@ -368,7 +399,9 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::{is_rasterizable, rasterize_output_name};
-    use duckx_core::{AssetId, Bookmark, Frame, Image, Line, Payload, Text, Vec2, VectorPath};
+    use duckx_core::{
+        AssetId, Bookmark, ComicGrid, Frame, Image, Line, Payload, Text, Vec2, VectorPath,
+    };
     use duckx_render::RasterFormat;
 
     #[test]
@@ -411,6 +444,7 @@ mod tests {
             2.0,
         );
         assert!(is_rasterizable(&Payload::Line(line)));
+        assert!(is_rasterizable(&Payload::ComicGrid(ComicGrid::new())));
         assert!(!is_rasterizable(&Payload::Frame(Frame::new(100.0, 100.0))));
         assert!(!is_rasterizable(&Payload::Bookmark(Bookmark::new(
             "Bookmark",

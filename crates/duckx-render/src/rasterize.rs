@@ -1,9 +1,10 @@
 //! CPU scene rasterizer and bitmap format encoder for the Rasterize tool.
 //!
 //! Renders selected canvas items (images, vector paths, SVGs, text boxes,
-//! lines/arrows, and freehand draw layers) back-to-front into a single
-//! `tiny-skia` pixmap and encodes the result as PNG, JPEG, WebP, or BMP.
+//! lines/arrows, freehand draw layers, and comic grids) back-to-front into a
+//! single `tiny-skia` pixmap and encodes the result as PNG, JPEG, WebP, or BMP.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,13 +12,17 @@ use cosmic_text::{
     Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
     Weight, Wrap,
 };
-use duckx_core::{Aabb, Draw, Line, Rgba, Text, TextAlign, Transform2D, Vec2, VectorPath};
+use duckx_core::{
+    Aabb, AssetId, ComicGrid, Draw, Line, Rgba, Text, TextAlign, Transform2D, Vec2, VectorPath,
+    inset_poly, poly_aabb, round_convex_poly,
+};
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use resvg::tiny_skia::{
     BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
     PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash, Transform as SkiaTransform,
 };
 
+use crate::comic::rasterize_comic_panel_image;
 use crate::decode::DecodedImage;
 use crate::svg::parse_svg_tree;
 
@@ -165,6 +170,13 @@ fn composite_rgba_over_white(
         .ok_or_else(|| "Rasterize failed: invalid RGB buffer".to_string())
 }
 
+/// Encoded panel image bytes plus optional decode cache for Comic Grid rasterization.
+#[derive(Clone, Debug)]
+pub struct ComicRasterSource {
+    pub bytes: Arc<[u8]>,
+    pub decoded: Option<DecodedImage>,
+}
+
 /// Payload-specific snapshot for one object to rasterize.
 #[derive(Clone, Debug)]
 pub enum RasterItemKind {
@@ -191,6 +203,11 @@ pub enum RasterItemKind {
     },
     Line(Line),
     Draw(Draw),
+    ComicGrid {
+        grid: ComicGrid,
+        /// Panel source images keyed by [`AssetId`] for leaves that have images.
+        sources: HashMap<AssetId, ComicRasterSource>,
+    },
 }
 
 /// One canvas item queued for CPU rasterization, ordered back-to-front.
@@ -275,6 +292,10 @@ enum PreparedKind {
     },
     Line(Line),
     Draw(Draw),
+    ComicGrid {
+        grid: ComicGrid,
+        sources: HashMap<AssetId, DecodedSourceImage>,
+    },
 }
 
 struct PreparedItem {
@@ -317,13 +338,47 @@ pub fn rasterize_items(
 
     let mut target_scale = BASE_RASTER_SCALE;
     for item in &prepared {
-        if let PreparedKind::Image { width, height, image } = &item.kind {
-            let world_w = (width * item.transform.scale.x).abs().max(1e-3);
-            let world_h = (height * item.transform.scale.y).abs().max(1e-3);
-            let native_density = (image.width as f32 / world_w).max(image.height as f32 / world_h);
-            if native_density.is_finite() {
-                target_scale = target_scale.max(native_density);
+        match &item.kind {
+            PreparedKind::Image { width, height, image } => {
+                let world_w = (width * item.transform.scale.x).abs().max(1e-3);
+                let world_h = (height * item.transform.scale.y).abs().max(1e-3);
+                let native_density =
+                    (image.width as f32 / world_w).max(image.height as f32 / world_h);
+                if native_density.is_finite() {
+                    target_scale = target_scale.max(native_density);
+                }
             }
+            PreparedKind::ComicGrid { grid, sources } if !sources.is_empty() => {
+                let eval = grid.evaluate();
+                let half_stroke = (grid.border_width * 0.5).max(0.0);
+                for leaf in &eval.leaves {
+                    let Some(asset) = leaf.image_asset else {
+                        continue;
+                    };
+                    let Some(image) = sources.get(&asset) else {
+                        continue;
+                    };
+                    let inset = inset_poly(&leaf.polygon, half_stroke);
+                    let poly: &[(f32, f32)] = if inset.len() >= 3 {
+                        &inset
+                    } else {
+                        &leaf.polygon
+                    };
+                    if poly.len() < 3 {
+                        continue;
+                    }
+                    let poly_owned = poly.to_vec();
+                    let (xmin, ymin, xmax, ymax) = poly_aabb(&poly_owned);
+                    let panel_w = ((xmax - xmin) * item.transform.scale.x.abs()).max(1e-3);
+                    let panel_h = ((ymax - ymin) * item.transform.scale.y.abs()).max(1e-3);
+                    let native_density =
+                        (image.width as f32 / panel_w).max(image.height as f32 / panel_h);
+                    if native_density.is_finite() {
+                        target_scale = target_scale.max(native_density);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -397,6 +452,9 @@ pub fn rasterize_items(
             }
             PreparedKind::Draw(draw) => {
                 draw_ink(&mut pixmap, ctx, item.transform, draw);
+            }
+            PreparedKind::ComicGrid { grid, sources } => {
+                draw_comic_grid(&mut pixmap, ctx, item.transform, grid, sources)?;
             }
         }
     }
@@ -517,6 +575,37 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
         RasterItemKind::Draw(draw) => {
             let bounds = draw_visual_bounds(transform, draw);
             Ok((PreparedKind::Draw(draw.clone()), bounds))
+        }
+        RasterItemKind::ComicGrid { grid, sources } => {
+            let mut decoded_sources = HashMap::with_capacity(sources.len());
+            for (asset, source) in sources {
+                let image = if let Some(cached) = &source.decoded {
+                    DecodedSourceImage {
+                        width: cached.width,
+                        height: cached.height,
+                        rgba: Arc::clone(&cached.rgba),
+                    }
+                } else {
+                    let dyn_img = image::load_from_memory(&source.bytes).map_err(|_| {
+                        "Rasterize failed: comic panel image could not be opened".to_string()
+                    })?;
+                    let rgba = dyn_img.to_rgba8();
+                    DecodedSourceImage {
+                        width: rgba.width(),
+                        height: rgba.height(),
+                        rgba: Arc::from(rgba.into_raw()),
+                    }
+                };
+                decoded_sources.insert(*asset, image);
+            }
+            let bounds = abs_box_world_aabb(transform, grid.size());
+            Ok((
+                PreparedKind::ComicGrid {
+                    grid: grid.clone(),
+                    sources: decoded_sources,
+                },
+                bounds,
+            ))
         }
     }
 }
@@ -754,6 +843,170 @@ fn draw_image(
         quality: FilterQuality::Bilinear,
     };
     pixmap.draw_pixmap(0, 0, src_pixmap.as_ref(), &paint, full_xform, None);
+    Ok(())
+}
+
+const COMIC_ROUND_SEGMENTS: usize = 6;
+
+fn draw_comic_grid(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    transform: Transform2D,
+    grid: &ComicGrid,
+    sources: &HashMap<AssetId, DecodedSourceImage>,
+) -> Result<(), String> {
+    let size = grid.size();
+    let pivot = Vec2::new(size.x * 0.5, size.y * 0.5);
+    let grid_center = (pivot.x, pivot.y);
+    let eval = grid.evaluate();
+    let draw_fill = grid.fill.a > 0.001;
+    let draw_stroke = grid.border_width > 0.0 && grid.stroke.a > 0.001;
+    let radius = grid.corner_radius.max(0.0);
+
+    for leaf in &eval.leaves {
+        if leaf.polygon.len() < 3 {
+            continue;
+        }
+        let half_stroke = (grid.border_width * 0.5).max(0.0);
+        let inset = inset_poly(&leaf.polygon, half_stroke);
+        let poly_slice: &[(f32, f32)] = if inset.len() >= 3 {
+            &inset
+        } else {
+            &leaf.polygon
+        };
+        if poly_slice.len() < 3 {
+            continue;
+        }
+
+        let poly_owned = poly_slice.to_vec();
+        let rounded;
+        let draw_poly: &[(f32, f32)] = if radius > 0.5 {
+            rounded = round_convex_poly(&poly_owned, radius, COMIC_ROUND_SEGMENTS);
+            &rounded
+        } else {
+            &poly_owned
+        };
+
+        if draw_fill {
+            if let Some(path) = comic_poly_to_skia_path(ctx, transform, size, draw_poly) {
+                let mut paint = Paint::default();
+                paint.set_color(skia_color(grid.fill));
+                paint.anti_alias = true;
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        }
+
+        if let Some(asset) = leaf.image_asset {
+            if let Some(source) = sources.get(&asset) {
+                if let Some(baked) = rasterize_comic_panel_image(
+                    &source.rgba,
+                    source.width,
+                    source.height,
+                    poly_slice,
+                    grid_center,
+                    transform.rotation,
+                    leaf.content_offset,
+                    leaf.content_scale,
+                    MAX_RASTER_EDGE as f32,
+                    radius,
+                ) {
+                    place_baked_comic_panel(pixmap, ctx, transform, pivot, &baked)?;
+                }
+            }
+        }
+
+        if draw_stroke {
+            if let Some(path) = comic_poly_to_skia_path(ctx, transform, size, draw_poly) {
+                let mut paint = Paint::default();
+                paint.set_color(skia_color(grid.stroke));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (grid.border_width * ctx.stroke_scale).max(0.5),
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Miter,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &stroke,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn comic_poly_to_skia_path(
+    ctx: RasterSpace,
+    transform: Transform2D,
+    size: Vec2,
+    poly: &[(f32, f32)],
+) -> Option<Path> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    let first = Vec2::new(poly[0].0, poly[0].1);
+    let (x0, y0) = ctx.world_to_pixel(transform.map_point(first, size));
+    pb.move_to(x0, y0);
+    for &(lx, ly) in &poly[1..] {
+        let (x, y) = ctx.world_to_pixel(transform.map_point(Vec2::new(lx, ly), size));
+        pb.line_to(x, y);
+    }
+    pb.close();
+    pb.finish()
+}
+
+/// Places a panel bake whose AABB is already in rotated grid-local coords.
+/// Uses scale + translation only, matching `build_canvas_comic_grid` `map_baked`.
+fn place_baked_comic_panel(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    transform: Transform2D,
+    pivot: Vec2,
+    baked: &crate::comic::BakedComicPanel,
+) -> Result<(), String> {
+    if baked.width == 0 || baked.height == 0 {
+        return Ok(());
+    }
+    let (rxmin, rymin, rxmax, rymax) = baked.aabb;
+    let map_baked = |rx: f32, ry: f32| -> Vec2 {
+        Vec2::new(
+            (rx - pivot.x) * transform.scale.x + pivot.x + transform.translation.x,
+            (ry - pivot.y) * transform.scale.y + pivot.y + transform.translation.y,
+        )
+    };
+    let p0 = map_baked(rxmin, rymin);
+    let p1 = map_baked(rxmax, rymax);
+    let min_x = p0.x.min(p1.x);
+    let min_y = p0.y.min(p1.y);
+    let max_x = p0.x.max(p1.x);
+    let max_y = p0.y.max(p1.y);
+    let world_w = (max_x - min_x).max(1e-3);
+    let world_h = (max_y - min_y).max(1e-3);
+
+    let src_pixmap = straight_rgba_to_premul_pixmap(baked.width, baked.height, &baked.rgba)?;
+    let xform = SkiaTransform::from_scale(
+        world_w / baked.width as f32,
+        world_h / baked.height as f32,
+    )
+    .post_translate(min_x, min_y)
+    .post_concat(ctx.world_to_pixel_transform());
+    let paint = PixmapPaint {
+        opacity: 1.0,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    pixmap.draw_pixmap(0, 0, src_pixmap.as_ref(), &paint, xform, None);
     Ok(())
 }
 
@@ -1850,6 +2103,53 @@ mod tests {
                 assert_eq!(corner[3], 0, "{format:?} corner should stay transparent");
             }
         }
+    }
+
+    #[test]
+    fn rasterizes_comic_grid_fill_and_optional_panel_image() {
+        let mut grid = ComicGrid::with_size(120.0, 80.0);
+        grid.fill = Rgba::new(0.2, 0.4, 0.9, 1.0);
+        grid.stroke = Rgba::new(0.05, 0.05, 0.05, 1.0);
+        grid.border_width = 4.0;
+        grid.corner_radius = 0.0;
+        grid.gap = 0.0;
+
+        let asset = AssetId::from_digest([7; 32]);
+        assert!(grid.set_leaf_image(0, Some(asset)));
+
+        let mut sources = HashMap::new();
+        sources.insert(
+            asset,
+            ComicRasterSource {
+                bytes: solid_png_bytes(8, 8, [255, 40, 40, 255]),
+                decoded: None,
+            },
+        );
+
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::ComicGrid { grid, sources },
+        };
+        let out = rasterize_items(&[item], RasterFormat::Png, &[]).unwrap();
+        assert!(out.pixel_width > 0);
+        assert!(out.pixel_height > 0);
+        assert!(!out.encoded_bytes.is_empty());
+        assert!(out.world_bounds.width() >= 120.0 - 1e-3);
+        assert!(out.world_bounds.height() >= 80.0 - 1e-3);
+
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (out.pixel_width, out.pixel_height));
+        // Panel image covers the fill; assert the baked source color reaches the pixmap.
+        let has_red_panel = decoded
+            .pixels()
+            .any(|p| p[0] > 200 && p[1] < 80 && p[2] < 80 && p[3] > 200);
+        assert!(has_red_panel, "expected comic panel image pixels");
+        let has_stroke = decoded
+            .pixels()
+            .any(|p| p[0] < 40 && p[1] < 40 && p[2] < 40 && p[3] > 200);
+        assert!(has_stroke, "expected comic border stroke pixels");
     }
 
     #[test]
