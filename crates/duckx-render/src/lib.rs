@@ -31,7 +31,7 @@ pub use svg::{
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
 pub use rasterize::{
-    MAX_RASTER_EDGE, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
-    rasterize_items,
+    ComicRasterSource, MAX_RASTER_EDGE, RasterFormat, RasterItem, RasterItemKind, RasterOutput,
+    RasterTextFont, rasterize_items,
 };
 pub use text_outline::{TextVectorImport, text_to_vector_in_world, text_to_vector_local};
