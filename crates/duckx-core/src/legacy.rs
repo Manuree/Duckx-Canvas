@@ -122,6 +122,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
         )?,
         skipped_frames: archive
             .file_names()
+            .filter_map(Result::ok)
             .filter(|name| name.starts_with("frames/") && name.ends_with("/frame.json"))
             .count(),
     };
@@ -259,6 +260,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
                 payload_id,
                 payload,
                 key: format!("{key_prefix}-{legacy_id}"),
+                meta: Default::default(),
             },
         );
         if !placed {
@@ -289,6 +291,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
                 payload_id,
                 payload,
                 key: format!("{key_prefix}-{legacy_id}"),
+                meta: Default::default(),
             },
         );
         if !placed {
@@ -345,6 +348,7 @@ fn convert_image(
             height: size.y,
             pip_state,
             url: image.url.as_deref().and_then(sanitize_embedded_url),
+            opacity: 1.0,
         }),
     ))
 }
@@ -385,6 +389,8 @@ fn convert_text(object: serde_json::Value) -> Option<(String, Transform2D, Paylo
             .map(Arc::from),
         font_size: text.font_size,
         line_height: text.line_height,
+        letter_spacing: 0.0,
+        kerning: true,
         color: text.color.into(),
         fill: text.fill.into(),
         stroke: text.stroke.into(),

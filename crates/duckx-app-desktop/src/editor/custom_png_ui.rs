@@ -9,13 +9,13 @@ use std::time::Duration;
 use duckx_core::{AddObject, NewObject, ToolKind, Transform2D, Vec2};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AppContext, Context, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, RenderImage, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, point, px,
+    AnyElement, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Render, RenderImage, ScrollHandle, StatefulInteractiveElement,
+    Styled, Window, div, point, px,
 };
 use gpui_duckx::{
-    Button, Density, Elevation, Frame, FrameTier, Icon, ProgressBar, SnackbarKind, SurfaceKind,
-    Text as UiText, TextInput, Theme, Tooltip, chrome_layout, to_hsla,
+    Button, ClampedImage, Density, Elevation, Frame, FrameTier, Icon, ProgressBar, SnackbarKind,
+    SurfaceKind, Text as UiText, TextInput, Theme, Tooltip, chrome_layout, to_hsla,
 };
 
 use super::custom_svg_ui::{
@@ -30,7 +30,7 @@ use crate::custom_png::{
     download_fluent_emoji_3d_blocking,
 };
 use crate::custom_svg::open_folder_in_file_manager;
-use crate::images::upload_bgra;
+use crate::images::{gpu_image_edge_pad, upload_bgra};
 use crate::tasks::{TaskId, TaskKind};
 
 const PNG_DRAG_PREVIEW_SIZE: f32 = 24.0;
@@ -94,9 +94,10 @@ impl Render for DragPngAsset {
                     .items_center()
                     .justify_center()
                     .when_some(preview, |el, tex| {
+                        let edge_pad = gpu_image_edge_pad(&tex);
                         el.child(
-                            img(ImageSource::Render(tex))
-                                .size_full()
+                            ClampedImage::new(tex)
+                                .edge_pad(edge_pad)
                                 .object_fit(ObjectFit::Contain),
                         )
                     })
@@ -174,7 +175,9 @@ impl Editor {
         density: Density,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        self.custom_png.library.ensure_refreshed();
+        if !self.is_zoom_settling() {
+            self.custom_png.library.ensure_refreshed();
+        }
         if self.custom_png.thumbs.poll_uploads(window) {
             self.request_task_pump(cx);
         }
@@ -184,41 +187,42 @@ impl Editor {
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let view = cx.entity();
 
-        let search_input = TextInput::new("png-library-search", self.custom_png.search_query.clone())
-            .icon("search")
-            .placeholder("Search PNGs...")
-            .clearable(true)
-            .focus_handle(self.custom_png.search_focus.clone())
-            .on_change({
-                let view = view.clone();
-                move |next, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.custom_png.search_query = next;
-                        this.custom_png
-                            .grid_scroll
-                            .set_offset(point(px(0.0), px(0.0)));
-                        cx.notify();
-                    });
-                }
-            })
-            .on_escape({
-                let view = view.clone();
-                move |window, cx| {
-                    view.update(cx, |this, cx| {
-                        if !this.custom_png.search_query.is_empty() {
-                            this.custom_png.search_query.clear();
+        let search_input =
+            TextInput::new("png-library-search", self.custom_png.search_query.clone())
+                .icon("search")
+                .placeholder("Search PNGs...")
+                .clearable(true)
+                .focus_handle(self.custom_png.search_focus.clone())
+                .on_change({
+                    let view = view.clone();
+                    move |next, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.custom_png.search_query = next;
                             this.custom_png
                                 .grid_scroll
                                 .set_offset(point(px(0.0), px(0.0)));
-                        } else {
-                            this.focus.focus(window, cx);
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .theme(theme.clone())
-            .density(density);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_escape({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if !this.custom_png.search_query.is_empty() {
+                                this.custom_png.search_query.clear();
+                                this.custom_png
+                                    .grid_scroll
+                                    .set_offset(point(px(0.0), px(0.0)));
+                            } else {
+                                this.focus.focus(window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
 
         let query = self.custom_png.search_query.trim().to_ascii_lowercase();
         let search_active = !query.is_empty();
@@ -300,11 +304,9 @@ impl Editor {
                 this.custom_png.library.invalidate();
                 let dir = this.custom_png.library.root().to_path_buf();
                 match open_folder_in_file_manager(&dir) {
-                    Ok(()) => this.show_toast(
-                        SnackbarKind::Info,
-                        format!("Opened {}", dir.display()),
-                        cx,
-                    ),
+                    Ok(()) => {
+                        this.show_toast(SnackbarKind::Info, format!("Opened {}", dir.display()), cx)
+                    }
                     Err(err) => this.show_toast(
                         SnackbarKind::Error,
                         format!("Could not open PNG folder: {err}"),
@@ -349,11 +351,7 @@ impl Editor {
 
         let recent_items = self.custom_png.library.recent_items();
         let (cell_size, cols) = library_grid_metrics(density);
-        let armed_rel = self
-            .custom_png
-            .placing
-            .as_ref()
-            .map(|p| p.rel_path.clone());
+        let armed_rel = self.custom_png.placing.as_ref().map(|p| p.rel_path.clone());
 
         let recent_cells: Vec<Option<AnyElement>> = (0..MAX_RECENT_CUSTOM_PNGS)
             .map(|slot_idx| {
@@ -503,7 +501,9 @@ impl Editor {
                         }
                         row_el
                     }))
-                    .when(bottom_spacer > 0.0, |el| el.child(div().h(px(bottom_spacer))));
+                    .when(bottom_spacer > 0.0, |el| {
+                        el.child(div().h(px(bottom_spacer)))
+                    });
 
                 cursor_y += total_height + gap;
                 rows_col.into_any_element()
@@ -605,7 +605,11 @@ impl Editor {
             .tooltip({
                 let tip = display_name.clone();
                 let tip_theme = theme.clone();
-                move |_, cx| Tooltip::new(tip.clone()).theme(tip_theme.clone()).into_view(cx)
+                move |_, cx| {
+                    Tooltip::new(tip.clone())
+                        .theme(tip_theme.clone())
+                        .into_view(cx)
+                }
             })
             .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -617,9 +621,10 @@ impl Editor {
                 });
             })
             .when_some(tex, |el, texture| {
+                let edge_pad = gpu_image_edge_pad(&texture);
                 el.child(
-                    img(ImageSource::Render(texture))
-                        .size_full()
+                    ClampedImage::new(texture)
+                        .edge_pad(edge_pad)
                         .object_fit(ObjectFit::Contain),
                 )
             })
@@ -744,9 +749,10 @@ impl Editor {
                         .border_color(accent)
                         .overflow_hidden()
                         .when_some(place.preview.clone(), |el, image| {
+                            let edge_pad = gpu_image_edge_pad(&image);
                             el.child(
-                                img(ImageSource::Render(image))
-                                    .size_full()
+                                ClampedImage::new(image)
+                                    .edge_pad(edge_pad)
                                     .object_fit(ObjectFit::Contain)
                                     .opacity(0.92),
                             )
@@ -891,8 +897,7 @@ impl Editor {
                         this.custom_png.library.ensure_refreshed();
                         match result {
                             Ok(count) => {
-                                this.tasks
-                                    .complete(task_id, Some(format!("{count} icons")));
+                                this.tasks.complete(task_id, Some(format!("{count} icons")));
                                 this.show_toast(
                                     SnackbarKind::Info,
                                     format!("Installed {count} Fluent Emoji 3D PNGs"),

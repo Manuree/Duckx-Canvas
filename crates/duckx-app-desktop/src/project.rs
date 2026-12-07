@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use duckx_core::{
-    AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, ObjectId, Payload,
-    Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2, VectorPath, Viewport,
-    assign_bar_lanes, column_tick_label, current_local_timestamp, format_now_indicator_label,
-    group_time_columns, inset_poly, timestamp_to_timeline_x,
+    Aabb, AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, ObjectId,
+    Payload, Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2, VectorPath,
+    Viewport, assign_bar_lanes, column_tick_label, current_local_timestamp,
+    format_now_indicator_label, group_time_columns, inset_poly, timestamp_to_timeline_x,
 };
 use gpui::{
     Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, RenderImage,
@@ -17,23 +17,25 @@ use gpui::{
 use gpui_duckx::{
     AsciiArtboardLayout, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
     CanvasComicPanelImage, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasFillRule,
-    CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine, CanvasOutline,
-    CanvasOutlineContour, CanvasOutlinePoint, CanvasScheduledBar, CanvasScheduledContextGroup,
-    CanvasScheduledTask, CanvasScheduledTasks, CanvasScheduledTickLabel, CanvasSelection,
-    CanvasShape, CanvasStroke, CanvasStrokeCap, CanvasStrokeJoin, CanvasTextAlign,
-    CanvasTextSpan, CanvasTodoList, CanvasTodoTask, Color, CopyFilesLayout, MONO_FONT_FAMILY,
-    ScheduledTasksLayout, TodoListLayout, UI_FONT_FAMILY,
+    CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLabelVectorRun, CanvasLine,
+    CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasScheduledBar,
+    CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
+    CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStroke, CanvasStrokeCap,
+    CanvasStrokeJoin, CanvasTextAlign, CanvasTextSpan, CanvasTodoList, CanvasTodoTask, Color,
+    CopyFilesLayout, MONO_FONT_FAMILY, ScheduledTasksLayout, TodoListLayout, UI_FONT_FAMILY,
 };
 
+use crate::clip_mask::{clip_mask_outlines, is_clip_mask_object, place_clipped_world_bake};
 use crate::copy_files::{CopyFilesWidgetScanState, status_to_canvas, summary_to_canvas};
+use crate::images::BakedClipContent;
 
-struct PlacedBox {
-    origin: Point<Pixels>,
-    size: Size<Pixels>,
-    rotation_degrees: f32,
+pub(crate) struct PlacedBox {
+    pub(crate) origin: Point<Pixels>,
+    pub(crate) size: Size<Pixels>,
+    pub(crate) rotation_degrees: f32,
 }
 
-fn place_box(viewport: Viewport, transform: Transform2D, local: Vec2) -> PlacedBox {
+pub(crate) fn place_box(viewport: Viewport, transform: Transform2D, local: Vec2) -> PlacedBox {
     let zoom = viewport.zoom();
     let screen_w = (local.x * transform.scale.x).abs() * zoom;
     let screen_h = (local.y * transform.scale.y).abs() * zoom;
@@ -51,6 +53,9 @@ fn place_box(viewport: Viewport, transform: Transform2D, local: Vec2) -> PlacedB
 /// Base world spacing of the canvas lattice. Minor lines double when zoomed out.
 pub(crate) const GRID_WORLD: f32 = 24.0;
 const BOOKMARK_FONT_WEIGHT: f32 = 500.0;
+/// Screen font size (in logical px) above which live `Text` switches from DirectWrite bitmaps
+/// to cached per-glyph vector outlines so zoom remains smooth and glyphs never vanish.
+pub const TEXT_VECTOR_LOD_MIN_SCREEN_PX: f32 = 96.0;
 
 pub fn object_key(index: u32, generation: u32) -> String {
     format!("{index}:{generation}")
@@ -87,6 +92,12 @@ pub struct DocumentViewState<'a> {
     pub image_loading_track: Color,
     pub image_loading_fill: Color,
     pub image_loading_border: Color,
+    /// Clip Group bakes keyed by content [`ObjectId`].
+    pub clipped_images: Option<&'a HashMap<ObjectId, BakedClipContent>>,
+    /// Live path of the mask being dragged, used in place of the committed geometry.
+    pub clip_mask_preview: Option<(ObjectId, &'a VectorPath)>,
+    /// When `true`, avoids initializing the system font database on the UI thread on cache miss.
+    pub defer_text_engine_init: bool,
 }
 
 impl Default for DocumentViewState<'_> {
@@ -117,6 +128,9 @@ impl Default for DocumentViewState<'_> {
             image_loading_track: Color::TRANSPARENT,
             image_loading_fill: Color::TRANSPARENT,
             image_loading_border: Color::TRANSPARENT,
+            clipped_images: None,
+            clip_mask_preview: None,
+            defer_text_engine_init: false,
         }
     }
 }
@@ -141,6 +155,7 @@ pub fn project(
         |_| None,
         |_, _| None,
         None,
+        None,
     )
 }
 
@@ -161,6 +176,10 @@ pub fn project_with_documents(
     mut image_loading: impl FnMut(AssetId) -> Option<Option<f32>>,
     mut comic_panel: impl FnMut(ObjectId, u32) -> Option<crate::images::BakedPanelImage>,
     mut path_cache: Option<&mut duckx_render::PathGeometryCache>,
+    mut text_outlines: Option<(
+        &mut duckx_render::TextOutlineCache,
+        &[duckx_render::RasterTextFont],
+    )>,
 ) -> (Vec<CanvasShape>, Vec<CanvasSelection>, CanvasGrid) {
     let (rectangle_fill, image_fill) = placeholder_fills;
     let editing = docs.editing_body;
@@ -170,7 +189,7 @@ pub fn project_with_documents(
     let mut visible = session.document().query_viewport(viewport.world_bounds());
     visible.sort_by_key(|id| {
         let frame = matches!(
-            session.document().object_payload(*id),
+            session.document().object_payload_ref(*id),
             Some(Payload::Frame(_))
         );
         u8::from(!frame)
@@ -179,9 +198,67 @@ pub fn project_with_documents(
         let Some(object) = session.document().object(id) else {
             continue;
         };
-        let Some(payload) = session.document().object_payload(id) else {
+        let Some(payload) = session.document().object_payload_ref(id) else {
             continue;
         };
+        // Groups are selection containers only (same as Document::object_hits_point).
+        if matches!(payload, Payload::Group(_)) {
+            continue;
+        }
+        if is_clip_mask_object(session.document(), id) {
+            // Invisible mask: Tab edits + live bake; do not paint or steal hits.
+            continue;
+        }
+        if let Some(baked) = docs.clipped_images.and_then(|map| map.get(&id)) {
+            match baked {
+                BakedClipContent::Empty => continue,
+                BakedClipContent::Image {
+                    texture,
+                    rel_aabb,
+                    hit_mask: clip_hit,
+                } => {
+                    let placed =
+                        place_clipped_world_bake(viewport, object.transform().translation, *rel_aabb);
+                    let opacity = if matches!(&payload, Payload::Image(img) if img.opacity <= 0.001) {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    let image_edge_pad = crate::images::gpu_image_edge_pad(texture);
+                    shapes.push(CanvasShape {
+                        id: object_key(id.index(), id.generation()).into(),
+                        origin: placed.origin,
+                        size: placed.size,
+                        rotation_degrees: placed.rotation_degrees,
+                        corner_radius: px(0.0),
+                        fill: Color::TRANSPARENT,
+                        stroke: Color::TRANSPARENT,
+                        stroke_width: px(0.0),
+                        stroke_dashed: false,
+                        dash_length: px(0.0),
+                        dash_gap: px(0.0),
+                        image: Some(Arc::clone(texture)),
+                        image_edge_pad,
+                        opacity,
+                        loading: None,
+                        label: None,
+                        outline: None,
+                        strokes: Vec::new(),
+                        line: None,
+                        hit_mask: clip_hit.clone(),
+                        document: None,
+                        todo: None,
+                        scheduled_tasks: None,
+                        ascii_artboard: None,
+                        comic_grid: None,
+                        copy_files: None,
+                        shadow: false,
+                        clip_masks: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+        }
         let mut hit_mask: Option<CanvasHitMask> = None;
         let (
             fill,
@@ -294,34 +371,63 @@ pub fn project_with_documents(
                     .as_deref()
                     .filter(|family| !family.is_empty())
                     .unwrap_or(UI_FONT_FAMILY);
-                let label = (editing != Some(id)).then(|| CanvasLabel {
-                    content: text.content.to_string().into(),
-                    font_family: SharedString::from(family),
-                    font_size: px((text.font_size * zoom).max(1.0)),
-                    line_height: px((text.line_height * zoom).max(1.0)),
-                    color: core_color(text.color),
-                    padding_x: px(text.padding * zoom),
-                    padding_y: px(text.padding * zoom * 0.6),
-                    weight: text.weight,
-                    italic: text.italic,
-                    strikethrough: text.strikethrough,
-                    align: match text.align {
-                        TextAlign::Left => CanvasTextAlign::Left,
-                        TextAlign::Center => CanvasTextAlign::Center,
-                        TextAlign::Right => CanvasTextAlign::Right,
-                    },
-                    spans: text
-                        .spans
-                        .iter()
-                        .map(|span| CanvasTextSpan {
-                            start: span.start,
-                            end: span.end,
-                            color: span.color.map(core_color),
-                            weight: span.weight,
-                            italic: span.italic,
-                            strikethrough: span.strikethrough,
-                        })
-                        .collect(),
+                let label = (editing != Some(id)).then(|| {
+                    let screen_font_px = text.font_size * zoom;
+                    let vector_runs = if screen_font_px > TEXT_VECTOR_LOD_MIN_SCREEN_PX
+                        && let Some((cache, extra_fonts)) = text_outlines.as_mut()
+                        && let Some(cached) = if docs.defer_text_engine_init {
+                            cache.outlines_if_ready(
+                                session.document(),
+                                id,
+                                UI_FONT_FAMILY,
+                                extra_fonts,
+                            )
+                        } else {
+                            cache.outlines(session.document(), id, UI_FONT_FAMILY, extra_fonts)
+                        }
+                        && !cached.has_non_vector_glyphs
+                        && !cached.glyphs.is_empty()
+                    {
+                        Some(project_visible_text_vector_runs(
+                            viewport,
+                            object.transform(),
+                            text,
+                            &cached,
+                        ))
+                    } else {
+                        None
+                    };
+                    CanvasLabel {
+                        content: text.content.to_string().into(),
+                        font_family: SharedString::from(family),
+                        font_size: px(screen_font_px.max(1.0)),
+                        line_height: px((text.line_height * zoom).max(1.0)),
+                        color: core_color(text.color),
+                        padding_x: px(text.padding * zoom),
+                        padding_y: px(text.padding * zoom * 0.6),
+                        weight: text.weight,
+                        italic: text.italic,
+                        strikethrough: text.strikethrough,
+                        align: match text.align {
+                            TextAlign::Left => CanvasTextAlign::Left,
+                            TextAlign::Center => CanvasTextAlign::Center,
+                            TextAlign::Right => CanvasTextAlign::Right,
+                            TextAlign::Justify => CanvasTextAlign::Justify,
+                        },
+                        spans: text
+                            .spans
+                            .iter()
+                            .map(|span| CanvasTextSpan {
+                                start: span.start,
+                                end: span.end,
+                                color: span.color.map(core_color),
+                                weight: span.weight,
+                                italic: span.italic,
+                                strikethrough: span.strikethrough,
+                            })
+                            .collect(),
+                        vector_runs,
+                    }
                 });
                 (
                     core_color(text.fill),
@@ -563,6 +669,7 @@ pub fn project_with_documents(
                     strikethrough: false,
                     align: CanvasTextAlign::Left,
                     spans: Vec::new(),
+                    vector_runs: None,
                 });
                 let stroke_width = if bm.stroke.a > 0.001 { 1.0 * zoom } else { 0.0 };
                 (
@@ -871,6 +978,13 @@ pub fn project_with_documents(
         } else {
             None
         };
+        let opacity = match &payload {
+            Payload::Image(img) => duckx_core::Image::clamp_opacity(img.opacity),
+            _ => 1.0,
+        };
+        let image_edge_pad = image
+            .as_ref()
+            .map_or(0, |img| crate::images::gpu_image_edge_pad(img));
         shapes.push(CanvasShape {
             id: object_key(id.index(), id.generation()).into(),
             origin: placed.origin,
@@ -884,6 +998,8 @@ pub fn project_with_documents(
             dash_length: px(dash_length.max(0.0)),
             dash_gap: px(dash_gap.max(0.0)),
             image,
+            image_edge_pad,
+            opacity,
             loading,
             label,
             outline,
@@ -897,6 +1013,13 @@ pub fn project_with_documents(
             comic_grid,
             copy_files,
             shadow: matches!(payload, Payload::Bookmark(_)),
+            clip_masks: clip_mask_outlines(
+                session,
+                viewport,
+                id,
+                docs.clip_mask_preview,
+                path_cache.as_deref_mut(),
+            ),
         });
     }
 
@@ -905,10 +1028,23 @@ pub fn project_with_documents(
         let Some(object) = session.document().object(id) else {
             continue;
         };
-        let Some(payload) = session.document().object_payload(id) else {
+        let Some(payload) = session.document().object_payload_ref(id) else {
             continue;
         };
-        let placed = place_box(viewport, object.transform(), payload.size());
+        let group_frame = session.group_selection_frame(id);
+        let placed = if let Some(frame) = group_frame {
+            let transform = Transform2D {
+                translation: Vec2::new(
+                    frame.center.x - frame.size.x * 0.5,
+                    frame.center.y - frame.size.y * 0.5,
+                ),
+                rotation: frame.rotation,
+                scale: Vec2::new(1.0, 1.0),
+            };
+            place_box(viewport, transform, frame.size)
+        } else {
+            place_box(viewport, object.transform(), payload.size())
+        };
         let line_endpoints = match &payload {
             Payload::Line(line) => Some(line_screen_endpoints(viewport, object.transform(), line)),
             _ => None,
@@ -924,7 +1060,9 @@ pub fn project_with_documents(
             } else {
                 payload.supports_resize()
             },
-            rotatable: payload.supports_rotation(),
+            rotatable: group_frame
+                .map(|frame| frame.rotatable)
+                .unwrap_or_else(|| payload.supports_rotation()),
             show_outline: !is_node,
             line_endpoints,
         });
@@ -938,7 +1076,7 @@ pub fn project_with_documents(
     (shapes, selections, grid)
 }
 
-fn line_screen_endpoints(
+pub(crate) fn line_screen_endpoints(
     viewport: Viewport,
     transform: Transform2D,
     line: &duckx_core::Line,
@@ -1143,7 +1281,7 @@ pub fn text_paint(text: &duckx_core::Text, zoom: f32) -> TextPaint {
         italic: text.italic,
         strikethrough: text.strikethrough,
         align: match text.align {
-            TextAlign::Left => gpui::TextAlign::Left,
+            TextAlign::Left | TextAlign::Justify => gpui::TextAlign::Left,
             TextAlign::Center => gpui::TextAlign::Center,
             TextAlign::Right => gpui::TextAlign::Right,
         },
@@ -1204,19 +1342,15 @@ pub fn resolved_path_outline(
     )
 }
 
-pub fn geometry_outline(
+fn append_geometry_contours(
+    contours: &mut Vec<CanvasOutlineContour>,
     viewport: Viewport,
     transform: Transform2D,
     geom: &duckx_core::PathData,
-    stroke_cap: duckx_core::StrokeCap,
-    stroke_join: duckx_core::StrokeJoin,
-    stroke_miter_limit: f32,
     pivot: Vec2,
-) -> CanvasOutline {
-    let contours = geom
-        .subpaths
-        .iter()
-        .map(|sp| CanvasOutlineContour {
+) {
+    for sp in &geom.subpaths {
+        contours.push(CanvasOutlineContour {
             closed: sp.closed,
             points: sp
                 .points
@@ -1244,8 +1378,146 @@ pub fn geometry_outline(
                     }
                 })
                 .collect(),
-        })
-        .collect();
+        });
+    }
+}
+
+fn color_matches(a: Color, b: Color) -> bool {
+    (a.r - b.r).abs() < 1e-4
+        && (a.g - b.g).abs() < 1e-4
+        && (a.b - b.b).abs() < 1e-4
+        && (a.a - b.a).abs() < 1e-4
+}
+
+fn project_visible_text_vector_runs(
+    viewport: Viewport,
+    transform: Transform2D,
+    text: &duckx_core::Text,
+    cached: &duckx_render::CachedTextOutlines,
+) -> Vec<CanvasLabelVectorRun> {
+    let pivot = Vec2::new(text.width, text.height);
+    if pivot.x <= 0.0 || pivot.y <= 0.0 {
+        return Vec::new();
+    }
+    let box_local = Aabb {
+        min: Vec2::ZERO,
+        max: pivot,
+    };
+    let screen_size = viewport.screen_size();
+    let has_stage = screen_size.x > 0.0 && screen_size.y > 0.0;
+    let stage_aabb = Aabb {
+        min: Vec2::ZERO,
+        max: screen_size,
+    };
+
+    let unrotated_local_clip = if transform.rotation.abs() < 1e-4 {
+        if transform.scale.x.abs() < 1e-6 || transform.scale.y.abs() < 1e-6 {
+            return Vec::new();
+        }
+        let clipped_local = if has_stage {
+            let placed = place_box(viewport, transform, pivot);
+            let box_screen = Aabb {
+                min: Vec2::new(placed.origin.x.as_f32(), placed.origin.y.as_f32()),
+                max: Vec2::new(
+                    (placed.origin.x + placed.size.width).as_f32(),
+                    (placed.origin.y + placed.size.height).as_f32(),
+                ),
+            };
+            let vis_min = Vec2::new(
+                box_screen.min.x.max(stage_aabb.min.x),
+                box_screen.min.y.max(stage_aabb.min.y),
+            );
+            let vis_max = Vec2::new(
+                box_screen.max.x.min(stage_aabb.max.x),
+                box_screen.max.y.min(stage_aabb.max.y),
+            );
+            if vis_min.x >= vis_max.x || vis_min.y >= vis_max.y {
+                return Vec::new();
+            }
+            let l0 = transform.unmap_point(viewport.screen_to_world(vis_min), pivot);
+            let l1 = transform.unmap_point(viewport.screen_to_world(vis_max), pivot);
+            let mapped = Aabb {
+                min: Vec2::new(l0.x.min(l1.x).max(box_local.min.x), l0.y.min(l1.y).max(box_local.min.y)),
+                max: Vec2::new(l0.x.max(l1.x).min(box_local.max.x), l0.y.max(l1.y).min(box_local.max.y)),
+            };
+            if mapped.min.x >= mapped.max.x || mapped.min.y >= mapped.max.y {
+                return Vec::new();
+            }
+            mapped
+        } else {
+            box_local
+        };
+        Some(clipped_local)
+    } else {
+        None
+    };
+
+    let mut runs: Vec<CanvasLabelVectorRun> = Vec::new();
+    for glyph in &cached.glyphs {
+        let visible = if let Some(clip) = unrotated_local_clip {
+            glyph.bounds.intersects(clip)
+        } else {
+            if !glyph.bounds.intersects(box_local) {
+                continue;
+            }
+            if has_stage {
+                let corners = [
+                    glyph.bounds.min,
+                    Vec2::new(glyph.bounds.max.x, glyph.bounds.min.y),
+                    glyph.bounds.max,
+                    Vec2::new(glyph.bounds.min.x, glyph.bounds.max.y),
+                ];
+                let Some(glyph_screen) = Aabb::from_points(
+                    corners.map(|c| viewport.world_to_screen(transform.map_point(c, pivot))),
+                ) else {
+                    continue;
+                };
+                glyph_screen.intersects(stage_aabb)
+            } else {
+                true
+            }
+        };
+        if !visible {
+            continue;
+        }
+        let color = core_color(glyph.color);
+        let bucket = if let Some(idx) = runs.iter().position(|r| color_matches(r.color, color)) {
+            &mut runs[idx]
+        } else {
+            runs.push(CanvasLabelVectorRun {
+                color,
+                outline: CanvasOutline {
+                    contours: Vec::new(),
+                    fill_rule: CanvasFillRule::NonZero,
+                    stroke_cap: CanvasStrokeCap::Butt,
+                    stroke_join: CanvasStrokeJoin::Miter,
+                    stroke_miter_limit: 4.0,
+                },
+            });
+            runs.last_mut().expect("just pushed")
+        };
+        append_geometry_contours(
+            &mut bucket.outline.contours,
+            viewport,
+            transform,
+            &glyph.path,
+            pivot,
+        );
+    }
+    runs
+}
+
+pub fn geometry_outline(
+    viewport: Viewport,
+    transform: Transform2D,
+    geom: &duckx_core::PathData,
+    stroke_cap: duckx_core::StrokeCap,
+    stroke_join: duckx_core::StrokeJoin,
+    stroke_miter_limit: f32,
+    pivot: Vec2,
+) -> CanvasOutline {
+    let mut contours = Vec::with_capacity(geom.subpaths.len());
+    append_geometry_contours(&mut contours, viewport, transform, geom, pivot);
     CanvasOutline {
         contours,
         fill_rule: match geom.fill_rule {
@@ -1351,8 +1623,10 @@ fn build_canvas_comic_grid(
                     let min_y = p0.y.min(p1.y);
                     let max_x = p0.x.max(p1.x);
                     let max_y = p0.y.max(p1.y);
+                    let edge_pad = crate::images::gpu_image_edge_pad(&texture);
                     CanvasComicPanelImage {
                         texture,
+                        edge_pad,
                         bounds: Bounds::new(
                             point(px(min_x), px(min_y)),
                             size(px((max_x - min_x).max(1.0)), px((max_y - min_y).max(1.0))),
@@ -1426,7 +1700,8 @@ pub fn measure_bookmark_max_line_width(window: &mut Window, font_size: f32, text
     max_w
 }
 
-/// Longest hard-line width of canvas text at unzoomed `font_size`, in world pixels.
+/// Measures the widest unwrapped line of `text` using GPUI's native text shaper
+/// (respecting `font_family`, base `weight`/`italic`, and per-run overrides).
 pub fn measure_text_max_line_width(
     window: &mut Window,
     font_size: f32,
@@ -1436,97 +1711,103 @@ pub fn measure_text_max_line_width(
     text: &str,
     runs: &[duckx_core::TextRunStyle],
 ) -> f32 {
-    let family = font_family
-        .filter(|family| !family.is_empty())
-        .unwrap_or(UI_FONT_FAMILY);
+    if text.is_empty() || font_size <= 0.0 {
+        return 0.0;
+    }
     let font_px = px(font_size.max(1.0));
+    let family = SharedString::from(
+        font_family
+            .filter(|s| !s.is_empty())
+            .unwrap_or(UI_FONT_FAMILY)
+            .to_string(),
+    );
     let mut max_w = 0.0_f32;
-    let mut offset = 0usize;
+    let mut byte_cursor = 0usize;
     for line in text.split('\n') {
-        let line_start = offset;
-        offset += line.len() + 1;
-        if line.is_empty() {
-            continue;
+        let line_len = line.len();
+        let line_end = byte_cursor + line_len;
+        if line_len > 0 {
+            let mut line_runs: Vec<TextRun> = Vec::new();
+            if runs.is_empty() {
+                line_runs.push(TextRun {
+                    len: line_len,
+                    font: Font {
+                        family: family.clone(),
+                        weight: FontWeight(weight),
+                        style: if italic {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        },
+                        features: FontFeatures::default(),
+                        fallbacks: None,
+                    },
+                    color: white(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            } else {
+                for r in runs {
+                    let s = r.start.max(byte_cursor);
+                    let e = r.end.min(line_end);
+                    if e > s {
+                        line_runs.push(TextRun {
+                            len: e - s,
+                            font: Font {
+                                family: family.clone(),
+                                weight: FontWeight(r.weight),
+                                style: if r.italic {
+                                    FontStyle::Italic
+                                } else {
+                                    FontStyle::Normal
+                                },
+                                features: FontFeatures::default(),
+                                fallbacks: None,
+                            },
+                            color: white(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                    }
+                }
+                let covered: usize = line_runs.iter().map(|r| r.len).sum();
+                if covered < line_len {
+                    line_runs.push(TextRun {
+                        len: line_len - covered,
+                        font: Font {
+                            family: family.clone(),
+                            weight: FontWeight(weight),
+                            style: if italic {
+                                FontStyle::Italic
+                            } else {
+                                FontStyle::Normal
+                            },
+                            features: FontFeatures::default(),
+                            fallbacks: None,
+                        },
+                        color: white(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+            }
+            let shaped = window.text_system().shape_line(
+                SharedString::from(line.to_owned()),
+                font_px,
+                &line_runs,
+                None,
+            );
+            max_w = max_w.max(shaped.width.as_f32());
         }
-        let shaped = window.text_system().shape_line(
-            SharedString::from(line.to_owned()),
-            font_px,
-            &text_line_runs(line, line_start, family, weight, italic, runs),
-            None,
-        );
-        max_w = max_w.max(shaped.width.as_f32());
+        byte_cursor = line_end.saturating_add(1);
     }
     max_w
 }
 
-fn text_measure_font(family: &str, weight: f32, italic: bool) -> Font {
-    Font {
-        family: SharedString::from(family),
-        weight: FontWeight(weight),
-        style: if italic {
-            FontStyle::Italic
-        } else {
-            FontStyle::Normal
-        },
-        features: FontFeatures::default(),
-        fallbacks: None,
-    }
-}
-
-fn text_measure_run(len: usize, family: &str, weight: f32, italic: bool) -> TextRun {
-    TextRun {
-        len,
-        font: text_measure_font(family, weight, italic),
-        color: white(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }
-}
-
-fn text_line_runs(
-    line: &str,
-    line_start: usize,
-    family: &str,
-    weight: f32,
-    italic: bool,
-    runs: &[duckx_core::TextRunStyle],
-) -> Vec<TextRun> {
-    let line_end = line_start + line.len();
-    if runs.is_empty() {
-        return vec![text_measure_run(line.len(), family, weight, italic)];
-    }
-    let mut out = Vec::new();
-    let mut cursor = line_start;
-    for run in runs {
-        if run.end <= line_start || run.start >= line_end {
-            continue;
-        }
-        let start = run.start.max(line_start);
-        let end = run.end.min(line_end);
-        if start > cursor {
-            out.push(text_measure_run(start - cursor, family, weight, italic));
-        }
-        if end > start {
-            out.push(text_measure_run(
-                end - start,
-                family,
-                run.weight,
-                run.italic,
-            ));
-        }
-        cursor = end;
-    }
-    if cursor < line_end {
-        out.push(text_measure_run(line_end - cursor, family, weight, italic));
-    }
-    let covered: usize = out.iter().map(|run| run.len).sum();
-    if covered != line.len() {
-        return vec![text_measure_run(line.len(), family, weight, italic)];
-    }
-    out
-}
-
+/// Longest hard-line width of canvas text at unzoomed `font_size`, in world pixels.
 /// Measures cell `(width, height)` in world units for `MONO_FONT_FAMILY` at `font_size`.
 pub fn measure_ascii_cell_size(window: &mut Window, font_size: f32) -> (f32, f32) {
     let font_px = px(font_size.max(1.0));
@@ -2143,6 +2424,53 @@ mod tests {
     }
 
     #[test]
+    fn clip_group_selection_wraps_members_and_can_rotate() {
+        use duckx_core::MakeClippingMask;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(mask) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(photo) = session.exec(AddObject {
+            name: "photo".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add photo");
+        };
+        let OpResult::Done(group) = session.exec(MakeClippingMask {
+            ids: vec![mask, photo],
+        }) else {
+            panic!("make clip");
+        };
+        session.select_only(group);
+        let (_, selections, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        assert_eq!(selections.len(), 1);
+        assert!(selections[0].resizable);
+        assert!(selections[0].rotatable);
+        assert!((selections[0].size.width.as_f32() - 100.0).abs() < 0.1);
+        assert!((selections[0].size.height.as_f32() - 100.0).abs() < 0.1);
+        assert!((selections[0].origin.x.as_f32() - 400.0).abs() < 0.1);
+        assert!((selections[0].origin.y.as_f32() - 300.0).abs() < 0.1);
+    }
+
+    #[test]
     fn an_unnormalized_point_keeps_its_offset_from_the_pivot() {
         let session = Session::new(Vec2::new(200.0, 200.0));
         let path = VectorPath::try_new(
@@ -2703,6 +3031,7 @@ mod tests {
             |_| None,
             |_, _| None,
             None,
+            None,
         );
         assert_eq!(shapes.len(), 2);
         assert_eq!(selections.len(), 2);
@@ -2862,6 +3191,7 @@ mod tests {
             |_| None,
             |_, _| None,
             None,
+            None,
         );
         assert_eq!(shapes.len(), 1);
         let card = shapes[0].todo.as_ref().expect("todo card");
@@ -2903,6 +3233,7 @@ mod tests {
             |_, _, _, _, _, _| None,
             |_| None,
             |_, _| None,
+            None,
             None,
         );
         assert_eq!(shapes.len(), 1);
@@ -3052,6 +3383,7 @@ mod tests {
                 (leaf_id == first_leaf).then(|| (dummy_frame.clone(), (10.0, 20.0, 190.0, 280.0)))
             },
             None,
+            None,
         );
         assert_eq!(shapes.len(), 1);
         assert_eq!(selections.len(), 1);
@@ -3095,6 +3427,7 @@ mod tests {
             |_| None,
             |_, _| None,
             Some(&mut cache),
+            None,
         );
         assert_eq!(shapes1.len(), 1);
         assert_eq!(cache.build_count(), 1);
@@ -3120,6 +3453,7 @@ mod tests {
             |_| None,
             |_, _| None,
             Some(&mut cache),
+            None,
         );
         assert_eq!(shapes2.len(), 1);
         assert_eq!(cache.build_count(), 1);
@@ -3201,13 +3535,13 @@ mod tests {
                 let bytes = session.document().asset_bytes(asset)?;
                 let tree = duckx_render::parse_svg_tree(&bytes).ok()?;
                 let tint = (!preserve).then(|| crate::custom_svg::rgba_to_u8(color));
-                let (rw, rh, bgra) =
-                    duckx_render::rasterize_svg_bgra(&tree, w, h, rot, tint, 256)?;
+                let (rw, rh, bgra) = duckx_render::rasterize_svg_bgra(&tree, w, h, rot, tint, 256)?;
                 let mask = CanvasHitMask::from_bgra_alpha(rw, rh, &bgra, 256, 8);
                 Some((Arc::clone(&dummy_tex), mask))
             },
             |_| None,
             |_, _| None,
+            None,
             None,
         );
 
@@ -3237,5 +3571,525 @@ mod tests {
             gpui_duckx::hit_test_shapes(p_empty_svg.x, p_empty_svg.y, &shapes).as_deref(),
             Some(object_key(svg_back_id.index(), svg_back_id.generation()).as_str())
         );
+    }
+
+    #[test]
+    fn clipped_image_hit_mask_clicks_through_empty_regions() {
+        use duckx_core::MakeClippingMask;
+        use std::collections::HashMap;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(back_id) = session.exec(AddObject {
+            name: "back".into(),
+            object: NewObject::Path(VectorPath::rectangle(200.0, 200.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add back");
+        };
+        let OpResult::Done(mask_id) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(photo_id) = session.exec(AddObject {
+            name: "photo".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add photo");
+        };
+        let OpResult::Done(_group) = session.exec(MakeClippingMask {
+            ids: vec![mask_id, photo_id],
+        }) else {
+            panic!("make clip");
+        };
+
+        // 2x2 bake: solid top-left only (alpha > 8).
+        let mut bgra = vec![0u8; 2 * 2 * 4];
+        bgra[0..4].copy_from_slice(&[0, 0, 255, 255]);
+        let hit_mask = CanvasHitMask::from_bgra_alpha(2, 2, &bgra, 256, 8).unwrap();
+        let dummy_tex = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])),
+        )]));
+        let mut clipped = HashMap::new();
+        clipped.insert(
+            photo_id,
+            BakedClipContent::Image {
+                texture: Arc::clone(&dummy_tex),
+                rel_aabb: (0.0, 0.0, 100.0, 100.0),
+                hit_mask: Some(hit_mask),
+            },
+        );
+        let docs = DocumentViewState {
+            clipped_images: Some(&clipped),
+            ..DocumentViewState::default()
+        };
+        let (shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            docs,
+            |_, _| Some(Arc::clone(&dummy_tex)),
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            None,
+        );
+
+        let photo_key = object_key(photo_id.index(), photo_id.generation());
+        let mask_key = object_key(mask_id.index(), mask_id.generation());
+        let back_key = object_key(back_id.index(), back_id.generation());
+        assert!(
+            shapes.iter().all(|s| s.id.as_ref() != mask_key.as_str()),
+            "clip mask must not emit a hittable shape"
+        );
+        let photo_shape = shapes
+            .iter()
+            .find(|s| s.id.as_ref() == photo_key.as_str())
+            .expect("clipped photo shape");
+        assert!(photo_shape.hit_mask.is_some());
+
+        let viewport = session.context().viewport();
+        let to_screen = |x: f32, y: f32| viewport.world_to_screen(Vec2::new(x, y));
+
+        // Top-left of image AABB maps to solid mask cell → photo.
+        let solid = to_screen(20.0, 20.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(solid.x, solid.y, &shapes).as_deref(),
+            Some(photo_key.as_str())
+        );
+        // Bottom-right of image AABB maps to empty mask cell → behind.
+        let empty = to_screen(80.0, 80.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(empty.x, empty.y, &shapes).as_deref(),
+            Some(back_key.as_str())
+        );
+    }
+
+    #[test]
+    fn clip_group_outline_clicks_through_outside_the_mask() {
+        use duckx_core::MakeClippingMask;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(back_id) = session.exec(AddObject {
+            name: "back".into(),
+            object: NewObject::Path(VectorPath::rectangle(200.0, 200.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add back");
+        };
+        let OpResult::Done(mask_id) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(photo_id) = session.exec(AddObject {
+            name: "photo".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add photo");
+        };
+        let OpResult::Done(_group) = session.exec(MakeClippingMask {
+            ids: vec![mask_id, photo_id],
+        }) else {
+            panic!("make clip");
+        };
+
+        let (shapes, _, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        let photo_key = object_key(photo_id.index(), photo_id.generation());
+        let mask_key = object_key(mask_id.index(), mask_id.generation());
+        let back_key = object_key(back_id.index(), back_id.generation());
+        assert!(
+            shapes
+                .iter()
+                .all(|shape| shape.id.as_ref() != mask_key.as_str())
+        );
+        let photo = shapes
+            .iter()
+            .find(|shape| shape.id.as_ref() == photo_key.as_str())
+            .expect("photo");
+        assert_eq!(photo.clip_masks.len(), 1);
+        assert!(photo.hit_mask.is_none());
+
+        let viewport = session.context().viewport();
+        let to_screen = |x: f32, y: f32| viewport.world_to_screen(Vec2::new(x, y));
+        let inside = to_screen(20.0, 20.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(inside.x, inside.y, &shapes).as_deref(),
+            Some(photo_key.as_str())
+        );
+        let outside = to_screen(80.0, 80.0);
+        assert_eq!(
+            gpui_duckx::hit_test_shapes(outside.x, outside.y, &shapes).as_deref(),
+            Some(back_key.as_str())
+        );
+    }
+
+    #[test]
+    fn clip_group_path_uses_baked_clip_content_and_skips_empty() {
+        use duckx_core::MakeClippingMask;
+        use gpui_duckx::CanvasHitMask;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(rect_id) = session.exec(AddObject {
+            name: "rect".into(),
+            object: NewObject::Path(VectorPath::rectangle(100.0, 100.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rect");
+        };
+        let OpResult::Done(mask_id) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(_group) = session.exec(MakeClippingMask {
+            ids: vec![rect_id, mask_id],
+        }) else {
+            panic!("make clip");
+        };
+
+        let mut bgra = vec![0u8; 2 * 2 * 4];
+        bgra[0..4].copy_from_slice(&[0, 0, 255, 255]);
+        let hit_mask = CanvasHitMask::from_bgra_alpha(2, 2, &bgra, 256, 8).unwrap();
+        let dummy_tex = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])),
+        )]));
+
+        let mut clipped = HashMap::new();
+        clipped.insert(
+            rect_id,
+            BakedClipContent::Image {
+                texture: Arc::clone(&dummy_tex),
+                rel_aabb: (0.0, 0.0, 40.0, 40.0),
+                hit_mask: Some(hit_mask),
+            },
+        );
+        let docs = DocumentViewState {
+            clipped_images: Some(&clipped),
+            ..DocumentViewState::default()
+        };
+        let (shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            docs,
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            None,
+        );
+        let rect_key = object_key(rect_id.index(), rect_id.generation());
+        let rect_shape = shapes
+            .iter()
+            .find(|s| s.id.as_ref() == rect_key.as_str())
+            .expect("baked path shape");
+        assert!(rect_shape.image.is_some());
+        assert!(rect_shape.outline.is_none());
+        assert!(rect_shape.hit_mask.is_some());
+
+        clipped.insert(rect_id, BakedClipContent::Empty);
+        let docs_empty = DocumentViewState {
+            clipped_images: Some(&clipped),
+            ..DocumentViewState::default()
+        };
+        let (shapes_empty, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            docs_empty,
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            None,
+        );
+        assert!(
+            shapes_empty
+                .iter()
+                .all(|s| s.id.as_ref() != rect_key.as_str()),
+            "BakedClipContent::Empty must omit the clipped object"
+        );
+    }
+
+    #[test]
+    fn text_below_lod_threshold_stays_native_and_skips_outline_cache() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut text = duckx_core::Text::new("Small label");
+        text.font_size = 24.0;
+        text.line_height = 30.0;
+        text.width = 240.0;
+        text.height = 60.0;
+        assert!(session
+            .exec(AddObject {
+                name: "text".into(),
+                object: NewObject::Text(text),
+                transform: Transform2D::IDENTITY,
+                parent: None,
+            })
+            .is_done());
+
+        let mut cache = duckx_render::TextOutlineCache::new();
+        let (shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert_eq!(shapes.len(), 1);
+        let label = shapes[0].label.as_ref().expect("text label");
+        assert!(label.vector_runs.is_none());
+        assert_eq!(cache.build_count(), 0);
+    }
+
+    #[test]
+    fn large_text_uses_cached_vector_runs_and_reuses_cache_across_zoom() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut text = duckx_core::Text::new("BIG");
+        text.font_size = 188.0;
+        text.line_height = 220.0;
+        text.width = 600.0;
+        text.height = 260.0;
+        assert!(session
+            .exec(AddObject {
+                name: "big".into(),
+                object: NewObject::Text(text),
+                transform: Transform2D::IDENTITY,
+                parent: None,
+            })
+            .is_done());
+
+        let mut cache = duckx_render::TextOutlineCache::new();
+        let (shapes_1, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert_eq!(shapes_1.len(), 1);
+        let runs_1 = shapes_1[0]
+            .label
+            .as_ref()
+            .expect("label")
+            .vector_runs
+            .as_ref()
+            .expect("vector runs at 1.0x");
+        assert!(!runs_1.is_empty());
+        assert!(!runs_1[0].outline.contours.is_empty());
+        assert_eq!(cache.build_count(), 1);
+
+        session
+            .context_mut()
+            .viewport_mut()
+            .zoom_at(Vec2::new(400.0, 300.0), 3.5);
+        let (shapes_2, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert_eq!(shapes_2.len(), 1);
+        let runs_2 = shapes_2[0]
+            .label
+            .as_ref()
+            .expect("label")
+            .vector_runs
+            .as_ref()
+            .expect("vector runs at 3.5x");
+        assert!(!runs_2.is_empty());
+        assert_eq!(cache.build_count(), 1, "zoom must reuse TextOutlineCache");
+    }
+
+    #[test]
+    fn large_text_culls_offscreen_glyphs_and_empty_visible_region() {
+        let mut session = Session::new(Vec2::new(6000.0, 1000.0));
+        let mut text = duckx_core::Text::new("ABCDEFGHIJKLMNOP");
+        text.font_size = 188.0;
+        text.line_height = 220.0;
+        text.width = 4000.0;
+        text.height = 260.0;
+        assert!(session
+            .exec(AddObject {
+                name: "wide".into(),
+                object: NewObject::Text(text),
+                transform: Transform2D::IDENTITY,
+                parent: None,
+            })
+            .is_done());
+
+        let mut cache = duckx_render::TextOutlineCache::new();
+        // 1) Wide viewport centered on the box: every glyph is visible.
+        session
+            .context_mut()
+            .viewport_mut()
+            .set_pan(Vec2::new(2000.0, 130.0));
+        let (all_shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert_eq!(all_shapes.len(), 1);
+        let all_contours: usize = all_shapes[0]
+            .label
+            .as_ref()
+            .unwrap()
+            .vector_runs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|r| r.outline.contours.len())
+            .sum();
+        assert!(all_contours > 0);
+        assert_eq!(cache.build_count(), 1);
+
+        // 2) Small viewport zoomed 3.5x on the left edge: only the first letters fit.
+        {
+            let vp = session.context_mut().viewport_mut();
+            vp.set_screen_size(Vec2::new(400.0, 300.0));
+            vp.set_zoom(3.5);
+            vp.set_pan(Vec2::new(80.0, 100.0));
+        }
+        let (partial_shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert_eq!(partial_shapes.len(), 1);
+        let partial_contours: usize = partial_shapes[0]
+            .label
+            .as_ref()
+            .unwrap()
+            .vector_runs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|r| r.outline.contours.len())
+            .sum();
+        assert!(partial_contours > 0);
+        assert!(
+            partial_contours < all_contours,
+            "expected off-screen glyphs culled: partial={partial_contours} < all={all_contours}"
+        );
+        assert_eq!(cache.build_count(), 1);
+
+        // 3) Pan so only the empty right side of the box (x ~ 3743..3857) is in the viewport.
+        session
+            .context_mut()
+            .viewport_mut()
+            .set_pan(Vec2::new(3800.0, 130.0));
+        let (empty_shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert_eq!(empty_shapes.len(), 1);
+        let runs_empty = empty_shapes[0]
+            .label
+            .as_ref()
+            .expect("label")
+            .vector_runs
+            .as_ref()
+            .expect("must stay Some(vec![]) so paint_label skips DirectWrite fallback");
+        assert!(runs_empty.is_empty());
+        assert_eq!(cache.build_count(), 1);
+    }
+
+    #[test]
+    fn offscreen_text_object_is_culled_by_viewport_query() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut text = duckx_core::Text::new("Far Away");
+        text.font_size = 188.0;
+        text.line_height = 220.0;
+        text.width = 400.0;
+        text.height = 260.0;
+        assert!(session
+            .exec(AddObject {
+                name: "far".into(),
+                object: NewObject::Text(text),
+                transform: Transform2D {
+                    translation: Vec2::new(10_000.0, 10_000.0),
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            })
+            .is_done());
+
+        let mut cache = duckx_render::TextOutlineCache::new();
+        let (shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            Some((&mut cache, &[])),
+        );
+        assert!(shapes.is_empty());
+        assert_eq!(cache.build_count(), 0);
     }
 }

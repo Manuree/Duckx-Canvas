@@ -15,12 +15,12 @@ use duckx_render::{
 };
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AppContext, Context, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, RenderImage, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, point, px,
+    AnyElement, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Render, RenderImage, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 use gpui_duckx::{
-    Button, Checkbox, Density, Divider, Elevation, Frame, FrameTier, Icon, Popover,
+    Button, Checkbox, ClampedImage, Density, Divider, Elevation, Frame, FrameTier, Icon, Popover,
     PopoverPlacement, Scrollbar, SnackbarKind, SurfaceKind, Text as UiText, TextInput, Theme,
     Tooltip, chrome_layout, to_hsla,
 };
@@ -30,7 +30,7 @@ use crate::custom_svg::{
     CustomSvgItem, CustomSvgLibrary, MAX_RECENT_CUSTOM_SVGS, SvgCanvasCache, SvgThumbCache,
     SvgThumbKey, open_folder_in_file_manager, rgba_to_u8,
 };
-use crate::images::upload_bgra;
+use crate::images::{gpu_image_edge_pad, upload_bgra};
 
 const SVG_DEFAULT_LONG_EDGE: f32 = 80.0;
 const SVG_DRAG_PREVIEW_SIZE: f32 = 24.0;
@@ -63,9 +63,10 @@ impl Render for DragSvgAsset {
                     .items_center()
                     .justify_center()
                     .when_some(preview, |el, tex| {
+                        let edge_pad = gpu_image_edge_pad(&tex);
                         el.child(
-                            img(ImageSource::Render(tex))
-                                .size_full()
+                            ClampedImage::new(tex)
+                                .edge_pad(edge_pad)
                                 .object_fit(ObjectFit::Contain),
                         )
                     })
@@ -140,7 +141,9 @@ impl Editor {
         density: Density,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        self.custom_svg.library.ensure_refreshed();
+        if !self.is_zoom_settling() {
+            self.custom_svg.library.ensure_refreshed();
+        }
         let has_thumb_work = self.custom_svg.thumbs.poll_uploads(window);
         if has_thumb_work {
             self.request_task_pump(cx);
@@ -150,44 +153,46 @@ impl Editor {
         let gap = theme.frame.gap(FrameTier::Small);
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let preserve_colors = self.custom_svg.library.settings.preserve_colors;
-        let thumb_tint = (!preserve_colors).then(|| rgba_to_u8(core_rgba_from_theme(theme.text.primary)));
+        let thumb_tint =
+            (!preserve_colors).then(|| rgba_to_u8(core_rgba_from_theme(theme.text.primary)));
 
         let view = cx.entity();
-        let search_input = TextInput::new("svg-library-search", self.custom_svg.search_query.clone())
-            .icon("search")
-            .placeholder("Search SVGs...")
-            .clearable(true)
-            .focus_handle(self.custom_svg.search_focus.clone())
-            .on_change({
-                let view = view.clone();
-                move |next, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.custom_svg.search_query = next;
-                        this.custom_svg
-                            .grid_scroll
-                            .set_offset(point(px(0.0), px(0.0)));
-                        cx.notify();
-                    });
-                }
-            })
-            .on_escape({
-                let view = view.clone();
-                move |window, cx| {
-                    view.update(cx, |this, cx| {
-                        if !this.custom_svg.search_query.is_empty() {
-                            this.custom_svg.search_query.clear();
+        let search_input =
+            TextInput::new("svg-library-search", self.custom_svg.search_query.clone())
+                .icon("search")
+                .placeholder("Search SVGs...")
+                .clearable(true)
+                .focus_handle(self.custom_svg.search_focus.clone())
+                .on_change({
+                    let view = view.clone();
+                    move |next, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.custom_svg.search_query = next;
                             this.custom_svg
                                 .grid_scroll
                                 .set_offset(point(px(0.0), px(0.0)));
-                        } else {
-                            this.focus.focus(window, cx);
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .theme(theme.clone())
-            .density(density);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_escape({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if !this.custom_svg.search_query.is_empty() {
+                                this.custom_svg.search_query.clear();
+                                this.custom_svg
+                                    .grid_scroll
+                                    .set_offset(point(px(0.0), px(0.0)));
+                            } else {
+                                this.focus.focus(window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density);
 
         let more_menu = library_more_menu_popover(
             "svg-library",
@@ -205,11 +210,9 @@ impl Editor {
                 this.custom_svg.library.invalidate();
                 let dir = this.custom_svg.library.root().to_path_buf();
                 match open_folder_in_file_manager(&dir) {
-                    Ok(()) => this.show_toast(
-                        SnackbarKind::Info,
-                        format!("Opened {}", dir.display()),
-                        cx,
-                    ),
+                    Ok(()) => {
+                        this.show_toast(SnackbarKind::Info, format!("Opened {}", dir.display()), cx)
+                    }
                     Err(err) => this.show_toast(
                         SnackbarKind::Error,
                         format!("Could not open SVG folder: {err}"),
@@ -280,11 +283,7 @@ impl Editor {
 
         let recent_items = self.custom_svg.library.recent_items();
         let (cell_size, cols) = library_grid_metrics(density);
-        let armed_rel = self
-            .custom_svg
-            .placing
-            .as_ref()
-            .map(|p| p.rel_path.clone());
+        let armed_rel = self.custom_svg.placing.as_ref().map(|p| p.rel_path.clone());
 
         let recent_cells: Vec<Option<AnyElement>> = (0..MAX_RECENT_CUSTOM_SVGS)
             .map(|slot_idx| {
@@ -547,7 +546,11 @@ impl Editor {
             .tooltip({
                 let tip = display_name.clone();
                 let tip_theme = theme.clone();
-                move |_, cx| Tooltip::new(tip.clone()).theme(tip_theme.clone()).into_view(cx)
+                move |_, cx| {
+                    Tooltip::new(tip.clone())
+                        .theme(tip_theme.clone())
+                        .into_view(cx)
+                }
             })
             .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -558,9 +561,10 @@ impl Editor {
                 });
             })
             .when_some(tex, |el, texture| {
+                let edge_pad = gpu_image_edge_pad(&texture);
                 el.child(
-                    img(ImageSource::Render(texture))
-                        .size_full()
+                    ClampedImage::new(texture)
+                        .edge_pad(edge_pad)
                         .object_fit(ObjectFit::Contain),
                 )
             })
@@ -692,9 +696,10 @@ impl Editor {
                         .border_color(accent)
                         .overflow_hidden()
                         .when_some(place.preview.clone(), |el, image| {
+                            let edge_pad = gpu_image_edge_pad(&image);
                             el.child(
-                                img(ImageSource::Render(image))
-                                    .size_full()
+                                ClampedImage::new(image)
+                                    .edge_pad(edge_pad)
                                     .object_fit(ObjectFit::Contain)
                                     .opacity(0.92),
                             )
@@ -722,8 +727,13 @@ impl Editor {
         };
         let screen = Vec2::new(cursor.x.as_f32(), cursor.y.as_f32());
         let world = self.session.context().viewport().screen_to_world(screen);
-        if self.place_svg_from_file(&item.abs_path, Some(&item.rel_path), world, drag.preserve_colors, cx)
-        {
+        if self.place_svg_from_file(
+            &item.abs_path,
+            Some(&item.rel_path),
+            world,
+            drag.preserve_colors,
+            cx,
+        ) {
             self.custom_svg.placing = None;
             self.set_tool("select", window, cx);
             self.focus.focus(window, cx);
@@ -809,6 +819,33 @@ impl Editor {
         self.commit_style_updates(updates, coalesce, cx);
     }
 
+    pub(crate) fn edit_active_image(
+        &mut self,
+        coalesce: bool,
+        cx: &mut Context<Self>,
+        mut mutate: impl FnMut(&mut duckx_core::Image),
+    ) {
+        let Some(active) = self.session.context().selection().active() else {
+            return;
+        };
+        let ids = self
+            .uniform_selected_ids(|payload| matches!(payload, Payload::Image(_)))
+            .unwrap_or_else(|| vec![active]);
+        let mut updates = Vec::new();
+        for id in ids {
+            let Some(Payload::Image(mut image)) = self.session.document().object_payload(id) else {
+                continue;
+            };
+            let before = image.clone();
+            mutate(&mut image);
+            image.opacity = duckx_core::Image::clamp_opacity(image.opacity);
+            if image != before {
+                updates.push((id, Payload::Image(image)));
+            }
+        }
+        self.commit_style_updates(updates, coalesce, cx);
+    }
+
     pub(crate) fn convert_active_svg_to_paths(&mut self, svg_id: ObjectId, cx: &mut Context<Self>) {
         let Some(obj) = self.session.document().object(svg_id) else {
             return;
@@ -861,7 +898,10 @@ impl Editor {
     }
 }
 
-pub(super) fn validated_svg_layout_size(bytes: &[u8], default_long_edge: f32) -> Option<(f32, f32)> {
+pub(super) fn validated_svg_layout_size(
+    bytes: &[u8],
+    default_long_edge: f32,
+) -> Option<(f32, f32)> {
     if bytes.is_empty() || bytes.len() > MAX_SVG_BYTES {
         return None;
     }
@@ -972,7 +1012,12 @@ pub(super) fn library_recent_section(
         .flex()
         .flex_col()
         .gap(px(gap))
-        .child(UiText::new("Recent Usage").xs().muted().theme(theme.clone()))
+        .child(
+            UiText::new("Recent Usage")
+                .xs()
+                .muted()
+                .theme(theme.clone()),
+        )
         .children(rows)
         .into_any_element()
 }
@@ -1056,7 +1101,12 @@ pub(super) fn library_empty_state(
         .items_center()
         .justify_center()
         .gap(px(gap))
-        .child(UiText::new(title.to_string()).xs().muted().theme(theme.clone()))
+        .child(
+            UiText::new(title.to_string())
+                .xs()
+                .muted()
+                .theme(theme.clone()),
+        )
         .child(
             UiText::new(subtitle.to_string())
                 .xs()
@@ -1249,7 +1299,7 @@ pub(super) fn library_scrollable_body(
                         .pr(px(rail_pad))
                         .overflow_y_scroll()
                         .track_scroll(handle)
-                        .on_scroll_wheel(|_, window, cx| {
+                        .on_scroll(|_, window, cx| {
                             cx.stop_propagation();
                             window.refresh();
                         })

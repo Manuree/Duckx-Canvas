@@ -1003,7 +1003,7 @@ impl Editor {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.copy_files.from_scroll_handle)
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .flex()
@@ -1242,7 +1242,7 @@ impl Editor {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.copy_files.to_scroll_handle)
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .flex()

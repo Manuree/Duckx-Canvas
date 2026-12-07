@@ -3056,6 +3056,8 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
             dash_length: px(0.0),
             dash_gap: px(0.0),
             image: None,
+            image_edge_pad: 0,
+            opacity: 1.0,
             loading: None,
             label: None,
             outline: None,
@@ -3069,6 +3071,7 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
             ascii_artboard: None,
             comic_grid: None,
             shadow: false,
+            clip_masks: Vec::new(),
         });
         if app.state.canvas_selected.as_ref() == Some(id) {
             selections.push(CanvasSelection {
@@ -3477,6 +3480,8 @@ fn shapes_from_state(app: &StoryApp) -> Vec<CanvasShape> {
             dash_length: px(0.0),
             dash_gap: px(0.0),
             image: None,
+            image_edge_pad: 0,
+            opacity: 1.0,
             loading: None,
             label: None,
             outline: None,
@@ -3490,6 +3495,7 @@ fn shapes_from_state(app: &StoryApp) -> Vec<CanvasShape> {
             ascii_artboard: None,
             comic_grid: None,
             shadow: false,
+            clip_masks: Vec::new(),
         })
         .collect()
 }

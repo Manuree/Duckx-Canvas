@@ -424,6 +424,11 @@ pub(crate) enum FilePayload {
         pip_state: Option<FilePipState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
+        #[serde(
+            default = "default_opacity",
+            skip_serializing_if = "is_default_opacity"
+        )]
+        opacity: f32,
     },
     Svg {
         asset: String,
@@ -443,6 +448,10 @@ pub(crate) enum FilePayload {
         font_family: Option<String>,
         font_size: f32,
         line_height: f32,
+        #[serde(default)]
+        letter_spacing: f32,
+        #[serde(default = "default_true")]
+        kerning: bool,
         color: FileRgba,
         fill: FileRgba,
         stroke: FileRgba,
@@ -687,6 +696,8 @@ pub(crate) enum FilePayload {
     Group {
         width: f32,
         height: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clip: bool,
     },
     Node {
         kind: String,
@@ -903,6 +914,18 @@ fn default_dash() -> f32 {
     6.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_opacity() -> f32 {
+    1.0
+}
+
+fn is_default_opacity(value: &f32) -> bool {
+    (*value - 1.0).abs() < 1e-6
+}
+
 fn default_arrow_ratio() -> f32 {
     Line::DEFAULT_ARROW_SIZE_RATIO
 }
@@ -1043,12 +1066,11 @@ pub(crate) fn file_payload_into_payload(
             url,
         } => {
             if subpaths.is_empty() || subpaths.iter().any(|sp| sp.points.len() < 2) {
-                return Err(IoError::Invalid("path needs at least one contour with two points"));
+                return Err(IoError::Invalid(
+                    "path needs at least one contour with two points",
+                ));
             }
-            let geom = PathData::new(
-                subpaths.into_iter().map(SubPath::from).collect(),
-                fill_rule,
-            );
+            let geom = PathData::new(subpaths.into_iter().map(SubPath::from).collect(), fill_rule);
             let mut path = VectorPath::from_geometry(geom);
             path.corner_radius = if corner_radius.is_finite() {
                 corner_radius.max(0.0)
@@ -1060,7 +1082,8 @@ pub(crate) fn file_payload_into_payload(
             path.stroke_width = stroke_width;
             path.stroke_cap = stroke_cap;
             path.stroke_join = stroke_join;
-            path.stroke_miter_limit = if stroke_miter_limit.is_finite() && stroke_miter_limit > 0.0 {
+            path.stroke_miter_limit = if stroke_miter_limit.is_finite() && stroke_miter_limit > 0.0
+            {
                 stroke_miter_limit
             } else {
                 4.0
@@ -1077,6 +1100,7 @@ pub(crate) fn file_payload_into_payload(
             height,
             pip_state,
             url,
+            opacity,
         } => {
             let asset = parse_asset_name(&asset)?;
             if !blobs.contains_key(&asset) {
@@ -1089,6 +1113,7 @@ pub(crate) fn file_payload_into_payload(
                 height,
                 pip_state: pip_state.map(PipState::from),
                 url: url.as_deref().and_then(sanitize_embedded_url),
+                opacity: crate::Image::clamp_opacity(opacity),
             })
         }
         FilePayload::Svg {
@@ -1120,6 +1145,8 @@ pub(crate) fn file_payload_into_payload(
             font_family,
             font_size,
             line_height,
+            letter_spacing,
+            kerning,
             color,
             fill,
             stroke,
@@ -1148,6 +1175,12 @@ pub(crate) fn file_payload_into_payload(
                     .map(std::sync::Arc::from),
                 font_size,
                 line_height,
+                letter_spacing: if letter_spacing.is_finite() {
+                    letter_spacing.clamp(-64.0, 256.0)
+                } else {
+                    0.0
+                },
+                kerning,
                 color: color.into(),
                 fill: fill.into(),
                 stroke: stroke.into(),
@@ -1631,8 +1664,14 @@ pub(crate) fn file_payload_into_payload(
                 frame_key: source.frame_key,
             }),
         }),
-        FilePayload::Group { width, height } => {
-            Payload::Group(Group::new(width, height))
+        FilePayload::Group {
+            width,
+            height,
+            clip,
+        } => {
+            let mut group = Group::new(width, height);
+            group.clip = clip;
+            Payload::Group(group)
         }
         FilePayload::Node {
             kind,
@@ -1705,6 +1744,7 @@ impl From<Payload> for FilePayload {
                 height: image.height,
                 pip_state: image.pip_state.map(FilePipState::from),
                 url: image.url.as_deref().map(str::to_string),
+                opacity: crate::Image::clamp_opacity(image.opacity),
             },
             Payload::Svg(svg) => FilePayload::Svg {
                 asset: svg.asset.to_string(),
@@ -1721,6 +1761,8 @@ impl From<Payload> for FilePayload {
                 font_family: text.font_family.as_ref().map(|family| family.to_string()),
                 font_size: text.font_size,
                 line_height: text.line_height,
+                letter_spacing: text.letter_spacing,
+                kerning: text.kerning,
                 color: text.color.into(),
                 fill: text.fill.into(),
                 stroke: text.stroke.into(),
@@ -1978,6 +2020,7 @@ impl From<Payload> for FilePayload {
             Payload::Group(group) => FilePayload::Group {
                 width: group.width,
                 height: group.height,
+                clip: group.clip,
             },
             Payload::Node(node) => {
                 let (kind, collapsed, params, output) = node_to_serde_parts(&node);
@@ -1995,7 +2038,11 @@ impl From<Payload> for FilePayload {
 impl From<SubPath> for FileSubPath {
     fn from(subpath: SubPath) -> Self {
         Self {
-            points: subpath.points.into_iter().map(FilePathPoint::from).collect(),
+            points: subpath
+                .points
+                .into_iter()
+                .map(FilePathPoint::from)
+                .collect(),
             closed: subpath.closed,
         }
     }
@@ -2163,7 +2210,10 @@ mod tests {
 
         let saved = save_duckx(&doc).unwrap();
         let archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
-        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.unwrap().to_string())
+            .collect();
         assert!(names.contains(&MANIFEST_PATH.to_string()));
         assert!(names.contains(&CANVAS_PATH.to_string()));
         assert!(names.contains(&OBJECTS_PATH.to_string()));
@@ -2339,6 +2389,72 @@ mod tests {
     }
 
     #[test]
+    fn chroma_key_node_and_dual_output_wires_round_trip() {
+        let mut doc = Document::new();
+        let src = doc
+            .add_node(
+                "Rgb",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ck = doc
+            .add_node(
+                "Chroma",
+                NodePayload::from_params(
+                    NodeParams::ChromaKey {
+                        key_r: 12.0,
+                        key_g: 180.0,
+                        key_b: 240.0,
+                        similarity: 33.5,
+                        smoothness: 14.0,
+                        spill: 75.0,
+                        clip_black: 5.0,
+                        clip_white: 92.0,
+                        choke: -2.5,
+                        feather: 3.0,
+                        invert_matte: true,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_rgba = doc
+            .add_node(
+                "OutRgba",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_bw = doc
+            .add_node(
+                "OutBw",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        doc.connect(src, SocketKey::IMAGE, ck, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(ck, SocketKey::IMAGE, out_rgba, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(ck, SocketKey::BW, out_bw, SocketKey::IMAGE)
+            .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Chroma")),
+            doc.object_payload(ck)
+        );
+        assert_eq!(loaded.connection_count(), 3);
+    }
+
+    #[test]
     fn locked_node_frame_and_content_scale_round_trip() {
         let mut doc = Document::new();
         let settings = OutputSettings {
@@ -2462,6 +2578,7 @@ mod tests {
                     .by_index(*index)
                     .unwrap()
                     .name()
+                    .unwrap()
                     .starts_with("assets/")
             })
             .count();
@@ -2469,7 +2586,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_json_field_is_rejected() {
+    fn unknown_json_field_is_tolerated_for_forward_compat() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
         let edited = rewrite_v2_json(&saved, OBJECTS_PATH, |value| {
@@ -2478,8 +2595,7 @@ mod tests {
                 .unwrap()
                 .insert("future".to_string(), serde_json::json!(1));
         });
-        let err = load_duckx(&edited).unwrap_err();
-        assert!(err.to_string().contains("unknown field"), "{err}");
+        assert!(load_duckx(&edited).is_ok());
     }
 
     #[test]
@@ -2514,7 +2630,7 @@ mod tests {
         let mut files = Vec::new();
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).unwrap();
-            let name = entry.name().to_string();
+            let name = entry.name().unwrap().to_string();
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).unwrap();
             names.push(name.clone());
@@ -2873,8 +2989,9 @@ mod tests {
         let archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
         let svg_entries: Vec<String> = archive
             .file_names()
+            .filter_map(Result::ok)
             .filter(|n| n.starts_with("assets/") && n.ends_with(".svg"))
-            .map(str::to_string)
+            .map(|n| n.to_string())
             .collect();
         assert_eq!(svg_entries.len(), 2);
 
@@ -3015,6 +3132,54 @@ mod tests {
     }
 
     #[test]
+    fn image_opacity_round_trips_in_v2_package() {
+        let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
+        let crate::OpResult::Done(id) = session.exec(crate::AddObject {
+            name: "Fade".into(),
+            object: crate::NewObject::Image {
+                width: 64.0,
+                height: 48.0,
+                bytes: b"fake-png".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        {
+            let Some(Payload::Image(mut image)) = session.document().object_payload(id) else {
+                panic!("expected image");
+            };
+            assert!((image.opacity - 1.0).abs() < 1e-6);
+            image.opacity = 0.42;
+            assert!(
+                session
+                    .document_mut()
+                    .replace_payload(id, Payload::Image(image))
+            );
+        }
+
+        let bytes = save_duckx(session.document()).expect("save");
+        let (_, files) = split_v2_package(&bytes);
+        let objects_json = files
+            .iter()
+            .find(|(n, _)| n == OBJECTS_PATH)
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .expect("objects.json");
+        assert!(
+            objects_json.contains("\"opacity\""),
+            "non-default opacity must be written"
+        );
+
+        let loaded = load_duckx(&bytes).expect("load");
+        let loaded_id = find_by_name(&loaded, "Fade");
+        let Some(Payload::Image(loaded_img)) = loaded.object_payload(loaded_id) else {
+            panic!("expected image");
+        };
+        assert!((loaded_img.opacity - 0.42).abs() < 1e-6);
+    }
+
+    #[test]
     fn embedded_url_round_trips_in_v2_package() {
         let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
         let crate::OpResult::Done(text_id) = session.exec(crate::AddObject {
@@ -3142,7 +3307,8 @@ mod tests {
             ],
             true,
         );
-        let mut compound = VectorPath::from_geometry(PathData::new(vec![outer, hole], FillRule::NonZero));
+        let mut compound =
+            VectorPath::from_geometry(PathData::new(vec![outer, hole], FillRule::NonZero));
         compound.stroke_cap = StrokeCap::Round;
         compound.stroke_join = StrokeJoin::Bevel;
         compound.stroke_miter_limit = 8.0;
@@ -3152,7 +3318,8 @@ mod tests {
 
         let bytes = save_duckx(&doc).expect("save");
         let loaded = load_duckx(&bytes).expect("load");
-        let Some(Payload::Path(roundtrip)) = loaded.object_payload(find_by_name(&loaded, "Donut")) else {
+        let Some(Payload::Path(roundtrip)) = loaded.object_payload(find_by_name(&loaded, "Donut"))
+        else {
             panic!("expected compound path");
         };
         assert_eq!(roundtrip.contour_count(), 2);
@@ -3161,7 +3328,221 @@ mod tests {
         assert_eq!(roundtrip.stroke_join, StrokeJoin::Bevel);
         assert_eq!(roundtrip.stroke_miter_limit, 8.0);
         assert_eq!(loaded.hit_test(Vec2::new(40.0, 40.0)), None);
-        assert_eq!(loaded.hit_test(Vec2::new(10.0, 10.0)), Some(find_by_name(&loaded, "Donut")));
+        assert_eq!(
+            loaded.hit_test(Vec2::new(10.0, 10.0)),
+            Some(find_by_name(&loaded, "Donut"))
+        );
         let _ = id;
+    }
+
+    #[test]
+    fn custom_node_meta_and_extension_entries_round_trip_v2() {
+        use crate::data::{
+            CustomNodeData, CustomNodeParamDef, CustomParamKind, SocketDef, SocketDir, SocketKey,
+            SocketType,
+        };
+
+        let mut doc = Document::new();
+        doc.set_meta(
+            "plugin.demo",
+            Some(serde_json::json!({ "version": "1.2.0", "enabled": true })),
+        );
+        doc.set_extra_archive_entry(
+            "extensions/plugin.demo/state.json",
+            Some(std::sync::Arc::from(&br#"{"cache_hit":42}"#[..])),
+        );
+
+        let rect_id = doc
+            .add_path(
+                "Target",
+                VectorPath::rectangle(40.0, 30.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let rect_key = doc.object(rect_id).unwrap().key().to_string();
+
+        let custom_sock_in = SocketKey::intern("custom_mask").unwrap();
+        let custom_sock_out = SocketKey::intern("custom_rgba").unwrap();
+        let custom = CustomNodeData {
+            type_id: "acme.halftone".to_string(),
+            title: "Halftone".to_string(),
+            schema_version: 2,
+            sockets: vec![
+                SocketDef {
+                    key: custom_sock_in,
+                    ty: SocketType::Image,
+                    dir: SocketDir::In,
+                    multi: false,
+                    mask: false,
+                },
+                SocketDef {
+                    key: custom_sock_out,
+                    ty: SocketType::Image,
+                    dir: SocketDir::Out,
+                    multi: false,
+                    mask: false,
+                },
+            ],
+            param_defs: vec![CustomNodeParamDef {
+                key: "dot_size".to_string(),
+                label: "Dot Size".to_string(),
+                kind: CustomParamKind::Float {
+                    min: 1.0,
+                    max: 64.0,
+                    step: 0.5,
+                },
+                default: serde_json::json!(8.0),
+            }],
+            params: serde_json::json!({ "dot_size": 12.5 }),
+        };
+        let node_id = doc
+            .add_node(
+                "Halftone",
+                NodePayload::from_params(NodeParams::Custom(custom), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let sink_id = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(node_id, custom_sock_out, sink_id, SocketKey::IMAGE)
+            .unwrap();
+
+        let bytes = save_duckx(&doc).expect("save v2");
+        let loaded = load_duckx(&bytes).expect("load v2");
+        assert_eq!(
+            loaded.meta_get("plugin.demo"),
+            Some(&serde_json::json!({ "version": "1.2.0", "enabled": true }))
+        );
+        assert_eq!(
+            loaded
+                .extra_archive_entries()
+                .get("extensions/plugin.demo/state.json")
+                .map(|b| b.as_ref()),
+            Some(&br#"{"cache_hit":42}"#[..])
+        );
+        assert_eq!(
+            loaded.object_by_key(&rect_key),
+            Some(find_by_name(&loaded, "Target"))
+        );
+
+        let loaded_node = find_by_name(&loaded, "Halftone");
+        let Some(Payload::Node(n)) = loaded.object_payload(loaded_node) else {
+            panic!("expected custom node");
+        };
+        match n.params {
+            NodeParams::Custom(c) => {
+                assert_eq!(c.type_id, "acme.halftone");
+                assert_eq!(c.schema_version, 2);
+                assert_eq!(c.params["dot_size"], serde_json::json!(12.5));
+                assert_eq!(c.sockets.len(), 2);
+            }
+            other => panic!("expected Custom params, got {other:?}"),
+        }
+        assert_eq!(loaded.connection_count(), 1);
+    }
+
+    #[test]
+    fn unknown_plugin_node_round_trips_losslessly() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Seed",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, crate::io_v2::NODES_PATH, |value| {
+            let arr = value.as_array_mut().unwrap();
+            arr.push(serde_json::json!({
+                "id": "n99",
+                "kind": "plugin:future.ai_upscale",
+                "name": "Future Upscale",
+                "position": [100.0, 200.0],
+                "params": { "factor": 4, "model": "x4-ultra" }
+            }));
+        });
+        let edited = rewrite_v2_json(&edited, crate::io_v2::CANVAS_PATH, |value| {
+            value["order"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!("n99"));
+        });
+        let edited = rewrite_v2_json(&edited, crate::io_v2::MANIFEST_PATH, |value| {
+            value["counts"]["nodes"] = serde_json::json!(2);
+        });
+        let loaded = load_duckx(&edited).expect("unknown plugin node loads as passthrough");
+        let n99 = find_by_name(&loaded, "Future Upscale");
+        let Some(Payload::Node(payload)) = loaded.object_payload(n99) else {
+            panic!("expected node");
+        };
+        assert_eq!(payload.kind(), NodeKind::Custom);
+        if let NodeParams::Custom(c) = payload.params {
+            assert_eq!(c.type_id, "future.ai_upscale");
+            assert_eq!(c.params["factor"], serde_json::json!(4));
+        } else {
+            panic!("expected custom passthrough");
+        }
+        let resaved = save_duckx(&loaded).expect("resave");
+        let reloaded = load_duckx(&resaved).expect("reload");
+        assert!(reloaded.objects_by_name("Future Upscale").len() == 1);
+    }
+
+    #[test]
+    fn create_outline_node_and_text_metrics_round_trip() {
+        let mut doc = Document::new();
+        let mut text = Text::new("Typography");
+        text.align = TextAlign::Justify;
+        text.letter_spacing = 3.5;
+        text.kerning = false;
+        let text_id = doc
+            .add_text("Heading", text, Transform2D::IDENTITY, None)
+            .unwrap();
+        let outline_id = doc
+            .add_node(
+                "Outliner",
+                NodePayload::from_params(
+                    NodeParams::CreateOutline {
+                        split_by_color: true,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(text_id, SocketKey::TEXT, outline_id, SocketKey::TEXT)
+            .unwrap();
+
+        let saved = save_duckx(&doc).expect("save");
+        let loaded = load_duckx(&saved).expect("load");
+        let loaded_text_id = find_by_name(&loaded, "Heading");
+        let Some(Payload::Text(loaded_text)) = loaded.object_payload(loaded_text_id) else {
+            panic!("expected text");
+        };
+        assert_eq!(loaded_text.align, TextAlign::Justify);
+        assert!((loaded_text.letter_spacing - 3.5).abs() < 1e-4);
+        assert!(!loaded_text.kerning);
+
+        let loaded_node_id = find_by_name(&loaded, "Outliner");
+        let Some(Payload::Node(node)) = loaded.object_payload(loaded_node_id) else {
+            panic!("expected node");
+        };
+        assert_eq!(node.kind(), NodeKind::CreateOutline);
+        assert_eq!(
+            node.params,
+            NodeParams::CreateOutline {
+                split_by_color: true
+            }
+        );
+        assert_eq!(loaded.connection_count(), 1);
     }
 }

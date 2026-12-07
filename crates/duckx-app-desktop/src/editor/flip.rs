@@ -303,7 +303,9 @@ impl Editor {
             }
             return;
         }
-        match self.session.exec(ReplaceImageBytes { items }) {
+        match self.session.exec(ReplaceImageBytes {
+            items: items.into_iter().map(Into::into).collect(),
+        }) {
             OpResult::Done(_) => {
                 if let Some(message) = error {
                     self.show_toast(SnackbarKind::Error, message, cx);

@@ -8,8 +8,8 @@ mod copy_files;
 mod document;
 mod document_block;
 mod frame;
-mod group;
 mod graph;
+mod group;
 mod node_payload;
 mod nodes;
 mod object;
@@ -42,17 +42,20 @@ pub use document_block::{
 };
 pub use frame::{
     Frame, FrameSource, expand_frame_members, frame_members, frames_fully_containing, is_frame,
-};
-pub use group::{
-    Group, collect_group_tree, expand_to_path_ids, group_members, group_tight_aabb, is_group,
-    outermost_group, union_tight_aabb,
+    selection_move_ids,
 };
 pub use graph::{ScalarValue, WireSplice};
+pub use group::{
+    Group, can_clip_members, clip_content_ids, clip_mask_id, collect_group_tree,
+    expand_group_members, expand_to_path_ids, group_members, group_tight_aabb, is_clip_group,
+    is_group, outermost_group, promote_to_outer_groups, union_tight_aabb,
+};
 pub use node_payload::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, ImageInputSource, LogicOp,
-    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
-    NodePayload, OutputSettings, PreviewResolution, ResizeFilter, ResizeFit, VectorXyMode,
-    default_custom_channel_name, next_custom_channel_name, resolved_custom_channel_name,
+    BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, CustomNodeParamDef,
+    CustomParamKind, FilterMode, ImageInputSource, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN,
+    MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, OutputSettings,
+    PreviewResolution, ResizeFilter, ResizeFit, VectorXyMode, default_custom_channel_name,
+    next_custom_channel_name, resolved_custom_channel_name,
 };
 pub use nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,
@@ -60,8 +63,9 @@ pub use nodes::{
 };
 pub use object::Object;
 pub use payload::{
-    Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState, ResizeMode, Rgba, Svg, Text,
-    TextAlign, TextRunStyle, TextSpan, VectorPath, normalize_open_url, sanitize_embedded_url,
+    DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState, ResizeMode, Rgba,
+    Svg, Text, TextAlign, TextRunStyle, TextSpan, VectorPath, normalize_open_url,
+    sanitize_embedded_url,
 };
 pub use scheduled_tasks::{
     ALL_TIME_GRANULARITIES, ScheduledBar, ScheduledTask, ScheduledTasks, TimeColumn,

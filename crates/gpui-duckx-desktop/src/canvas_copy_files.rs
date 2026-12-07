@@ -494,7 +494,7 @@ pub fn render_canvas_copy_files(
         .when(icon_size >= px(4.0), |el| {
             el.child(
                 Icon::new(COPY_FILES_OPEN_MODAL_ICON)
-                    .size(icon_size)
+                    .size(crate::canvas::quantize_canvas_icon_px(icon_size))
                     .color(theme.text.secondary),
             )
         });
@@ -765,7 +765,7 @@ pub fn render_canvas_copy_files(
                                 } else {
                                     "chevron-right"
                                 })
-                                .size(chevron_size)
+                                .size(crate::canvas::quantize_canvas_icon_px(chevron_size))
                                 .color(theme.text.secondary),
                             )
                         }),
@@ -776,7 +776,7 @@ pub fn render_canvas_copy_files(
             if type_icon_size >= px(4.0) {
                 row = row.child(
                     Icon::new(row_icon)
-                        .size(type_icon_size)
+                        .size(crate::canvas::quantize_canvas_icon_px(type_icon_size))
                         .color(theme.text.secondary),
                 );
             }

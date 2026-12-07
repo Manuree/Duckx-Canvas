@@ -144,7 +144,11 @@ mod tests {
         for (id, raw, expected) in [
             (text_id, "  https://duckx.dev  ", "https://duckx.dev"),
             (shape_id, "example.com/shape", "example.com/shape"),
-            (image_id, "https://example.com/img.png", "https://example.com/img.png"),
+            (
+                image_id,
+                "https://example.com/img.png",
+                "https://example.com/img.png",
+            ),
             (svg_id, "mailto:team@duckx.dev", "mailto:team@duckx.dev"),
         ] {
             assert!(
@@ -155,7 +159,10 @@ mod tests {
                 .is_done()
             );
             assert_eq!(s.history().last_edit(), Some(CommittedEdit::ObjectUrl));
-            assert_eq!(s.document().object_payload(id).unwrap().url(), Some(expected));
+            assert_eq!(
+                s.document().object_payload(id).unwrap().url(),
+                Some(expected)
+            );
         }
 
         // Asset bytes remain intact after Image and SVG URL edits.
@@ -224,11 +231,23 @@ mod tests {
 
     #[test]
     fn normalize_open_url_adds_https_when_scheme_missing() {
-        assert_eq!(normalize_open_url("  example.com/path "), "https://example.com/path");
+        assert_eq!(
+            normalize_open_url("  example.com/path "),
+            "https://example.com/path"
+        );
         assert_eq!(normalize_open_url("https://duckx.dev"), "https://duckx.dev");
-        assert_eq!(normalize_open_url("http://localhost:8080"), "http://localhost:8080");
-        assert_eq!(normalize_open_url("mailto:hi@example.com"), "mailto:hi@example.com");
-        assert_eq!(normalize_open_url("MAILTO:hi@example.com"), "MAILTO:hi@example.com");
+        assert_eq!(
+            normalize_open_url("http://localhost:8080"),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_open_url("mailto:hi@example.com"),
+            "mailto:hi@example.com"
+        );
+        assert_eq!(
+            normalize_open_url("MAILTO:hi@example.com"),
+            "MAILTO:hi@example.com"
+        );
         assert_eq!(normalize_open_url("tel:+123456789"), "tel:+123456789");
         assert_eq!(normalize_open_url("   "), "");
     }

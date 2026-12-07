@@ -16,6 +16,7 @@ pub mod layout;
 pub mod panel;
 pub mod popover;
 mod screen_sample;
+pub mod scroll_edge_fade;
 pub mod scrollbar;
 pub mod submenu;
 pub mod text;
@@ -31,7 +32,8 @@ pub use color_picker::{
     paint_color_fill, paint_linear_gradient,
 };
 pub use combobox::{
-    Combobox, ComboboxCancelCallback, ComboboxOpenCallback, ComboboxSelectCallback,
+    Combobox, ComboboxCancelCallback, ComboboxFavoriteCallback, ComboboxOpenCallback,
+    ComboboxSelectCallback,
 };
 pub use dialog::{
     Dialog, DialogButton, DialogButtonRole, DialogFooterLayout, DialogIndexCallback,
@@ -51,6 +53,7 @@ pub use inputs::{
 pub use layout::{Column, Divider, DividerOrientation, Row};
 pub use panel::{Axis, Frame, Island, SurfaceKind};
 pub use popover::{Popover, PopoverPlacement, compute_popover_origin};
+pub use scroll_edge_fade::{ScrollEdgeFade, scroll_edge_fade_strengths};
 pub use scrollbar::{
     Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics, ScrollbarVisibility, compute_scrollbar_thumb,
     scroll_offset_for_thumb_position,

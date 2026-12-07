@@ -5,6 +5,8 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::data::nodes::SocketKey;
+
 /// Toolbar category grouping for placeable nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeCategory {
@@ -486,6 +488,7 @@ pub enum NodeKind {
     Channels,
     Hsl,
     Threshold,
+    ChromaKey,
     Filters,
     ResizeImage,
     BlendingEffect,
@@ -498,10 +501,13 @@ pub enum NodeKind {
     // Utilities
     Logic,
     NodeGroup,
+    CreateOutline,
+    /// Plugin-defined or forward-compatible custom node.
+    Custom,
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 21] = [
+    pub const ALL: [NodeKind; 23] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
@@ -513,6 +519,7 @@ impl NodeKind {
         NodeKind::Channels,
         NodeKind::Hsl,
         NodeKind::Threshold,
+        NodeKind::ChromaKey,
         NodeKind::Filters,
         NodeKind::ResizeImage,
         NodeKind::BlendingEffect,
@@ -523,6 +530,7 @@ impl NodeKind {
         NodeKind::Sum,
         NodeKind::Logic,
         NodeKind::NodeGroup,
+        NodeKind::CreateOutline,
     ];
 
     pub fn in_category(cat: NodeCategory) -> impl Iterator<Item = NodeKind> {
@@ -542,13 +550,16 @@ impl NodeKind {
             | Self::Channels
             | Self::Hsl
             | Self::Threshold
+            | Self::ChromaKey
             | Self::Filters
             | Self::ResizeImage
             | Self::BlendingEffect
             | Self::Mix
             | Self::Transform => NodeCategory::ImageProcessing,
             Self::Math | Self::VectorXy | Self::Sum => NodeCategory::Math,
-            Self::Logic | Self::NodeGroup => NodeCategory::Utilities,
+            Self::Logic | Self::NodeGroup | Self::CreateOutline | Self::Custom => {
+                NodeCategory::Utilities
+            }
         }
     }
 
@@ -565,6 +576,7 @@ impl NodeKind {
             Self::Channels => "channels",
             Self::Hsl => "hsl",
             Self::Threshold => "threshold",
+            Self::ChromaKey => "chroma_key",
             Self::Filters => "filters",
             Self::ResizeImage => "resize_image",
             Self::BlendingEffect => "blending_effect",
@@ -575,6 +587,8 @@ impl NodeKind {
             Self::Sum => "sum",
             Self::Logic => "logic",
             Self::NodeGroup => "node_group",
+            Self::CreateOutline => "create_outline",
+            Self::Custom => "custom",
         }
     }
 
@@ -591,6 +605,7 @@ impl NodeKind {
             "channels" => Some(Self::Channels),
             "hsl" => Some(Self::Hsl),
             "threshold" => Some(Self::Threshold),
+            "chroma_key" => Some(Self::ChromaKey),
             "filters" => Some(Self::Filters),
             "resize_image" => Some(Self::ResizeImage),
             "blending_effect" => Some(Self::BlendingEffect),
@@ -601,6 +616,8 @@ impl NodeKind {
             "sum" => Some(Self::Sum),
             "logic" => Some(Self::Logic),
             "node_group" => Some(Self::NodeGroup),
+            "create_outline" => Some(Self::CreateOutline),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
     }
@@ -618,6 +635,7 @@ impl NodeKind {
             Self::Channels => "Channels",
             Self::Hsl => "HSL",
             Self::Threshold => "Threshold",
+            Self::ChromaKey => "Chroma Key",
             Self::Filters => "Filters",
             Self::ResizeImage => "Resize Image",
             Self::BlendingEffect => "Blending Effect",
@@ -628,6 +646,8 @@ impl NodeKind {
             Self::Sum => "Sum",
             Self::Logic => "Logic",
             Self::NodeGroup => "Node Group",
+            Self::CreateOutline => "Create Outline",
+            Self::Custom => "Plugin Node",
         }
     }
 
@@ -644,6 +664,7 @@ impl NodeKind {
             Self::Channels => "adjustments-horizontal",
             Self::Hsl => "palette",
             Self::Threshold => "contrast",
+            Self::ChromaKey => "color-picker",
             Self::Filters => "grid-dots",
             Self::ResizeImage => "resize",
             Self::BlendingEffect => "layers-intersect",
@@ -654,6 +675,8 @@ impl NodeKind {
             Self::Sum => "sum",
             Self::Logic => "git-fork",
             Self::NodeGroup => "box",
+            Self::CreateOutline => "vector-bezier",
+            Self::Custom => "plug",
         }
     }
 
@@ -678,6 +701,9 @@ impl NodeKind {
             }
             Self::Hsl => "Adjust Hue, Saturation, and Lightness.",
             Self::Threshold => "Convert image to binary black/white by luminance cutoff.",
+            Self::ChromaKey => {
+                "Keys out a target color in YCbCr space with generalized despill and matte refinement. Outputs straight RGBA and a BW matte."
+            }
             Self::Filters => "Apply blur, sharpen, emboss, or edge kernels.",
             Self::ResizeImage => {
                 "Resize an image. W and H set the output size and stay editable when those sockets are connected. Connected sockets are the base size for Scale, Long edge, and the ratio lock."
@@ -696,6 +722,10 @@ impl NodeKind {
             Self::Sum => "Sum every number wired into Values.",
             Self::Logic => "Boolean logic gate (AND, OR, XOR, NAND).",
             Self::NodeGroup => "Passes a name and a number through one reusable port pair.",
+            Self::CreateOutline => {
+                "Converts a connected Text object into editable vector glyph outlines."
+            }
+            Self::Custom => "Plugin-defined processing node.",
         }
     }
 
@@ -726,6 +756,7 @@ impl NodeKind {
     pub const fn default_width(self) -> f32 {
         match self {
             Self::Value | Self::Output | Self::Sum => 200.0,
+            Self::ChromaKey => 260.0,
             Self::ImageOutput => 264.0,
             Self::Blank => 280.0,
             _ => 240.0,
@@ -1112,6 +1143,61 @@ fn sanitize_blank_length(length: f32, unit: BlankUnit, ppi: f32, fallback_px: f3
     unit.from_pixels(rounded.clamp(1.0, BlankUnit::MAX_EDGE), ppi)
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
+/// UI and validation type for a schema-driven custom node parameter.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CustomParamKind {
+    Float { min: f32, max: f32, step: f32 },
+    Int { min: i64, max: i64 },
+    Bool,
+    String,
+    Enum { options: Vec<String> },
+    Color,
+}
+
+/// Declarative parameter definition for a [`NodeParams::Custom`] node.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CustomNodeParamDef {
+    pub key: String,
+    pub label: String,
+    pub kind: CustomParamKind,
+    #[serde(default)]
+    pub default: serde_json::Value,
+}
+
+/// Payload for plugin-defined or forward-compatible custom nodes.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CustomNodeData {
+    pub type_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub sockets: Vec<crate::data::nodes::SocketDef>,
+    #[serde(default)]
+    pub param_defs: Vec<CustomNodeParamDef>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+impl Default for CustomNodeData {
+    fn default() -> Self {
+        Self {
+            type_id: "custom.node".to_string(),
+            title: "Plugin Node".to_string(),
+            schema_version: 1,
+            sockets: Vec::new(),
+            param_defs: Vec::new(),
+            params: serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
+}
+
 /// Kind-specific node parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeParams {
@@ -1166,6 +1252,19 @@ pub enum NodeParams {
     Threshold {
         threshold: f32,
     },
+    ChromaKey {
+        key_r: f32,
+        key_g: f32,
+        key_b: f32,
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+        clip_black: f32,
+        clip_white: f32,
+        choke: f32,
+        feather: f32,
+        invert_matte: bool,
+    },
     Filters {
         filter: FilterMode,
         radius: f32,
@@ -1207,6 +1306,10 @@ pub enum NodeParams {
         b: bool,
     },
     NodeGroup,
+    CreateOutline {
+        split_by_color: bool,
+    },
+    Custom(CustomNodeData),
 }
 
 impl NodeParams {
@@ -1256,6 +1359,19 @@ impl NodeParams {
                 lightness: 0.0,
             },
             NodeKind::Threshold => Self::Threshold { threshold: 128.0 },
+            NodeKind::ChromaKey => Self::ChromaKey {
+                key_r: 0.0,
+                key_g: 177.0,
+                key_b: 64.0,
+                similarity: 25.0,
+                smoothness: 12.0,
+                spill: 50.0,
+                clip_black: 0.0,
+                clip_white: 100.0,
+                choke: 0.0,
+                feather: 0.0,
+                invert_matte: false,
+            },
             NodeKind::Filters => Self::Filters {
                 filter: FilterMode::GaussianBlur,
                 radius: 2.0,
@@ -1292,6 +1408,10 @@ impl NodeParams {
                 b: false,
             },
             NodeKind::NodeGroup => Self::NodeGroup,
+            NodeKind::CreateOutline => Self::CreateOutline {
+                split_by_color: true,
+            },
+            NodeKind::Custom => Self::Custom(CustomNodeData::default()),
         }
     }
 
@@ -1344,6 +1464,7 @@ impl NodeParams {
             Self::Channels { .. } => NodeKind::Channels,
             Self::Hsl { .. } => NodeKind::Hsl,
             Self::Threshold { .. } => NodeKind::Threshold,
+            Self::ChromaKey { .. } => NodeKind::ChromaKey,
             Self::Filters { .. } => NodeKind::Filters,
             Self::ResizeImage { .. } => NodeKind::ResizeImage,
             Self::BlendingEffect { .. } => NodeKind::BlendingEffect,
@@ -1353,6 +1474,8 @@ impl NodeParams {
             Self::Sum => NodeKind::Sum,
             Self::Logic { .. } => NodeKind::Logic,
             Self::NodeGroup => NodeKind::NodeGroup,
+            Self::CreateOutline { .. } => NodeKind::CreateOutline,
+            Self::Custom(_) => NodeKind::Custom,
         }
     }
 
@@ -1455,6 +1578,30 @@ impl NodeParams {
             Self::Threshold { threshold } => {
                 *threshold = clamp_finite(*threshold, 0.0, 255.0, 128.0);
             }
+            Self::ChromaKey {
+                key_r,
+                key_g,
+                key_b,
+                similarity,
+                smoothness,
+                spill,
+                clip_black,
+                clip_white,
+                choke,
+                feather,
+                ..
+            } => {
+                *key_r = clamp_finite(*key_r, 0.0, 255.0, 0.0);
+                *key_g = clamp_finite(*key_g, 0.0, 255.0, 177.0);
+                *key_b = clamp_finite(*key_b, 0.0, 255.0, 64.0);
+                *similarity = clamp_finite(*similarity, 0.0, 100.0, 25.0);
+                *smoothness = clamp_finite(*smoothness, 0.0, 100.0, 12.0);
+                *spill = clamp_finite(*spill, 0.0, 100.0, 50.0);
+                *clip_black = clamp_finite(*clip_black, 0.0, 100.0, 0.0);
+                *clip_white = clamp_finite(*clip_white, 0.0, 100.0, 100.0);
+                *choke = clamp_finite(*choke, -16.0, 16.0, 0.0);
+                *feather = clamp_finite(*feather, 0.0, 32.0, 0.0);
+            }
             Self::Filters { radius, .. } => {
                 *radius = clamp_finite(*radius, 0.0, 64.0, 2.0);
             }
@@ -1500,11 +1647,20 @@ impl NodeParams {
                     *name = cleaned;
                 }
             }
+            Self::Custom(custom) => {
+                if custom.schema_version == 0 {
+                    custom.schema_version = 1;
+                }
+                if !custom.params.is_object() {
+                    custom.params = serde_json::Value::Object(serde_json::Map::new());
+                }
+            }
             Self::Output
             | Self::ImageInput { .. }
             | Self::Sum
             | Self::Logic { .. }
-            | Self::NodeGroup => {}
+            | Self::NodeGroup
+            | Self::CreateOutline { .. } => {}
         }
     }
 
@@ -1578,6 +1734,31 @@ impl NodeParams {
                 lightness.to_bits().hash(state);
             }
             Self::Threshold { threshold } => threshold.to_bits().hash(state),
+            Self::ChromaKey {
+                key_r,
+                key_g,
+                key_b,
+                similarity,
+                smoothness,
+                spill,
+                clip_black,
+                clip_white,
+                choke,
+                feather,
+                invert_matte,
+            } => {
+                key_r.to_bits().hash(state);
+                key_g.to_bits().hash(state);
+                key_b.to_bits().hash(state);
+                similarity.to_bits().hash(state);
+                smoothness.to_bits().hash(state);
+                spill.to_bits().hash(state);
+                clip_black.to_bits().hash(state);
+                clip_white.to_bits().hash(state);
+                choke.to_bits().hash(state);
+                feather.to_bits().hash(state);
+                invert_matte.hash(state);
+            }
             Self::Filters { filter, radius } => {
                 filter.hash(state);
                 radius.to_bits().hash(state);
@@ -1624,8 +1805,1053 @@ impl NodeParams {
                 a.hash(state);
                 b.hash(state);
             }
+            Self::CreateOutline { split_by_color } => {
+                split_by_color.hash(state);
+            }
+            Self::Custom(custom) => {
+                custom.type_id.hash(state);
+                custom.schema_version.hash(state);
+                if let Ok(canonical) = serde_json::to_string(&custom.params) {
+                    canonical.hash(state);
+                }
+            }
         }
     }
+
+    pub fn has_resettable_params(&self) -> bool {
+        match self {
+            Self::Output | Self::Sum | Self::NodeGroup | Self::ImageOutput(_) => false,
+            Self::Custom(custom) => !custom.param_defs.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub fn can_reset_param(&self, key: &str) -> bool {
+        match self {
+            Self::Value { .. } => key == "value",
+            Self::Math { .. } => matches!(key, "op" | "a" | "b"),
+            Self::Invert { .. } => key == "amount",
+            Self::Levels { .. } => matches!(
+                key,
+                "in_black" | "in_white" | "gamma" | "out_black" | "out_white"
+            ),
+            Self::ImageInput { .. } => key == "source",
+            Self::Blank { .. } => {
+                matches!(
+                    key,
+                    "width" | "height" | "unit" | "ppi" | "background" | "color"
+                )
+            }
+            Self::RgbColor { .. } => matches!(key, "r" | "g" | "bl"),
+            Self::Channels {
+                custom_channels, ..
+            } => key == "mode" || parse_custom_channel_index(key, custom_channels.len()).is_some(),
+            Self::Hsl { .. } => matches!(key, "hue" | "saturation" | "lightness"),
+            Self::Threshold { .. } => key == "threshold",
+            Self::ChromaKey { .. } => matches!(
+                key,
+                "key_color"
+                    | "similarity"
+                    | "smoothness"
+                    | "spill"
+                    | "clip_black"
+                    | "clip_white"
+                    | "choke"
+                    | "feather"
+                    | "invert_matte"
+            ),
+            Self::Filters { .. } => matches!(key, "filter" | "radius"),
+            Self::ResizeImage { .. } => {
+                matches!(
+                    key,
+                    "filter" | "fit" | "out-w" | "out-h" | "scale" | "long-edge"
+                )
+            }
+            Self::BlendingEffect { .. } => matches!(key, "blend" | "opacity"),
+            Self::Mix { .. } => key == "factor",
+            Self::Transform { .. } => matches!(key, "x" | "y" | "rotation" | "scale"),
+            Self::VectorXy { .. } => matches!(key, "mode" | "x" | "y"),
+            Self::Logic { .. } => matches!(key, "op" | "a" | "b"),
+            Self::CreateOutline { .. } => key == "split_by_color",
+            Self::Custom(custom) => custom.param_defs.iter().any(|d| d.key == key),
+            Self::Output | Self::Sum | Self::NodeGroup | Self::ImageOutput(_) => false,
+        }
+    }
+
+    pub fn is_param_default(&self, key: &str) -> bool {
+        let def = Self::default_for(self.kind());
+        match (self, &def) {
+            (Self::Value { value }, Self::Value { value: d_val }) => {
+                if key == "value" {
+                    f32_eq(*value, *d_val)
+                } else {
+                    true
+                }
+            }
+            (
+                Self::Math { op, a, b },
+                Self::Math {
+                    op: d_op,
+                    a: d_a,
+                    b: d_b,
+                },
+            ) => match key {
+                "op" => op == d_op,
+                "a" => f32_eq(*a, *d_a),
+                "b" => f32_eq(*b, *d_b),
+                _ => true,
+            },
+            (Self::Invert { amount }, Self::Invert { amount: d_amt }) => {
+                if key == "amount" {
+                    f32_eq(*amount, *d_amt)
+                } else {
+                    true
+                }
+            }
+            (
+                Self::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                },
+                Self::Levels {
+                    in_black: d_ib,
+                    in_white: d_iw,
+                    gamma: d_gm,
+                    out_black: d_ob,
+                    out_white: d_ow,
+                },
+            ) => match key {
+                "in_black" => f32_eq(*in_black, *d_ib),
+                "in_white" => f32_eq(*in_white, *d_iw),
+                "gamma" => f32_eq(*gamma, *d_gm),
+                "out_black" => f32_eq(*out_black, *d_ob),
+                "out_white" => f32_eq(*out_white, *d_ow),
+                _ => true,
+            },
+            (Self::ImageInput { source }, Self::ImageInput { source: d_src }) => {
+                if key == "source" {
+                    source == d_src
+                } else {
+                    true
+                }
+            }
+            (
+                Self::Blank {
+                    width,
+                    height,
+                    unit,
+                    ppi,
+                    background,
+                    r,
+                    g,
+                    b,
+                },
+                Self::Blank {
+                    width: d_w,
+                    height: d_h,
+                    unit: d_unit,
+                    ppi: d_ppi,
+                    background: d_bg,
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                },
+            ) => match key {
+                "width" => f32_eq(*width, unit.from_pixels(*d_w, *ppi)),
+                "height" => f32_eq(*height, unit.from_pixels(*d_h, *ppi)),
+                "unit" => unit == d_unit,
+                "ppi" => f32_eq(*ppi, *d_ppi),
+                "background" => background == d_bg,
+                "color" => f32_eq(*r, *d_r) && f32_eq(*g, *d_g) && f32_eq(*b, *d_b),
+                _ => true,
+            },
+            (
+                Self::RgbColor { r, g, b },
+                Self::RgbColor {
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                },
+            ) => match key {
+                "r" => f32_eq(*r, *d_r),
+                "g" => f32_eq(*g, *d_g),
+                "bl" => f32_eq(*b, *d_b),
+                _ => true,
+            },
+            (
+                Self::Channels {
+                    mode,
+                    custom_channels,
+                },
+                Self::Channels { mode: d_mode, .. },
+            ) => {
+                if key == "mode" {
+                    mode == d_mode
+                } else if let Some(idx) = parse_custom_channel_index(key, custom_channels.len()) {
+                    custom_channels[idx] == default_custom_channel_name(idx)
+                } else {
+                    true
+                }
+            }
+            (
+                Self::Hsl {
+                    hue,
+                    saturation,
+                    lightness,
+                },
+                Self::Hsl {
+                    hue: d_h,
+                    saturation: d_s,
+                    lightness: d_l,
+                },
+            ) => match key {
+                "hue" => f32_eq(*hue, *d_h),
+                "saturation" => f32_eq(*saturation, *d_s),
+                "lightness" => f32_eq(*lightness, *d_l),
+                _ => true,
+            },
+            (Self::Threshold { threshold }, Self::Threshold { threshold: d_t }) => {
+                if key == "threshold" {
+                    f32_eq(*threshold, *d_t)
+                } else {
+                    true
+                }
+            }
+            (
+                Self::ChromaKey {
+                    key_r,
+                    key_g,
+                    key_b,
+                    similarity,
+                    smoothness,
+                    spill,
+                    clip_black,
+                    clip_white,
+                    choke,
+                    feather,
+                    invert_matte,
+                },
+                Self::ChromaKey {
+                    key_r: d_kr,
+                    key_g: d_kg,
+                    key_b: d_kb,
+                    similarity: d_sim,
+                    smoothness: d_smo,
+                    spill: d_sp,
+                    clip_black: d_cb,
+                    clip_white: d_cw,
+                    choke: d_ch,
+                    feather: d_fe,
+                    invert_matte: d_inv,
+                },
+            ) => match key {
+                "key_color" => {
+                    f32_eq(*key_r, *d_kr) && f32_eq(*key_g, *d_kg) && f32_eq(*key_b, *d_kb)
+                }
+                "similarity" => f32_eq(*similarity, *d_sim),
+                "smoothness" => f32_eq(*smoothness, *d_smo),
+                "spill" => f32_eq(*spill, *d_sp),
+                "clip_black" => f32_eq(*clip_black, *d_cb),
+                "clip_white" => f32_eq(*clip_white, *d_cw),
+                "choke" => f32_eq(*choke, *d_ch),
+                "feather" => f32_eq(*feather, *d_fe),
+                "invert_matte" => invert_matte == d_inv,
+                _ => true,
+            },
+            (
+                Self::Filters { filter, radius },
+                Self::Filters {
+                    filter: d_f,
+                    radius: d_r,
+                },
+            ) => match key {
+                "filter" => filter == d_f,
+                "radius" => f32_eq(*radius, *d_r),
+                _ => true,
+            },
+            (
+                Self::ResizeImage {
+                    filter,
+                    fit,
+                    width,
+                    height,
+                    scale,
+                    long_edge,
+                    ..
+                },
+                Self::ResizeImage {
+                    filter: d_f,
+                    fit: d_fit,
+                    width: d_w,
+                    height: d_h,
+                    scale: d_sc,
+                    long_edge: d_le,
+                    ..
+                },
+            ) => match key {
+                "filter" => filter == d_f,
+                "fit" => fit == d_fit,
+                "out-w" => width == d_w,
+                "out-h" => height == d_h,
+                "scale" => f32_eq(*scale, *d_sc),
+                "long-edge" => long_edge == d_le,
+                _ => true,
+            },
+            (
+                Self::BlendingEffect { mode, opacity },
+                Self::BlendingEffect {
+                    mode: d_m,
+                    opacity: d_op,
+                },
+            ) => match key {
+                "blend" => mode == d_m,
+                "opacity" => f32_eq(*opacity, *d_op),
+                _ => true,
+            },
+            (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
+                if key == "factor" {
+                    f32_eq(*factor, *d_f)
+                } else {
+                    true
+                }
+            }
+            (
+                Self::Transform {
+                    x,
+                    y,
+                    rotation,
+                    scale,
+                },
+                Self::Transform {
+                    x: d_x,
+                    y: d_y,
+                    rotation: d_rot,
+                    scale: d_sc,
+                },
+            ) => match key {
+                "x" => f32_eq(*x, *d_x),
+                "y" => f32_eq(*y, *d_y),
+                "rotation" => f32_eq(*rotation, *d_rot),
+                "scale" => f32_eq(*scale, *d_sc),
+                _ => true,
+            },
+            (
+                Self::VectorXy { mode, x, y },
+                Self::VectorXy {
+                    mode: d_m,
+                    x: d_x,
+                    y: d_y,
+                },
+            ) => match key {
+                "mode" => mode == d_m,
+                "x" => f32_eq(*x, *d_x),
+                "y" => f32_eq(*y, *d_y),
+                _ => true,
+            },
+            (
+                Self::Logic { op, a, b },
+                Self::Logic {
+                    op: d_op,
+                    a: d_a,
+                    b: d_b,
+                },
+            ) => match key {
+                "op" => op == d_op,
+                "a" => a == d_a,
+                "b" => b == d_b,
+                _ => true,
+            },
+            (
+                Self::CreateOutline { split_by_color },
+                Self::CreateOutline {
+                    split_by_color: d_split,
+                },
+            ) => {
+                if key == "split_by_color" {
+                    split_by_color == d_split
+                } else {
+                    true
+                }
+            }
+            (Self::Custom(custom), _) => custom
+                .param_defs
+                .iter()
+                .find(|d| d.key == key)
+                .is_none_or(|d| custom.params.get(&d.key).is_none_or(|v| v == &d.default)),
+            _ => true,
+        }
+    }
+
+    pub fn reset_param(&mut self, key: &str) -> bool {
+        let before = self.clone();
+        let def = Self::default_for(self.kind());
+        match (&mut *self, &def) {
+            (Self::Value { value }, Self::Value { value: d_val }) => {
+                if key == "value" {
+                    *value = *d_val;
+                }
+            }
+            (
+                Self::Math { op, a, b },
+                Self::Math {
+                    op: d_op,
+                    a: d_a,
+                    b: d_b,
+                },
+            ) => match key {
+                "op" => *op = *d_op,
+                "a" => *a = *d_a,
+                "b" => *b = *d_b,
+                _ => {}
+            },
+            (Self::Invert { amount }, Self::Invert { amount: d_amt }) => {
+                if key == "amount" {
+                    *amount = *d_amt;
+                }
+            }
+            (
+                Self::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                },
+                Self::Levels {
+                    in_black: d_ib,
+                    in_white: d_iw,
+                    gamma: d_gm,
+                    out_black: d_ob,
+                    out_white: d_ow,
+                },
+            ) => match key {
+                "in_black" => *in_black = *d_ib,
+                "in_white" => *in_white = *d_iw,
+                "gamma" => *gamma = *d_gm,
+                "out_black" => *out_black = *d_ob,
+                "out_white" => *out_white = *d_ow,
+                _ => {}
+            },
+            (Self::ImageInput { source }, Self::ImageInput { source: d_src }) => {
+                if key == "source" {
+                    *source = d_src.clone();
+                }
+            }
+            (
+                Self::Blank {
+                    width,
+                    height,
+                    unit,
+                    ppi,
+                    background,
+                    r,
+                    g,
+                    b,
+                },
+                Self::Blank {
+                    width: d_w,
+                    height: d_h,
+                    unit: d_unit,
+                    ppi: d_ppi,
+                    background: d_bg,
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                },
+            ) => match key {
+                "width" => *width = unit.from_pixels(*d_w, *ppi),
+                "height" => *height = unit.from_pixels(*d_h, *ppi),
+                "unit" => {
+                    if *unit != *d_unit {
+                        *width = BlankUnit::convert(*width, *unit, *d_unit, *ppi);
+                        *height = BlankUnit::convert(*height, *unit, *d_unit, *ppi);
+                        *unit = *d_unit;
+                    }
+                }
+                "ppi" => *ppi = *d_ppi,
+                "background" => *background = *d_bg,
+                "color" => {
+                    *r = *d_r;
+                    *g = *d_g;
+                    *b = *d_b;
+                }
+                _ => {}
+            },
+            (
+                Self::RgbColor { r, g, b },
+                Self::RgbColor {
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                },
+            ) => match key {
+                "r" => *r = *d_r,
+                "g" => *g = *d_g,
+                "bl" => *b = *d_b,
+                _ => {}
+            },
+            (
+                Self::Channels {
+                    mode,
+                    custom_channels,
+                },
+                Self::Channels { mode: d_mode, .. },
+            ) => {
+                if key == "mode" {
+                    *mode = *d_mode;
+                } else if let Some(idx) = parse_custom_channel_index(key, custom_channels.len()) {
+                    custom_channels[idx] = default_custom_channel_name(idx);
+                }
+            }
+            (
+                Self::Hsl {
+                    hue,
+                    saturation,
+                    lightness,
+                },
+                Self::Hsl {
+                    hue: d_h,
+                    saturation: d_s,
+                    lightness: d_l,
+                },
+            ) => match key {
+                "hue" => *hue = *d_h,
+                "saturation" => *saturation = *d_s,
+                "lightness" => *lightness = *d_l,
+                _ => {}
+            },
+            (Self::Threshold { threshold }, Self::Threshold { threshold: d_t }) => {
+                if key == "threshold" {
+                    *threshold = *d_t;
+                }
+            }
+            (
+                Self::ChromaKey {
+                    key_r,
+                    key_g,
+                    key_b,
+                    similarity,
+                    smoothness,
+                    spill,
+                    clip_black,
+                    clip_white,
+                    choke,
+                    feather,
+                    invert_matte,
+                },
+                Self::ChromaKey {
+                    key_r: d_kr,
+                    key_g: d_kg,
+                    key_b: d_kb,
+                    similarity: d_sim,
+                    smoothness: d_smo,
+                    spill: d_sp,
+                    clip_black: d_cb,
+                    clip_white: d_cw,
+                    choke: d_ch,
+                    feather: d_fe,
+                    invert_matte: d_inv,
+                },
+            ) => match key {
+                "key_color" => {
+                    *key_r = *d_kr;
+                    *key_g = *d_kg;
+                    *key_b = *d_kb;
+                }
+                "similarity" => *similarity = *d_sim,
+                "smoothness" => *smoothness = *d_smo,
+                "spill" => *spill = *d_sp,
+                "clip_black" => *clip_black = *d_cb,
+                "clip_white" => *clip_white = *d_cw,
+                "choke" => *choke = *d_ch,
+                "feather" => *feather = *d_fe,
+                "invert_matte" => *invert_matte = *d_inv,
+                _ => {}
+            },
+            (
+                Self::Filters { filter, radius },
+                Self::Filters {
+                    filter: d_f,
+                    radius: d_r,
+                },
+            ) => match key {
+                "filter" => *filter = *d_f,
+                "radius" => *radius = *d_r,
+                _ => {}
+            },
+            (
+                Self::ResizeImage {
+                    filter,
+                    fit,
+                    width,
+                    height,
+                    scale,
+                    long_edge,
+                    ..
+                },
+                Self::ResizeImage {
+                    filter: d_f,
+                    fit: d_fit,
+                    width: d_w,
+                    height: d_h,
+                    scale: d_sc,
+                    long_edge: d_le,
+                    ..
+                },
+            ) => match key {
+                "filter" => *filter = *d_f,
+                "fit" => *fit = *d_fit,
+                "out-w" => *width = *d_w,
+                "out-h" => *height = *d_h,
+                "scale" => *scale = *d_sc,
+                "long-edge" => *long_edge = *d_le,
+                _ => {}
+            },
+            (
+                Self::BlendingEffect { mode, opacity },
+                Self::BlendingEffect {
+                    mode: d_m,
+                    opacity: d_op,
+                },
+            ) => match key {
+                "blend" => *mode = *d_m,
+                "opacity" => *opacity = *d_op,
+                _ => {}
+            },
+            (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
+                if key == "factor" {
+                    *factor = *d_f;
+                }
+            }
+            (
+                Self::Transform {
+                    x,
+                    y,
+                    rotation,
+                    scale,
+                },
+                Self::Transform {
+                    x: d_x,
+                    y: d_y,
+                    rotation: d_rot,
+                    scale: d_sc,
+                },
+            ) => match key {
+                "x" => *x = *d_x,
+                "y" => *y = *d_y,
+                "rotation" => *rotation = *d_rot,
+                "scale" => *scale = *d_sc,
+                _ => {}
+            },
+            (
+                Self::VectorXy { mode, x, y },
+                Self::VectorXy {
+                    mode: d_m,
+                    x: d_x,
+                    y: d_y,
+                },
+            ) => match key {
+                "mode" => *mode = *d_m,
+                "x" => *x = *d_x,
+                "y" => *y = *d_y,
+                _ => {}
+            },
+            (
+                Self::Logic { op, a, b },
+                Self::Logic {
+                    op: d_op,
+                    a: d_a,
+                    b: d_b,
+                },
+            ) => match key {
+                "op" => *op = *d_op,
+                "a" => *a = *d_a,
+                "b" => *b = *d_b,
+                _ => {}
+            },
+            (
+                Self::CreateOutline { split_by_color },
+                Self::CreateOutline {
+                    split_by_color: d_split,
+                },
+            ) => {
+                if key == "split_by_color" {
+                    *split_by_color = *d_split;
+                }
+            }
+            (Self::Custom(custom), _) => {
+                if let Some(default_val) = custom
+                    .param_defs
+                    .iter()
+                    .find(|d| d.key == key)
+                    .map(|d| d.default.clone())
+                    && custom.params.get(key).is_some_and(|v| v != &default_val)
+                {
+                    if !custom.params.is_object() {
+                        custom.params = serde_json::Value::Object(serde_json::Map::new());
+                    }
+                    if let Some(map) = custom.params.as_object_mut() {
+                        map.insert(key.to_string(), default_val);
+                    }
+                }
+            }
+            _ => {}
+        }
+        &before != self
+    }
+
+    pub fn reset_undriven_params(&mut self, is_driven: impl Fn(SocketKey) -> bool) -> bool {
+        let before = self.clone();
+        let def = Self::default_for(self.kind());
+        match (&mut *self, &def) {
+            (Self::Value { value }, Self::Value { value: d_val }) => {
+                *value = *d_val;
+            }
+            (
+                Self::Math { op, a, b },
+                Self::Math {
+                    op: d_op,
+                    a: d_a,
+                    b: d_b,
+                },
+            ) => {
+                *op = *d_op;
+                if !is_driven(SocketKey::A) {
+                    *a = *d_a;
+                }
+                if !is_driven(SocketKey::B) {
+                    *b = *d_b;
+                }
+            }
+            (Self::Invert { amount }, Self::Invert { amount: d_amt }) => {
+                if !is_driven(SocketKey::AMOUNT) {
+                    *amount = *d_amt;
+                }
+            }
+            (
+                Self::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                },
+                Self::Levels {
+                    in_black: d_ib,
+                    in_white: d_iw,
+                    gamma: d_gm,
+                    out_black: d_ob,
+                    out_white: d_ow,
+                },
+            ) => {
+                if !is_driven(SocketKey::IN_BLACK) {
+                    *in_black = *d_ib;
+                }
+                if !is_driven(SocketKey::IN_WHITE) {
+                    *in_white = *d_iw;
+                }
+                if !is_driven(SocketKey::GAMMA) {
+                    *gamma = *d_gm;
+                }
+                if !is_driven(SocketKey::OUT_BLACK) {
+                    *out_black = *d_ob;
+                }
+                if !is_driven(SocketKey::OUT_WHITE) {
+                    *out_white = *d_ow;
+                }
+            }
+            (Self::ImageInput { source }, Self::ImageInput { source: d_src }) => {
+                *source = d_src.clone();
+            }
+            (
+                Self::Blank {
+                    width,
+                    height,
+                    unit,
+                    ppi,
+                    background,
+                    r,
+                    g,
+                    b,
+                },
+                Self::Blank {
+                    width: d_w,
+                    height: d_h,
+                    unit: d_unit,
+                    ppi: d_ppi,
+                    background: d_bg,
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                },
+            ) => {
+                if !is_driven(SocketKey::PPI) {
+                    *ppi = *d_ppi;
+                }
+                if !is_driven(SocketKey::UNIT) && *unit != *d_unit {
+                    *unit = *d_unit;
+                }
+                if !is_driven(SocketKey::WIDTH) {
+                    *width = unit.from_pixels(*d_w, *ppi);
+                }
+                if !is_driven(SocketKey::HEIGHT) {
+                    *height = unit.from_pixels(*d_h, *ppi);
+                }
+                if !is_driven(SocketKey::BACKGROUND) {
+                    *background = *d_bg;
+                }
+                *r = *d_r;
+                *g = *d_g;
+                *b = *d_b;
+            }
+            (
+                Self::RgbColor { r, g, b },
+                Self::RgbColor {
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                },
+            ) => {
+                if !is_driven(SocketKey::R) {
+                    *r = *d_r;
+                }
+                if !is_driven(SocketKey::G) {
+                    *g = *d_g;
+                }
+                if !is_driven(SocketKey::BL) {
+                    *b = *d_b;
+                }
+            }
+            (Self::Channels { mode, .. }, Self::Channels { mode: d_mode, .. }) => {
+                *mode = *d_mode;
+            }
+            (
+                Self::Hsl {
+                    hue,
+                    saturation,
+                    lightness,
+                },
+                Self::Hsl {
+                    hue: d_h,
+                    saturation: d_s,
+                    lightness: d_l,
+                },
+            ) => {
+                if !is_driven(SocketKey::HUE) {
+                    *hue = *d_h;
+                }
+                if !is_driven(SocketKey::SATURATION) {
+                    *saturation = *d_s;
+                }
+                if !is_driven(SocketKey::LIGHTNESS) {
+                    *lightness = *d_l;
+                }
+            }
+            (Self::Threshold { threshold }, Self::Threshold { threshold: d_t }) => {
+                if !is_driven(SocketKey::THRESHOLD) {
+                    *threshold = *d_t;
+                }
+            }
+            (
+                Self::ChromaKey {
+                    key_r,
+                    key_g,
+                    key_b,
+                    similarity,
+                    smoothness,
+                    spill,
+                    clip_black,
+                    clip_white,
+                    choke,
+                    feather,
+                    invert_matte,
+                },
+                Self::ChromaKey {
+                    key_r: d_kr,
+                    key_g: d_kg,
+                    key_b: d_kb,
+                    similarity: d_sim,
+                    smoothness: d_smo,
+                    spill: d_sp,
+                    clip_black: d_cb,
+                    clip_white: d_cw,
+                    choke: d_ch,
+                    feather: d_fe,
+                    invert_matte: d_inv,
+                },
+            ) => {
+                *key_r = *d_kr;
+                *key_g = *d_kg;
+                *key_b = *d_kb;
+                if !is_driven(SocketKey::SIMILARITY) {
+                    *similarity = *d_sim;
+                }
+                if !is_driven(SocketKey::SMOOTHNESS) {
+                    *smoothness = *d_smo;
+                }
+                if !is_driven(SocketKey::SPILL) {
+                    *spill = *d_sp;
+                }
+                if !is_driven(SocketKey::CLIP_BLACK) {
+                    *clip_black = *d_cb;
+                }
+                if !is_driven(SocketKey::CLIP_WHITE) {
+                    *clip_white = *d_cw;
+                }
+                if !is_driven(SocketKey::CHOKE) {
+                    *choke = *d_ch;
+                }
+                if !is_driven(SocketKey::FEATHER) {
+                    *feather = *d_fe;
+                }
+                if !is_driven(SocketKey::INVERT_MATTE) {
+                    *invert_matte = *d_inv;
+                }
+            }
+            (
+                Self::Filters { filter, radius },
+                Self::Filters {
+                    filter: d_f,
+                    radius: d_r,
+                },
+            ) => {
+                *filter = *d_f;
+                if !is_driven(SocketKey::RADIUS) {
+                    *radius = *d_r;
+                }
+            }
+            (this @ Self::ResizeImage { .. }, Self::ResizeImage { .. }) => {
+                *this = def;
+            }
+            (
+                Self::BlendingEffect { mode, opacity },
+                Self::BlendingEffect {
+                    mode: d_m,
+                    opacity: d_op,
+                },
+            ) => {
+                *mode = *d_m;
+                if !is_driven(SocketKey::OPACITY) {
+                    *opacity = *d_op;
+                }
+            }
+            (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
+                if !is_driven(SocketKey::FACTOR) {
+                    *factor = *d_f;
+                }
+            }
+            (
+                Self::Transform {
+                    x,
+                    y,
+                    rotation,
+                    scale,
+                },
+                Self::Transform {
+                    x: d_x,
+                    y: d_y,
+                    rotation: d_rot,
+                    scale: d_sc,
+                },
+            ) => {
+                if !is_driven(SocketKey::X) {
+                    *x = *d_x;
+                }
+                if !is_driven(SocketKey::Y) {
+                    *y = *d_y;
+                }
+                if !is_driven(SocketKey::ROTATION) {
+                    *rotation = *d_rot;
+                }
+                if !is_driven(SocketKey::SCALE) {
+                    *scale = *d_sc;
+                }
+            }
+            (
+                Self::VectorXy { mode, x, y },
+                Self::VectorXy {
+                    mode: d_m,
+                    x: d_x,
+                    y: d_y,
+                },
+            ) => {
+                *mode = *d_m;
+                if !is_driven(SocketKey::X) {
+                    *x = *d_x;
+                }
+                if !is_driven(SocketKey::Y) {
+                    *y = *d_y;
+                }
+            }
+            (
+                Self::Logic { op, a, b },
+                Self::Logic {
+                    op: d_op,
+                    a: d_a,
+                    b: d_b,
+                },
+            ) => {
+                *op = *d_op;
+                if !is_driven(SocketKey::A) {
+                    *a = *d_a;
+                }
+                if !is_driven(SocketKey::B) {
+                    *b = *d_b;
+                }
+            }
+            (
+                Self::CreateOutline { split_by_color },
+                Self::CreateOutline {
+                    split_by_color: d_split,
+                },
+            ) => {
+                *split_by_color = *d_split;
+            }
+            (Self::Custom(custom), _) => {
+                let updates: Vec<(String, serde_json::Value)> = custom
+                    .param_defs
+                    .iter()
+                    .filter(|d| !SocketKey::intern(&d.key).is_some_and(&is_driven))
+                    .filter(|d| custom.params.get(&d.key).is_some_and(|v| v != &d.default))
+                    .map(|d| (d.key.clone(), d.default.clone()))
+                    .collect();
+                if !updates.is_empty() {
+                    if !custom.params.is_object() {
+                        custom.params = serde_json::Value::Object(serde_json::Map::new());
+                    }
+                    if let Some(map) = custom.params.as_object_mut() {
+                        for (k, v) in updates {
+                            map.insert(k, v);
+                        }
+                    }
+                }
+            }
+            (Self::Output | Self::Sum | Self::NodeGroup | Self::ImageOutput(_), _) => {
+                return false;
+            }
+            _ => {}
+        }
+        &before != self
+    }
+
+    pub fn has_non_default_undriven_params(&self, is_driven: impl Fn(SocketKey) -> bool) -> bool {
+        let mut copy = self.clone();
+        copy.reset_undriven_params(is_driven)
+    }
+}
+
+fn f32_eq(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4
+}
+
+fn parse_custom_channel_index(key: &str, len: usize) -> Option<usize> {
+    key.strip_prefix("ch-name-")?
+        .parse::<usize>()
+        .ok()
+        .filter(|&idx| idx < len)
 }
 
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -1709,7 +2935,10 @@ impl NodePayload {
                 _ => 136.0,
             },
             NodeKind::Transform => 184.0,
-            NodeKind::ImageInput | NodeKind::Filters | NodeKind::BlendingEffect => 124.0,
+            NodeKind::ImageInput
+            | NodeKind::Filters
+            | NodeKind::BlendingEffect
+            | NodeKind::CreateOutline => 124.0,
             NodeKind::Blank => match params {
                 NodeParams::Blank {
                     background: BlankBackground::Custom,
@@ -1724,7 +2953,15 @@ impl NodePayload {
             | NodeKind::Logic => 156.0,
             NodeKind::ResizeImage => 188.0,
             NodeKind::Levels => 206.0,
+            NodeKind::ChromaKey => 508.0,
             NodeKind::ImageOutput => 196.0,
+            NodeKind::Custom => match params {
+                NodeParams::Custom(custom) => {
+                    let rows = custom.param_defs.len().max(custom.sockets.len());
+                    (64.0 + (rows as f32) * 28.0).clamp(88.0, 640.0)
+                }
+                _ => 104.0,
+            },
         }
     }
 
@@ -1760,6 +2997,37 @@ impl NodePayload {
             return;
         }
         self.height = Self::computed_height(&self.params, self.collapsed);
+    }
+
+    /// Sanitizes params and updates layout dimensions relative to `previous`
+    /// without clobbering a runtime-measured height when the row layout did not change.
+    pub fn sync_after_edit(&mut self, previous: &Self) {
+        self.params.sanitize();
+        if !self.width_locked {
+            self.width = self.kind().default_width();
+        }
+        if self.height_locked {
+            return;
+        }
+        let prev_est = Self::computed_height(&previous.params, previous.collapsed);
+        let next_est = Self::computed_height(&self.params, self.collapsed);
+        if self.collapsed != previous.collapsed {
+            self.height = (next_est * self.content_scale).clamp(24.0, Self::MAX_HEIGHT);
+        } else if (next_est - prev_est).abs() > 1e-3 {
+            let base = if previous.height.is_finite() && previous.height >= 24.0 {
+                previous.height
+            } else {
+                prev_est
+            };
+            self.height = (base + (next_est - prev_est) * self.content_scale)
+                .clamp(24.0, Self::MAX_HEIGHT);
+        } else if !self.height.is_finite() || self.height < 24.0 {
+            self.height = if previous.height.is_finite() && previous.height >= 24.0 {
+                previous.height
+            } else {
+                next_est
+            };
+        }
     }
 }
 
@@ -2139,5 +3407,296 @@ mod tests {
         // Empty names are preserved during sanitize so users can clear & retype.
         assert_eq!(custom_channels[0], "");
         assert_eq!(custom_channels[1], "Ch1");
+    }
+
+    #[test]
+    fn chroma_key_defaults_and_sanitize() {
+        let defaults = NodeParams::default_for(NodeKind::ChromaKey);
+        assert_eq!(defaults.kind(), NodeKind::ChromaKey);
+        let NodeParams::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        } = defaults
+        else {
+            panic!("chroma_key");
+        };
+        assert_eq!((key_r, key_g, key_b), (0.0, 177.0, 64.0));
+        assert_eq!((similarity, smoothness, spill), (25.0, 12.0, 50.0));
+        assert_eq!((clip_black, clip_white), (0.0, 100.0));
+        assert_eq!((choke, feather), (0.0, 0.0));
+        assert!(!invert_matte);
+
+        let mut dirty = NodeParams::ChromaKey {
+            key_r: f32::NAN,
+            key_g: 999.0,
+            key_b: -20.0,
+            similarity: -5.0,
+            smoothness: 200.0,
+            spill: f32::INFINITY,
+            clip_black: -10.0,
+            clip_white: 150.0,
+            choke: -99.0,
+            feather: 64.0,
+            invert_matte: true,
+        };
+        dirty.sanitize();
+        let NodeParams::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        } = dirty
+        else {
+            panic!("chroma_key");
+        };
+        assert_eq!((key_r, key_g, key_b), (0.0, 255.0, 0.0));
+        assert_eq!((similarity, smoothness, spill), (0.0, 100.0, 50.0));
+        assert_eq!((clip_black, clip_white), (0.0, 100.0));
+        assert_eq!((choke, feather), (-16.0, 32.0));
+        assert!(invert_matte);
+    }
+
+    #[test]
+    fn sync_after_edit_preserves_measured_height_on_param_edits() {
+        let mut prev = NodePayload::new(NodeKind::ChromaKey);
+        prev.height = 520.0;
+        let mut next = prev.clone();
+        if let NodeParams::ChromaKey {
+            ref mut similarity, ..
+        } = next.params
+        {
+            *similarity = 57.7;
+        }
+        next.sync_after_edit(&prev);
+        assert!((next.height - 520.0).abs() < 1e-4);
+
+        let mut ch_prev = NodePayload::new(NodeKind::Channels);
+        ch_prev.height = 150.0;
+        ch_prev.content_scale = 1.5;
+        let mut ch_next = ch_prev.clone();
+        if let NodeParams::Channels {
+            ref mut custom_channels,
+            ..
+        } = ch_next.params
+        {
+            custom_channels.push("Alpha 1".to_string());
+        }
+        ch_next.sync_after_edit(&ch_prev);
+        assert!((ch_next.height - (150.0 + 32.0 * 1.5)).abs() < 1e-4);
+
+        let mut collapsed = prev.clone();
+        collapsed.collapsed = true;
+        collapsed.sync_after_edit(&prev);
+        assert!((collapsed.height - 38.0).abs() < 1e-4);
+
+        let mut expanded = collapsed.clone();
+        expanded.collapsed = false;
+        expanded.sync_after_edit(&collapsed);
+        assert!((expanded.height - 508.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn node_params_reset_param_and_is_default() {
+        let mut inv = NodeParams::Invert { amount: 40.0 };
+        assert!(inv.has_resettable_params());
+        assert!(inv.can_reset_param("amount"));
+        assert!(!inv.can_reset_param("missing"));
+        assert!(!inv.is_param_default("amount"));
+        assert!(inv.reset_param("amount"));
+        assert!(inv.is_param_default("amount"));
+        assert!(!inv.reset_param("amount"));
+
+        let mut levels = NodeParams::Levels {
+            in_black: 15.0,
+            in_white: 220.0,
+            gamma: 1.5,
+            out_black: 0.0,
+            out_white: 255.0,
+        };
+        assert!(!levels.is_param_default("gamma"));
+        assert!(levels.is_param_default("out_black"));
+        assert!(levels.reset_param("gamma"));
+        assert!(levels.is_param_default("gamma"));
+        assert!(!levels.is_param_default("in_black"));
+
+        let mut blank = NodeParams::Blank {
+            width: 10.0,
+            height: 15.0,
+            unit: BlankUnit::Inches,
+            ppi: 300.0,
+            background: BlankBackground::Custom,
+            r: 10.0,
+            g: 20.0,
+            b: 30.0,
+        };
+        assert!(!blank.is_param_default("width"));
+        assert!(!blank.is_param_default("color"));
+        assert!(blank.reset_param("width"));
+        assert!(blank.is_param_default("width"));
+        assert!(blank.reset_param("color"));
+        assert!(blank.is_param_default("color"));
+        assert!(blank.reset_param("unit"));
+        assert!(blank.is_param_default("unit"));
+        if let NodeParams::Blank { width, height, .. } = blank {
+            assert!((width - 1920.0).abs() < 1e-1);
+            assert!((height - (15.0 * 300.0)).abs() < 1e-1);
+        } else {
+            panic!("blank");
+        }
+
+        let mut ck = NodeParams::ChromaKey {
+            key_r: 1.0,
+            key_g: 2.0,
+            key_b: 3.0,
+            similarity: 50.0,
+            smoothness: 12.0,
+            spill: 50.0,
+            clip_black: 0.0,
+            clip_white: 100.0,
+            choke: 0.0,
+            feather: 0.0,
+            invert_matte: true,
+        };
+        assert!(!ck.is_param_default("key_color"));
+        assert!(!ck.is_param_default("invert_matte"));
+        assert!(ck.reset_param("key_color"));
+        assert!(ck.is_param_default("key_color"));
+        assert!(ck.reset_param("invert_matte"));
+        assert!(ck.is_param_default("invert_matte"));
+
+        let mut resize = NodeParams::ResizeImage {
+            filter: ResizeFilter::Nearest,
+            fit: ResizeFit::Scale,
+            width: 800,
+            height: 600,
+            scale: 200.0,
+            long_edge: 1024,
+            lock_ratio: true,
+        };
+        assert!(resize.reset_param("out-w"));
+        assert!(resize.is_param_default("out-w"));
+        assert!(!resize.is_param_default("out-h"));
+
+        let mut channels = NodeParams::Channels {
+            mode: ChannelMode::Combine,
+            custom_channels: vec!["Specular".into()],
+        };
+        assert!(channels.can_reset_param("mode"));
+        assert!(channels.can_reset_param("ch-name-0"));
+        assert!(!channels.can_reset_param("ch-name-1"));
+        assert!(!channels.is_param_default("ch-name-0"));
+        assert!(channels.reset_param("ch-name-0"));
+        assert!(channels.is_param_default("ch-name-0"));
+
+        let mut custom = NodeParams::Custom(CustomNodeData {
+            type_id: "test.node".into(),
+            title: "Test".into(),
+            schema_version: 1,
+            sockets: Vec::new(),
+            param_defs: vec![CustomNodeParamDef {
+                key: "gain".into(),
+                label: "Gain".into(),
+                kind: CustomParamKind::Float {
+                    min: 0.0,
+                    max: 10.0,
+                    step: 0.1,
+                },
+                default: serde_json::json!(1.0),
+            }],
+            params: serde_json::json!({ "gain": 3.5 }),
+        });
+        assert!(custom.has_resettable_params());
+        assert!(custom.can_reset_param("gain"));
+        assert!(!custom.is_param_default("gain"));
+        assert!(custom.reset_param("gain"));
+        assert!(custom.is_param_default("gain"));
+        assert!(!custom.reset_param("gain"));
+
+        assert!(!NodeParams::Output.has_resettable_params());
+        assert!(!NodeParams::Sum.has_resettable_params());
+        assert!(!NodeParams::NodeGroup.has_resettable_params());
+        assert!(!NodeParams::ImageOutput(OutputSettings::default()).has_resettable_params());
+    }
+
+    #[test]
+    fn node_params_reset_undriven_preserves_driven_fields() {
+        let mut levels = NodeParams::Levels {
+            in_black: 20.0,
+            in_white: 200.0,
+            gamma: 2.2,
+            out_black: 10.0,
+            out_white: 240.0,
+        };
+        let driven = |sk: SocketKey| sk == SocketKey::GAMMA || sk == SocketKey::IN_BLACK;
+        assert!(levels.has_non_default_undriven_params(driven));
+        assert!(levels.reset_undriven_params(driven));
+        assert_eq!(
+            levels,
+            NodeParams::Levels {
+                in_black: 20.0,
+                in_white: 255.0,
+                gamma: 2.2,
+                out_black: 0.0,
+                out_white: 255.0,
+            }
+        );
+        // Only driven fields remain non-default, so nothing more to reset.
+        assert!(!levels.has_non_default_undriven_params(driven));
+        assert!(!levels.reset_undriven_params(driven));
+
+        let mut custom = NodeParams::Custom(CustomNodeData {
+            type_id: "test.node".into(),
+            title: "Test".into(),
+            schema_version: 1,
+            sockets: Vec::new(),
+            param_defs: vec![
+                CustomNodeParamDef {
+                    key: "gain".into(),
+                    label: "Gain".into(),
+                    kind: CustomParamKind::Float {
+                        min: 0.0,
+                        max: 10.0,
+                        step: 0.1,
+                    },
+                    default: serde_json::json!(1.0),
+                },
+                CustomNodeParamDef {
+                    key: "bias".into(),
+                    label: "Bias".into(),
+                    kind: CustomParamKind::Float {
+                        min: -1.0,
+                        max: 1.0,
+                        step: 0.1,
+                    },
+                    default: serde_json::json!(0.0),
+                },
+            ],
+            params: serde_json::json!({ "gain": 4.0, "bias": 0.5 }),
+        });
+        let custom_driven = |sk: SocketKey| sk.as_str() == "gain";
+        assert!(custom.reset_undriven_params(custom_driven));
+        if let NodeParams::Custom(data) = &custom {
+            assert_eq!(data.params.get("gain"), Some(&serde_json::json!(4.0)));
+            assert_eq!(data.params.get("bias"), Some(&serde_json::json!(0.0)));
+        } else {
+            panic!("custom");
+        }
+        assert!(!custom.has_non_default_undriven_params(custom_driven));
     }
 }

@@ -31,8 +31,10 @@ impl OneShot for SetTodoList {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.todo_burst == Some(self.id)
-            && session.history.amend_todo_list(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::TodoList, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::TodoList, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -48,7 +50,7 @@ impl OneShot for SetTodoList {
                 after,
             }],
         );
-        session.todo_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::TodoList, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

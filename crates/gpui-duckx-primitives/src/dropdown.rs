@@ -40,6 +40,7 @@ pub struct DropdownOption {
     pub description: Option<SharedString>,
     pub trailing: Option<SharedString>,
     pub color_dot: Option<Color>,
+    pub favorite: Option<bool>,
     pub disabled: bool,
 }
 
@@ -53,6 +54,7 @@ impl DropdownOption {
             description: None,
             trailing: None,
             color_dot: None,
+            favorite: None,
             disabled: false,
         }
     }
@@ -84,6 +86,11 @@ impl DropdownOption {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn favorite(mut self, is_favorite: bool) -> Self {
+        self.favorite = Some(is_favorite);
         self
     }
 }
@@ -1103,7 +1110,9 @@ impl RenderOnce for Dropdown {
                                     .min_h(px(row_h))
                                     .px(px(sizes.inset_x_compact))
                                     .when(opt.description.is_some(), |d| {
-                                        d.py(px(theme.frame.medium.padding + theme.frame.radius_min))
+                                        d.py(
+                                            px(theme.frame.medium.padding + theme.frame.radius_min),
+                                        )
                                     })
                                     .flex()
                                     .flex_row()

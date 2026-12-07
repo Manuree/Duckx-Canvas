@@ -318,80 +318,86 @@ impl Editor {
                 let auto_save_open =
                     self.nodes.output_popover == Some((obj_id, OutputPopoverKind::AutoSave));
                 let has_image_input = doc.connection_to_input(obj_id, SocketKey::IMAGE).is_some();
+                let external_image_preview =
+                    !doc.connected_image_preview_targets(obj_id).is_empty();
                 let save_path_invalid = !has_path || path_missing;
                 let pair_gap = px(action_theme.frame.radius_min.max(1.0));
 
-                let preview_content: AnyElement =
-                    if let Some(image) = sink.and_then(|s| s.preview_image.clone()) {
-                        div()
-                            .relative()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(ImageSource::Render(image))
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Contain),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                UiText::new("Connect image source")
-                                    .xs()
-                                    .muted()
-                                    .theme(action_theme.clone()),
-                            )
-                            .into_any_element()
-                    };
+                if !external_image_preview {
+                    let preview_content: AnyElement =
+                        if let Some(image) = sink.and_then(|s| s.preview_image.clone()) {
+                            let edge_pad = crate::images::gpu_image_edge_pad(&image);
+                            div()
+                                .relative()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    ClampedImage::new(image)
+                                        .edge_pad(edge_pad)
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    UiText::new("Connect image source")
+                                        .xs()
+                                        .muted()
+                                        .theme(action_theme.clone()),
+                                )
+                                .into_any_element()
+                        };
 
-                card = card.child(
-                    NodeField::preview("preview", preview_content)
-                        .show_label(false)
-                        .height(px(116.0))
-                        .fill_height(node.height_locked)
-                        .checkerboard(true),
-                );
+                    card = card.child(
+                        NodeField::preview("preview", preview_content)
+                            .show_label(false)
+                            .height(px(116.0))
+                            .fill_height(node.height_locked)
+                            .checkerboard(true),
+                    );
+                }
 
                 // Minimal icon-only control row: `[Process][Auto Process]`, `photo-scan`, `photo`, `[Save][Auto Save]`, `folder`/`folder-x`.
-                let make_output_popover = |pop_id: String,
-                                           trigger: Button,
-                                           open: bool,
-                                           kind: OutputPopoverKind,
-                                           placement: PopoverPlacement| {
-                    let children = if open {
-                        self.build_output_popover_children(
-                            obj_id, kind, settings, view, theme, density,
-                        )
-                    } else {
-                        Vec::new()
+                let make_output_popover =
+                    |pop_id: String,
+                     trigger: Button,
+                     open: bool,
+                     kind: OutputPopoverKind,
+                     placement: PopoverPlacement| {
+                        let children = if open {
+                            self.build_output_popover_children(
+                                obj_id, kind, settings, view, theme, density,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        Popover::new(SharedString::from(pop_id))
+                            .trigger(trigger)
+                            .open(open)
+                            .placement(placement)
+                            .width(px(236.0))
+                            .col()
+                            .on_close({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if this.nodes.output_popover == Some((obj_id, kind)) {
+                                            this.nodes.output_popover = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .theme(theme.clone())
+                            .density(density)
+                            .children(children)
                     };
-                    Popover::new(SharedString::from(pop_id))
-                        .trigger(trigger)
-                        .open(open)
-                        .placement(placement)
-                        .width(px(236.0))
-                        .col()
-                        .on_close({
-                            let view = view.clone();
-                            move |_, cx| {
-                                view.update(cx, |this, cx| {
-                                    if this.nodes.output_popover == Some((obj_id, kind)) {
-                                        this.nodes.output_popover = None;
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        })
-                        .theme(theme.clone())
-                        .density(density)
-                        .children(children)
-                };
 
                 let play_btn = Button::icon_square("player-play")
                     .id(SharedString::from(format!("out-play-{}", node_key(obj_id))))
@@ -495,9 +501,10 @@ impl Editor {
                     .output_place
                     .as_ref()
                     .is_some_and(|place| place.sink_id == obj_id);
-                let can_place = sink
-                    .and_then(|state| state.preview_image.as_ref())
-                    .is_some();
+                let can_place = sink.is_some_and(|state| {
+                    state.preview_image.is_some()
+                        || (state.preview_rgba.is_some() && state.preview_dims.is_some())
+                });
                 let place_btn = Button::icon_square("photo")
                     .id(SharedString::from(format!(
                         "out-place-{}",
@@ -655,6 +662,7 @@ impl Editor {
                 card = card.child(NodeField::custom("output-actions", actions_row));
 
                 // Status / progress line.
+                let mut showed_idle_dims = false;
                 if let Some(sink) = sink {
                     match &sink.eval_state {
                         SinkEvalUiState::Queued => {
@@ -688,6 +696,7 @@ impl Editor {
                         }
                         SinkEvalUiState::Idle => {
                             if let Some((pw, ph)) = sink.preview_dims {
+                                showed_idle_dims = true;
                                 let mut label = if let Some((fw, fh)) = sink.full_dims {
                                     if (pw, ph) != (fw, fh) {
                                         format!(
@@ -739,6 +748,17 @@ impl Editor {
                             }
                         }
                     }
+                }
+                if external_image_preview
+                    && !has_image_input
+                    && !showed_idle_dims
+                    && sink.is_none_or(|s| matches!(s.eval_state, SinkEvalUiState::Idle))
+                {
+                    card = card.child(NodeField::status(
+                        "state",
+                        NodeStatusKind::Info,
+                        "Connect image source",
+                    ));
                 }
             }
             NodeParams::Output => {

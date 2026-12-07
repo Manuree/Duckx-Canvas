@@ -275,7 +275,7 @@ pub fn paint_linear_gradient(
         height = (height * shrink).round().max(1.0);
     }
     let image = cached_gradient_image(window, gradient, bounds, width as u32, height as u32);
-    let _ = window.paint_image(bounds, Corners::all(corner_radius), image, 0, false);
+    let _ = window.paint_image(bounds, bounds, Corners::all(corner_radius), image, 0, false);
 }
 
 /// Paints a [`ColorFill`] (solid color or multi-stop gradient) inside `bounds`.
@@ -1128,20 +1128,20 @@ impl RenderOnce for SwatchGrid {
                 }
             } else {
                 if let Some(f) = cb_select {
-                    item = item
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            f(swatch, w, cx);
-                        });
+                    item =
+                        item.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                f(swatch, w, cx);
+                            });
                 }
                 if removable && let Some(rm) = cb_remove {
-                    item = item
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
-                            cx.stop_propagation();
-                            rm(swatch, w, cx);
-                        });
+                    item =
+                        item.cursor_pointer()
+                            .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                                cx.stop_propagation();
+                                rm(swatch, w, cx);
+                            });
                 }
             }
 
@@ -1197,7 +1197,7 @@ pub struct ColorPicker {
     label: Option<SharedString>,
     tooltip_title: Option<SharedString>,
     tooltip_description: Option<SharedString>,
-    open: bool,
+    open: Option<bool>,
     inline_panel: bool,
     compact: bool,
     width: Option<Pixels>,
@@ -1217,6 +1217,7 @@ pub struct ColorPicker {
     on_eyedropper: Option<ActionCallback>,
     on_copy: Option<CopyCallback>,
     theme: Option<Theme>,
+    panel_theme: Option<Theme>,
     density: Option<Density>,
 }
 
@@ -1231,7 +1232,7 @@ impl ColorPicker {
             label: None,
             tooltip_title: None,
             tooltip_description: None,
-            open: false,
+            open: None,
             inline_panel: false,
             compact: false,
             width: None,
@@ -1251,6 +1252,7 @@ impl ColorPicker {
             on_eyedropper: None,
             on_copy: None,
             theme: None,
+            panel_theme: None,
             density: None,
         }
     }
@@ -1266,7 +1268,7 @@ impl ColorPicker {
             label: None,
             tooltip_title: None,
             tooltip_description: None,
-            open: false,
+            open: None,
             inline_panel: false,
             compact: false,
             width: None,
@@ -1286,6 +1288,7 @@ impl ColorPicker {
             on_eyedropper: None,
             on_copy: None,
             theme: None,
+            panel_theme: None,
             density: None,
         }
     }
@@ -1326,7 +1329,7 @@ impl ColorPicker {
     }
 
     pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
+        self.open = Some(open);
         self
     }
 
@@ -1434,6 +1437,13 @@ impl ColorPicker {
 
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
+        self
+    }
+
+    /// Optional theme override used for the floating popover panel (for example,
+    /// an unscaled base theme when the trigger lives inside a zoomed `NodeCard`).
+    pub fn panel_theme(mut self, theme: Theme) -> Self {
+        self.panel_theme = Some(theme);
         self
     }
 
@@ -1741,7 +1751,7 @@ impl ColorPicker {
                 .tooltip("Add stop")
                 .on_click(move |w, cx| {
                     if let Some(ref cb) = emit {
-                        w.blur();
+                        w.blur(cx);
                         let next = st_ent.update(cx, |st, cx| {
                             let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
                             let (next, new_idx) = g_clone.add_stop_midpoint(s);
@@ -1768,7 +1778,7 @@ impl ColorPicker {
                 .tooltip("Reverse stops")
                 .on_click(move |w, cx| {
                     if let Some(ref cb) = emit {
-                        w.blur();
+                        w.blur(cx);
                         let next = st_ent.update(cx, |st, cx| {
                             let next = g_clone.reversed();
                             let count = next.stops.len();
@@ -1823,7 +1833,7 @@ impl ColorPicker {
                 .tooltip("Remove stop")
                 .on_click(move |w, cx| {
                     if let Some(ref cb) = emit {
-                        w.blur();
+                        w.blur(cx);
                         let next = st_ent.update(cx, |st, cx| {
                             let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
                             let (next, next_sel) = g_clone.remove_stop(s);
@@ -1906,7 +1916,7 @@ impl ColorPicker {
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cx.stop_propagation();
-                    window.blur();
+                    window.blur(cx);
                     if let Some(b) = cell.get() {
                         let ratio = Self::ratio_for_x(ev.position.x.as_f32(), b);
                         let next = st_down.update(cx, |st, cx| {
@@ -1981,7 +1991,7 @@ impl ColorPicker {
                     MouseButton::Left,
                     move |_, window, cx| {
                         cx.stop_propagation();
-                        window.blur();
+                        window.blur(cx);
                         st_select.update(cx, |st, cx| {
                             st.selected_stop = i;
                             cx.notify();
@@ -2191,7 +2201,7 @@ impl ColorPicker {
                     if (ix == 1) == currently_grad {
                         return;
                     }
-                    w.blur();
+                    w.blur(cx);
                     let next_fill = st_mode.update(cx, |st, cx| {
                         let next_fill = if ix == 1 {
                             let grad = if st.has_custom_gradient {
@@ -2592,7 +2602,7 @@ impl ColorPicker {
                         cx.notify();
                         next_f
                     });
-                    w.blur();
+                    w.blur(cx);
                     if let Some(ref cb) = submit_cb {
                         cb(next_fill, w, cx);
                     }
@@ -2642,7 +2652,7 @@ impl ColorPicker {
                     st.invalid = false;
                     cx.notify();
                 });
-                w.blur();
+                w.blur(cx);
             })
             .theme(theme.clone())
             .density(density);
@@ -2724,7 +2734,7 @@ impl ColorPicker {
                 let Some(generation) = started else {
                     return;
                 };
-                w.blur();
+                w.blur(cx);
                 if let Some(ref hook) = eye_hook {
                     hook(w, cx);
                 }
@@ -2789,7 +2799,7 @@ impl ColorPicker {
                 div()
                     .w(hex_w)
                     .min_w_0()
-                    .flex_shrink()
+                    .flex_shrink_1()
                     .overflow_hidden()
                     .child(hex_input),
             )
@@ -2850,7 +2860,7 @@ impl ColorPicker {
             let st_sw = panel_state.clone();
             let fill_sw = fill.clone();
             swatch_grid = swatch_grid.on_select(move |swatch, w, cx| {
-                w.blur();
+                w.blur(cx);
                 let next_fill = st_sw.update(cx, |st, cx| {
                     let next_f = emit_active_color(swatch.with_alpha(a), st, &fill_sw);
                     cx.notify();
@@ -2860,9 +2870,7 @@ impl ColorPicker {
             });
         }
 
-        if !disabled
-            && let Some(rm_cb) = on_remove_color.clone()
-        {
+        if !disabled && let Some(rm_cb) = on_remove_color.clone() {
             swatch_grid = swatch_grid.on_remove(move |swatch, w, cx| {
                 let norm = normalize_palette_color(swatch);
                 if !is_builtin_palette_color(norm) {
@@ -3185,7 +3193,7 @@ impl ColorPicker {
                             MouseButton::Left,
                             move |_, w, cx| {
                                 cx.stop_propagation();
-                                w.blur();
+                                w.blur(cx);
                                 st_preset.update(cx, |st, cx| {
                                     st.selected_stop = 0;
                                     st.last_gradient = preset_sel.clone();
@@ -3271,6 +3279,10 @@ impl ColorPicker {
         div()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .when(floating, |d| {
+                d.on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+            })
             .when_some(on_close, |d, close| {
                 // Capture-phase outside press. A left press on another activatable
                 // control closes this picker and is delivered to that control.
@@ -3458,6 +3470,27 @@ impl RenderOnce for ColorPicker {
         let forced_danger = matches!(self.force_state, Some(InteractionState::Danger));
         let interactive = !disabled && !driven;
 
+        let controlled_open = self.open;
+        let open_state = (controlled_open.is_none() && self.force_state.is_none()).then(|| {
+            window.use_keyed_state(
+                SharedString::from(format!("{}-picker-open", self.id)),
+                cx,
+                |_, _| false,
+            )
+        });
+        if !interactive
+            && let Some(ref st) = open_state
+            && *st.read(cx)
+        {
+            st.update(cx, |open, _| *open = false);
+        }
+        let is_open = if interactive {
+            controlled_open
+                .unwrap_or_else(|| open_state.as_ref().is_some_and(|st| *st.read(cx)))
+        } else {
+            false
+        };
+
         if self.inline_panel {
             return Self::build_panel(
                 &self.id,
@@ -3502,7 +3535,7 @@ impl RenderOnce for ColorPicker {
             .radius(px(theme.frame.radius_min))
             .checkerboard(true)
             .bordered(true)
-            .border_color(if (self.open || forced_active) && !self.outline {
+            .border_color(if (is_open || forced_active) && !self.outline {
                 theme.accent
             } else {
                 theme.border
@@ -3543,7 +3576,7 @@ impl RenderOnce for ColorPicker {
                 theme.node.driven_fg.opacity(0.6)
             } else if forced_danger {
                 theme.button.danger_fg
-            } else if self.open || forced_active {
+            } else if is_open || forced_active {
                 theme.accent
             } else if forced_hover {
                 theme.button.border_hover
@@ -3640,14 +3673,26 @@ impl RenderOnce for ColorPicker {
             );
         }
 
-        if interactive && let Some(cb) = self.on_toggle_open.clone() {
+        if interactive && (controlled_open.is_none() || self.on_toggle_open.is_some()) {
+            let st_toggle = open_state.clone();
+            let toggle_cb = self.on_toggle_open.clone();
             trigger = trigger.on_mouse_down(MouseButton::Left, move |_, w, cx| {
                 cx.stop_propagation();
-                cb(w, cx);
+                if controlled_open.is_none()
+                    && let Some(ref st) = st_toggle
+                {
+                    st.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                }
+                if let Some(ref cb) = toggle_cb {
+                    cb(w, cx);
+                }
             });
         }
 
-        if !self.open
+        if !is_open
             && let Some(tip_title) = tooltip_title
         {
             let tip_desc = tooltip_description;
@@ -3663,8 +3708,25 @@ impl RenderOnce for ColorPicker {
             });
         }
 
-        if self.open && interactive {
-            let close_cb = self.on_close.or(self.on_toggle_open);
+        if is_open && interactive {
+            let user_close = self.on_close.or(self.on_toggle_open);
+            let close_cb: Option<ActionCallback> = if controlled_open.is_none() {
+                let st_close = open_state.clone();
+                Some(Rc::new(move |w: &mut Window, cx: &mut App| {
+                    if let Some(ref st) = st_close {
+                        st.update(cx, |open, cx| {
+                            *open = false;
+                            cx.notify();
+                        });
+                    }
+                    if let Some(ref cb) = user_close {
+                        cb(w, cx);
+                    }
+                }))
+            } else {
+                user_close
+            };
+            let popover_theme = self.panel_theme.as_ref().unwrap_or(&theme);
             let popover = Self::build_panel(
                 &self.id,
                 self.fill,
@@ -3683,7 +3745,7 @@ impl RenderOnce for ColorPicker {
                 close_cb,
                 Some(trigger_bounds.clone()),
                 true,
-                &theme,
+                popover_theme,
                 density,
                 window,
                 cx,
@@ -4098,5 +4160,23 @@ mod tests {
         let right = shader_gradient_t(210.0, 60.0, bounds, 90.0);
         assert!(left < 0.05, "left={left}");
         assert!(right > 0.95, "right={right}");
+    }
+
+    #[test]
+    fn open_defaults_to_none_and_panel_theme_sets_override() {
+        let uncontrolled = ColorPicker::new("u", Color::WHITE);
+        let uncontrolled_fill = ColorPicker::fill("uf", Color::WHITE);
+        assert_eq!(uncontrolled.open, None);
+        assert_eq!(uncontrolled_fill.open, None);
+        assert!(uncontrolled.panel_theme.is_none());
+
+        let controlled_closed = ColorPicker::new("cc", Color::WHITE).open(false);
+        let controlled_open = ColorPicker::new("co", Color::WHITE).open(true);
+        assert_eq!(controlled_closed.open, Some(false));
+        assert_eq!(controlled_open.open, Some(true));
+
+        let with_panel_theme =
+            ColorPicker::new("pt", Color::WHITE).panel_theme(Theme::duckx_dark());
+        assert!(with_panel_theme.panel_theme.is_some());
     }
 }

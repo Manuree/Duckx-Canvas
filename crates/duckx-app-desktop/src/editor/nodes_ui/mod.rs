@@ -9,24 +9,24 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use duckx_core::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, FilterMode, LogicOp,
-    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
-    NodePayload, ObjectId, Payload, PreviewResolution, ResizeFilter, ResizeFit, SocketDir,
-    SocketKey, ToolKind, Vec2, VectorXyMode, default_custom_channel_name,
+    BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, CustomParamKind,
+    FilterMode, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory,
+    NodeKind, NodeParams, NodePayload, ObjectId, Payload, PreviewResolution, ResizeFilter,
+    ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode, default_custom_channel_name,
     next_custom_channel_name,
 };
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, ImageSource,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Point,
-    SharedString, Size, Styled, StyledImage, canvas, div, img, point, px, size,
+    AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, InteractiveElement,
+    IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, SharedString, Size,
+    Styled, canvas, div, point, px, size,
 };
 use gpui_duckx::{
-    Button, CanvasGesture, Color, Density, DropdownOption, Frame, Icon, NodeCard, NodeConnectFlow,
-    NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut,
-    NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
-    SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,
-    WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
-    socket_picker_position, wire_bezier_point,
+    Button, CanvasGesture, ClampedImage, Color, Density, DropdownOption, Frame, Icon, NodeCard,
+    NodeConnectFlow, NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind,
+    NodeWireCut, NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement,
+    SegmentedOption, SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText,
+    Theme, WireCutOverlay, WirePreview, canvas_safe_insets, socket_picker_at_cursor,
+    socket_picker_height, socket_picker_position, wire_bezier_point,
 };
 
 use super::Editor;
@@ -78,17 +78,22 @@ pub(super) fn wire_insert_marker(
         .into_any_element()
 }
 
+pub(super) fn to_stage_point(
+    global_pos: Point<Pixels>,
+    stage_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
+) -> Point<Pixels> {
+    match stage_bounds.get() {
+        Some(b) => point(global_pos.x - b.origin.x, global_pos.y - b.origin.y),
+        None => global_pos,
+    }
+}
+
 pub(super) fn to_stage_vec2(
     global_pos: Point<Pixels>,
     stage_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
 ) -> Vec2 {
-    match stage_bounds.get() {
-        Some(b) => Vec2::new(
-            (global_pos.x - b.origin.x).as_f32(),
-            (global_pos.y - b.origin.y).as_f32(),
-        ),
-        None => Vec2::new(global_pos.x.as_f32(), global_pos.y.as_f32()),
-    }
+    let local = to_stage_point(global_pos, stage_bounds);
+    Vec2::new(local.x.as_f32(), local.y.as_f32())
 }
 
 pub(super) struct SocketMenuSafeArea<'a> {

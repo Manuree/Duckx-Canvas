@@ -281,6 +281,244 @@ impl Editor {
                         }),
                 );
             }
+            NodeParams::ChromaKey {
+                key_r,
+                key_g,
+                key_b,
+                similarity,
+                smoothness,
+                spill,
+                clip_black,
+                clip_white,
+                choke,
+                feather,
+                invert_matte,
+            } => {
+                let base = NodeParams::ChromaKey {
+                    key_r: *key_r,
+                    key_g: *key_g,
+                    key_b: *key_b,
+                    similarity: *similarity,
+                    smoothness: *smoothness,
+                    spill: *spill,
+                    clip_black: *clip_black,
+                    clip_white: *clip_white,
+                    choke: *choke,
+                    feather: *feather,
+                    invert_matte: *invert_matte,
+                };
+                let color = Color::rgb8(
+                    key_r.round().clamp(0.0, 255.0) as u8,
+                    key_g.round().clamp(0.0, 255.0) as u8,
+                    key_b.round().clamp(0.0, 255.0) as u8,
+                );
+                let eff_sim =
+                    effective_scalar_input(doc, obj_id, SocketKey::SIMILARITY, *similarity);
+                let eff_smo =
+                    effective_scalar_input(doc, obj_id, SocketKey::SMOOTHNESS, *smoothness);
+                let eff_spill = effective_scalar_input(doc, obj_id, SocketKey::SPILL, *spill);
+                let eff_cb =
+                    effective_scalar_input(doc, obj_id, SocketKey::CLIP_BLACK, *clip_black);
+                let eff_cw =
+                    effective_scalar_input(doc, obj_id, SocketKey::CLIP_WHITE, *clip_white);
+                let eff_choke = effective_scalar_input(doc, obj_id, SocketKey::CHOKE, *choke);
+                let eff_feather =
+                    effective_scalar_input(doc, obj_id, SocketKey::FEATHER, *feather);
+                let eff_inv = doc
+                    .connection_to_input(obj_id, SocketKey::INVERT_MATTE)
+                    .and_then(|(_, conn)| {
+                        doc.eval_lightweight_output(conn.from_object, conn.from_socket)
+                    })
+                    .and_then(|val| val.as_number())
+                    .map(|v| v > 0.5)
+                    .unwrap_or(*invert_matte);
+
+                let mk_float = |key: SocketKey,
+                                lbl: &'static str,
+                                val: f32,
+                                range: std::ops::RangeInclusive<f32>,
+                                step: f32,
+                                precision: usize,
+                                unit: &'static str,
+                                update: fn(&mut NodeParams, f32)| {
+                    let view = view.clone();
+                    let cur = base.clone();
+                    NodeField::float(key.as_str(), val, range)
+                        .label(lbl)
+                        .unit(unit)
+                        .step(step)
+                        .precision(precision)
+                        .slider(true)
+                        .on_change(move |next, _, cx| {
+                            let mut next_params = cur.clone();
+                            update(&mut next_params, next);
+                            view.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, next_params, true, cx);
+                            });
+                        })
+                };
+
+                let vc_add = view.clone();
+                let vc_rem = view.clone();
+                let vc_chg = view.clone();
+                let base_for_color = base.clone();
+                let base_for_inv = base.clone();
+                let v_inv = view.clone();
+
+                card = card
+                    .child(
+                        NodeField::color("key_color", color)
+                            .label("Key Color")
+                            .socket_key(None)
+                            .tooltip("Target color to remove (includes built-in screen eyedropper)")
+                            .custom_colors(self.themes.custom_palette_colors())
+                            .on_add_color(move |next, _, cx| {
+                                vc_add.update(cx, |this, cx| {
+                                    if this.themes.add_palette_color(next) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .on_remove_color(move |next, _, cx| {
+                                vc_rem.update(cx, |this, cx| {
+                                    if this.themes.remove_palette_color(next) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .on_change(move |next, _, cx| {
+                                let [nr, ng, nb] = next.to_rgb8();
+                                let mut next_params = base_for_color.clone();
+                                if let NodeParams::ChromaKey {
+                                    key_r,
+                                    key_g,
+                                    key_b,
+                                    ..
+                                } = &mut next_params
+                                {
+                                    *key_r = nr as f32;
+                                    *key_g = ng as f32;
+                                    *key_b = nb as f32;
+                                }
+                                vc_chg.update(cx, |this, cx| {
+                                    this.set_node_params(obj_id, next_params, true, cx);
+                                });
+                            }),
+                    )
+                    .child(mk_float(
+                        SocketKey::SIMILARITY,
+                        "Similarity",
+                        eff_sim,
+                        0.0..=100.0,
+                        0.5,
+                        1,
+                        "%",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { similarity, .. } = p {
+                                *similarity = v;
+                            }
+                        },
+                    ))
+                    .child(mk_float(
+                        SocketKey::SMOOTHNESS,
+                        "Smoothness",
+                        eff_smo,
+                        0.0..=100.0,
+                        0.5,
+                        1,
+                        "%",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { smoothness, .. } = p {
+                                *smoothness = v;
+                            }
+                        },
+                    ))
+                    .child(mk_float(
+                        SocketKey::SPILL,
+                        "Spill",
+                        eff_spill,
+                        0.0..=100.0,
+                        1.0,
+                        0,
+                        "%",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { spill, .. } = p {
+                                *spill = v;
+                            }
+                        },
+                    ))
+                    .child(mk_float(
+                        SocketKey::CLIP_BLACK,
+                        "Clip Black",
+                        eff_cb,
+                        0.0..=100.0,
+                        1.0,
+                        0,
+                        "%",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { clip_black, .. } = p {
+                                *clip_black = v;
+                            }
+                        },
+                    ))
+                    .child(mk_float(
+                        SocketKey::CLIP_WHITE,
+                        "Clip White",
+                        eff_cw,
+                        0.0..=100.0,
+                        1.0,
+                        0,
+                        "%",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { clip_white, .. } = p {
+                                *clip_white = v;
+                            }
+                        },
+                    ))
+                    .child(mk_float(
+                        SocketKey::CHOKE,
+                        "Choke",
+                        eff_choke,
+                        -16.0..=16.0,
+                        0.5,
+                        1,
+                        "px",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { choke, .. } = p {
+                                *choke = v;
+                            }
+                        },
+                    ))
+                    .child(mk_float(
+                        SocketKey::FEATHER,
+                        "Feather",
+                        eff_feather,
+                        0.0..=32.0,
+                        0.5,
+                        1,
+                        "px",
+                        |p, v| {
+                            if let NodeParams::ChromaKey { feather, .. } = p {
+                                *feather = v;
+                            }
+                        },
+                    ))
+                    .child(
+                        NodeField::bool(SocketKey::INVERT_MATTE.as_str(), eff_inv)
+                            .label("Invert")
+                            .tooltip("Invert the matte to keep the keyed color")
+                            .on_change(move |next, _, cx| {
+                                let mut next_params = base_for_inv.clone();
+                                if let NodeParams::ChromaKey { invert_matte, .. } = &mut next_params
+                                {
+                                    *invert_matte = next;
+                                }
+                                v_inv.update(cx, |this, cx| {
+                                    this.set_node_params(obj_id, next_params, false, cx);
+                                });
+                            }),
+                    );
+            }
             NodeParams::Filters { filter, radius } => {
                 let (filter, radius) = (*filter, *radius);
                 let eff_r = effective_scalar_input(doc, obj_id, SocketKey::RADIUS, radius);
@@ -937,8 +1175,207 @@ impl Editor {
                             .socket_type(SocketTypeUi::Number),
                     );
             }
+            NodeParams::CreateOutline { split_by_color } => {
+                let split = *split_by_color;
+                let status = self
+                    .nodes
+                    .outline_status
+                    .get(&obj_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Connect a Text source".to_string());
+                let v_split = view.clone();
+                let v_place = view.clone();
+                card = card
+                    .child(NodeField::display("status", status).label("Status"))
+                    .child(
+                        NodeField::bool("split-by-color", split)
+                            .label("Split by color")
+                            .on_change(move |next, _, cx| {
+                                v_split.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        NodeParams::CreateOutline {
+                                            split_by_color: next,
+                                        },
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::button("place-outlines", "Place Outlines")
+                            .icon("vector-bezier")
+                            .tooltip("Place generated outline paths onto the canvas")
+                            .on_click(move |_, cx| {
+                                v_place.update(cx, |this, cx| {
+                                    this.place_outline_from_node(obj_id, cx);
+                                });
+                            }),
+                    );
+            }
+            NodeParams::Custom(custom) => {
+                card = populate_custom_node_params(card, obj_id, custom, view);
+            }
             _ => {}
         }
         card
     }
+}
+
+fn with_custom_param(
+    custom: &CustomNodeData,
+    key: &str,
+    value: serde_json::Value,
+) -> NodeParams {
+    let mut next = custom.clone();
+    if !next.params.is_object() {
+        next.params = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = next.params.as_object_mut() {
+        map.insert(key.to_string(), value);
+    }
+    NodeParams::Custom(next)
+}
+
+fn custom_param_value<'a>(
+    custom: &'a CustomNodeData,
+    def: &'a duckx_core::CustomNodeParamDef,
+) -> &'a serde_json::Value {
+    custom.params.get(&def.key).unwrap_or(&def.default)
+}
+
+fn custom_color_from_json(val: &serde_json::Value) -> Color {
+    if let Some(arr) = val.as_array() {
+        let ch = |idx: usize, fallback: u8| {
+            arr.get(idx)
+                .and_then(|v| v.as_u64())
+                .map(|n| n.min(255) as u8)
+                .unwrap_or(fallback)
+        };
+        if arr.len() >= 3 {
+            return Color::rgb8(ch(0, 255), ch(1, 255), ch(2, 255));
+        }
+    }
+    Color::rgb8(255, 255, 255)
+}
+
+fn populate_custom_node_params(
+    mut card: NodeCard,
+    obj_id: ObjectId,
+    custom: &CustomNodeData,
+    view: &gpui::Entity<Editor>,
+) -> NodeCard {
+    if custom.param_defs.is_empty() {
+        return card.child(NodeField::display("type-id", custom.type_id.clone()).label("Type"));
+    }
+    for def in &custom.param_defs {
+        let key = def.key.clone();
+        let label = if def.label.trim().is_empty() {
+            def.key.clone()
+        } else {
+            def.label.clone()
+        };
+        let current = custom_param_value(custom, def);
+        let base = custom.clone();
+        let v = view.clone();
+        match &def.kind {
+            CustomParamKind::Float { min, max, step } => {
+                let val = current.as_f64().unwrap_or(f64::from(*min)) as f32;
+                let lo = (*min).min(*max);
+                let hi = (*max).max(lo + f32::EPSILON);
+                let step = if *step > 0.0 { *step } else { 0.1 };
+                card = card.child(
+                    NodeField::float(key.clone(), val.clamp(lo, hi), lo..=hi)
+                        .label(label)
+                        .step(step)
+                        .on_change(move |next, _, cx| {
+                            let updated = with_custom_param(&base, &key, serde_json::json!(next));
+                            v.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, updated, true, cx);
+                            });
+                        }),
+                );
+            }
+            CustomParamKind::Int { min, max } => {
+                let lo = (*min).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                let hi = (*max)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                    .max(i64::from(lo)) as i32;
+                let val = (current.as_i64().unwrap_or(i64::from(lo)) as i32).clamp(lo, hi);
+                card = card.child(
+                    NodeField::int(key.clone(), val, lo..=hi)
+                        .label(label)
+                        .on_change(move |next, _, cx| {
+                            let updated = with_custom_param(&base, &key, serde_json::json!(next));
+                            v.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, updated, true, cx);
+                            });
+                        }),
+                );
+            }
+            CustomParamKind::Bool => {
+                let val = current.as_bool().unwrap_or(false);
+                card = card.child(NodeField::bool(key.clone(), val).label(label).on_change(
+                    move |next, _, cx| {
+                        let updated = with_custom_param(&base, &key, serde_json::json!(next));
+                        v.update(cx, |this, cx| {
+                            this.set_node_params(obj_id, updated, false, cx);
+                        });
+                    },
+                ));
+            }
+            CustomParamKind::String => {
+                let val = current.as_str().unwrap_or("").to_string();
+                card = card.child(
+                    NodeField::string(key.clone(), val)
+                        .label(label)
+                        .on_change(move |next, _, cx| {
+                            let updated = with_custom_param(&base, &key, serde_json::json!(next));
+                            v.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, updated, false, cx);
+                            });
+                        }),
+                );
+            }
+            CustomParamKind::Enum { options } => {
+                let selected = current
+                    .as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| options.first().cloned())
+                    .map(SharedString::from);
+                let opts: Vec<DropdownOption> = options
+                    .iter()
+                    .map(|opt| DropdownOption::new(opt.clone(), opt.clone()))
+                    .collect();
+                card = card.child(
+                    NodeField::dropdown_options(key.clone(), opts, selected)
+                        .label(label)
+                        .on_select(move |next, _, cx| {
+                            let updated =
+                                with_custom_param(&base, &key, serde_json::json!(next.as_ref()));
+                            v.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, updated, false, cx);
+                            });
+                        }),
+                );
+            }
+            CustomParamKind::Color => {
+                let color = custom_color_from_json(current);
+                card = card.child(
+                    NodeField::color(key.clone(), color)
+                        .label(label)
+                        .on_change(move |next, _, cx| {
+                            let [r, g, b] = next.to_rgb8();
+                            let updated =
+                                with_custom_param(&base, &key, serde_json::json!([r, g, b]));
+                            v.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, updated, false, cx);
+                            });
+                        }),
+                );
+            }
+        }
+    }
+    card
 }

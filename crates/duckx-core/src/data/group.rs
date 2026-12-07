@@ -2,11 +2,14 @@
 //!
 //! Children keep world-space transforms. The group itself is an invisible bounds frame whose
 //! size is the tight union of its members at creation (and after explicit resize).
+//!
+//! When [`Group::clip`] is set, the front-most [`Payload::Path`](crate::data::Payload::Path)
+//! child acts as a clipping mask for the remaining siblings (Clip Group).
 
 use std::collections::HashSet;
 
 use crate::ObjectId;
-use crate::data::Document;
+use crate::data::{Document, Payload};
 use crate::math::Aabb;
 
 /// Invisible container for one or more canvas objects.
@@ -14,6 +17,8 @@ use crate::math::Aabb;
 pub struct Group {
     pub width: f32,
     pub height: f32,
+    /// When `true`, the front-most Path child clips sibling contents (Clip Group).
+    pub clip: bool,
 }
 
 impl Group {
@@ -23,6 +28,7 @@ impl Group {
         Self {
             width: width.max(Self::MIN_EXTENT),
             height: height.max(Self::MIN_EXTENT),
+            clip: false,
         }
     }
 
@@ -36,6 +42,14 @@ pub fn is_group(document: &Document, id: ObjectId) -> bool {
     matches!(
         document.object_payload(id),
         Some(crate::data::Payload::Group(_))
+    )
+}
+
+/// True when `id` is a group with clipping enabled.
+pub fn is_clip_group(document: &Document, id: ObjectId) -> bool {
+    matches!(
+        document.object_payload(id),
+        Some(Payload::Group(group)) if group.clip
     )
 }
 
@@ -54,6 +68,94 @@ pub fn group_members(document: &Document, group_id: ObjectId) -> Vec<ObjectId> {
         .collect();
     members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.index().cmp(&b.1.index())));
     members.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Front-most Path child of a Clip Group (the mask). `None` when not a clip group or no path.
+pub fn clip_mask_id(document: &Document, group_id: ObjectId) -> Option<ObjectId> {
+    if !is_clip_group(document, group_id) {
+        return None;
+    }
+    group_members(document, group_id).into_iter().rev().find(
+        |&id| matches!(document.object_payload(id), Some(Payload::Path(path)) if path.is_valid()),
+    )
+}
+
+/// Non-mask children of a Clip Group (back-to-front).
+pub fn clip_content_ids(document: &Document, group_id: ObjectId) -> Vec<ObjectId> {
+    let Some(mask) = clip_mask_id(document, group_id) else {
+        return Vec::new();
+    };
+    group_members(document, group_id)
+        .into_iter()
+        .filter(|&id| id != mask)
+        .collect()
+}
+
+/// Whether this group (or these members) can become a Clip Group: ≥1 valid Path and ≥1 other.
+pub fn can_clip_members(document: &Document, member_ids: &[ObjectId]) -> bool {
+    let mut has_path = false;
+    let mut has_content = false;
+    for &id in member_ids {
+        match document.object_payload(id) {
+            Some(Payload::Path(path)) if path.is_valid() => {
+                if has_path {
+                    has_content = true;
+                } else {
+                    has_path = true;
+                }
+            }
+            Some(
+                Payload::Image(_)
+                | Payload::Svg(_)
+                | Payload::Path(_)
+                | Payload::Text(_)
+                | Payload::Draw(_)
+                | Payload::Group(_),
+            ) => {
+                has_content = true;
+            }
+            _ => {}
+        }
+    }
+    has_path && has_content
+}
+
+/// `ids` plus every descendant of a group in that list.
+///
+/// Frames are not walked. Nested groups are. Ids already present are not repeated.
+pub fn expand_group_members(document: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut out = ids.to_vec();
+    let mut index = 0;
+    while index < out.len() {
+        let id = out[index];
+        if is_group(document, id) {
+            for child in document.children(id) {
+                if !out.contains(&child) {
+                    out.push(child);
+                }
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Collapses each id to its outermost group so a clip selects once.
+///
+/// Order follows the first time each promoted id appears. Objects that are not
+/// inside a group stay as they are.
+pub fn promote_to_outer_groups(
+    document: &Document,
+    ids: impl IntoIterator<Item = ObjectId>,
+) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    for id in ids {
+        let id = outermost_group(document, id).unwrap_or(id);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Walks up from `id` to the outermost [`Payload::Group`] ancestor, if any.

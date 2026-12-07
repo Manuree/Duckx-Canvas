@@ -811,15 +811,18 @@ impl Editor {
                 snapshot.frame.height.round() as i32,
             );
 
-            let check = Checkbox::new(SharedString::from(format!("frame-append-check-{ix}")), checked)
-                .theme(theme.clone())
-                .density(density)
-                .on_toggle({
-                    let view = view.clone();
-                    move |_, _, cx| {
-                        view.update(cx, |this, cx| this.toggle_pending_frame_append(ix, cx));
-                    }
-                });
+            let check = Checkbox::new(
+                SharedString::from(format!("frame-append-check-{ix}")),
+                checked,
+            )
+            .theme(theme.clone())
+            .density(density)
+            .on_toggle({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| this.toggle_pending_frame_append(ix, cx));
+                }
+            });
 
             let row = div()
                 .id(SharedString::from(format!("frame-append-row-{ix}")))
@@ -858,12 +861,7 @@ impl Editor {
                                     .theme(theme.clone()),
                             ),
                         )
-                        .child(
-                            UiText::new(meta)
-                                .xs()
-                                .secondary()
-                                .theme(theme.clone()),
-                        ),
+                        .child(UiText::new(meta).xs().secondary().theme(theme.clone())),
                 );
             list_scroll = list_scroll.child(row);
         }

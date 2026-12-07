@@ -5,11 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use duckx_core::DuckxSaveSnapshot;
-use gpui_duckx::AppConfig;
+use duckx_core::{AppPaths, DuckxSaveSnapshot};
 use serde::{Deserialize, Serialize};
 
-const RECOVERY_DIR_NAME: &str = "recovery";
 const RECOVERY_PACKAGE_FILE: &str = "autosave.duckx";
 const RECOVERY_MANIFEST_FILE: &str = "manifest.json";
 
@@ -20,16 +18,8 @@ pub struct RecoveryManifest {
     pub saved_at_unix: u64,
 }
 
-fn config_dir() -> PathBuf {
-    AppConfig::default_path()
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 pub fn recovery_dir() -> PathBuf {
-    config_dir().join(RECOVERY_DIR_NAME)
+    AppPaths::resolve().recovery_dir()
 }
 
 pub fn recovery_package_path() -> PathBuf {

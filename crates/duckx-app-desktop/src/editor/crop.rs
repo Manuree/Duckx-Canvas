@@ -1,6 +1,10 @@
 //! Crop Image modal: normalized crop rect, live preview, and a new image object.
+//!
+//! **OK** / Enter creates a cropped copy beside the source. **Crop Here** replaces
+//! the source in place.
 
-use gpui::{CursorStyle, ImageSource, MouseMoveEvent, MouseUpEvent, ObjectFit, StyledImage, img};
+use gpui::{CursorStyle, MouseMoveEvent, MouseUpEvent, ObjectFit};
+use gpui_duckx::{ClampedImage, Divider};
 use image::imageops;
 
 use super::output_place::encode_rgba_png;
@@ -9,7 +13,7 @@ use super::*;
 const CROP_INITIAL_INSET: f32 = 0.1;
 const CROP_MIN_SOURCE_PIXELS: f32 = 8.0;
 const CROP_OUTPUT_GAP: f32 = 24.0;
-const CROP_MODAL_MIN_WIDTH: f32 = 400.0;
+const CROP_MODAL_MIN_WIDTH: f32 = 600.0;
 const CROP_MODAL_MIN_HEIGHT: f32 = 280.0;
 const CROP_MODAL_CHROME_HEIGHT: f32 = 124.0;
 const CROP_MODAL_CHROME_WIDTH: f32 = 32.0;
@@ -40,6 +44,8 @@ struct CropDrag {
 pub(super) struct CropUiState {
     object: Option<ObjectId>,
     rect: CropRect,
+    fit_offset_px: u32,
+    content_bounds: Option<(AssetId, Option<(u32, u32, u32, u32)>)>,
     drag: Option<CropDrag>,
     geometry: Option<ModalGeometry>,
 }
@@ -49,6 +55,8 @@ impl Default for CropUiState {
         Self {
             object: None,
             rect: CropRect::default_inset(),
+            fit_offset_px: 0,
+            content_bounds: None,
             drag: None,
             geometry: None,
         }
@@ -66,6 +74,7 @@ impl CropUiState {
 }
 
 struct CropSource {
+    id: ObjectId,
     name: String,
     parent: Option<ObjectId>,
     transform: Transform2D,
@@ -219,6 +228,104 @@ pub(super) fn crop_rect_pixel_size(rect: CropRect, source_size: (u32, u32)) -> (
     (x2 - x1, y2 - y1)
 }
 
+/// Tight half-open `(x1, y1, x2, y2)` pixel bounds covering every pixel with `alpha > 0`.
+pub(super) fn non_alpha_pixel_bounds(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<(u32, u32, u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected_len = w.checked_mul(h)?.checked_mul(4)?;
+    if rgba.len() < expected_len {
+        return None;
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0_usize;
+    let mut max_y = 0_usize;
+    let mut found = false;
+
+    for y in 0..h {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        let Some(first_x) = (0..w).find(|&x| row[x * 4 + 3] > 0) else {
+            continue;
+        };
+        let last_x = (first_x..w).rfind(|&x| row[x * 4 + 3] > 0).unwrap_or(first_x);
+        if !found {
+            min_x = first_x;
+            max_x = last_x;
+            min_y = y;
+            max_y = y;
+            found = true;
+        } else {
+            min_x = min_x.min(first_x);
+            max_x = max_x.max(last_x);
+            max_y = y;
+        }
+    }
+
+    found.then_some((
+        min_x as u32,
+        min_y as u32,
+        (max_x + 1) as u32,
+        (max_y + 1) as u32,
+    ))
+}
+
+/// Expands half-open `(x1, y1, x2, y2)` pixel bounds outward by `offset` and clamps to `source_size`.
+pub(super) fn expand_pixel_bounds(
+    bounds: (u32, u32, u32, u32),
+    offset: u32,
+    source_size: (u32, u32),
+) -> (u32, u32, u32, u32) {
+    let sw = source_size.0.max(1);
+    let sh = source_size.1.max(1);
+    let (x1, y1, x2, y2) = bounds;
+    let nx1 = x1.saturating_sub(offset).min(sw.saturating_sub(1));
+    let ny1 = y1.saturating_sub(offset).min(sh.saturating_sub(1));
+    let nx2 = x2.saturating_add(offset).clamp(nx1 + 1, sw);
+    let ny2 = y2.saturating_add(offset).clamp(ny1 + 1, sh);
+    (nx1, ny1, nx2, ny2)
+}
+
+fn norm_pixel_edge(px: u32, total: u32) -> f32 {
+    if px == 0 {
+        return 0.0;
+    }
+    if px >= total {
+        return 1.0;
+    }
+    let total_f = total as f32;
+    let px_f = px as f32;
+    let mut v = px_f / total_f;
+    if (v * total_f) < px_f {
+        v = f32::from_bits(v.to_bits() + 1);
+    }
+    v
+}
+
+/// Converts half-open integer pixel bounds `(x1, y1, x2, y2)` into a normalized [`CropRect`].
+pub(super) fn crop_rect_from_pixel_bounds(
+    bounds: (u32, u32, u32, u32),
+    source_size: (u32, u32),
+) -> CropRect {
+    let sw = source_size.0.max(1);
+    let sh = source_size.1.max(1);
+    let (x1, y1, x2, y2) = bounds;
+    CropRect {
+        left: norm_pixel_edge(x1, sw),
+        top: norm_pixel_edge(y1, sh),
+        right: norm_pixel_edge(x2, sw),
+        bottom: norm_pixel_edge(y2, sh),
+    }
+    .normalized((sw, sh))
+}
+
 pub(super) fn crop_preview_size(source_size: (u32, u32), max_size: Size<Pixels>) -> Size<Pixels> {
     let width = source_size.0.max(1) as f32;
     let height = source_size.1.max(1) as f32;
@@ -253,6 +360,25 @@ pub(super) fn crop_output_transform(
         source_aabb.max.x + gap - aabb.min.x,
         source_aabb.min.y - aabb.min.y,
     );
+    next
+}
+
+/// Keeps the cropped region where it already sits on the canvas (Crop Here).
+pub(super) fn crop_replace_transform(
+    source: Transform2D,
+    source_size: Vec2,
+    crop_size: Vec2,
+    rect: CropRect,
+) -> Transform2D {
+    let local_tl = Vec2::new(rect.left * source_size.x, rect.top * source_size.y);
+    let world_tl = source.map_point(local_tl, source_size);
+    let mut next = Transform2D {
+        translation: Vec2::ZERO,
+        rotation: source.rotation,
+        scale: source.scale,
+    };
+    let mapped_origin = next.map_point(Vec2::ZERO, crop_size);
+    next.translation = Vec2::new(world_tl.x - mapped_origin.x, world_tl.y - mapped_origin.y);
     next
 }
 
@@ -377,6 +503,7 @@ impl Editor {
             image_header_size(bytes.as_ref())?
         };
         Some(CropSource {
+            id,
             name: object.name().to_string(),
             parent: object.parent(),
             transform: object.transform(),
@@ -387,9 +514,10 @@ impl Editor {
     }
 
     pub(crate) fn begin_crop(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
-        self.crop.object = Some(id);
-        self.crop.rect = CropRect::default_inset();
-        self.crop.drag = None;
+        self.crop = CropUiState {
+            object: Some(id),
+            ..CropUiState::default()
+        };
         let Some(source) = self.crop_source() else {
             self.crop.close();
             self.show_toast(
@@ -425,6 +553,78 @@ impl Editor {
         self.crop.rect = crop_rect_with_size(self.crop.rect, norm_w, norm_h, source_size);
     }
 
+    fn resolve_crop_content_bounds(
+        &mut self,
+        asset: AssetId,
+    ) -> Result<Option<(u32, u32, u32, u32)>, &'static str> {
+        if let Some((cached_asset, bounds)) = self.crop.content_bounds
+            && cached_asset == asset
+        {
+            return Ok(bounds);
+        }
+        let owned_decoded;
+        let decoded_ref = if let Some(decoded) = self.images.decoded(asset) {
+            decoded
+        } else {
+            let bytes = self
+                .session
+                .document()
+                .asset_bytes(asset)
+                .ok_or("Crop failed: image could not be opened")?;
+            owned_decoded = duckx_render::decode_image_bytes(bytes.as_ref())
+                .map_err(|_| "Crop failed: image could not be opened")?;
+            &owned_decoded
+        };
+        let bounds = non_alpha_pixel_bounds(
+            decoded_ref.width,
+            decoded_ref.height,
+            decoded_ref.rgba.as_ref(),
+        );
+        self.crop.content_bounds = Some((asset, bounds));
+        Ok(bounds)
+    }
+
+    fn fit_crop_to_content(&mut self, notify_empty: bool, cx: &mut Context<Self>) {
+        let Some(source) = self.crop_source() else {
+            return;
+        };
+        let bounds = match self.resolve_crop_content_bounds(source.asset) {
+            Ok(Some(bounds)) => bounds,
+            Ok(None) => {
+                if notify_empty {
+                    self.show_toast(
+                        SnackbarKind::Warning,
+                        "No non-transparent pixels found",
+                        cx,
+                    );
+                }
+                return;
+            }
+            Err(message) => {
+                if notify_empty {
+                    self.show_toast(SnackbarKind::Error, message, cx);
+                }
+                return;
+            }
+        };
+        let expanded = expand_pixel_bounds(bounds, self.crop.fit_offset_px, source.pixels);
+        self.crop.rect = crop_rect_from_pixel_bounds(expanded, source.pixels);
+        self.crop.drag = None;
+        cx.notify();
+    }
+
+    fn set_crop_fit_offset(
+        &mut self,
+        offset_px: f32,
+        source_size: (u32, u32),
+        cx: &mut Context<Self>,
+    ) {
+        let max_offset = source_size.0.max(source_size.1).max(1) as f32;
+        self.crop.fit_offset_px = offset_px.clamp(0.0, max_offset).round() as u32;
+        self.fit_crop_to_content(false, cx);
+        cx.notify();
+    }
+
     fn begin_crop_drag(
         &mut self,
         kind: CropDragKind,
@@ -458,7 +658,7 @@ impl Editor {
         };
     }
 
-    pub(super) fn apply_crop(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn apply_crop(&mut self, replace: bool, cx: &mut Context<Self>) {
         let Some(source) = self.crop_source() else {
             self.crop.close();
             cx.notify();
@@ -473,43 +673,65 @@ impl Editor {
             return;
         };
         let decoded = self.images.decoded(source.asset).cloned();
-        let png = match crop_png(bytes.as_ref(), decoded.as_ref(), self.crop.rect) {
+        let rect = self.crop.rect.normalized(source.pixels);
+        let png = match crop_png(bytes.as_ref(), decoded.as_ref(), rect) {
             Ok(png) => png,
             Err(message) => {
                 self.show_toast(SnackbarKind::Error, message, cx);
                 return;
             }
         };
-        let (crop_w, crop_h) = crop_rect_pixel_size(self.crop.rect, source.pixels);
+        let (crop_w, crop_h) = crop_rect_pixel_size(rect, source.pixels);
         let layout = Vec2::new(
             (source.layout.x * (crop_w as f32 / source.pixels.0 as f32)).max(1.0),
             (source.layout.y * (crop_h as f32 / source.pixels.1 as f32)).max(1.0),
         );
-        let transform =
-            crop_output_transform(source.transform, source.layout, layout, CROP_OUTPUT_GAP);
-        let name = crop_output_name(&source.name);
-        let parent = source.parent;
-        match self.session.exec(AddObject {
-            name,
-            object: NewObject::Image {
-                width: layout.x,
-                height: layout.y,
-                bytes: png,
-            },
-            transform,
-            parent,
-        }) {
-            OpResult::Done(_) => {
-                self.crop.close();
-                self.show_toast(SnackbarKind::Info, "Cropped image created", cx);
-            }
-            OpResult::Rejected(_) => {
-                self.show_toast(
-                    SnackbarKind::Error,
-                    "Crop failed: output could not be saved",
-                    cx,
-                );
-            }
+        let ok = if replace {
+            let transform = crop_replace_transform(source.transform, source.layout, layout, rect);
+            self.session
+                .exec(ReplaceImageBytes {
+                    items: vec![ReplaceImageItem {
+                        id: source.id,
+                        bytes: png,
+                        size: Some((layout.x, layout.y)),
+                        transform: Some(transform),
+                    }],
+                })
+                .is_done()
+        } else {
+            let transform =
+                crop_output_transform(source.transform, source.layout, layout, CROP_OUTPUT_GAP);
+            let name = crop_output_name(&source.name);
+            self.session
+                .exec(AddObject {
+                    name,
+                    object: NewObject::Image {
+                        width: layout.x,
+                        height: layout.y,
+                        bytes: png,
+                    },
+                    transform,
+                    parent: source.parent,
+                })
+                .is_done()
+        };
+        if ok {
+            self.crop.close();
+            self.show_toast(
+                SnackbarKind::Info,
+                if replace {
+                    "Image cropped in place"
+                } else {
+                    "Cropped image created"
+                },
+                cx,
+            );
+        } else {
+            self.show_toast(
+                SnackbarKind::Error,
+                "Crop failed: output could not be saved",
+                cx,
+            );
         }
     }
 
@@ -565,12 +787,13 @@ impl Editor {
             .border_1()
             .border_color(field_border);
         if let Some(texture) = texture {
+            let edge_pad = crate::images::gpu_image_edge_pad(&texture);
             preview = preview.child(
-                img(ImageSource::Render(texture))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Fill),
+                div().absolute().inset_0().size_full().child(
+                    ClampedImage::new(texture)
+                        .edge_pad(edge_pad)
+                        .object_fit(ObjectFit::Fill),
+                ),
             );
         }
         preview = preview
@@ -731,6 +954,60 @@ impl Editor {
                     .density(density),
             );
 
+        let max_offset = source.pixels.0.max(source.pixels.1).max(1) as f32;
+        let fit_controls = Frame::small()
+            .transparent()
+            .row()
+            .align_center()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Button::new("Fit Content")
+                    .id("crop-fit-content")
+                    .icon("object-scan")
+                    .small()
+                    .tooltip("Fit crop box to non-transparent pixels")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.fit_crop_to_content(true, cx);
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density),
+            )
+            .child(
+                Icon::new("box-padding")
+                    .size(px(density.sizes().icon_small))
+                    .color(theme.text.secondary)
+                    .theme(theme.clone()),
+            )
+            .child(
+                NumberInput::new(
+                    "crop-fit-offset",
+                    self.crop.fit_offset_px as f32,
+                    0.0..=max_offset,
+                )
+                .integer()
+                .compact()
+                .show_steppers(false)
+                .show_label(false)
+                .tooltip("Fit Content offset (px)")
+                .width(NumberInput::compact_digits_width(4, theme, density))
+                .on_change({
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_crop_fit_offset(value, source_pixels, cx);
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density),
+            );
+
         let modal = Modal::new("Crop Image")
             .id("image-crop-modal")
             .icon("crop")
@@ -765,6 +1042,12 @@ impl Editor {
                     .child(preview),
             )
             .leading(dimensions)
+            .leading(
+                Divider::vertical()
+                    .length(px(density.sizes().chip))
+                    .theme(theme.clone()),
+            )
+            .leading(fit_controls)
             .action(
                 Button::new("Cancel")
                     .id("crop-cancel")
@@ -783,14 +1066,29 @@ impl Editor {
                     .density(density),
             )
             .action(
+                Button::new("Crop Here")
+                    .id("crop-here")
+                    .small()
+                    .tooltip("Replace the original image in place")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| this.apply_crop(true, cx));
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density),
+            )
+            .action(
                 Button::new("OK")
                     .id("crop-ok")
                     .primary()
                     .small()
+                    .tooltip("Create a cropped copy beside the original")
                     .on_click({
                         let view = view.clone();
                         move |_, cx| {
-                            view.update(cx, |this, cx| this.apply_crop(cx));
+                            view.update(cx, |this, cx| this.apply_crop(false, cx));
                         }
                     })
                     .theme(theme.clone())
@@ -809,7 +1107,7 @@ impl Editor {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation()),
+                    .on_scroll(|_, _, cx| cx.stop_propagation()),
             )
             .child(modal);
         if let Some(cursor) = drag_cursor {
@@ -859,7 +1157,9 @@ fn scrim_band(
 #[cfg(test)]
 mod tests {
     use super::{
-        CropRect, crop_output_name, crop_output_transform, crop_preview_size, crop_rect_pixel_size,
+        CROP_MIN_SOURCE_PIXELS, CropRect, crop_output_name, crop_output_transform,
+        crop_preview_size, crop_rect_from_pixel_bounds, crop_rect_pixel_bounds,
+        crop_rect_pixel_size, crop_replace_transform, expand_pixel_bounds, non_alpha_pixel_bounds,
     };
     use duckx_core::{Transform2D, Vec2};
     use gpui::{px, size};
@@ -940,5 +1240,96 @@ mod tests {
         let aabb = next.world_aabb(Vec2::new(40.0, 30.0));
         assert!((aabb.min.x - 134.0).abs() < 0.01);
         assert!((aabb.min.y - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn replace_transform_keeps_the_crop_top_left_in_place() {
+        let source = Transform2D {
+            translation: Vec2::new(10.0, 20.0),
+            ..Transform2D::IDENTITY
+        };
+        let source_size = Vec2::new(100.0, 80.0);
+        let crop_size = Vec2::new(40.0, 30.0);
+        let rect = CropRect {
+            left: 0.2,
+            top: 0.25,
+            right: 0.6,
+            bottom: 0.625,
+        };
+        let expected = source.map_point(
+            Vec2::new(rect.left * source_size.x, rect.top * source_size.y),
+            source_size,
+        );
+        let next = crop_replace_transform(source, source_size, crop_size, rect);
+        let got = next.map_point(Vec2::ZERO, crop_size);
+        assert!((got.x - expected.x).abs() < 0.01);
+        assert!((got.y - expected.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn non_alpha_pixel_bounds_finds_tight_opaque_region() {
+        let mut rgba = vec![0_u8; 10 * 8 * 4];
+        let mut set_alpha = |x: u32, y: u32, alpha: u8| {
+            let idx = ((y * 10 + x) * 4) as usize;
+            rgba[idx] = 200;
+            rgba[idx + 1] = 100;
+            rgba[idx + 2] = 50;
+            rgba[idx + 3] = alpha;
+        };
+        set_alpha(2, 1, 1);
+        set_alpha(7, 5, 255);
+        set_alpha(4, 3, 128);
+
+        assert_eq!(non_alpha_pixel_bounds(10, 8, &rgba), Some((2, 1, 8, 6)));
+    }
+
+    #[test]
+    fn non_alpha_pixel_bounds_returns_none_for_fully_transparent() {
+        let rgba = vec![0_u8; 6 * 5 * 4];
+        assert_eq!(non_alpha_pixel_bounds(6, 5, &rgba), None);
+        assert_eq!(non_alpha_pixel_bounds(0, 5, &rgba), None);
+        assert_eq!(non_alpha_pixel_bounds(6, 5, &[0_u8; 4]), None);
+    }
+
+    #[test]
+    fn expand_pixel_bounds_adds_offset_and_clamps_to_image() {
+        assert_eq!(
+            expand_pixel_bounds((20, 30, 50, 60), 5, (100, 100)),
+            (15, 25, 55, 65)
+        );
+        assert_eq!(
+            expand_pixel_bounds((4, 2, 95, 98), 10, (100, 100)),
+            (0, 0, 100, 100)
+        );
+    }
+
+    #[test]
+    fn crop_rect_from_pixel_bounds_round_trips_exact_pixels() {
+        let source = (513_u32, 513_u32);
+        let bounds = (29_u32, 41_u32, 480_u32, 499_u32);
+        let rect = crop_rect_from_pixel_bounds(bounds, source);
+        assert_eq!(crop_rect_pixel_bounds(rect, source), bounds);
+
+        let odd_source = (1318_u32, 1152_u32);
+        let odd_bounds = (111_u32, 77_u32, 997_u32, 1089_u32);
+        let odd_rect = crop_rect_from_pixel_bounds(odd_bounds, odd_source);
+        assert_eq!(crop_rect_pixel_bounds(odd_rect, odd_source), odd_bounds);
+    }
+
+    #[test]
+    fn crop_rect_from_pixel_bounds_respects_min_size_for_tiny_content() {
+        let source = (100_u32, 100_u32);
+        let tiny_bounds = (49_u32, 49_u32, 51_u32, 51_u32);
+        let rect = crop_rect_from_pixel_bounds(tiny_bounds, source);
+        let (w, h) = crop_rect_pixel_size(rect, source);
+        assert!(w >= CROP_MIN_SOURCE_PIXELS as u32);
+        assert!(h >= CROP_MIN_SOURCE_PIXELS as u32);
+
+        let edge_bounds = (98_u32, 98_u32, 100_u32, 100_u32);
+        let edge_rect = crop_rect_from_pixel_bounds(edge_bounds, source);
+        let (x1, y1, x2, y2) = crop_rect_pixel_bounds(edge_rect, source);
+        assert!(x2 <= source.0 && y2 <= source.1);
+        assert!(x2 - x1 >= CROP_MIN_SOURCE_PIXELS as u32);
+        assert!(y2 - y1 >= CROP_MIN_SOURCE_PIXELS as u32);
     }
 }

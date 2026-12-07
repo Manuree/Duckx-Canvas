@@ -40,7 +40,7 @@ impl OneShot for SetDraw {
                 CommittedEdit::Draw,
                 vec![ObjectDelta::Remove { id: self.id, state }],
             );
-            session.draw_burst = None;
+            session.clear_burst();
             return OpResult::Done(());
         }
 
@@ -71,7 +71,7 @@ impl OneShot for SetDraw {
         }
         let transform_edit = (after_transform != before_transform).then_some(after_transform);
         if self.coalesce
-            && session.draw_burst == Some(self.id)
+            && session.matches_single_burst(CommittedEdit::Draw, self.id)
             && session
                 .history
                 .amend_draw(self.id, after.clone(), transform_edit)
@@ -101,7 +101,7 @@ impl OneShot for SetDraw {
             });
         }
         session.commit(CommittedEdit::Draw, deltas);
-        session.draw_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::Draw, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

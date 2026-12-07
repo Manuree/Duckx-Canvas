@@ -30,6 +30,7 @@ pub(crate) struct PipOverlay {
 #[derive(Default)]
 pub(crate) struct PipRuntimeState {
     overlays: Vec<PipOverlay>,
+    pending: std::collections::HashSet<ObjectId>,
 }
 
 impl Editor {
@@ -75,7 +76,7 @@ impl Editor {
         main_window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pip_is_active(id) {
+        if self.pip_is_active(id) || self.pip.pending.contains(&id) {
             return;
         }
         let Some(Payload::Image(image)) = self.session.document().object_payload(id) else {
@@ -134,7 +135,8 @@ impl Editor {
         let editor_weak = cx.entity().downgrade();
         let asset_id = image.asset;
 
-        let Ok(window_handle) = cx.open_window(
+        self.pip.pending.insert(id);
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin,
@@ -168,27 +170,39 @@ impl Editor {
                 }
                 pip_view
             },
-        ) else {
-            return;
-        };
-
-        self.pip.overlays.push(PipOverlay {
-            object_id: id,
-            asset_id,
-            base_size: Vec2::new(base_w, base_h),
-            has_texture,
-            window: window_handle,
-        });
-        cx.notify();
+        );
+        cx.spawn(async move |this, cx| {
+            let res = open_task.await;
+            let _ = this.update(cx, |editor, cx| {
+                let was_pending = editor.pip.pending.remove(&id);
+                match res {
+                    Ok(window_handle) => {
+                        if !was_pending || editor.pip_is_active(id) {
+                            let _ =
+                                window_handle.update(cx, |_, window, _| window.remove_window());
+                        } else {
+                            editor.pip.overlays.push(PipOverlay {
+                                object_id: id,
+                                asset_id,
+                                base_size: Vec2::new(base_w, base_h),
+                                has_texture,
+                                window: window_handle,
+                            });
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("failed to open PIP overlay: {err:#}");
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn close_single_pip_overlay(&mut self, id: ObjectId, cx: &mut Context<Self>) {
-        let Some(pos) = self
-            .pip
-            .overlays
-            .iter()
-            .position(|pip| pip.object_id == id)
-        else {
+        self.pip.pending.remove(&id);
+        let Some(pos) = self.pip.overlays.iter().position(|pip| pip.object_id == id) else {
             return;
         };
         let pip = self.pip.overlays.remove(pos);
@@ -205,6 +219,7 @@ impl Editor {
     }
 
     pub(crate) fn close_all_pip_overlays(&mut self, cx: &mut Context<Self>) {
+        self.pip.pending.clear();
         if self.pip.overlays.is_empty() {
             return;
         }
@@ -217,9 +232,7 @@ impl Editor {
                 window.remove_window();
             });
             if let Some(state) = final_state {
-                let _ = self
-                    .session
-                    .set_image_pip_state(pip.object_id, Some(state));
+                let _ = self.session.set_image_pip_state(pip.object_id, Some(state));
             }
         }
         cx.notify();
@@ -272,7 +285,9 @@ impl Editor {
             let object_id = self.pip.overlays[idx].object_id;
             let window_handle = self.pip.overlays[idx].window;
             let state = window_handle
-                .update(cx, |pip_window, window, _| pip_window.snapshot_state(window))
+                .update(cx, |pip_window, window, _| {
+                    pip_window.snapshot_state(window)
+                })
                 .ok();
             if let Some(state) = state {
                 let _ = self.session.set_image_pip_state(object_id, Some(state));
@@ -441,7 +456,8 @@ impl Editor {
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
             }
-            if max_x < -40.0 || min_x > screen.x + 40.0 || max_y < -40.0 || min_y > screen.y + 40.0 {
+            if max_x < -40.0 || min_x > screen.x + 40.0 || max_y < -40.0 || min_y > screen.y + 40.0
+            {
                 continue;
             }
             let locked = self.pip_is_locked(id, cx);
@@ -452,8 +468,10 @@ impl Editor {
             return None;
         }
 
-        let outline_corners: Vec<[Point<Pixels>; 4]> =
-            visible.iter().map(|(_, corners, _, _, _)| *corners).collect();
+        let outline_corners: Vec<[Point<Pixels>; 4]> = visible
+            .iter()
+            .map(|(_, corners, _, _, _)| *corners)
+            .collect();
         let halo_color = to_hsla(theme.accent.opacity(0.24));
         let stroke_color = to_hsla(theme.accent.opacity(0.92));
 

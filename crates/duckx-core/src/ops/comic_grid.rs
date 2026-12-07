@@ -33,7 +33,7 @@ impl OneShot for SetComicGrid {
         if before == after {
             return OpResult::Done(());
         }
-        if self.coalesce && session.comic_grid_burst == Some(self.id) {
+        if self.coalesce && session.matches_single_burst(CommittedEdit::ComicGrid, self.id) {
             if !session.document.retain_payload_checked(&after) {
                 return OpResult::Rejected(OpReject::PollFailed);
             }
@@ -68,7 +68,7 @@ impl OneShot for SetComicGrid {
                 after,
             }],
         );
-        session.comic_grid_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::ComicGrid, self.id, self.coalesce);
         OpResult::Done(())
     }
 }
@@ -118,6 +118,7 @@ impl OneShot for AssignComicPanelImages {
                         height: 1.0,
                         pip_state: None,
                         url: None,
+                        opacity: 1.0,
                     }));
             }
             return OpResult::Rejected(OpReject::PollFailed);
@@ -138,6 +139,7 @@ impl OneShot for AssignComicPanelImages {
                     height: 1.0,
                     pip_state: None,
                     url: None,
+                    opacity: 1.0,
                 }));
         }
         match result {

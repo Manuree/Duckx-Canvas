@@ -740,13 +740,7 @@ fn render_overview_section(
         ("Canvas Grid Dots", "canvas.grid", theme.canvas.grid),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -763,13 +757,7 @@ fn render_overview_section(
         ("Text Active", "text.active", theme.text.active),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -930,13 +918,7 @@ fn render_surfaces_section(
         ),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -1022,13 +1004,7 @@ fn render_surfaces_section(
         ("Field Hover Tint", "field.hover_bg", theme.field.hover_bg),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
     items
@@ -1134,13 +1110,7 @@ fn render_controls_section(
         ),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -1188,13 +1158,7 @@ fn render_controls_section(
         ),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -1253,13 +1217,7 @@ fn render_controls_section(
         ),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -1276,13 +1234,7 @@ fn render_controls_section(
         ("Vector Axis W", "vector.w", theme.vector.w),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
     items
@@ -1444,13 +1396,7 @@ fn render_canvas_nodes_section(
         ("Style Socket", "node.socket.style", theme.node.socket.style),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
 
@@ -1467,13 +1413,7 @@ fn render_canvas_nodes_section(
         ("Info", "status.info", theme.status.info),
     ] {
         items.push(color_token_row(
-            label,
-            path,
-            color,
-            props,
-            on_event,
-            theme,
-            density,
+            label, path, color, props, on_event, theme, density,
         ));
     }
     items

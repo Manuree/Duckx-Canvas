@@ -136,6 +136,13 @@ pub fn expand_frame_members(document: &Document, ids: &[ObjectId]) -> Vec<Object
     out
 }
 
+pub fn selection_move_ids(document: &Document, selected: &[ObjectId]) -> Vec<ObjectId> {
+    expand_frame_members(document, selected)
+        .into_iter()
+        .filter(|id| document.object(*id).is_some())
+        .collect()
+}
+
 /// Frames whose axis-aligned bounds fully contain `id`, front-most first.
 ///
 /// Frames never contain other frames. Overlap that does not cover the whole

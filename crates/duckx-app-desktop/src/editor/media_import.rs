@@ -96,8 +96,7 @@ impl Editor {
 
         let mut doc_start_x = world.x;
         let mut doc_start_y = world.y;
-        let mut batch_items: Vec<AddObject> =
-            Vec::with_capacity(doc_items.len() + svg_items.len());
+        let mut batch_items: Vec<AddObject> = Vec::with_capacity(doc_items.len() + svg_items.len());
         let mut cur_y = doc_start_y;
         for (name, w, h, bytes) in svg_items {
             batch_items.push(AddObject {

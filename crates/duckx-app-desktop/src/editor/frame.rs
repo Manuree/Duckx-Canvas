@@ -10,11 +10,16 @@ use crate::project::TextPaint;
 impl Editor {
     pub(super) fn confirm_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.session.active_modal();
-        if kind.is_some() {
-            let _ = self.session.modal_confirm();
-        }
         if kind == Some(ModalKind::Translate) {
+            if let Some(cid) = self.drag_splice_wire() {
+                let _ = self.session.modal_confirm_on_wire(cid);
+                self.nodes.hovered_wire = None;
+            } else {
+                let _ = self.session.modal_confirm();
+            }
             self.offer_frame_join(window, cx);
+        } else if kind.is_some() {
+            let _ = self.session.modal_confirm();
         }
     }
 
@@ -214,13 +219,16 @@ impl Editor {
         let mut frame_ids: Vec<ObjectId> = document
             .query_viewport(viewport.world_bounds())
             .into_iter()
-            .filter(|id| matches!(document.object_payload(*id), Some(Payload::Frame(_))))
+            .filter(|id| matches!(document.object_payload_ref(*id), Some(Payload::Frame(_))))
             .collect();
         if frame_ids.is_empty() {
             return None;
         }
         frame_ids.sort_by_key(|id| {
-            let z = document.object(*id).map(|object| object.z_index()).unwrap_or(0);
+            let z = document
+                .object(*id)
+                .map(|object| object.z_index())
+                .unwrap_or(0);
             (z, id.index(), id.generation())
         });
 
@@ -329,7 +337,13 @@ impl Editor {
         if chips.is_empty() {
             return None;
         }
-        Some(div().absolute().inset_0().children(chips).into_any_element())
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .children(chips)
+                .into_any_element(),
+        )
     }
 }
 

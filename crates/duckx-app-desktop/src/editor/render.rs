@@ -27,24 +27,36 @@ impl Render for Editor {
         {
             self.exit_comic_edit_mode();
         }
-        self.sync_ascii_metrics(window);
+        let doc_epoch = self.session.epoch();
+        let modal_structure_dirty = self.session.modal_affects_structure_or_payload();
+        let modal_geometry_dirty = self.session.modal_affects_geometry();
+        let zoom_settling = self.is_zoom_settling();
+        let scan_dirty = modal_structure_dirty || self.render_sync.last_epoch != Some(doc_epoch);
+        if scan_dirty {
+            self.sync_ascii_metrics(window);
+            self.render_sync.copy_files_filters = self
+                .session
+                .document()
+                .iter_objects()
+                .filter_map(|(id, _)| {
+                    let Payload::CopyFiles(cf) = self.session.document().object_payload_ref(id)?
+                    else {
+                        return None;
+                    };
+                    Some((id, cf.status_filter))
+                })
+                .collect();
+            self.render_sync.bookmark_entries = self.bookmark_entries();
+            self.path_cache.retain_live(self.session.document());
+            self.text_outline_cache.retain_live(self.session.document());
+        }
         self.ensure_copy_files_background_scan_poller(window, cx);
         if self.copy_files.needs_initial_scan {
             self.copy_files.needs_initial_scan = false;
             self.refresh_all_copy_files_widget_scans(window, cx);
         }
-        let copy_files_filters: Vec<(ObjectId, Option<CopyFilesNodeStatus>)> = self
-            .session
-            .document()
-            .iter_objects()
-            .filter_map(|(id, _)| {
-                let Payload::CopyFiles(cf) = self.session.document().object_payload(id)? else {
-                    return None;
-                };
-                Some((id, cf.status_filter))
-            })
-            .collect();
-        for (id, status_filter) in copy_files_filters {
+        for idx in 0..self.render_sync.copy_files_filters.len() {
+            let (id, status_filter) = self.render_sync.copy_files_filters[idx];
             let _ = self.ensure_copy_files_widget_tree_cache(id, status_filter);
         }
         let (theme, density) = ui_theme(cx);
@@ -59,7 +71,7 @@ impl Render for Editor {
                 .document()
                 .query_viewport(viewport.world_bounds())
             {
-                if let Some(payload) = self.session.document().object_payload(id)
+                if let Some(payload) = self.session.document().object_payload_ref(id)
                     && !matches!(payload, Payload::Svg(_))
                 {
                     payload.for_each_asset(&mut |asset| {
@@ -77,18 +89,26 @@ impl Render for Editor {
         for asset in self.pip_active_assets() {
             visible_assets.insert(asset);
         }
-        let mut live_svg_assets: HashSet<AssetId> = HashSet::new();
-        for (_, object) in self.session.document().iter_objects() {
-            if let Some(Payload::Svg(svg)) = self.session.document().payload(object.payload()) {
-                live_svg_assets.insert(svg.asset);
+        if scan_dirty {
+            let mut live_svg_assets: HashSet<AssetId> = HashSet::new();
+            for (_, object) in self.session.document().iter_objects() {
+                if let Some(Payload::Svg(svg)) = self.session.document().payload_ref(object.payload())
+                {
+                    live_svg_assets.insert(svg.asset);
+                }
             }
+            self.custom_svg
+                .canvas_cache
+                .retain_live(window, &live_svg_assets);
+            self.render_sync.last_epoch = (!modal_structure_dirty).then_some(doc_epoch);
         }
-        self.custom_svg
-            .canvas_cache
-            .retain_live(window, &live_svg_assets);
-        let decoding = self
-            .images
-            .sync(window, self.session.document(), &visible_assets);
+        let decoding = self.images.sync(
+            window,
+            self.session.document(),
+            doc_epoch,
+            modal_structure_dirty,
+            &visible_assets,
+        );
         self.sync_pip_window_textures(window, cx);
         let skip_comic_rebuild =
             matches!(self.drag, Some(Drag::ComicSeam(_) | Drag::ComicKnife(_)));
@@ -99,13 +119,45 @@ impl Render for Editor {
         let baking_panels = self.images.sync_comic_panels(
             window,
             self.session.document(),
+            doc_epoch,
+            modal_geometry_dirty,
             skip_comic_rebuild,
             preview_leaf,
+        );
+        let clip_mask_preview_path = match &self.drag {
+            Some(Drag::Point(drag)) => Some((drag.id, drag.path.clone())),
+            _ => None,
+        };
+        let viewport = self.session.context().viewport();
+        let viewport_bounds = viewport.world_bounds();
+        let viewport_zoom = viewport.zoom();
+        let fallback_fill = self.fallback_path_fill();
+        let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
+        if self.text_bar.popover_open {
+            self.text_bar.ensure_catalog(bundled_fonts);
+        }
+
+        let baking_clips = self.images.sync_clipped_objects(
+            window,
+            self.session.document(),
+            doc_epoch,
+            viewport_bounds,
+            viewport_zoom,
+            zoom_settling,
+            modal_geometry_dirty,
+            clip_mask_preview_path
+                .as_ref()
+                .map(|(id, path)| (*id, path)),
+            fallback_fill,
+            UI_FONT_FAMILY,
+            bundled_fonts,
+            Some(&mut self.path_cache),
         );
         self.sync_image_decode_task();
         self.sync_nodes(window, cx);
         self.tasks.prune_expired(Instant::now());
         let comic_panels = self.images.comic_panel_map();
+        let clipped_objects = self.images.clipped_object_map();
         let placeholder_fill = theme.canvas.bg.mix(theme.text.muted, 0.14);
         let placeholder_border = theme.border;
         let placeholder_track = theme.scrollbar.track;
@@ -174,8 +226,13 @@ impl Render for Editor {
             image_loading_track: placeholder_track,
             image_loading_fill: placeholder_bar_fill,
             image_loading_border: placeholder_border,
+            clipped_images: Some(&clipped_objects),
+            clip_mask_preview: clip_mask_preview_path
+                .as_ref()
+                .map(|(id, path)| (*id, path)),
+            defer_text_engine_init: !duckx_render::is_text_engine_ready(),
         };
-        self.path_cache.retain_live(self.session.document());
+        self.custom_svg.canvas_cache.begin_frame(zoom_settling);
         let images = &mut self.images;
         let custom_svg_cache = &mut self.custom_svg.canvas_cache;
         let session = &self.session;
@@ -200,8 +257,10 @@ impl Render for Editor {
             |asset| image_loading_map.get(&asset).copied(),
             |obj_id, leaf_id| comic_panels.get(&(obj_id, leaf_id)).cloned(),
             Some(&mut self.path_cache),
+            Some((&mut self.text_outline_cache, bundled_fonts)),
         );
         self.custom_svg.canvas_cache.flush_drops(window);
+        let has_deferred_svg = !zoom_settling && self.custom_svg.canvas_cache.has_deferred();
         if matches!(
             self.session.context().mode(),
             EditorMode::EditPath | EditorMode::EditAscii | EditorMode::EditComicGrid
@@ -210,7 +269,13 @@ impl Render for Editor {
         }
         self.push_previews(&mut shapes, theme.accent);
         self.push_rect_from_bounds_preview(&mut shapes, theme.accent);
-        if decoding || baking_panels || self.tasks.has_running() || self.tasks.has_expiring() {
+        if decoding
+            || baking_panels
+            || baking_clips
+            || has_deferred_svg
+            || self.tasks.has_running()
+            || self.tasks.has_expiring()
+        {
             self.request_task_pump(cx);
         }
         let screen = self.session.context().viewport().screen_size();
@@ -235,7 +300,7 @@ impl Render for Editor {
             .active_tool(self.tool_id())
             .shapes(shapes)
             .selections(selections)
-            .bookmarks(self.bookmark_entries())
+            .bookmarks(self.render_sync.bookmark_entries.clone())
             .marquee(self.marquee_bounds())
             .grid(self.themes.show_grid.then_some(grid))
             .zoom(self.session.context().viewport().zoom())
@@ -248,6 +313,7 @@ impl Render for Editor {
                             .context_mut()
                             .viewport_mut()
                             .zoom_at(Vec2::new(screen.x * 0.5, screen.y * 0.5), 1.0);
+                        this.note_zoom_interaction(cx);
                         cx.notify();
                     });
                 }
@@ -341,6 +407,14 @@ impl Render for Editor {
                     });
                 }
             })
+            .on_paste_in_place({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.paste_in_place(window, cx);
+                    });
+                }
+            })
             .on_duplicate({
                 let view = cx.entity();
                 move |window, cx| {
@@ -387,8 +461,7 @@ impl Render for Editor {
                             Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
                         this.last_cursor_screen = Some(screen);
                         this.disarm_continuous_place_if_needed(window.modifiers().control, cx);
-                        let placing =
-                            this.nodes.output_place.is_some() || this.is_placing_asset();
+                        let placing = this.nodes.output_place.is_some() || this.is_placing_asset();
                         if placing
                             && (this.is_placing_asset()
                                 || this
@@ -497,6 +570,7 @@ impl Render for Editor {
                             .context_mut()
                             .viewport_mut()
                             .zoom_at(Vec2::new(at.x.as_f32(), at.y.as_f32()), zoom * factor);
+                        this.note_zoom_interaction(cx);
                         cx.notify();
                     });
                 }
@@ -599,6 +673,9 @@ impl Render for Editor {
             })
             .theme(theme.clone())
             .density(density);
+        if let Some(bottom_left) = self.bottom_left_controls(&theme, density, cx) {
+            workspace = workspace.bottom_left(bottom_left);
+        }
         if let Some(update_button) = self.update_title_button(&theme, density, cx) {
             workspace = workspace.window_controls_leading(update_button);
         }
@@ -751,7 +828,7 @@ impl Render for Editor {
             extra_stage_overlay = Some(ghost);
         } else if let Some(ghost) = self.emoji_place_overlay(&theme) {
             extra_stage_overlay = Some(ghost);
-        } else if self.menu.is_some() {
+        } else if self.menu.is_some() || self.nodes.param_context_menu.is_some() {
             // ContextMenu renders in `workspace.overlay(...)` below so it paints above ObjectBar.
         } else if let Some(popup) = self.scheduled_view_menu_overlay(&theme, density, cx) {
             extra_stage_overlay = Some(popup.into_any_element());
@@ -784,6 +861,9 @@ impl Render for Editor {
         }
         if let Some(link_badge) = link_badge_layer {
             stage_layers.push(link_badge);
+        }
+        if let Some(key_overlay) = self.key_object_overlay_layer(&theme) {
+            stage_layers.push(key_overlay);
         }
         if let Some(guides) = self.snap_guide_layer(&theme) {
             stage_layers.push(guides);
@@ -1147,8 +1227,7 @@ impl Render for Editor {
                     .theme(theme)
                     .density(density),
             );
-        } else if let Some(translate_modal) =
-            self.text_translate_modal_overlay(&theme, density, cx)
+        } else if let Some(translate_modal) = self.text_translate_modal_overlay(&theme, density, cx)
         {
             workspace = workspace.overlay(translate_modal);
         } else if let Some(copy_files_modal) =
@@ -1159,6 +1238,9 @@ impl Render for Editor {
             workspace = workspace.overlay(quick_look);
         } else if let Some(menu) = &self.menu {
             workspace = workspace.overlay(self.context_menu(menu, &theme, density, cx));
+        } else if let Some(param_menu) = &self.nodes.param_context_menu {
+            workspace =
+                workspace.overlay(self.node_param_context_menu(param_menu, &theme, density, cx));
         } else if let Some(preset_menu) = &self.styles.preset_context_menu {
             workspace =
                 workspace.overlay(self.style_preset_delete_menu(preset_menu, &theme, density, cx));
@@ -1173,15 +1255,21 @@ impl Render for Editor {
         }
         div()
             .size_full()
-            .on_drop(cx.listener(|this, drag: &custom_svg_ui::DragSvgAsset, window, cx| {
-                this.handle_svg_drop(drag, window, cx);
-            }))
-            .on_drop(cx.listener(|this, drag: &custom_png_ui::DragPngAsset, window, cx| {
-                this.handle_png_drop(drag, window, cx);
-            }))
-            .on_drop(cx.listener(|this, drag: &emoji_ui::DragEmojiAsset, window, cx| {
-                this.handle_emoji_drop(drag, window, cx);
-            }))
+            .on_drop(
+                cx.listener(|this, drag: &custom_svg_ui::DragSvgAsset, window, cx| {
+                    this.handle_svg_drop(drag, window, cx);
+                }),
+            )
+            .on_drop(
+                cx.listener(|this, drag: &custom_png_ui::DragPngAsset, window, cx| {
+                    this.handle_png_drop(drag, window, cx);
+                }),
+            )
+            .on_drop(
+                cx.listener(|this, drag: &emoji_ui::DragEmojiAsset, window, cx| {
+                    this.handle_emoji_drop(drag, window, cx);
+                }),
+            )
             .child(workspace)
     }
 }

@@ -667,7 +667,7 @@ pub(crate) fn render_canvas_scheduled_tasks(
                 } else {
                     "chevron-down"
                 })
-                .size(icon_size)
+                .size(crate::canvas::quantize_canvas_icon_px(icon_size))
                 .color(theme.text.secondary),
             )
         });
@@ -897,7 +897,7 @@ pub(crate) fn render_canvas_scheduled_tasks(
                 .when(icon_size >= px(4.0), |el| {
                     el.child(
                         Icon::new("trash")
-                            .size(icon_size)
+                            .size(crate::canvas::quantize_canvas_icon_px(icon_size))
                             .color(theme.text.secondary),
                     )
                 });
@@ -1014,7 +1014,13 @@ pub(crate) fn render_canvas_scheduled_tasks(
                                         .justify_center()
                                         .rounded(px(3.0 * z))
                                         .cursor_pointer()
-                                        .child(Icon::new("x").size(icon_size).color(Color::WHITE)),
+                                        .child(
+                                            Icon::new("x")
+                                                .size(crate::canvas::quantize_canvas_icon_px(
+                                                    icon_size,
+                                                ))
+                                                .color(Color::WHITE),
+                                        ),
                                 )
                             });
                     }
@@ -1128,7 +1134,11 @@ pub(crate) fn render_canvas_scheduled_tasks(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .when(icon_size >= px(4.0), |el| {
-                    el.child(Icon::new("plus").size(icon_size).color(theme.accent))
+                    el.child(
+                        Icon::new("plus")
+                            .size(crate::canvas::quantize_canvas_icon_px(icon_size))
+                            .color(theme.accent),
+                    )
                 }),
         )
         .child(

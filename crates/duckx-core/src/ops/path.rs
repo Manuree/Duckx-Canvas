@@ -30,8 +30,7 @@ impl OneShot for SetPath {
     type Output = ();
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        self.path.is_valid()
-            && matches!(document.object_payload(self.id), Some(Payload::Path(_)))
+        self.path.is_valid() && matches!(document.object_payload(self.id), Some(Payload::Path(_)))
     }
 
     fn execute(self, session: &mut Session) -> OpResult<()> {
@@ -56,8 +55,7 @@ impl OneShot for SetPathFromBase {
     type Output = ();
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        self.path.is_valid()
-            && matches!(document.object_payload(self.id), Some(Payload::Path(_)))
+        self.path.is_valid() && matches!(document.object_payload(self.id), Some(Payload::Path(_)))
     }
 
     fn execute(self, session: &mut Session) -> OpResult<()> {
@@ -81,10 +79,7 @@ fn execute_set_path(
     let Some(Payload::Path(before_path)) = session.document.object_payload(id) else {
         return OpResult::Rejected(crate::ops::OpReject::PollFailed);
     };
-    let Some(before_transform) = session
-        .document
-        .object(id)
-        .map(|object| object.transform())
+    let Some(before_transform) = session.document.object(id).map(|object| object.transform())
     else {
         return OpResult::Rejected(crate::ops::OpReject::PollFailed);
     };
@@ -95,7 +90,7 @@ fn execute_set_path(
         return OpResult::Done(());
     }
     if coalesce
-        && session.path_burst == Some(id)
+        && session.matches_single_burst(CommittedEdit::Path, id)
         && session
             .history
             .amend_path(id, after.clone(), before_transform, after_transform)
@@ -104,6 +99,7 @@ fn execute_set_path(
         if after_transform != before_transform {
             session.document.set_transform(id, after_transform);
         }
+        session.discard_redo();
         return OpResult::Done(());
     }
     if !session.document.replace_payload(id, after.clone()) {
@@ -125,7 +121,7 @@ fn execute_set_path(
         });
     }
     session.commit(CommittedEdit::Path, deltas);
-    session.path_burst = coalesce.then_some(id);
+    session.set_single_burst(CommittedEdit::Path, id, coalesce);
     OpResult::Done(())
 }
 
@@ -219,7 +215,10 @@ impl OneShot for MakeCompoundPath {
                 return OpResult::Rejected(OpReject::PollFailed);
             };
             let affine = obj.transform().to_affine(path.size());
-            world_geoms.push(path.resolved_geometry(obj.transform().scale).transformed(affine));
+            world_geoms.push(
+                path.resolved_geometry(obj.transform().scale)
+                    .transformed(affine),
+            );
         }
 
         let Some(compound_geom) = PathData::make_compound(world_geoms, self.fill_rule) else {
@@ -463,7 +462,7 @@ impl OneShot for OutlineStroke {
             return OpResult::Done(());
         }
         session.commit(CommittedEdit::Path, deltas);
-        session.path_burst = None;
+        session.clear_burst();
         OpResult::Done(())
     }
 }

@@ -5,12 +5,14 @@
 
 pub mod ai_providers;
 pub mod canvas;
+mod canvas_clip_mask;
 pub mod canvas_ascii;
 pub mod canvas_comic;
 pub mod canvas_copy_files;
 pub mod canvas_document;
 pub mod canvas_scheduled_tasks;
 pub mod canvas_todo;
+pub mod clamped_image;
 pub mod context_menu;
 pub mod dialog_host;
 pub mod modals;
@@ -32,10 +34,10 @@ pub use ai_providers::{
     AiProvidersPanel, AiProvidersProps, AiStatusTone,
 };
 pub use canvas::{
-    CanvasFillRule, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLine,
-    CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasPointer, CanvasShape,
-    CanvasStage, CanvasStroke, CanvasStrokeCap, CanvasStrokeJoin, CanvasTextAlign,
-    CanvasTextSpan, PointerButton, hit_test_shapes,
+    CanvasFillRule, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel,
+    CanvasLabelVectorRun, CanvasLine, CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint,
+    CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasStrokeCap, CanvasStrokeJoin,
+    CanvasTextAlign, CanvasTextSpan, PointerButton, hit_test_shapes,
 };
 pub use canvas_ascii::{AsciiArtboardLayout, AsciiHitZone, CanvasAsciiArtboard};
 pub use canvas_comic::{CanvasComicGrid, CanvasComicPanel, CanvasComicPanelImage};
@@ -58,6 +60,9 @@ pub use canvas_todo::{
     CanvasTodoList, CanvasTodoTask, TODO_COLLAPSED_ZOOM_THRESHOLD, TODO_DETAIL_PLACEHOLDER,
     TodoHitZone, TodoListLayout, TodoTaskRowLayout,
 };
+pub use clamped_image::{
+    ClampedImage, clamped_content_size, clamped_image_bounds, paint_clamped_image,
+};
 pub use context_menu::{ContextMenu, ContextMenuItem};
 pub use dialog_host::{
     DuckxPromptView, dialog_buttons_for_prompt, dialog_level_for_prompt, install_dialog_prompts,
@@ -70,10 +75,10 @@ pub use modals::{
 pub use node_card::{NodeCard, NodeFlowState, NodeFrameResize};
 pub use node_fields::{
     NodeBool, NodeBoolStyle, NodeButton, NodeColor, NodeCustom, NodeDisplay, NodeDivider,
-    NodeDropdown, NodeField, NodeFieldLayout, NodeFileFilter, NodeFilePath, NodeFloat,
-    NodeFloatPresentation, NodeInt, NodeItem, NodeMatrix, NodePreview, NodeProgress, NodeRange,
-    NodeRow, NodeSection, NodeSegmented, NodeStatus, NodeStatusKind, NodeString, NodeVector,
-    clamp_range_max, clamp_range_min,
+    NodeDropdown, NodeField, NodeFieldContextMenu, NodeFieldLayout, NodeFileFilter, NodeFilePath,
+    NodeFloat, NodeFloatPresentation, NodeInt, NodeItem, NodeMatrix, NodePreview, NodeProgress,
+    NodeRange, NodeRow, NodeSection, NodeSegmented, NodeStatus, NodeStatusKind, NodeString,
+    NodeVector, clamp_range_max, clamp_range_min,
 };
 pub use nodes::{
     DrivenBadge, NODE_COLLAPSED_ZOOM_THRESHOLD, NodeConnectFlow, NodeFlowTargetAction,

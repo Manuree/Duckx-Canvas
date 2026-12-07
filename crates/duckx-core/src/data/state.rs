@@ -2,6 +2,8 @@
 //!
 //! A history step stores these records only for objects it changed.
 
+use std::collections::BTreeMap;
+
 use crate::math::Transform2D;
 use crate::{ObjectId, PayloadId};
 
@@ -19,4 +21,5 @@ pub struct ObjectState {
     pub payload: Payload,
     /// Stable identity restored with the object so frame sync keys survive undo.
     pub key: String,
+    pub meta: BTreeMap<String, serde_json::Value>,
 }

@@ -4,25 +4,45 @@
 //! and reused while an object's geometry generation and zoom bucket stay the
 //! same. Decoded images are cached by [`AssetId`] on top of the raw asset bytes.
 
+pub mod algorithms;
+mod alpha;
 mod comic;
 mod decode;
+mod document_raster;
+mod masked_image;
 mod multichannel;
 mod node_eval;
 mod node_ops;
 mod rasterize;
 mod svg;
 mod tessellate;
+mod text_engine;
 mod text_outline;
 
+pub use alpha::{
+    GPU_IMAGE_EDGE_PAD, MAX_PADDED_GPU_EDGE, bleed_bgra_transparent_rgb, fit_thumbnail_dimensions,
+    pad_bgra_edge_clamp, resize_rgba_premultiplied, rgba_to_gpu_bgra,
+    rgba_to_gpu_bgra_cancellable,
+};
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
+pub use document_raster::{
+    CollectedRasterItems, DocumentRasterOptions, clipped_image_raster_item,
+    collect_document_raster_items, discover_bundled_fonts_in, is_rasterizable,
+    rasterize_document_objects, rasterize_output_name, resolve_rasterize_ids,
+};
+pub use masked_image::{
+    BakedMaskedImage, Coverage, FitMode, MaskShape, MaskedImageOptions, rasterize_mask_coverage,
+    rasterize_masked_image,
+};
 pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel};
 pub use multichannel::{
     decode_image_bytes, encode_exr, encode_tiff, image_dimensions_from_bytes, is_exr_bytes,
     is_tiff_bytes,
 };
 pub use node_eval::{
-    EvalNodeSpec, EvalResolution, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot, NodeJobLane,
-    SourceImageInput,
+    CustomNodeEvalInput, CustomNodeExecutor, EvalNodeSpec, EvalResolution, NodeEvalEngine,
+    NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, SourceImageInput, encode_decoded_asset,
+    eval_snapshot_blocking,
 };
 pub use svg::{
     MAX_SVG_BYTES, SvgTree, SvgVectorImport, parse_svg_tree, rasterize_svg_bgra,
@@ -32,6 +52,15 @@ pub use svg::{
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
 pub use rasterize::{
     ComicRasterSource, MAX_RASTER_EDGE, RasterFormat, RasterItem, RasterItemKind, RasterOutput,
-    RasterTextFont, rasterize_items,
+    RasterTextFont, rasterize_items, rasterize_items_masked_rgba,
 };
-pub use text_outline::{TextVectorImport, text_to_vector_in_world, text_to_vector_local};
+pub use text_engine::{
+    FontFamilyInfo, align_to_cosmic, build_text_buffer, is_text_engine_ready, list_font_families,
+    measure_rich_text_max_line_width, measure_text_max_line_width, resolve_font_family,
+    warm_up_text_engine, with_text_engine,
+};
+pub use text_outline::{
+    CachedTextGlyph, CachedTextOutlines, TextOutlineCache, TextVectorImport,
+    text_to_vector_in_world, text_to_vector_in_world_opts, text_to_vector_local,
+    text_to_vector_local_opts,
+};

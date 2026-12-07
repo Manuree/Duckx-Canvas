@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::ObjectId;
+use crate::{AssetId, ObjectId};
 use crate::data::{CopyFilesNodeStatus, CopyFilesSummaryStatus, Payload, PipState};
 use crate::host::TextMeasurer;
 use crate::math::Vec2;
@@ -118,6 +118,89 @@ impl Session {
         self.document.replace_payload(id, Payload::Node(node))
     }
 
+    /// Updates a [`NodePayload`]'s `height_locked` and `height` without history or epoch bump.
+    pub fn set_node_height_override(
+        &mut self,
+        id: ObjectId,
+        height_locked: bool,
+        height: f32,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) || !height.is_finite() {
+            return false;
+        }
+        let Some(Payload::Node(mut node)) = self.document.object_payload(id) else {
+            return false;
+        };
+        let clamped = height.clamp(24.0, 2000.0);
+        if node.height_locked == height_locked && (node.height - clamped).abs() <= 0.5 {
+            return false;
+        }
+        node.height_locked = height_locked;
+        node.height = clamped;
+        self.document.replace_payload(id, Payload::Node(node))
+    }
+
+    /// Overwrites an [`crate::Image`] object's stored asset from an upstream node output
+    /// without creating an Undo entry and without modifying its canvas `width` or `height`.
+    ///
+    /// Returns `Some(asset)` when the stored asset changed (and marks the session dirty for save).
+    /// Returns `None` when the object is missing/locked, bytes are empty, or bytes already match.
+    pub fn overwrite_image_bytes_from_node(
+        &mut self,
+        id: ObjectId,
+        bytes: &[u8],
+    ) -> Option<AssetId> {
+        if self.is_payload_locked_by_modal(id) || bytes.is_empty() {
+            return None;
+        }
+        let Some(Payload::Image(image)) = self.document.object_payload(id) else {
+            return None;
+        };
+        let asset = self.document.insert_asset_bytes(bytes);
+        if asset == image.asset {
+            self.document.release_asset(asset);
+            return None;
+        }
+        let res = self.document.set_image_asset(id, asset);
+        self.document.release_asset(asset);
+        match res {
+            Ok(()) => {
+                self.mark_dirty();
+                Some(asset)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Overwrites a canvas [`crate::VectorPath`]'s geometry and fill from a connected node
+    /// (such as [`crate::NodeKind::CreateOutline`]) without recording undo history.
+    ///
+    /// Returns `true` when the path changed (and bumps the document epoch / marks dirty).
+    /// Returns `false` when the object is missing/locked or already matches.
+    pub fn overwrite_path_from_node(
+        &mut self,
+        id: ObjectId,
+        next: crate::VectorPath,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) || !next.is_valid() {
+            return false;
+        }
+        let Some(Payload::Path(mut existing)) = self.document.object_payload(id) else {
+            return false;
+        };
+        if existing.geometry == next.geometry && existing.fill == next.fill {
+            return false;
+        }
+        existing.geometry = next.geometry;
+        existing.fill = next.fill;
+        if self.document.replace_payload(id, Payload::Path(existing)) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Updates persisted PIP window state on an [`crate::Image`] without history or epoch bump.
     pub fn set_image_pip_state(&mut self, id: ObjectId, pip_state: Option<PipState>) -> bool {
         if self.is_payload_locked_by_modal(id) {
@@ -142,7 +225,7 @@ impl Session {
             if self.is_payload_locked_by_modal(id) {
                 continue;
             }
-            if let Some(Payload::AsciiArtboard(ascii)) = self.document.payload(object.payload()) {
+            if let Some(Payload::AsciiArtboard(ascii)) = self.document.payload_ref(object.payload()) {
                 let key = ascii.font_size.to_bits();
                 let cell = *cache
                     .entry(key)
@@ -488,5 +571,116 @@ mod tests {
         );
         assert!(!session.set_image_pip_state(image_id, None));
         assert!(session.modal_cancel().is_done());
+    }
+
+    #[test]
+    fn overwrite_image_bytes_from_node_updates_asset_without_undo_or_layout_change() {
+        use crate::ops::{ConnectSockets, DisconnectSockets};
+        use crate::{NodeKind, NodePayload, SocketKey};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(image_id) = session.exec(AddObject {
+            name: "img".into(),
+            object: NewObject::Image {
+                width: 240.0,
+                height: 160.0,
+                bytes: b"initial-png".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let OpResult::Done(out_id) = session.exec(AddObject {
+            name: "Out".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add out");
+        };
+        let OpResult::Done(wire_id) = session.exec(ConnectSockets {
+            from_object: out_id,
+            from_socket: SocketKey::IMAGE,
+            to_object: image_id,
+            to_socket: SocketKey::IMAGE,
+        }) else {
+            panic!("connect");
+        };
+
+        session.mark_saved();
+        let history_before = session.history().len();
+        let epoch_before = session.epoch();
+        let old_asset = match session.document().object_payload(image_id) {
+            Some(Payload::Image(img)) => img.asset,
+            other => panic!("expected image, got {other:?}"),
+        };
+
+        let new_asset = session
+            .overwrite_image_bytes_from_node(image_id, b"rendered-png")
+            .expect("asset overwritten");
+        assert_ne!(new_asset, old_asset);
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.is_dirty());
+        assert_ne!(session.epoch(), epoch_before);
+
+        let Some(Payload::Image(updated)) = session.document().object_payload(image_id) else {
+            panic!("expected image");
+        };
+        assert_eq!(updated.asset, new_asset);
+        assert_eq!(updated.width, 240.0);
+        assert_eq!(updated.height, 160.0);
+        assert_eq!(
+            session.document().asset_bytes(new_asset).as_deref(),
+            Some(b"rendered-png".as_slice())
+        );
+
+        // Re-applying identical bytes is a no-op and does not bump epoch.
+        let epoch_after = session.epoch();
+        assert_eq!(
+            session.overwrite_image_bytes_from_node(image_id, b"rendered-png"),
+            None
+        );
+        assert_eq!(session.epoch(), epoch_after);
+
+        // Disconnecting the wire leaves the overwritten image bytes intact.
+        assert!(
+            session
+                .exec(DisconnectSockets {
+                    connection: wire_id
+                })
+                .is_done()
+        );
+        let Some(Payload::Image(after_disconnect)) = session.document().object_payload(image_id)
+        else {
+            panic!("expected image");
+        };
+        assert_eq!(after_disconnect.asset, new_asset);
+    }
+
+    #[test]
+    fn overwrite_path_from_node_updates_geometry_without_history_and_dedups() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let OpResult::Done(path_id) = session.exec(AddObject {
+            name: "OutPath".into(),
+            object: NewObject::Path(crate::VectorPath::rectangle(10.0, 10.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+
+        session.mark_saved();
+        let history_before = session.history().len();
+        let next = crate::VectorPath::rectangle(20.0, 30.0, 0.0);
+
+        assert!(session.overwrite_path_from_node(path_id, next.clone()));
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.is_dirty());
+        let epoch_after = session.epoch();
+
+        // Identical overwrite is a no-op
+        assert!(!session.overwrite_path_from_node(path_id, next));
+        assert_eq!(session.epoch(), epoch_after);
     }
 }

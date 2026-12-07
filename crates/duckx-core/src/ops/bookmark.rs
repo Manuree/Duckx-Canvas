@@ -31,8 +31,10 @@ impl OneShot for SetBookmark {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.bookmark_burst == Some(self.id)
-            && session.history.amend_bookmark(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::Bookmark, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::Bookmark, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -48,7 +50,7 @@ impl OneShot for SetBookmark {
                 after,
             }],
         );
-        session.bookmark_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::Bookmark, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

@@ -3,6 +3,10 @@
 //! Every object kind owns a fixed list of sockets. `Document::get_socket()`,
 //! `object_outputs()`, and `compatible_inputs()` query this schema table.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
 use crate::ObjectId;
 use crate::data::node_payload::{ChannelMode, MAX_CUSTOM_CHANNELS, NodeParams, VectorXyMode};
 use crate::data::payload::Payload;
@@ -31,6 +35,7 @@ impl SocketKey {
     pub const HEIGHT: Self = Self("height");
     pub const NAME: Self = Self("name");
     pub const TEXT: Self = Self("text");
+    pub const PATH: Self = Self("path");
     pub const COLOR: Self = Self("color");
     pub const AMOUNT: Self = Self("amount");
     pub const IN_BLACK: Self = Self("in_black");
@@ -66,6 +71,15 @@ impl SocketKey {
     pub const BACKGROUND: Self = Self("background");
     pub const PIXELS: Self = Self("pixels");
     pub const RGB: Self = Self("rgb");
+    pub const BW: Self = Self("bw");
+    pub const SIMILARITY: Self = Self("similarity");
+    pub const SMOOTHNESS: Self = Self("smoothness");
+    pub const SPILL: Self = Self("spill");
+    pub const CLIP_BLACK: Self = Self("clip_black");
+    pub const CLIP_WHITE: Self = Self("clip_white");
+    pub const CHOKE: Self = Self("choke");
+    pub const FEATHER: Self = Self("feather");
+    pub const INVERT_MATTE: Self = Self("invert_matte");
     pub const CUSTOM_0: Self = Self("custom_0");
     pub const CUSTOM_1: Self = Self("custom_1");
     pub const CUSTOM_2: Self = Self("custom_2");
@@ -113,6 +127,7 @@ impl SocketKey {
             "height" => "Height",
             "name" => "Name",
             "text" => "Text",
+            "path" => "Path",
             "color" => "Color",
             "amount" => "Amount",
             "in_black" => "In Black",
@@ -148,6 +163,15 @@ impl SocketKey {
             "background" => "Background",
             "pixels" => "Pixels",
             "rgb" => "RGB",
+            "bw" => "BW",
+            "similarity" => "Similarity",
+            "smoothness" => "Smoothness",
+            "spill" => "Spill",
+            "clip_black" => "Clip Black",
+            "clip_white" => "Clip White",
+            "choke" => "Choke",
+            "feather" => "Feather",
+            "invert_matte" => "Invert",
             "custom_0" => "Alpha 1",
             "custom_1" => "Alpha 2",
             "custom_2" => "Alpha 3",
@@ -169,6 +193,7 @@ impl SocketKey {
             "height" => Some(Self::HEIGHT),
             "name" => Some(Self::NAME),
             "text" => Some(Self::TEXT),
+            "path" => Some(Self::PATH),
             "color" => Some(Self::COLOR),
             "amount" => Some(Self::AMOUNT),
             "in_black" => Some(Self::IN_BLACK),
@@ -204,6 +229,15 @@ impl SocketKey {
             "background" => Some(Self::BACKGROUND),
             "pixels" => Some(Self::PIXELS),
             "rgb" => Some(Self::RGB),
+            "bw" => Some(Self::BW),
+            "similarity" => Some(Self::SIMILARITY),
+            "smoothness" => Some(Self::SMOOTHNESS),
+            "spill" => Some(Self::SPILL),
+            "clip_black" => Some(Self::CLIP_BLACK),
+            "clip_white" => Some(Self::CLIP_WHITE),
+            "choke" => Some(Self::CHOKE),
+            "feather" => Some(Self::FEATHER),
+            "invert_matte" => Some(Self::INVERT_MATTE),
             "custom_0" => Some(Self::CUSTOM_0),
             "custom_1" => Some(Self::CUSTOM_1),
             "custom_2" => Some(Self::CUSTOM_2),
@@ -215,10 +249,53 @@ impl SocketKey {
             _ => None,
         }
     }
+
+    /// Resolves a built-in socket key or interns a validated dynamic plugin socket name.
+    ///
+    /// Rejects empty strings, names longer than 128 bytes, whitespace, `.` (reserved as the
+    /// `node.socket` wire delimiter), and control characters.
+    pub fn intern(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed
+                .chars()
+                .any(|c| c == '.' || c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        if let Some(builtin) = Self::parse(trimmed) {
+            return Some(builtin);
+        }
+        static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let set = INTERNED.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = set.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(&existing) = guard.get(trimmed) {
+            return Some(Self(existing));
+        }
+        let leaked: &'static str = Box::leak(trimmed.to_string().into_boxed_str());
+        guard.insert(leaked);
+        Some(Self(leaked))
+    }
+}
+
+impl serde::Serialize for SocketKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SocketKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::intern(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid socket key `{s}`")))
+    }
 }
 
 /// Value kinds a socket can carry. Compatibility is identity for now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SocketType {
     Number,
     Text,
@@ -230,23 +307,72 @@ pub enum SocketType {
     Style,
 }
 
+impl SocketType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Text => "text",
+            Self::Color => "color",
+            Self::Image => "image",
+            Self::Vec2 => "vec2",
+            Self::Bool => "bool",
+            Self::Path => "path",
+            Self::Style => "style",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "number" => Some(Self::Number),
+            "text" => Some(Self::Text),
+            "color" => Some(Self::Color),
+            "image" => Some(Self::Image),
+            "vec2" => Some(Self::Vec2),
+            "bool" => Some(Self::Bool),
+            "path" => Some(Self::Path),
+            "style" => Some(Self::Style),
+            _ => None,
+        }
+    }
+}
+
 /// Which way data moves through a socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SocketDir {
     In,
     Out,
 }
 
-/// One socket declared by an object kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl SocketDir {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            _ => None,
+        }
+    }
+}
+
+/// One socket declared by an object kind or custom node schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SocketDef {
     pub key: SocketKey,
     pub ty: SocketType,
     pub dir: SocketDir,
     /// When false, a second connection into this input is rejected.
+    #[serde(default)]
     pub multi: bool,
     /// A number input that also accepts an image. The image replaces the
     /// number per pixel: white is full, black and transparent are zero.
+    #[serde(default)]
     pub mask: bool,
 }
 
@@ -291,6 +417,13 @@ const fn s_out(key: SocketKey, ty: SocketType) -> SocketDef {
 }
 
 const PATH: &[SocketDef] = &[
+    s_in(SocketKey::PATH, SocketType::Path),
+    s_out(SocketKey::PATH, SocketType::Path),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+];
+
+const PATH_DIMS: &[SocketDef] = &[
     s_out(SocketKey::WIDTH, SocketType::Number),
     s_out(SocketKey::HEIGHT, SocketType::Number),
 ];
@@ -301,8 +434,9 @@ const TEXT: &[SocketDef] = &[
     s_out(SocketKey::COLOR, SocketType::Color),
 ];
 
-/// Image object is source-only: exports pixels plus the file's pixel width, height, and name.
+/// Image object: accepts an RGBA input wire and exports pixels plus the file's pixel width, height, and name.
 const IMAGE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
     s_out(SocketKey::IMAGE, SocketType::Image),
     s_out(SocketKey::WIDTH, SocketType::Number),
     s_out(SocketKey::HEIGHT, SocketType::Number),
@@ -325,7 +459,13 @@ const NODE_LEVELS: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
-const NODE_IMAGE_OUTPUT: &[SocketDef] = &[s_in(SocketKey::IMAGE, SocketType::Image)];
+const NODE_IMAGE_OUTPUT: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+    s_out(SocketKey::VECTOR, SocketType::Vec2),
+];
 
 const NODE_VALUE: &[SocketDef] = &[s_out(SocketKey::VALUE, SocketType::Number)];
 
@@ -405,6 +545,20 @@ const NODE_THRESHOLD: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
+const NODE_CHROMA_KEY: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::SIMILARITY, SocketType::Number),
+    s_in(SocketKey::SMOOTHNESS, SocketType::Number),
+    s_in(SocketKey::SPILL, SocketType::Number),
+    s_in(SocketKey::CLIP_BLACK, SocketType::Number),
+    s_in(SocketKey::CLIP_WHITE, SocketType::Number),
+    s_in(SocketKey::CHOKE, SocketType::Number),
+    s_in(SocketKey::FEATHER, SocketType::Number),
+    s_in(SocketKey::INVERT_MATTE, SocketType::Bool),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::BW, SocketType::Image),
+];
+
 const NODE_FILTERS: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_in(SocketKey::RADIUS, SocketType::Number),
@@ -477,11 +631,17 @@ const NODE_GROUP: &[SocketDef] = &[
     s_out(SocketKey::VALUE, SocketType::Number),
 ];
 
+const NODE_CREATE_OUTLINE: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::PATH, SocketType::Path),
+];
+
 /// Schema for `payload`'s kind.
-pub fn socket_defs(payload: &Payload) -> &'static [SocketDef] {
+pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
     match payload {
-        Payload::Path(_) | Payload::Draw(_) | Payload::Line(_) | Payload::ComicGrid(_) => PATH,
-        Payload::Image(_) => IMAGE,
+        Payload::Path(_) => Cow::Borrowed(PATH),
+        Payload::Draw(_) | Payload::Line(_) | Payload::ComicGrid(_) => Cow::Borrowed(PATH_DIMS),
+        Payload::Image(_) => Cow::Borrowed(IMAGE),
         Payload::Text(_)
         | Payload::CodeBlock(_)
         | Payload::Markdown(_)
@@ -489,48 +649,51 @@ pub fn socket_defs(payload: &Payload) -> &'static [SocketDef] {
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
-        | Payload::AsciiArtboard(_) => TEXT,
-        Payload::Frame(_) | Payload::Group(_) | Payload::Svg(_) => &[],
+        | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
+        Payload::Frame(_) | Payload::Group(_) | Payload::Svg(_) => Cow::Borrowed(&[]),
         Payload::Node(node) => node_socket_defs(&node.params),
     }
 }
 
 /// Schema for a specific [`NodeParams`] configuration.
-pub fn node_socket_defs(params: &NodeParams) -> &'static [SocketDef] {
+pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
     match params {
-        NodeParams::Invert { .. } => NODE_INVERT,
-        NodeParams::Levels { .. } => NODE_LEVELS,
-        NodeParams::ImageOutput(_) => NODE_IMAGE_OUTPUT,
-        NodeParams::Value { .. } => NODE_VALUE,
-        NodeParams::Output => NODE_OUTPUT,
-        NodeParams::ImageInput { .. } => NODE_IMAGE_INPUT,
-        NodeParams::Blank { .. } => NODE_BLANK,
-        NodeParams::RgbColor { .. } => NODE_RGB_COLOR,
+        NodeParams::Invert { .. } => Cow::Borrowed(NODE_INVERT),
+        NodeParams::Levels { .. } => Cow::Borrowed(NODE_LEVELS),
+        NodeParams::ImageOutput(_) => Cow::Borrowed(NODE_IMAGE_OUTPUT),
+        NodeParams::Value { .. } => Cow::Borrowed(NODE_VALUE),
+        NodeParams::Output => Cow::Borrowed(NODE_OUTPUT),
+        NodeParams::ImageInput { .. } => Cow::Borrowed(NODE_IMAGE_INPUT),
+        NodeParams::Blank { .. } => Cow::Borrowed(NODE_BLANK),
+        NodeParams::RgbColor { .. } => Cow::Borrowed(NODE_RGB_COLOR),
         NodeParams::Channels {
             mode,
             custom_channels,
         } => {
             let extra = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
-            match mode {
+            Cow::Borrowed(match mode {
                 ChannelMode::Separate => &NODE_CHANNELS_SEPARATE_ALL[..5 + extra],
                 ChannelMode::Combine => &NODE_CHANNELS_COMBINE_ALL[..6 + extra],
-            }
+            })
         }
-        NodeParams::Hsl { .. } => NODE_HSL,
-        NodeParams::Threshold { .. } => NODE_THRESHOLD,
-        NodeParams::Filters { .. } => NODE_FILTERS,
-        NodeParams::ResizeImage { .. } => NODE_RESIZE,
-        NodeParams::BlendingEffect { .. } => NODE_BLENDING,
-        NodeParams::Mix { .. } => NODE_MIX,
-        NodeParams::Transform { .. } => NODE_TRANSFORM,
-        NodeParams::Math { .. } => NODE_MATH,
-        NodeParams::VectorXy { mode, .. } => match mode {
+        NodeParams::Hsl { .. } => Cow::Borrowed(NODE_HSL),
+        NodeParams::Threshold { .. } => Cow::Borrowed(NODE_THRESHOLD),
+        NodeParams::ChromaKey { .. } => Cow::Borrowed(NODE_CHROMA_KEY),
+        NodeParams::Filters { .. } => Cow::Borrowed(NODE_FILTERS),
+        NodeParams::ResizeImage { .. } => Cow::Borrowed(NODE_RESIZE),
+        NodeParams::BlendingEffect { .. } => Cow::Borrowed(NODE_BLENDING),
+        NodeParams::Mix { .. } => Cow::Borrowed(NODE_MIX),
+        NodeParams::Transform { .. } => Cow::Borrowed(NODE_TRANSFORM),
+        NodeParams::Math { .. } => Cow::Borrowed(NODE_MATH),
+        NodeParams::VectorXy { mode, .. } => Cow::Borrowed(match mode {
             VectorXyMode::Separate => NODE_VECTOR_SEPARATE,
             VectorXyMode::Combine => NODE_VECTOR_COMBINE,
-        },
-        NodeParams::Sum => NODE_SUM,
-        NodeParams::Logic { .. } => NODE_LOGIC,
-        NodeParams::NodeGroup => NODE_GROUP,
+        }),
+        NodeParams::Sum => Cow::Borrowed(NODE_SUM),
+        NodeParams::Logic { .. } => Cow::Borrowed(NODE_LOGIC),
+        NodeParams::NodeGroup => Cow::Borrowed(NODE_GROUP),
+        NodeParams::CreateOutline { .. } => Cow::Borrowed(NODE_CREATE_OUTLINE),
+        NodeParams::Custom(custom) => Cow::Owned(custom.sockets.clone()),
     }
 }
 
@@ -538,9 +701,10 @@ pub(crate) fn find_socket(
     payload: &Payload,
     key: SocketKey,
     dir: SocketDir,
-) -> Option<&'static SocketDef> {
+) -> Option<SocketDef> {
     socket_defs(payload)
         .iter()
+        .copied()
         .find(|def| def.key == key && def.dir == dir)
 }
 

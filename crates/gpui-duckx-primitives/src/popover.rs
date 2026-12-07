@@ -731,14 +731,6 @@ impl Element for PopoverAnchorElement {
     }
 }
 
-impl IntoElement for PopoverAnchorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, point, px, size};

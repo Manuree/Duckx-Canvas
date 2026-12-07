@@ -217,7 +217,11 @@ pub(crate) fn render_canvas_ascii_artboard(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new("grid-dots").size(label_size).color(muted_color)),
+                .child(
+                    Icon::new("grid-dots")
+                        .size(crate::canvas::quantize_canvas_icon_px(label_size))
+                        .color(muted_color),
+                ),
         )
         .child(if ascii.editing_title {
             div().flex_1().min_w(px(0.0)).into_any_element()

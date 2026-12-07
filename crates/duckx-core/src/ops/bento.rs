@@ -56,7 +56,7 @@ impl OneShot for ApplyTransforms {
 
         let count = applied.len();
 
-        if self.coalesce && session.bento_burst.as_deref() == Some(all_ids.as_slice()) {
+        if self.coalesce && session.matches_multi_burst(CommittedEdit::BentoArrange, &all_ids) {
             let next_epoch = session.next_epoch + 1;
             if session.history.amend_bento_arrange(&applied, next_epoch) {
                 session.next_epoch = next_epoch;
@@ -70,7 +70,7 @@ impl OneShot for ApplyTransforms {
             .map(|(id, before, after)| ObjectDelta::Transform { id, before, after })
             .collect();
         session.commit(CommittedEdit::BentoArrange, deltas);
-        session.bento_burst = Some(all_ids);
+        session.set_multi_burst(CommittedEdit::BentoArrange, all_ids, true);
         OpResult::Done(count)
     }
 }

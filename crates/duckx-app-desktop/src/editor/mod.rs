@@ -1,12 +1,14 @@
 //! Desktop editor view. It owns a [`Session`] and renders only [`CanvasWorkspace`].
 
 mod ai_providers;
+mod align;
 mod ascii;
 mod bento_clipboard;
 mod crop;
 mod custom_png_ui;
 mod custom_svg_ui;
 mod dialogs;
+mod dimensions;
 mod draw_drafts;
 mod embed_link;
 mod emoji_ui;
@@ -22,11 +24,12 @@ mod media_import;
 mod menu_styles;
 mod nodes;
 mod nodes_ui;
+mod nudge;
 mod output_place;
 mod path_edit;
 mod pip;
 mod place_search;
-mod rasterize;
+pub(crate) mod rasterize;
 mod rect_from_bounds;
 mod render;
 mod scheduled_todo;
@@ -51,25 +54,27 @@ use std::time::{Duration, Instant};
 
 use duckx_core::{
     ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms,
-    AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, CodeBlock, ComicGrid,
-    CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
-    DrawStroke, DuplicateObjects, EditorMode, Frame as CanvasFrame, GroupObjects, HandleKeys,
-    Line, LineEndpoint, Markdown, MarkdownFormat, ModalKind, NewObject, ObjectId, OneShot, OpReject,
-    OpResult, PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, RenameObject,
-    ReorderSelection, ReplaceImageBytes, ResizeHandle, Rgba, ScheduledTasks, Session,
+    AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, Cardinal, CodeBlock,
+    ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
+    DrawStroke, DuplicateObjects, EditorMode, Frame as CanvasFrame, GroupObjects, HandleKeys, Line,
+    LineEndpoint, MakeClippingMask, Markdown, MarkdownFormat, ModalKind, NewObject, NudgeSelection,
+    ObjectId, OneShot, OpReject, OpResult, PasteObjects, PathPoint, Payload, RecentDrawLineStyle,
+    RecentStyles, ReleaseClippingMask, RenameObject, ReorderSelection, ReplaceImageBytes,
+    ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle, Rgba, ScheduledTasks, Session,
     SetAsciiArtboard, SetBookmark, SetCodeBlock, SetCopyFiles, SetDraw, SetLine, SetMarkdown,
     SetObjectUrl, SetParents, SetPath, SetPathFromBase, SetScheduledTasks, SetText, SetTodoList,
     StackMove, StyleClipboard, StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed,
-    ToolKind, Transform2D, UngroupObjects, Vec2, VectorPath, is_group,
-    apply_preset_to_payload, apply_style_from_payload, bento_transform_for_box,
-    capture_preset_from_payload, code_language_from_extension, compute_bento_layout_with,
-    copy_style_from, default_code_filename, default_markdown_filename, draw_filled_rect,
+    ToolKind, Transform2D, UngroupObjects, Vec2, VectorPath, apply_preset_to_payload,
+    apply_style_from_payload, bento_transform_for_box, capture_preset_from_payload, clip_mask_id,
+    code_language_from_extension, compute_bento_layout_with, copy_style_from,
+    default_code_filename, default_markdown_filename, draw_filled_rect,
     draw_ink::{
         INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
     },
     draw_line_styled, draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke,
-    expand_frame_members, flood_fill, frames_fully_containing, objects_sharing_style, pen_stamp,
-    pen_stroke, pick, primary_style_fill, snap_to_nearest_boundary, style_signature,
+    expand_frame_members, flood_fill, frames_fully_containing, is_clip_group, is_group,
+    objects_sharing_style, outermost_group, pen_stamp, pen_stroke, pick, primary_style_fill,
+    promote_to_outer_groups, snap_to_nearest_boundary, style_signature,
 };
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
@@ -95,7 +100,7 @@ use crate::copy_files::{CopyFilesRuntime, CopyFilesScrollDrag, canvas_status_to_
 use crate::file_ops::{DocumentIoState, PendingDocumentAction};
 use crate::picker::{PickerOutcome, picker_outcome};
 use crate::tasks::{TaskId, TaskKind, TaskManager};
-use duckx_render::PathGeometryCache;
+use duckx_render::{PathGeometryCache, TextOutlineCache};
 
 use crate::images::{ImageGallery, image_label, is_image_path};
 use crate::platform_host::{GpuiClipboardHost, GpuiTextMeasurer};
@@ -123,6 +128,8 @@ pub(crate) struct MoveDrag {
     origin: Vec2,
     active: bool,
     duplicate: bool,
+    /// Multi-selected object clicked without drag to toggle as the Key Object.
+    key_candidate: Option<ObjectId>,
 }
 
 /// Rubber-band select. `previous` is restored when Escape cancels the drag.
@@ -823,6 +830,7 @@ pub(crate) struct PathEditState {
     layer_geometry: Option<ModalGeometry>,
     /// Scroll handle for the Path Layers body.
     layer_scroll: ScrollHandle,
+    nudge_burst: Option<nudge::PointNudgeBurst>,
 }
 
 impl Default for PathEditState {
@@ -841,6 +849,7 @@ impl Default for PathEditState {
             layer_open: false,
             layer_geometry: None,
             layer_scroll: ScrollHandle::new(),
+            nudge_burst: None,
         }
     }
 }
@@ -861,6 +870,7 @@ impl PathEditState {
         self.tool = PathEditTool::Select;
         self.round = None;
         self.round_radius = 0.0;
+        self.nudge_burst = None;
         self.close_popovers();
     }
 }
@@ -938,6 +948,27 @@ impl AsciiEditState {
     }
 }
 
+const ZOOM_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+pub(crate) struct RenderSyncCache {
+    pub(crate) last_epoch: Option<u64>,
+    pub(crate) copy_files_filters: Vec<(ObjectId, Option<CopyFilesNodeStatus>)>,
+    pub(crate) bookmark_entries: Vec<gpui_duckx::BookmarkEntry>,
+    pub(crate) last_zoom_at: Option<Instant>,
+    pub(crate) zoom_settle_scheduled: bool,
+}
+
+impl RenderSyncCache {
+    pub(crate) fn reset(&mut self) {
+        self.last_epoch = None;
+        self.copy_files_filters.clear();
+        self.bookmark_entries.clear();
+        self.last_zoom_at = None;
+        self.zoom_settle_scheduled = false;
+    }
+}
+
 pub struct Editor {
     pub(crate) session: Session,
     pub(crate) drag: Option<Drag>,
@@ -946,8 +977,8 @@ pub struct Editor {
     pub(crate) inline_edit: InlineEditState,
     pub(crate) picker: Option<TextChrome>,
     pub(crate) stroke_dash_open: Option<StrokeDashTarget>,
-    /// Paragraph ObjectBar popover (alignment) for the active text object.
-    pub(crate) text_paragraph_open: bool,
+    /// Paragraph/Character ObjectBar popover state and font catalog/favorites.
+    pub(crate) text_bar: crate::toolbar::TextBarState,
     pub(crate) draw_tool_mode: DrawToolMode,
     pub(crate) styles: StyleState,
     data_clipboard: Option<Vec<TodoTaskSeed>>,
@@ -988,8 +1019,11 @@ pub struct Editor {
     quick_look: Option<ObjectId>,
     asset_focus: Option<focus::AssetPanelFocus>,
     path_cache: PathGeometryCache,
+    text_outline_cache: TextOutlineCache,
     /// A Windows cursor poll is already running for the current left-button drag.
     drag_poll: bool,
+    /// Last pointer position + modifier snapshot processed by `on_drag_move`, used to skip redundant 125 Hz ticks.
+    last_drag_sample: Option<(Point<Pixels>, GestureKeys)>,
     pub(crate) update: update::UpdateUiState,
     pub(crate) ai: ai_providers::AiProvidersUiState,
     pub(crate) text_translate: text_translate::TextTranslateState,
@@ -1002,6 +1036,10 @@ pub struct Editor {
     pub(crate) emoji: emoji_ui::EmojiUiState,
     pub(crate) pip: pip::PipRuntimeState,
     pub(crate) embed_link: embed_link::EmbedLinkUiState,
+    /// Ratio lock for the bottom-left dimension field. Stays across selection changes.
+    dimension_linked: bool,
+    pub(crate) align: align::AlignUiState,
+    pub(crate) render_sync: RenderSyncCache,
 }
 
 impl Editor {
@@ -1016,7 +1054,7 @@ impl Editor {
             inline_edit: InlineEditState::default(),
             picker: None,
             stroke_dash_open: None,
-            text_paragraph_open: false,
+            text_bar: crate::toolbar::TextBarState::load(),
             draw_tool_mode: DrawToolMode::Pen,
             styles: StyleState::load(),
             data_clipboard: None,
@@ -1051,7 +1089,9 @@ impl Editor {
             quick_look: None,
             asset_focus: None,
             path_cache: PathGeometryCache::new(),
+            text_outline_cache: TextOutlineCache::new(),
             drag_poll: false,
+            last_drag_sample: None,
             update: update::UpdateUiState::load(),
             ai: ai_providers::AiProvidersUiState::load(),
             text_translate: text_translate::TextTranslateState::default(),
@@ -1062,11 +1102,56 @@ impl Editor {
             emoji: emoji_ui::EmojiUiState::new(cx.focus_handle()),
             pip: pip::PipRuntimeState::default(),
             embed_link: embed_link::EmbedLinkUiState::new(cx.focus_handle()),
+            dimension_linked: false,
+            align: align::AlignUiState::default(),
+            render_sync: RenderSyncCache::default(),
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
         editor.sync_window_title(window);
+        let bundled_fonts = rasterize::collect_bundled_fonts(cx);
+        std::thread::spawn(move || {
+            duckx_render::warm_up_text_engine(bundled_fonts);
+        });
         editor
+    }
+
+    pub(crate) fn is_zoom_settling(&self) -> bool {
+        self.render_sync
+            .last_zoom_at
+            .is_some_and(|t| t.elapsed() < ZOOM_SETTLE_DELAY)
+    }
+
+    pub(crate) fn note_zoom_interaction(&mut self, cx: &mut Context<Self>) {
+        self.render_sync.last_zoom_at = Some(Instant::now());
+        if self.render_sync.zoom_settle_scheduled {
+            return;
+        }
+        self.render_sync.zoom_settle_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this
+                    .update(cx, |this, _| {
+                        this.render_sync.last_zoom_at.and_then(|t| {
+                            let elapsed = t.elapsed();
+                            (elapsed < ZOOM_SETTLE_DELAY).then(|| ZOOM_SETTLE_DELAY - elapsed)
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                match wait {
+                    Some(delay) => cx.background_executor().timer(delay).await,
+                    None => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.render_sync.zoom_settle_scheduled = false;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn publish_theme(&mut self, cx: &mut Context<Self>) {
@@ -1153,6 +1238,7 @@ impl Editor {
             self.apply_marquee(marquee);
         }
         self.drag = None;
+        self.last_drag_sample = None;
     }
 
     pub(crate) fn has_active_gesture(&self) -> bool {
@@ -1162,7 +1248,7 @@ impl Editor {
     pub(crate) fn close_transient_popovers(&mut self) {
         self.picker = None;
         self.stroke_dash_open = None;
-        self.text_paragraph_open = false;
+        self.text_bar.close_popovers();
         self.path_edit.close_popovers();
         self.snap.close_popovers();
         self.styles.close_popovers();
@@ -1177,6 +1263,7 @@ impl Editor {
         self.custom_svg.close_popovers();
         self.custom_png.close_popovers();
         self.embed_link.close_popovers();
+        self.align.close_popovers();
     }
 
     pub(crate) fn clear_document_transient_state(&mut self) {
@@ -1185,9 +1272,11 @@ impl Editor {
         }
         self.close_transient_popovers();
         self.drag = None;
+        self.last_drag_sample = None;
         self.menu = None;
         self.polygon_pending = None;
         self.path_edit.reset();
+        self.text_bar.reset();
         self.chrome.new_doc_modal_open = false;
         self.chrome.open_doc_modal_open = false;
         self.inline_edit.clear_scrolls();
@@ -1216,8 +1305,11 @@ impl Editor {
         self.snap.reset();
         self.task_ui.reset_document_state();
         self.path_cache.clear();
+        self.text_outline_cache.clear();
         self.drop_text_edit();
         self.frame_sync.reset();
+        self.render_sync.reset();
+        self.images.invalidate_sync_cache();
         self.custom_svg.reset_transient();
         self.custom_png.reset_transient();
         self.emoji.reset_transient();
@@ -1323,6 +1415,7 @@ impl Editor {
             let _ = self.session.modal_cancel();
         }
         self.drag = None;
+        self.last_drag_sample = None;
         self.snap.reset();
         self.cancel_output_image_place();
         if id != "path" {

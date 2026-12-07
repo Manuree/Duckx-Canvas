@@ -1,12 +1,16 @@
-//! Context-menu Rasterize tool: composites selected images, vectors, text, and
-//! comic grids into a new bitmap image object on a background thread.
+//! Context-menu Rasterize tool: composites selected images, vectors, text,
+//! comic grids, and Clip Groups into a new bitmap image object on a background
+//! thread.
+//!
+//! Hold Shift when choosing a format to replace the selection in place instead
+//! of creating a copy beside it.
 
 use std::sync::OnceLock;
 use std::thread;
 
 use duckx_render::{
-    ComicRasterSource, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
-    rasterize_items,
+    RasterFormat, RasterOutput, RasterTextFont, collect_document_raster_items, rasterize_items,
+    rasterize_output_name, resolve_rasterize_ids,
 };
 use gpui::{App, AssetSource};
 use gpui_duckx::{FilesystemAssets, MONO_FONT_DIR, UI_FONT_DIR};
@@ -20,6 +24,8 @@ struct PendingRasterize {
     format: RasterFormat,
     name: String,
     parent: Option<ObjectId>,
+    /// When set, the finished bitmap replaces these objects instead of copying.
+    replace_ids: Option<Vec<ObjectId>>,
     receiver: mpsc::Receiver<Result<RasterOutput, String>>,
 }
 
@@ -37,53 +43,6 @@ impl RasterizeRuntime {
     }
 }
 
-/// Returns `true` when `payload` can be rendered into a bitmap by the Rasterize tool.
-pub(super) fn is_rasterizable(payload: &Payload) -> bool {
-    matches!(
-        payload,
-        Payload::Image(_)
-            | Payload::Path(_)
-            | Payload::Svg(_)
-            | Payload::Text(_)
-            | Payload::Line(_)
-            | Payload::Draw(_)
-            | Payload::ComicGrid(_)
-    )
-}
-
-/// Builds the output object name for a rasterized selection.
-pub(super) fn rasterize_output_name(names: &[&str], format: RasterFormat) -> String {
-    let ext = format.extension();
-    if names.len() != 1 {
-        return format!("Rasterized.{ext}");
-    }
-    let trimmed = names[0].trim();
-    let mut base = if trimmed.is_empty() { "Object" } else { trimmed };
-    for known_ext in [".png", ".jpg", ".jpeg", ".webp", ".bmp"] {
-        if let Some(stem) = strip_suffix_ignore_ascii_case(base, known_ext) {
-            base = stem;
-            break;
-        }
-    }
-    base = base.strip_suffix("-raster").unwrap_or(base).trim();
-    if base.is_empty() {
-        base = "Object";
-    }
-    format!("{base}-raster.{ext}")
-}
-
-fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
-    if value.len() < suffix.len() {
-        return None;
-    }
-    let split = value.len() - suffix.len();
-    if value.is_char_boundary(split) && value[split..].eq_ignore_ascii_case(suffix) {
-        Some(&value[..split])
-    } else {
-        None
-    }
-}
-
 fn collect_font_dir(source: &dyn AssetSource, dir: &str, out: &mut Vec<RasterTextFont>) {
     let mut paths = source.list(dir).unwrap_or_default();
     paths.sort();
@@ -98,8 +57,9 @@ fn collect_font_dir(source: &dyn AssetSource, dir: &str, out: &mut Vec<RasterTex
     }
 }
 
+static BUNDLED_FONTS: OnceLock<Vec<RasterTextFont>> = OnceLock::new();
+
 pub(super) fn collect_bundled_fonts(cx: &App) -> &'static [RasterTextFont] {
-    static BUNDLED_FONTS: OnceLock<Vec<RasterTextFont>> = OnceLock::new();
     BUNDLED_FONTS
         .get_or_init(|| {
             let mut fonts = Vec::new();
@@ -118,25 +78,11 @@ pub(super) fn collect_bundled_fonts(cx: &App) -> &'static [RasterTextFont] {
 
 impl Editor {
     /// Selected object IDs eligible for rasterization, ordered back-to-front.
+    ///
+    /// Clip Group children are folded into their parent so multi-object
+    /// Rasterize never emits a bare mask path beside an unclipped image.
     pub(super) fn selected_rasterizable_ids(&self) -> Vec<ObjectId> {
-        let document = self.session.document();
-        let mut entries: Vec<(i32, u32, u32, ObjectId)> = self
-            .session
-            .selection()
-            .iter()
-            .filter_map(|id| {
-                let object = document.object(id)?;
-                let payload = document.object_payload(id)?;
-                is_rasterizable(&payload).then_some((
-                    object.z_index(),
-                    id.index(),
-                    id.generation(),
-                    id,
-                ))
-            })
-            .collect();
-        entries.sort_by_key(|&(z, idx, generation, _)| (z, idx, generation));
-        entries.into_iter().map(|(_, _, _, id)| id).collect()
+        resolve_rasterize_ids(self.session.document(), self.session.selection().iter())
     }
 
     pub(crate) fn rasterize_selection(
@@ -148,133 +94,51 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
+        let replace = window.modifiers().shift;
         let ids = self.selected_rasterizable_ids();
         if ids.is_empty() {
             self.show_toast(
                 SnackbarKind::Warning,
-                "Select an image, shape, text, vector, or comic grid to rasterize",
+                "Select an image, shape, text, vector, comic grid, or clip group to rasterize",
                 cx,
             );
             return;
         }
 
         let fallback_fill = self.fallback_path_fill();
-        let mut items = Vec::with_capacity(ids.len());
-        let mut names = Vec::with_capacity(ids.len());
-        let mut common_parent: Option<Option<ObjectId>> = None;
-        let mut has_text = false;
+        let collected = match collect_document_raster_items(
+            self.session.document(),
+            &ids,
+            fallback_fill,
+            UI_FONT_FAMILY,
+            |asset| self.images.decoded(asset).cloned(),
+        ) {
+            Ok(collected) => collected,
+            Err(message) => {
+                self.show_toast(SnackbarKind::Error, message, cx);
+                return;
+            }
+        };
 
-        let document = self.session.document();
-        for id in &ids {
-            let Some(object) = document.object(*id) else {
-                continue;
-            };
-            let Some(payload) = document.object_payload(*id) else {
-                continue;
-            };
-            let kind = match payload {
-                Payload::Image(image) => {
-                    let Some(bytes) = document.asset_bytes(image.asset) else {
-                        self.show_toast(
-                            SnackbarKind::Error,
-                            "Rasterize failed: image data missing",
-                            cx,
-                        );
-                        return;
-                    };
-                    RasterItemKind::Image {
-                        width: image.width,
-                        height: image.height,
-                        bytes,
-                        decoded: self.images.decoded(image.asset).cloned(),
-                    }
-                }
-                Payload::Path(path) => RasterItemKind::Path {
-                    path,
-                    fallback_fill,
-                },
-                Payload::Svg(svg) => {
-                    let Some(bytes) = document.asset_bytes(svg.asset) else {
-                        self.show_toast(
-                            SnackbarKind::Error,
-                            "Rasterize failed: SVG data missing",
-                            cx,
-                        );
-                        return;
-                    };
-                    RasterItemKind::Svg {
-                        width: svg.width,
-                        height: svg.height,
-                        bytes,
-                        color: svg.color,
-                        preserve_colors: svg.preserve_colors,
-                    }
-                }
-                Payload::Text(text) => {
-                    has_text = true;
-                    RasterItemKind::Text {
-                        text,
-                        default_font_family: UI_FONT_FAMILY.to_string(),
-                    }
-                }
-                Payload::Line(line) => RasterItemKind::Line(line),
-                Payload::Draw(draw) => RasterItemKind::Draw(draw),
-                Payload::ComicGrid(grid) => {
-                    let mut sources = HashMap::new();
-                    let mut missing = false;
-                    grid.for_each_asset(&mut |asset| {
-                        if sources.contains_key(&asset) {
-                            return;
-                        }
-                        let Some(bytes) = document.asset_bytes(asset) else {
-                            missing = true;
-                            return;
-                        };
-                        sources.insert(
-                            asset,
-                            ComicRasterSource {
-                                bytes,
-                                decoded: self.images.decoded(asset).cloned(),
-                            },
-                        );
-                    });
-                    if missing {
-                        self.show_toast(
-                            SnackbarKind::Error,
-                            "Rasterize failed: comic panel image data missing",
-                            cx,
-                        );
-                        return;
-                    }
-                    RasterItemKind::ComicGrid { grid, sources }
-                }
-                _ => continue,
-            };
-
-            let parent = object.parent();
-            common_parent = Some(match common_parent {
-                None => parent,
-                Some(prev) if prev == parent => prev,
-                Some(_) => None,
-            });
-            names.push(object.name());
-            items.push(RasterItem {
-                transform: object.transform(),
-                kind,
-            });
-        }
-
-        if items.is_empty() {
+        if collected.items.is_empty() {
+            self.show_toast(
+                SnackbarKind::Warning,
+                "Nothing rasterizable in this Clip Group",
+                cx,
+            );
             return;
         }
 
-        let name = rasterize_output_name(&names, format);
-        let parent = common_parent.flatten();
-        let extra_fonts: &[RasterTextFont] = if has_text {
+        let name_refs: Vec<&str> = collected.names.iter().map(String::as_str).collect();
+        let name = rasterize_output_name(&name_refs, format);
+        let parent = collected.common_parent;
+        let replace_ids = replace.then(|| ids.clone());
+        let extra_fonts: &[RasterTextFont] = if collected.has_text {
             collect_bundled_fonts(cx)
         } else {
             &[]
         };
+        let items = collected.items;
         let generation = self.rasterize.generation;
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -285,6 +149,7 @@ impl Editor {
             format,
             name,
             parent,
+            replace_ids,
             receiver: rx,
         });
         self.ensure_rasterize_pump(window, cx);
@@ -341,38 +206,68 @@ impl Editor {
                         Ok(output) => {
                             let width = output.world_bounds.width().max(1.0);
                             let height = output.world_bounds.height().max(1.0);
-                            let transform = Transform2D {
-                                translation: Vec2::new(
-                                    output.world_bounds.max.x + RASTERIZE_OUTPUT_GAP,
-                                    output.world_bounds.min.y,
-                                ),
-                                rotation: 0.0,
-                                scale: Vec2::new(1.0, 1.0),
+                            let replace = finished.replace_ids.is_some();
+                            let transform = if replace {
+                                Transform2D {
+                                    translation: Vec2::new(
+                                        output.world_bounds.min.x,
+                                        output.world_bounds.min.y,
+                                    ),
+                                    rotation: 0.0,
+                                    scale: Vec2::new(1.0, 1.0),
+                                }
+                            } else {
+                                Transform2D {
+                                    translation: Vec2::new(
+                                        output.world_bounds.max.x + RASTERIZE_OUTPUT_GAP,
+                                        output.world_bounds.min.y,
+                                    ),
+                                    rotation: 0.0,
+                                    scale: Vec2::new(1.0, 1.0),
+                                }
                             };
-                            match self.session.exec(AddObject {
-                                name: finished.name,
-                                object: NewObject::Image {
-                                    width,
-                                    height,
-                                    bytes: output.encoded_bytes,
-                                },
-                                transform,
-                                parent: finished.parent,
-                            }) {
-                                OpResult::Done(_) => {
-                                    self.show_toast(
-                                        SnackbarKind::Info,
-                                        format!("Rasterized to {}", finished.format.label()),
-                                        cx,
-                                    );
-                                }
-                                OpResult::Rejected(_) => {
-                                    self.show_toast(
-                                        SnackbarKind::Error,
-                                        "Rasterize failed: output could not be saved",
-                                        cx,
-                                    );
-                                }
+                            let ok = if let Some(remove_ids) = finished.replace_ids {
+                                self.session
+                                    .exec(ReplaceObjectsWithImage {
+                                        name: finished.name,
+                                        width,
+                                        height,
+                                        bytes: output.encoded_bytes,
+                                        transform,
+                                        parent: finished.parent,
+                                        remove_ids,
+                                    })
+                                    .is_done()
+                            } else {
+                                self.session
+                                    .exec(AddObject {
+                                        name: finished.name,
+                                        object: NewObject::Image {
+                                            width,
+                                            height,
+                                            bytes: output.encoded_bytes,
+                                        },
+                                        transform,
+                                        parent: finished.parent,
+                                    })
+                                    .is_done()
+                            };
+                            if ok {
+                                self.show_toast(
+                                    SnackbarKind::Info,
+                                    if replace {
+                                        format!("Replaced with {}", finished.format.label())
+                                    } else {
+                                        format!("Rasterized to {}", finished.format.label())
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                self.show_toast(
+                                    SnackbarKind::Error,
+                                    "Rasterize failed: output could not be saved",
+                                    cx,
+                                );
                             }
                         }
                         Err(err) => {
@@ -398,11 +293,12 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_rasterizable, rasterize_output_name};
+    use super::{rasterize_output_name, resolve_rasterize_ids};
     use duckx_core::{
-        AssetId, Bookmark, ComicGrid, Frame, Image, Line, Payload, Text, Vec2, VectorPath,
+        AddObject, AssetId, Bookmark, ComicGrid, Frame, Group, Image, Line, MakeClippingMask,
+        NewObject, OpResult, Payload, Session, Text, Transform2D, Vec2, VectorPath,
     };
-    use duckx_render::RasterFormat;
+    use duckx_render::{RasterFormat, is_rasterizable};
 
     #[test]
     fn rasterize_output_name_handles_single_and_multiple_names() {
@@ -432,6 +328,7 @@ mod tests {
             height: 10.0,
             pip_state: None,
             url: None,
+            opacity: 1.0,
         })));
         assert!(is_rasterizable(&Payload::Path(VectorPath::rectangle(
             10.0, 10.0, 0.0
@@ -445,11 +342,66 @@ mod tests {
         );
         assert!(is_rasterizable(&Payload::Line(line)));
         assert!(is_rasterizable(&Payload::ComicGrid(ComicGrid::new())));
+        let mut clip = Group::new(40.0, 40.0);
+        clip.clip = true;
+        assert!(is_rasterizable(&Payload::Group(clip)));
+        assert!(!is_rasterizable(&Payload::Group(Group::new(40.0, 40.0))));
         assert!(!is_rasterizable(&Payload::Frame(Frame::new(100.0, 100.0))));
         assert!(!is_rasterizable(&Payload::Bookmark(Bookmark::new(
             "Bookmark",
             duckx_core::Rgba::BLACK,
             duckx_core::Rgba::BLACK,
         ))));
+    }
+
+    #[test]
+    fn resolve_rasterize_ids_folds_clip_members_when_rasterizing_with_siblings() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(mask) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(photo) = session.exec(AddObject {
+            name: "photo".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add photo");
+        };
+        let OpResult::Done(comic) = session.exec(AddObject {
+            name: "comic".into(),
+            object: NewObject::ComicGrid(ComicGrid::new()),
+            transform: Transform2D {
+                translation: Vec2::new(200.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add comic");
+        };
+        let OpResult::Done(group) = session.exec(MakeClippingMask {
+            ids: vec![mask, photo],
+        }) else {
+            panic!("make clip");
+        };
+
+        // Marquee-style selection: clip members + sibling (and sometimes the group too).
+        let resolved = resolve_rasterize_ids(session.document(), [mask, photo, group, comic]);
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved.contains(&group));
+        assert!(resolved.contains(&comic));
+        assert!(!resolved.contains(&mask));
+        assert!(!resolved.contains(&photo));
+        // Back-to-front: comic was created before the clip group.
+        assert_eq!(resolved, vec![comic, group]);
     }
 }

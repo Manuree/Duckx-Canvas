@@ -19,16 +19,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use duckx_core::{ClipboardBundle, StyleClipboard, TodoTaskSeed};
+use duckx_core::{AppPaths, ClipboardBundle, StyleClipboard, TodoTaskSeed};
 use gpui::{
     App, BorrowAppContext, ClipboardEntry, ClipboardItem, ClipboardString, Global, ImageFormat,
 };
-use gpui_duckx::AppConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::images::is_image_path;
 
-const CLIPBOARD_DIR_NAME: &str = "clipboard";
 const STYLE_FILE_NAME: &str = "style.json";
 const TODO_DATA_FILE_NAME: &str = "todo_data.json";
 const ENVELOPE_KIND: &str = "duckx-clipboard";
@@ -95,16 +93,8 @@ pub fn ensure_shared_clipboard(cx: &mut App) {
     }
 }
 
-fn config_dir() -> PathBuf {
-    AppConfig::default_path()
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 pub fn clipboard_dir() -> PathBuf {
-    config_dir().join(CLIPBOARD_DIR_NAME)
+    AppPaths::resolve().clipboard_dir()
 }
 
 fn next_token() -> String {

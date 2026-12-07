@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, BorderStyle, Bounds, BoxShadow, Corners, CursorStyle, Edges, ExternalPaths, FillOptions,
+    App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, Edges, ExternalPaths, FillOptions,
     FillRule as GpuiFillRule, Font, FontFeatures, FontStyle, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels,
-    Point, RenderImage, RenderOnce, ScrollDelta, ScrollWheelEvent, SharedString, Size,
-    StrikethroughStyle, StrokeOptions, Styled, TextAlign, TextRun, Window, canvas, div, fill, hsla,
+    Point, RenderImage, RenderOnce, ScrollDelta, ScrollEvent, SharedString, Size,
+    StrikethroughStyle, StrokeOptions, Styled, TextAlign, TextRun, Window, canvas, div, fill,
     point, px, quad, size, transparent_black,
 };
-use gpui_duckx_primitives::{resolve_theme, to_hsla};
-use gpui_duckx_theme::{Color, Density, Theme};
+use gpui_duckx_primitives::{resolve_theme, shadow_from_spec, to_hsla};
+use gpui_duckx_theme::{Color, Density, Elevation, ShadowSpec, Theme};
 use lyon_tessellation::{LineCap, LineJoin};
 
 use crate::canvas_ascii::{CanvasAsciiArtboard, render_canvas_ascii_artboard};
@@ -64,6 +64,11 @@ pub struct CanvasShape {
     /// A rotated shape expects this texture already baked into the axis-aligned
     /// bounds of the rotated box, with transparent corners.
     pub image: Option<Arc<RenderImage>>,
+    /// Duplicated edge-clamp border padding (in texels per side) baked into `image`
+    /// so GPUI's shared-atlas sampler never leaks transparent black at borders.
+    pub image_edge_pad: u32,
+    /// Multiplies paint opacity for `image` (and image placeholders). `1.0` is opaque.
+    pub opacity: f32,
     /// When `image` is still loading/decoding, paints an inline progress bar on the placeholder.
     pub loading: Option<CanvasImageLoading>,
     /// Glyphs painted inside the box, inset by the label's padding.
@@ -94,6 +99,9 @@ pub struct CanvasShape {
     pub comic_grid: Option<CanvasComicGrid>,
     /// When `true`, paints a subtle drop shadow behind axis-aligned card frames.
     pub shadow: bool,
+    /// Fill masks, outermost first. The shape paints only inside every mask,
+    /// and hits fail where any mask fill misses.
+    pub clip_masks: Vec<CanvasOutline>,
 }
 
 /// One straight line or arrow segment in stage-local pixels.
@@ -202,6 +210,13 @@ pub struct CanvasTextSpan {
     pub strikethrough: Option<bool>,
 }
 
+/// Pre-culled vector glyph fill run for large [`CanvasLabel`] text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasLabelVectorRun {
+    pub color: Color,
+    pub outline: CanvasOutline,
+}
+
 /// Text painted inside a [`CanvasShape`]. Sizes are already in stage pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasLabel {
@@ -217,6 +232,9 @@ pub struct CanvasLabel {
     pub strikethrough: bool,
     pub align: CanvasTextAlign,
     pub spans: Vec<CanvasTextSpan>,
+    /// Optional cached/per-glyph vector runs replacing bitmap `shape_text` at large screen sizes.
+    /// `Some(vec![])` indicates every glyph was culled outside the visible viewport.
+    pub vector_runs: Option<Vec<CanvasLabelVectorRun>>,
 }
 
 /// Horizontal alignment for [`CanvasLabel`].
@@ -225,12 +243,13 @@ pub enum CanvasTextAlign {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 impl CanvasTextAlign {
     fn gpui(self) -> TextAlign {
         match self {
-            Self::Left => TextAlign::Left,
+            Self::Left | Self::Justify => TextAlign::Left,
             Self::Center => TextAlign::Center,
             Self::Right => TextAlign::Right,
         }
@@ -289,7 +308,9 @@ impl CanvasHitMask {
         if src_w == 0 || src_h == 0 || max_edge == 0 {
             return None;
         }
-        let expected_len = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+        let expected_len = (src_w as usize)
+            .checked_mul(src_h as usize)?
+            .checked_mul(4)?;
         if bgra.len() < expected_len {
             return None;
         }
@@ -345,6 +366,9 @@ impl CanvasHitMask {
 /// contains `(x, y)`.
 pub fn hit_test_shapes(x: f32, y: f32, shapes: &[CanvasShape]) -> Option<SharedString> {
     shapes.iter().rev().find_map(|shape| {
+        if !crate::canvas_clip_mask::point_in_all_clip_masks(x, y, &shape.clip_masks) {
+            return None;
+        }
         let hit = if let Some(line) = &shape.line {
             hit_test_line(x, y, line)
         } else if !shape.strokes.is_empty() {
@@ -530,7 +554,7 @@ fn dist_sq_segment_coords(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) ->
     (qx * qx + qy * qy, t, seg_len)
 }
 
-fn point_in_polygon_evenodd(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
+pub(super) fn point_in_polygon_evenodd(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
     if polygon.len() < 3 {
         return false;
     }
@@ -551,7 +575,7 @@ fn point_in_polygon_evenodd(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
     inside
 }
 
-fn polygon_winding_number(x: f32, y: f32, polygon: &[(f32, f32)]) -> i32 {
+pub(super) fn polygon_winding_number(x: f32, y: f32, polygon: &[(f32, f32)]) -> i32 {
     if polygon.len() < 3 {
         return 0;
     }
@@ -591,7 +615,7 @@ fn sample_cubic_xy(
     )
 }
 
-fn flatten_contour_xy(contour: &CanvasOutlineContour) -> Vec<(f32, f32)> {
+pub(super) fn flatten_contour_xy(contour: &CanvasOutlineContour) -> Vec<(f32, f32)> {
     let count = contour.points.len();
     if count == 0 {
         return Vec::new();
@@ -679,30 +703,15 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
         .map(|c| (c.closed, flatten_contour_xy(c)))
         .collect();
 
-    if has_fill {
-        let inside = match outline.fill_rule {
-            CanvasFillRule::EvenOdd => {
-                let mut odd = false;
-                for (closed, poly) in &flattened_contours {
-                    if *closed && poly.len() >= 3 && point_in_polygon_evenodd(x, y, poly) {
-                        odd = !odd;
-                    }
-                }
-                odd
-            }
-            CanvasFillRule::NonZero => {
-                let mut winding = 0i32;
-                for (closed, poly) in &flattened_contours {
-                    if *closed && poly.len() >= 3 {
-                        winding += polygon_winding_number(x, y, poly);
-                    }
-                }
-                winding != 0
-            }
-        };
-        if inside {
-            return true;
-        }
+    if has_fill
+        && crate::canvas_clip_mask::point_in_flattened_fill(
+            x,
+            y,
+            outline.fill_rule,
+            &flattened_contours,
+        )
+    {
+        return true;
     }
     if !has_stroke {
         return false;
@@ -731,11 +740,7 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
                     .map(|(&a, &b)| [a, b])
             })
             .flatten();
-        for seg in flattened
-            .windows(2)
-            .map(|w| [w[0], w[1]])
-            .chain(close_iter)
-        {
+        for seg in flattened.windows(2).map(|w| [w[0], w[1]]).chain(close_iter) {
             let (ax, ay) = seg[0];
             let (bx, by) = seg[1];
             let (dist_sq, t, seg_len) = dist_sq_segment_coords(x, y, ax, ay, bx, by);
@@ -840,6 +845,28 @@ fn point_in_quad(x: f32, y: f32, corners: [Point<Pixels>; 4]) -> bool {
         })
 }
 
+/// Quantizes a zoom-scaled canvas icon pixel size to coarse buckets so
+/// continuous zoom steps reuse GPUI rasterized SVG glyph cache entries.
+pub(crate) fn quantize_canvas_icon_px(size: Pixels) -> Pixels {
+    let raw = f32::from(size);
+    if !raw.is_finite() || raw <= 0.0 {
+        return px(0.0);
+    }
+    let quantized = if raw < 24.0 {
+        let stepped = (raw / 2.0).round() * 2.0;
+        if raw >= 4.0 {
+            stepped.max(4.0)
+        } else {
+            stepped
+        }
+    } else if raw <= 64.0 {
+        (raw / 4.0).round() * 4.0
+    } else {
+        (raw / 8.0).round() * 8.0
+    };
+    px(quantized)
+}
+
 type PointerCallback = Rc<dyn Fn(CanvasPointer, &mut Window, &mut App)>;
 type ResizeCallback = Rc<dyn Fn(Size<Pixels>, &mut Window, &mut App)>;
 type ScrollCallback = Rc<dyn Fn(Point<Pixels>, f32, &mut Window, &mut App)>;
@@ -874,7 +901,7 @@ struct GridLattice {
 /// Full-size canvas paint layer. Pointer callbacks report stage-local positions.
 #[derive(IntoElement)]
 pub struct CanvasStage {
-    shapes: Vec<CanvasShape>,
+    shapes: Rc<[CanvasShape]>,
     grid: Option<CanvasGrid>,
     crosshair: bool,
     reported_size: Size<Pixels>,
@@ -894,6 +921,10 @@ pub struct CanvasStage {
 
 impl CanvasStage {
     pub fn new(shapes: Vec<CanvasShape>) -> Self {
+        Self::from_shared(Rc::from(shapes))
+    }
+
+    pub(crate) fn from_shared(shapes: Rc<[CanvasShape]>) -> Self {
         Self {
             shapes,
             grid: None,
@@ -1208,6 +1239,8 @@ impl RenderOnce for CanvasStage {
         let bg_color = theme.canvas.bg;
         let bg = to_hsla(bg_color);
         let grid_color = theme.canvas.grid;
+        let card_shadow = (theme.panel_shadow_opacity > 0.0)
+            .then(|| theme.shadow(Elevation::Floating));
         let shapes = self.shapes;
         let grid = self.grid;
         let bounds_cell = Rc::new(Cell::new(None));
@@ -1220,12 +1253,13 @@ impl RenderOnce for CanvasStage {
         });
         let panning = pan_gesture.read(cx).active;
 
-        let has_cards = paint_shapes.iter().any(|s| {
+        let has_split_layers = paint_shapes.iter().any(|s| {
             s.document.is_some()
                 || s.todo.is_some()
                 || s.scheduled_tasks.is_some()
                 || s.copy_files.is_some()
                 || s.ascii_artboard.is_some()
+                || (s.image.is_some() && s.opacity < 0.999)
         });
 
         let mut stage = div()
@@ -1237,7 +1271,7 @@ impl RenderOnce for CanvasStage {
                 d.cursor(CursorStyle::Crosshair)
             });
 
-        if !has_cards {
+        if !has_split_layers {
             stage = stage.child(
                 canvas(
                     {
@@ -1270,9 +1304,7 @@ impl RenderOnce for CanvasStage {
                         if let Some(grid) = grid {
                             paint_grid(bounds, grid, grid_color, bg_color, window);
                         }
-                        for shape in &paint_shapes {
-                            paint_canvas_shape(bounds, shape, window, cx);
-                        }
+                        paint_shape_batch(bounds, &paint_shapes, card_shadow, window, cx);
                     },
                 )
                 .absolute()
@@ -1316,26 +1348,25 @@ impl RenderOnce for CanvasStage {
                 .absolute()
                 .inset_0(),
             );
-            let mut run: Vec<CanvasShape> = Vec::new();
-            let flush_run = |stage: gpui::Stateful<gpui::Div>, run: &mut Vec<CanvasShape>| {
+            let mut run: Vec<usize> = Vec::new();
+            let flush_run = |stage: gpui::Stateful<gpui::Div>, run: &mut Vec<usize>| {
                 if run.is_empty() {
                     return stage;
                 }
-                let batch = std::mem::take(run);
+                let indices = std::mem::take(run);
+                let batch_shapes = Rc::clone(&paint_shapes);
                 stage.child(
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, cx| {
-                            for shape in &batch {
-                                paint_canvas_shape(bounds, shape, window, cx);
-                            }
+                            paint_shape_indices(bounds, &batch_shapes, &indices, card_shadow, window, cx);
                         },
                     )
                     .absolute()
                     .inset_0(),
                 )
             };
-            for shape in &paint_shapes {
+            for (idx, shape) in paint_shapes.iter().enumerate() {
                 if let Some(doc) = &shape.document {
                     stage = flush_run(stage, &mut run);
                     stage = stage.child(render_canvas_document(shape, doc));
@@ -1351,8 +1382,11 @@ impl RenderOnce for CanvasStage {
                 } else if let Some(ascii) = &shape.ascii_artboard {
                     stage = flush_run(stage, &mut run);
                     stage = stage.child(render_canvas_ascii_artboard(shape, ascii, &theme));
+                } else if shape.image.is_some() && shape.opacity < 0.999 {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_opacity_image_shape(shape.clone(), card_shadow));
                 } else {
-                    run.push(shape.clone());
+                    run.push(idx);
                 }
             }
             stage = flush_run(stage, &mut run);
@@ -1432,7 +1466,7 @@ impl RenderOnce for CanvasStage {
         }
         if let Some(cb) = on_scroll {
             let bounds_cell = bounds_cell.clone();
-            stage = stage.on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx| {
+            stage = stage.on_scroll(move |ev: &ScrollEvent, window, cx| {
                 let Some(bounds) = bounds_cell.get() else {
                     return;
                 };
@@ -1554,9 +1588,71 @@ impl RenderOnce for CanvasStage {
     }
 }
 
+/// Paints an image shape under a GPUI `.opacity(...)` wrapper so `paint_image`
+/// inherits `element_opacity` (there is no public per-sprite opacity API).
+fn render_opacity_image_shape(
+    mut shape: CanvasShape,
+    card_shadow: Option<ShadowSpec>,
+) -> impl IntoElement {
+    let opacity = shape.opacity.clamp(0.0, 1.0);
+    shape.opacity = 1.0;
+    div().absolute().inset_0().opacity(opacity).child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                paint_shape_batch(bounds, std::slice::from_ref(&shape), card_shadow, window, cx);
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+fn paint_shape_indices(
+    bounds: Bounds<Pixels>,
+    shapes: &[CanvasShape],
+    indices: &[usize],
+    card_shadow: Option<ShadowSpec>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for &idx in indices {
+        if let Some(shape) = shapes.get(idx) {
+            crate::canvas_clip_mask::paint_shape_with_clip_masks(
+                bounds,
+                shape,
+                window,
+                cx,
+                |b, s, window, cx| {
+                    paint_canvas_shape(b, s, card_shadow, window, cx);
+                },
+            );
+        }
+    }
+}
+
+fn paint_shape_batch(
+    bounds: Bounds<Pixels>,
+    shapes: &[CanvasShape],
+    card_shadow: Option<ShadowSpec>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    crate::canvas_clip_mask::paint_shapes_with_clip_masks(
+        bounds,
+        shapes,
+        window,
+        cx,
+        |b, shape, window, cx| {
+            paint_canvas_shape(b, shape, card_shadow, window, cx);
+        },
+    );
+}
+
 fn paint_canvas_shape(
     bounds: Bounds<Pixels>,
     shape: &CanvasShape,
+    card_shadow: Option<ShadowSpec>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1577,16 +1673,20 @@ fn paint_canvas_shape(
         return;
     }
     if let Some(image) = &shape.image {
-        let _ = window.paint_image(
-            image_paint_bounds(bounds, shape),
+        if shape.opacity <= 0.001 {
+            return;
+        }
+        let img_bounds = image_paint_bounds(bounds, shape);
+        crate::clamped_image::paint_clamped_image(
+            window,
+            img_bounds,
             Corners::all(px(0.0)),
             Arc::clone(image),
-            0,
-            false,
+            shape.image_edge_pad,
         );
         return;
     }
-    paint_shape_box(bounds, shape, window);
+    paint_shape_box(bounds, shape, card_shadow, window);
     if let Some(loading) = shape.loading {
         paint_image_loading_bar(bounds, shape, loading, window);
     }
@@ -1665,7 +1765,12 @@ fn shape_bounds(stage: Bounds<Pixels>, shape: &CanvasShape) -> Bounds<Pixels> {
     }
 }
 
-fn paint_shape_box(stage: Bounds<Pixels>, shape: &CanvasShape, window: &mut Window) {
+fn paint_shape_box(
+    stage: Bounds<Pixels>,
+    shape: &CanvasShape,
+    card_shadow: Option<ShadowSpec>,
+    window: &mut Window,
+) {
     if let Some(outline) = &shape.outline {
         paint_outline(stage, shape, outline, window);
         return;
@@ -1691,17 +1796,12 @@ fn paint_shape_box(stage: Bounds<Pixels>, shape: &CanvasShape, window: &mut Wind
     };
     if shape.rotation_degrees.abs() < 0.05 {
         let bounds = shape_bounds(stage, shape);
-        if shape.shadow {
-            window.paint_shadows(
-                bounds,
-                Corners::all(shape.corner_radius),
-                &[BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.12),
-                    offset: point(px(0.0), px(6.0)),
-                    blur_radius: px(14.0),
-                    spread_radius: px(-6.0),
-                }],
-            );
+        if shape.shadow
+            && let Some(spec) = card_shadow
+        {
+            let mut shadow = shadow_from_spec(spec);
+            shadow.spread_radius = px(-6.0);
+            window.paint_drop_shadows(bounds, Corners::all(shape.corner_radius), &[shadow]);
         }
         window.paint_quad(quad(
             bounds,
@@ -1754,12 +1854,12 @@ fn paint_strokes(stage: Bounds<Pixels>, strokes: &[CanvasStroke], window: &mut W
         if stroke.points.is_empty() || stroke.width <= px(0.0) || stroke.color.a <= 0.001 {
             continue;
         }
-        let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(
-            StrokeOptions::default()
-                .with_line_width(stroke.width.as_f32())
-                .with_line_cap(LineCap::Round)
-                .with_line_join(LineJoin::Round),
-        ));
+        let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: stroke.width.as_f32(),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        }));
         if stroke.dashed {
             let dash = if stroke.dash_length > px(0.0) {
                 stroke.dash_length
@@ -1803,12 +1903,12 @@ fn paint_line(stage: Bounds<Pixels>, line: &CanvasLine, window: &mut Window) {
     let color = to_hsla(line.color);
     let start = stage_px(stage, line.start);
     let end = stage_px(stage, line.end);
-    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(
-        StrokeOptions::default()
-            .with_line_width(line.width.as_f32())
-            .with_line_cap(LineCap::Round)
-            .with_line_join(LineJoin::Round),
-    ));
+    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: line.width.as_f32(),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
     if line.dashed {
         let dash = if line.dash_length > px(0.0) {
             line.dash_length
@@ -1873,8 +1973,8 @@ fn paint_outline(
             CanvasFillRule::EvenOdd => GpuiFillRule::EvenOdd,
             CanvasFillRule::NonZero => GpuiFillRule::NonZero,
         };
-        let mut fill_path = PathBuilder::default()
-            .with_style(PathStyle::Fill(FillOptions::default().with_fill_rule(fill_rule)));
+        let mut fill_path =
+            PathBuilder::default().with_style(PathStyle::Fill(FillOptions { fill_rule }));
         trace_outline(&mut fill_path, stage, outline);
         if let Ok(path) = fill_path.build() {
             window.paint_path(path, fill);
@@ -1891,13 +1991,12 @@ fn paint_outline(
             CanvasStrokeJoin::Round => LineJoin::Round,
             CanvasStrokeJoin::Bevel => LineJoin::Bevel,
         };
-        let mut stroke_path = PathBuilder::default().with_style(PathStyle::Stroke(
-            StrokeOptions::default()
-                .with_line_width(stroke_width.as_f32())
-                .with_line_cap(cap)
-                .with_line_join(join)
-                .with_miter_limit(outline.stroke_miter_limit.max(1.0)),
-        ));
+        let mut stroke_path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: stroke_width.as_f32(),
+            line_cap: cap,
+            line_join: join,
+            miter_limit: outline.stroke_miter_limit.max(1.0),
+        }));
         if shape.stroke_dashed {
             let dash = if shape.dash_length > px(0.0) {
                 shape.dash_length
@@ -1918,7 +2017,7 @@ fn paint_outline(
     }
 }
 
-fn trace_outline(path: &mut PathBuilder, stage: Bounds<Pixels>, outline: &CanvasOutline) {
+pub(super) fn trace_outline(path: &mut PathBuilder, stage: Bounds<Pixels>, outline: &CanvasOutline) {
     for contour in &outline.contours {
         if contour.points.len() < 2 {
             continue;
@@ -2103,6 +2202,28 @@ fn paint_label(
         return;
     }
     let box_bounds = shape_bounds(stage, shape);
+    if let Some(vector_runs) = &label.vector_runs {
+        if !vector_runs.is_empty() {
+            window.with_content_mask(Some(ContentMask { bounds: box_bounds }), |window| {
+                for run in vector_runs {
+                    if run.outline.is_empty() || run.color.a <= 0.001 {
+                        continue;
+                    }
+                    let fill_rule = match run.outline.fill_rule {
+                        CanvasFillRule::EvenOdd => GpuiFillRule::EvenOdd,
+                        CanvasFillRule::NonZero => GpuiFillRule::NonZero,
+                    };
+                    let mut fill_path =
+                        PathBuilder::default().with_style(PathStyle::Fill(FillOptions { fill_rule }));
+                    trace_outline(&mut fill_path, stage, &run.outline);
+                    if let Ok(path) = fill_path.build() {
+                        window.paint_path(path, to_hsla(run.color));
+                    }
+                }
+            });
+        }
+        return;
+    }
     let pad_x = label.padding_x.max(px(0.0));
     let pad_y = label.padding_y.max(px(0.0));
     let wrap = (box_bounds.size.width - pad_x * 2.0).max(px(1.0));
@@ -2117,17 +2238,19 @@ fn paint_label(
         return;
     };
     let align = label.align.gpui();
-    window.paint_layer(box_bounds, |window| {
-        let mut y = box_bounds.origin.y + pad_y;
-        let x = box_bounds.origin.x + pad_x;
-        for line in &lines {
-            let row = Bounds {
-                origin: point(x, y),
-                size: size(wrap, label.line_height),
-            };
-            let _ = line.paint(row.origin, label.line_height, align, Some(row), window, cx);
-            y += line.size(label.line_height).height;
-        }
+    window.with_content_mask(Some(ContentMask { bounds: box_bounds }), |window| {
+        window.paint_layer(|window| {
+            let mut y = box_bounds.origin.y + pad_y;
+            let x = box_bounds.origin.x + pad_x;
+            for line in &lines {
+                let row = Bounds {
+                    origin: point(x, y),
+                    size: size(wrap, label.line_height),
+                };
+                let _ = line.paint(row.origin, label.line_height, align, Some(row), window, cx);
+                y += line.size(label.line_height).height;
+            }
+        });
     });
 }
 
@@ -2149,6 +2272,8 @@ mod tests {
             dash_length: px(0.0),
             dash_gap: px(0.0),
             image: None,
+            image_edge_pad: 0,
+            opacity: 1.0,
             loading: None,
             label: None,
             outline: None,
@@ -2162,7 +2287,44 @@ mod tests {
             ascii_artboard: None,
             comic_grid: None,
             shadow: false,
+            clip_masks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn clip_masks_reject_points_outside_the_fill() {
+        let mut photo = shape("photo", 0.0, 0.0, 100.0, 100.0);
+        photo.clip_masks = vec![CanvasOutline::single(
+            vec![
+                CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(40.0), px(0.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(40.0), px(40.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+                CanvasOutlinePoint {
+                    anchor: point(px(0.0), px(40.0)),
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+            true,
+        )];
+        let shapes = vec![shape("back", 0.0, 0.0, 200.0, 200.0), photo];
+        assert_eq!(
+            hit_test_shapes(10.0, 10.0, &shapes).as_deref(),
+            Some("photo")
+        );
+        assert_eq!(hit_test_shapes(80.0, 80.0, &shapes).as_deref(), Some("back"));
     }
 
     #[test]
@@ -2357,6 +2519,7 @@ mod tests {
                     strikethrough: None,
                 },
             ],
+            vector_runs: None,
         };
         let runs = label_text_runs(&label);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), content.len());
@@ -2543,6 +2706,7 @@ mod tests {
             strikethrough: false,
             align: CanvasTextAlign::Left,
             spans: Vec::new(),
+            vector_runs: None,
         });
         text.outline = Some(CanvasOutline::single(
             vec![
@@ -2677,8 +2841,14 @@ mod tests {
         svg_l.hit_mask = Some(l_mask);
 
         let stack = vec![back.clone(), svg_l];
-        assert_eq!(hit_test_shapes(20.0, 20.0, &stack).as_deref(), Some("svg-l"));
-        assert_eq!(hit_test_shapes(80.0, 80.0, &stack).as_deref(), Some("svg-l"));
+        assert_eq!(
+            hit_test_shapes(20.0, 20.0, &stack).as_deref(),
+            Some("svg-l")
+        );
+        assert_eq!(
+            hit_test_shapes(80.0, 80.0, &stack).as_deref(),
+            Some("svg-l")
+        );
         assert_eq!(hit_test_shapes(70.0, 25.0, &stack).as_deref(), Some("back"));
 
         // 1px vertical line in 512x512 downsampled to max_edge=128 (4:1) survives OR-pooling
@@ -2723,6 +2893,21 @@ mod tests {
             Some("rot-svg")
         );
         // Rotated AABB extends out near (60 - 56, 60 - 56) = (4, 4) with transparent corners.
-        assert_eq!(hit_test_shapes(10.0, 10.0, &rot_stack).as_deref(), Some("back"));
+        assert_eq!(
+            hit_test_shapes(10.0, 10.0, &rot_stack).as_deref(),
+            Some("back")
+        );
+    }
+
+    #[test]
+    fn quantize_canvas_icon_px_buckets() {
+        assert_eq!(quantize_canvas_icon_px(px(0.0)), px(0.0));
+        assert_eq!(quantize_canvas_icon_px(px(-3.0)), px(0.0));
+        assert_eq!(quantize_canvas_icon_px(px(4.1)), px(4.0));
+        assert_eq!(quantize_canvas_icon_px(px(13.2)), px(14.0));
+        assert_eq!(quantize_canvas_icon_px(px(33.5)), px(32.0));
+        assert_eq!(quantize_canvas_icon_px(px(34.5)), px(36.0));
+        assert_eq!(quantize_canvas_icon_px(px(75.0)), px(72.0));
+        assert_eq!(quantize_canvas_icon_px(px(77.0)), px(80.0));
     }
 }

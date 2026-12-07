@@ -14,7 +14,9 @@ use gpui_duckx_primitives::{
 };
 use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
 
-use crate::node_fields::{NodeFieldContext, NodeItem};
+use crate::node_fields::{
+    FieldContextMenuCallback, NodeFieldContext, NodeFieldContextMenu, NodeItem,
+};
 use crate::nodes::{NodeSocketOverlay, SocketDefUi, SocketDirectionUi};
 use crate::selection::ScaleHandle;
 
@@ -99,6 +101,8 @@ pub struct NodeCard {
     footer: Option<AnyElement>,
     on_click: Option<ActionCallback>,
     on_secondary_click: Option<ActionCallback>,
+    on_title_context_menu: Option<PointCallback>,
+    on_field_context_menu: Option<FieldContextMenuCallback>,
     on_header_drag_start: Option<PointCallback>,
     on_collapse_toggle: Option<BoolCallback>,
     on_output_rail_click: Option<ActionCallback>,
@@ -148,6 +152,8 @@ impl NodeCard {
             footer: None,
             on_click: None,
             on_secondary_click: None,
+            on_title_context_menu: None,
+            on_field_context_menu: None,
             on_header_drag_start: None,
             on_collapse_toggle: None,
             on_output_rail_click: None,
@@ -331,6 +337,22 @@ impl NodeCard {
         self
     }
 
+    pub fn on_title_context_menu(
+        mut self,
+        cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_title_context_menu = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_field_context_menu(
+        mut self,
+        cb: impl Fn(NodeFieldContextMenu, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_field_context_menu = Some(Rc::new(cb));
+        self
+    }
+
     pub fn on_header_drag_start(
         mut self,
         cb: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
@@ -467,7 +489,7 @@ impl RenderOnce for NodeCard {
         let theme = if (theme_scale - 1.0).abs() > 1e-4 {
             base_theme.scaled(theme_scale)
         } else {
-            base_theme
+            base_theme.clone()
         };
         let sizes = theme.control_sizes(density);
         let card_width = self.width * z;
@@ -513,6 +535,15 @@ impl RenderOnce for NodeCard {
             title_bar = title_bar.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                 cx.stop_propagation();
                 drag_cb(ev.position, w, cx);
+            });
+        }
+
+        if let Some(title_menu_cb) = self.on_title_context_menu.clone()
+            && !pass_through
+        {
+            title_bar = title_bar.on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                cx.stop_propagation();
+                title_menu_cb(ev.position, w, cx);
             });
         }
 
@@ -639,12 +670,14 @@ impl RenderOnce for NodeCard {
             let ctx = NodeFieldContext {
                 node_id: &self.id,
                 theme: &theme,
+                popover_theme: &base_theme,
                 density,
                 label_width: scaled_label_width,
                 connected_inputs: &self.sockets,
                 driven_sources: &self.driven_sources,
                 node_disabled: self.disabled,
                 pass_through_clicks: pass_through,
+                on_field_context_menu: self.on_field_context_menu.as_ref(),
             };
 
             let mut content_col = div()

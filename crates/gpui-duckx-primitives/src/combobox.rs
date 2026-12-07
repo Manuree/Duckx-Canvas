@@ -7,12 +7,14 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, App, Bounds, FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Styled, Window, anchored,
-    canvas, deferred, div, point, px,
+    Anchor, AnyElement, App, Bounds, FocusHandle, Hsla, IntoElement, KeyDownEvent,
+    ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels, RenderOnce,
+    ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, anchored, canvas,
+    deferred, div, point, px, uniform_list,
 };
 use gpui_duckx_theme::{ControlSizes, Density, FrameTier, Theme, layout};
 
@@ -21,7 +23,7 @@ use crate::dropdown::{
     DropdownItem, DropdownOption, filter_dropdown_items, first_enabled_index, last_enabled_index,
     should_open_upward, step_enabled_index,
 };
-use crate::icon::Icon;
+use crate::icon::{Icon, IconVariant};
 use crate::inputs::TextInput;
 use crate::layout::Divider;
 use crate::panel::Frame;
@@ -35,6 +37,7 @@ const DEFAULT_MAX_MENU_HEIGHT_TOUCH: f32 = 320.0;
 pub type ComboboxSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub type ComboboxCancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type ComboboxOpenCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub type ComboboxFavoriteCallback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 struct ComboboxState {
     open: bool,
@@ -42,7 +45,7 @@ struct ComboboxState {
     highlighted_idx: Option<usize>,
     focused_once: bool,
     focus: FocusHandle,
-    scroll_handle: ScrollHandle,
+    scroll_handle: UniformListScrollHandle,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
@@ -54,7 +57,7 @@ impl ComboboxState {
             highlighted_idx: None,
             focused_once: false,
             focus: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            scroll_handle: UniformListScrollHandle::new(),
             trigger_bounds: Rc::new(Cell::new(None)),
         }
     }
@@ -80,6 +83,7 @@ pub struct Combobox {
     on_select: Option<ComboboxSelectCallback>,
     on_cancel: Option<ComboboxCancelCallback>,
     on_open_change: Option<ComboboxOpenCallback>,
+    on_toggle_favorite: Option<ComboboxFavoriteCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -120,6 +124,7 @@ impl Combobox {
             on_select: None,
             on_cancel: None,
             on_open_change: None,
+            on_toggle_favorite: None,
             theme: None,
             density: None,
         }
@@ -197,6 +202,11 @@ impl Combobox {
         self
     }
 
+    pub fn on_toggle_favorite(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle_favorite = Some(Rc::new(cb));
+        self
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -208,6 +218,7 @@ impl Combobox {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ListChrome {
     row_h: f32,
     max_menu_h: Pixels,
@@ -267,6 +278,9 @@ fn choose(
     let Some(value) = idx.and_then(|ix| ctx.values.get(ix).cloned()) else {
         return;
     };
+    if let Some(cb) = &ctx.on_select {
+        cb(value, window, cx);
+    }
     if !ctx.expanded {
         state.update(cx, |s, cx| {
             s.open = false;
@@ -278,17 +292,41 @@ fn choose(
             cb(false, window, cx);
         }
     }
-    if let Some(cb) = &ctx.on_select {
-        cb(value, window, cx);
-    }
 }
 
-fn option_child_indices(items: &[DropdownItem]) -> Vec<usize> {
-    items
-        .iter()
-        .enumerate()
-        .filter_map(|(child, item)| matches!(item, DropdownItem::Option(_)).then_some(child))
-        .collect()
+#[derive(Clone)]
+enum FlatRow {
+    Group(SharedString),
+    Separator,
+    Option {
+        opt_ix: usize,
+        opt: DropdownOption,
+    },
+}
+
+fn flatten_rows(items: &[DropdownItem]) -> (Arc<[FlatRow]>, Vec<usize>, bool) {
+    let mut rows = Vec::with_capacity(items.len());
+    let mut child_indices = Vec::new();
+    let mut opt_ix = 0usize;
+    let mut has_descriptions = false;
+    for item in items {
+        match item {
+            DropdownItem::Group(title) => rows.push(FlatRow::Group(title.clone())),
+            DropdownItem::Separator => rows.push(FlatRow::Separator),
+            DropdownItem::Option(opt) => {
+                if opt.description.is_some() {
+                    has_descriptions = true;
+                }
+                child_indices.push(rows.len());
+                rows.push(FlatRow::Option {
+                    opt_ix,
+                    opt: opt.clone(),
+                });
+                opt_ix += 1;
+            }
+        }
+    }
+    (Arc::from(rows), child_indices, has_descriptions)
 }
 
 fn navigate(
@@ -310,7 +348,8 @@ fn navigate(
         state.update(cx, |s, cx| {
             s.highlighted_idx = Some(ix);
             if let Some(&child) = child_indices.get(ix) {
-                s.scroll_handle.scroll_to_item(child);
+                s.scroll_handle
+                    .scroll_to_item(child, ScrollStrategy::Nearest);
             }
             cx.notify();
         });
@@ -319,12 +358,13 @@ fn navigate(
 }
 
 struct ComboboxListCtx<'a> {
-    filtered: &'a [DropdownItem],
+    rows: Arc<[FlatRow]>,
+    has_descriptions: bool,
     flags: &'a [bool],
     values: &'a [SharedString],
     highlighted: Option<usize>,
     state: Option<gpui::Entity<ComboboxState>>,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     chrome: &'a ListChrome,
 }
 
@@ -334,31 +374,30 @@ fn render_list(
     theme: &Theme,
     sizes: &ControlSizes,
 ) -> AnyElement {
-    let filtered = ctx.filtered;
-    let flags = ctx.flags;
-    let values = ctx.values;
+    let flags: Arc<[bool]> = Arc::from(ctx.flags);
+    let values: Arc<[SharedString]> = Arc::from(ctx.values);
     let highlighted = ctx.highlighted;
     let state = ctx.state.clone();
     let scroll = ctx.scroll.clone();
-    let chrome = ctx.chrome;
-    let mut list = div()
+    let chrome = *ctx.chrome;
+    let rows = Arc::clone(&ctx.rows);
+    let row_h = if ctx.has_descriptions {
+        (chrome.row_h * 1.45).ceil()
+    } else {
+        chrome.row_h
+    };
+    let mut outer = div()
         .id(SharedString::from(format!("{}-list", combo.id)))
         .w_full()
         .rounded(px(theme.frame.radius(FrameTier::Medium)))
         .p(px(chrome.med_pad))
-        .flex()
-        .flex_col()
-        .gap(px(theme.frame.gap(FrameTier::Medium)))
-        .max_h(chrome.max_menu_h)
-        .overflow_y_scroll()
-        .track_scroll(&scroll)
         // The list scrolls itself, then stops the wheel. A canvas behind this
         // menu is a sibling hitbox and would zoom on the same event.
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
 
     if values.is_empty() {
-        list = list.child(
+        outer = outer.child(
             div()
                 .w_full()
                 .py(px(sizes.inset_x_compact))
@@ -373,145 +412,231 @@ fn render_list(
                         .theme(theme.clone()),
                 ),
         );
-        return list.into_any_element();
+        return outer.into_any_element();
     }
 
-    let mut opt_ix = 0usize;
-    for item in filtered {
-        match item {
-            DropdownItem::Group(title) => {
-                list = list.child(
-                    div().w_full().px(px(sizes.inset_x_compact)).child(
-                        Text::new(title.clone())
-                            .xs()
-                            .semibold()
-                            .muted()
-                            .theme(theme.clone()),
-                    ),
-                );
-            }
-            DropdownItem::Separator => {
-                list = list.child(Divider::horizontal().theme(theme.clone()));
-            }
-            DropdownItem::Option(opt) => {
-                let this_ix = opt_ix;
-                opt_ix += 1;
-                let is_selected = combo.selected.as_ref().is_some_and(|sel| sel == &opt.value);
-                let is_highlighted = highlighted == Some(this_ix);
-                let hover_st = state.clone();
-                let choose_st = state.clone();
-                let choose_flags = flags.to_vec();
-                let choose_values = values.to_vec();
-                let on_select = combo.on_select.clone();
-                let on_open = combo.on_open_change.clone();
-                let expanded = combo.expanded;
+    let content_h = rows.len() as f32 * row_h;
+    let max_inner_h = (chrome.max_menu_h.as_f32() - chrome.med_pad * 2.0).max(row_h);
+    let inner_h = px(content_h.min(max_inner_h));
+    let combo_id = combo.id.clone();
+    let selected = combo.selected.clone();
+    let expanded = combo.expanded;
+    let on_select = combo.on_select.clone();
+    let on_open = combo.on_open_change.clone();
+    let on_toggle_favorite = combo.on_toggle_favorite.clone();
+    let theme_c = theme.clone();
+    let sizes_c = *sizes;
 
-                let mut label_col = div().min_w_0().flex().flex_col().child(
-                    Text::new(opt.label.clone())
-                        .md()
-                        .color(if is_selected {
-                            theme.button.active_fg
-                        } else {
-                            theme.text.primary
-                        })
-                        .truncate()
-                        .theme(theme.clone()),
-                );
-                if let Some(desc) = opt.description.clone() {
-                    label_col = label_col
-                        .child(Text::new(desc).xs().muted().truncate().theme(theme.clone()));
-                }
+    let ulist = uniform_list(
+        SharedString::from(format!("{}-ulist", combo.id)),
+        rows.len(),
+        move |range, _window, _cx| {
+            let mut rendered = Vec::with_capacity(range.len());
+            for row_idx in range {
+                let Some(item) = rows.get(row_idx) else {
+                    continue;
+                };
+                match item {
+                    FlatRow::Group(title) => {
+                        rendered.push(
+                            div()
+                                .w_full()
+                                .h(px(row_h))
+                                .px(px(sizes_c.inset_x_compact))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Text::new(title.clone())
+                                        .xs()
+                                        .semibold()
+                                        .muted()
+                                        .theme(theme_c.clone()),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    FlatRow::Separator => {
+                        rendered.push(
+                            div()
+                                .w_full()
+                                .h(px(row_h))
+                                .flex()
+                                .items_center()
+                                .child(Divider::horizontal().theme(theme_c.clone()))
+                                .into_any_element(),
+                        );
+                    }
+                    FlatRow::Option { opt_ix, opt } => {
+                        let this_ix = *opt_ix;
+                        let is_selected = selected.as_ref().is_some_and(|sel| sel == &opt.value);
+                        let is_highlighted = highlighted == Some(this_ix);
+                        let hover_st = state.clone();
+                        let choose_st = state.clone();
+                        let choose_flags = Arc::clone(&flags);
+                        let choose_values = Arc::clone(&values);
+                        let on_select_row = on_select.clone();
+                        let on_open_row = on_open.clone();
 
-                let mut left = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(theme.frame.gap(FrameTier::Small)));
-                if let Some(icon) = opt.icon.clone() {
-                    left = left.child(
-                        Icon::new(icon)
-                            .variant(opt.icon_variant)
-                            .size(px(sizes.icon_small))
-                            .color(if is_selected {
-                                theme.accent
+                        let mut label_col = div().min_w_0().flex().flex_col().child(
+                            Text::new(opt.label.clone())
+                                .md()
+                                .color(if is_selected {
+                                    theme_c.button.active_fg
+                                } else {
+                                    theme_c.text.primary
+                                })
+                                .truncate()
+                                .theme(theme_c.clone()),
+                        );
+                        if let Some(desc) = opt.description.clone() {
+                            label_col = label_col.child(
+                                Text::new(desc)
+                                    .xs()
+                                    .muted()
+                                    .truncate()
+                                    .theme(theme_c.clone()),
+                            );
+                        }
+
+                        let mut left = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme_c.frame.gap(FrameTier::Small)));
+                        if let Some(icon) = opt.icon.clone() {
+                            left = left.child(
+                                Icon::new(icon)
+                                    .variant(opt.icon_variant)
+                                    .size(px(sizes_c.icon_small))
+                                    .color(if is_selected {
+                                        theme_c.accent
+                                    } else {
+                                        theme_c.text.secondary
+                                    })
+                                    .theme(theme_c.clone()),
+                            );
+                        }
+                        left = left.child(label_col);
+
+                        let mut row = div()
+                            .id(SharedString::from(format!(
+                                "{}-opt-{}-{}",
+                                combo_id, this_ix, opt.value
+                            )))
+                            .w_full()
+                            .h(px(row_h))
+                            .px(px(sizes_c.inset_x_compact))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme_c.frame.gap(FrameTier::Small)))
+                            .rounded(chrome.small_r)
+                            .border_1()
+                            .border_color(if is_selected {
+                                chrome.active_border
                             } else {
-                                theme.text.secondary
+                                transparent_hsla()
                             })
-                            .theme(theme.clone()),
-                    );
-                }
-                left = left.child(label_col);
+                            .when(is_selected, |d| d.bg(chrome.active_bg))
+                            .when(is_highlighted && !is_selected, |d| d.bg(chrome.hover_bg))
+                            .when(opt.disabled, |d| d.opacity(0.42))
+                            .when(!opt.disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover({
+                                        let hover_bg = chrome.hover_bg;
+                                        move |style| style.bg(hover_bg)
+                                    })
+                                    .on_mouse_move(move |_, _, cx| {
+                                        let Some(st) = &hover_st else {
+                                            return;
+                                        };
+                                        if st.read(cx).highlighted_idx != Some(this_ix) {
+                                            st.update(cx, |s, cx| {
+                                                s.highlighted_idx = Some(this_ix);
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let Some(st) = &choose_st else {
+                                            return;
+                                        };
+                                        st.update(cx, |s, cx| {
+                                            s.highlighted_idx = Some(this_ix);
+                                            cx.notify();
+                                        });
+                                        choose(
+                                            st,
+                                            &ComboboxChooseCtx {
+                                                flags: &choose_flags,
+                                                values: &choose_values,
+                                                expanded,
+                                                on_select: on_select_row.clone(),
+                                                on_open: on_open_row.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .child(left);
 
-                let row = div()
-                    .id(SharedString::from(format!(
-                        "{}-opt-{}-{}",
-                        combo.id, this_ix, opt.value
-                    )))
-                    .w_full()
-                    .min_h(px(chrome.row_h))
-                    .px(px(sizes.inset_x_compact))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(theme.frame.gap(FrameTier::Small)))
-                    .rounded(chrome.small_r)
-                    .border_1()
-                    .border_color(if is_selected {
-                        chrome.active_border
-                    } else {
-                        transparent_hsla()
-                    })
-                    .when(is_selected, |d| d.bg(chrome.active_bg))
-                    .when(is_highlighted && !is_selected, |d| d.bg(chrome.hover_bg))
-                    .when(opt.disabled, |d| d.opacity(0.42))
-                    .when(!opt.disabled, |d| {
-                        d.cursor_pointer()
-                            .hover({
-                                let hover_bg = chrome.hover_bg;
-                                move |style| style.bg(hover_bg)
-                            })
-                            .on_mouse_move(move |_, _, cx| {
-                                let Some(st) = &hover_st else {
-                                    return;
-                                };
-                                if st.read(cx).highlighted_idx != Some(this_ix) {
-                                    st.update(cx, |s, cx| {
-                                        s.highlighted_idx = Some(this_ix);
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                cx.stop_propagation();
-                                let Some(st) = &choose_st else {
-                                    return;
-                                };
-                                st.update(cx, |s, cx| {
-                                    s.highlighted_idx = Some(this_ix);
-                                    cx.notify();
-                                });
-                                choose(
-                                    st,
-                                    &ComboboxChooseCtx {
-                                        flags: &choose_flags,
-                                        values: &choose_values,
-                                        expanded,
-                                        on_select: on_select.clone(),
-                                        on_open: on_open.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            })
-                    })
-                    .child(left);
-                list = list.child(row);
+                        if let Some(is_fav) = opt.favorite
+                            && let Some(toggle_cb) = on_toggle_favorite.clone()
+                        {
+                            let fav_val = opt.value.to_string();
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "{}-fav-{}-{}",
+                                        combo_id, this_ix, opt.value
+                                    )))
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .rounded(chrome.small_r)
+                                    .cursor_pointer()
+                                    .hover({
+                                        let hover_bg = chrome.hover_bg;
+                                        move |s| s.bg(hover_bg)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        toggle_cb(&fav_val, window, cx);
+                                    })
+                                    .child(
+                                        Icon::new("star")
+                                            .variant(if is_fav {
+                                                IconVariant::Filled
+                                            } else {
+                                                IconVariant::Outline
+                                            })
+                                            .size(px(sizes_c.icon_small))
+                                            .color(if is_fav {
+                                                theme_c.accent
+                                            } else {
+                                                theme_c.text.secondary
+                                            })
+                                            .theme(theme_c.clone()),
+                                    ),
+                            );
+                        }
+
+                        rendered.push(row.into_any_element());
+                    }
+                }
             }
-        }
-    }
-    list.into_any_element()
+            rendered
+        },
+    )
+    .w_full()
+    .h(inner_h)
+    .with_sizing_behavior(ListSizingBehavior::Infer)
+    .track_scroll(&scroll);
+
+    outer.child(ulist).into_any_element()
 }
 
 impl RenderOnce for Combobox {
@@ -570,7 +695,7 @@ impl RenderOnce for Combobox {
         let filtered = filter_dropdown_items(&self.items, if is_open { &query } else { "" });
         let flags = enabled_flags(&filtered);
         let values = selectable_values(&filtered);
-        let child_indices = option_child_indices(&filtered);
+        let (rows, child_indices, has_descriptions) = flatten_rows(&filtered);
         if let Some(st) = &state
             && is_open
         {
@@ -629,16 +754,29 @@ impl RenderOnce for Combobox {
         if let Some(st) = state.clone() {
             let items = self.items.clone();
             let st_change = st.clone();
-            field = field.on_change(move |next, _, cx| {
+            let on_open_change_typing = self.on_open_change.clone();
+            let expanded_change = self.expanded;
+            field = field.on_change(move |next, window, cx| {
                 let next_flags = enabled_flags(&filter_dropdown_items(&items, &next));
                 let next_hl = first_enabled_index(&next_flags);
+                let was_open = st_change.read(cx).open;
                 st_change.update(cx, |s, cx| {
                     s.query = next;
                     s.open = true;
                     s.highlighted_idx = next_hl;
-                    s.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    s.scroll_handle
+                        .0
+                        .borrow()
+                        .base_handle
+                        .set_offset(point(px(0.0), px(0.0)));
                     cx.notify();
                 });
+                if !was_open
+                    && !expanded_change
+                    && let Some(cb) = &on_open_change_typing
+                {
+                    cb(true, window, cx);
+                }
             });
             let st_submit = st.clone();
             let values_submit = values.clone();
@@ -686,12 +824,13 @@ impl RenderOnce for Combobox {
         let scroll = state
             .as_ref()
             .map(|st| st.read(cx).scroll_handle.clone())
-            .unwrap_or_else(ScrollHandle::new);
+            .unwrap_or_else(UniformListScrollHandle::new);
         let list = (is_open && interactive).then(|| {
             render_list(
                 &self,
                 &ComboboxListCtx {
-                    filtered: &filtered,
+                    rows,
+                    has_descriptions,
                     flags: &flags,
                     values: &values,
                     highlighted,
@@ -737,7 +876,7 @@ impl RenderOnce for Combobox {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_key_down(key_nav)
                 .child(panel)
                 .into_any_element();
@@ -749,7 +888,9 @@ impl RenderOnce for Combobox {
             .unwrap_or_else(|| Rc::new(Cell::new(None)));
         let track_bounds = bounds_cell.clone();
         let register_press = interactive;
-        let field_shell = div()
+        let st_open = state.clone();
+        let on_open = self.on_open_change.clone();
+        let mut field_shell = div()
             .relative()
             .w(menu_w)
             .child(
@@ -767,6 +908,27 @@ impl RenderOnce for Combobox {
                 .inset_0(),
             )
             .child(field);
+        if interactive {
+            field_shell = field_shell.capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
+                if ev.button != MouseButton::Left {
+                    return;
+                }
+                let Some(st) = &st_open else {
+                    return;
+                };
+                if !st.read(cx).open {
+                    st.update(cx, |s, cx| {
+                        s.open = true;
+                        s.query.clear();
+                        s.highlighted_idx = None;
+                        cx.notify();
+                    });
+                    if let Some(cb) = &on_open {
+                        cb(true, window, cx);
+                    }
+                }
+            });
+        }
 
         let mut popover = None;
         if let Some(list) = list {
@@ -783,7 +945,7 @@ impl RenderOnce for Combobox {
                 })
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(move |ev, window, cx| {
                     if bounds_out
                         .get()
@@ -835,33 +997,9 @@ impl RenderOnce for Combobox {
             );
         }
 
-        let st_open = state.clone();
-        let on_open = self.on_open_change.clone();
-        let search_focus_click = search_focus.clone();
         let mut root = div().relative().w(menu_w).child(field_shell);
         if interactive {
-            root = root
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    let Some(st) = &st_open else {
-                        return;
-                    };
-                    if !st.read(cx).open {
-                        st.update(cx, |s, cx| {
-                            s.open = true;
-                            s.query.clear();
-                            s.highlighted_idx = None;
-                            cx.notify();
-                        });
-                        if let Some(cb) = &on_open {
-                            cb(true, window, cx);
-                        }
-                    }
-                    if let Some(handle) = &search_focus_click {
-                        window.focus(handle, cx);
-                    }
-                })
-                .on_key_down(key_nav);
+            root = root.on_key_down(key_nav);
         }
         if let Some(pop) = popover {
             root = root.child(pop);
@@ -896,5 +1034,23 @@ mod tests {
         assert_eq!(combo.empty_text.as_ref(), "No nodes accept this socket");
         assert_eq!(combo.width, Some(px(280.0)));
         assert_eq!(combo.items.len(), 1);
+    }
+
+    #[test]
+    fn combobox_supports_favorite_options_and_flattens_groups() {
+        let items = vec![
+            DropdownItem::Group("Favorites".into()),
+            DropdownItem::Option(DropdownOption::new("Google Sans", "Google Sans").favorite(true)),
+            DropdownItem::Separator,
+            DropdownItem::Option(DropdownOption::new("Inter", "Inter").favorite(false)),
+        ];
+        let (rows, child_indices, has_desc) = flatten_rows(&items);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(child_indices, vec![1, 3]);
+        assert!(!has_desc);
+
+        let combo = Combobox::from_items("fonts", items, Some("Google Sans".into()))
+            .on_toggle_favorite(|_, _, _| {});
+        assert!(combo.on_toggle_favorite.is_some());
     }
 }

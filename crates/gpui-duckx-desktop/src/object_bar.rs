@@ -914,10 +914,10 @@ impl RenderOnce for ObjectBar {
                 .flex_row()
                 .items_center()
                 .gap(px(theme.frame.gap(FrameTier::Medium)))
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_w_0()
                 .overflow_x_scroll()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+                .on_scroll(|_, _, cx| cx.stop_propagation());
 
             let last_ix = main_groups.len().saturating_sub(1);
             for (ix, grp) in main_groups.into_iter().enumerate() {
@@ -949,7 +949,7 @@ impl RenderOnce for ObjectBar {
         let root = div()
             .flex()
             .flex_row()
-            .flex_shrink()
+            .flex_shrink_1()
             .max_w_full()
             .min_w_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1094,14 +1094,6 @@ impl Element for FollowObjectBarElement {
         if let Some(mut wrapper) = self.laid_out.take() {
             wrapper.paint(window, cx);
         }
-    }
-}
-
-impl IntoElement for FollowObjectBarElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

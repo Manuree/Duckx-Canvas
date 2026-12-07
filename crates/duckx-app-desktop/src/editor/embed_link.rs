@@ -134,42 +134,40 @@ impl Editor {
         let draft = self.embed_link.draft.clone();
         let input_focus = self.embed_link.input_focus.clone();
 
-        let mut popover = ObjectBarItem::popover(
-            "embed-link",
-            if has_url { "link-off" } else { "link" },
-        )
-        .selected(has_url || open)
-        .tooltip(if has_url { "Edit link" } else { "Embed link" })
-        .tooltip_description(
-            current_url
-                .as_deref()
-                .unwrap_or("Attach a URL to this object"),
-        )
-        .open(open)
-        .placement(PopoverPlacement::BottomLeft)
-        .width(px(EMBED_LINK_POPOVER_WIDTH))
-        .row()
-        .align_center()
-        .on_click({
-            let view = view.clone();
-            move |window, cx| {
-                view.update(cx, |this, cx| {
-                    if this.embed_link.open_for == Some(id) {
-                        this.cancel_embed_link_popover(window, cx);
-                    } else {
-                        this.open_embed_link_popover(id, window, cx);
+        let mut popover =
+            ObjectBarItem::popover("embed-link", if has_url { "link-off" } else { "link" })
+                .selected(has_url || open)
+                .tooltip(if has_url { "Edit link" } else { "Embed link" })
+                .tooltip_description(
+                    current_url
+                        .as_deref()
+                        .unwrap_or("Attach a URL to this object"),
+                )
+                .open(open)
+                .placement(PopoverPlacement::BottomLeft)
+                .width(px(EMBED_LINK_POPOVER_WIDTH))
+                .row()
+                .align_center()
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.embed_link.open_for == Some(id) {
+                                this.cancel_embed_link_popover(window, cx);
+                            } else {
+                                this.open_embed_link_popover(id, window, cx);
+                            }
+                        });
+                    }
+                })
+                .on_close({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.cancel_embed_link_popover(window, cx);
+                        });
                     }
                 });
-            }
-        })
-        .on_close({
-            let view = view.clone();
-            move |window, cx| {
-                view.update(cx, |this, cx| {
-                    this.cancel_embed_link_popover(window, cx);
-                });
-            }
-        });
 
         popover = popover.content(move |theme, density| {
             let mut row = Row::new()

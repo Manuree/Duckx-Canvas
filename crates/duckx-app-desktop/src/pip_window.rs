@@ -10,17 +10,18 @@ use std::time::Duration;
 
 use duckx_core::{AssetId, ObjectId, PipState, Vec2};
 use gpui::{
-    Bounds, Context, FocusHandle, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Size, StatefulInteractiveElement,
-    Styled, StyledImage, WeakEntity, Window, div, img, point, prelude::*, px, size,
+    Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, div, point, prelude::*, px, size,
 };
 use gpui_duckx::{
-    Button, ButtonSize, Elevation, Frame, SurfaceKind, Text as UiText, to_hsla, ui_theme,
+    Button, ButtonSize, ClampedImage, Elevation, Frame, SurfaceKind, Text as UiText, to_hsla,
+    ui_theme,
 };
 
 use crate::editor::Editor;
-use crate::images::upload_bgra;
+use crate::images::{gpu_image_edge_pad, upload_bgra_raw};
 use crate::pip_native::{
     capture_window_mouse, cursor_screen_logical, is_left_mouse_down, make_window_topmost,
     release_window_mouse, set_window_bounds_topmost, set_window_clickthrough,
@@ -97,7 +98,9 @@ pub(crate) fn effective_min_scale(base_size: Size<Pixels>) -> f32 {
     let bw = base_size.width.as_f32().max(MIN_BASE_SIDE);
     let bh = base_size.height.as_f32().max(MIN_BASE_SIDE);
     let floor_scale = MIN_PIP_SIDE / bw.max(bh);
-    PipState::MIN_SCALE.max(floor_scale).min(PipState::MAX_SCALE)
+    PipState::MIN_SCALE
+        .max(floor_scale)
+        .min(PipState::MAX_SCALE)
 }
 
 /// Computes `(next_origin, next_size, next_scale)` for a 4-corner proportional
@@ -174,7 +177,7 @@ pub(crate) fn mirror_render_image_h(src: &RenderImage) -> Option<Arc<RenderImage
     let dim = src.size(0);
     let width = u32::try_from(dim.width.0).ok()?;
     let height = u32::try_from(dim.height.0).ok()?;
-    mirror_bgra_h(width, height, bytes).and_then(|bgra| upload_bgra(width, height, bgra))
+    mirror_bgra_h(width, height, bytes).and_then(|bgra| upload_bgra_raw(width, height, bgra))
 }
 
 pub(crate) fn mirror_bgra_h(width: u32, height: u32, src: &[u8]) -> Option<Vec<u8>> {
@@ -601,7 +604,11 @@ impl PipWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let step = if fine { FINE_OPACITY_STEP } else { OPACITY_STEP };
+        let step = if fine {
+            FINE_OPACITY_STEP
+        } else {
+            OPACITY_STEP
+        };
         self.opacity =
             (self.opacity + steps * step).clamp(PipState::MIN_OPACITY, PipState::MAX_OPACITY);
         make_window_topmost(window);
@@ -618,7 +625,12 @@ impl PipWindow {
         self.sync_state_to_editor(window, None, cx);
     }
 
-    fn handle_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.locked {
             return;
         }
@@ -717,11 +729,7 @@ impl PipWindow {
         }
     }
 
-    fn corner_handle(
-        &self,
-        corner: PipCorner,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn corner_handle(&self, corner: PipCorner, cx: &mut Context<Self>) -> impl IntoElement {
         let hit = px(CORNER_HIT_SIZE);
         let mut el = div().absolute().w(hit).h(hit);
         el = match corner {
@@ -765,9 +773,11 @@ impl Render for PipWindow {
             }))
             .when(!self.locked, |pip| {
                 pip.cursor_grab()
-                    .on_key_down(cx.listener(|this: &mut Self, ev: &KeyDownEvent, window, cx| {
-                        this.handle_key_down(ev, window, cx);
-                    }))
+                    .on_key_down(
+                        cx.listener(|this: &mut Self, ev: &KeyDownEvent, window, cx| {
+                            this.handle_key_down(ev, window, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
@@ -776,14 +786,16 @@ impl Render for PipWindow {
                             cx.notify();
                         }),
                     )
-                    .on_mouse_move(cx.listener(|this: &mut Self, _: &MouseMoveEvent, window, cx| {
-                        if this.interaction.is_some() {
-                            if this.update_interaction(window, cx) {
-                                cx.notify();
+                    .on_mouse_move(cx.listener(
+                        |this: &mut Self, _: &MouseMoveEvent, window, cx| {
+                            if this.interaction.is_some() {
+                                if this.update_interaction(window, cx) {
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
                             }
-                            cx.stop_propagation();
-                        }
-                    }))
+                        },
+                    ))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this: &mut Self, _: &MouseUpEvent, window, cx| {
@@ -792,8 +804,8 @@ impl Render for PipWindow {
                             cx.notify();
                         }),
                     )
-                    .on_scroll_wheel(cx.listener(
-                        |this: &mut Self, event: &ScrollWheelEvent, window, cx| {
+                    .on_scroll(cx.listener(
+                        |this: &mut Self, event: &ScrollEvent, window, cx| {
                             this.handle_scroll(event, window, cx);
                             cx.stop_propagation();
                             cx.notify();
@@ -802,10 +814,11 @@ impl Render for PipWindow {
             });
 
         if let Some(image) = display_image {
+            let edge_pad = gpu_image_edge_pad(&image);
             root = root.child(
                 div().size_full().opacity(self.opacity).child(
-                    img(ImageSource::Render(image))
-                        .size_full()
+                    ClampedImage::new(image)
+                        .edge_pad(edge_pad)
                         .object_fit(ObjectFit::Fill),
                 ),
             );
@@ -927,7 +940,7 @@ impl Render for PipWindow {
                             cx.stop_propagation();
                         }),
                     )
-                    .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                         cx.stop_propagation();
                     }))
                     .child(pill),
@@ -996,8 +1009,13 @@ mod tests {
         };
 
         // SouthEast anchors NorthWest (100, 200).
-        let (se_origin, se_size, se_scale) =
-            compute_corner_resize(PipCorner::SouthEast, start, base, 1.0, point(px(40.0), px(20.0)));
+        let (se_origin, se_size, se_scale) = compute_corner_resize(
+            PipCorner::SouthEast,
+            start,
+            base,
+            1.0,
+            point(px(40.0), px(20.0)),
+        );
         assert_eq!(se_origin, start.origin);
         assert!(se_scale > 1.15);
         assert!(se_size.width > start.size.width);
@@ -1092,8 +1110,30 @@ mod tests {
         assert_eq!(zoom_factor_for_step(1.0, false), ZOOM_STEP_FACTOR);
         assert_eq!(zoom_factor_for_step(-1.0, false), 1.0 / ZOOM_STEP_FACTOR);
         assert_eq!(zoom_factor_for_step(1.0, true), FINE_ZOOM_STEP_FACTOR);
-        assert_eq!(zoom_factor_for_step(-1.0, true), 1.0 / FINE_ZOOM_STEP_FACTOR);
+        assert_eq!(
+            zoom_factor_for_step(-1.0, true),
+            1.0 / FINE_ZOOM_STEP_FACTOR
+        );
         assert!(zoom_factor_for_step(1.0, true) < zoom_factor_for_step(1.0, false));
         assert!(zoom_factor_for_step(-1.0, true) > zoom_factor_for_step(-1.0, false));
+    }
+
+    #[test]
+    fn mirror_render_image_h_preserves_padded_dimensions_and_borders() {
+        // 2x1: left red [0, 0, 255, 255], right blue [255, 0, 0, 255] in BGRA.
+        let src = vec![0, 0, 255, 255, 255, 0, 0, 255];
+        let uploaded = crate::images::upload_bgra(2, 1, src).expect("upload 2x1");
+        assert_eq!(uploaded.size(0), size(gpui::DevicePixels(4), gpui::DevicePixels(3)));
+
+        let mirrored = mirror_render_image_h(&uploaded).expect("mirrored");
+        assert_eq!(mirrored.size(0), size(gpui::DevicePixels(4), gpui::DevicePixels(3)));
+
+        let bytes = mirrored.as_bytes(0).expect("mirrored bytes");
+        // Row 1 (middle row): [blue border, blue, red, red border].
+        let row1 = &bytes[16..32];
+        assert_eq!(&row1[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&row1[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&row1[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&row1[12..16], &[0, 0, 255, 255]);
     }
 }

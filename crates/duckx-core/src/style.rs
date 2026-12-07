@@ -13,6 +13,10 @@ fn default_dash_value() -> f32 {
     6.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Last-used style for closed/open vector shapes (rectangle, ellipse, polygon, path).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentShapesStyle {
@@ -117,6 +121,10 @@ pub struct RecentTextStyle {
     pub padding: f32,
     pub font_size: f32,
     pub line_height: f32,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default = "default_true")]
+    pub kerning: bool,
     pub font_family: Option<String>,
     pub font_weight: f32,
     pub italic: bool,
@@ -139,6 +147,8 @@ impl Default for RecentTextStyle {
             padding: 2.0,
             font_size: Text::DEFAULT_FONT_SIZE,
             line_height: Text::DEFAULT_LINE_HEIGHT,
+            letter_spacing: 0.0,
+            kerning: true,
             font_family: None,
             font_weight: 500.0,
             italic: false,
@@ -212,6 +222,8 @@ impl RecentStyles {
                 self.text.padding = text.padding;
                 self.text.font_size = text.font_size;
                 self.text.line_height = text.line_height;
+                self.text.letter_spacing = text.letter_spacing;
+                self.text.kerning = text.kerning;
                 self.text.font_family = text.font_family.as_deref().map(str::to_owned);
                 self.text.font_weight = text.weight;
                 self.text.italic = text.italic;
@@ -345,6 +357,12 @@ impl RecentStyles {
         text.padding = t.padding.max(0.0);
         text.font_size = t.font_size.clamp(6.0, 1024.0);
         text.line_height = t.line_height.clamp(1.0, 2048.0);
+        text.letter_spacing = if t.letter_spacing.is_finite() {
+            t.letter_spacing.clamp(-64.0, 256.0)
+        } else {
+            0.0
+        };
+        text.kerning = t.kerning;
         text.font_family = t.font_family.as_deref().map(Arc::from);
         text.set_all_weight(t.font_weight);
         text.set_all_italic(t.italic);
@@ -484,6 +502,8 @@ pub fn capture_preset_from_payload(
             padding: text.padding,
             font_size: text.font_size,
             line_height: text.line_height,
+            letter_spacing: text.letter_spacing,
+            kerning: text.kerning,
             font_family: text.font_family.as_deref().map(str::to_owned),
             font_weight: text.weight,
             italic: text.italic,
@@ -825,6 +845,8 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             dst.padding = src.padding.max(0.0);
             dst.font_size = src.font_size.clamp(6.0, 1024.0);
             dst.line_height = src.line_height.clamp(1.0, 2048.0);
+            dst.letter_spacing = src.letter_spacing.clamp(-64.0, 256.0);
+            dst.kerning = src.kerning;
             dst.font_family = src.font_family.clone();
             dst.set_all_weight(src.weight);
             dst.set_all_italic(src.italic);
@@ -1188,6 +1210,11 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
                 ("padding", StyleValue::F32(q_f32(text.padding))),
                 ("font_size", StyleValue::F32(q_f32(text.font_size))),
                 ("line_height", StyleValue::F32(q_f32(text.line_height))),
+                (
+                    "letter_spacing",
+                    StyleValue::F32(q_f32(text.letter_spacing)),
+                ),
+                ("kerning", StyleValue::Bool(text.kerning)),
                 (
                     "font_family",
                     StyleValue::OptionalFontFamily(text.font_family.as_deref().map(str::to_owned)),

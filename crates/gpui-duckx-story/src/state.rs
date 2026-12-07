@@ -506,7 +506,7 @@ impl StoryId {
                 "NumberInput::new(id, val, min..=max).integer().signed(b).fill_width().show_steppers(b).on_change(cb)"
             }
             StoryId::VectorInput => {
-                "VectorInput::vec2/vec3/vec4/ivec2(id, vals, range).linkable(b).linked(b).show_axis_colors(b).axis_colors(c).on_change_vec2(cb)"
+                "VectorInput::vec2/vec3/vec4/ivec2(id, vals, range).linkable(b).linked(b).link_between(b).axis_disabled(flags).show_axis_colors(b).axis_colors(c).on_change_vec2(cb)"
             }
             StoryId::TextInput => {
                 "TextInput::new(id, val).icon(ic).placeholder(p).clearable(b).focus_handle(h)"

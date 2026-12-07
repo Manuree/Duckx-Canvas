@@ -200,7 +200,7 @@ pub(crate) fn render_canvas_document(shape: &CanvasShape, doc: &CanvasDocument) 
         if layout.icon_size >= px(4.0) {
             btn = btn.child(
                 Icon::new(icon_name)
-                    .size(layout.icon_size)
+                    .size(crate::canvas::quantize_canvas_icon_px(layout.icon_size))
                     .color(doc.icon_color),
             );
         }
@@ -766,10 +766,7 @@ fn markdown_preview_blocks(
             let outer_border = to_hsla(muted_color).opacity(0.28);
             let inner_border = to_hsla(muted_color).opacity(0.18);
 
-            let build_cell = |text: &str,
-                              weight: FontWeight,
-                              align: TableAlign,
-                              col_ix: usize| {
+            let build_cell = |text: &str, weight: FontWeight, align: TableAlign, col_ix: usize| {
                 let (plain, runs) = parse_inline_markdown_runs(
                     text,
                     font_family,

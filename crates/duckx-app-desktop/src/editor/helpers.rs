@@ -46,7 +46,8 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
     let Some(object) = session.document().object(id) else {
         return Vec::new();
     };
-    let kind = match session.document().payload(object.payload()) {
+    let payload = session.document().payload_ref(object.payload());
+    let kind = match payload {
         Some(Payload::Path(_)) => "Path",
         Some(Payload::Image(_)) => "Image",
         Some(Payload::Svg(_)) => "SVG",
@@ -72,7 +73,7 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
         Some(Payload::Node(n)) => n.kind().default_title(),
         None => "Object",
     };
-    let display_name = payload_display_name(session.document().payload(object.payload()).as_ref())
+    let display_name = payload_display_name(payload)
         .unwrap_or_else(|| object.name().to_string());
     let mut rows = vec![
         ("Name".into(), display_name.into()),
@@ -80,10 +81,15 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
     ];
     if let Some((width, height)) = session.document().image_pixel_size(id) {
         rows.push(("Size".into(), format!("{width} × {height}").into()));
-    } else if let Some(Payload::Svg(svg)) = session.document().payload(object.payload()) {
+    } else if let Some(Payload::Svg(svg)) = payload {
         rows.push((
             "Size".into(),
-            format!("{} × {}", svg.width.round() as i32, svg.height.round() as i32).into(),
+            format!(
+                "{} × {}",
+                svg.width.round() as i32,
+                svg.height.round() as i32
+            )
+            .into(),
         ));
     }
     rows
@@ -698,23 +704,37 @@ pub(super) fn corner_drag_radius(
     let next_pt = points[next];
     let corner = curr_pt.anchor;
 
-    let incoming_vec = |anchor: Vec2, handle: Option<Vec2>, far_anchor: Vec2, far_handle: Option<Vec2>| -> Vec2 {
-        if let Some(h) = handle
-            && h.x.hypot(h.y) > 0.5
-        {
-            return h;
-        }
-        if let Some(fh) = far_handle {
-            let v = Vec2::new(far_anchor.x + fh.x - anchor.x, far_anchor.y + fh.y - anchor.y);
-            if v.x.hypot(v.y) > 0.5 {
-                return v;
+    let incoming_vec =
+        |anchor: Vec2, handle: Option<Vec2>, far_anchor: Vec2, far_handle: Option<Vec2>| -> Vec2 {
+            if let Some(h) = handle
+                && h.x.hypot(h.y) > 0.5
+            {
+                return h;
             }
-        }
-        Vec2::new(far_anchor.x - anchor.x, far_anchor.y - anchor.y)
-    };
+            if let Some(fh) = far_handle {
+                let v = Vec2::new(
+                    far_anchor.x + fh.x - anchor.x,
+                    far_anchor.y + fh.y - anchor.y,
+                );
+                if v.x.hypot(v.y) > 0.5 {
+                    return v;
+                }
+            }
+            Vec2::new(far_anchor.x - anchor.x, far_anchor.y - anchor.y)
+        };
 
-    let u = incoming_vec(corner, curr_pt.handle_in, prev_pt.anchor, prev_pt.handle_out);
-    let v = incoming_vec(corner, curr_pt.handle_out, next_pt.anchor, next_pt.handle_in);
+    let u = incoming_vec(
+        corner,
+        curr_pt.handle_in,
+        prev_pt.anchor,
+        prev_pt.handle_out,
+    );
+    let v = incoming_vec(
+        corner,
+        curr_pt.handle_out,
+        next_pt.anchor,
+        next_pt.handle_in,
+    );
     let u_len = u.x.hypot(u.y);
     let v_len = v.x.hypot(v.y);
     if u_len <= 0.5 || v_len <= 0.5 {
@@ -779,6 +799,8 @@ pub(super) fn placed_outline_shape(
         dash_length: px(0.0),
         dash_gap: px(0.0),
         image: None,
+        image_edge_pad: 0,
+        opacity: 1.0,
         label: None,
         outline: Some(outline),
         strokes: Vec::new(),
@@ -791,6 +813,7 @@ pub(super) fn placed_outline_shape(
         comic_grid: None,
         copy_files: None,
         shadow: false,
+        clip_masks: Vec::new(),
         loading: None,
     }
 }

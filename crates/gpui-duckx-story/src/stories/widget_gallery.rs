@@ -1736,6 +1736,8 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
                 dash_length: px(0.0),
                 dash_gap: px(0.0),
                 image: None,
+                image_edge_pad: 0,
+                opacity: 1.0,
                 loading: None,
                 label: None,
                 outline: None,
@@ -1749,6 +1751,7 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
                 ascii_artboard: None,
                 comic_grid: None,
                 shadow: false,
+                clip_masks: Vec::new(),
             },
             CanvasShape {
                 id: "copy-files-preview".into(),
@@ -1763,6 +1766,8 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
                 dash_length: px(0.0),
                 dash_gap: px(0.0),
                 image: None,
+                image_edge_pad: 0,
+                opacity: 1.0,
                 loading: None,
                 label: None,
                 outline: None,
@@ -1776,6 +1781,7 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
                 ascii_artboard: None,
                 comic_grid: None,
                 shadow: false,
+                clip_masks: Vec::new(),
             },
         ])
         .theme(theme.clone())

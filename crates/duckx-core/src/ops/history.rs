@@ -3,9 +3,12 @@
 //! A commit stores deltas for the objects it changed. Undo and redo apply
 //! those records in place. Image bytes stay in the asset store's `Arc`.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::data::{Connection, Document, ObjectState, Payload};
+use crate::events::SessionEvent;
 use crate::math::Transform2D;
-use crate::session::Session;
+use crate::session::{ActiveTransaction, Session};
 use crate::{ConnectionId, ObjectId};
 
 /// A finished edit that should become one undo step.
@@ -16,8 +19,14 @@ pub enum CommittedEdit {
     ObjectDuplicate,
     ObjectPaste,
     BentoArrange,
+    /// Multi-object or parent-frame alignment.
+    Align,
+    /// Multi-object horizontal or vertical spacing distribution.
+    Distribute,
     ZOrder,
     TransformTranslate,
+    /// Arrow-key nudge. Consecutive nudges of the same objects amend this step.
+    Nudge,
     TransformScale,
     TransformRotate,
     Connect,
@@ -40,7 +49,7 @@ pub enum CommittedEdit {
     AsciiArtboard,
     /// Comic grid cut tree, panel images, or style metrics.
     ComicGrid,
-    /// Image pixels replaced in place. Layout size stays the same.
+    /// Image pixels replaced in place (optional layout size / transform too).
     Image,
     /// Anchor or handle edit on a path. One drag is one step.
     Path,
@@ -60,6 +69,8 @@ pub enum CommittedEdit {
     FrameSync,
     /// Embedded hyperlink URL change on a Text, Image, SVG, or Path object.
     ObjectUrl,
+    /// Numeric frame size (`[W]` / `[H]`) on one object.
+    ObjectSize,
     /// Convert an SVG object into one or more editable vector path objects.
     SvgToPaths,
     /// Convert one or more Text objects into editable glyph-outline path objects.
@@ -70,6 +81,15 @@ pub enum CommittedEdit {
     Group,
     /// Dissolve a group and reparent its children.
     Ungroup,
+    /// Object or document extension metadata edit.
+    Metadata,
+    /// Atomic multi-operator transaction committed as one undo step.
+    Transaction,
+}
+
+/// Result of rewriting an [`CommittedEdit::ObjectSize`] step.
+pub(crate) struct ObjectSizeAmend {
+    pub previous_payload: Option<Payload>,
 }
 
 /// One object's before/after record inside a commit.
@@ -117,20 +137,35 @@ pub(crate) enum ObjectDelta {
         before: Payload,
         after: Payload,
     },
+    /// Namespaced metadata key on an object.
+    ObjectMeta {
+        id: ObjectId,
+        key: String,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+    },
+    /// Namespaced metadata key on the document.
+    DocumentMeta {
+        key: String,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+    },
 }
 
 impl ObjectDelta {
-    fn id(&self) -> ObjectId {
+    fn id(&self) -> Option<ObjectId> {
         match self {
             ObjectDelta::Add { id, .. }
             | ObjectDelta::Remove { id, .. }
             | ObjectDelta::Name { id, .. }
             | ObjectDelta::Transform { id, .. }
             | ObjectDelta::Parent { id, .. }
-            | ObjectDelta::ZIndex { id, .. } => *id,
+            | ObjectDelta::ZIndex { id, .. }
+            | ObjectDelta::ObjectMeta { id, .. } => Some(*id),
             ObjectDelta::Connect { connection, .. }
-            | ObjectDelta::Disconnect { connection, .. } => connection.to_object,
-            ObjectDelta::Payload { id, .. } => *id,
+            | ObjectDelta::Disconnect { connection, .. } => Some(connection.to_object),
+            ObjectDelta::Payload { id, .. } => Some(*id),
+            ObjectDelta::DocumentMeta { .. } => None,
         }
     }
 
@@ -148,7 +183,9 @@ impl ObjectDelta {
             | ObjectDelta::Parent { .. }
             | ObjectDelta::ZIndex { .. }
             | ObjectDelta::Connect { .. }
-            | ObjectDelta::Disconnect { .. } => {}
+            | ObjectDelta::Disconnect { .. }
+            | ObjectDelta::ObjectMeta { .. }
+            | ObjectDelta::DocumentMeta { .. } => {}
         }
     }
 
@@ -163,7 +200,9 @@ impl ObjectDelta {
             | ObjectDelta::ZIndex { .. }
             | ObjectDelta::Connect { .. }
             | ObjectDelta::Disconnect { .. }
-            | ObjectDelta::Payload { .. } => None,
+            | ObjectDelta::Payload { .. }
+            | ObjectDelta::ObjectMeta { .. }
+            | ObjectDelta::DocumentMeta { .. } => None,
         }
     }
 }
@@ -223,7 +262,7 @@ impl History {
         self.undo
             .last()
             .into_iter()
-            .flat_map(|change| change.deltas.iter().map(ObjectDelta::id))
+            .flat_map(|change| change.deltas.iter().filter_map(ObjectDelta::id))
     }
 
     pub(crate) fn push_undo(&mut self, change: Change) {
@@ -248,110 +287,117 @@ impl History {
 }
 
 impl Session {
-    pub(crate) fn commit(&mut self, kind: CommittedEdit, deltas: Vec<ObjectDelta>) {
-        if kind != CommittedEdit::Text {
-            self.text_burst = None;
+    /// Starts an undo transaction that groups all subsequent edits until
+    /// [`Self::commit_transaction`] or [`Self::abort_transaction`].
+    ///
+    /// Returns `false` if a modal gesture or another transaction is already active.
+    pub fn begin_transaction(&mut self, label: impl Into<Option<String>>) -> bool {
+        if self.modal.is_some() || self.transaction.is_some() {
+            return false;
         }
-        if kind != CommittedEdit::CodeBlock {
-            self.code_burst = None;
-        }
-        if kind != CommittedEdit::Markdown {
-            self.markdown_burst = None;
-        }
-        if kind != CommittedEdit::Bookmark {
-            self.bookmark_burst = None;
-        }
-        if kind != CommittedEdit::TodoList {
-            self.todo_burst = None;
-        }
-        if kind != CommittedEdit::ScheduledTasks {
-            self.scheduled_tasks_burst = None;
-            self.copy_files_burst = None;
-        }
-        if kind != CommittedEdit::CopyFiles {
-            self.copy_files_burst = None;
-        }
-        if kind != CommittedEdit::AsciiArtboard {
-            self.ascii_burst = None;
-        }
-        if kind != CommittedEdit::ComicGrid {
-            self.comic_grid_burst = None;
-        }
-        if kind != CommittedEdit::Path {
-            self.path_burst = None;
-        }
-        if kind != CommittedEdit::Draw {
-            self.draw_burst = None;
-        }
-        if kind != CommittedEdit::Line {
-            self.line_burst = None;
-        }
-        if kind != CommittedEdit::Node {
-            self.node_burst = None;
-        }
-        if kind != CommittedEdit::BentoArrange {
-            self.bento_burst = None;
-        }
-        if kind != CommittedEdit::Style {
-            self.style_burst = None;
+        self.clear_burst();
+        self.transaction = Some(ActiveTransaction {
+            label: label.into(),
+            epoch_before: self.epoch,
+            deltas: Vec::new(),
+        });
+        true
+    }
+
+    /// Commits the active transaction as a single [`CommittedEdit::Transaction`] undo step.
+    ///
+    /// An empty transaction is a no-op and restores the pre-transaction epoch without
+    /// pushing an undo entry.
+    pub fn commit_transaction(&mut self) -> bool {
+        let Some(tx) = self.transaction.take() else {
+            return false;
+        };
+        let _ = &tx.label;
+        if tx.deltas.is_empty() {
+            self.epoch = tx.epoch_before;
+            return true;
         }
         self.discard_redo();
+        let affected_ids: Vec<ObjectId> = tx.deltas.iter().filter_map(ObjectDelta::id).collect();
+        let change = Change {
+            kind: CommittedEdit::Transaction,
+            deltas: tx.deltas,
+            epoch_before: tx.epoch_before,
+            epoch_after: self.epoch,
+        };
+        self.history.push_undo(change);
+        self.push_event(SessionEvent::Committed {
+            kind: CommittedEdit::Transaction,
+            epoch: self.epoch,
+            affected_ids,
+        });
+        true
+    }
+
+    /// Rolls back every change recorded since [`Self::begin_transaction`] and restores
+    /// the pre-transaction document state and epoch.
+    pub fn abort_transaction(&mut self) -> bool {
+        let Some(tx) = self.transaction.take() else {
+            return false;
+        };
+        self.epoch = tx.epoch_before;
+        if !tx.deltas.is_empty() {
+            let change = Change {
+                kind: CommittedEdit::Transaction,
+                deltas: tx.deltas,
+                epoch_before: tx.epoch_before,
+                epoch_after: self.epoch,
+            };
+            apply(self, &change, true);
+            release_change(&mut self.document, &change);
+            self.sync_selection();
+        }
+        true
+    }
+
+    pub(crate) fn commit(&mut self, kind: CommittedEdit, deltas: Vec<ObjectDelta>) {
+        self.clear_burst_unless(kind);
+        if let Some(tx) = self.transaction.as_mut() {
+            for delta in &deltas {
+                delta.for_each_retained_payload(|payload| {
+                    self.document.retain_payload(payload);
+                });
+            }
+            self.next_epoch += 1;
+            self.epoch = self.next_epoch;
+            tx.deltas.extend(deltas);
+            return;
+        }
+        self.discard_redo();
+        let affected_ids: Vec<ObjectId> = deltas.iter().filter_map(ObjectDelta::id).collect();
         let change = self.change(kind, deltas);
         retain_change(&mut self.document, &change);
         self.history.push_undo(change);
+        self.push_event(SessionEvent::Committed {
+            kind,
+            epoch: self.epoch,
+            affected_ids,
+        });
     }
 
     /// Records a change whose image payloads were retained before objects were removed.
     pub(crate) fn commit_held(&mut self, kind: CommittedEdit, deltas: Vec<ObjectDelta>) {
-        if kind != CommittedEdit::Text {
-            self.text_burst = None;
-        }
-        if kind != CommittedEdit::CodeBlock {
-            self.code_burst = None;
-        }
-        if kind != CommittedEdit::Markdown {
-            self.markdown_burst = None;
-        }
-        if kind != CommittedEdit::Bookmark {
-            self.bookmark_burst = None;
-        }
-        if kind != CommittedEdit::TodoList {
-            self.todo_burst = None;
-        }
-        if kind != CommittedEdit::ScheduledTasks {
-            self.scheduled_tasks_burst = None;
-            self.copy_files_burst = None;
-        }
-        if kind != CommittedEdit::CopyFiles {
-            self.copy_files_burst = None;
-        }
-        if kind != CommittedEdit::AsciiArtboard {
-            self.ascii_burst = None;
-        }
-        if kind != CommittedEdit::ComicGrid {
-            self.comic_grid_burst = None;
-        }
-        if kind != CommittedEdit::Path {
-            self.path_burst = None;
-        }
-        if kind != CommittedEdit::Draw {
-            self.draw_burst = None;
-        }
-        if kind != CommittedEdit::Line {
-            self.line_burst = None;
-        }
-        if kind != CommittedEdit::Node {
-            self.node_burst = None;
-        }
-        if kind != CommittedEdit::BentoArrange {
-            self.bento_burst = None;
-        }
-        if kind != CommittedEdit::Style {
-            self.style_burst = None;
+        self.clear_burst_unless(kind);
+        if let Some(tx) = self.transaction.as_mut() {
+            self.next_epoch += 1;
+            self.epoch = self.next_epoch;
+            tx.deltas.extend(deltas);
+            return;
         }
         self.discard_redo();
+        let affected_ids: Vec<ObjectId> = deltas.iter().filter_map(ObjectDelta::id).collect();
         let change = self.change(kind, deltas);
         self.history.push_undo(change);
+        self.push_event(SessionEvent::Committed {
+            kind,
+            epoch: self.epoch,
+            affected_ids,
+        });
     }
 
     fn change(&mut self, kind: CommittedEdit, deltas: Vec<ObjectDelta>) -> Change {
@@ -367,67 +413,53 @@ impl Session {
     }
 
     /// Reverts the newest commit. Returns false when the stack is empty or a
-    /// modal gesture is active.
+    /// modal gesture or transaction is active.
     pub fn undo(&mut self) -> bool {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.transaction.is_some() {
             return false;
         }
-        self.text_burst = None;
-        self.code_burst = None;
-        self.markdown_burst = None;
-        self.bookmark_burst = None;
-        self.todo_burst = None;
-        self.scheduled_tasks_burst = None;
-        self.copy_files_burst = None;
-        self.ascii_burst = None;
-        self.comic_grid_burst = None;
-        self.path_burst = None;
-        self.draw_burst = None;
-        self.line_burst = None;
-        self.node_burst = None;
-        self.bento_burst = None;
-        self.style_burst = None;
+        self.clear_burst();
         let Some(change) = self.history.pop_undo() else {
             return false;
         };
+        let kind = change.kind;
+        let affected_ids: Vec<ObjectId> = change.deltas.iter().filter_map(ObjectDelta::id).collect();
         self.epoch = change.epoch_before;
         apply(self, &change, true);
         self.history.push_redo(change);
         self.sync_selection();
+        self.push_event(SessionEvent::Undone {
+            kind,
+            epoch: self.epoch,
+            affected_ids,
+        });
         true
     }
 
     /// Replays the newest undone commit.
     pub fn redo(&mut self) -> bool {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.transaction.is_some() {
             return false;
         }
-        self.text_burst = None;
-        self.code_burst = None;
-        self.markdown_burst = None;
-        self.bookmark_burst = None;
-        self.todo_burst = None;
-        self.scheduled_tasks_burst = None;
-        self.copy_files_burst = None;
-        self.ascii_burst = None;
-        self.comic_grid_burst = None;
-        self.path_burst = None;
-        self.draw_burst = None;
-        self.line_burst = None;
-        self.node_burst = None;
-        self.bento_burst = None;
-        self.style_burst = None;
+        self.clear_burst();
         let Some(change) = self.history.pop_redo() else {
             return false;
         };
+        let kind = change.kind;
+        let affected_ids: Vec<ObjectId> = change.deltas.iter().filter_map(ObjectDelta::id).collect();
         self.epoch = change.epoch_after;
         apply(self, &change, false);
         self.history.push_undo(change);
         self.sync_selection();
+        self.push_event(SessionEvent::Redone {
+            kind,
+            epoch: self.epoch,
+            affected_ids,
+        });
         true
     }
 
-    fn discard_redo(&mut self) {
+    pub(crate) fn discard_redo(&mut self) {
         let redo = self.history.take_redo();
         for change in redo {
             release_change(&mut self.document, &change);
@@ -521,70 +553,33 @@ fn apply_fields(session: &mut Session, deltas: &[ObjectDelta], undo: bool) {
                 let payload = if undo { before.clone() } else { after.clone() };
                 session.document.replace_payload(*id, payload);
             }
+            ObjectDelta::ObjectMeta {
+                id,
+                key,
+                before,
+                after,
+            } => {
+                let value = if undo { before.clone() } else { after.clone() };
+                session.document.set_object_meta(*id, key.clone(), value);
+            }
+            ObjectDelta::DocumentMeta { key, before, after } => {
+                let value = if undo { before.clone() } else { after.clone() };
+                session.document.set_meta(key.clone(), value);
+            }
             ObjectDelta::Add { .. } | ObjectDelta::Remove { .. } => {}
         }
     }
 }
 
 impl History {
-    /// Rewrites the newest text commit when it already belongs to `id`.
-    pub(crate) fn amend_text(&mut self, id: ObjectId, after: Payload) -> bool {
-        let Some(change) = self.undo.last_mut() else {
-            return false;
-        };
-        if change.kind != CommittedEdit::Text {
-            return false;
-        }
-        let [
-            ObjectDelta::Payload {
-                id: delta_id,
-                after: slot,
-                ..
-            },
-        ] = change.deltas.as_mut_slice()
-        else {
-            return false;
-        };
-        if *delta_id != id {
-            return false;
-        }
-        *slot = after;
-        true
-    }
-
-    /// Rewrites the newest code block step for `id`.
-    pub(crate) fn amend_code_block(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::CodeBlock, id, after, None)
-    }
-
-    /// Rewrites the newest markdown step for `id`.
-    pub(crate) fn amend_markdown(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::Markdown, id, after, None)
-    }
-
-    /// Rewrites the newest bookmark step for `id`.
-    pub(crate) fn amend_bookmark(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::Bookmark, id, after, None)
-    }
-
-    /// Rewrites the newest todo list step for `id`.
-    pub(crate) fn amend_todo_list(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::TodoList, id, after, None)
-    }
-
-    /// Rewrites the newest scheduled tasks step for `id`.
-    pub(crate) fn amend_scheduled_tasks(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::ScheduledTasks, id, after, None)
-    }
-
-    /// Rewrites the newest copy files step for `id`.
-    pub(crate) fn amend_copy_files(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::CopyFiles, id, after, None)
-    }
-
-    /// Rewrites the newest ascii artboard step for `id`.
-    pub(crate) fn amend_ascii_artboard(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::AsciiArtboard, id, after, None)
+    /// Rewrites a single-object payload step whose newest commit is `kind` and targets `id`.
+    pub(crate) fn amend_single_payload(
+        &mut self,
+        kind: CommittedEdit,
+        id: ObjectId,
+        after: Payload,
+    ) -> bool {
+        self.amend_payload_step(kind, id, after, None)
     }
 
     /// Rewrites the newest comic grid step for `id`, returning the previous `after` payload.
@@ -655,9 +650,52 @@ impl History {
         )
     }
 
-    /// Rewrites the newest node step for `id`.
-    pub(crate) fn amend_node(&mut self, id: ObjectId, after: Payload) -> bool {
-        self.amend_payload_step(CommittedEdit::Node, id, after, None)
+    /// Rewrites the newest [`CommittedEdit::ObjectSize`] step for `id`.
+    ///
+    /// `payload_after` must be present exactly when that step stored a payload delta.
+    /// Returns the previous payload `after` when one was replaced.
+    pub(crate) fn amend_object_size(
+        &mut self,
+        id: ObjectId,
+        payload_after: Option<Payload>,
+        transform_after: Transform2D,
+    ) -> Option<ObjectSizeAmend> {
+        let change = self.undo.last_mut()?;
+        if change.kind != CommittedEdit::ObjectSize {
+            return None;
+        }
+        let has_payload = change.deltas.iter().any(
+            |delta| matches!(delta, ObjectDelta::Payload { id: delta_id, .. } if *delta_id == id),
+        );
+        let has_transform = change.deltas.iter().any(
+            |delta| matches!(delta, ObjectDelta::Transform { id: delta_id, .. } if *delta_id == id),
+        );
+        if !has_transform || payload_after.is_some() != has_payload {
+            return None;
+        }
+        let mut previous_payload = None;
+        for delta in &mut change.deltas {
+            match delta {
+                ObjectDelta::Payload {
+                    id: delta_id,
+                    after,
+                    ..
+                } if *delta_id == id => {
+                    if let Some(next) = payload_after.clone() {
+                        previous_payload = Some(std::mem::replace(after, next));
+                    }
+                }
+                ObjectDelta::Transform {
+                    id: delta_id,
+                    after,
+                    ..
+                } if *delta_id == id => {
+                    *after = transform_after;
+                }
+                _ => {}
+            }
+        }
+        Some(ObjectSizeAmend { previous_payload })
     }
 
     /// Rewrites the newest [`CommittedEdit::BentoArrange`] step, updating or appending transform deltas.
@@ -681,6 +719,51 @@ impl History {
                 change
                     .deltas
                     .push(ObjectDelta::Transform { id, before, after });
+            }
+        }
+        change.epoch_after = epoch_after;
+        true
+    }
+
+    /// Rewrites the newest [`CommittedEdit::Nudge`] step when its transform ids
+    /// are exactly `applied` and it stores no other delta kind.
+    ///
+    /// `before` stays at the start of the burst. Only `after` moves forward.
+    pub(crate) fn amend_nudge(
+        &mut self,
+        applied: &[(ObjectId, Transform2D, Transform2D)],
+        epoch_after: u64,
+    ) -> bool {
+        let Some(change) = self.undo.last_mut() else {
+            return false;
+        };
+        if change.kind != CommittedEdit::Nudge {
+            return false;
+        }
+        let mut next_after = HashMap::with_capacity(applied.len());
+        for &(id, _, after) in applied {
+            next_after.insert(id, after);
+        }
+        if next_after.is_empty() {
+            return false;
+        }
+        let mut tip_ids = HashSet::with_capacity(change.deltas.len());
+        for delta in &change.deltas {
+            match delta {
+                ObjectDelta::Transform { id, .. } => {
+                    tip_ids.insert(*id);
+                }
+                _ => return false,
+            }
+        }
+        if tip_ids != next_after.keys().copied().collect() {
+            return false;
+        }
+        for delta in &mut change.deltas {
+            if let ObjectDelta::Transform { id, after, .. } = delta
+                && let Some(next) = next_after.get(id)
+            {
+                *after = *next;
             }
         }
         change.epoch_after = epoch_after;

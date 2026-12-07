@@ -119,7 +119,10 @@ pub fn rasterize_svg_bgra(
 
     let mut pixmap = Pixmap::new(out_w, out_h)?;
     resvg::render(tree, transform, &mut pixmap.as_mut());
-    let bgra = premul_rgba_to_straight_bgra(pixmap.data(), tint);
+    let mut bgra = premul_rgba_to_straight_bgra(pixmap.data(), tint);
+    if tint.is_none() {
+        crate::alpha::bleed_bgra_transparent_rgb(out_w, out_h, &mut bgra);
+    }
     Some((out_w, out_h, bgra))
 }
 
@@ -150,7 +153,10 @@ pub fn rasterize_svg_thumbnail_bgra(
     let mut pixmap = Pixmap::new(edge, edge)?;
     let transform = Transform::from_scale(scale, scale).post_translate(offset_x, offset_y);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let bgra = premul_rgba_to_straight_bgra(pixmap.data(), tint);
+    let mut bgra = premul_rgba_to_straight_bgra(pixmap.data(), tint);
+    if tint.is_none() {
+        crate::alpha::bleed_bgra_transparent_rgb(edge, edge, &mut bgra);
+    }
     Some((edge, edge, bgra))
 }
 
@@ -162,7 +168,7 @@ fn premul_rgba_to_straight_bgra(premul: &[u8], tint: Option<[u8; 4]>) -> Vec<u8>
             for px in premul.chunks_exact(4) {
                 let a = px[3];
                 if a == 0 || ta == 0 {
-                    bgra.extend_from_slice(&[0, 0, 0, 0]);
+                    bgra.extend_from_slice(&[tb, tg, tr, 0]);
                 } else {
                     let out_a = ((a as u16 * ta16 + 127) / 255) as u8;
                     bgra.extend_from_slice(&[tb, tg, tr, out_a]);
@@ -690,5 +696,23 @@ mod tests {
         assert_eq!(imported.items.len(), 1);
         assert!(imported.skipped.iter().any(|s| s.contains("clipPath")));
         assert!(imported.skipped.iter().any(|s| s.contains("linearGradient")));
+    }
+
+    #[test]
+    fn tinted_svg_transparent_pixels_carry_tint_rgb_and_untinted_bleeds_border() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect x="2" y="2" width="4" height="4" fill="#ffdc00"/></svg>"##;
+        let tree = parse_svg_tree(svg).unwrap();
+
+        let (w, h, tinted) =
+            rasterize_svg_bgra(&tree, 16.0, 16.0, 0.0, Some([10, 80, 200, 255]), 256).unwrap();
+        assert_eq!((w, h), (16, 16));
+        // Transparent margin carries tint BGR with alpha=0.
+        assert_eq!(&tinted[0..4], &[200, 80, 10, 0]);
+
+        let (_, _, untinted) = rasterize_svg_bgra(&tree, 16.0, 16.0, 0.0, None, 256).unwrap();
+        // Pixel adjacent to the yellow rect (x=3, y=4) is transparent (A=0) with bled yellow BGR.
+        let adj_idx = (4 * 16 + 3) * 4;
+        assert_eq!(untinted[adj_idx + 3], 0);
+        assert!(untinted[adj_idx + 2] >= 250 && untinted[adj_idx + 1] >= 215);
     }
 }

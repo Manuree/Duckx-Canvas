@@ -1,6 +1,7 @@
 //! Operators: the only history-tracked way to edit a session (ROADMAP 2.4).
 
 mod add;
+mod align;
 mod ascii_artboard;
 mod bento;
 mod bookmark;
@@ -16,13 +17,16 @@ mod group;
 mod history;
 mod image;
 mod line;
+mod meta;
 mod node;
+mod nudge;
 mod paste;
 mod path;
 mod rename;
 mod reorder;
 mod result;
 mod scheduled_tasks;
+mod size;
 mod style;
 mod text;
 mod todo;
@@ -31,6 +35,10 @@ mod url;
 mod view_state;
 
 pub use add::{AddObject, AddObjectsBatch, NewObject};
+pub use align::{
+    AlignKind, AlignObjects, AlignTarget, DistributeKind, DistributeObjects, can_align_selection,
+    can_distribute_selection, common_parent_frame,
+};
 pub use ascii_artboard::SetAsciiArtboard;
 pub use bento::ApplyTransforms;
 pub use bookmark::SetBookmark;
@@ -48,11 +56,14 @@ pub use frame::{
     FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, ImportFrames,
     MergeFrameFrom, SetFrameSource, SetParents, append_frame_snapshot, merge_frame_into_document,
 };
-pub use group::{GroupObjects, UngroupObjects};
+pub use group::{GroupObjects, MakeClippingMask, ReleaseClippingMask, UngroupObjects};
+pub(crate) use history::ObjectDelta;
 pub use history::{CommittedEdit, History};
-pub use image::ReplaceImageBytes;
+pub use image::{ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage};
 pub use line::SetLine;
+pub use meta::{SetDocumentMeta, SetObjectMeta};
 pub use node::{RemoveCustomChannel, SetNode};
+pub use nudge::{Cardinal, NudgeDistance, NudgeSelection};
 pub use paste::PasteObjects;
 pub use path::{
     ConvertSvgToPaths, ConvertTextToPaths, MakeCompoundPath, OutlineStroke, PathfinderApply,
@@ -63,6 +74,7 @@ pub use rename::RenameObject;
 pub use reorder::{ReorderSelection, StackMove};
 pub use result::{OpReject, OpResult};
 pub use scheduled_tasks::SetScheduledTasks;
+pub use size::SetObjectSize;
 pub use style::ApplyPayloads;
 pub use text::SetText;
 pub use todo::SetTodoList;
@@ -88,7 +100,7 @@ pub trait OneShot {
 impl Session {
     /// Runs `op` when no modal gesture is active and `poll` passes.
     ///
-    /// A successful execute appends exactly one history entry.
+    /// A successful execute records one history entry. A later nudge of the same objects rewrites that entry.
     pub fn exec<O: OneShot>(&mut self, op: O) -> OpResult<O::Output> {
         if self.modal.is_some() {
             return OpResult::Rejected(OpReject::ModalBusy);

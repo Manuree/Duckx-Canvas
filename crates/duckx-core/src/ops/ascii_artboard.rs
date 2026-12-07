@@ -34,8 +34,10 @@ impl OneShot for SetAsciiArtboard {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.ascii_burst == Some(self.id)
-            && session.history.amend_ascii_artboard(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::AsciiArtboard, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::AsciiArtboard, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -51,7 +53,7 @@ impl OneShot for SetAsciiArtboard {
                 after,
             }],
         );
-        session.ascii_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::AsciiArtboard, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

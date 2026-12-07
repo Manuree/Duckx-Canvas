@@ -10,7 +10,7 @@ description = "Desktop Canvas and Floating Island chrome components for gpui-duc
 gpui.workspace = true
 gpui-duckx-theme.workspace = true
 gpui-duckx-primitives.workspace = true
-lyon_tessellation = "1"
+lyon_tessellation.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

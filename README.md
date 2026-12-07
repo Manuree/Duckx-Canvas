@@ -5,7 +5,7 @@
 **Duckx Canvas** is a high-performance, GPU-accelerated infinite canvas and graphic editor. Built with **Rust** and powered by **GPUI** (the modern GPU-accelerated UI framework from the creators of Zed Editor), Duckx Canvas is designed to be lightweight, responsive, and aesthetically stunning.
 
 The application follows the **Floating Island UI** design concept, providing a premium, clutter-free user experience with mathematically symmetrical nesting layout structures.
-### Source incoming
+
 ---
 
 ## ✨ Key Features
@@ -22,7 +22,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Code Blocks (`CodeBlockObject`):** Insert code snippets with built-in syntax highlighting, customized monospace font support, and line-by-line scrolling.
 *   **Live Markdown (`MarkdownObject`):** Write and render formatted Markdown documents side-by-side directly on the infinite canvas.
 *   **Bookmark Cards (`BookmarkObject`):** Create visual links and bookmark boxes that resize dynamically to fit their labels, with a jump list for quick navigation.
-*   **Grouping Frames (`FrameObject`):** Create visual boundaries to organize, group, and align objects. Supports nesting, importing external frames, and sync workflows (**Append** / **Update from** / **Update to**).
+*   **Grouping Frames & Persistent Groups (`FrameObject` / `Group`):** Create visual Frame boundaries to organize and sync objects (**Append** / **Update from** / **Update to**), group multi-object selections (`Ctrl/Cmd+G` / `Ctrl/Cmd+Shift+G`) with double-click isolation editing, and apply vector **Clipping Masks** (`Make` / `Release Clipping Mask`).
 *   **Object Links:** Connect two objects with a link tool, and embed hyperlinks on objects for external references.
 *   **Shapes & Vector Art:**
     *   *Rectangle:* Corner rounding (radius) and dashed border adjustments.
@@ -48,8 +48,8 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Copy Image / Save To…:** Copy pixel data to the clipboard or export to a chosen path from the context menu.
 
 ### 🛠️ 5. Advanced Editing & Selection Tools
-*   **Vector Path Editor:** Toggle edit mode to modify Bezier paths directly. Add/delete anchors, manipulate control handles, and round specific corners using the round-corner tool.
-*   **Interactive Transform:** Select multiple items, scale, and rotate objects with real-time feedback. Maintain original aspect ratios by holding `Shift`.
+*   **Vector Path Editor & Pathfinder:** Toggle edit mode to modify Bezier paths directly (`Add/delete` anchors, control handles, curve-aware Round Corner), convert **Text to Vector Outline**, and run **Pathfinder / Boolean** operations (`Unite`, `Subtract`, `Intersect`, `Exclude`, `Divide`, `Trim`, `Merge`, `Crop`, `Outline Stroke`).
+*   **Interactive Transform & Smart Guides:** Select, scale, and rotate objects with tight-bounds **Snapping & Smart Guides** (edge, center, anchor, and grid snapping; hold `Alt` to expand drafts from center or bypass snap, hold `Shift` to constrain aspect ratio).
 *   **Z-Order Controls:** Bring to Front / Forward / Send Backward / Back from the context menu.
 *   **Find:** Search text objects on the canvas with `Ctrl/Cmd+F`.
 *   **Style Clipboard:** Copy and paste styles between objects (`Ctrl/Cmd+Alt+C` / `V`), with Style Presets, recent styles per tool, and “Select Same Style” selection.
@@ -57,15 +57,15 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Undo / Redo:** Full history stack (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` / `Y`).
 
 ### 🤖 6. AI Translate
-*   **Local AI Providers:** Connect to **Ollama** or **LM Studio** (OpenAI-compatible) — no API key required.
-*   **Cloud AI Providers (optional, planned):** Gemini, Claude, Grok, GPT, and open-weight model hosts — bring your own API key. Local-first remains the default.
-*   **Translate Text & Markdown:** Context-menu Translate flow with language pair, model picker, think mode, and max-token controls.
-*   Configure base URLs under **Settings → AI Providers**.
+*   **Local-First AI Providers:** Connect to **Bionic LMStudio** (default) or **Ollama** locally — no API key required.
+*   **Cloud & Custom Providers:** Built-in **OpenAI-compatible**, **OpenRouter**, and custom named provider profiles (with API key or environment variable support, live connection testing, and model fetching).
+*   **Translate Text & Markdown:** Context-menu Translate flow with language pair, per-provider model override, think mode, streaming, and max-token controls.
+*   Configure endpoints, keys, and timeouts under **Settings → AI Providers**.
 
 ### 🎨 7. Theme Engine & Modern Design Language
 *   **Floating Island UI:** Floating menus, toolbars, property editors, and dialogs with smooth drop shadows.
 *   **Assets Panel:** Browse and place from **Assets**, **SVG**, and **Emoji** tabs without leaving the canvas.
-*   **Theme Catalog & Customization:** Instantly switch between presets like `Duckx Light`, `Duckx Dark`, and `Catppuccin Mocha`. Fine-tune specific color or layout parameters using live sliders directly within Settings.
+*   **Theme Catalog & Customization:** Instantly switch between presets like `Duckx Light`, `Duckx Dark`, `Duckx Dark Deep`, and `Catppuccin Mocha`. Fine-tune specific color, opacity, blur, shadow, or Global Frame System parameters directly within Settings.
 *   **Nested Curves Rule:** Ensures mathematical visual balance across components following the formula:
     $$R_{\text{outer}} = R_{\text{inner}} + \text{padding}$$
 
@@ -76,8 +76,8 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ### 🧩 9. Node-Based Compositing Editor
 *   **Visual Node Graph:** Place and wire up processing nodes directly on the infinite canvas. Drag connections between input/output sockets, with wired values always overriding a node's own body fields, and multi-input sockets (rendered as squares) that accept more than one incoming connection.
-*   **Image Processing Nodes:** `Image Input`/`Image Output` (with live preview and optional auto-save), `Channels` (split/combine RGBA), `Resize Image`, `RGB` (constant colour source with a live swatch), `HSL`, `Levels`, `Threshold`, `Filters` (Emboss, Box/Gaussian Blur, Sharpen, Sobel, Laplace, Prewitt, Noise Reduction, Edge One/Detection), `Invert`, `Blending Effect` (12 photon-rs blend modes), and `Mix` (uniform factor blend or per-pixel image-mask blend, à la Blender's Mix node).
-*   **Math & Utility Nodes:** `Math` (add/subtract/multiply/divide), `Vector XY`, `Sum` (totals any number of connected values), `Logic Node`, and `Node Group`.
+*   **Image Processing Nodes:** `Image Input`, `Image Output` (with live preview and optional auto-save), `Blank`, `RgbColor`, `Channels` (split/combine RGBA), `Resize Image`, `HSL`, `Levels`, `Threshold`, `ChromaKey`, `Filters` (Emboss, Box/Gaussian Blur, Sharpen, Sobel, Laplace, Prewitt, Noise Reduction, Edge One/Detection), `Invert`, `Transform`, `Blending Effect` (Normal, Multiply, Screen, Overlay, Darken, Lighten), and `Mix` (uniform factor blend or per-pixel image-mask blend).
+*   **Math & Utility Nodes:** `Value`, `Output`, `Math` (add/subtract/multiply/divide), `Vector XY`, `Sum` (totals any number of connected values), `Logic Node`, and `Node Group`.
 *   **Incremental Graph Evaluation:** A topologically scheduled, cache-invalidated engine recomputes only the affected subgraph on each change, with background-threaded preview baking for `Image Output` sinks.
 *   Node graphs are saved and restored as part of the native `.duckx` format.
 *   **Planned — Object Sockets:** Every object (Text, Image, Shapes, …) will expose typed inputs/outputs. Sockets stay hidden for a minimal canvas: run *Connect Output*, drag onto a target, and pick a compatible input from a popup.
@@ -86,32 +86,38 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 | Shortcut | Action |
 |----------|--------|
-| `V` `I` `T` `R` `E` `H` `P` `N` `L` `C` `M` `B` | Select, Image, Text, Rect, Ellipse, Polygon, Path, Draw, Line, Code, Markdown, Bookmark |
-| `A` | Select Points (path edit) |
+| `V` `I` `T` `R` `E` `H` `P` `N` `L` `C` `M` `B` `O` | Select, Image, Text, Rect, Ellipse, Polygon, Path, Draw, Line, Code, Markdown, Bookmark, Node |
+| `A` | Select Points (path edit mode) |
+| `Tab` | Toggle Object / Edit mode |
 | `Shift+A` | Search canvas objects and nodes to place |
 | `Ctrl/Cmd+Z` / `Shift+Z` / `Y` | Undo / Redo |
-| `Ctrl/Cmd+S` / `O` | Save / Open |
-| `Ctrl/Cmd+C` / `V` | Copy / Paste objects |
+| `Ctrl/Cmd+N` / `O` / `S` | New / Open / Save |
+| `Ctrl/Cmd+C` / `X` / `V` | Copy / Cut / Paste objects |
+| `Ctrl/Cmd+Shift+V` | Paste objects at original position |
+| `Ctrl/Cmd+D` | Duplicate selection |
+| `Ctrl/Cmd+G` / `Ctrl/Cmd+Shift+G` | Group / Ungroup |
 | `Ctrl/Cmd+Alt+C` / `V` | Copy / Paste style |
 | `Ctrl/Cmd+F` | Find |
+| `Ctrl/Cmd+0` | Reset zoom to 100% |
 | `F` | Focus viewport on selection |
 | `Space` | Quick Look (images) |
 | `Delete` / `Backspace` / `X` | Delete |
-| `Shift` (gestures) | Constrain aspect / snap |
+| `Shift` / `Alt` (gestures) | Constrain aspect/axis (`Shift`); expand from center or bypass snap (`Alt`) |
 | `Esc` | Cancel drafts / close modals |
 
 ---
 
 ## 🛠️ Technology Stack
 
-*   **Rust** (Edition 2021)
+*   **Rust** (Edition 2024, MSRV 1.100)
 *   **GPUI** — UI and Graphics windowing system from Zed Industries.
-*   **Lyon** — 2D vector path rendering and tessellation.
-*   **Photon-rs & Image** — Image loading and processing utilities.
-*   **ocrs / rten** — On-device OCR for Extract Text.
-*   **ollama-rs & reqwest** — Local AI provider clients for Translate.
-*   **RFD (Rust File Dialogs)** — System native file pickers.
-*   **Windows Sys** — Low-level OS window behavior integrations (Topmost, Click-through, Focus).
+*   **Lyon & Kurbo** — 2D vector path geometry and GPU tessellation.
+*   **linesweeper & i_overlay** — Curve-preserving and polygon-snapping Boolean / Pathfinder operations (`duckx-pathops`).
+*   **resvg, cosmic-text & swash** — SVG rendering, text layout, and vector text outlines.
+*   **image, exr & tiff** — Multi-format image decoding, encoding, and pixel processing (`png`, `jpg`, `webp`, `gif`, `bmp`, `ico`, `tiff`, `exr`).
+*   **ocrs & rten** — On-device OCR for Extract Text.
+*   **reqwest** — HTTP client for AI providers and GitHub release updates.
+*   **windows-sys** — Low-level Windows OS window behavior integrations (Topmost PIP, Screen Eyedropper, Focus).
 
 
 ---
@@ -133,9 +139,7 @@ curl.exe -sSfL https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/insta
 ---
 ### 🔨 Build from Source
 
-> Source code is coming soon. These steps apply once it is published.
-
-**Prerequisites:** [Rust](https://rustup.rs) (stable), [Git for Windows](https://git-scm.com), PowerShell 5.1+.
+**Prerequisites:** [Rust](https://rustup.rs) (1.100+), [Git for Windows](https://git-scm.com), PowerShell 5.1+.
 
 ```powershell
 git clone https://github.com/Manuree/Duckx-Canvas.git
@@ -147,9 +151,10 @@ git config core.hooksPath .githooks
 # 2. Fetch Tabler Icons (pinned version, not stored in the repo)
 powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1
 
-# 3. Run the gpui-duckx Storybook (Phase 1) or the desktop app
+# 3. Run the gpui-duckx Storybook, desktop app, or headless CLI
 cargo run -p gpui-duckx-story
 cargo run -p duckx-app-desktop --release
+cargo run -p duckx-cli -- --help
 
 # Optional: zip a Windows release (duckx-canvas.exe + assets/ + .sha256)
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
@@ -162,7 +167,7 @@ Third-party licenses: see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 ---
 ### 🗑️ Uninstallation
 
-If you wish to remove Duckx Canvas, close the app first. The script removes `%USERPROFILE%\.duckx-canvas\bin`, the Start Menu shortcut, and the User PATH entry. Settings in `%APPDATA%\DuckxCanvas` stay on disk.
+If you wish to remove Duckx Canvas, close the app first. The script removes `%USERPROFILE%\.duckx-canvas\bin`, the Start Menu shortcut, and the User PATH entry. Settings in `%APPDATA%\Duckx\DuckxCanvas` stay on disk.
 
 #### Windows (PowerShell):
 ```powershell

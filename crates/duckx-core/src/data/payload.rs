@@ -47,6 +47,7 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 impl TextAlign {
@@ -55,6 +56,7 @@ impl TextAlign {
             "left" => Some(Self::Left),
             "center" => Some(Self::Center),
             "right" => Some(Self::Right),
+            "justify" => Some(Self::Justify),
             _ => None,
         }
     }
@@ -64,6 +66,7 @@ impl TextAlign {
             Self::Left => "left",
             Self::Center => "center",
             Self::Right => "right",
+            Self::Justify => "justify",
         }
     }
 }
@@ -186,7 +189,10 @@ impl VectorPath {
 
     fn bare(points: Vec<PathPoint>, closed: bool) -> Self {
         let subpath = duckx_geom::SubPath::new(
-            points.into_iter().map(duckx_geom::PathAnchor::from).collect(),
+            points
+                .into_iter()
+                .map(duckx_geom::PathAnchor::from)
+                .collect(),
             closed,
         );
         Self::from_geometry(duckx_geom::PathData::single(
@@ -324,9 +330,7 @@ impl VectorPath {
     }
 
     pub fn contour_closed(&self, contour: usize) -> bool {
-        self.geometry
-            .subpath(contour)
-            .is_some_and(|sp| sp.closed)
+        self.geometry.subpath(contour).is_some_and(|sp| sp.closed)
     }
 
     pub fn set_contour_points(
@@ -338,7 +342,10 @@ impl VectorPath {
         let Some(sp) = self.geometry.subpath_mut(contour) else {
             return false;
         };
-        sp.points = points.into_iter().map(duckx_geom::PathAnchor::from).collect();
+        sp.points = points
+            .into_iter()
+            .map(duckx_geom::PathAnchor::from)
+            .collect();
         sp.closed = closed;
         true
     }
@@ -380,7 +387,12 @@ impl VectorPath {
     }
 
     /// Replace each chosen corner of `contour` with the two ends of a circular fillet.
-    pub fn round_corners_in(&mut self, contour: usize, indexes: &[usize], radius: f32) -> Option<Vec<usize>> {
+    pub fn round_corners_in(
+        &mut self,
+        contour: usize,
+        indexes: &[usize],
+        radius: f32,
+    ) -> Option<Vec<usize>> {
         self.geometry
             .subpath_mut(contour)?
             .round_corners(indexes, f64::from(radius))
@@ -560,6 +572,22 @@ pub struct Image {
     pub pip_state: Option<PipState>,
     /// Optional embedded hyperlink attached to this image.
     pub url: Option<Arc<str>>,
+    /// Display opacity in `0..=1` (canvas paint and rasterize). Defaults to `1.0`.
+    pub opacity: f32,
+}
+
+impl Image {
+    pub const MIN_OPACITY: f32 = 0.0;
+    pub const MAX_OPACITY: f32 = 1.0;
+
+    /// Clamps a raw opacity value into the valid finite range.
+    pub fn clamp_opacity(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(Self::MIN_OPACITY, Self::MAX_OPACITY)
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Embedded SVG vector graphic. Raw UTF-8 SVG bytes live in [`crate::AssetStore`] under `asset`.
@@ -925,6 +953,8 @@ pub struct Text {
     pub font_family: Option<Arc<str>>,
     pub font_size: f32,
     pub line_height: f32,
+    pub letter_spacing: f32,
+    pub kerning: bool,
     pub color: Rgba,
     pub fill: Rgba,
     pub stroke: Rgba,
@@ -960,6 +990,8 @@ impl Text {
             font_family: None,
             font_size: Self::DEFAULT_FONT_SIZE,
             line_height: Self::DEFAULT_LINE_HEIGHT,
+            letter_spacing: 0.0,
+            kerning: true,
             color: Rgba::BLACK,
             fill: Rgba::TRANSPARENT,
             stroke: Rgba::TRANSPARENT,
@@ -1453,6 +1485,17 @@ const MAX_STROKE_WIDTH: f32 = 255.0;
 const MIN_DASH_EXTENT: f32 = 1.0;
 const MAX_DASH_EXTENT: f32 = 256.0;
 
+/// Which axes a numeric dimension field may edit.
+///
+/// `width` and `height` are the world frame (`local size × |scale|`), the same
+/// extents interactive resize writes. Kinds without a frame size return `None`
+/// from [`Payload::dimension_axes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DimensionAxes {
+    pub width: bool,
+    pub height: bool,
+}
+
 /// How a canvas object responds to interactive resize handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeMode {
@@ -1624,6 +1667,46 @@ impl Payload {
         !matches!(self, Payload::Bookmark(_))
     }
 
+    /// Axes a `[W] lock [H]` field can change.
+    ///
+    /// Ready for both axes: path, image, SVG, draw, text, code, markdown, todo,
+    /// scheduled tasks, copy files, ascii, comic, and frame.
+    /// Nodes expose width; only Image Output also exposes height (other kinds
+    /// keep a content-measured height).
+    /// Not a typed frame size: bookmarks (content-sized), lines (endpoint span),
+    /// and groups (handle resize scales the members; there is no W/H field).
+    pub fn dimension_axes(&self) -> Option<DimensionAxes> {
+        match self {
+            Payload::Bookmark(_) | Payload::Line(_) | Payload::Group(_) => None,
+            Payload::Node(node) => Some(DimensionAxes {
+                width: true,
+                height: node.kind() == super::NodeKind::ImageOutput,
+            }),
+            Payload::Path(_)
+            | Payload::Image(_)
+            | Payload::Svg(_)
+            | Payload::Draw(_)
+            | Payload::Text(_)
+            | Payload::CodeBlock(_)
+            | Payload::Markdown(_)
+            | Payload::TodoList(_)
+            | Payload::ScheduledTasks(_)
+            | Payload::CopyFiles(_)
+            | Payload::AsciiArtboard(_)
+            | Payload::ComicGrid(_)
+            | Payload::Frame(_) => Some(DimensionAxes {
+                width: true,
+                height: true,
+            }),
+        }
+    }
+
+    /// World-unit frame extent: local [`Self::size`] times `|scale|`.
+    pub fn frame_extent(&self, scale: Vec2) -> Vec2 {
+        let size = self.size();
+        Vec2::new(size.x * scale.x.abs(), size.y * scale.y.abs())
+    }
+
     /// Whether this object kind currently supports interactive rotation.
     ///
     /// `Text`, `CodeBlock`, `Markdown`, `Bookmark`, `TodoList`, `ScheduledTasks`,
@@ -1644,7 +1727,9 @@ impl Payload {
             | Payload::CopyFiles(_)
             | Payload::AsciiArtboard(_)
             | Payload::ComicGrid(_)
-            |             Payload::Frame(_) | Payload::Group(_) | Payload::Node(_) => false,
+            | Payload::Frame(_)
+            | Payload::Group(_)
+            | Payload::Node(_) => false,
         }
     }
 
@@ -1713,6 +1798,7 @@ impl Payload {
                 text.font_size = (text.font_size * factor).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                 text.line_height =
                     (text.font_size * line_ratio).clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+                text.letter_spacing = (text.letter_spacing * factor).clamp(-64.0, 256.0);
                 text.padding = (text.padding * factor).clamp(0.0, MAX_TEXT_PADDING);
                 text.corner_radius = (text.corner_radius * factor).clamp(0.0, MAX_CORNER_RADIUS);
                 scale_border_style(
@@ -1978,7 +2064,10 @@ mod tests {
         near(size.x, 30.0);
         near(size.y, 18.0);
         assert_eq!(VectorPath::polygon(1, 10.0, 10.0).primary_points().len(), 3);
-        assert_eq!(VectorPath::polygon(200, 10.0, 10.0).primary_points().len(), 64);
+        assert_eq!(
+            VectorPath::polygon(200, 10.0, 10.0).primary_points().len(),
+            64
+        );
     }
 
     #[test]
@@ -2185,5 +2274,44 @@ mod tests {
         // Unaligned byte boundaries are clamped safely without panicking.
         text.set_range_italic(1..thai_end - 1, true);
         assert!(text.range_is_italic(0..thai_end));
+    }
+
+    #[test]
+    fn text_justify_letter_spacing_and_kerning_behavior() {
+        assert_eq!(TextAlign::parse("justify"), Some(TextAlign::Justify));
+        assert_eq!(TextAlign::Justify.as_str(), "justify");
+
+        let mut text = Text::new("Hello");
+        assert_eq!(text.letter_spacing, 0.0);
+        assert!(text.kerning);
+
+        let mut payload = Payload::Text(text.clone());
+        payload.scale_parameters(2.0);
+        let Payload::Text(scaled) = payload else {
+            panic!("expected text payload");
+        };
+        assert_eq!(scaled.letter_spacing, 0.0);
+        assert!(scaled.kerning);
+
+        text.letter_spacing = 4.0;
+        text.kerning = false;
+        let mut payload = Payload::Text(text);
+        payload.scale_parameters(2.5);
+        let Payload::Text(scaled) = payload else {
+            panic!("expected text payload");
+        };
+        assert!((scaled.letter_spacing - 10.0).abs() < 1e-4);
+        assert!(!scaled.kerning);
+
+        // Extreme clamping
+        let mut payload_clamp = Payload::Text(Text {
+            letter_spacing: 200.0,
+            ..Text::new("Hi")
+        });
+        payload_clamp.scale_parameters(5.0);
+        let Payload::Text(clamped) = payload_clamp else {
+            panic!("expected text payload");
+        };
+        assert_eq!(clamped.letter_spacing, 256.0);
     }
 }

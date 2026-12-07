@@ -491,7 +491,11 @@ pub(crate) fn render_canvas_todo_list(
             .justify_center()
             .cursor_pointer()
             .when(task.completed && check_icon >= px(4.0), |el| {
-                el.child(Icon::new("check").size(check_icon).color(theme.accent))
+                el.child(
+                    Icon::new("check")
+                        .size(crate::canvas::quantize_canvas_icon_px(check_icon))
+                        .color(theme.accent),
+                )
             });
 
         let label_cell: AnyElement = if editing_label {
@@ -523,7 +527,7 @@ pub(crate) fn render_canvas_todo_list(
             .when(icon_size >= px(4.0), |el| {
                 el.child(
                     Icon::new(chevron)
-                        .size(icon_size)
+                        .size(crate::canvas::quantize_canvas_icon_px(icon_size))
                         .color(theme.text.secondary),
                 )
             });
@@ -542,7 +546,7 @@ pub(crate) fn render_canvas_todo_list(
             .when(icon_size >= px(4.0), |el| {
                 el.child(
                     Icon::new("trash")
-                        .size(icon_size)
+                        .size(crate::canvas::quantize_canvas_icon_px(icon_size))
                         .color(theme.text.secondary),
                 )
             });
@@ -625,7 +629,11 @@ pub(crate) fn render_canvas_todo_list(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .when(footer_icon >= px(4.0), |el| {
-            el.child(Icon::new("plus").size(footer_icon).color(theme.accent))
+            el.child(
+                Icon::new("plus")
+                    .size(crate::canvas::quantize_canvas_icon_px(footer_icon))
+                    .color(theme.accent),
+            )
         })
         .child("Add task");
 

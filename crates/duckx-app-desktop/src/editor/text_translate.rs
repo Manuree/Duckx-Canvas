@@ -24,8 +24,8 @@ use gpui_duckx::{
 use super::text_extract::extracted_text_transform;
 use super::*;
 use crate::ai::translate::{
-    AUTO_LANGUAGE, TRANSLATE_LANGUAGES, is_auto_lang, source_language_label,
-    target_language_label, translate_text,
+    AUTO_LANGUAGE, TRANSLATE_LANGUAGES, is_auto_lang, source_language_label, target_language_label,
+    translate_text,
 };
 use crate::tasks::{TaskId, TaskKind, TaskStart};
 
@@ -140,7 +140,11 @@ fn target_language_items() -> Vec<DropdownItem> {
         .collect()
 }
 
-fn model_items(available_models: &[String], main_model: &str, override_model: &str) -> Vec<DropdownItem> {
+fn model_items(
+    available_models: &[String],
+    main_model: &str,
+    override_model: &str,
+) -> Vec<DropdownItem> {
     let main_desc: SharedString = if main_model.trim().is_empty() {
         "Not configured in Settings".into()
     } else {
@@ -176,7 +180,8 @@ fn model_items(available_models: &[String], main_model: &str, override_model: &s
 
 impl Editor {
     pub(crate) fn selected_translatable_text_ids(&self) -> Vec<ObjectId> {
-        if let Some(ids) = self.uniform_selected_ids(|payload| matches!(payload, Payload::Text(_))) {
+        if let Some(ids) = self.uniform_selected_ids(|payload| matches!(payload, Payload::Text(_)))
+        {
             return ids
                 .into_iter()
                 .filter(|&id| {
@@ -274,7 +279,8 @@ impl Editor {
             .iter()
             .find_map(|id| self.text_translate.active_job_for(*id))
             .map(|(task_id, status)| (task_id, status.to_string()));
-        let can_translate = !effective_model.is_empty() && !target_ids.is_empty() && active_job.is_none();
+        let can_translate =
+            !effective_model.is_empty() && !target_ids.is_empty() && active_job.is_none();
 
         let source_dd = Dropdown::from_items(
             "text-translate-source",
@@ -691,7 +697,12 @@ impl Editor {
             let m = self.ai.config.translate_model_override().trim();
             (!m.is_empty()).then(|| m.to_string())
         };
-        let effective_model = self.ai.config.effective_translate_model().trim().to_string();
+        let effective_model = self
+            .ai
+            .config
+            .effective_translate_model()
+            .trim()
+            .to_string();
         if effective_model.is_empty() {
             self.show_toast(
                 SnackbarKind::Warning,

@@ -34,8 +34,10 @@ impl OneShot for SetCodeBlock {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.code_burst == Some(self.id)
-            && session.history.amend_code_block(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::CodeBlock, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::CodeBlock, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -51,7 +53,7 @@ impl OneShot for SetCodeBlock {
                 after,
             }],
         );
-        session.code_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::CodeBlock, self.id, self.coalesce);
         OpResult::Done(())
     }
 }
@@ -80,8 +82,10 @@ impl OneShot for SetMarkdown {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.markdown_burst == Some(self.id)
-            && session.history.amend_markdown(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::Markdown, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::Markdown, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -97,7 +101,7 @@ impl OneShot for SetMarkdown {
                 after,
             }],
         );
-        session.markdown_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::Markdown, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

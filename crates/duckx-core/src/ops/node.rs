@@ -33,8 +33,11 @@ impl OneShot for SetNode {
         let Some(before) = session.document.object_payload(self.id) else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
+        let Payload::Node(prev) = &before else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
         let mut next = self.node;
-        next.sync_height();
+        next.sync_after_edit(prev);
         let after = Payload::Node(next);
         if before == after {
             return OpResult::Done(());
@@ -60,8 +63,10 @@ impl OneShot for SetNode {
 
         if pruned.is_empty()
             && self.coalesce
-            && session.node_burst == Some(self.id)
-            && session.history.amend_node(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::Node, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::Node, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -84,7 +89,7 @@ impl OneShot for SetNode {
             after,
         });
         session.commit(CommittedEdit::Node, deltas);
-        session.node_burst = (self.coalesce && pruned.is_empty()).then_some(self.id);
+        session.set_single_burst(CommittedEdit::Node, self.id, self.coalesce && pruned.is_empty());
         OpResult::Done(())
     }
 }
@@ -114,9 +119,10 @@ impl OneShot for RemoveCustomChannel {
         let Some(before) = session.document.object_payload(self.id) else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        let Payload::Node(mut node) = before.clone() else {
+        let Payload::Node(prev) = &before else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
+        let mut node = prev.clone();
         let NodeParams::Channels {
             mode,
             ref mut custom_channels,
@@ -128,7 +134,7 @@ impl OneShot for RemoveCustomChannel {
             return OpResult::Rejected(OpReject::PollFailed);
         }
         custom_channels.remove(self.index);
-        node.sync_height();
+        node.sync_after_edit(prev);
         let after = Payload::Node(node);
 
         let mut affected: Vec<(ConnectionId, Connection, Option<usize>)> = Vec::new();
@@ -457,5 +463,75 @@ mod tests {
         assert_eq!(session.document().connection_count(), 0);
         assert!(session.undo());
         assert_eq!(session.document().connection_count(), 1);
+    }
+
+    #[test]
+    fn set_node_preserves_measured_height_across_coalesced_edits_and_undo() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Chroma Key".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ChromaKey)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add node");
+        };
+
+        assert!(session.set_node_measured_height(id, 540.0));
+
+        let Payload::Node(mut node) = session.document().object_payload(id).unwrap() else {
+            panic!("node");
+        };
+        if let NodeParams::ChromaKey {
+            ref mut similarity, ..
+        } = node.params
+        {
+            *similarity = 40.0;
+        }
+        assert!(
+            session
+                .exec(SetNode {
+                    id,
+                    node: node.clone(),
+                    coalesce: true,
+                })
+                .is_done()
+        );
+        let Payload::Node(after_first) = session.document().object_payload(id).unwrap() else {
+            panic!("node");
+        };
+        assert!((after_first.height - 540.0).abs() < 1e-4);
+
+        if let NodeParams::ChromaKey {
+            ref mut similarity, ..
+        } = node.params
+        {
+            *similarity = 57.7;
+        }
+        assert!(
+            session
+                .exec(SetNode {
+                    id,
+                    node,
+                    coalesce: true,
+                })
+                .is_done()
+        );
+        let Payload::Node(after_second) = session.document().object_payload(id).unwrap() else {
+            panic!("node");
+        };
+        assert!((after_second.height - 540.0).abs() < 1e-4);
+
+        assert!(session.undo());
+        let Payload::Node(undone) = session.document().object_payload(id).unwrap() else {
+            panic!("node");
+        };
+        assert!((undone.height - 540.0).abs() < 1e-4);
+
+        assert!(session.redo());
+        let Payload::Node(redone) = session.document().object_payload(id).unwrap() else {
+            panic!("node");
+        };
+        assert!((redone.height - 540.0).abs() < 1e-4);
     }
 }

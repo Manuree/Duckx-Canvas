@@ -1,7 +1,7 @@
 //! Remembers the active theme across launches (ROADMAP 3.5).
 //!
 //! The file sits next to the user themes folder, for example
-//! `%APPDATA%/DuckxCanvas/config.json` on Windows.
+//! `%APPDATA%/Duckx/DuckxCanvas/config.json` on Windows.
 
 use std::path::{Path, PathBuf};
 

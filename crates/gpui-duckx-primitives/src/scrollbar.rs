@@ -4,10 +4,10 @@
 //! driven cleanly by `theme.scrollbar.*`, `sizes.scrollbar`, and `theme.frame.radius_min`.
 
 use gpui::{
-    App, Axis, Bounds, CursorStyle, DispatchPhase, Edges, Element, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Position, RenderOnce, ScrollHandle, SharedString, Style,
-    Window, fill, point, px, relative, size,
+    App, Axis, Bounds, CursorStyle, DispatchPhase, Edges, Element, Entity, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Position, RenderOnce, ScrollHandle, SharedString, Style, Window, fill,
+    point, px, relative, size,
 };
 use gpui_duckx_theme::{Density, Theme};
 
@@ -219,14 +219,6 @@ struct ScrollbarElement {
     state: Entity<ScrollbarState>,
 }
 
-impl IntoElement for ScrollbarElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ScrollbarElement {
     type RequestLayoutState = ();
     type PrepaintState = ScrollbarPrepaint;
@@ -276,7 +268,8 @@ impl Element for ScrollbarElement {
 
         let mut axes = Vec::new();
         if show_v {
-            let track_len = (bounds.size.height.as_f32() - RAIL_INSET_PX * 2.0 - v_reserve).max(0.0);
+            let track_len =
+                (bounds.size.height.as_f32() - RAIL_INSET_PX * 2.0 - v_reserve).max(0.0);
             if let Some(metrics) = compute_scrollbar_thumb(
                 track_len,
                 max_offset.y.as_f32(),
@@ -600,7 +593,10 @@ mod tests {
             m.max_scroll,
         );
         assert!((restored - offset).abs() < 0.01);
-        assert_eq!(scroll_offset_for_thumb_position(-10.0, 300.0, 50.0, 900.0), 0.0);
+        assert_eq!(
+            scroll_offset_for_thumb_position(-10.0, 300.0, 50.0, 900.0),
+            0.0
+        );
         assert_eq!(
             scroll_offset_for_thumb_position(500.0, 300.0, 50.0, 900.0),
             -900.0

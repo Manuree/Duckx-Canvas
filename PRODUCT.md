@@ -22,17 +22,19 @@ Fast, lightweight, and local-first.
 
 ### Objects
 - **Image** — Crop, Flip, Picture-in-Picture, Quick Look, OCR, Bento Grid
-- **Text** — Text style, shape-like border & background, AI Translation
+- **Text** — Text style, shape-like border & background, Text-to-Vector Outline, AI Translation
 - **Shape** — Rectangle, Ellipse, Polygon, Line, Arrow
-- **Vector Path** — Object/Edit mode, Boolean operations *(new)*, Draw tool
+- **Vector Path** — Object/Edit mode, Compound paths & Holes, Boolean / Pathfinder operations (`duckx-pathops`), Draw tool
 - **Document Blocks** — Code file, Markdown, Text Block
   (imported text over 128 lines becomes a Text Block automatically)
 - **SVG & Emoji** — place from the Assets panel or drop files onto the canvas
+- **Groups & Clipping Masks** — persistent multi-object `Group`s (`Ctrl+G`), double-click isolation editing, and vector Clipping Masks
+- **Snapping & Smart Guides** — tight-bounds edge, center, anchor, and grid snapping (`Alt` bypasses snap)
 - **Bookmark** — place bookmarks and jump between them
 - **Link** — visual connection between objects, plus attached hyperlinks
 
 ### Utility Tools
-Frame, Todo List, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files, Table *(new)*
+Frame, Todo List, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files, Table *(planned)*
 
 ### Node System *(redesigned)*
 Any object can take part in the node graph — not only dedicated node objects.
@@ -55,15 +57,16 @@ Settled for the data model:
 
 ### AI Providers
 - **Local** — Bionic LMStudio (default), Ollama
-- **Cloud** *(new, optional)* — Gemini, Claude, Grok, GPT, open-weight models
+- **Cloud & Custom** — OpenAI-compatible, OpenRouter, and custom named provider profiles (with API key or env-var support)
 
 ### Appearance
 - **Floating Island** — toolbars, panels, and menus float above the canvas
 - **Round** — one customizable Frame System (Large 18/8 · Medium 10/4 · Small 6 · min 2) following R_outer = R_inner + padding; see `DESIGN.md` §3
-- **Theme** — Duckx Light / Dark, Catppuccin Mocha, fully customizable
+- **Theme** — Duckx Light, Duckx Dark, Duckx Dark Deep, Catppuccin Mocha, fully customizable
 
 ### System
 - **`.duckx` format** — zip package containing canvas, assets, and fonts
+- **`duckx-cli`** — headless CLI for `.duckx` v2 inspection, export, node-graph evaluation, command batches, and OCR
 - **Global Eyedropper**, **Undo/Redo**, **Find**, **Style Clipboard**
 
 ## 5. Platforms

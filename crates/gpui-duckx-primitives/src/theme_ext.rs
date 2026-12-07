@@ -1,7 +1,9 @@
 //! Theme conversions, global theme context, interaction states, and filesystem assets.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use gpui::{
     App, AssetSource, BoxShadow, Global, Hsla, Result, Rgba, SharedString, hsla, point, px,
@@ -30,6 +32,7 @@ pub fn shadow_from_spec(spec: ShadowSpec) -> BoxShadow {
         offset: point(px(spec.x), px(spec.y)),
         blur_radius: px(spec.blur),
         spread_radius: px(0.0),
+        inset: false,
     }
 }
 
@@ -133,6 +136,7 @@ pub fn transparent_hsla() -> Hsla {
 #[derive(Clone, Debug)]
 pub struct FilesystemAssets {
     roots: Vec<PathBuf>,
+    cache: Arc<RwLock<HashMap<String, Option<Arc<[u8]>>>>>,
 }
 
 impl Default for FilesystemAssets {
@@ -163,7 +167,10 @@ impl FilesystemAssets {
                 roots.push(p);
             }
         }
-        Self { roots }
+        Self {
+            roots,
+            cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     fn resolve(&self, rel: &str) -> Option<PathBuf> {
@@ -186,11 +193,20 @@ impl AssetSource for FilesystemAssets {
         if path.is_empty() {
             return Ok(None);
         }
-        if let Some(full) = self.resolve(path) {
-            let bytes = std::fs::read(full)?;
-            return Ok(Some(Cow::Owned(bytes)));
+        if let Ok(guard) = self.cache.read()
+            && let Some(cached) = guard.get(path)
+        {
+            return Ok(cached.as_ref().map(|bytes| Cow::Owned(bytes.to_vec())));
         }
-        Ok(None)
+        let loaded = if let Some(full) = self.resolve(path) {
+            Some(Arc::<[u8]>::from(std::fs::read(full)?))
+        } else {
+            None
+        };
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(path.to_owned(), loaded.clone());
+        }
+        Ok(loaded.map(|bytes| Cow::Owned(bytes.to_vec())))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
@@ -344,5 +360,30 @@ mod tests {
             .expect("load CaskaydiaMonoNerdFontMono-Regular.ttf")
             .expect("CaskaydiaMonoNerdFontMono-Regular.ttf present");
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn filesystem_assets_caches_loaded_bytes_in_memory() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!("duckx_asset_cache_{stamp}.svg"));
+        std::fs::write(&temp_path, b"<svg>cached</svg>").expect("write temp svg");
+
+        let assets = FilesystemAssets::discover();
+        let path_str = temp_path.to_string_lossy().to_string();
+        let first = assets
+            .load(&path_str)
+            .expect("first load")
+            .expect("some bytes");
+        assert_eq!(first.as_ref(), b"<svg>cached</svg>");
+
+        std::fs::remove_file(&temp_path).expect("remove temp svg");
+        let second = assets
+            .load(&path_str)
+            .expect("second load hits memory cache")
+            .expect("cached bytes survive file removal");
+        assert_eq!(second.as_ref(), b"<svg>cached</svg>");
     }
 }

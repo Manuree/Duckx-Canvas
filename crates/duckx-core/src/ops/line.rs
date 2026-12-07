@@ -31,7 +31,7 @@ impl OneShot for SetLine {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.line_burst == Some(self.id)
+            && session.matches_single_burst(CommittedEdit::Line, self.id)
             && session.history.amend_line(self.id, after.clone(), None)
         {
             session.document.replace_payload(self.id, after);
@@ -48,7 +48,7 @@ impl OneShot for SetLine {
                 after,
             }],
         );
-        session.line_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::Line, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

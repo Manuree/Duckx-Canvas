@@ -650,6 +650,8 @@ impl Editor {
                     dash_length: px(0.0),
                     dash_gap: px(0.0),
                     image: None,
+                    image_edge_pad: 0,
+                    opacity: 1.0,
                     label: None,
                     outline: None,
                     strokes: vec![CanvasStroke {
@@ -669,6 +671,7 @@ impl Editor {
                     comic_grid: None,
                     copy_files: None,
                     shadow: false,
+                    clip_masks: Vec::new(),
                     loading: None,
                 });
             }
@@ -719,6 +722,8 @@ impl Editor {
                     dash_length: px(6.0),
                     dash_gap: px(4.0),
                     image: None,
+                    image_edge_pad: 0,
+                    opacity: 1.0,
                     label: None,
                     outline: None,
                     strokes: Vec::new(),
@@ -742,6 +747,7 @@ impl Editor {
                     comic_grid: None,
                     copy_files: None,
                     shadow: false,
+                    clip_masks: Vec::new(),
                     loading: None,
                 });
             }
@@ -822,6 +828,8 @@ impl Editor {
                 dash_length: px(6.0),
                 dash_gap: px(4.0),
                 image: None,
+                image_edge_pad: 0,
+                opacity: 1.0,
                 label: Some(CanvasLabel {
                     content: SharedString::from(label),
                     font_family: SharedString::from(UI_FONT_FAMILY),
@@ -840,6 +848,7 @@ impl Editor {
                     strikethrough: false,
                     align: CanvasTextAlign::Left,
                     spans: Vec::new(),
+                    vector_runs: None,
                 }),
                 outline: Some(ghost_outline),
                 strokes: Vec::new(),
@@ -852,6 +861,7 @@ impl Editor {
                 comic_grid: None,
                 copy_files: None,
                 shadow: false,
+                clip_masks: Vec::new(),
                 loading: None,
             });
         }

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::ObjectId;
 use crate::context::Context;
-use crate::data::Document;
+use crate::data::{Document, expand_frame_members};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpResult};
 use crate::session::Session;
@@ -19,6 +19,10 @@ pub enum StackMove {
 }
 
 /// Moves the selection as one block in the z stack and compacts z to `0..len`.
+///
+/// Selected [`Payload::Group`](crate::data::Payload::Group) / Frame containers
+/// expand to include their members so a Clip Group (mask + content) always
+/// restacks as one unit — never leaving children stranded above/below the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReorderSelection {
     pub movement: StackMove,
@@ -27,8 +31,11 @@ pub struct ReorderSelection {
 impl ReorderSelection {
     /// The new back-to-front order, or `None` when the stack would not change.
     fn restack(self, document: &Document, context: &Context) -> Option<Vec<ObjectId>> {
-        let selected: HashSet<ObjectId> = context.selection().iter().collect();
-        restack(&document.stack_order(), &selected, self.movement)
+        let selected: Vec<ObjectId> = context.selection().iter().collect();
+        let expanded: HashSet<ObjectId> = expand_frame_members(document, &selected)
+            .into_iter()
+            .collect();
+        restack(&document.stack_order(), &expanded, self.movement)
     }
 }
 
@@ -90,5 +97,153 @@ impl OneShot for ReorderSelection {
         // makes the next insert reuse a z that undo just restored.
         session.commit(CommittedEdit::ZOrder, deltas);
         OpResult::Done(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{VectorPath, is_clip_group};
+    use crate::math::{Transform2D, Vec2};
+    use crate::ops::{AddObject, MakeClippingMask, NewObject, OpResult};
+    use crate::session::Session;
+
+    fn place(x: f32, y: f32) -> Transform2D {
+        Transform2D {
+            translation: Vec2::new(x, y),
+            ..Transform2D::IDENTITY
+        }
+    }
+
+    #[test]
+    fn reorder_moves_clip_group_members_as_one_block() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let behind = match session.exec(AddObject {
+            name: "Behind".into(),
+            object: NewObject::Path(VectorPath::rectangle(20.0, 20.0, 0.0)),
+            transform: place(-40.0, 0.0),
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            _ => panic!("behind"),
+        };
+        let mask = match session.exec(AddObject {
+            name: "Mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: place(0.0, 0.0),
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            _ => panic!("mask"),
+        };
+        let photo = match session.exec(AddObject {
+            name: "Photo".into(),
+            object: NewObject::Image {
+                width: 40.0,
+                height: 40.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: place(10.0, 10.0),
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            _ => panic!("photo"),
+        };
+        let group = match session.exec(MakeClippingMask {
+            ids: vec![mask, photo],
+        }) {
+            OpResult::Done(id) => id,
+            _ => panic!("clip"),
+        };
+        assert!(is_clip_group(session.document(), group));
+        assert_eq!(
+            session.document().object(mask).unwrap().parent(),
+            Some(group)
+        );
+        assert_eq!(
+            session.document().object(photo).unwrap().parent(),
+            Some(group)
+        );
+
+        session.select_only(group);
+        assert!(
+            session
+                .exec(ReorderSelection {
+                    movement: StackMove::Back,
+                })
+                .is_done()
+        );
+
+        let order = session.document().stack_order();
+        let positions: Vec<_> = [mask, photo, group]
+            .into_iter()
+            .map(|id| {
+                order
+                    .iter()
+                    .position(|&x| x == id)
+                    .expect("member in stack")
+            })
+            .collect();
+        let min = *positions.iter().min().unwrap();
+        let max = *positions.iter().max().unwrap();
+        // Contiguous block of 3; `behind` sits outside it.
+        assert_eq!(max - min, 2);
+        assert_eq!(
+            session.document().object(mask).unwrap().parent(),
+            Some(group)
+        );
+        assert_eq!(
+            session.document().object(photo).unwrap().parent(),
+            Some(group)
+        );
+        let behind_at = order.iter().position(|&x| x == behind).unwrap();
+        assert!(behind_at < min || behind_at > max);
+
+        // Translate the group: both members must keep the same parent and move together.
+        let mask_before = session
+            .document()
+            .object(mask)
+            .unwrap()
+            .transform()
+            .translation;
+        let photo_before = session
+            .document()
+            .object(photo)
+            .unwrap()
+            .transform()
+            .translation;
+        let origin = session
+            .context()
+            .viewport()
+            .world_to_screen(Vec2::new(20.0, 20.0));
+        assert!(session.invoke_translate(origin).is_done());
+        let moved = session
+            .context()
+            .viewport()
+            .world_to_screen(Vec2::new(50.0, 20.0));
+        assert!(session.modal_update(moved).is_done());
+        assert!(session.modal_confirm().is_done());
+        let mask_after = session
+            .document()
+            .object(mask)
+            .unwrap()
+            .transform()
+            .translation;
+        let photo_after = session
+            .document()
+            .object(photo)
+            .unwrap()
+            .transform()
+            .translation;
+        assert!((mask_after.x - mask_before.x - 30.0).abs() < 0.5);
+        assert!((photo_after.x - photo_before.x - 30.0).abs() < 0.5);
+        assert_eq!(
+            session.document().object(mask).unwrap().parent(),
+            Some(group)
+        );
+        assert_eq!(
+            session.document().object(photo).unwrap().parent(),
+            Some(group)
+        );
     }
 }

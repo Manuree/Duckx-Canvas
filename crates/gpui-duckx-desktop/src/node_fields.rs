@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, FocusHandle, IntoElement, MouseButton, ParentElement, Pixels,
-    RenderOnce, SharedString, Styled, Window, canvas, div, fill, point, px, relative, size,
+    Point, RenderOnce, SharedString, Styled, Window, canvas, div, fill, point, px, relative, size,
 };
 use gpui_duckx_primitives::{
     Badge, Button, ButtonSize, ButtonVariant, Checkbox, ColorPicker, Divider, Dropdown,
@@ -36,6 +36,16 @@ type FillCallback = Rc<dyn Fn(ColorFill, &mut Window, &mut App)>;
 type GradientCallback = Rc<dyn Fn(LinearGradient, &mut Window, &mut App)>;
 type VecFloatCallback = Rc<dyn Fn(Vec<f32>, &mut Window, &mut App)>;
 type RangeCallback = Rc<dyn Fn((f32, f32), &mut Window, &mut App)>;
+pub(crate) type FieldContextMenuCallback = Rc<dyn Fn(NodeFieldContextMenu, &mut Window, &mut App)>;
+
+/// Right-click event payload emitted by editable [`NodeField`] items inside [`NodeCard`](crate::node_card::NodeCard).
+#[derive(Clone, Debug)]
+pub struct NodeFieldContextMenu {
+    pub key: SharedString,
+    pub socket_key: Option<SharedString>,
+    pub driven: bool,
+    pub position: Point<Pixels>,
+}
 
 /// Label placement mode for a [`NodeField`] row inside [`NodeCard`](crate::node_card::NodeCard).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -249,12 +259,14 @@ macro_rules! impl_common_field_builders {
 pub(crate) struct NodeFieldContext<'a> {
     pub node_id: &'a SharedString,
     pub theme: &'a Theme,
+    pub popover_theme: &'a Theme,
     pub density: Density,
     pub label_width: Option<Pixels>,
     pub connected_inputs: &'a [SocketDefUi],
     pub driven_sources: &'a [(SharedString, SharedString)],
     pub node_disabled: bool,
     pub pass_through_clicks: bool,
+    pub on_field_context_menu: Option<&'a FieldContextMenuCallback>,
 }
 
 impl<'a> NodeFieldContext<'a> {
@@ -289,12 +301,14 @@ impl<'a> NodeFieldContext<'a> {
         Self {
             node_id: self.node_id,
             theme: self.theme,
+            popover_theme: self.popover_theme,
             density: self.density,
             label_width: None,
             connected_inputs: self.connected_inputs,
             driven_sources: self.driven_sources,
             node_disabled: self.node_disabled,
             pass_through_clicks: self.pass_through_clicks,
+            on_field_context_menu: self.on_field_context_menu,
         }
     }
 }
@@ -375,6 +389,36 @@ fn effective_tooltip_pair(
     }
 }
 
+fn attach_field_context_menu<E: InteractiveElement>(
+    el: E,
+    ctx: &NodeFieldContext<'_>,
+    meta: &FieldMeta,
+    driven_resolved: bool,
+    allow_context_menu: bool,
+) -> E {
+    if !allow_context_menu || ctx.pass_through_clicks {
+        return el;
+    }
+    let Some(cb) = ctx.on_field_context_menu.cloned() else {
+        return el;
+    };
+    let key = meta.key.clone();
+    let socket_key = meta.socket_key.clone();
+    el.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+        cx.stop_propagation();
+        cb(
+            NodeFieldContextMenu {
+                key: key.clone(),
+                socket_key: socket_key.clone(),
+                driven: driven_resolved,
+                position: ev.position,
+            },
+            window,
+            cx,
+        );
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_field_shell(
     ctx: &NodeFieldContext<'_>,
@@ -384,6 +428,7 @@ fn render_field_shell(
     suppress_outer_label: bool,
     right_align_inline_control: bool,
     control_has_own_tooltip: bool,
+    allow_context_menu: bool,
     reset_action: Option<ActionCallback>,
     extra_note: Option<(SharedString, Color)>,
     control: AnyElement,
@@ -501,6 +546,7 @@ fn render_field_shell(
                     false,
                 ));
             }
+            col = attach_field_context_menu(col, ctx, meta, driven_resolved, allow_context_menu);
             col.into_any_element()
         }
         NodeFieldLayout::Inline | NodeFieldLayout::Embedded => {
@@ -558,6 +604,7 @@ fn render_field_shell(
             if let Some(rst) = reset_el {
                 row = row.child(div().flex_shrink_0().child(rst));
             }
+            row = attach_field_context_menu(row, ctx, meta, driven_resolved, allow_context_menu);
             row.into_any_element()
         }
     };
@@ -1143,6 +1190,7 @@ impl NodeInt {
             embedded,
             false,
             self.meta.tooltip.is_some(),
+            true,
             reset_action,
             None,
             control,
@@ -1389,6 +1437,7 @@ impl NodeFloat {
             embedded,
             false,
             self.meta.tooltip.is_some() && self.presentation != NodeFloatPresentation::Slider,
+            true,
             reset_action,
             None,
             control,
@@ -1585,6 +1634,7 @@ impl NodeString {
             false,
             false,
             false,
+            true,
             reset_action,
             extra_note,
             input.into_any_element(),
@@ -1781,6 +1831,7 @@ impl NodeBool {
             suppress_outer_label,
             right_align_inline,
             false,
+            true,
             reset_action,
             None,
             control,
@@ -1992,6 +2043,7 @@ impl NodeDropdown {
             false,
             false,
             false,
+            true,
             reset_action,
             None,
             dd.into_any_element(),
@@ -2009,7 +2061,7 @@ pub struct NodeColor {
     default_value: Option<ColorFill>,
     allow_gradient: bool,
     show_hex: bool,
-    open: bool,
+    open: Option<bool>,
     inline_panel: bool,
     custom_colors: Vec<Color>,
     custom_gradients: Vec<LinearGradient>,
@@ -2037,7 +2089,7 @@ impl NodeColor {
             default_value: None,
             allow_gradient: true,
             show_hex: true,
-            open: false,
+            open: None,
             inline_panel: false,
             custom_colors: Vec::new(),
             custom_gradients: Vec::new(),
@@ -2070,7 +2122,7 @@ impl NodeColor {
     }
 
     pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
+        self.open = Some(open);
         self
     }
 
@@ -2187,14 +2239,18 @@ impl NodeColor {
         .compact()
         .allow_gradient(self.allow_gradient)
         .show_hex(self.show_hex)
-        .open(self.open)
         .inline_panel(self.inline_panel)
         .disabled(disabled)
         .driven(driven)
         .custom_colors(self.custom_colors)
         .custom_gradients(self.custom_gradients)
         .theme(ctx.theme.clone())
+        .panel_theme(ctx.popover_theme.clone())
         .density(ctx.density);
+
+        if let Some(open) = self.open {
+            picker = picker.open(open);
+        }
 
         if embedded
             && self.meta.show_label
@@ -2250,6 +2306,7 @@ impl NodeColor {
             embedded,
             right_align_inline,
             false,
+            true,
             reset_action,
             None,
             picker.into_any_element(),
@@ -2566,6 +2623,7 @@ impl NodeVector {
             false,
             false,
             false,
+            true,
             reset_action,
             None,
             vec_in.into_any_element(),
@@ -2668,6 +2726,7 @@ impl NodeSegmented {
             false,
             false,
             false,
+            true,
             reset_action,
             None,
             seg.into_any_element(),
@@ -2897,6 +2956,7 @@ impl NodeRange {
             false,
             false,
             false,
+            true,
             reset_action,
             None,
             control,
@@ -3075,6 +3135,7 @@ impl NodeFilePath {
             false,
             false,
             false,
+            true,
             reset_action,
             None,
             row.into_any_element(),
@@ -3210,6 +3271,7 @@ impl NodeMatrix {
             false,
             false,
             false,
+            true,
             reset_action,
             None,
             grid.into_any_element(),
@@ -3448,7 +3510,7 @@ impl NodeDisplay {
         meta.visible = self.visible;
 
         render_field_shell(
-            ctx, &meta, false, None, false, false, false, None, None, control,
+            ctx, &meta, false, None, false, false, false, false, None, None, control,
         )
     }
 }
@@ -3602,6 +3664,7 @@ impl NodePreview {
             &meta,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -4141,6 +4204,7 @@ impl NodeCustom {
             false,
             false,
             false,
+            false,
             None,
             None,
             self.element,
@@ -4180,12 +4244,14 @@ mod tests {
         let ctx = NodeFieldContext {
             node_id: &node_id,
             theme: &theme,
+            popover_theme: &theme,
             density: Density::Desktop,
             label_width: Some(px(76.0)),
             connected_inputs: &sockets,
             driven_sources: &sources,
             node_disabled: false,
             pass_through_clicks: false,
+            on_field_context_menu: None,
         };
 
         assert_eq!(

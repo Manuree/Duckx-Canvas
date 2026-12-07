@@ -16,7 +16,15 @@ impl Editor {
         let doc = self.session.document();
         let obj = doc.object(obj_id)?;
         let title = if obj.name().trim().is_empty() {
-            node.kind().default_title().to_string()
+            match &node.params {
+                NodeParams::Custom(custom) if !custom.title.trim().is_empty() => {
+                    custom.title.clone()
+                }
+                NodeParams::Custom(custom) if !custom.type_id.trim().is_empty() => {
+                    custom.type_id.clone()
+                }
+                _ => node.kind().default_title().to_string(),
+            }
         } else {
             obj.name().to_string()
         };
@@ -39,6 +47,7 @@ impl Editor {
 
         let current_h = node.height;
         let measure_view = view.clone();
+        let zoom_settling = self.is_zoom_settling();
         let mut card = NodeCard::new(node_id_str, title)
             .icon(node.kind().icon())
             .width(px(node.width))
@@ -49,10 +58,11 @@ impl Editor {
             .flow_state(flow_state)
             .clicks_pass_through(self.nodes.output_place.is_some())
             .sockets(sockets)
-            .driven_sources(driven_sources)
-            .on_measure(move |measured, cx| {
+            .driven_sources(driven_sources);
+        if !zoom_settling {
+            card = card.on_measure(move |measured, cx| {
                 let z = zoom.max(0.05);
-                let world_h = (measured.height.as_f32() / z).clamp(40.0, 2000.0);
+                let world_h = (measured.height.as_f32() / z).clamp(24.0, 2000.0);
                 if (world_h - current_h).abs() > 0.75 {
                     let v = measure_view.clone();
                     cx.defer(move |cx| {
@@ -63,7 +73,9 @@ impl Editor {
                         });
                     });
                 }
-            })
+            });
+        }
+        let mut card = card
             .on_click({
                 let view = view.clone();
                 let sb = stage_bounds.clone();
@@ -84,6 +96,8 @@ impl Editor {
                         this.nodes.flow.cancel();
                         this.nodes.hovered_wire = None;
                         this.nodes.output_popover = None;
+                        this.nodes.param_context_menu = None;
+                        this.menu = None;
                         cx.notify();
                     });
                 }
@@ -95,6 +109,26 @@ impl Editor {
                         if this.cancel_output_image_place() {
                             cx.notify();
                         }
+                    });
+                }
+            })
+            .on_title_context_menu({
+                let view = view.clone();
+                let sb = stage_bounds.clone();
+                move |pos, window, cx| {
+                    let local = to_stage_point(pos, &sb);
+                    view.update(cx, |this, cx| {
+                        this.open_node_title_menu(obj_id, local, window, cx);
+                    });
+                }
+            })
+            .on_field_context_menu({
+                let view = view.clone();
+                let sb = stage_bounds.clone();
+                move |ev, window, cx| {
+                    let local = to_stage_point(ev.position, &sb);
+                    view.update(cx, |this, cx| {
+                        this.open_node_param_context_menu(obj_id, ev, local, window, cx);
                     });
                 }
             })
@@ -124,10 +158,7 @@ impl Editor {
                 let sb = stage_bounds.clone();
                 move |window, cx| {
                     let pos = window.mouse_position();
-                    let local = match sb.get() {
-                        Some(bounds) => point(pos.x - bounds.origin.x, pos.y - bounds.origin.y),
-                        None => pos,
-                    };
+                    let local = to_stage_point(pos, &sb);
                     view.update(cx, |this, cx| {
                         this.nodes.wire_cut = None;
                         this.nodes.hovered_wire = None;
@@ -158,13 +189,13 @@ impl Editor {
                         }
                         if this.nodes.flow.is_carrying() {
                             if dir == SocketDirectionUi::Output
-                                && let Some(sk) = SocketKey::parse(key.as_ref())
+                                && let Some(sk) = SocketKey::intern(key.as_ref())
                             {
                                 this.start_carrying_wire(obj_id, sk, p, cx);
                             }
                             return;
                         }
-                        let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                        let Some(sk) = SocketKey::intern(key.as_ref()) else {
                             return;
                         };
                         let socket_dir = match dir {
@@ -188,7 +219,7 @@ impl Editor {
             .on_socket_click({
                 let view = view.clone();
                 move |dir, key, _, cx| {
-                    let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                    let Some(sk) = SocketKey::intern(key.as_ref()) else {
                         return;
                     };
                     if dir == SocketDirectionUi::Input {
@@ -203,7 +234,7 @@ impl Editor {
             .on_socket_right_click({
                 let view = view.clone();
                 move |dir, key, _, cx| {
-                    let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                    let Some(sk) = SocketKey::intern(key.as_ref()) else {
                         return;
                     };
                     let d = match dir {
@@ -221,7 +252,9 @@ impl Editor {
             })
             .theme(theme.clone())
             .density(density);
-        if node.height_locked {
+        let external_image_preview = node.kind() == NodeKind::ImageOutput
+            && !doc.connected_image_preview_targets(obj_id).is_empty();
+        if node.height_locked && !external_image_preview {
             card = card.height(px(node.height));
         }
 
@@ -243,7 +276,7 @@ impl Editor {
             && self.session.selection().len() == 1
             && (tool == ToolKind::Select || tool == ToolKind::Node)
         {
-            let mode = if node.kind() == NodeKind::ImageOutput {
+            let mode = if node.kind() == NodeKind::ImageOutput && !external_image_preview {
                 NodeFrameResize::Both
             } else {
                 NodeFrameResize::Width

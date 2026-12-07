@@ -11,7 +11,7 @@ use duckx_geom::{Point, Rect, Vec2 as Delta};
 use crate::data::Document;
 use crate::id::ObjectId;
 use crate::math::{Aabb, Vec2};
-use crate::snap_source::{ObjectSnapGeometry, extract_object_snap_geometry};
+use crate::snap_source::{ObjectSnapGeometry, extract_object_snap_targets_geometry};
 
 /// Hard cap on indexed lines, anchors, and segments for one gesture.
 pub const SNAP_TARGET_BUDGET: usize = 20_000;
@@ -135,17 +135,34 @@ impl SnapTargets {
         budget: usize,
     ) -> Self {
         let excluded: HashSet<ObjectId> = exclude.iter().copied().collect();
-        let mut ids = document.query_viewport(region);
-        ids.retain(|id| !excluded.contains(id));
-        ids.sort_by(|a, b| dist2(document, *a, focus).total_cmp(&dist2(document, *b, focus)));
-        let mut geometries = Vec::new();
-        for id in ids {
-            let Some(geom) = extract_object_snap_geometry(document, id) else {
+        let mut ranked: Vec<(ObjectId, f32)> = document
+            .query_viewport(region)
+            .into_iter()
+            .filter(|id| !excluded.contains(id))
+            .map(|id| (id, dist2(document, id, focus)))
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut x_lines = Vec::new();
+        let mut y_lines = Vec::new();
+        let mut anchors = Vec::new();
+        let mut count = 0usize;
+        for (id, _) in ranked {
+            if count >= budget {
+                break;
+            }
+            let Some(geom) = extract_object_snap_targets_geometry(document, id) else {
                 continue;
             };
-            geometries.push(geom);
+            push_geometry(
+                &geom,
+                budget,
+                &mut count,
+                &mut x_lines,
+                &mut y_lines,
+                &mut anchors,
+            );
         }
-        Self::from_geometries(geometries, budget)
+        finish(x_lines, y_lines, anchors)
     }
 
     pub fn target_count(&self) -> usize {

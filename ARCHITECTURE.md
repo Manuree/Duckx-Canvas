@@ -1,7 +1,7 @@
 # Architecture — Duckx Canvas
 
 > Living document. Docs first; code follows this file.
-> Legacy reference (read-only): `E:\Work\Duckx-GPUI`
+> Legacy reference (read-only): `PATHS.md` → **Old repository**
 > Agent rules: see `AGENTS.md`
 
 ## 1. Purpose
@@ -104,7 +104,7 @@ Inspired by Blender's architecture (`bpy`), the application is split into a **pl
 | **Pure UI & OS Window Integration** (GPU surface rendering, Floating Island animations, PIP topmost window, Screen Eyedropper, IME text input) | `gpui-duckx-*` / `duckx-app-*` | Handled natively by the platform UI kit and app shell; sends final values into Core via `ops`. |
 
 ### 3.5 Node System (Pull-Based Output Sinks & Object Sockets)
-- **Processing nodes (`Payload::Node`) & canvas object sockets:** Every object kind can participate in the graph. `Image` objects are source-only (`image`, `width`, `height`, `name`), while `Payload::Node` provides 21 `NodeKind` variants (including `ImageOutput`, image adjustment/filter/channel/transform/blend/resize/blank processing nodes, and 7 lightweight scalar/color/vector/compare/logic nodes: `Value`, `Math`, `Mix`, `Color`, `VectorXy`, `Compare`, `Logic`). Nodes use click-to-place and support frame resizing (`supports_resize() == true`, `ResizeMode::FrameBounds`, `supports_rotation() == false`): most nodes resize width only (`width_locked`), while `ImageOutput` resizes both axes (`height_locked`), and holding `Ctrl` scales `content_scale`.
+- **Processing nodes (`Payload::Node`) & canvas object sockets:** Every object kind can participate in the graph. `Image` objects are source-only (`image`, `width`, `height`, `name`), while `Payload::Node` provides 22 built-in `NodeKind` variants (plus `Custom` for forward-compatible/plugin nodes): `ImageInput`, `ImageOutput`, `Blank`, `RgbColor`, `Value`, `Output`, image processing (`Invert`, `Levels`, `Channels`, `Hsl`, `Threshold`, `ChromaKey`, `Filters`, `ResizeImage`, `BlendingEffect`, `Mix`, `Transform`), math (`Math`, `VectorXy`, `Sum`), and utilities (`Logic`, `NodeGroup`). Nodes use click-to-place and support frame resizing (`supports_resize() == true`, `ResizeMode::FrameBounds`, `supports_rotation() == false`): most nodes resize width only (`width_locked`), while `ImageOutput` resizes both axes (`height_locked`), and holding `Ctrl` scales `content_scale`.
 - **Socket schema per object kind:** each kind declares its inputs/outputs statically: `SocketDef { key: SocketKey, ty: SocketType, dir: In | Out, multi: bool, mask: bool, input_accepts: &[SocketType] }`.
   - `SocketKey` is a stable string (e.g. `"image"`, `"width"`, `"height"`, `"name"`, `"amount"`, `"result"`) — never an index — so `.duckx` files survive socket additions/removals.
   - `SocketType`: `Number`, `Text`, `Color`, `Image`, `Vec2`, `Bool`, `Path`, `Style`. Compatibility (and any implicit conversion) is defined by one table, `types_compatible` (plus `SocketDef::input_accepts` overrides) in `duckx-core::data::nodes`.
@@ -118,8 +118,8 @@ Inspired by Blender's architecture (`bpy`), the application is split into a **pl
 ### 3.6 Canvas Object Creation & Transform Contract
 - **Unified Box-Draw Creation (`BoxDraft`):** Rectangular/box objects (`Rectangle`, `Ellipse`, `Polygon`, `Text`, `CodeBlock`, `Markdown`, `Frame`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, `ComicGrid`, etc.) share one drag-to-place interaction: dashed outline preview during drag, `Shift` constrains to a square, `Escape` cancels cleanly, a plain click (`< CLICK_PX`) falls back to centered default dimensions, and commit executes a single `AddObject` undo step before returning to `Select` (or entering inline edit for `Text`).
 - **Two Resize Modes (`ResizeMode`):** Every `Payload` variant must exhaustively implement `Payload::resize_mode()`, `Payload::set_frame_size()`, and `Payload::scale_parameters()` (note `Bookmark` has `supports_resize() == false`):
-  - `ResizeMode::TransformScale`: geometry/raster objects (`Path`, `Draw`, `Line`, `Image`) resize via `Transform2D::scale`.
-  - `ResizeMode::FrameBounds`: container/content objects (`Text`, `CodeBlock`, `Markdown`, `Frame`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, `ComicGrid`, `Node`) resize by updating payload bounds/width in world units (`set_frame_size`) and normalizing `Transform2D::scale` to unit magnitude so inner layout wraps and flows at authored proportions.
+  - `ResizeMode::TransformScale`: geometry/raster objects (`Path`, `Image`, `Svg`, `Draw`, `Line`) resize via `Transform2D::scale`.
+  - `ResizeMode::FrameBounds`: container/content objects (`Text`, `CodeBlock`, `Markdown`, `Bookmark`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, `ComicGrid`, `Frame`, `Group`, `Node`) resize by updating payload bounds/width in world units (`set_frame_size`) and normalizing `Transform2D::scale` to unit magnitude so inner layout wraps and flows at authored proportions (note `Bookmark` has `supports_resize() == false`).
 - **Frame-Only by Default, `Ctrl` for Proportional Scaling:** `ScaleModal` pins the opposite edge/corner and locks corner aspect ratio unless `Shift` is held. Without `Ctrl`, only the outer frame resizes while authored content metrics and border/corner styles stay unchanged. Holding `Ctrl` scales payload parameters (`Payload::scale_parameters(factor)`) from the gesture-start baseline (reverting cleanly if `Ctrl` is released mid-drag, rolling back on `Escape`, and recording one `TransformScale` undo delta on confirm).
 - **Zoom-Only Content Projection:** Projectors and editors scale authored typography and internal UI metrics strictly by `viewport.zoom()`, never by `transform.scale`.
 
@@ -167,6 +167,7 @@ From inspecting the legacy codebase (`Duckx-GPUI`), we adopt five critical perfo
 
 ### 5.3 Dirty-Flag & Generation-Tracked Render Cache (`duckx-render`)
 - `PathGeometryCache` caches fillet-resolved local `Arc<[PathPoint]>` per `(ObjectId, generation)` for vector-path frontends such as GPUI's `PathBuilder`, while `TessellationCache` caches Lyon fill meshes per `(ObjectId, generation, quantized_zoom)` for raw-mesh GPU/Wasm backends, and `DecodeCache` caches decoded/rotated raster images by `AssetId`.
+- Shared CPU baker `masked_image` (`rasterize_masked_image` / `rasterize_mask_coverage`) clips images or coverage mattes to convex polygons or paths; Comic Grid is a thin wrapper, Clip Groups bake content images through the front-most Path mask (`Group.clip` / Make·Release Clipping Mask), and `duckx-app-desktop::MaskedImageCache` owns the GPU textures with per-frame bake budgets.
 - Moving an object (`translate`) or panning/zooming the camera only changes its world offset — it **never** re-runs corner fillet geometry or invalidates decoded image textures.
 
 ### 5.4 Explicit State Machine for Modes & Tools (No Flag Soup)
@@ -206,6 +207,8 @@ duckx-canvas/
 │   │       ├── panel.rs           #    Frame / Floating Island container (Large · Medium · Small tiers)
 │   │       ├── inputs.rs          #    Slider, Switch, ToggleButton, TextInput, NumberInput, SegmentedControl
 │   │       ├── color_picker.rs    #    Color swatch & picker popover
+│   │       ├── scrollbar.rs       #    Overlay scrollbar bound to ScrollHandle
+│   │       ├── scroll_edge_fade.rs#    Soft edge fade overlay for scrollable strips
 │   │       ├── feedback.rs        #    Tooltip, Snackbar, ProgressBar, Modal, Badge
 │   │       └── dialog.rs          #    Dialog (in-app message box), DialogButton roles, ModalBackdrop
 │   │
@@ -217,6 +220,8 @@ duckx-canvas/
 │   │       ├── object_bar.rs      #    Active object context toolbar
 │   │       ├── context_menu.rs    #    Right-click menu & flyout submenus
 │   │       ├── selection.rs       #    SelectionOverlay & SelectionMarquee
+│   │       ├── canvas_clip_mask.rs#    Clip-mask group paint & hit-test helpers
+│   │       ├── ai_providers.rs    #    Settings AI Providers configuration panel
 │   │       ├── nodes.rs           #    SocketPicker, WirePreview, DrivenBadge
 │   │       ├── modals.rs          #    SettingsModal (incl. About tab), AssetsPanel, FindModal
 │   │       ├── update_modal.rs    #    UpdateModal (release notes + download/install progress)
@@ -242,6 +247,21 @@ duckx-canvas/
 │   │           ├── islands.rs     #      Floating Toolbars, Object Bar, Context Menus, Node UI
 │   │           └── modals.rs      #      Settings, Assets & Find panels preview
 │   │
+│   ├── duckx-geom/                # 📐 Pure 2D Vector Geometry Kernel (kurbo-backed, zero UI/doc deps)
+│   │   └── src/
+│   │       ├── lib.rs             #    PathData, SubPath, PathAnchor, FillRule, StrokeCap/Join
+│   │       ├── bounds.rs          #    Exact curve tight bounds (ParamCurveExtrema)
+│   │       ├── flatten.rs         #    Tolerance-safe curve flattening
+│   │       ├── hit.rs             #    Hole-aware fill/stroke hit-testing & nearest point
+│   │       └── snap.rs            #    Pure snap primitives
+│   │
+│   ├── duckx-pathops/             # ✂️ Pure PathData Boolean & Pathfinder Ops (linesweeper + i_overlay)
+│   │   └── src/
+│   │       ├── lib.rs             #    Unite, Subtract, Intersect, Exclude, Divide, Trim, Merge, Crop, Outline
+│   │       ├── sweep.rs           #    Curve-preserving N-ary sweep (linesweeper)
+│   │       ├── overlay.rs         #    Polygon-snapping fallback (i_overlay + curve refit)
+│   │       └── tidy.rs            #    Post-sweep anchor preservation & sliver cleanup
+│   │
 │   ├── duckx-core/                # 🧠 Headless Engine (pure Rust, zero UI deps)
 │   │   └── src/
 │   │       ├── lib.rs
@@ -249,8 +269,11 @@ duckx-canvas/
 │   │       ├── host.rs            #    PlatformHost, TextMeasurer, ClipboardEffects traits
 │   │       ├── bento.rs           #    Automatic Bento Grid layout solver
 │   │       ├── clipboard.rs       #    OS-agnostic clipboard bundle & connection remap
+│   │       ├── command.rs         #    Serializable headless command batch & dispatch
 │   │       ├── draw_ink.rs        #    Freehand stroke simplification & smoothing
+│   │       ├── events.rs          #    Structured core event log
 │   │       ├── math.rs            #    2D affine transforms, AABB, snapping
+│   │       ├── paths.rs           #    Document path helpers & conversion
 │   │       ├── session.rs         #    Editing session & active modal operator host
 │   │       ├── style.rs           #    Copy/paste style snapshot helpers
 │   │       ├── data/              #    Document, AssetStore, SpatialIndex, payloads,
@@ -263,9 +286,18 @@ duckx-canvas/
 │   │       └── legacy.rs          #    Read-only legacy v4 import
 │   │
 │   ├── duckx-render/              # ⚡ Platform-agnostic rendering prep & background node evaluation
-│   │                              #    (PathGeometryCache, TessellationCache, DecodeCache, NodeEvalEngine)
+│   │                              #    (PathGeometryCache, TessellationCache, DecodeCache, NodeEvalEngine,
+│   │                              #     svg_to_vector, text_outline, masked_image, document_raster)
 │   │
-│   └── duckx-app-desktop/         # 🚀 Full Desktop App (wires gpui-duckx + duckx-core)
+│   ├── duckx-services/            # 🔌 Headless Domain Services (zero UI deps)
+│   │   └── src/
+│   │       ├── ai/                #    AI provider config, client & translate (LMStudio, Ollama, OpenAI, OpenRouter)
+│   │       ├── ocr.rs             #    On-device OCR (ocrs / rten)
+│   │       └── copy_files_scan.rs #    Background file-sync directory scanner
+│   │
+│   ├── duckx-cli/                 # ⌨️ Headless CLI (.duckx v2 inspect, export, node eval, batch commands, OCR)
+│   │
+│   └── duckx-app-desktop/         # 🚀 Full Desktop App (wires gpui-duckx + duckx-core + duckx-services)
 │       └── src/
 │           ├── platform_host.rs   #    GpuiTextMeasurer + GpuiClipboardHost
 │           ├── picker.rs          #    Native file-picker result mapping (errors → Error snackbar)
@@ -294,12 +326,16 @@ duckx-canvas/
 | Theme & Tokens | `gpui-duckx-theme` | Appearance JSON, Desktop/Mobile scale | Frame System: `R_outer = R_inner + padding` |
 | UI Primitives & Islands | `gpui-duckx-primitives`, `gpui-duckx-desktop`, `gpui-duckx-mobile` | Reusable components & Floating Islands | UI-only logic; zero `duckx-core` coupling |
 | UI Storybook | `gpui-duckx-story` | Interactive component & theme preview | Supports Desktop & Mobile frame simulation |
+| Geometry Kernel | `duckx-geom` | Pure 2D Bézier paths, tight bounds, hit-test & snap primitives | `#![forbid(unsafe_code)]`, `kurbo`-backed |
+| Path Booleans | `duckx-pathops` | Curve-preserving & polygon-fallback Boolean / Pathfinder ops | `linesweeper` + `i_overlay` |
 | Data (`data`) | `duckx-core` | Arena objects, AssetStore, Spatial Index | Pure data-blocks |
 | Context (`context`) | `duckx-core` | Selection, active object, mode, viewport | Drives `poll()` & UI |
 | Operators (`ops`) | `duckx-core` | One-shot + Modal ops + COW Undo/Redo | Only way to mutate document state |
 | Persistence (`io`) | `duckx-core` | `.duckx` zip package | Canvas + deduplicated assets |
-| Render Prep & Cache | `duckx-render` | Path tessellation, image & node baking | Generation-cached |
-| Full Application | `duckx-app-*` | Connects `gpui-duckx` to `duckx-core` | Handles OS integrations (PIP, Eyedropper) |
+| Render Prep & Cache | `duckx-render` | Path tessellation, SVG/text outline, image & node baking | Generation-cached |
+| Domain Services | `duckx-services` | AI providers/translate, on-device OCR, file-sync scan | Feature-gated, zero UI deps |
+| Headless CLI | `duckx-cli` | Inspect, export, node-graph eval, batch ops, OCR | Automation & verification |
+| Full Application | `duckx-app-*` | Connects `gpui-duckx` to `duckx-core` & `duckx-services` | Handles OS integrations (PIP, Eyedropper) |
 
 ## 8. Document & File Format
 
@@ -321,7 +357,7 @@ duckx-canvas/
 - **Legacy v4 → new (`duckx-core::legacy`, read-only):**
   - Legacy object id `n` becomes `ObjectId(n:1)`; manifest order becomes z order.
   - Transform: legacy places the scaled box with its top-left at `position` and rotates around that box's center. Core translation = `position + size * (scale - 1) / 2`; `rotation_degrees` becomes radians.
-  - Imports **16** legacy object kinds (`Image`, `Rectangle`, `Ellipse`, `Polygon`, `Path`, `Draw`, `Line`, `Text`, `CodeBlock`, `Markdown`, `Frame`, `Bookmark`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, and `ComicGrid`) with geometry, fill/stroke/dash, assets (re-hashed into `AssetId`), and block payloads.
+  - Imports **17** legacy object kinds (`Image`, `Svg`, `Rectangle`, `Ellipse`, `Polygon`, `Path`, `Text`, `CodeBlock`, `Markdown`, `Bookmark`, `TodoList`, `ScheduledTasks`, `CopyFiles`, `AsciiArtboard`, `Frame`, `Draw`, `Line`) with geometry, fill/stroke/dash, assets (re-hashed into `AssetId`), and block payloads.
   - Unsupported or broken object files, legacy node connections, link relationships, and frames manifests are reported in `LegacyImport`, not dropped silently.
 
 ## 9. UI Architecture Principles

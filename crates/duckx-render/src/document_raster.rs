@@ -1,0 +1,565 @@
+//! Headless document-to-raster item collector and batch rasterizer.
+//!
+//! Decouples `Document` traversal, Clip Group mask-bake resolution, and bundled font
+//! discovery from `gpui` / `Editor` so both the desktop app and `duckx-cli` / Python
+//! plugins can rasterize canvas objects identically.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use duckx_core::{
+    AssetId, Document, ObjectId, Payload, Rgba, Transform2D, Vec2, clip_content_ids,
+    clip_mask_id, is_clip_group,
+};
+
+use crate::decode::DecodedImage;
+use crate::masked_image::{
+    BakedMaskedImage, Coverage, FitMode, MaskShape, MaskedImageOptions, rasterize_masked_image,
+};
+use crate::multichannel::decode_image_bytes;
+use crate::rasterize::{
+    ComicRasterSource, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
+    rasterize_items,
+};
+
+/// Returns `true` when `payload` can be rendered into a bitmap by the Rasterize tool.
+pub fn is_rasterizable(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::Image(_)
+            | Payload::Path(_)
+            | Payload::Svg(_)
+            | Payload::Text(_)
+            | Payload::Line(_)
+            | Payload::Draw(_)
+            | Payload::ComicGrid(_)
+    ) || matches!(payload, Payload::Group(group) if group.clip)
+}
+
+/// Builds the output object name for a rasterized selection.
+pub fn rasterize_output_name(names: &[&str], format: RasterFormat) -> String {
+    let ext = format.extension();
+    if names.len() != 1 {
+        return format!("Rasterized.{ext}");
+    }
+    let trimmed = names[0].trim();
+    let mut base = if trimmed.is_empty() {
+        "Object"
+    } else {
+        trimmed
+    };
+    for known_ext in [".png", ".jpg", ".jpeg", ".webp", ".bmp"] {
+        if let Some(stem) = strip_suffix_ignore_ascii_case(base, known_ext) {
+            base = stem;
+            break;
+        }
+    }
+    base = base.strip_suffix("-raster").unwrap_or(base).trim();
+    if base.is_empty() {
+        base = "Object";
+    }
+    format!("{base}-raster.{ext}")
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    if value.len() < suffix.len() {
+        return None;
+    }
+    let split = value.len() - suffix.len();
+    if value.is_char_boundary(split) && value[split..].eq_ignore_ascii_case(suffix) {
+        Some(&value[..split])
+    } else {
+        None
+    }
+}
+
+/// Collapses Clip Group members to their parent group, drops non-rasterizable
+/// items and duplicates, and sorts back-to-front in stack order.
+pub fn resolve_rasterize_ids(
+    document: &Document,
+    selected: impl IntoIterator<Item = ObjectId>,
+) -> Vec<ObjectId> {
+    let mut entries: Vec<(i32, u32, u32, ObjectId)> = Vec::new();
+    let mut seen = HashSet::new();
+    for id in selected {
+        let resolved = if is_clip_group(document, id) {
+            id
+        } else if let Some(parent) = document.object(id).and_then(|o| o.parent())
+            && is_clip_group(document, parent)
+        {
+            parent
+        } else {
+            id
+        };
+        if !seen.insert(resolved) {
+            continue;
+        }
+        let Some(object) = document.object(resolved) else {
+            continue;
+        };
+        let Some(payload) = document.object_payload(resolved) else {
+            continue;
+        };
+        if !is_rasterizable(&payload) {
+            continue;
+        }
+        entries.push((
+            object.z_index(),
+            resolved.index(),
+            resolved.generation(),
+            resolved,
+        ));
+    }
+    entries.sort_by_key(|&(z, idx, generation, _)| (z, idx, generation));
+    entries.into_iter().map(|(_, _, _, id)| id).collect()
+}
+
+/// Discovers `.ttf` / `.otf` font files recursively under `dir` in deterministic sorted order.
+pub fn discover_bundled_fonts_in(dir: &Path) -> Vec<RasterTextFont> {
+    let mut paths = Vec::new();
+    collect_font_paths(dir, &mut paths);
+    paths.sort();
+    paths.dedup();
+    let mut fonts = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.push(bytes);
+        }
+    }
+    fonts
+}
+
+fn collect_font_paths(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_font_paths(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Places a pre-masked bake into world space (`rotation` is already in pixels).
+pub fn clipped_image_raster_item(
+    transform: Transform2D,
+    image: &duckx_core::Image,
+    baked: &BakedMaskedImage,
+) -> RasterItem {
+    let pivot = Vec2::new(image.width * 0.5, image.height * 0.5);
+    let map = |lx: f32, ly: f32| {
+        Vec2::new(
+            (lx - pivot.x) * transform.scale.x + pivot.x + transform.translation.x,
+            (ly - pivot.y) * transform.scale.y + pivot.y + transform.translation.y,
+        )
+    };
+    let (x0, y0, x1, y1) = baked.aabb;
+    let corners = [map(x0, y0), map(x1, y0), map(x1, y1), map(x0, y1)];
+    let min_x = corners.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|c| c.y).fold(f32::INFINITY, f32::min);
+    let max_x = corners
+        .iter()
+        .map(|c| c.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners
+        .iter()
+        .map(|c| c.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let width = (max_x - min_x).max(1.0);
+    let height = (max_y - min_y).max(1.0);
+    RasterItem {
+        transform: Transform2D {
+            translation: Vec2::new(min_x, min_y),
+            ..Transform2D::IDENTITY
+        },
+        kind: RasterItemKind::Image {
+            width,
+            height,
+            bytes: Arc::from([]),
+            decoded: Some(DecodedImage::new_rgba(
+                baked.width,
+                baked.height,
+                Arc::from(baked.rgba.as_slice()),
+            )),
+            opacity: duckx_core::Image::clamp_opacity(image.opacity),
+        },
+    }
+}
+
+fn resolve_decoded_image(
+    document: &Document,
+    asset: AssetId,
+    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
+    local_cache: &mut HashMap<AssetId, DecodedImage>,
+) -> Option<DecodedImage> {
+    if let Some(hit) = local_cache.get(&asset) {
+        return Some(hit.clone());
+    }
+    if let Some(hit) = decoded_lookup(asset) {
+        return Some(hit);
+    }
+    let bytes = document.asset_bytes(asset)?;
+    let decoded = decode_image_bytes(&bytes).ok()?;
+    local_cache.insert(asset, decoded.clone());
+    Some(decoded)
+}
+
+fn raster_item_kind_for_payload(
+    document: &Document,
+    payload: &Payload,
+    fallback_fill: Rgba,
+    default_font_family: &str,
+    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
+    local_cache: &mut HashMap<AssetId, DecodedImage>,
+    has_text: &mut bool,
+) -> Result<Option<RasterItemKind>, String> {
+    Ok(Some(match payload {
+        Payload::Image(image) => {
+            let Some(bytes) = document.asset_bytes(image.asset) else {
+                return Err("Rasterize failed: image data missing".into());
+            };
+            let decoded = local_cache
+                .get(&image.asset)
+                .cloned()
+                .or_else(|| decoded_lookup(image.asset));
+            RasterItemKind::Image {
+                width: image.width,
+                height: image.height,
+                bytes,
+                decoded,
+                opacity: duckx_core::Image::clamp_opacity(image.opacity),
+            }
+        }
+        Payload::Path(path) => RasterItemKind::Path {
+            path: path.clone(),
+            fallback_fill,
+        },
+        Payload::Svg(svg) => {
+            let Some(bytes) = document.asset_bytes(svg.asset) else {
+                return Err("Rasterize failed: SVG data missing".into());
+            };
+            RasterItemKind::Svg {
+                width: svg.width,
+                height: svg.height,
+                bytes,
+                color: svg.color,
+                preserve_colors: svg.preserve_colors,
+            }
+        }
+        Payload::Text(text) => {
+            *has_text = true;
+            RasterItemKind::Text {
+                text: text.clone(),
+                default_font_family: default_font_family.to_string(),
+            }
+        }
+        Payload::Line(line) => RasterItemKind::Line(line.clone()),
+        Payload::Draw(draw) => RasterItemKind::Draw(draw.clone()),
+        Payload::ComicGrid(grid) => {
+            let mut sources = HashMap::new();
+            let mut missing = false;
+            grid.for_each_asset(&mut |asset| {
+                if sources.contains_key(&asset) {
+                    return;
+                }
+                let Some(bytes) = document.asset_bytes(asset) else {
+                    missing = true;
+                    return;
+                };
+                let decoded = local_cache
+                    .get(&asset)
+                    .cloned()
+                    .or_else(|| decoded_lookup(asset));
+                sources.insert(asset, ComicRasterSource { bytes, decoded });
+            });
+            if missing {
+                return Err("Rasterize failed: comic panel image data missing".into());
+            }
+            RasterItemKind::ComicGrid {
+                grid: grid.clone(),
+                sources,
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+fn push_clip_group_raster_items(
+    document: &Document,
+    group_id: ObjectId,
+    fallback_fill: Rgba,
+    default_font_family: &str,
+    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
+    local_cache: &mut HashMap<AssetId, DecodedImage>,
+    items: &mut Vec<RasterItem>,
+    has_text: &mut bool,
+) -> Result<(), String> {
+    let Some(mask_id) = clip_mask_id(document, group_id) else {
+        return Err("Rasterize failed: Clip Group has no mask path".into());
+    };
+    let Some(mask_obj) = document.object(mask_id) else {
+        return Err("Rasterize failed: Clip Group mask missing".into());
+    };
+    let Some(Payload::Path(mask_path)) = document.object_payload(mask_id) else {
+        return Err("Rasterize failed: Clip Group mask is not a path".into());
+    };
+    let mask_size = mask_path.size();
+    let mask_affine = mask_obj.transform().to_affine(mask_size);
+    let mask_geom = mask_path
+        .resolved_geometry(mask_obj.transform().scale)
+        .into_owned();
+
+    for content_id in clip_content_ids(document, group_id) {
+        let Some(content_obj) = document.object(content_id) else {
+            continue;
+        };
+        let Some(payload) = document.object_payload(content_id) else {
+            continue;
+        };
+        if let Payload::Image(image) = &payload {
+            let Some(decoded) =
+                resolve_decoded_image(document, image.asset, decoded_lookup, local_cache)
+            else {
+                return Err("Rasterize failed: could not decode clipped image".into());
+            };
+            let image_size = Vec2::new(image.width, image.height);
+            let image_affine = content_obj.transform().to_affine(image_size);
+            let mask_to_local = image_affine.inverse() * mask_affine;
+            let mask = MaskShape::Path(mask_geom.clone());
+            let Some(baked) = rasterize_masked_image(&MaskedImageOptions {
+                source_rgba: &decoded.rgba,
+                src_w: decoded.width,
+                src_h: decoded.height,
+                mask: &mask,
+                fit: FitMode::Stretch,
+                coverage: Coverage::AntiAliased,
+                content_offset: (0.0, 0.0),
+                content_scale: 1.0,
+                rotation_radians: content_obj.transform().rotation,
+                pivot: (image.width * 0.5, image.height * 0.5),
+                max_dim: 4096.0,
+                mask_to_local: Some(mask_to_local),
+                content_bounds: Some((0.0, 0.0, image.width, image.height)),
+            }) else {
+                return Err("Rasterize failed: could not bake clipped image".into());
+            };
+            items.push(clipped_image_raster_item(
+                content_obj.transform(),
+                image,
+                &baked,
+            ));
+            continue;
+        }
+        if let Some(kind) = raster_item_kind_for_payload(
+            document,
+            &payload,
+            fallback_fill,
+            default_font_family,
+            decoded_lookup,
+            local_cache,
+            has_text,
+        )? {
+            items.push(RasterItem {
+                transform: content_obj.transform(),
+                kind,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Collected rasterizable items plus derived metadata for `ids`.
+pub struct CollectedRasterItems {
+    pub items: Vec<RasterItem>,
+    pub names: Vec<String>,
+    pub common_parent: Option<ObjectId>,
+    pub has_text: bool,
+}
+
+/// Collects [`RasterItem`]s from `document` for `ids` (in caller order) without any UI dependency.
+pub fn collect_document_raster_items(
+    document: &Document,
+    ids: &[ObjectId],
+    fallback_fill: Rgba,
+    default_font_family: &str,
+    decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+) -> Result<CollectedRasterItems, String> {
+    let mut items = Vec::with_capacity(ids.len());
+    let mut names = Vec::with_capacity(ids.len());
+    let mut common_parent: Option<Option<ObjectId>> = None;
+    let mut has_text = false;
+    let mut local_cache = HashMap::new();
+
+    for &id in ids {
+        let Some(object) = document.object(id) else {
+            continue;
+        };
+        let Some(payload) = document.object_payload(id) else {
+            continue;
+        };
+        let parent = object.parent();
+        common_parent = Some(match common_parent {
+            None => parent,
+            Some(prev) if prev == parent => prev,
+            Some(_) => None,
+        });
+        names.push(object.name().to_string());
+
+        if matches!(&payload, Payload::Group(group) if group.clip) {
+            push_clip_group_raster_items(
+                document,
+                id,
+                fallback_fill,
+                default_font_family,
+                &decoded_lookup,
+                &mut local_cache,
+                &mut items,
+                &mut has_text,
+            )?;
+            continue;
+        }
+
+        if let Some(kind) = raster_item_kind_for_payload(
+            document,
+            &payload,
+            fallback_fill,
+            default_font_family,
+            &decoded_lookup,
+            &mut local_cache,
+            &mut has_text,
+        )? {
+            items.push(RasterItem {
+                transform: object.transform(),
+                kind,
+            });
+        }
+    }
+
+    Ok(CollectedRasterItems {
+        items,
+        names,
+        common_parent: common_parent.flatten(),
+        has_text,
+    })
+}
+
+/// Options for headless document rasterization (`duckx-cli`, Python bindings).
+pub struct DocumentRasterOptions<'a> {
+    pub format: RasterFormat,
+    pub fallback_fill: Rgba,
+    pub default_font_family: &'a str,
+    pub extra_fonts: &'a [RasterTextFont],
+}
+
+impl Default for DocumentRasterOptions<'static> {
+    fn default() -> Self {
+        Self {
+            format: RasterFormat::Png,
+            fallback_fill: Rgba::new(0.25, 0.26, 0.30, 1.0),
+            default_font_family: "Google Sans",
+            extra_fonts: &[],
+        }
+    }
+}
+
+/// Resolves `ids` (or all top-level rasterizable objects when `ids` is empty) and
+/// composites them synchronously into encoded image bytes.
+pub fn rasterize_document_objects(
+    document: &Document,
+    target_ids: &[ObjectId],
+    options: &DocumentRasterOptions<'_>,
+) -> Result<RasterOutput, String> {
+    let raw_ids: Vec<ObjectId> = if target_ids.is_empty() {
+        document.stack_order()
+    } else {
+        target_ids.to_vec()
+    };
+    let resolved = resolve_rasterize_ids(document, raw_ids);
+    if resolved.is_empty() {
+        return Err("No rasterizable objects found".to_string());
+    }
+    let collected = collect_document_raster_items(
+        document,
+        &resolved,
+        options.fallback_fill,
+        options.default_font_family,
+        |_| None,
+    )?;
+    if collected.items.is_empty() {
+        return Err("No rasterizable items produced".to_string());
+    }
+    let fonts = if collected.has_text {
+        options.extra_fonts
+    } else {
+        &[]
+    };
+    rasterize_items(&collected.items, options.format, fonts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_core::{AddObject, MakeClippingMask, NewObject, OpResult, Session, VectorPath};
+
+    #[test]
+    fn headless_rasterize_document_objects_renders_png() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(rect) = session.exec(AddObject {
+            name: "Box".into(),
+            object: NewObject::Path(VectorPath::rectangle(64.0, 32.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rect");
+        };
+        let out = rasterize_document_objects(
+            session.document(),
+            &[rect],
+            &DocumentRasterOptions::default(),
+        )
+        .expect("rasterize");
+        assert!(out.pixel_width >= 64);
+        assert!(out.pixel_height >= 32);
+        assert!(out.encoded_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn resolve_rasterize_ids_folds_clip_members() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(mask) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(photo) = session.exec(AddObject {
+            name: "photo".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add photo");
+        };
+        let OpResult::Done(group) = session.exec(MakeClippingMask {
+            ids: vec![mask, photo],
+        }) else {
+            panic!("make clip");
+        };
+        let resolved = resolve_rasterize_ids(session.document(), [mask, photo, group]);
+        assert_eq!(resolved, vec![group]);
+    }
+}

@@ -34,10 +34,12 @@ impl OneShot for SetScheduledTasks {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.scheduled_tasks_burst == Some(self.id)
-            && session
-                .history
-                .amend_scheduled_tasks(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::ScheduledTasks, self.id)
+            && session.history.amend_single_payload(
+                CommittedEdit::ScheduledTasks,
+                self.id,
+                after.clone(),
+            )
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -53,7 +55,7 @@ impl OneShot for SetScheduledTasks {
                 after,
             }],
         );
-        session.scheduled_tasks_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::ScheduledTasks, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

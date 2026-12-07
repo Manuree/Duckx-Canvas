@@ -1,7 +1,7 @@
 # Removes the per-user Duckx Canvas install created by install.ps1.
 #
 # Deletes %USERPROFILE%\.duckx-canvas\bin, the Start Menu shortcut, and the
-# User PATH entry. Settings under %APPDATA%\DuckxCanvas are left in place.
+# User PATH entry. Settings under %APPDATA%\Duckx\DuckxCanvas are left in place.
 # The parent .duckx-canvas folder is removed only when it is empty afterward.
 #
 # Usage:
@@ -129,4 +129,4 @@ if ($updated.Removed) {
 
 Write-Host ""
 Write-Host "Duckx Canvas has been uninstalled."
-Write-Host "Settings in $env:APPDATA\DuckxCanvas were left in place."
+Write-Host "Settings in $env:APPDATA\Duckx\DuckxCanvas were left in place."

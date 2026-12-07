@@ -10,20 +10,22 @@ members = [
     "crates/duckx-pathops",
     "crates/duckx-core",
     "crates/duckx-render",
+    "crates/duckx-services",
+    "crates/duckx-cli",
     "crates/duckx-app-desktop",
 ]
 default-members = ["crates/gpui-duckx-story"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
 # GPUI is pinned to an exact Zed commit; upgrade deliberately (see ROADMAP Phase 0).
-gpui = { git = "https://github.com/zed-industries/zed", rev = "fac532153ee1514a53ee573052ce977c81ea1183" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "fac532153ee1514a53ee573052ce977c81ea1183" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "344bcda06a42124147911e689684d48a8853ef6b" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "344bcda06a42124147911e689684d48a8853ef6b" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -36,6 +38,11 @@ kurbo = "0.13"
 linesweeper = "0.5"
 i_overlay = "9"
 smallvec = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+lyon_tessellation = "1"
+windows-sys = "0.101"
 
 gpui-duckx = { path = "crates/gpui-duckx" }
 gpui-duckx-theme = { path = "crates/gpui-duckx-theme" }
@@ -45,7 +52,7 @@ duckx-geom = { path = "crates/duckx-geom" }
 duckx-pathops = { path = "crates/duckx-pathops" }
 duckx-core = { path = "crates/duckx-core" }
 duckx-render = { path = "crates/duckx-render" }
-duckx-app-desktop = { path = "crates/duckx-app-desktop" }
+duckx-services = { path = "crates/duckx-services" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

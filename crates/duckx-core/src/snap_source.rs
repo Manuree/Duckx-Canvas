@@ -25,30 +25,54 @@ pub fn extract_object_snap_geometry(
     document: &Document,
     id: ObjectId,
 ) -> Option<ObjectSnapGeometry> {
+    extract_object_snap_geometry_inner(document, id, true)
+}
+
+/// Extracts world-space tight bounds and anchors without allocating curve segments,
+/// used when building [`SnapTargets`](crate::SnapTargets) (which indexes lines and anchors).
+pub(crate) fn extract_object_snap_targets_geometry(
+    document: &Document,
+    id: ObjectId,
+) -> Option<ObjectSnapGeometry> {
+    extract_object_snap_geometry_inner(document, id, false)
+}
+
+fn extract_object_snap_geometry_inner(
+    document: &Document,
+    id: ObjectId,
+    include_segments: bool,
+) -> Option<ObjectSnapGeometry> {
     let object = document.object(id)?;
-    let payload = document.payload(object.payload())?;
+    let payload = document.payload_ref(object.payload())?;
     let transform = object.transform();
-    let tight_aabb = document.object_tight_aabb(id)?;
 
     match payload {
         Payload::Path(path) => {
             let affine = transform.to_affine(path.size());
             let resolved = path.resolved_geometry(transform.scale);
             let world_geom = resolved.transformed(affine);
+            let bez = world_geom.to_bezpath();
+            let r = duckx_geom::Shape::bounding_box(&bez);
+            let tight_aabb = Aabb {
+                min: Vec2::new(r.x0 as f32, r.y0 as f32),
+                max: Vec2::new(r.x1 as f32, r.y1 as f32),
+            };
             let mut anchors = Vec::new();
             for sp in &world_geom.subpaths {
                 for pt in &sp.points {
                     anchors.push(pt.anchor);
                 }
             }
-            let segments: Vec<SnapSegment> = world_geom
-                .to_bezpath()
-                .segments()
-                .map(|seg| SnapSegment {
-                    bounds: seg.bounding_box(),
-                    seg,
-                })
-                .collect();
+            let segments: Vec<SnapSegment> = if include_segments {
+                bez.segments()
+                    .map(|seg| SnapSegment {
+                        bounds: seg.bounding_box(),
+                        seg,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Some(ObjectSnapGeometry {
                 id,
                 tight_aabb,
@@ -57,6 +81,11 @@ pub fn extract_object_snap_geometry(
             })
         }
         _ => {
+            let tight_aabb = if matches!(payload, Payload::Group(_)) {
+                crate::data::group_tight_aabb(document, id)?
+            } else {
+                transform.world_aabb(payload.size())
+            };
             let size = payload.size();
             let corners = [
                 Vec2::ZERO,

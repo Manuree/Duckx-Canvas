@@ -20,6 +20,8 @@ pub trait TextMeasurer {
         font_family: Option<&str>,
         weight: f32,
         italic: bool,
+        letter_spacing: f32,
+        kerning: bool,
         text: &str,
         runs: &[crate::data::TextRunStyle],
     ) -> f32;
@@ -120,6 +122,8 @@ mod tests {
             _font_family: Option<&str>,
             _weight: f32,
             _italic: bool,
+            _letter_spacing: f32,
+            _kerning: bool,
             text: &str,
             _runs: &[crate::data::TextRunStyle],
         ) -> f32 {

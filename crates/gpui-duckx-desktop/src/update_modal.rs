@@ -254,7 +254,7 @@ impl RenderOnce for UpdateModal {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&scroll_handle)
-                    .on_scroll_wheel(|_, window, cx| {
+                    .on_scroll(|_, window, cx| {
                         cx.stop_propagation();
                         window.refresh();
                     })

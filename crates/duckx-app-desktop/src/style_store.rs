@@ -1,29 +1,21 @@
 //! Disk persistence for user Recent Styles and Style Presets (`recent_styles.json`, `style_presets.json`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use duckx_core::{RecentStyles, StylePresets};
-use gpui_duckx::AppConfig;
+use duckx_core::{AppPaths, RecentStyles, StylePresets};
 
-const RECENT_STYLES_FILE: &str = "recent_styles.json";
-const STYLE_PRESETS_FILE: &str = "style_presets.json";
-
-/// Per-user config folder shared with `AppConfig` (`%APPDATA%\DuckxCanvas` on Windows).
+/// Per-user config folder shared across desktop, CLI, and services.
 pub(crate) fn config_dir() -> PathBuf {
-    AppConfig::default_path()
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
+    AppPaths::resolve().config_dir().to_path_buf()
 }
 
 pub fn recent_styles_path() -> PathBuf {
-    config_dir().join(RECENT_STYLES_FILE)
+    AppPaths::resolve().recent_styles_path()
 }
 
 pub fn style_presets_path() -> PathBuf {
-    config_dir().join(STYLE_PRESETS_FILE)
+    AppPaths::resolve().style_presets_path()
 }
 
 pub fn load_recent_styles() -> RecentStyles {

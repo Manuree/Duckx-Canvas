@@ -4,10 +4,11 @@ use std::f32::consts::FRAC_PI_4;
 use std::path::PathBuf;
 
 use duckx_core::{
-    Aabb, AddObject, AssignComicPanelImages, ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly,
-    CommittedEdit, EditorMode, NewObject, ObjectId, OpResult, Payload, SetComicGrid, Text,
-    TextAlign, ToolKind, Transform2D, Vec2, clamp_content_offset, inset_poly, line_to_cut_params,
-    poly_aabb, poly_centroid, seam_line_for_panel, seam_segment_on_poly,
+    Aabb, AddObject, AssignComicPanelImages, ClipboardBundle, ClipboardEffects, ClipboardObject,
+    ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly, CommittedEdit, EditorMode, Image,
+    NewObject, ObjectId, OpResult, Payload, SetComicGrid, Text, TextAlign, ToolKind, Transform2D,
+    Vec2, clamp_content_offset, inset_poly, line_to_cut_params, poly_aabb, poly_centroid,
+    seam_line_for_panel, seam_segment_on_poly,
 };
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, PathBuilder, Pixels, Point, Styled, Window,
@@ -18,6 +19,7 @@ use gpui_duckx::{
 };
 
 use crate::editor::{Drag, Editor, read_image};
+use crate::platform_host::GpuiClipboardHost;
 use crate::project::{comic_local_to_screen, screen_to_comic_local};
 
 /// Active sub-tool inside [`EditorMode::EditComicGrid`].
@@ -702,6 +704,111 @@ impl Editor {
         true
     }
 
+    /// Copies the selected panel's image onto the Duckx clipboard as a free Image
+    /// object, placed at the panel's cover-fitted world rect so `Ctrl+Shift+V`
+    /// pastes it back in place.
+    pub(crate) fn copy_selected_comic_panel_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_comic_edit_mode() {
+            return false;
+        }
+        let Some(leaf_id) = self.comic.selected_leaf else {
+            return false;
+        };
+        let Some(grid_id) = self.active_comic_grid_id() else {
+            return false;
+        };
+        let Some(object) = self.session.document().object(grid_id) else {
+            return false;
+        };
+        let Some(Payload::ComicGrid(grid)) = self.session.document().object_payload(grid_id) else {
+            return false;
+        };
+        let Some(asset) = grid.leaf_image(leaf_id) else {
+            return false;
+        };
+        let Some(bytes) = self.session.document().asset_bytes(asset) else {
+            self.show_toast(SnackbarKind::Error, "Panel image data missing", cx);
+            return true;
+        };
+        let Some(decoded) = self.images.decoded(asset) else {
+            self.show_toast(
+                SnackbarKind::Warning,
+                "Wait for the panel image to finish loading",
+                cx,
+            );
+            return true;
+        };
+        let eval = grid.evaluate();
+        let Some(leaf) = eval.leaves.iter().find(|l| l.node_id == leaf_id) else {
+            return false;
+        };
+        let half_stroke = (grid.border_width * 0.5).max(0.0);
+        let poly = inset_poly(&leaf.polygon, half_stroke);
+        if poly.len() < 3 {
+            return false;
+        }
+        let (xmin, ymin, xmax, ymax) = poly_aabb(&poly);
+        let aw = (xmax - xmin).max(1.0);
+        let ah = (ymax - ymin).max(1.0);
+        let iw = decoded.width as f32;
+        let ih = decoded.height as f32;
+        let (offset, content_scale) = grid
+            .leaf_content_transform(leaf_id)
+            .unwrap_or(((0.0, 0.0), 1.0));
+        let scale = content_scale.max(1.0);
+        let cover = (aw / iw).max(ah / ih) * scale;
+        let dw = iw * cover;
+        let dh = ih * cover;
+        let (ox_off, oy_off) = clamp_content_offset(aw, ah, iw, ih, scale, offset);
+        let ox = xmin + (aw - dw) * 0.5 + ox_off;
+        let oy = ymin + (ah - dh) * 0.5 + oy_off;
+        let grid_size = Vec2::new(grid.width, grid.height);
+        let local_center = Vec2::new(ox + dw * 0.5, oy + dh * 0.5);
+        let world_center = object.transform().map_point(local_center, grid_size);
+        let image_tf = object.transform();
+        let translation = Vec2::new(world_center.x - dw * 0.5, world_center.y - dh * 0.5);
+        let transform = Transform2D {
+            translation,
+            rotation: image_tf.rotation,
+            scale: image_tf.scale,
+        };
+        let aabb = transform.world_aabb(Vec2::new(dw, dh));
+        let bundle = ClipboardBundle {
+            objects: vec![ClipboardObject {
+                name: format!("Panel Image {}", leaf_id),
+                parent: None,
+                transform,
+                payload: Payload::Image(Image {
+                    asset,
+                    width: dw,
+                    height: dh,
+                    pip_state: None,
+                    url: None,
+                    opacity: 1.0,
+                }),
+            }],
+            connections: Vec::new(),
+            bounds_min: aabb.min,
+            bounds_size: Vec2::new(aabb.width().max(0.0), aabb.height().max(0.0)),
+            assets: vec![(asset, bytes)],
+        };
+        match GpuiClipboardHost(&mut *cx).write_bundle(bundle) {
+            Ok(()) => {
+                self.show_toast(
+                    SnackbarKind::Info,
+                    "Copied panel image (Ctrl+Shift+V pastes in place)",
+                    cx,
+                );
+                true
+            }
+            Err(err) => {
+                log::warn!("Comic panel image copy failed: {err}");
+                self.show_toast(SnackbarKind::Error, "Failed to copy panel image", cx);
+                true
+            }
+        }
+    }
+
     pub(crate) fn try_pick_comic_panel_image(
         &mut self,
         pointer: CanvasPointer,
@@ -789,7 +896,8 @@ impl Editor {
         image_paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> bool {
-        if image_paths.is_empty() {
+        // Panel image drops are edit-mode only; outside edit mode files place on the canvas.
+        if !self.is_comic_edit_mode() || image_paths.is_empty() {
             return false;
         }
         let mut target: Option<(ObjectId, u32, Vec<u32>)> = None;

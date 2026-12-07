@@ -203,12 +203,12 @@ mod tests {
             )
         });
         // Paint once so the prompt view is mounted and focused.
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         for key in keys.split(' ').filter(|k| !k.is_empty()) {
             cx.simulate_keystrokes(key);
-            cx.update(|window, cx| window.draw(cx).clear());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
         }
         cx.run_until_parked();
         rx.try_recv().ok().flatten()

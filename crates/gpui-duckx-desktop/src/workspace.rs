@@ -5,18 +5,20 @@
 //! tool id, and callbacks.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Edges, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, RenderOnce, ScrollHandle, ScrollWheelEvent, SharedString, Size,
-    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, relative, size,
+    AnyElement, App, Bounds, Edges, Entity, FocusHandle, Font, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, RenderOnce, SharedString, Size, StatefulInteractiveElement,
+    Styled, TextRun, Window, canvas, div, point, px, relative, size,
 };
 use gpui_duckx_primitives::{
-    Button, Frame, IconVariant, SubmenuItem, Text, Tooltip, resolve_theme, to_hsla,
+    Button, Frame, IconVariant, PopoverPlacement, Submenu, SubmenuAction, SubmenuItem, Text,
+    Tooltip, resolve_theme, to_hsla,
 };
-use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Density, FrameTier, TextSize, Theme, UI_FONT_FAMILY, layout};
 
 use crate::canvas::{
     CanvasGrid, CanvasPointer, CanvasShape, CanvasStage, PointerButton, pointer_at,
@@ -136,6 +138,8 @@ pub struct CanvasWorkspace {
     on_zoom_reset: Option<RcAction>,
     /// Optional control rendered immediately left of the bottom zoom pill (e.g. Snap).
     zoom_leading: Option<AnyElement>,
+    /// Optional control on the bottom-left of the canvas, just right of the tool dock (e.g. dimensions).
+    bottom_left: Option<AnyElement>,
     stage_size: Size<Pixels>,
     object_bar: Option<AnyElement>,
     follow_object_bar: Option<ObjectBar>,
@@ -163,6 +167,7 @@ pub struct CanvasWorkspace {
     on_copy: Option<RcAction>,
     on_cut: Option<RcAction>,
     on_paste: Option<RcAction>,
+    on_paste_in_place: Option<RcAction>,
     on_duplicate: Option<RcAction>,
     on_key_down: Option<RcKeyDown>,
     #[allow(dead_code)]
@@ -233,6 +238,7 @@ enum PageCommand {
     Copy,
     Cut,
     Paste,
+    PasteInPlace,
     Duplicate,
 }
 
@@ -371,6 +377,7 @@ impl CanvasWorkspace {
             zoom: None,
             on_zoom_reset: None,
             zoom_leading: None,
+            bottom_left: None,
             stage_size: Size {
                 width: px(0.0),
                 height: px(0.0),
@@ -401,6 +408,7 @@ impl CanvasWorkspace {
             on_copy: None,
             on_cut: None,
             on_paste: None,
+            on_paste_in_place: None,
             on_duplicate: None,
             on_key_down: None,
             can_undo: false,
@@ -482,6 +490,14 @@ impl CanvasWorkspace {
     /// Places a control immediately left of the bottom-center zoom pill.
     pub fn zoom_leading(mut self, el: impl IntoElement) -> Self {
         self.zoom_leading = Some(el.into_any_element());
+        self
+    }
+
+    /// Places a control at the bottom-left of the page, inset past the tool dock.
+    ///
+    /// Sits on the same row as the zoom pill. The parent owns what it shows.
+    pub fn bottom_left(mut self, el: impl IntoElement) -> Self {
+        self.bottom_left = Some(el.into_any_element());
         self
     }
 
@@ -687,6 +703,13 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Ctrl/Cmd+Shift+V while the page focus handle is focused.
+    /// Pastes clipboard objects at their original world positions.
+    pub fn on_paste_in_place(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_paste_in_place = Some(std::rc::Rc::new(cb));
+        self
+    }
+
     /// Ctrl/Cmd+D while the page focus handle is focused.
     pub fn on_duplicate(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_duplicate = Some(std::rc::Rc::new(cb));
@@ -857,10 +880,9 @@ impl RenderOnce for CanvasWorkspace {
         let open_dock_submenu = dock_submenu.read(cx).clone();
         let title_pill_left = window.use_state::<Option<f32>>(cx, |_, _| None);
         let actions_right = window.use_state::<Option<f32>>(cx, |_, _| None);
-        let recent_scroll = window.use_state(cx, |_, _| ScrollHandle::new());
+        let recent_overflow_open = window.use_state(cx, |_, _| false);
         let title_pill_left_val = *title_pill_left.read(cx);
         let actions_right_val = *actions_right.read(cx);
-        let recent_scroll_handle = recent_scroll.read(cx).clone();
         let dock_w =
             layout::tool_dock_width(theme.frame.large.padding, density.sizes().icon_button);
         let strip_gap = theme.frame.gap(FrameTier::Medium);
@@ -882,6 +904,61 @@ impl RenderOnce for CanvasWorkspace {
             dock_w,
             &theme,
             density,
+        );
+        let overflow_probe_label: SharedString = format!("+{}", visible_recent.len()).into();
+        let (pill_widths, overflow_pill_width) = {
+            let width_cache = window.use_state::<HashMap<(SharedString, u32, u8), f32>>(
+                cx,
+                |_, _| HashMap::new(),
+            );
+            let font_size_bits = theme.typography.size(TextSize::Xs).to_bits();
+            let density_tag = match density {
+                Density::Desktop => 0u8,
+                Density::Touch => 1u8,
+            };
+            let mut misses: Vec<((SharedString, u32, u8), f32)> = Vec::new();
+            let (widths, overflow_w) = {
+                let guard = width_cache.read(cx);
+                let mut measure_cached = |label: &SharedString| {
+                    let key = (label.clone(), font_size_bits, density_tag);
+                    if let Some(&w) = guard.get(&key) {
+                        w
+                    } else {
+                        let w = measure_topbar_recent_pill_width(
+                            window,
+                            label.as_ref(),
+                            &theme,
+                            density,
+                            layout::TOPBAR_RECENT_FILE_MAX_WIDTH,
+                        );
+                        misses.push((key, w));
+                        w
+                    }
+                };
+                let widths: Vec<f32> = visible_recent
+                    .iter()
+                    .map(|entry| measure_cached(&entry.name))
+                    .collect();
+                let overflow_w = measure_cached(&overflow_probe_label);
+                (widths, overflow_w)
+            };
+            if !misses.is_empty() {
+                width_cache.update(cx, |map, _| {
+                    if map.len() > 64 {
+                        map.clear();
+                    }
+                    for (k, v) in misses {
+                        map.insert(k, v);
+                    }
+                });
+            }
+            (widths, overflow_w)
+        };
+        let shown_recent_count = partition_topbar_recent_pills(
+            &pill_widths,
+            recent_strip_max_width,
+            strip_gap,
+            overflow_pill_width,
         );
 
         let title_pill_state = title_pill_left.downgrade();
@@ -912,13 +989,16 @@ impl RenderOnce for CanvasWorkspace {
                 self.on_open.clone(),
                 self.on_save.clone(),
                 visible_recent,
+                shown_recent_count,
+                overflow_pill_width,
                 recent_strip_max_width,
                 strip_gap,
-                recent_scroll_handle,
+                recent_overflow_open,
                 self.on_open_recent.clone(),
                 px(dock_w + layout::CHROME_GAP),
                 theme.clone(),
                 density,
+                cx,
             ))
             .interactive_window_controls(self.interactive_window_controls)
             .theme(theme.clone())
@@ -928,11 +1008,12 @@ impl RenderOnce for CanvasWorkspace {
         }
 
         let stage_bounds = Rc::new(Cell::new(None));
+        let shared_shapes: Rc<[CanvasShape]> = Rc::from(self.shapes);
         let secondary = self
             .on_pointer_down
             .clone()
-            .map(|cb| (cb, self.shapes.clone()));
-        let mut stage = CanvasStage::new(self.shapes)
+            .map(|cb| (cb, Rc::clone(&shared_shapes)));
+        let mut stage = CanvasStage::from_shared(shared_shapes)
             .grid(self.grid)
             .crosshair(placing)
             .reported_size(self.stage_size)
@@ -1150,6 +1231,7 @@ impl RenderOnce for CanvasWorkspace {
             let on_copy = self.on_copy.clone();
             let on_cut = self.on_cut.clone();
             let on_paste = self.on_paste.clone();
+            let on_paste_in_place = self.on_paste_in_place.clone();
             let on_duplicate = self.on_duplicate.clone();
             let on_key_down = self.on_key_down.clone();
             let dock_submenu_key = dock_submenu.clone();
@@ -1286,6 +1368,7 @@ impl RenderOnce for CanvasWorkspace {
                         PageCommand::Copy => fire(&on_copy, window, cx),
                         PageCommand::Cut => fire(&on_cut, window, cx),
                         PageCommand::Paste => fire(&on_paste, window, cx),
+                        PageCommand::PasteInPlace => fire(&on_paste_in_place, window, cx),
                         PageCommand::Duplicate => fire(&on_duplicate, window, cx),
                         PageCommand::Delete => fire(&on_delete, window, cx),
                         PageCommand::Escape => {
@@ -1330,6 +1413,17 @@ impl RenderOnce for CanvasWorkspace {
                 theme.clone(),
                 density,
             ));
+        }
+        if let Some(bottom_left) = self.bottom_left {
+            let dock_w =
+                layout::tool_dock_width(theme.frame.large.padding, density.sizes().icon_button);
+            page = page.child(
+                div()
+                    .absolute()
+                    .bottom(px(layout::CHROME_GAP))
+                    .left(px(dock_w + layout::CHROME_GAP * 2.0))
+                    .child(bottom_left),
+            );
         }
         let assets_bottom = if self.zoom.is_some() {
             layout::CHROME_GAP + density.sizes().button_sm + layout::CHROME_GAP
@@ -1482,6 +1576,65 @@ fn compute_topbar_recent_max_width(
     (fallback_title_left - strip_gap - fallback_actions_right - strip_gap).max(0.0)
 }
 
+/// Returns how many leading pills fit completely within `max_width`.
+/// When any trailing pills do not fit, reserves room for `gap + overflow_pill_width` (`+N`).
+fn partition_topbar_recent_pills(
+    pill_widths: &[f32],
+    max_width: f32,
+    gap: f32,
+    overflow_pill_width: f32,
+) -> usize {
+    if pill_widths.is_empty() || !max_width.is_finite() || max_width < 1.0 {
+        return 0;
+    }
+    let total_all =
+        pill_widths.iter().sum::<f32>() + gap * (pill_widths.len().saturating_sub(1) as f32);
+    if total_all <= max_width {
+        return pill_widths.len();
+    }
+    let mut used = 0.0_f32;
+    let mut count = 0usize;
+    for &w in pill_widths {
+        let next_used = if count == 0 { w } else { used + gap + w };
+        if next_used + gap + overflow_pill_width <= max_width {
+            used = next_used;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+fn measure_topbar_recent_pill_width(
+    window: &Window,
+    label: &str,
+    theme: &Theme,
+    density: Density,
+    max_pill_width: f32,
+) -> f32 {
+    let text: SharedString = label.to_owned().into();
+    let font_size = px(theme.typography.size(TextSize::Xs));
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: UI_FONT_FAMILY.into(),
+            weight: FontWeight::MEDIUM,
+            ..Default::default()
+        },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(text, font_size, &[run], None);
+    let text_w = shaped.width.as_f32().ceil();
+    let padding = density.sizes().inset_x_compact * 2.0 + 4.0;
+    (text_w + padding).min(max_pill_width)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn title_bar_leading(
     expanded: bool,
@@ -1491,13 +1644,16 @@ fn title_bar_leading(
     on_open: Option<RcAction>,
     on_save: Option<RcAction>,
     recent_files: Vec<RecentDocumentEntry>,
+    shown_recent_count: usize,
+    overflow_pill_width: f32,
     recent_strip_max_width: f32,
     strip_gap: f32,
-    recent_scroll: ScrollHandle,
+    recent_overflow_open: Entity<bool>,
     on_open_recent: Option<RcTool>,
     dock_offset: Pixels,
     theme: Theme,
     density: Density,
+    cx: &App,
 ) -> impl IntoElement {
     let mut cluster = Frame::medium()
         .transparent()
@@ -1595,7 +1751,15 @@ fn title_bar_leading(
             .inset_0(),
         );
 
-    let recent_strip = (!recent_files.is_empty() && recent_strip_max_width >= 1.0).then(|| {
+    let mut shown_recent = recent_files;
+    let hidden_recent = if shown_recent_count < shown_recent.len() {
+        shown_recent.split_off(shown_recent_count)
+    } else {
+        Vec::new()
+    };
+    let show_overflow_pill =
+        !hidden_recent.is_empty() && overflow_pill_width <= recent_strip_max_width;
+    let recent_strip = (!shown_recent.is_empty() || show_overflow_pill).then(|| {
         let sizes = density.sizes();
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let hover_bg = to_hsla(theme.button_hover_bg());
@@ -1605,31 +1769,15 @@ fn title_bar_leading(
         let idle_bg = to_hsla(theme.button_bg());
         let idle_border = to_hsla(theme.button.border_idle);
         let shadows = Button::chrome_shadow(&theme);
-        let wheel_scroll = recent_scroll.clone();
 
-        div()
+        let mut strip = div()
             .id("topbar-recent-strip")
             .flex()
             .flex_row()
             .items_center()
             .gap(px(strip_gap))
-            .max_w(px(recent_strip_max_width))
-            .overflow_x_scroll()
-            .track_scroll(&recent_scroll)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
-                cx.stop_propagation();
-                let delta = ev.delta.pixel_delta(px(20.0));
-                if delta.x.abs() < px(0.01) && delta.y.abs() >= px(0.01) {
-                    let max_x = wheel_scroll.max_offset().x.as_f32().max(0.0);
-                    if max_x > 0.5 {
-                        let cur = wheel_scroll.offset();
-                        let next_x = (cur.x.as_f32() + delta.y.as_f32()).clamp(-max_x, 0.0);
-                        wheel_scroll.set_offset(point(px(next_x), cur.y));
-                    }
-                }
-            })
-            .children(recent_files.into_iter().enumerate().map(|(idx, entry)| {
+            .children(shown_recent.into_iter().enumerate().map(|(idx, entry)| {
                 let id = entry.id;
                 let name = entry.name;
                 let detail = entry.detail;
@@ -1687,7 +1835,104 @@ fn title_bar_leading(
                     pill = pill.on_click(move |_, window, cx| cb(id.clone(), window, cx));
                 }
                 pill
-            }))
+            }));
+
+        if show_overflow_pill {
+            let overflow_count = hidden_recent.len();
+            let is_open = *recent_overflow_open.read(cx);
+            let submenu_items: Vec<SubmenuItem> = hidden_recent
+                .into_iter()
+                .map(|entry| {
+                    let mut action = SubmenuAction::new(entry.id, entry.name).icon("file");
+                    if !entry.detail.is_empty() {
+                        action = action.description(entry.detail);
+                    }
+                    SubmenuItem::Action(action)
+                })
+                .collect();
+
+            let toggle_open = recent_overflow_open.clone();
+            let trigger_group: SharedString = "topbar-recent-overflow-grp".into();
+            let tip_theme = theme.clone();
+            let mut trigger = div()
+                .id("topbar-recent-overflow-trigger")
+                .group(trigger_group.clone())
+                .h(px(sizes.button_sm))
+                .px(px(sizes.inset_x_compact))
+                .rounded(small_r)
+                .bg(if is_open { active_bg } else { idle_bg })
+                .border_1()
+                .border_color(if is_open { active_border } else { idle_border })
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                .active(move |s| s.bg(active_bg).border_color(active_border))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    toggle_open.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    Text::new(format!("+{overflow_count}"))
+                        .xs()
+                        .medium()
+                        .color(if is_open {
+                            theme.text.primary
+                        } else {
+                            theme.button.idle_fg
+                        })
+                        .group_hover_color(trigger_group, theme.text.primary)
+                        .nowrap()
+                        .theme(theme.clone()),
+                );
+            if let Some(ref shadows) = shadows {
+                trigger = trigger.shadow(shadows.clone());
+            }
+            if !is_open {
+                trigger = trigger.tooltip(move |_, cx| {
+                    Tooltip::new("More recent files")
+                        .frame_tier(FrameTier::Medium)
+                        .theme(tip_theme.clone())
+                        .density(density)
+                        .into_view(cx)
+                });
+            }
+
+            let close_on_select = recent_overflow_open.clone();
+            let close_on_dismiss = recent_overflow_open.clone();
+            let select_cb = on_open_recent.clone();
+            let overflow_menu = Submenu::new("topbar-recent-overflow", submenu_items)
+                .trigger(trigger)
+                .placement(PopoverPlacement::BottomLeft)
+                .open(is_open)
+                .on_select(move |id, window, cx| {
+                    close_on_select.update(cx, |open, cx| {
+                        *open = false;
+                        cx.notify();
+                    });
+                    if let Some(ref cb) = select_cb {
+                        cb(id, window, cx);
+                    }
+                })
+                .on_close(move |_, cx| {
+                    close_on_dismiss.update(cx, |open, cx| {
+                        if *open {
+                            *open = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .theme(theme.clone())
+                .density(density);
+
+            strip = strip.child(overflow_menu);
+        }
+
+        strip
     });
 
     div()
@@ -1808,8 +2053,12 @@ fn page_command_for(key: &str, mods: gpui::Modifiers) -> Option<PageCommand> {
         Some(PageCommand::Copy)
     } else if key.eq_ignore_ascii_case("x") && !mods.shift && !mods.function {
         Some(PageCommand::Cut)
-    } else if key.eq_ignore_ascii_case("v") && !mods.shift && !mods.function {
-        Some(PageCommand::Paste)
+    } else if key.eq_ignore_ascii_case("v") && !mods.function {
+        Some(if mods.shift {
+            PageCommand::PasteInPlace
+        } else {
+            PageCommand::Paste
+        })
     } else if key.eq_ignore_ascii_case("d") && !mods.shift && !mods.function {
         Some(PageCommand::Duplicate)
     } else if (key == "0" || key.eq_ignore_ascii_case("digit0")) && !mods.shift {
@@ -2459,6 +2708,23 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_v_triggers_paste_in_place_and_yield_to_child_focus() {
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..gpui::Modifiers::none()
+        };
+        for key in ["v", "V"] {
+            let cmd = page_command_for(key, ctrl_shift).expect("paste in place");
+            assert_eq!(cmd, PageCommand::PasteInPlace);
+            assert!(
+                !cmd.is_global_chord(),
+                "ctrl-shift-{key} must yield to child focus"
+            );
+        }
+    }
+
+    #[test]
     fn topbar_recent_max_width_uses_measured_edges_and_clamps_to_zero() {
         let theme = Theme::duckx_light();
         let dock_w = layout::tool_dock_width(
@@ -2536,5 +2802,38 @@ mod tests {
         );
         assert!(collapsed_fb > expanded_fb);
         assert!(expanded_fb > 0.0);
+    }
+
+    #[test]
+    fn partition_topbar_recent_pills_fits_whole_pills_and_reserves_overflow() {
+        let widths = [80.0, 90.0, 100.0];
+        let gap = 4.0;
+        let overflow_w = 32.0;
+
+        // All 3 fit cleanly (80 + 4 + 90 + 4 + 100 = 278) -> no overflow pill needed.
+        assert_eq!(
+            super::partition_topbar_recent_pills(&widths, 278.0, gap, overflow_w),
+            3
+        );
+        // 277px cannot fit all 3; 80 + 4 + 90 + 4 + 32 = 210 -> fits 2 + "+1".
+        assert_eq!(
+            super::partition_topbar_recent_pills(&widths, 277.0, gap, overflow_w),
+            2
+        );
+        // 150px fits 1 pill + "+2" (80 + 4 + 32 = 116 <= 150), not 2 pills + "+1" (210).
+        assert_eq!(
+            super::partition_topbar_recent_pills(&widths, 150.0, gap, overflow_w),
+            1
+        );
+        // 60px cannot fit even the first pill + overflow (116) -> 0 (only "+3" if >= 32px).
+        assert_eq!(
+            super::partition_topbar_recent_pills(&widths, 60.0, gap, overflow_w),
+            0
+        );
+        // Zero / sub-pixel space -> 0.
+        assert_eq!(
+            super::partition_topbar_recent_pills(&widths, 0.5, gap, overflow_w),
+            0
+        );
     }
 }

@@ -13,6 +13,8 @@ use gpui_duckx_theme::Color;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasComicPanelImage {
     pub texture: Arc<RenderImage>,
+    /// Duplicated edge-clamp border padding (in texels per side) baked into `texture`.
+    pub edge_pad: u32,
     /// Stage-local destination bounds for the pre-baked panel texture.
     pub bounds: Bounds<Pixels>,
 }
@@ -164,12 +166,12 @@ pub(crate) fn paint_canvas_comic_grid(
                 ),
                 size: img.bounds.size,
             };
-            let _ = window.paint_image(
+            crate::clamped_image::paint_clamped_image(
+                window,
                 dst,
                 Corners::all(px(0.0)),
                 Arc::clone(&img.texture),
-                0,
-                false,
+                img.edge_pad,
             );
         }
         if draw_stroke {

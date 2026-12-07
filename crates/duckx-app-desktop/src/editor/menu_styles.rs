@@ -1,36 +1,27 @@
 //! Context menu, style presets/copy/paste, bookmarks, and toast notifications.
 
+use super::nodes::{NodeParamContextMenu, NodeParamMenuTarget};
 use super::*;
 
-use duckx_core::TextMeasurer;
+use duckx_core::{SocketDir, TextMeasurer};
 
 impl Editor {
-    /// Right-click keeps a selection that already holds the hit object, so a group stays a group.
-    pub(super) fn open_menu(
-        &mut self,
-        pointer: CanvasPointer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn prepare_open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.polygon_pending.is_some() {
             self.apply_polygon_pending();
         }
         if self.session.active_modal().is_some() {
             self.menu = None;
+            self.nodes.param_context_menu = None;
             cx.notify();
-            return;
+            return false;
         }
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
-        let hit = pointer
-            .hit
-            .as_deref()
-            .and_then(parse_object_key)
-            .filter(|id| self.session.document().object(*id).is_some());
         self.picker = None;
         self.stroke_dash_open = None;
-        self.text_paragraph_open = false;
+        self.text_bar.close_popovers();
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
         self.bento.popover_open = false;
@@ -38,6 +29,28 @@ impl Editor {
         self.cancel_rectangle_from_bounds();
         self.scheduled.view_menu = None;
         self.scheduled.color_picker = None;
+        self.nodes.param_context_menu = None;
+        self.nodes.output_popover = None;
+        self.nodes.flow.cancel();
+        true
+    }
+
+    /// Right-click keeps a selection that already holds the hit object, so a group stays a group.
+    pub(super) fn open_menu(
+        &mut self,
+        pointer: CanvasPointer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prepare_open_menu(window, cx) {
+            return;
+        }
+        let hit = pointer
+            .hit
+            .as_deref()
+            .and_then(parse_object_key)
+            .filter(|id| self.session.document().object(*id).is_some())
+            .map(|id| outermost_group(self.session.document(), id).unwrap_or(id));
         if let Some(id) = hit
             && !self.session.selection().contains(id)
         {
@@ -46,6 +59,30 @@ impl Editor {
         self.menu = Some(OpenMenu {
             target: hit,
             at: pointer.position,
+            submenu: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_node_title_menu(
+        &mut self,
+        obj_id: ObjectId,
+        stage_local: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.document().object(obj_id).is_none() {
+            return;
+        }
+        if !self.prepare_open_menu(window, cx) {
+            return;
+        }
+        if !self.session.selection().contains(obj_id) {
+            self.session.select_only(obj_id);
+        }
+        self.menu = Some(OpenMenu {
+            target: Some(obj_id),
+            at: stage_local,
             submenu: None,
         });
         cx.notify();
@@ -129,6 +166,33 @@ impl Editor {
         }
     }
 
+    pub(crate) fn make_clipping_mask(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<ObjectId> = self.session.selection().iter().collect();
+        if self.session.exec(MakeClippingMask { ids }).is_done() {
+            cx.notify();
+        } else {
+            self.show_toast(
+                SnackbarKind::Info,
+                "Need a Path on top of content to clip",
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn release_clipping_mask(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.session.selection().active().filter(|&id| {
+            is_clip_group(self.session.document(), id) && self.session.selection().len() == 1
+        }) else {
+            self.show_toast(SnackbarKind::Info, "Select a Clip Group to release", cx);
+            return;
+        };
+        if self.session.exec(ReleaseClippingMask { id }).is_done() {
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Info, "Couldn't release clipping mask", cx);
+        }
+    }
+
     fn group_menu_item(&self) -> Option<ContextMenuItem> {
         let ids: Vec<ObjectId> = self.session.selection().iter().collect();
         let can_group = ids.len() >= 2
@@ -155,6 +219,27 @@ impl Editor {
                     .with_icon("layers-intersect")
                     .with_shortcut("Ctrl+G"),
             )
+        }
+    }
+
+    fn clipping_mask_menu_item(&self) -> Option<ContextMenuItem> {
+        let ids: Vec<ObjectId> = self.session.selection().iter().collect();
+        let document = self.session.document();
+        let can_release = ids.len() == 1 && is_clip_group(document, ids[0]);
+        if can_release {
+            return Some(
+                ContextMenuItem::action("release_clipping_mask", "Release Clipping Mask")
+                    .with_icon("mask-off"),
+            );
+        }
+        let can_make = MakeClippingMask { ids: ids.clone() }.poll(document, self.session.context());
+        if can_make {
+            Some(
+                ContextMenuItem::action("make_clipping_mask", "Make Clipping Mask")
+                    .with_icon("mask"),
+            )
+        } else {
+            None
         }
     }
 
@@ -470,7 +555,7 @@ impl Editor {
             .document()
             .iter_objects()
             .filter_map(|(id, object)| {
-                let Payload::Bookmark(bm) = self.session.document().payload(object.payload())?
+                let Payload::Bookmark(bm) = self.session.document().payload_ref(object.payload())?
                 else {
                     return None;
                 };
@@ -533,6 +618,8 @@ impl Editor {
             text.font_family.as_deref(),
             text.weight,
             text.italic,
+            text.letter_spacing,
+            text.kerning,
             &sample,
             &runs,
         );
@@ -597,6 +684,11 @@ impl Editor {
                 self.paste_at(anchor_world, window, cx);
                 return;
             }
+            "paste_in_place" => {
+                self.menu = None;
+                self.paste_in_place(window, cx);
+                return;
+            }
             "duplicate" => return self.exec_menu_op(DuplicateObjects, window, cx),
             "group" => {
                 self.menu = None;
@@ -606,6 +698,16 @@ impl Editor {
             "ungroup" => {
                 self.menu = None;
                 self.ungroup_selection(cx);
+                return;
+            }
+            "make_clipping_mask" => {
+                self.menu = None;
+                self.make_clipping_mask(cx);
+                return;
+            }
+            "release_clipping_mask" => {
+                self.menu = None;
+                self.release_clipping_mask(cx);
                 return;
             }
             "rename_frame" => {
@@ -623,6 +725,12 @@ impl Editor {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.copy_image_to_system_clipboard(target, cx);
                 }
+                cx.notify();
+                return;
+            }
+            "copy_comic_panel_image" => {
+                self.menu = None;
+                let _ = self.copy_selected_comic_panel_image(cx);
                 cx.notify();
                 return;
             }
@@ -745,6 +853,12 @@ impl Editor {
                 }
                 return;
             }
+            "reset_node_params" => {
+                if let Some(target) = self.menu.take().and_then(|menu| menu.target) {
+                    self.reset_all_undriven_node_params(target, cx);
+                }
+                return;
+            }
             "copy_data" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target)
                     && let Some(Payload::TodoList(todo)) =
@@ -806,6 +920,10 @@ impl Editor {
                     .with_icon("clipboard")
                     .with_shortcut("Ctrl+V")
                     .disabled(!can_paste),
+                ContextMenuItem::action("paste_in_place", "Paste in Place")
+                    .with_icon("clipboard")
+                    .with_shortcut("Ctrl+Shift+V")
+                    .disabled(!can_paste),
             ];
         };
 
@@ -834,6 +952,14 @@ impl Editor {
         let image_count = self.selected_image_ids_for_bento().len();
         let bento_image_count = image_count;
         let rasterize_count = self.selected_rasterizable_ids().len();
+        let can_copy_comic_panel = !multi
+            && self.is_comic_edit_mode()
+            && self.comic.selected_leaf.is_some_and(|leaf| {
+                matches!(
+                    &payload,
+                    Some(Payload::ComicGrid(grid)) if grid.leaf_image(leaf).is_some()
+                )
+            });
 
         let mut items = Vec::new();
         if !multi && matches!(payload, Some(Payload::Frame(_))) {
@@ -849,6 +975,20 @@ impl Editor {
                 ContextMenuItem::action("copy_files_start", "Start Copy")
                     .with_icon("player-play")
                     .disabled(cf.from_path.is_empty() || cf.to_path.is_empty()),
+            );
+            items.push(ContextMenuItem::Separator);
+        }
+        if !multi
+            && let Some(Payload::Node(node)) = &payload
+            && node.params.has_resettable_params()
+        {
+            let can_reset = node.params.has_non_default_undriven_params(|sk| {
+                document.connection_to_input(target, sk).is_some()
+            });
+            items.push(
+                ContextMenuItem::action("reset_node_params", "Reset All Parameters")
+                    .with_icon("arrow-back-up")
+                    .disabled(!can_reset),
             );
             items.push(ContextMenuItem::Separator);
         }
@@ -880,6 +1020,10 @@ impl Editor {
                 .with_icon("clipboard")
                 .with_shortcut("Ctrl+V")
                 .disabled(!can_paste),
+            ContextMenuItem::action("paste_in_place", "Paste in Place")
+                .with_icon("clipboard")
+                .with_shortcut("Ctrl+Shift+V")
+                .disabled(!can_paste),
             ContextMenuItem::action("duplicate", "Duplicate")
                 .with_icon("copy-plus")
                 .with_shortcut("Ctrl+D"),
@@ -887,6 +1031,10 @@ impl Editor {
         ]);
 
         if let Some(item) = self.group_menu_item() {
+            items.push(item);
+            items.push(ContextMenuItem::Separator);
+        }
+        if let Some(item) = self.clipping_mask_menu_item() {
             items.push(item);
             items.push(ContextMenuItem::Separator);
         }
@@ -899,6 +1047,14 @@ impl Editor {
         if bento_image_count >= 2 {
             items
                 .push(ContextMenuItem::action("bento_grid", "Bento Grid").with_icon("layout-grid"));
+            items.push(ContextMenuItem::Separator);
+        }
+        if can_copy_comic_panel {
+            items.push(
+                ContextMenuItem::action("copy_comic_panel_image", "Copy Panel Image")
+                    .with_icon(COPY_IMAGE_ICON)
+                    .with_shortcut("Ctrl+C"),
+            );
             items.push(ContextMenuItem::Separator);
         }
         if is_single_image {
@@ -920,12 +1076,15 @@ impl Editor {
             let pip_active = self.pip_is_active(target);
             let pip_locked = pip_active && self.pip_is_locked(target, cx);
             let mut pip_sub = vec![
-                ContextMenuItem::action("pip_toggle", if pip_active { "Hide PIP" } else { "Show PIP" })
-                    .with_icon(if pip_active {
-                        "picture-in-picture-off"
-                    } else {
-                        "picture-in-picture-on"
-                    }),
+                ContextMenuItem::action(
+                    "pip_toggle",
+                    if pip_active { "Hide PIP" } else { "Show PIP" },
+                )
+                .with_icon(if pip_active {
+                    "picture-in-picture-off"
+                } else {
+                    "picture-in-picture-on"
+                }),
                 ContextMenuItem::action("pip_lock", if pip_locked { "Unlock" } else { "Lock" })
                     .with_icon(if pip_locked { "lock-open" } else { "lock" })
                     .disabled(!pip_active),
@@ -961,13 +1120,16 @@ impl Editor {
             );
         }
         if rasterize_count > 0 {
-            let rasterize_items: Vec<ContextMenuItem> = duckx_render::RasterFormat::ALL
+            let mut rasterize_items: Vec<ContextMenuItem> = duckx_render::RasterFormat::ALL
                 .into_iter()
                 .map(|format| {
                     ContextMenuItem::action(format.menu_id(), format.label())
                         .with_icon(format.icon())
                 })
                 .collect();
+            rasterize_items.push(ContextMenuItem::Separator);
+            rasterize_items
+                .push(ContextMenuItem::hint("Hold Shift to replace").with_icon("info-circle"));
             items.push(
                 ContextMenuItem::action("rasterize", "Rasterize")
                     .with_icon("texture")
@@ -1038,8 +1200,10 @@ impl Editor {
 
         items.push(ContextMenuItem::Separator);
         let is_text = !multi && matches!(payload, Some(Payload::Text(_)));
-        let all_text =
-            is_text || self.uniform_selected_ids(|p| matches!(p, Payload::Text(_))).is_some();
+        let all_text = is_text
+            || self
+                .uniform_selected_ids(|p| matches!(p, Payload::Text(_)))
+                .is_some();
         if is_text {
             items.push(
                 ContextMenuItem::action("bounding_fit", "Bounding Fit").with_icon("text-resize"),
@@ -1051,8 +1215,7 @@ impl Editor {
                     .with_icon("vector-bezier"),
             );
             items.push(
-                ContextMenuItem::action("translate_text", "Translate Text…")
-                    .with_icon("language"),
+                ContextMenuItem::action("translate_text", "Translate Text…").with_icon("language"),
             );
         }
         let is_todo_list = matches!(payload, Some(Payload::TodoList(_)));
@@ -1186,6 +1349,82 @@ impl Editor {
                 })
                 .theme(theme.clone())
                 .density(density),
+            ),
+        )
+        .with_priority(5)
+    }
+
+    pub(super) fn node_param_context_menu(
+        &self,
+        menu: &NodeParamContextMenu,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let items = match &menu.target {
+            NodeParamMenuTarget::Disconnect { .. } => vec![
+                ContextMenuItem::action("disconnect", "Disconnect").with_icon("unlink"),
+            ],
+            NodeParamMenuTarget::ResetParam { key } => {
+                let is_default = match self.session.document().object_payload(menu.object_id) {
+                    Some(Payload::Node(node)) => node.params.is_param_default(key),
+                    _ => true,
+                };
+                vec![
+                    ContextMenuItem::action("reset_param", "Reset to Default")
+                        .with_icon("arrow-back-up")
+                        .disabled(is_default),
+                ]
+            }
+        };
+        let menu_width = px(172.0);
+        let height = density.sizes().list_row + 2.0 * (theme.frame.medium.padding + 1.0);
+        let screen = self.session.context().viewport().screen_size();
+        let x = menu
+            .position
+            .x
+            .as_f32()
+            .min(screen.x - menu_width.as_f32())
+            .max(0.0);
+        let y = menu.position.y.as_f32().min(screen.y - height).max(0.0);
+        let obj_id = menu.object_id;
+        let target = menu.target.clone();
+        let view = cx.entity();
+        deferred(
+            div().absolute().left(px(x)).top(px(y)).child(
+                ContextMenu::new(items)
+                    .width(menu_width)
+                    .on_select({
+                        let view = view.clone();
+                        move |id, _, cx| {
+                            let target = target.clone();
+                            view.update(cx, |this, cx| {
+                                this.nodes.param_context_menu = None;
+                                match (id.as_ref(), target) {
+                                    ("disconnect", NodeParamMenuTarget::Disconnect { socket }) => {
+                                        this.disconnect_socket_wires(
+                                            obj_id,
+                                            SocketDir::In,
+                                            socket,
+                                            cx,
+                                        );
+                                    }
+                                    ("reset_param", NodeParamMenuTarget::ResetParam { key }) => {
+                                        this.reset_node_param(obj_id, &key, cx);
+                                    }
+                                    _ => cx.notify(),
+                                }
+                            });
+                        }
+                    })
+                    .on_dismiss(move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.nodes.param_context_menu = None;
+                            cx.notify();
+                        });
+                    })
+                    .theme(theme.clone())
+                    .density(density),
             ),
         )
         .with_priority(5)

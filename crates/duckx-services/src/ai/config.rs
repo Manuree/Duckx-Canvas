@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-const AI_CONFIG_FILE: &str = "ai_providers.json";
-
 pub const DEFAULT_TIMEOUT_SECS: u32 = 1800;
 pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u32> = 10..=7200;
 pub const DEFAULT_RETRIES: u32 = 3;
@@ -362,7 +360,7 @@ impl Default for AiConfig {
 
 impl AiConfig {
     pub fn config_path() -> PathBuf {
-        crate::style_store::config_dir().join(AI_CONFIG_FILE)
+        duckx_core::AppPaths::resolve().ai_config_path()
     }
 
     pub fn load() -> Self {
@@ -846,9 +844,13 @@ mod tests {
             ("saved-key".into(), KeySource::Saved)
         );
         assert_eq!(
-            cfg.resolved_api_key_with(|name| (name == "OPENROUTER_API_KEY")
-                .then(|| "env-key".into())),
-            ("env-key".into(), KeySource::Env("OPENROUTER_API_KEY".into()))
+            cfg.resolved_api_key_with(
+                |name| (name == "OPENROUTER_API_KEY").then(|| "env-key".into())
+            ),
+            (
+                "env-key".into(),
+                KeySource::Env("OPENROUTER_API_KEY".into())
+            )
         );
     }
 
@@ -910,10 +912,18 @@ mod tests {
 
         assert_eq!(cfg.rename_named("Fast GPU"), Ok(true));
         assert_eq!(cfg.translate_model_override(), "llama-3.2-3b");
-        assert!(!cfg.translate.model_by_provider.contains_key("named:Fast Local"));
+        assert!(
+            !cfg.translate
+                .model_by_provider
+                .contains_key("named:Fast Local")
+        );
 
         assert_eq!(cfg.delete_named().as_deref(), Some("Fast GPU"));
-        assert!(!cfg.translate.model_by_provider.contains_key("named:Fast GPU"));
+        assert!(
+            !cfg.translate
+                .model_by_provider
+                .contains_key("named:Fast GPU")
+        );
     }
 
     #[test]

@@ -113,6 +113,22 @@ impl Transform2D {
         Vec2::new(vector.x * self.scale.x, vector.y * self.scale.y).rotate(self.rotation)
     }
 
+    /// Inverse of [`Self::map_vector`].
+    pub fn unmap_vector(self, vector: Vec2) -> Vec2 {
+        let rotated = vector.rotate(-self.rotation);
+        let inv_x = if self.scale.x.abs() > 1e-8 {
+            1.0 / self.scale.x
+        } else {
+            0.0
+        };
+        let inv_y = if self.scale.y.abs() > 1e-8 {
+            1.0 / self.scale.y
+        } else {
+            0.0
+        };
+        Vec2::new(rotated.x * inv_x, rotated.y * inv_y)
+    }
+
     /// Inverse of [`Self::map_point`]. A local point may lie outside `0..size`.
     pub fn unmap_point(self, world: Vec2, size: Vec2) -> Vec2 {
         let pivot = Vec2::new(size.x * 0.5, size.y * 0.5);
@@ -205,6 +221,26 @@ mod tests {
         assert_eq!(aabb.min, Vec2::new(5.0, 6.0));
         assert_eq!(aabb.max, Vec2::new(15.0, 26.0));
         assert!(aabb.contains(Vec2::new(5.0, 6.0)));
+    }
+
+    #[test]
+    fn unmap_vector_inverts_scale_and_rotation() {
+        let scaled = Transform2D {
+            scale: Vec2::new(2.0, 2.0),
+            translation: Vec2::new(40.0, -8.0),
+            ..Transform2D::IDENTITY
+        };
+        let world = Vec2::new(10.0, 0.0);
+        assert_eq!(scaled.unmap_vector(world), Vec2::new(5.0, 0.0));
+        assert_eq!(scaled.map_vector(scaled.unmap_vector(world)), world);
+
+        let turned = Transform2D {
+            rotation: std::f32::consts::FRAC_PI_2,
+            ..Transform2D::IDENTITY
+        };
+        let local = turned.unmap_vector(Vec2::new(0.0, 10.0));
+        near(local.x, 10.0);
+        near(local.y, 0.0);
     }
 
     #[test]

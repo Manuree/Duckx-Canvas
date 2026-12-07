@@ -323,7 +323,8 @@ impl RenderOnce for AiProvidersPanel {
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
                 let u = url.clone();
-                web_btn = web_btn.on_click(move |w, cx| f(AiProvidersEvent::OpenWebsite(u.clone()), w, cx));
+                web_btn = web_btn
+                    .on_click(move |w, cx| f(AiProvidersEvent::OpenWebsite(u.clone()), w, cx));
             }
             header_actions = header_actions.child(web_btn);
         }
@@ -398,17 +399,20 @@ impl RenderOnce for AiProvidersPanel {
 
         // Inline "Add Custom Provider" row
         if props.add_provider_open {
-            let mut name_input = TextInput::new("set-ai-add-name", props.add_provider_draft.clone())
-                .placeholder("Custom provider name (e.g. Lab)")
-                .invalid(props.add_provider_error.is_some())
-                .theme(theme.clone())
-                .density(density);
+            let mut name_input =
+                TextInput::new("set-ai-add-name", props.add_provider_draft.clone())
+                    .placeholder("Custom provider name (e.g. Lab)")
+                    .invalid(props.add_provider_error.is_some())
+                    .theme(theme.clone())
+                    .density(density);
             if let Some(ref cb) = on_event {
                 let f1 = cb.clone();
                 let f2 = cb.clone();
                 let f3 = cb.clone();
                 name_input = name_input
-                    .on_change(move |v, w, cx| f1(AiProvidersEvent::AddProviderDraftChanged(v), w, cx))
+                    .on_change(move |v, w, cx| {
+                        f1(AiProvidersEvent::AddProviderDraftChanged(v), w, cx)
+                    })
                     .on_submit(move |_, w, cx| f2(AiProvidersEvent::ConfirmAddProvider, w, cx))
                     .on_escape(move |w, cx| f3(AiProvidersEvent::CancelAddProvider, w, cx));
             }
@@ -421,7 +425,8 @@ impl RenderOnce for AiProvidersPanel {
                 .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                create_btn = create_btn.on_click(move |w, cx| f(AiProvidersEvent::ConfirmAddProvider, w, cx));
+                create_btn = create_btn
+                    .on_click(move |w, cx| f(AiProvidersEvent::ConfirmAddProvider, w, cx));
             }
 
             let mut cancel_btn = Button::new("Cancel")
@@ -432,7 +437,8 @@ impl RenderOnce for AiProvidersPanel {
                 .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                cancel_btn = cancel_btn.on_click(move |w, cx| f(AiProvidersEvent::CancelAddProvider, w, cx));
+                cancel_btn =
+                    cancel_btn.on_click(move |w, cx| f(AiProvidersEvent::CancelAddProvider, w, cx));
             }
 
             let add_row = Row::new()
@@ -457,10 +463,11 @@ impl RenderOnce for AiProvidersPanel {
 
         // Custom provider settings
         if props.active_is_custom {
-            let mut custom_name = TextInput::new("set-ai-custom-name", props.custom_name_draft.clone())
-                .placeholder("Provider name")
-                .theme(theme.clone())
-                .density(density);
+            let mut custom_name =
+                TextInput::new("set-ai-custom-name", props.custom_name_draft.clone())
+                    .placeholder("Provider name")
+                    .theme(theme.clone())
+                    .density(density);
             if let Some(ref cb) = on_event {
                 let f1 = cb.clone();
                 let f2 = cb.clone();
@@ -486,18 +493,21 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                proto_dd = proto_dd.on_select(move |v, w, cx| f(AiProvidersEvent::SetCustomProtocol(v), w, cx));
+                proto_dd = proto_dd
+                    .on_select(move |v, w, cx| f(AiProvidersEvent::SetCustomProtocol(v), w, cx));
             }
 
-            let mut key_env_input = TextInput::new("set-ai-custom-key-env", props.custom_key_env.clone())
-                .mono(true)
-                .placeholder("Key env var (optional)")
-                .clearable(true)
-                .theme(theme.clone())
-                .density(density);
+            let mut key_env_input =
+                TextInput::new("set-ai-custom-key-env", props.custom_key_env.clone())
+                    .mono(true)
+                    .placeholder("Key env var (optional)")
+                    .clearable(true)
+                    .theme(theme.clone())
+                    .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                key_env_input = key_env_input.on_change(move |v, w, cx| f(AiProvidersEvent::SetCustomKeyEnv(v), w, cx));
+                key_env_input = key_env_input
+                    .on_change(move |v, w, cx| f(AiProvidersEvent::SetCustomKeyEnv(v), w, cx));
             }
 
             let mut del_btn = Button::new("Delete")
@@ -510,7 +520,8 @@ impl RenderOnce for AiProvidersPanel {
                 .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                del_btn = del_btn.on_click(move |w, cx| f(AiProvidersEvent::DeleteCustomProvider, w, cx));
+                del_btn =
+                    del_btn.on_click(move |w, cx| f(AiProvidersEvent::DeleteCustomProvider, w, cx));
             }
 
             conn_card = conn_card
@@ -529,8 +540,8 @@ impl RenderOnce for AiProvidersPanel {
         }
 
         // Endpoint URL
-        let show_reset_server = !props.server.trim().is_empty()
-            && props.server.trim() != props.default_server.as_ref();
+        let show_reset_server =
+            !props.server.trim().is_empty() && props.server.trim() != props.default_server.as_ref();
         let mut server_header = Row::new()
             .fill()
             .justify_between()
@@ -554,7 +565,8 @@ impl RenderOnce for AiProvidersPanel {
                 .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                reset_btn = reset_btn.on_click(move |w, cx| f(AiProvidersEvent::ResetServer, w, cx));
+                reset_btn =
+                    reset_btn.on_click(move |w, cx| f(AiProvidersEvent::ResetServer, w, cx));
             }
             server_header = server_header.child(reset_btn);
         }
@@ -568,7 +580,8 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            server_input = server_input.on_change(move |v, w, cx| f(AiProvidersEvent::ServerChanged(v), w, cx));
+            server_input = server_input
+                .on_change(move |v, w, cx| f(AiProvidersEvent::ServerChanged(v), w, cx));
         }
 
         conn_card = conn_card.child(server_header).child(server_input);
@@ -625,7 +638,8 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            model_input = model_input.on_change(move |v, w, cx| f(AiProvidersEvent::ModelChanged(v), w, cx));
+            model_input =
+                model_input.on_change(move |v, w, cx| f(AiProvidersEvent::ModelChanged(v), w, cx));
         }
 
         let model_options: Vec<DropdownOption> = props
@@ -651,7 +665,8 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            model_dd = model_dd.on_select(move |v, w, cx| f(AiProvidersEvent::SelectModel(v), w, cx));
+            model_dd =
+                model_dd.on_select(move |v, w, cx| f(AiProvidersEvent::SelectModel(v), w, cx));
         }
 
         let model_row = Row::new()
@@ -747,7 +762,8 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            key_input = key_input.on_change(move |v, w, cx| f(AiProvidersEvent::ApiKeyChanged(v), w, cx));
+            key_input =
+                key_input.on_change(move |v, w, cx| f(AiProvidersEvent::ApiKeyChanged(v), w, cx));
         }
 
         let mut reveal_btn = Button::icon_square(if props.api_key_revealed {
@@ -767,7 +783,8 @@ impl RenderOnce for AiProvidersPanel {
         .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            reveal_btn = reveal_btn.on_click(move |w, cx| f(AiProvidersEvent::ToggleApiKeyVisible, w, cx));
+            reveal_btn =
+                reveal_btn.on_click(move |w, cx| f(AiProvidersEvent::ToggleApiKeyVisible, w, cx));
         }
 
         let key_row = Row::new()
@@ -787,7 +804,8 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            sw_stream = sw_stream.on_toggle(move |on, w, cx| f(AiProvidersEvent::SetStreaming(on), w, cx));
+            sw_stream =
+                sw_stream.on_toggle(move |on, w, cx| f(AiProvidersEvent::SetStreaming(on), w, cx));
         }
 
         let mut max_tokens_input = TextInput::new("set-ai-max-tokens", props.max_tokens.clone())
@@ -803,7 +821,8 @@ impl RenderOnce for AiProvidersPanel {
             .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
-            max_tokens_input = max_tokens_input.on_change(move |v, w, cx| f(AiProvidersEvent::MaxTokensChanged(v), w, cx));
+            max_tokens_input = max_tokens_input
+                .on_change(move |v, w, cx| f(AiProvidersEvent::MaxTokensChanged(v), w, cx));
         }
 
         let mut timeout_input =
@@ -824,11 +843,12 @@ impl RenderOnce for AiProvidersPanel {
             });
         }
 
-        let mut retries_input = NumberInput::new("set-ai-retries", props.retries as f32, 0.0..=10.0)
-            .step(1.0)
-            .integer()
-            .theme(theme.clone())
-            .density(density);
+        let mut retries_input =
+            NumberInput::new("set-ai-retries", props.retries as f32, 0.0..=10.0)
+                .step(1.0)
+                .integer()
+                .theme(theme.clone())
+                .density(density);
         if let Some(ref cb) = on_event {
             let f = cb.clone();
             retries_input = retries_input.on_change(move |v, w, cx| {
@@ -905,7 +925,8 @@ impl RenderOnce for AiProvidersPanel {
                 .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                ctx_input = ctx_input.on_change(move |v, w, cx| f(AiProvidersEvent::ContextSizeChanged(v), w, cx));
+                ctx_input = ctx_input
+                    .on_change(move |v, w, cx| f(AiProvidersEvent::ContextSizeChanged(v), w, cx));
             }
 
             let mut sw_think = Switch::new("set-ai-think", props.think)
@@ -914,7 +935,8 @@ impl RenderOnce for AiProvidersPanel {
                 .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                sw_think = sw_think.on_toggle(move |on, w, cx| f(AiProvidersEvent::SetThink(on), w, cx));
+                sw_think =
+                    sw_think.on_toggle(move |on, w, cx| f(AiProvidersEvent::SetThink(on), w, cx));
             }
 
             opts_card = opts_card
@@ -938,16 +960,17 @@ impl RenderOnce for AiProvidersPanel {
         }
 
         if props.show_openrouter_options {
-            let mut app_input =
-                TextInput::new("set-ai-or-app", props.openrouter_app_name.clone())
-                    .width(px(240.0))
-                    .placeholder("Duckx Canvas")
-                    .clearable(true)
-                    .theme(theme.clone())
-                    .density(density);
+            let mut app_input = TextInput::new("set-ai-or-app", props.openrouter_app_name.clone())
+                .width(px(240.0))
+                .placeholder("Duckx Canvas")
+                .clearable(true)
+                .theme(theme.clone())
+                .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                app_input = app_input.on_change(move |v, w, cx| f(AiProvidersEvent::OpenRouterAppNameChanged(v), w, cx));
+                app_input = app_input.on_change(move |v, w, cx| {
+                    f(AiProvidersEvent::OpenRouterAppNameChanged(v), w, cx)
+                });
             }
 
             let mut ref_input =
@@ -960,7 +983,9 @@ impl RenderOnce for AiProvidersPanel {
                     .density(density);
             if let Some(ref cb) = on_event {
                 let f = cb.clone();
-                ref_input = ref_input.on_change(move |v, w, cx| f(AiProvidersEvent::OpenRouterRefererChanged(v), w, cx));
+                ref_input = ref_input.on_change(move |v, w, cx| {
+                    f(AiProvidersEvent::OpenRouterRefererChanged(v), w, cx)
+                });
             }
 
             opts_card = opts_card
@@ -1018,6 +1043,9 @@ mod tests {
         assert_eq!(props.active_protocol_id.as_ref(), "lmstudio");
         assert!(props.active_is_local);
         assert_eq!(props.default_server.as_ref(), "http://127.0.0.1:1234/v1");
-        assert_eq!(props.providers.first().map(|p| p.label.as_ref()), Some("Bionic LMStudio"));
+        assert_eq!(
+            props.providers.first().map(|p| p.label.as_ref()),
+            Some("Bionic LMStudio")
+        );
     }
 }

@@ -2,12 +2,12 @@
 //!
 //! Targets are captured once when a gesture starts. Samples only query them.
 
+use duckx_core::SnapKind;
 use duckx_core::{
     Axis, SNAP_TARGET_BUDGET, SnapConfig, SnapGuideOverlay, SnapPoint, SnapQuery, SnapRect,
     SnapTargets,
 };
-use duckx_core::SnapKind;
-use gpui::{Hsla, hsla};
+use gpui::Hsla;
 use gpui_duckx::{Column, Popover, PopoverPlacement, Switch};
 
 use super::*;
@@ -19,6 +19,8 @@ pub(crate) struct SnapState {
     pub bypass: bool,
     /// Options popover next to the bottom zoom control.
     pub options_open: bool,
+    /// Cached tight union rect for Translate modal so moving paths don't recompute curve bounds each tick.
+    pub translate_rect_cache: Option<(Vec<ObjectId>, ObjectId, Transform2D, SnapRect)>,
 }
 
 impl SnapState {
@@ -26,6 +28,7 @@ impl SnapState {
         self.targets = None;
         self.last_guides.clear();
         self.bypass = false;
+        self.translate_rect_cache = None;
     }
 
     pub fn close_popovers(&mut self) {
@@ -40,6 +43,7 @@ impl Default for SnapState {
             last_guides: Vec::new(),
             bypass: false,
             options_open: false,
+            translate_rect_cache: None,
         }
     }
 }
@@ -49,6 +53,7 @@ impl Editor {
         self.snap.targets = Some(self.build_targets(exclude));
         self.snap.last_guides.clear();
         self.snap.bypass = false;
+        self.snap.translate_rect_cache = None;
     }
 
     pub(super) fn end_snap(&mut self) {
@@ -103,14 +108,15 @@ impl Editor {
         let mut effective = handle_keys(keys);
         effective.alt |= duplicate;
         self.snap.bypass = keys.alt;
+        let snap_enabled = self.snap_config().enabled;
         match self.session.active_modal() {
             Some(ModalKind::Translate) => {
-                if self.snap.targets.is_none() {
+                if snap_enabled && !keys.alt && self.snap.targets.is_none() {
                     let exclude = self.selection_exclude();
                     self.begin_snap(&exclude);
                 }
                 let _ = self.session.modal_update_keys(screen, effective);
-                if keys.alt {
+                if keys.alt || !snap_enabled {
                     let _ = self.session.modal_set_snap_offset(Vec2::ZERO);
                     self.snap.last_guides.clear();
                 } else {
@@ -118,11 +124,11 @@ impl Editor {
                 }
             }
             Some(ModalKind::Scale) => {
-                if self.snap.targets.is_none() {
+                if snap_enabled && !keys.alt && self.snap.targets.is_none() {
                     let exclude = self.selection_exclude();
                     self.begin_snap(&exclude);
                 }
-                let screen = if keys.alt {
+                let screen = if keys.alt || !snap_enabled {
                     self.snap.last_guides.clear();
                     screen
                 } else {
@@ -156,10 +162,28 @@ impl Editor {
         ));
     }
 
-    fn moving_tight_rect(&self) -> Option<SnapRect> {
+    fn moving_tight_rect(&mut self) -> Option<SnapRect> {
         let ids = self.selection_exclude();
+        let first_id = *ids.first()?;
+        let first_transform = self.session.document().object(first_id)?.transform();
+        if let Some((cached_ids, anchor_id, anchor_transform, cached_rect)) =
+            &self.snap.translate_rect_cache
+            && cached_ids == &ids
+            && *anchor_id == first_id
+            && anchor_transform.rotation == first_transform.rotation
+            && anchor_transform.scale == first_transform.scale
+        {
+            let dx = f64::from(first_transform.translation.x - anchor_transform.translation.x);
+            let dy = f64::from(first_transform.translation.y - anchor_transform.translation.y);
+            return Some(SnapRect::new(
+                cached_rect.min_x() + dx,
+                cached_rect.min_y() + dy,
+                cached_rect.max_x() + dx,
+                cached_rect.max_y() + dy,
+            ));
+        }
         let mut union: Option<Aabb> = None;
-        for id in ids {
+        for &id in &ids {
             let Some(bounds) = self.session.document().object_tight_aabb(id) else {
                 continue;
             };
@@ -171,14 +195,16 @@ impl Editor {
                 },
             });
         }
-        union.map(|bounds| {
+        let rect = union.map(|bounds| {
             SnapRect::new(
                 f64::from(bounds.min.x),
                 f64::from(bounds.min.y),
                 f64::from(bounds.max.x),
                 f64::from(bounds.max.y),
             )
-        })
+        })?;
+        self.snap.translate_rect_cache = Some((ids, first_id, first_transform, rect));
+        Some(rect)
     }
 
     fn snapped_scale_screen(&mut self, screen: Vec2, shift: bool) -> Vec2 {
@@ -417,7 +443,10 @@ impl Editor {
             })
             .child({
                 let view = view.clone();
-                let sw = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Editor, bool)| {
+                let sw = |id: &'static str,
+                          label: &'static str,
+                          on: bool,
+                          set: fn(&mut Editor, bool)| {
                     let view = view.clone();
                     Switch::new(id, on)
                         .label(label)
@@ -461,6 +490,7 @@ impl Editor {
         }
         let viewport = self.session.context().viewport();
         let grid_color = to_hsla(theme.text.muted.with_alpha(0.55));
+        let accent_color = to_hsla(theme.accent);
         let mut marks = Vec::new();
         for guide in &self.snap.last_guides {
             match *guide {
@@ -481,12 +511,16 @@ impl Editor {
                             viewport.world_to_screen(Vec2::new(span_max as f32, coord as f32)),
                         ),
                     };
-                    marks.push(GuideMark::Line(from, to, guide_color(kind, grid_color)));
+                    marks.push(GuideMark::Line(
+                        from,
+                        to,
+                        guide_color(kind, grid_color, accent_color),
+                    ));
                 }
                 SnapGuideOverlay::TargetPoint { at, kind } => {
                     marks.push(GuideMark::Cross(
                         viewport.world_to_screen(Vec2::new(at.x as f32, at.y as f32)),
-                        guide_color(kind, grid_color),
+                        guide_color(kind, grid_color, accent_color),
                     ));
                 }
             }
@@ -512,15 +546,10 @@ impl Editor {
     }
 }
 
-/// VectorCraft / Illustrator smart-guide magenta (`#FF2D95`).
-fn smart_guide_magenta() -> Hsla {
-    hsla(330.0 / 360.0, 1.0, 0.59, 1.0)
-}
-
-fn guide_color(kind: SnapKind, grid_color: Hsla) -> Hsla {
+fn guide_color(kind: SnapKind, grid_color: Hsla, accent_color: Hsla) -> Hsla {
     match kind {
         SnapKind::Grid => grid_color,
-        _ => smart_guide_magenta(),
+        _ => accent_color,
     }
 }
 

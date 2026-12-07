@@ -3,6 +3,7 @@
 //! The object is the entity. Kind-specific fields live in a payload addressed
 //! by [`PayloadId`]. The [`ObjectId`] itself is the arena key, not a field.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::math::Transform2D;
@@ -34,6 +35,7 @@ pub struct Object {
     payload: PayloadId,
     generation: u64,
     key: String,
+    meta: BTreeMap<String, serde_json::Value>,
 }
 
 impl Object {
@@ -52,6 +54,7 @@ impl Object {
             payload,
             generation: 1,
             key: new_object_key(),
+            meta: BTreeMap::new(),
         }
     }
 
@@ -59,6 +62,11 @@ impl Object {
     /// leaves the generated identity in place.
     pub(crate) fn with_key(mut self, key: String) -> Self {
         self.set_key(key);
+        self
+    }
+
+    pub(crate) fn with_meta(mut self, meta: BTreeMap<String, serde_json::Value>) -> Self {
+        self.meta = meta;
         self
     }
 
@@ -75,6 +83,32 @@ impl Object {
     /// Stable identity used to match frame members across documents.
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Extension/plugin metadata attached to this object (namespaced by caller, e.g. `"plugin.myext"`).
+    pub fn meta(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.meta
+    }
+
+    pub fn meta_get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.meta.get(key)
+    }
+
+    pub(crate) fn set_meta(&mut self, key: String, value: Option<serde_json::Value>) -> bool {
+        let changed = match value {
+            Some(v) => {
+                if self.meta.get(&key) == Some(&v) {
+                    return false;
+                }
+                self.meta.insert(key, v);
+                true
+            }
+            None => self.meta.remove(&key).is_some(),
+        };
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     pub fn parent(&self) -> Option<ObjectId> {

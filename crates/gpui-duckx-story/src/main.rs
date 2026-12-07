@@ -10,7 +10,7 @@ mod stories;
 mod story_shell;
 mod theme_inspector;
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_duckx::FilesystemAssets;
 use gpui_platform::application;
 use story_shell::StoryApp;
@@ -45,7 +45,7 @@ fn main() {
             },
             |_window, cx| cx.new(StoryApp::new),
         )
-        .expect("failed to open gpui-duckx Storybook window");
+        .detach_and_log_err(cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

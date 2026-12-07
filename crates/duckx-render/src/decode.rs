@@ -111,6 +111,7 @@ struct QueueState {
 pub struct DecodeCache {
     slots: HashMap<AssetId, Slot>,
     jobs: u64,
+    ready_revision: u64,
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     rx: Receiver<DecodeEvent>,
     tx: mpsc::Sender<DecodeEvent>,
@@ -129,6 +130,7 @@ impl DecodeCache {
         Self {
             slots: HashMap::new(),
             jobs: 0,
+            ready_revision: 0,
             shared: Arc::new((Mutex::new(QueueState::default()), Condvar::new())),
             rx,
             tx,
@@ -159,6 +161,11 @@ impl DecodeCache {
     /// How many background decode jobs have been enqueued over the cache's lifetime.
     pub fn job_count(&self) -> u64 {
         self.jobs
+    }
+
+    /// Monotonically increments whenever a decode job finishes into [`Slot::Ready`].
+    pub fn ready_revision(&self) -> u64 {
+        self.ready_revision
     }
 
     /// Enqueues `id` at the back of the queue unless it is already tracked.
@@ -253,10 +260,13 @@ impl DecodeCache {
                         continue;
                     }
                     let slot = match result {
-                        Ok(payload) => Slot::Ready {
-                            decoded: payload.decoded,
-                            bgra: Some(payload.bgra),
-                        },
+                        Ok(payload) => {
+                            self.ready_revision = self.ready_revision.wrapping_add(1);
+                            Slot::Ready {
+                                decoded: payload.decoded,
+                                bgra: Some(payload.bgra),
+                            }
+                        }
                         Err(err) => Slot::Failed(err),
                     };
                     self.slots.insert(id, slot);
@@ -375,6 +385,19 @@ impl DecodeCache {
         self.slots.remove(&id).is_some()
     }
 
+    /// Stores an already-decoded image under `id`, replacing any pending or stale slot.
+    pub fn insert_ready(&mut self, id: AssetId, decoded: DecodedImage) {
+        let _ = self.cancel(id);
+        self.ready_revision = self.ready_revision.wrapping_add(1);
+        self.slots.insert(
+            id,
+            Slot::Ready {
+                decoded,
+                bgra: None,
+            },
+        );
+    }
+
     /// Cancels all pending jobs and drops all cached decoded buffers.
     pub fn clear(&mut self) {
         let _ = self.cancel_all_pending();
@@ -448,10 +471,8 @@ fn worker_loop(shared: &Arc<(Mutex<QueueState>, Condvar)>, tx: &mpsc::Sender<Dec
 
 fn decode_and_prepare(bytes: &[u8]) -> Result<DecodedPayload, String> {
     let decoded = crate::multichannel::decode_image_bytes(bytes)?;
-    let mut bgra = Vec::with_capacity(decoded.rgba.len());
-    for chunk in decoded.rgba.chunks_exact(4) {
-        bgra.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
-    }
+    let bgra = crate::alpha::rgba_to_gpu_bgra(decoded.width, decoded.height, &decoded.rgba)
+        .ok_or_else(|| "Invalid decoded RGBA buffer".to_string())?;
     Ok(DecodedPayload { decoded, bgra })
 }
 
@@ -506,6 +527,40 @@ mod tests {
         assert_eq!(cache.counts().ready, 0);
         assert!(cache.state(id).is_none());
         assert!(cache.get(id).is_none());
+    }
+
+    #[test]
+    fn decode_bleeds_gpu_bgra_without_mutating_decoded_rgba() {
+        let mut rgba_img = image::RgbaImage::new(2, 1);
+        rgba_img.put_pixel(0, 0, image::Rgba([255, 220, 0, 255]));
+        rgba_img.put_pixel(1, 0, image::Rgba([0, 0, 0, 0]));
+        let mut png = Cursor::new(Vec::new());
+        rgba_img
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .unwrap();
+        let bytes: Arc<[u8]> = Arc::from(png.into_inner().into_boxed_slice());
+        let id = duckx_core::content_digest(&bytes);
+
+        let mut cache = DecodeCache::new();
+        cache.request(id, bytes);
+        let start = Instant::now();
+        while cache.get(id).is_none() {
+            cache.poll();
+            if start.elapsed() > Duration::from_secs(2) {
+                panic!("decode timed out");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let decoded = cache.get(id).unwrap();
+        // Canonical RGBA keeps transparent pixel exact.
+        assert_eq!(&decoded.rgba[0..4], &[255, 220, 0, 255]);
+        assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 0]);
+
+        // GPU BGRA bleeds yellow RGB into the transparent neighbor while keeping A=0.
+        let (_, _, bgra) = cache.take_bgra(id).unwrap();
+        assert_eq!(&bgra[0..4], &[0, 220, 255, 255]);
+        assert_eq!(&bgra[4..8], &[0, 220, 255, 0]);
     }
 
     #[test]

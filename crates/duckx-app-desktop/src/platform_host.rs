@@ -21,6 +21,8 @@ impl TextMeasurer for GpuiTextMeasurer<'_> {
         font_family: Option<&str>,
         weight: f32,
         italic: bool,
+        _letter_spacing: f32,
+        _kerning: bool,
         text: &str,
         runs: &[TextRunStyle],
     ) -> f32 {

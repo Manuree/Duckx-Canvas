@@ -8,7 +8,7 @@
 //! - `graph/wires.json`
 //! - `assets/<sha256>.<ext>`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
@@ -18,9 +18,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, Document, FilterMode, LogicOp, MathOp,
-    NodeKind, NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution, ResizeFilter,
-    ResizeFit, SocketKey, VectorXyMode,
+    BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, Document, FilterMode,
+    LogicOp, MathOp, NodeKind, NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution,
+    ResizeFilter, ResizeFit, SocketKey, VectorXyMode,
 };
 use crate::io::{
     DocumentMeta, FileComicNode, FilePayload, IoError, SaveOptions, SavedView,
@@ -38,7 +38,6 @@ pub(crate) const NODES_PATH: &str = "graph/nodes.json";
 pub(crate) const WIRES_PATH: &str = "graph/wires.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Manifest {
     pub(crate) format: String,
     pub(crate) version: u32,
@@ -48,10 +47,11 @@ pub(crate) struct V2Manifest {
     pub(crate) app_version: String,
     pub(crate) saved_at: String,
     pub(crate) counts: V2Counts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) meta: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Counts {
     pub(crate) objects: usize,
     pub(crate) nodes: usize,
@@ -60,7 +60,6 @@ pub(crate) struct V2Counts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Canvas {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view: Option<SavedView>,
@@ -70,7 +69,6 @@ pub(crate) struct V2Canvas {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Transform {
     pub(crate) position: [f32; 2],
     pub(crate) rotation: f32,
@@ -98,7 +96,6 @@ impl From<V2Transform> for Transform2D {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Object {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -109,6 +106,8 @@ pub(crate) struct V2Object {
     pub(crate) parent: Option<String>,
     pub(crate) transform: V2Transform,
     pub(crate) data: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) meta: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +225,22 @@ pub(crate) struct V2ThresholdParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct V2ChromaKeyParams {
+    pub(crate) key_r: f32,
+    pub(crate) key_g: f32,
+    pub(crate) key_b: f32,
+    pub(crate) similarity: f32,
+    pub(crate) smoothness: f32,
+    pub(crate) spill: f32,
+    pub(crate) clip_black: f32,
+    pub(crate) clip_white: f32,
+    pub(crate) choke: f32,
+    pub(crate) feather: f32,
+    pub(crate) invert_matte: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct V2FilterParams {
     pub(crate) filter: String,
     pub(crate) radius: f32,
@@ -292,6 +307,13 @@ pub(crate) struct V2LogicParams {
     pub(crate) b: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2CreateOutlineParams {
+    #[serde(default = "default_true")]
+    pub(crate) split_by_color: bool,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -333,7 +355,6 @@ fn is_approx_one(value: &f32) -> bool {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Node {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -364,10 +385,11 @@ pub(crate) struct V2Node {
     pub(crate) params: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output: Option<V2OutputSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) meta: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct V2Wire {
     pub(crate) id: String,
     pub(crate) from: String,
@@ -382,6 +404,7 @@ pub(crate) struct V2SnapshotData {
     pub(crate) nodes: Vec<V2Node>,
     pub(crate) wires: Vec<V2Wire>,
     pub(crate) assets: Vec<(String, Arc<[u8]>)>,
+    pub(crate) extra_entries: Vec<(String, Arc<[u8]>)>,
 }
 
 pub(crate) fn asset_extension(bytes: &[u8]) -> &'static str {
@@ -443,7 +466,7 @@ fn parse_v2_asset_filename(filename: &str) -> Result<AssetId, IoError> {
 pub(crate) fn node_to_serde_parts(
     node: &NodePayload,
 ) -> (String, bool, serde_json::Value, Option<V2OutputSettings>) {
-    let kind = node.kind().as_str().to_string();
+    let mut kind = node.kind().as_str().to_string();
     let (params, output) = match &node.params {
         NodeParams::Invert { amount } => (
             serde_json::to_value(V2InvertParams { amount: *amount }).expect("serialize invert"),
@@ -572,6 +595,35 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize threshold"),
             None,
         ),
+        NodeParams::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        } => (
+            serde_json::to_value(V2ChromaKeyParams {
+                key_r: *key_r,
+                key_g: *key_g,
+                key_b: *key_b,
+                similarity: *similarity,
+                smoothness: *smoothness,
+                spill: *spill,
+                clip_black: *clip_black,
+                clip_white: *clip_white,
+                choke: *choke,
+                feather: *feather,
+                invert_matte: *invert_matte,
+            })
+            .expect("serialize chroma_key"),
+            None,
+        ),
         NodeParams::Filters { filter, radius } => (
             serde_json::to_value(V2FilterParams {
                 filter: filter.as_str().to_string(),
@@ -646,6 +698,24 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize logic"),
             None,
         ),
+        NodeParams::CreateOutline { split_by_color } => (
+            serde_json::to_value(V2CreateOutlineParams {
+                split_by_color: *split_by_color,
+            })
+            .expect("serialize create_outline"),
+            None,
+        ),
+        NodeParams::Custom(custom) => {
+            kind = if custom.type_id.starts_with("plugin:") {
+                custom.type_id.clone()
+            } else {
+                format!("plugin:{}", custom.type_id)
+            };
+            (
+                serde_json::to_value(custom).expect("serialize custom node"),
+                None,
+            )
+        }
     };
     (kind, node.collapsed, params, output)
 }
@@ -656,7 +726,10 @@ pub(crate) fn node_from_serde_parts(
     params_val: serde_json::Value,
     output: Option<V2OutputSettings>,
 ) -> Result<NodePayload, IoError> {
-    let kind = NodeKind::parse(kind_str).ok_or(IoError::Invalid("unknown node kind"))?;
+    let Some(kind) = NodeKind::parse(kind_str) else {
+        let custom = parse_custom_node_fallback(kind_str, params_val);
+        return Ok(NodePayload::from_params(NodeParams::Custom(custom), collapsed));
+    };
     if !matches!(kind, NodeKind::ImageOutput) && output.is_some() {
         return Err(IoError::Invalid(
             "unexpected output settings on non-sink node",
@@ -756,6 +829,22 @@ pub(crate) fn node_from_serde_parts(
                 threshold: p.threshold,
             }
         }
+        NodeKind::ChromaKey => {
+            let p: V2ChromaKeyParams = serde_json::from_value(params_val)?;
+            NodeParams::ChromaKey {
+                key_r: p.key_r,
+                key_g: p.key_g,
+                key_b: p.key_b,
+                similarity: p.similarity,
+                smoothness: p.smoothness,
+                spill: p.spill,
+                clip_black: p.clip_black,
+                clip_white: p.clip_white,
+                choke: p.choke,
+                feather: p.feather,
+                invert_matte: p.invert_matte,
+            }
+        }
         NodeKind::Filters => {
             let p: V2FilterParams = serde_json::from_value(params_val)?;
             let filter =
@@ -823,8 +912,39 @@ pub(crate) fn node_from_serde_parts(
             let _: V2EmptyParams = serde_json::from_value(params_val)?;
             NodeParams::NodeGroup
         }
+        NodeKind::CreateOutline => {
+            let p: V2CreateOutlineParams = serde_json::from_value(params_val)?;
+            NodeParams::CreateOutline {
+                split_by_color: p.split_by_color,
+            }
+        }
+        NodeKind::Custom => NodeParams::Custom(parse_custom_node_fallback(kind_str, params_val)),
     };
     Ok(NodePayload::from_params(params, collapsed))
+}
+
+fn parse_custom_node_fallback(kind_str: &str, params_val: serde_json::Value) -> CustomNodeData {
+    if let Ok(mut parsed) = serde_json::from_value::<CustomNodeData>(params_val.clone()) {
+        if parsed.type_id.is_empty() {
+            parsed.type_id = kind_str
+                .strip_prefix("plugin:")
+                .unwrap_or(kind_str)
+                .to_string();
+        }
+        return parsed;
+    }
+    let type_id = kind_str
+        .strip_prefix("plugin:")
+        .unwrap_or(kind_str)
+        .to_string();
+    CustomNodeData {
+        type_id,
+        title: String::new(),
+        schema_version: 1,
+        sockets: Vec::new(),
+        param_defs: Vec::new(),
+        params: params_val,
+    }
 }
 
 fn apply_saved_node_frame(
@@ -995,6 +1115,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
                     frame_locked: node.height_locked,
                     params,
                     output,
+                    meta: object.meta().clone(),
                 });
             }
             other => {
@@ -1026,6 +1147,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
                     parent,
                     transform: V2Transform::from(object.transform()),
                     data: serde_json::Value::Object(obj_map.clone()),
+                    meta: object.meta().clone(),
                 });
             }
         }
@@ -1074,12 +1196,18 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
             wires: wires.len(),
             assets: assets.len(),
         },
+        meta: document.meta().clone(),
     };
     let canvas = V2Canvas {
         view,
         selection,
         order,
     };
+    let extra_entries = document
+        .extra_archive_entries()
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+        .collect();
 
     V2SnapshotData {
         manifest,
@@ -1088,6 +1216,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
         nodes,
         wires,
         assets,
+        extra_entries,
     }
 }
 
@@ -1123,8 +1252,19 @@ pub(crate) fn write_v2_to<W: Write + std::io::Seek>(
         zip.start_file(format!("assets/{filename}"), options)?;
         zip.write_all(bytes)?;
     }
+    for (path, bytes) in &snapshot.extra_entries {
+        zip.start_file(path, deflated)?;
+        zip.write_all(bytes)?;
+    }
     zip.finish()?;
     Ok(())
+}
+
+fn is_safe_extension_entry(name: &str) -> bool {
+    (name.starts_with("extensions/") || name.starts_with("plugins/"))
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 pub(crate) type V2ArchiveData = (
@@ -1143,10 +1283,11 @@ pub(crate) fn read_v2_archive(
     let mut nodes_bytes = None;
     let mut wires_bytes = None;
     let mut asset_blobs: HashMap<String, (AssetId, Vec<u8>)> = HashMap::new();
+    let mut extra_entries: Vec<(String, Vec<u8>)> = Vec::new();
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.to_string();
         if name.ends_with('/') {
             continue;
         }
@@ -1171,6 +1312,9 @@ pub(crate) fn read_v2_archive(
                 {
                     return Err(IoError::Invalid("duplicate asset entry"));
                 }
+            }
+            _ if is_safe_extension_entry(&name) => {
+                extra_entries.push((name, buf));
             }
             _ => return Err(IoError::Invalid("unknown zip entry")),
         }
@@ -1233,6 +1377,7 @@ pub(crate) fn read_v2_archive(
         parent: Option<String>,
         transform: Transform2D,
         payload: Payload,
+        meta: BTreeMap<String, serde_json::Value>,
     }
 
     let mut records: HashMap<String, PendingRecord> =
@@ -1275,6 +1420,7 @@ pub(crate) fn read_v2_archive(
                 parent: obj.parent,
                 transform: obj.transform.into(),
                 payload,
+                meta: obj.meta,
             },
         );
     }
@@ -1300,14 +1446,18 @@ pub(crate) fn read_v2_archive(
             height,
             content_scale,
         );
-        let payload = Payload::Node(node_payload);
         let name = if node.name.trim().is_empty() {
-            NodeKind::parse(&node.kind)
-                .map(|k| k.default_title().to_string())
-                .unwrap_or_else(|| node.kind.clone())
+            match &node_payload.params {
+                NodeParams::Custom(c) if !c.title.trim().is_empty() => c.title.clone(),
+                NodeParams::Custom(c) => c.type_id.clone(),
+                _ => NodeKind::parse(&node.kind)
+                    .map(|k| k.default_title().to_string())
+                    .unwrap_or_else(|| node.kind.clone()),
+            }
         } else {
             node.name
         };
+        let payload = Payload::Node(node_payload);
         records.insert(
             node.id.clone(),
             PendingRecord {
@@ -1321,6 +1471,7 @@ pub(crate) fn read_v2_archive(
                     scale: Vec2::new(1.0, 1.0),
                 },
                 payload,
+                meta: node.meta,
             },
         );
     }
@@ -1362,6 +1513,12 @@ pub(crate) fn read_v2_archive(
     }
 
     let mut document = Document::new();
+    for (k, v) in manifest.meta {
+        document.set_meta(k, Some(v));
+    }
+    for (path, bytes) in extra_entries {
+        document.set_extra_archive_entry(path, Some(Arc::from(bytes)));
+    }
     for asset in &used_assets {
         if let Some(bytes) = blobs_by_id.get(asset) {
             let staged = document.stage_asset(bytes);
@@ -1380,6 +1537,9 @@ pub(crate) fn read_v2_archive(
         let obj_id = document
             .objects_insert_loaded_v2(rec.name, rec.key, rec.transform, z as i32, rec.payload)
             .ok_or(IoError::Invalid("could not insert v2 object"))?;
+        for (mk, mv) in rec.meta {
+            document.set_object_meta(obj_id, mk, Some(mv));
+        }
         str_to_obj.insert(rec.str_id, obj_id);
         if let Some(parent_str) = rec.parent {
             pending_parents.push((obj_id, parent_str));
@@ -1417,8 +1577,9 @@ pub(crate) fn read_v2_archive(
             .copied()
             .ok_or(IoError::Invalid("missing wire target object"))?;
         let from_socket =
-            SocketKey::parse(from_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
-        let to_socket = SocketKey::parse(to_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
+            SocketKey::intern(from_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
+        let to_socket =
+            SocketKey::intern(to_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
         // Resize used to take one Vec2 named `vector`. Width and height are separate inputs now.
         if to_socket == SocketKey::VECTOR
             && matches!(

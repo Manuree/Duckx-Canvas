@@ -34,8 +34,10 @@ impl OneShot for SetCopyFiles {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.copy_files_burst == Some(self.id)
-            && session.history.amend_copy_files(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::CopyFiles, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::CopyFiles, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -51,7 +53,7 @@ impl OneShot for SetCopyFiles {
                 after,
             }],
         );
-        session.copy_files_burst = self.coalesce.then_some(self.id);
+        session.set_single_burst(CommittedEdit::CopyFiles, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

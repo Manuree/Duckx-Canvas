@@ -224,7 +224,9 @@ impl Editor {
                     }
                     row_el
                 }))
-                .when(bottom_spacer > 0.0, |el| el.child(div().h(px(bottom_spacer))))
+                .when(bottom_spacer > 0.0, |el| {
+                    el.child(div().h(px(bottom_spacer)))
+                })
                 .into_any_element()
         };
 
@@ -285,11 +287,7 @@ impl Editor {
             .hover(move |s| s.bg(hover_bg))
             .tooltip({
                 let tip_theme = theme.clone();
-                move |_, cx| {
-                    Tooltip::new(name)
-                        .theme(tip_theme.clone())
-                        .into_view(cx)
-                }
+                move |_, cx| Tooltip::new(name).theme(tip_theme.clone()).into_view(cx)
             })
             .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -378,6 +376,8 @@ impl Editor {
             font_family: None,
             font_size: EMOJI_FONT_SIZE,
             line_height: EMOJI_BOX_SIZE,
+            letter_spacing: 0.0,
+            kerning: true,
             color: Rgba::new(1.0, 1.0, 1.0, 1.0),
             fill: Rgba::TRANSPARENT,
             stroke: Rgba::TRANSPARENT,
@@ -425,11 +425,8 @@ impl Editor {
         let place = self.emoji.placing.as_ref()?;
         let cursor = self.placement_cursor?;
         let zoom = self.session.context().viewport().zoom();
-        let bounds = centered_placement_bounds(
-            cursor,
-            Vec2::new(EMOJI_BOX_SIZE, EMOJI_BOX_SIZE),
-            zoom,
-        );
+        let bounds =
+            centered_placement_bounds(cursor, Vec2::new(EMOJI_BOX_SIZE, EMOJI_BOX_SIZE), zoom);
         let accent = to_hsla(theme.accent);
         let font_px = (EMOJI_FONT_SIZE * zoom).clamp(12.0, 256.0);
         Some(

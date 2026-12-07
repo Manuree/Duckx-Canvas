@@ -12,6 +12,7 @@ gpui_platform.workspace = true
 gpui-duckx.workspace = true
 duckx-core.workspace = true
 duckx-render.workspace = true
+duckx-services.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }
 smallvec.workspace = true
 log.workspace = true
@@ -19,16 +20,14 @@ env_logger.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation = "1"
-ocrs = "0.12"
-rten = { version = "0.24", features = ["rten_format"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest.workspace = true
 chrono.workspace = true
-emojis = "0.8"
+emojis = "0.9"
 futures = "0.3"
 # In-app updater (src/updater): semver compare, archive extraction, executable swap.
 semver = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-flate2 = "1"
+zip.workspace = true
+flate2.workspace = true
 tar = { version = "0.4", default-features = false }
 self-replace = "1"
 tempfile = "3"
@@ -40,7 +39,7 @@ gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_UI_Input_KeyboardAndMouse",

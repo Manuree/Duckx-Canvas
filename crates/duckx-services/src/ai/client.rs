@@ -56,10 +56,7 @@ pub fn models_url(endpoint: &str, kind: AiProviderKind) -> String {
 
 /// OpenAI `/chat/completions` URL.
 pub fn completions_url(endpoint: &str, kind: AiProviderKind) -> String {
-    format!(
-        "{}/chat/completions",
-        normalize_openai_base(endpoint, kind)
-    )
+    format!("{}/chat/completions", normalize_openai_base(endpoint, kind))
 }
 
 /// Native Ollama `/api/chat` URL (strips trailing `/v1` if present).
@@ -280,11 +277,8 @@ where
             return Ok(response);
         }
         let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
-        let wait = retry_after(&response).unwrap_or_else(|| {
-            base_backoff
-                .saturating_mul(factor)
-                .min(MAX_BACKOFF)
-        });
+        let wait = retry_after(&response)
+            .unwrap_or_else(|| base_backoff.saturating_mul(factor).min(MAX_BACKOFF));
         drop(response);
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("Cancelled".to_string());
@@ -416,8 +410,8 @@ pub fn complete_with_options(
                 body["think"] = json!(think);
             }
 
-            let payload =
-                serde_json::to_string(&body).map_err(|err| format!("Encode request failed: {err}"))?;
+            let payload = serde_json::to_string(&body)
+                .map_err(|err| format!("Encode request failed: {err}"))?;
             let resp = send_with_retry(retries, &url, opts.cancel, || {
                 prepare(client.post(&url), &api_key, &headers)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -627,7 +621,9 @@ mod tests {
             seen[0]
         );
         assert!(
-            seen[0].to_ascii_lowercase().contains("x-title: duckx canvas"),
+            seen[0]
+                .to_ascii_lowercase()
+                .contains("x-title: duckx canvas"),
             "{}",
             seen[0]
         );
@@ -639,7 +635,8 @@ mod tests {
             0 => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
             _ => ("200 OK", r#"{"data":[{"id":"llama3.2"}]}"#.to_string()),
         });
-        let models = list_models_at(&format!("{base}/v1"), AiProviderKind::Ollama, "", &[]).unwrap();
+        let models =
+            list_models_at(&format!("{base}/v1"), AiProviderKind::Ollama, "", &[]).unwrap();
         assert_eq!(models, vec!["llama3.2"]);
         let seen = server.join().unwrap();
         assert!(seen[0].starts_with("GET /api/tags "));
@@ -664,13 +661,15 @@ mod tests {
 
     #[test]
     fn complete_strips_think_tags_and_retries_503() {
-        let (base, server) = spawn_mock(2, |round, _| match round {
+        let (base, server) = spawn_mock(2, |round, _| {
+            match round {
             0 => ("503 Service Unavailable", r#"{"error":"busy"}"#.to_string()),
             _ => (
                 "200 OK",
                 r#"{"choices":[{"message":{"content":"<think>reasoning</think>Hello!"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
                     .to_string(),
             ),
+        }
         });
         let mut cfg = AiConfig::default();
         cfg.server = base; // bare base without /v1 -> auto-appends /v1 for LmStudio
@@ -736,10 +735,7 @@ mod tests {
                 "400 Bad Request",
                 r#"{"error":"unknown field: think"}"#.to_string(),
             ),
-            _ => (
-                "200 OK",
-                r#"{"message":{"content":"Bonjour"}}"#.to_string(),
-            ),
+            _ => ("200 OK", r#"{"message":{"content":"Bonjour"}}"#.to_string()),
         });
         let mut cfg = AiConfig::default();
         cfg.switch_provider(AiProviderKind::Ollama);

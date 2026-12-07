@@ -64,7 +64,7 @@ impl OneShot for ApplyPayloads {
     fn execute(self, session: &mut Session) -> OpResult<usize> {
         let ids: Vec<ObjectId> = self.updates.iter().map(|(id, _)| *id).collect();
         if self.coalesce
-            && session.style_burst.as_ref() == Some(&ids)
+            && session.matches_multi_burst(CommittedEdit::Style, &ids)
             && let Some(previous) = session.history.amend_style(&self.updates, &self.transforms)
         {
             for (_, after) in &self.updates {
@@ -132,7 +132,7 @@ impl OneShot for ApplyPayloads {
             return OpResult::Rejected(OpReject::PollFailed);
         }
         session.commit_held(CommittedEdit::Style, deltas);
-        session.style_burst = self.coalesce.then_some(committed_ids);
+        session.set_multi_burst(CommittedEdit::Style, committed_ids, self.coalesce);
         OpResult::Done(count)
     }
 }

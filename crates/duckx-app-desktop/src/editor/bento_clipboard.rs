@@ -6,6 +6,13 @@ use super::*;
 /// both call [`Editor::copy_image_to_system_clipboard`], so they share this icon.
 pub(crate) const COPY_IMAGE_ICON: &str = "copy";
 
+enum PastePlacement {
+    /// Center the paste around a world anchor, or the cursor / viewport pan when `None`.
+    At(Option<Vec2>),
+    /// Keep Duckx clipboard objects at their original world positions.
+    InPlace,
+}
+
 impl Editor {
     pub(super) fn prompt_image(
         &mut self,
@@ -70,6 +77,11 @@ impl Editor {
         if !self.can_dispatch_canvas_clipboard() {
             return false;
         }
+        // In Comic edit mode, Copy extracts the selected panel image so it can
+        // be pasted back as a free Image (Ctrl+Shift+V keeps its world position).
+        if self.copy_selected_comic_panel_image(cx) {
+            return true;
+        }
         match self
             .session
             .copy_selection_to_host(&mut GpuiClipboardHost(&mut *cx))
@@ -125,18 +137,38 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.paste_with_placement(PastePlacement::At(anchor_world), window, cx)
+    }
+
+    /// Paste clipboard objects at their original world positions (`Ctrl/Cmd+Shift+V`).
+    pub(crate) fn paste_in_place(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.paste_with_placement(PastePlacement::InPlace, window, cx)
+    }
+
+    fn paste_with_placement(
+        &mut self,
+        placement: PastePlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.can_dispatch_canvas_clipboard() {
             return false;
         }
         let viewport = self.session.context().viewport();
-        let base_anchor = anchor_world.unwrap_or_else(|| {
-            self.last_cursor_screen
-                .map(|screen| viewport.screen_to_world(screen))
-                .unwrap_or_else(|| viewport.pan())
-        });
+        let cursor_or_pan = self
+            .last_cursor_screen
+            .map(|screen| viewport.screen_to_world(screen))
+            .unwrap_or_else(|| viewport.pan());
 
         match clipboard::read_clipboard_action(cx) {
             ClipboardPasteAction::Bundle { token, bundle } => {
+                let base_anchor = match placement {
+                    PastePlacement::InPlace => Vec2::new(
+                        bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+                        bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+                    ),
+                    PastePlacement::At(anchor_world) => anchor_world.unwrap_or(cursor_or_pan),
+                };
                 let anchor_center = self.resolve_paste_anchor(&token, base_anchor);
                 let OpResult::Done(_) = self.session.exec(PasteObjects {
                     bundle,
@@ -154,6 +186,11 @@ impl Editor {
                 true
             }
             ClipboardPasteAction::ExternalFiles(paths) => {
+                // External files have no canvas origin; place at cursor / provided anchor.
+                let base_anchor = match placement {
+                    PastePlacement::At(Some(anchor)) => anchor,
+                    PastePlacement::At(None) | PastePlacement::InPlace => cursor_or_pan,
+                };
                 self.place_files_at(base_anchor, &paths, false, false, Some(window), cx)
             }
             ClipboardPasteAction::ExternalImage {
@@ -162,6 +199,10 @@ impl Editor {
                 height,
                 hash_token,
             } => {
+                let base_anchor = match placement {
+                    PastePlacement::At(Some(anchor)) => anchor,
+                    PastePlacement::At(None) | PastePlacement::InPlace => cursor_or_pan,
+                };
                 let anchor = self.resolve_paste_anchor(&hash_token, base_anchor);
                 let (w, h) = fit_edge(width, height, IMAGE_MAX);
                 let translation = Vec2::new(anchor.x - w * 0.5, anchor.y - h * 0.5);
@@ -194,6 +235,10 @@ impl Editor {
                 }
             }
             ClipboardPasteAction::ExternalText { text, hash_token } => {
+                let base_anchor = match placement {
+                    PastePlacement::At(Some(anchor)) => anchor,
+                    PastePlacement::At(None) | PastePlacement::InPlace => cursor_or_pan,
+                };
                 let anchor = self.resolve_paste_anchor(&hash_token, base_anchor);
                 let mut text_obj = Text::new(text);
                 self.styles.recent.apply_to_text(&mut text_obj);
@@ -302,7 +347,7 @@ impl Editor {
         }
         self.picker = None;
         self.stroke_dash_open = None;
-        self.text_paragraph_open = false;
+        self.text_bar.close_popovers();
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
         self.cancel_rectangle_from_bounds();

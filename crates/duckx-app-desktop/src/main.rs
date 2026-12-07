@@ -4,6 +4,7 @@
 
 mod ai;
 mod clipboard;
+mod clip_mask;
 mod comic;
 mod copy_files;
 mod copy_files_modal;
@@ -13,7 +14,9 @@ mod custom_svg;
 mod editor;
 mod emoji_library;
 mod file_ops;
+mod font_store;
 mod images;
+mod masked_image_cache;
 mod picker;
 mod pip_native;
 mod pip_window;
@@ -32,7 +35,7 @@ mod updater;
 use std::path::PathBuf;
 
 use editor::Editor;
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_duckx::FilesystemAssets;
 use gpui_platform::application;
 
@@ -81,7 +84,7 @@ fn main() {
                 cx.new(|cx| Editor::new(initial, window, cx))
             },
         )
-        .expect("failed to open Duckx Canvas");
+        .detach_and_log_err(cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

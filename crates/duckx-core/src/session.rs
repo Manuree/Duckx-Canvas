@@ -6,8 +6,22 @@
 use crate::ObjectId;
 use crate::context::{Context, EditorMode, Selection, ToolKind, Viewport};
 use crate::data::Document;
+use crate::events::SessionEvent;
 use crate::math::Vec2;
-use crate::ops::{ActiveModalOp, History};
+use crate::ops::{ActiveModalOp, CommittedEdit, History, ObjectDelta};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveBurst {
+    Single(CommittedEdit, ObjectId),
+    Multi(CommittedEdit, Vec<ObjectId>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveTransaction {
+    pub(crate) label: Option<String>,
+    pub(crate) epoch_before: u64,
+    pub(crate) deltas: Vec<ObjectDelta>,
+}
 
 /// One open canvas and the view editing it.
 #[derive(Debug)]
@@ -22,36 +36,12 @@ pub struct Session {
     pub(crate) next_epoch: u64,
     /// Epoch last written to a package. Equal to [`Self::epoch`] when the document is saved.
     pub(crate) saved_epoch: u64,
-    /// Object whose latest [`crate::CommittedEdit::Text`] step may still be amended.
-    pub(crate) text_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::CodeBlock`] step may still be amended.
-    pub(crate) code_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::Markdown`] step may still be amended.
-    pub(crate) markdown_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::Bookmark`] step may still be amended.
-    pub(crate) bookmark_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::TodoList`] step may still be amended.
-    pub(crate) todo_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::ScheduledTasks`] step may still be amended.
-    pub(crate) scheduled_tasks_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::CopyFiles`] step may still be amended.
-    pub(crate) copy_files_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::AsciiArtboard`] step may still be amended.
-    pub(crate) ascii_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::ComicGrid`] step may still be amended.
-    pub(crate) comic_grid_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::Path`] step may still be amended.
-    pub(crate) path_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::Draw`] step may still be amended.
-    pub(crate) draw_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::Line`] step may still be amended.
-    pub(crate) line_burst: Option<ObjectId>,
-    /// Object whose latest [`crate::CommittedEdit::Node`] step may still be amended.
-    pub(crate) node_burst: Option<ObjectId>,
-    /// Objects whose latest [`crate::CommittedEdit::BentoArrange`] step may still be amended.
-    pub(crate) bento_burst: Option<Vec<ObjectId>>,
-    /// Payload ids whose latest [`crate::CommittedEdit::Style`] step may still be amended.
-    pub(crate) style_burst: Option<Vec<ObjectId>>,
+    /// Latest single- or multi-object edit burst that may still coalesce into one undo step.
+    pub(crate) active_burst: Option<ActiveBurst>,
+    /// Open undo transaction grouping multiple operators into one undo entry.
+    pub(crate) transaction: Option<ActiveTransaction>,
+    pub(crate) event_recording: bool,
+    pub(crate) events: Vec<SessionEvent>,
 }
 
 impl Session {
@@ -64,21 +54,10 @@ impl Session {
             epoch: 0,
             next_epoch: 0,
             saved_epoch: 0,
-            text_burst: None,
-            code_burst: None,
-            markdown_burst: None,
-            bookmark_burst: None,
-            todo_burst: None,
-            scheduled_tasks_burst: None,
-            copy_files_burst: None,
-            ascii_burst: None,
-            comic_grid_burst: None,
-            path_burst: None,
-            draw_burst: None,
-            line_burst: None,
-            node_burst: None,
-            bento_burst: None,
-            style_burst: None,
+            active_burst: None,
+            transaction: None,
+            event_recording: false,
+            events: Vec::new(),
         }
     }
 
@@ -118,40 +97,91 @@ impl Session {
         self.epoch = 0;
         self.next_epoch = 0;
         self.saved_epoch = 0;
-        self.text_burst = None;
-        self.code_burst = None;
-        self.markdown_burst = None;
-        self.bookmark_burst = None;
-        self.todo_burst = None;
-        self.scheduled_tasks_burst = None;
-        self.copy_files_burst = None;
-        self.ascii_burst = None;
-        self.comic_grid_burst = None;
-        self.path_burst = None;
-        self.draw_burst = None;
-        self.line_burst = None;
-        self.node_burst = None;
-        self.bento_burst = None;
-        self.style_burst = None;
+        self.active_burst = None;
+        self.transaction = None;
+        self.push_event(SessionEvent::DocumentReplaced { epoch: 0 });
     }
 
     /// Stops the next text, path, draw, or line edit from folding into the previous one.
     pub fn break_text_burst(&mut self) {
-        self.text_burst = None;
-        self.code_burst = None;
-        self.markdown_burst = None;
-        self.bookmark_burst = None;
-        self.todo_burst = None;
-        self.scheduled_tasks_burst = None;
-        self.copy_files_burst = None;
-        self.ascii_burst = None;
-        self.comic_grid_burst = None;
-        self.path_burst = None;
-        self.draw_burst = None;
-        self.line_burst = None;
-        self.node_burst = None;
-        self.bento_burst = None;
-        self.style_burst = None;
+        self.active_burst = None;
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.is_some()
+    }
+
+    pub fn set_event_recording(&mut self, enabled: bool) {
+        self.event_recording = enabled;
+        if !enabled {
+            self.events.clear();
+        }
+    }
+
+    pub fn event_recording(&self) -> bool {
+        self.event_recording
+    }
+
+    pub fn drain_events(&mut self) -> Vec<SessionEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn push_event(&mut self, event: SessionEvent) {
+        if self.event_recording {
+            self.events.push(event);
+        }
+    }
+
+    fn emit_selection_changed(&mut self) {
+        if self.event_recording {
+            let selected = self.selection().iter().collect();
+            self.events.push(SessionEvent::SelectionChanged { selected });
+        }
+    }
+
+    pub(crate) fn matches_single_burst(&self, kind: CommittedEdit, id: ObjectId) -> bool {
+        self.transaction.is_none()
+            && matches!(self.active_burst, Some(ActiveBurst::Single(k, burst_id)) if k == kind && burst_id == id)
+    }
+
+    pub(crate) fn set_single_burst(&mut self, kind: CommittedEdit, id: ObjectId, coalesce: bool) {
+        if coalesce && self.transaction.is_none() {
+            self.active_burst = Some(ActiveBurst::Single(kind, id));
+        } else {
+            self.active_burst = None;
+        }
+    }
+
+    pub(crate) fn matches_multi_burst(&self, kind: CommittedEdit, ids: &[ObjectId]) -> bool {
+        self.transaction.is_none()
+            && matches!(&self.active_burst, Some(ActiveBurst::Multi(k, burst_ids)) if *k == kind && burst_ids.as_slice() == ids)
+    }
+
+    pub(crate) fn set_multi_burst(
+        &mut self,
+        kind: CommittedEdit,
+        ids: Vec<ObjectId>,
+        coalesce: bool,
+    ) {
+        if coalesce && self.transaction.is_none() {
+            self.active_burst = Some(ActiveBurst::Multi(kind, ids));
+        } else {
+            self.active_burst = None;
+        }
+    }
+
+    pub(crate) fn clear_burst(&mut self) {
+        self.active_burst = None;
+    }
+
+    pub(crate) fn clear_burst_unless(&mut self, kind: CommittedEdit) {
+        let keep = match &self.active_burst {
+            Some(ActiveBurst::Single(k, _)) | Some(ActiveBurst::Multi(k, _)) => *k == kind,
+            None => false,
+        };
+        if !keep {
+            self.active_burst = None;
+        }
     }
 
     pub fn document(&self) -> &Document {
@@ -180,6 +210,36 @@ impl Session {
         self.modal.as_ref().map(ActiveModalOp::kind)
     }
 
+    /// True while a modal translate gesture has spawned Alt-drag duplicates.
+    pub fn modal_has_duplicates(&self) -> bool {
+        matches!(
+            self.modal.as_ref(),
+            Some(ActiveModalOp::Translate(modal)) if modal.has_duplicates()
+        )
+    }
+
+    /// True when the active modal can add/remove objects or mutate payload fields.
+    pub fn modal_affects_structure_or_payload(&self) -> bool {
+        match self.modal.as_ref() {
+            Some(ActiveModalOp::PayloadEdit(_)) | Some(ActiveModalOp::Scale(_)) => true,
+            Some(ActiveModalOp::Translate(modal)) => modal.has_duplicates(),
+            Some(ActiveModalOp::Rotate(_)) | Some(ActiveModalOp::LineEndpoint(_)) | None => false,
+        }
+    }
+
+    /// True when the active modal changes object geometry, rotation, scale, or membership.
+    /// Pure single/multi-object translation without duplicates returns `false`.
+    pub fn modal_affects_geometry(&self) -> bool {
+        match self.modal.as_ref() {
+            Some(ActiveModalOp::Scale(_))
+            | Some(ActiveModalOp::Rotate(_))
+            | Some(ActiveModalOp::LineEndpoint(_))
+            | Some(ActiveModalOp::PayloadEdit(_)) => true,
+            Some(ActiveModalOp::Translate(modal)) => modal.has_duplicates(),
+            None => false,
+        }
+    }
+
     pub fn selection(&self) -> &Selection {
         self.context.selection()
     }
@@ -198,6 +258,7 @@ impl Session {
             return false;
         }
         self.context.selection_mut().select_only(id);
+        self.emit_selection_changed();
         true
     }
 
@@ -207,15 +268,24 @@ impl Session {
             return false;
         }
         self.context.selection_mut().select_add(id);
+        self.emit_selection_changed();
         true
     }
 
     pub fn deselect(&mut self, id: ObjectId) -> bool {
-        self.context.selection_mut().deselect(id)
+        let changed = self.context.selection_mut().deselect(id);
+        if changed {
+            self.emit_selection_changed();
+        }
+        changed
     }
 
     pub fn clear_selection(&mut self) {
+        let was_empty = self.selection().is_empty();
         self.context.selection_mut().clear();
+        if !was_empty {
+            self.emit_selection_changed();
+        }
     }
 
     /// Toggles `id` in the selection. Adding makes it active.
@@ -233,20 +303,44 @@ impl Session {
 
     /// Replaces the selection with the live ids, in the given order. The last one is active.
     pub fn select_set(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
-        self.clear_selection();
+        self.context.selection_mut().clear();
         for id in ids {
             if self.document.object(id).is_some() {
                 self.context.selection_mut().select_add(id);
             }
         }
+        self.emit_selection_changed();
+    }
+
+    /// Sets or clears the Key Object among the current multi-selection.
+    pub fn set_key_object(&mut self, id: Option<ObjectId>) -> bool {
+        let changed = self.context.selection_mut().set_key(id);
+        if changed {
+            self.emit_selection_changed();
+        }
+        changed
+    }
+
+    /// Toggles `id` as the Key Object among the current multi-selection.
+    pub fn toggle_key_object(&mut self, id: ObjectId) -> bool {
+        let changed = self.context.selection_mut().toggle_key(id);
+        if changed {
+            self.emit_selection_changed();
+        }
+        changed
     }
 
     /// Appends live ids that are not already selected. New ids become active in order.
     pub fn select_extend(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        let mut changed = false;
         for id in ids {
             if self.document.object(id).is_some() && !self.selection().contains(id) {
                 self.context.selection_mut().select_add(id);
+                changed = true;
             }
+        }
+        if changed {
+            self.emit_selection_changed();
         }
     }
 

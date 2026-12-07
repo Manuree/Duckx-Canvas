@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use duckx_core::{AssetId, ObjectId, Payload, Session};
 use gpui::{
-    AnyElement, Context, ImageSource, IntoElement, ObjectFit, ParentElement, RenderImage,
-    SharedString, Styled, StyledImage, Window, div, img, px,
+    AnyElement, Context, IntoElement, ObjectFit, ParentElement, RenderImage, SharedString, Styled,
+    Window, div, px,
 };
-use gpui_duckx::{AssetEntry, FrameTier, ModalBackdrop, SnackbarKind, Theme};
+use gpui_duckx::{AssetEntry, ClampedImage, FrameTier, ModalBackdrop, SnackbarKind, Theme};
 
 use super::Editor;
 
@@ -220,7 +220,7 @@ impl Editor {
         false
     }
 
-    fn focus_keys_blocked(&self) -> bool {
+    pub(super) fn focus_keys_blocked(&self) -> bool {
         self.inline_edit.target.is_some()
             || self.crop.is_open()
             || self.chrome.settings_open
@@ -246,6 +246,7 @@ impl Editor {
                     .viewport_mut()
                     .set_zoom(UNFOCUS_ZOOM);
                 self.viewport_focus_restore = false;
+                self.note_zoom_interaction(cx);
             } else {
                 self.show_toast(SnackbarKind::Info, "Nothing to focus", cx);
             }
@@ -255,6 +256,7 @@ impl Editor {
         if self.fit_objects(&ids) {
             self.viewport_focus_restore = true;
             self.quick_look = None;
+            self.note_zoom_interaction(cx);
         } else {
             self.show_toast(SnackbarKind::Info, "Nothing to focus", cx);
         }
@@ -289,6 +291,7 @@ impl Editor {
         self.session.select_only(object_id);
         if self.fit_objects(&[object_id]) {
             self.viewport_focus_restore = true;
+            self.note_zoom_interaction(cx);
         }
         self.quick_look = None;
         self.set_tool("select", window, cx);
@@ -361,8 +364,9 @@ impl Editor {
 }
 
 fn quick_look_image(image: Arc<RenderImage>) -> impl IntoElement {
-    img(ImageSource::Render(image))
-        .size_full()
+    let edge_pad = crate::images::gpu_image_edge_pad(&image);
+    ClampedImage::new(image)
+        .edge_pad(edge_pad)
         .object_fit(ObjectFit::Contain)
 }
 

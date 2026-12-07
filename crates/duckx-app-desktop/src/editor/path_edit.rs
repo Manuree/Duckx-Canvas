@@ -450,7 +450,15 @@ impl Editor {
                 self.activate_path_select_tool(cx);
                 true
             }
-            EditorMode::Object if self.selected_path().is_some() => {
+            EditorMode::Object
+                if self.selected_path().is_some()
+                    || self
+                        .session
+                        .context()
+                        .selection()
+                        .active()
+                        .is_some_and(|id| is_clip_group(self.session.document(), id)) =>
+            {
                 self.enter_path_edit(None);
                 self.activate_path_select_tool(cx);
                 true
@@ -505,22 +513,32 @@ impl Editor {
                     self.enter_comic_edit_mode(target_id);
                     return;
                 }
+                Some(Payload::Group(_)) if is_clip_group(self.session.document(), target_id) => {
+                    self.enter_path_edit(Some(target_id));
+                    return;
+                }
                 _ => {}
             }
         }
         self.enter_path_edit(id);
     }
 
+    /// Resolves a Clip Group selection to its mask path so Tab can open normal path edit.
+    pub(crate) fn path_edit_target_id(&self, id: ObjectId) -> Option<ObjectId> {
+        let document = self.session.document();
+        if is_clip_group(document, id) {
+            return clip_mask_id(document, id);
+        }
+        matches!(document.object_payload(id), Some(Payload::Path(_))).then_some(id)
+    }
+
     pub(crate) fn enter_path_edit(&mut self, id: Option<ObjectId>) {
-        let Some(id) = id.or_else(|| self.session.context().selection().active()) else {
+        let Some(selected) = id.or_else(|| self.session.context().selection().active()) else {
             return;
         };
-        if !matches!(
-            self.session.document().object_payload(id),
-            Some(Payload::Path(_))
-        ) {
+        let Some(id) = self.path_edit_target_id(selected) else {
             return;
-        }
+        };
         self.session.select_only(id);
         self.session.set_mode(EditorMode::EditPath);
         self.path_edit.points.clear();
@@ -534,6 +552,14 @@ impl Editor {
     }
 
     pub(crate) fn exit_path_edit(&mut self) {
+        // After editing a Clip Group mask, reselect the group (Illustrator-style).
+        let restore_clip_group = (self.session.context().mode() == EditorMode::EditPath)
+            .then(|| self.session.context().selection().active())
+            .flatten()
+            .and_then(|id| {
+                let parent = self.session.document().object(id)?.parent()?;
+                is_clip_group(self.session.document(), parent).then_some(parent)
+            });
         if self.session.context().mode() == EditorMode::EditPath {
             self.session.set_mode(EditorMode::Object);
             self.path_edit.pen = None;
@@ -545,6 +571,9 @@ impl Editor {
         self.path_edit.round_open = false;
         self.path_edit.layer_open = false;
         self.stroke_dash_open = None;
+        if let Some(group) = restore_clip_group {
+            self.session.select_only(group);
+        }
     }
 
     /// Select tool inside edit mode: handles, anchors, then a point marquee.
@@ -807,7 +836,7 @@ impl Editor {
 
     pub(super) fn confirm_pen(&mut self, cx: &mut Context<Self>) {
         if self.crop.is_open() {
-            self.apply_crop(cx);
+            self.apply_crop(false, cx);
             return;
         }
         if self.polygon_pending.is_some() {
@@ -1705,7 +1734,11 @@ fn hit_edit_target(
     if let Some((contour, index, inbound, _)) = best_handle {
         return (contour, Some((index, inbound)), None);
     }
-    (prefer.min(outline.contours.len().saturating_sub(1)), None, None)
+    (
+        prefer.min(outline.contours.len().saturating_sub(1)),
+        None,
+        None,
+    )
 }
 
 fn hit_any_outline_anchor(
@@ -1749,7 +1782,11 @@ fn hit_any_outline_segment(
         };
         // Approximate distance via the chosen segment's sample at t isn't exposed;
         // fall back to preferring the active contour, then first hit order.
-        let dist = if contour == prefer { 0.0 } else { 1.0 + contour as f32 };
+        let dist = if contour == prefer {
+            0.0
+        } else {
+            1.0 + contour as f32
+        };
         let take = match best {
             None => true,
             Some((_, _, _, best_d)) => dist < best_d,

@@ -4,11 +4,13 @@
 //! Heavy image pipelines are pulled from Output sinks via `duckx-render::NodeEvalEngine`.
 //! Fast scalar nodes (`Value`, `Math`, object metadata sockets) evaluate synchronously here.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 
 use crate::data::document::{Document, DocumentError};
 use crate::data::node_payload::{
-    BlankBackground, BlankUnit, ImageInputSource, NodeKind, NodeParams, VectorXyMode,
+    BlankBackground, BlankUnit, ChannelMode, ImageInputSource, MAX_CUSTOM_CHANNELS, NodeKind,
+    NodeParams, VectorXyMode,
 };
 use crate::data::nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, find_socket, input_accepts,
@@ -96,6 +98,67 @@ fn parse_blank_background(text: &str) -> Option<BlankBackground> {
     BlankBackground::parse(text.trim().to_ascii_lowercase().as_str())
 }
 
+const MAX_PIXEL_DIM: u32 = 16_384;
+
+fn clamp_pixel_dim(value: f32) -> u32 {
+    if !value.is_finite() {
+        return 1;
+    }
+    value.round().clamp(1.0, MAX_PIXEL_DIM as f32) as u32
+}
+
+fn full_transform_canvas_size(
+    src_w: u32,
+    src_h: u32,
+    x: f32,
+    y: f32,
+    rotation: f32,
+    scale: f32,
+) -> (u32, u32) {
+    let src_w = src_w.max(1);
+    let src_h = src_h.max(1);
+    let scale = if scale.is_finite() && scale.abs() > 1e-4 {
+        scale
+    } else {
+        1.0
+    };
+    let cx = src_w as f32 * 0.5;
+    let cy = src_h as f32 * 0.5;
+    let (s, c) = rotation.to_radians().sin_cos();
+    let mut max_x = src_w as f32;
+    let mut max_y = src_h as f32;
+    let corners = [
+        (0.0, 0.0),
+        (src_w as f32, 0.0),
+        (0.0, src_h as f32),
+        (src_w as f32, src_h as f32),
+    ];
+    for (px, py) in corners {
+        let dx = (px - cx) * scale;
+        let dy = (py - cy) * scale;
+        let mx = (dx * c - dy * s) + cx + x;
+        let my = (dx * s + dy * c) + cy + y;
+        if mx.is_finite() {
+            max_x = max_x.max(mx);
+        }
+        if my.is_finite() {
+            max_y = max_y.max(my);
+        }
+    }
+    let extent = |val: f32| -> u32 {
+        if !val.is_finite() {
+            return 1;
+        }
+        let rounded = val.ceil().max(1.0);
+        if rounded >= MAX_PIXEL_DIM as f32 {
+            MAX_PIXEL_DIM
+        } else {
+            rounded as u32
+        }
+    };
+    (extent(max_x), extent(max_y))
+}
+
 /// First socket of `ty` in `dir`. A socket named `prefer_first` wins, then `prefer_second`.
 fn pick_splice_socket(
     defs: &[SocketDef],
@@ -145,10 +208,17 @@ impl Document {
             .any(|(_, connection)| connection.to_object == id && connection.to_socket == socket)
     }
 
-    /// Returns the static socket schema for `id`, or `&[]` if missing.
-    pub fn object_sockets(&self, id: ObjectId) -> &'static [SocketDef] {
+    /// True when an output socket has at least one outgoing connection.
+    pub fn has_outgoing_connection(&self, id: ObjectId, socket: SocketKey) -> bool {
+        self.connections
+            .iter()
+            .any(|(_, connection)| connection.from_object == id && connection.from_socket == socket)
+    }
+
+    /// Returns the socket schema for `id`, or an empty slice if missing.
+    pub fn object_sockets(&self, id: ObjectId) -> Cow<'static, [SocketDef]> {
         let Some(payload) = self.object_payload(id) else {
-            return &[];
+            return Cow::Borrowed(&[]);
         };
         socket_defs(&payload)
     }
@@ -159,15 +229,16 @@ impl Document {
         id: ObjectId,
         key: SocketKey,
         dir: SocketDir,
-    ) -> Option<&'static SocketDef> {
+    ) -> Option<SocketDef> {
         let payload = self.object_payload(id)?;
         find_socket(&payload, key, dir)
     }
 
     /// Returns all output sockets declared by `id`.
-    pub fn object_outputs(&self, id: ObjectId) -> Vec<&'static SocketDef> {
+    pub fn object_outputs(&self, id: ObjectId) -> Vec<SocketDef> {
         self.object_sockets(id)
             .iter()
+            .copied()
             .filter(|def| def.dir == SocketDir::Out)
             .collect()
     }
@@ -179,7 +250,7 @@ impl Document {
         from_object: ObjectId,
         from_socket: SocketKey,
         to_object: ObjectId,
-    ) -> Vec<&'static SocketDef> {
+    ) -> Vec<SocketDef> {
         if from_object == to_object {
             return Vec::new();
         }
@@ -191,6 +262,7 @@ impl Document {
         }
         self.object_sockets(to_object)
             .iter()
+            .copied()
             .filter(|def| def.dir == SocketDir::In && input_accepts(from_def.ty, def))
             .collect()
     }
@@ -203,7 +275,7 @@ impl Document {
         to_object: ObjectId,
         to_socket: SocketKey,
         from_object: ObjectId,
-    ) -> Vec<&'static SocketDef> {
+    ) -> Vec<SocketDef> {
         if from_object == to_object {
             return Vec::new();
         }
@@ -215,7 +287,8 @@ impl Document {
         }
         self.object_sockets(from_object)
             .iter()
-            .filter(|def| def.dir == SocketDir::Out && input_accepts(def.ty, to_def))
+            .copied()
+            .filter(|def| def.dir == SocketDir::Out && input_accepts(def.ty, &to_def))
             .collect()
     }
 
@@ -239,20 +312,50 @@ impl Document {
         let defs = node_socket_defs(params);
         WireSplice {
             input: pick_splice_socket(
-                defs,
+                &defs,
                 SocketDir::In,
                 from_def.ty,
                 connection.from_socket,
                 connection.to_socket,
             ),
             output: pick_splice_socket(
-                defs,
+                &defs,
                 SocketDir::Out,
                 to_def.ty,
                 connection.to_socket,
                 connection.from_socket,
             ),
         }
+    }
+
+    /// Which sockets on an existing node `node_id` can splice onto `connection`.
+    ///
+    /// Reuses [`Document::wire_splice`] for socket selection, then rejects when
+    /// `node_id` is already an endpoint of `connection`, any chosen splice socket
+    /// is already wired, or reconnecting either side would create a cycle.
+    pub fn wire_splice_for_node(&self, node_id: ObjectId, connection: Connection) -> WireSplice {
+        if connection.from_object == node_id || connection.to_object == node_id {
+            return WireSplice::default();
+        }
+        let Some(Payload::Node(node)) = self.object_payload(node_id) else {
+            return WireSplice::default();
+        };
+        let splice = self.wire_splice(connection, &node.params);
+        if !splice.connects() {
+            return WireSplice::default();
+        }
+        if let Some(in_key) = splice.input
+            && (self.is_driven(node_id, in_key) || self.reaches(node_id, connection.from_object))
+        {
+            return WireSplice::default();
+        }
+        if let Some(out_key) = splice.output
+            && (self.has_outgoing_connection(node_id, out_key)
+                || self.reaches(connection.to_object, node_id))
+        {
+            return WireSplice::default();
+        }
+        splice
     }
 
     pub fn connections_from(&self, id: ObjectId) -> Vec<(ConnectionId, Connection)> {
@@ -333,8 +436,8 @@ impl Document {
 
     /// Replaces the stored image asset on an Image object.
     ///
-    /// `asset` must already live in the asset store. Image objects are source-only,
-    /// so replacing their stored asset always succeeds and bumps their generation.
+    /// `asset` must already live in the asset store. Replacing the stored asset
+    /// updates the object's pixels and bumps its generation.
     pub fn set_image_asset(&mut self, id: ObjectId, asset: AssetId) -> Result<(), DocumentError> {
         let Some(object) = self.objects.get(id) else {
             return Err(DocumentError::MissingObject(id));
@@ -361,18 +464,66 @@ impl Document {
         Ok(())
     }
 
+    /// Returns all canvas [`Payload::Image`] objects connected to `sink_id`'s `RGBA` output.
+    pub fn connected_image_preview_targets(&self, sink_id: ObjectId) -> Vec<ObjectId> {
+        let mut targets: Vec<ObjectId> = self
+            .connections_from(sink_id)
+            .into_iter()
+            .filter(|(_, conn)| {
+                conn.from_socket == SocketKey::IMAGE
+                    && conn.to_socket == SocketKey::IMAGE
+                    && matches!(self.object_payload(conn.to_object), Some(Payload::Image(_)))
+            })
+            .map(|(_, conn)| conn.to_object)
+            .collect();
+        targets.sort_by_key(|id| (id.index(), id.generation()));
+        targets.dedup();
+        targets
+    }
+
+    /// Returns all canvas [`Payload::Path`] objects connected to `source_id`'s `Path` output.
+    pub fn connected_path_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
+        let mut targets: Vec<ObjectId> = self
+            .connections_from(source_id)
+            .into_iter()
+            .filter(|(_, conn)| {
+                conn.from_socket == SocketKey::PATH
+                    && conn.to_socket == SocketKey::PATH
+                    && matches!(self.object_payload(conn.to_object), Some(Payload::Path(_)))
+            })
+            .map(|(_, conn)| conn.to_object)
+            .collect();
+        targets.sort_by_key(|id| (id.index(), id.generation()));
+        targets.dedup();
+        targets
+    }
+
+    /// Resolves the incoming `Text` source feeding `node_id`'s `text` input socket.
+    ///
+    /// If wired to a canvas `Payload::Text` object, returns its full styled [`Text`] payload;
+    /// otherwise evaluates lightweight text/scalar outputs into a default [`Text`] box.
+    pub fn connected_text_source(&self, node_id: ObjectId) -> Option<(ObjectId, crate::Text)> {
+        let (_, conn) = self.connection_to_input(node_id, SocketKey::TEXT)?;
+        if let Some(Payload::Text(text)) = self.object_payload(conn.from_object) {
+            return Some((conn.from_object, text));
+        }
+        let val = self.eval_lightweight_output(conn.from_object, conn.from_socket)?;
+        Some((conn.from_object, crate::Text::new(val.format_compact())))
+    }
+
     /// Returns all upstream objects feeding `sink` (including `sink`) in deterministic
     /// topological order (upstream dependencies before dependents).
     pub fn upstream_subgraph(&self, sink: ObjectId) -> Vec<ObjectId> {
         let mut order = Vec::new();
         let mut visited = HashSet::new();
         let mut stack = HashSet::new();
-        self.visit_upstream(sink, &mut visited, &mut stack, &mut order);
+        self.visit_upstream(sink, sink, &mut visited, &mut stack, &mut order);
         order
     }
 
     fn visit_upstream(
         &self,
+        sink: ObjectId,
         id: ObjectId,
         visited: &mut HashSet<ObjectId>,
         stack: &mut HashSet<ObjectId>,
@@ -381,14 +532,18 @@ impl Document {
         if visited.contains(&id) || !stack.insert(id) {
             return;
         }
-        if self.objects.get(id).is_none() {
+        let Some(payload) = self.object_payload(id) else {
             stack.remove(&id);
             return;
-        }
-        let mut incoming = self.connections_to(id);
-        incoming.sort_by_key(|(_, c)| (c.to_socket.as_str(), c.from_object.index()));
-        for (_, conn) in incoming {
-            self.visit_upstream(conn.from_object, visited, stack, order);
+        };
+        // A canvas Image object is a stored-asset boundary for upstream evaluation:
+        // do not pull its incoming preview wire into downstream subgraphs.
+        if !(id != sink && matches!(payload, Payload::Image(_))) {
+            let mut incoming = self.connections_to(id);
+            incoming.sort_by_key(|(_, c)| (c.to_socket.as_str(), c.from_object.index()));
+            for (_, conn) in incoming {
+                self.visit_upstream(sink, conn.from_object, visited, stack, order);
+            }
         }
         stack.remove(&id);
         visited.insert(id);
@@ -529,6 +684,20 @@ impl Document {
                     (NodeParams::Blank { .. }, key) => {
                         let stored = node.params.clone();
                         self.blank_scalar_output(id, &stored, key, stack)
+                    }
+                    (NodeParams::ImageOutput(_), key)
+                        if key == SocketKey::WIDTH
+                            || key == SocketKey::HEIGHT
+                            || key == SocketKey::VECTOR =>
+                    {
+                        let (w, h) = self.eval_image_full_dims(id, stack)?;
+                        if key == SocketKey::WIDTH {
+                            Some(ScalarValue::Number(w as f32))
+                        } else if key == SocketKey::HEIGHT {
+                            Some(ScalarValue::Number(h as f32))
+                        } else {
+                            Some(ScalarValue::Vec2(w as f32, h as f32))
+                        }
                     }
                     _ => None,
                 },
@@ -746,6 +915,121 @@ impl Document {
         }
     }
 
+    fn eval_image_full_dims(
+        &self,
+        id: ObjectId,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> Option<(u32, u32)> {
+        if !stack.insert((id, SocketKey::IMAGE)) {
+            return None;
+        }
+        let result = (|| {
+            let payload = self.object_payload(id)?;
+            match &payload {
+                Payload::Image(img) => self.asset_pixel_size(img.asset),
+                Payload::Node(node) => match &node.params {
+                    NodeParams::ImageInput { source } => self.image_input_pixel_size(source),
+                    NodeParams::Blank { .. } => self
+                        .resolve_blank(id, &node.params, stack)?
+                        .blank_pixel_size(),
+                    NodeParams::RgbColor { .. } => Some((64, 64)),
+                    NodeParams::ResizeImage {
+                        fit,
+                        width,
+                        height,
+                        scale,
+                        long_edge,
+                        ..
+                    } => {
+                        let (img_w, img_h) =
+                            self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)?;
+                        let base_w = self
+                            .wired_number(id, SocketKey::WIDTH, stack)
+                            .map(clamp_pixel_dim)
+                            .unwrap_or(img_w);
+                        let base_h = self
+                            .wired_number(id, SocketKey::HEIGHT, stack)
+                            .map(clamp_pixel_dim)
+                            .unwrap_or(img_h);
+                        Some(fit.output_size(*width, *height, *scale, *long_edge, base_w, base_h))
+                    }
+                    NodeParams::Transform {
+                        x,
+                        y,
+                        rotation,
+                        scale,
+                    } => {
+                        let (src_w, src_h) =
+                            self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)?;
+                        let x_val = self.eval_number_input(id, SocketKey::X, *x, stack);
+                        let y_val = self.eval_number_input(id, SocketKey::Y, *y, stack);
+                        let rot_val =
+                            self.eval_number_input(id, SocketKey::ROTATION, *rotation, stack);
+                        let scale_val = self.eval_number_input(id, SocketKey::SCALE, *scale, stack);
+                        Some(full_transform_canvas_size(
+                            src_w, src_h, x_val, y_val, rot_val, scale_val,
+                        ))
+                    }
+                    NodeParams::Mix { .. } | NodeParams::BlendingEffect { .. } => self
+                        .eval_wired_image_full_dims(id, SocketKey::IMAGE_A, stack)
+                        .or_else(|| self.eval_wired_image_full_dims(id, SocketKey::IMAGE_B, stack)),
+                    NodeParams::Channels {
+                        mode: ChannelMode::Combine,
+                        custom_channels,
+                    } => {
+                        let base_keys = [
+                            SocketKey::RGB,
+                            SocketKey::R,
+                            SocketKey::G,
+                            SocketKey::BL,
+                            SocketKey::ALPHA,
+                        ];
+                        for key in base_keys {
+                            if let Some(dims) = self.eval_wired_image_full_dims(id, key, stack) {
+                                return Some(dims);
+                            }
+                        }
+                        let extra = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+                        for key in &SocketKey::CUSTOM_CHANNELS[..extra] {
+                            if let Some(dims) = self.eval_wired_image_full_dims(id, *key, stack) {
+                                return Some(dims);
+                            }
+                        }
+                        None
+                    }
+                    NodeParams::ImageOutput(_)
+                    | NodeParams::Invert { .. }
+                    | NodeParams::Levels { .. }
+                    | NodeParams::Hsl { .. }
+                    | NodeParams::Threshold { .. }
+                    | NodeParams::ChromaKey { .. }
+                    | NodeParams::Filters { .. }
+                    | NodeParams::Channels {
+                        mode: ChannelMode::Separate,
+                        ..
+                    }
+                    | NodeParams::Custom(_) => {
+                        self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        })();
+        stack.remove(&(id, SocketKey::IMAGE));
+        result
+    }
+
+    fn eval_wired_image_full_dims(
+        &self,
+        id: ObjectId,
+        socket: SocketKey,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> Option<(u32, u32)> {
+        let (_, conn) = self.connection_to_input(id, socket)?;
+        self.eval_image_full_dims(conn.from_object, stack)
+    }
+
     fn eval_number_input(
         &self,
         id: ObjectId,
@@ -804,7 +1088,7 @@ impl Document {
             .ok_or(DocumentError::UnknownSocket)?;
         let to_def = find_socket(&to_payload, connection.to_socket, SocketDir::In)
             .ok_or(DocumentError::UnknownSocket)?;
-        if !input_accepts(from_def.ty, to_def) {
+        if !input_accepts(from_def.ty, &to_def) {
             return Err(DocumentError::IncompatibleSockets);
         }
         if !to_def.multi && self.is_driven(connection.to_object, connection.to_socket) {
@@ -875,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn image_object_is_source_only_with_rgba_width_height_name_sockets() {
+    fn image_object_exposes_rgba_input_and_metadata_outputs() {
         let mut doc = Document::new();
         let photo = doc
             .add_image(
@@ -891,10 +1175,18 @@ mod tests {
             )
             .unwrap();
         let defs = socket_defs(&doc.object_payload(photo).unwrap());
-        assert!(defs.iter().all(|d| d.dir == SocketDir::Out));
-        assert!(
+        assert_eq!(
+            defs.iter().filter(|d| d.dir == SocketDir::In).count(),
+            1
+        );
+        assert_eq!(
+            defs.iter().filter(|d| d.dir == SocketDir::Out).count(),
+            4
+        );
+        assert_eq!(
             doc.get_socket(photo, SocketKey::IMAGE, SocketDir::In)
-                .is_none()
+                .map(|d| d.ty),
+            Some(SocketType::Image)
         );
         assert_eq!(
             doc.get_socket(photo, SocketKey::IMAGE, SocketDir::Out)
@@ -1001,6 +1293,10 @@ mod tests {
         );
         assert_eq!(
             doc.connect(img, SocketKey::IMAGE, img, SocketKey::IMAGE),
+            Err(DocumentError::ConnectionCycle)
+        );
+        assert_eq!(
+            doc.connect(img, SocketKey::WIDTH, img, SocketKey::WIDTH),
             Err(DocumentError::UnknownSocket)
         );
 
@@ -1471,5 +1767,157 @@ mod tests {
             .unwrap();
         assert!(doc.remove_object(a));
         assert_eq!(doc.connection_count(), 0);
+    }
+
+    #[test]
+    fn output_image_exposes_pull_sockets_and_image_preview_targets() {
+        let mut doc = Document::new();
+        let src = image(&mut doc, "src", &png(12, 8));
+        let inv1 = node(&mut doc, NodeKind::Invert);
+        let out1 = node(&mut doc, NodeKind::ImageOutput);
+        let dst = image(&mut doc, "dst", &png(4, 4));
+        let inv2 = node(&mut doc, NodeKind::Invert);
+        let out2 = node(&mut doc, NodeKind::ImageOutput);
+
+        doc.connect(src, SocketKey::IMAGE, inv1, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv1, SocketKey::IMAGE, out1, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(out1, SocketKey::IMAGE, dst, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(dst, SocketKey::IMAGE, inv2, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv2, SocketKey::IMAGE, out2, SocketKey::IMAGE)
+            .unwrap();
+
+        assert_eq!(doc.connected_image_preview_targets(out1), vec![dst]);
+        assert!(doc.connected_image_preview_targets(out2).is_empty());
+        // Direct cycle Img -> Output -> Img is still rejected.
+        assert!(
+            doc.compatible_inputs(dst, SocketKey::IMAGE, out1)
+                .is_empty()
+        );
+        // Downstream subgraph stops at the stored-asset boundary of `dst`.
+        assert_eq!(doc.upstream_subgraph(out2), vec![dst, inv2, out2]);
+    }
+
+    #[test]
+    fn output_image_lightweight_dims_evaluate_full_resolution() {
+        use crate::data::node_payload::ResizeFit;
+
+        let mut doc = Document::new();
+        let src = image(&mut doc, "src", &png(10, 6));
+        let inv = node(&mut doc, NodeKind::Invert);
+        let out = node(&mut doc, NodeKind::ImageOutput);
+        doc.connect(src, SocketKey::IMAGE, inv, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::WIDTH),
+            Some(ScalarValue::Number(10.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(6.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::VECTOR),
+            Some(ScalarValue::Vec2(10.0, 6.0))
+        );
+
+        let resize = doc
+            .add_node(
+                "resize",
+                NodePayload::from_params(
+                    NodeParams::ResizeImage {
+                        filter: crate::ResizeFilter::Lanczos3,
+                        fit: ResizeFit::Scale,
+                        width: 100,
+                        height: 100,
+                        scale: 200.0,
+                        long_edge: 100,
+                        lock_ratio: true,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let xform = doc
+            .add_node(
+                "xform",
+                NodePayload::from_params(
+                    NodeParams::Transform {
+                        x: 5.0,
+                        y: 3.0,
+                        rotation: 0.0,
+                        scale: 1.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_xf = node(&mut doc, NodeKind::ImageOutput);
+        doc.connect(src, SocketKey::IMAGE, resize, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(resize, SocketKey::IMAGE, xform, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(xform, SocketKey::IMAGE, out_xf, SocketKey::IMAGE)
+            .unwrap();
+
+        assert_eq!(
+            doc.eval_lightweight_output(out_xf, SocketKey::WIDTH),
+            Some(ScalarValue::Number(25.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(out_xf, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(15.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(out_xf, SocketKey::VECTOR),
+            Some(ScalarValue::Vec2(25.0, 15.0))
+        );
+
+        let blank = node(&mut doc, NodeKind::Blank);
+        let out_blank = node(&mut doc, NodeKind::ImageOutput);
+        doc.connect(blank, SocketKey::IMAGE, out_blank, SocketKey::IMAGE)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(out_blank, SocketKey::VECTOR),
+            Some(ScalarValue::Vec2(1920.0, 1080.0))
+        );
+    }
+
+    #[test]
+    fn create_outline_connected_text_and_path_targets() {
+        let mut doc = Document::new();
+        let text_id = doc
+            .add_text("T", crate::Text::new("ABC"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let outline_id = node(&mut doc, NodeKind::CreateOutline);
+        let path_id = doc
+            .add_path(
+                "P",
+                crate::VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(text_id, SocketKey::TEXT, outline_id, SocketKey::TEXT)
+            .unwrap();
+        doc.connect(outline_id, SocketKey::PATH, path_id, SocketKey::PATH)
+            .unwrap();
+
+        let (src_id, src_text) = doc
+            .connected_text_source(outline_id)
+            .expect("connected text source");
+        assert_eq!(src_id, text_id);
+        assert_eq!(src_text.content.as_ref(), "ABC");
+        assert_eq!(doc.connected_path_targets(outline_id), vec![path_id]);
     }
 }

@@ -145,9 +145,7 @@ impl Editor {
                 self.begin_line_draft(true, screen, world, pointer.shift, window, cx)
             }
             ToolKind::Path => self.pen_down(pointer, world, window.modifiers().alt, window, cx),
-            ToolKind::Image => {
-                self.prompt_image(world, window.modifiers().control, window, cx)
-            }
+            ToolKind::Image => self.prompt_image(world, window.modifiers().control, window, cx),
             ToolKind::Text => {
                 self.begin_box_draft(DraftKind::Text, screen, pointer.shift, window, cx)
             }
@@ -218,13 +216,9 @@ impl Editor {
                     return;
                 }
                 let alt = pointer.alt || window.modifiers().alt;
-                if !alt && let Some(id) = pointer.hit.as_deref().and_then(parse_object_key) {
-                    if pointer.click_count < 2
-                        && self.try_document_header_button_click(id, pointer.position, cx)
-                    {
-                        return;
-                    }
-                    if self.try_todo_pointer_down(
+                if !alt
+                    && let Some(id) = pointer.hit.as_deref().and_then(parse_object_key)
+                    && self.try_interactive_card_pointer_down(
                         id,
                         pointer.position,
                         pointer.shift,
@@ -232,36 +226,9 @@ impl Editor {
                         pointer.click_count,
                         window,
                         cx,
-                    ) {
-                        return;
-                    }
-                    if self.try_scheduled_tasks_pointer_down(
-                        id,
-                        pointer.position,
-                        pointer.shift,
-                        alt,
-                        pointer.click_count,
-                        window,
-                        cx,
-                    ) {
-                        return;
-                    }
-                    if self.try_copy_files_pointer_down(
-                        id,
-                        pointer.position,
-                        pointer.shift,
-                        alt,
-                        pointer.click_count,
-                        window,
-                        cx,
-                    ) {
-                        return;
-                    }
-                    if pointer.click_count >= 2
-                        && self.try_begin_document_edit(id, pointer.position, window, cx)
-                    {
-                        return;
-                    }
+                    )
+                {
+                    return;
                 }
                 self.begin_select(pointer, window, cx);
             }
@@ -316,6 +283,14 @@ impl Editor {
         alt: bool,
         screen: Vec2,
     ) -> bool {
+        // Match Document::hit_test: canvas hits leaf shapes, but select the
+        // outermost Group so Clip Group mask+content stay one transform block.
+        let id = outermost_group(self.session.document(), id).unwrap_or(id);
+        let key_candidate = (!alt
+            && !shift
+            && self.session.selection().len() >= 2
+            && self.session.selection().contains(id))
+        .then_some(id);
         let keep = if alt {
             if self.session.selection().contains(id) {
                 true
@@ -335,6 +310,7 @@ impl Editor {
                 origin: screen,
                 active: false,
                 duplicate: alt,
+                key_candidate,
             }))
         } else {
             None
@@ -355,7 +331,10 @@ impl Editor {
         ]) else {
             return;
         };
-        let hits = self.session.document().query_viewport(bounds);
+        let hits = promote_to_outer_groups(
+            self.session.document(),
+            self.session.document().query_viewport(bounds),
+        );
         if marquee.extend {
             self.session.select_extend(hits);
         } else {
@@ -366,7 +345,9 @@ impl Editor {
     pub(super) fn marquee_bounds(&self) -> Option<Bounds<Pixels>> {
         let (anchor, current) = match self.drag.as_ref()? {
             Drag::Marquee(marquee) => (marquee.anchor, marquee.current),
-            Drag::PointMarquee { anchor, current, .. } => (*anchor, *current),
+            Drag::PointMarquee {
+                anchor, current, ..
+            } => (*anchor, *current),
             _ => return None,
         };
         Some(screen_bounds(anchor, current))
@@ -487,6 +468,10 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.nodes.param_context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.menu.take().is_some() {
             cx.notify();
             return;
@@ -515,8 +500,8 @@ impl Editor {
             cx.notify();
             return;
         }
-        if self.text_paragraph_open {
-            self.text_paragraph_open = false;
+        if self.text_bar.popover_open {
+            self.text_bar.close_popovers();
             cx.notify();
             return;
         }
@@ -603,6 +588,11 @@ impl Editor {
             self.close_bento_arrange_popover(cx);
             return;
         }
+        if self.align.popover_open {
+            self.align.popover_open = false;
+            cx.notify();
+            return;
+        }
         if self.cancel_rectangle_from_bounds() {
             cx.notify();
             return;
@@ -614,6 +604,7 @@ impl Editor {
         if self.session.active_modal().is_some() {
             let _ = self.session.modal_cancel();
             self.drag = None;
+            self.last_drag_sample = None;
             self.end_snap();
             cx.notify();
             return;
@@ -640,6 +631,7 @@ impl Editor {
                 | Some(Drag::ComicKnife(_))
         ) {
             self.drag = None;
+            self.last_drag_sample = None;
             self.end_snap();
             cx.notify();
             return;
@@ -670,6 +662,11 @@ impl Editor {
         }
         if has_placement_preview(self.session.context().tool()) {
             self.set_tool("select", window, cx);
+            return;
+        }
+        if self.session.selection().key().is_some() {
+            self.session.set_key_object(None);
+            cx.notify();
             return;
         }
         if !self.session.selection().is_empty() {
@@ -725,14 +722,8 @@ impl Editor {
             } => {
                 if let Some(id) = parse_object_key(id.as_ref()) {
                     let alt = alt || window.modifiers().alt;
-                    if !alt {
-                        if click_count < 2 && self.try_document_header_button_click(id, at, cx) {
-                            return;
-                        }
-                        if self.try_todo_pointer_down(id, at, shift, alt, click_count, window, cx) {
-                            return;
-                        }
-                        if self.try_scheduled_tasks_pointer_down(
+                    if !alt
+                        && self.try_interactive_card_pointer_down(
                             id,
                             at,
                             shift,
@@ -740,23 +731,9 @@ impl Editor {
                             click_count,
                             window,
                             cx,
-                        ) {
-                            return;
-                        }
-                        if self.try_copy_files_pointer_down(
-                            id,
-                            at,
-                            shift,
-                            alt,
-                            click_count,
-                            window,
-                            cx,
-                        ) {
-                            return;
-                        }
-                        if click_count >= 2 && self.try_begin_document_edit(id, at, window, cx) {
-                            return;
-                        }
+                        )
+                    {
+                        return;
                     }
                     self.arm_object_drag(id, shift, alt, Vec2::new(at.x.as_f32(), at.y.as_f32()));
                 }
@@ -772,6 +749,7 @@ impl Editor {
                         origin: Vec2::new(at.x.as_f32(), at.y.as_f32()),
                         active: true,
                         duplicate: false,
+                        key_candidate: None,
                     }));
                 }
             }
@@ -784,6 +762,7 @@ impl Editor {
                         origin: screen,
                         active: true,
                         duplicate: false,
+                        key_candidate: None,
                     }));
                 }
             }
@@ -798,6 +777,7 @@ impl Editor {
                         origin: Vec2::new(at.x.as_f32(), at.y.as_f32()),
                         active: true,
                         duplicate: false,
+                        key_candidate: None,
                     }));
                 }
             }
@@ -811,6 +791,7 @@ impl Editor {
                         origin: Vec2::new(at.x.as_f32(), at.y.as_f32()),
                         active: true,
                         duplicate: false,
+                        key_candidate: None,
                     }));
                 }
             }
@@ -821,6 +802,7 @@ impl Editor {
                         origin: screen,
                         active: true,
                         duplicate: false,
+                        key_candidate: None,
                     }));
                 }
             }
@@ -835,6 +817,7 @@ impl Editor {
         keys: GestureKeys,
         cx: &mut Context<Self>,
     ) {
+        self.last_drag_sample = Some((at, keys));
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         let world = self.session.context().viewport().screen_to_world(screen);
         if self.update_pen(screen, world, keys) {
@@ -1106,6 +1089,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_drag_sample = None;
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         if self.finish_pen_drag(cx) {
             self.end_snap();
@@ -1117,6 +1101,11 @@ impl Editor {
                 self.update_active_modal(screen, keys, drag.duplicate);
                 self.confirm_modal(window, cx);
                 self.end_snap();
+            }
+            Some(Drag::Move(drag)) => {
+                if let Some(id) = drag.key_candidate {
+                    self.session.toggle_key_object(id);
+                }
             }
             Some(Drag::Marquee(marquee)) => self.apply_marquee(marquee),
             Some(Drag::BoxDraft(mut draft)) => {
@@ -1228,6 +1217,7 @@ impl Editor {
         }
         #[cfg(windows)]
         {
+            self.last_drag_sample = None;
             let is_right_drag = matches!(
                 self.drag,
                 Some(Drag::WireCut {
@@ -1306,7 +1296,58 @@ impl Editor {
             self.on_drag_up(at, keys, window, cx);
             return false;
         }
+        if self.last_drag_sample == Some((at, keys)) {
+            return true;
+        }
         self.on_drag_move(at, keys, cx);
         true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_interactive_card_pointer_down(
+        &mut self,
+        id: ObjectId,
+        at: Point<Pixels>,
+        shift: bool,
+        alt: bool,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        enum CardKind {
+            Document,
+            Todo,
+            Scheduled,
+            CopyFiles,
+            InlineEdit,
+            Other,
+        }
+        let kind = match self.session.document().object_payload_ref(id) {
+            Some(Payload::CodeBlock(_) | Payload::Markdown(_)) => CardKind::Document,
+            Some(Payload::TodoList(_)) => CardKind::Todo,
+            Some(Payload::ScheduledTasks(_)) => CardKind::Scheduled,
+            Some(Payload::CopyFiles(_)) => CardKind::CopyFiles,
+            Some(Payload::Text(_) | Payload::Bookmark(_) | Payload::AsciiArtboard(_) | Payload::Frame(_)) => {
+                CardKind::InlineEdit
+            }
+            _ => CardKind::Other,
+        };
+        match kind {
+            CardKind::Document => {
+                if click_count < 2 && self.try_document_header_button_click(id, at, cx) {
+                    return true;
+                }
+                click_count >= 2 && self.try_begin_document_edit(id, at, window, cx)
+            }
+            CardKind::Todo => self.try_todo_pointer_down(id, at, shift, alt, click_count, window, cx),
+            CardKind::Scheduled => {
+                self.try_scheduled_tasks_pointer_down(id, at, shift, alt, click_count, window, cx)
+            }
+            CardKind::CopyFiles => {
+                self.try_copy_files_pointer_down(id, at, shift, alt, click_count, window, cx)
+            }
+            CardKind::InlineEdit => click_count >= 2 && self.try_begin_document_edit(id, at, window, cx),
+            CardKind::Other => false,
+        }
     }
 }

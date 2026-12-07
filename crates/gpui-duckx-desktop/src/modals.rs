@@ -14,7 +14,9 @@ use gpui_duckx_primitives::{
 };
 use gpui_duckx_theme::{Color, Density, FrameTier, Theme, TokenValue, layout};
 
-use crate::ai_providers::{AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps};
+use crate::ai_providers::{
+    AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps,
+};
 use crate::theme_editor::{ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEventCallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1165,9 +1167,11 @@ impl RenderOnce for AssetsPanel {
 
         let body_slot = if self.content_scroll {
             let body_scroll = window
-                .use_keyed_state(SharedString::from("assets-panel-body-scroll"), cx, |_, _| {
-                    ScrollHandle::new()
-                })
+                .use_keyed_state(
+                    SharedString::from("assets-panel-body-scroll"),
+                    cx,
+                    |_, _| ScrollHandle::new(),
+                )
                 .read(cx)
                 .clone();
             div()
@@ -1182,7 +1186,7 @@ impl RenderOnce for AssetsPanel {
                         .pr(px(sizes.scrollbar + 4.0))
                         .overflow_y_scroll()
                         .track_scroll(&body_scroll)
-                        .on_scroll_wheel(|_, window, cx| {
+                        .on_scroll(|_, window, cx| {
                             cx.stop_propagation();
                             window.refresh();
                         })
@@ -1217,7 +1221,7 @@ impl RenderOnce for AssetsPanel {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         shell = match self.height {
             Some(height) => shell.h(height),
             None => shell.h_full(),

@@ -1,5 +1,6 @@
 //! Document: objects, payloads, and the asset store (ROADMAP 2.2).
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -77,8 +78,11 @@ pub struct Document {
     pub(in crate::data) payloads: Arena<PayloadId, Payload>,
     pub(in crate::data) assets: AssetStore,
     index: SpatialIndex,
+    key_index: HashMap<String, ObjectId>,
     next_z: i32,
     pub(in crate::data) connections: Arena<ConnectionId, Connection>,
+    meta: BTreeMap<String, serde_json::Value>,
+    extra_archive_entries: BTreeMap<String, Arc<[u8]>>,
 }
 
 impl Document {
@@ -92,6 +96,76 @@ impl Document {
 
     pub fn object(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(id)
+    }
+
+    /// Looks up a live object in O(1) by its persistent [`Object::key`].
+    pub fn object_by_key(&self, key: &str) -> Option<ObjectId> {
+        self.key_index.get(key).copied()
+    }
+
+    /// Returns all live objects whose name matches `name` exactly, in stack order.
+    pub fn objects_by_name(&self, name: &str) -> Vec<ObjectId> {
+        self.stack_order()
+            .into_iter()
+            .filter(|&id| self.objects.get(id).is_some_and(|o| o.name() == name))
+            .collect()
+    }
+
+    /// Document-level extension/plugin metadata (namespaced by caller).
+    pub fn meta(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.meta
+    }
+
+    pub fn meta_get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.meta.get(key)
+    }
+
+    /// Sets or removes document-level metadata directly (non-history).
+    /// Undoable UI/plugin scripts should prefer [`crate::SetDocumentMeta`] via `Session::exec`.
+    pub fn set_meta(&mut self, key: impl Into<String>, value: Option<serde_json::Value>) -> bool {
+        let key = key.into();
+        match value {
+            Some(v) => {
+                if self.meta.get(&key) == Some(&v) {
+                    return false;
+                }
+                self.meta.insert(key, v);
+                true
+            }
+            None => self.meta.remove(&key).is_some(),
+        }
+    }
+
+    /// Non-core archive entries (e.g., `extensions/...`, `plugins/...`) preserved across `.duckx` v2 save/load.
+    pub fn extra_archive_entries(&self) -> &BTreeMap<String, Arc<[u8]>> {
+        &self.extra_archive_entries
+    }
+
+    /// Stores or deletes a non-core archive entry for `.duckx` v2 persistence.
+    pub fn set_extra_archive_entry(
+        &mut self,
+        path: impl Into<String>,
+        bytes: Option<Arc<[u8]>>,
+    ) -> bool {
+        let path = path.into();
+        match bytes {
+            Some(data) => {
+                self.extra_archive_entries.insert(path, data);
+                true
+            }
+            None => self.extra_archive_entries.remove(&path).is_some(),
+        }
+    }
+
+    pub(crate) fn set_object_meta(
+        &mut self,
+        id: ObjectId,
+        key: String,
+        value: Option<serde_json::Value>,
+    ) -> bool {
+        self.objects
+            .get_mut(id)
+            .is_some_and(|obj| obj.set_meta(key, value))
     }
 
     pub fn iter_objects(&self) -> impl Iterator<Item = (ObjectId, &Object)> {
@@ -124,13 +198,16 @@ impl Document {
             state.z_index,
             payload_id,
         )
-        .with_key(state.key);
+        .with_key(state.key)
+        .with_meta(state.meta);
         object.set_generation(state.generation);
+        let obj_key = object.key().to_string();
         if !self.objects.insert_at(id, object) {
             self.payloads.remove(payload_id);
             self.release_payload(&payload);
             return false;
         }
+        self.key_index.insert(obj_key, id);
         if state.z_index >= self.next_z {
             self.next_z = state.z_index.saturating_add(1);
         }
@@ -152,7 +229,9 @@ impl Document {
         key: String,
     ) -> ObjectId {
         let object = Object::new(name, parent, transform, z_index, payload_id).with_key(key);
+        let obj_key = object.key().to_string();
         let id = self.objects.insert(object);
+        self.key_index.insert(obj_key, id);
         if z_index >= self.next_z {
             self.next_z = z_index.saturating_add(1);
         }
@@ -164,9 +243,18 @@ impl Document {
         self.payloads.get(id).cloned()
     }
 
+    pub fn payload_ref(&self, id: PayloadId) -> Option<&Payload> {
+        self.payloads.get(id)
+    }
+
     pub fn object_payload(&self, id: ObjectId) -> Option<Payload> {
         let object = self.objects.get(id)?;
         self.payloads.get(object.payload()).cloned()
+    }
+
+    pub fn object_payload_ref(&self, id: ObjectId) -> Option<&Payload> {
+        let object = self.objects.get(id)?;
+        self.payloads.get(object.payload())
     }
 
     pub fn world_aabb(&self, id: ObjectId) -> Option<Aabb> {
@@ -223,9 +311,7 @@ impl Document {
                     .find(|id| !crate::data::is_frame(self, *id))
             })
             .or_else(|| hits.first().copied())?;
-        Some(
-            crate::data::outermost_group(self, leaf).unwrap_or(leaf),
-        )
+        Some(crate::data::outermost_group(self, leaf).unwrap_or(leaf))
     }
 
     fn object_hits_point(&self, id: ObjectId, point: Vec2) -> bool {
@@ -239,10 +325,40 @@ impl Document {
             // Invisible: select only via children, then promote in hit_test.
             return false;
         }
-        let Payload::Path(path) = payload else {
-            return true;
+        // Clip Group content (not the mask itself) only hits inside the mask silhouette
+        // so empty clipped regions pass through to objects behind.
+        if let Some(parent) = object.parent()
+            && crate::data::is_clip_group(self, parent)
+            && crate::data::clip_mask_id(self, parent) != Some(id)
+            && !self.clip_mask_contains_point(parent, point)
+        {
+            return false;
+        }
+        match payload {
+            Payload::Path(path) => self.path_hits_point(object.transform(), path, point),
+            _ => true,
+        }
+    }
+
+    /// Whether `point` lies in the filled silhouette of a Clip Group's mask path.
+    fn clip_mask_contains_point(&self, group_id: ObjectId, point: Vec2) -> bool {
+        let Some(mask_id) = crate::data::clip_mask_id(self, group_id) else {
+            return false;
+        };
+        let Some(object) = self.object(mask_id) else {
+            return false;
+        };
+        let Some(Payload::Path(path)) = self.object_payload(mask_id) else {
+            return false;
         };
         let transform = object.transform();
+        let mut world_bez = path.resolved_geometry(transform.scale).to_bezpath();
+        world_bez.apply_affine(transform.to_affine(path.size()));
+        let pt = duckx_geom::Point::new(f64::from(point.x), f64::from(point.y));
+        duckx_geom::hit::fill_contains(&world_bez, path.fill_rule(), pt)
+    }
+
+    fn path_hits_point(&self, transform: Transform2D, path: &VectorPath, point: Vec2) -> bool {
         let mut world_bez = path.resolved_geometry(transform.scale).to_bezpath();
         world_bez.apply_affine(transform.to_affine(path.size()));
         let pt = duckx_geom::Point::new(f64::from(point.x), f64::from(point.y));
@@ -256,9 +372,7 @@ impl Document {
         {
             return true;
         }
-        !has_fill
-            && !has_stroke
-            && duckx_geom::hit::stroke_contains(&world_bez, 0.0, 2.0, pt)
+        !has_fill && !has_stroke && duckx_geom::hit::stroke_contains(&world_bez, 0.0, 2.0, pt)
     }
 
     pub fn asset_bytes(&self, id: AssetId) -> Option<Arc<[u8]>> {
@@ -307,6 +421,7 @@ impl Document {
             height,
             pip_state: None,
             url: None,
+            opacity: 1.0,
         });
         match self.insert_object(name.into(), payload, transform, parent) {
             Ok(id) => Ok(id),
@@ -536,6 +651,11 @@ impl Document {
         self.assets.insert(bytes)
     }
 
+    /// Releases one reference to `asset` in the asset store.
+    pub(crate) fn release_asset(&mut self, asset: AssetId) {
+        self.assets.release(asset);
+    }
+
     /// Like [`Self::insert_cloned_with_payload`] but keeps `key` so frame sync
     /// can match the object against its counterpart in another document.
     pub(crate) fn insert_cloned_with_payload_keyed(
@@ -550,7 +670,9 @@ impl Document {
         if !key.is_empty()
             && let Some(object) = self.objects.get_mut(id)
         {
+            self.key_index.remove(object.key());
             object.set_key(key);
+            self.key_index.insert(object.key().to_string(), id);
         }
         Ok(id)
     }
@@ -648,22 +770,26 @@ impl Document {
             object.transform(),
             z_index,
             payload_id,
-        );
+        )
+        .with_meta(object.meta().clone());
+        let obj_key = clone.key().to_string();
         let id = self.objects.insert(clone);
+        self.key_index.insert(obj_key, id);
         self.index_object(id);
         Some(id)
     }
 
     pub fn remove_object(&mut self, id: ObjectId) -> bool {
-        let (parent, payload_id) = {
+        let (parent, payload_id, key) = {
             let Some(object) = self.objects.get(id) else {
                 return false;
             };
-            (object.parent(), object.payload())
+            (object.parent(), object.payload(), object.key().to_string())
         };
         self.detach_connections(id);
         self.reparent_children(id, parent);
         self.objects.remove(id);
+        self.key_index.remove(&key);
         if let Some(removed) = self.payloads.remove(payload_id) {
             self.release_payload(&removed);
         }
@@ -683,6 +809,7 @@ impl Document {
             payload_id: object.payload(),
             payload,
             key: object.key().to_string(),
+            meta: object.meta().clone(),
         })
     }
 
@@ -716,13 +843,16 @@ impl Document {
             state.z_index,
             state.payload_id,
         )
-        .with_key(state.key.clone());
+        .with_key(state.key.clone())
+        .with_meta(state.meta.clone());
         object.set_generation(state.generation);
+        let obj_key = object.key().to_string();
         if !self.objects.restore(id, object) {
             self.payloads.remove(state.payload_id);
             self.release_payload(&state.payload);
             return false;
         }
+        self.key_index.insert(obj_key, id);
         if state.z_index >= self.next_z {
             self.next_z = state.z_index.saturating_add(1);
         }
@@ -836,7 +966,9 @@ impl Document {
         let payload_id = self.payloads.insert(payload);
         let z_index = self.alloc_z();
         let object = Object::new(name, parent, transform, z_index, payload_id);
+        let obj_key = object.key().to_string();
         let id = self.objects.insert(object);
+        self.key_index.insert(obj_key, id);
         self.index_object(id);
         Ok(id)
     }
@@ -1220,6 +1352,43 @@ mod tests {
         assert_eq!(doc.hit_test(Vec2::new(10.0, 10.0)), Some(donut));
         // Clicking inside the hole passes through to `behind`.
         assert_eq!(doc.hit_test(Vec2::new(50.0, 50.0)), Some(behind));
+    }
+
+    #[test]
+    fn hit_test_passes_through_empty_clip_group_region() {
+        let mut doc = Document::new();
+        let behind = doc
+            .add_path(
+                "behind",
+                VectorPath::rectangle(100.0, 100.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        // Small mask in the top-left; large image covers most of the canvas.
+        let mask = doc
+            .add_path(
+                "mask",
+                VectorPath::rectangle(30.0, 30.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let photo = doc
+            .add_image("photo", 100.0, 100.0, b"px", Transform2D::IDENTITY, None)
+            .unwrap();
+        let mut clip = crate::data::Group::new(100.0, 100.0);
+        clip.clip = true;
+        let group = doc
+            .add_group("clip", clip, Transform2D::IDENTITY, None)
+            .unwrap();
+        doc.set_parent(mask, Some(group)).unwrap();
+        doc.set_parent(photo, Some(group)).unwrap();
+
+        // Inside the mask silhouette → Clip Group (promoted from children).
+        assert_eq!(doc.hit_test(Vec2::new(10.0, 10.0)), Some(group));
+        // Inside the image AABB but outside the mask → passes through to `behind`.
+        assert_eq!(doc.hit_test(Vec2::new(80.0, 80.0)), Some(behind));
     }
 
     fn image_asset(doc: &Document, id: ObjectId) -> AssetId {

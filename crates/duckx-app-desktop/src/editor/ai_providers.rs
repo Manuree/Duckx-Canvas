@@ -122,9 +122,7 @@ impl AiProvidersUiState {
             providers.push(AiProviderOption {
                 id: format!("named:{}", entry.name).into(),
                 label: entry.name.clone().into(),
-                description: Some(
-                    format!("Custom · {}", entry.kind.label()).into(),
-                ),
+                description: Some(format!("Custom · {}", entry.kind.label()).into()),
                 is_local: entry.kind.is_local(),
                 is_custom: true,
             });
@@ -194,11 +192,7 @@ impl AiProvidersUiState {
 }
 
 impl Editor {
-    pub(crate) fn on_ai_provider_event(
-        &mut self,
-        event: AiProvidersEvent,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn on_ai_provider_event(&mut self, event: AiProvidersEvent, cx: &mut Context<Self>) {
         match event {
             AiProvidersEvent::SelectProvider(id) => {
                 if self.ai.config.select_by_id(id.as_ref()) {
@@ -246,21 +240,19 @@ impl Editor {
             AiProvidersEvent::CustomNameChanged(draft) => {
                 self.ai.custom_name_draft = draft;
             }
-            AiProvidersEvent::CustomNameCommit(raw) => {
-                match self.ai.config.rename_named(&raw) {
-                    Ok(true) => {
-                        self.ai.sync_custom_name_draft();
-                        self.ai.config.save();
-                    }
-                    Ok(false) => {
-                        self.ai.sync_custom_name_draft();
-                    }
-                    Err(err) => {
-                        self.ai.sync_custom_name_draft();
-                        self.ai.status = Some((AiStatusTone::Error, err.into()));
-                    }
+            AiProvidersEvent::CustomNameCommit(raw) => match self.ai.config.rename_named(&raw) {
+                Ok(true) => {
+                    self.ai.sync_custom_name_draft();
+                    self.ai.config.save();
                 }
-            }
+                Ok(false) => {
+                    self.ai.sync_custom_name_draft();
+                }
+                Err(err) => {
+                    self.ai.sync_custom_name_draft();
+                    self.ai.status = Some((AiStatusTone::Error, err.into()));
+                }
+            },
             AiProvidersEvent::SetCustomProtocol(proto_id) => {
                 if let Some(kind) = AiProviderKind::parse(proto_id.as_ref())
                     && self.ai.config.set_named_kind(kind)

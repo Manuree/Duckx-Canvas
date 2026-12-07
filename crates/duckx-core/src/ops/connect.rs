@@ -3,7 +3,7 @@
 //! History stores the wires themselves. Evaluated image values are not recorded.
 
 use crate::context::Context;
-use crate::data::{Document, NodePayload, SocketDir, SocketKey, input_accepts};
+use crate::data::{Document, NodePayload, SocketDir, SocketKey, WireSplice, input_accepts};
 use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
@@ -73,7 +73,7 @@ impl OneShot for RewireSocket {
         else {
             return false;
         };
-        if !input_accepts(from_def.ty, to_def) {
+        if !input_accepts(from_def.ty, &to_def) {
             return false;
         }
         if self.from_object == self.to_object {
@@ -173,7 +173,7 @@ impl OneShot for MoveConnection {
         else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        if !input_accepts(from_def.ty, to_def) {
+        if !input_accepts(from_def.ty, &to_def) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
 
@@ -257,7 +257,7 @@ impl OneShot for MoveConnectionSource {
         else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        if !input_accepts(from_def.ty, to_def) {
+        if !input_accepts(from_def.ty, &to_def) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
         if !session.document.disconnect(self.connection) {
@@ -290,6 +290,50 @@ impl OneShot for MoveConnectionSource {
         );
         OpResult::Done(id)
     }
+}
+
+/// Disconnects `connection_id` and reconnects its ends through `node_id` using `splice`.
+///
+/// Shared by [`PlaceNodeOnWire`] and drag-onto-wire translate confirmation so both paths
+/// produce identical wiring and undo deltas.
+pub(crate) fn splice_node_into_wire(
+    document: &mut Document,
+    node_id: ObjectId,
+    connection_id: ConnectionId,
+    splice: WireSplice,
+    deltas: &mut Vec<ObjectDelta>,
+) -> bool {
+    let Some(old) = document.connection(connection_id) else {
+        return false;
+    };
+    if !document.disconnect(connection_id) {
+        return false;
+    }
+    deltas.push(ObjectDelta::Disconnect {
+        id: connection_id,
+        connection: old,
+    });
+    if let Some(in_key) = splice.input
+        && document.can_connect(old.from_object, old.from_socket, node_id, in_key)
+        && let Ok(cid) = document.connect(old.from_object, old.from_socket, node_id, in_key)
+        && let Some(connection) = document.connection(cid)
+    {
+        deltas.push(ObjectDelta::Connect {
+            id: cid,
+            connection,
+        });
+    }
+    if let Some(out_key) = splice.output
+        && document.can_connect(node_id, out_key, old.to_object, old.to_socket)
+        && let Ok(cid) = document.connect(node_id, out_key, old.to_object, old.to_socket)
+        && let Some(connection) = document.connection(cid)
+    {
+        deltas.push(ObjectDelta::Connect {
+            id: cid,
+            connection,
+        });
+    }
+    true
 }
 
 /// Places a node on an existing wire and reconnects every compatible side.
@@ -328,44 +372,16 @@ impl OneShot for PlaceNodeOnWire {
             session.document.remove_object(id);
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        if !session.document.disconnect(self.connection) {
+        let mut deltas = vec![ObjectDelta::Add { id, state }];
+        if !splice_node_into_wire(
+            &mut session.document,
+            id,
+            self.connection,
+            splice,
+            &mut deltas,
+        ) {
             session.document.remove_object(id);
             return OpResult::Rejected(OpReject::PollFailed);
-        }
-        let mut deltas = vec![
-            ObjectDelta::Add { id, state },
-            ObjectDelta::Disconnect {
-                id: self.connection,
-                connection: old,
-            },
-        ];
-        if let Some(in_key) = splice.input
-            && session
-                .document
-                .can_connect(old.from_object, old.from_socket, id, in_key)
-            && let Ok(cid) = session
-                .document
-                .connect(old.from_object, old.from_socket, id, in_key)
-            && let Some(connection) = session.document.connection(cid)
-        {
-            deltas.push(ObjectDelta::Connect {
-                id: cid,
-                connection,
-            });
-        }
-        if let Some(out_key) = splice.output
-            && session
-                .document
-                .can_connect(id, out_key, old.to_object, old.to_socket)
-            && let Ok(cid) = session
-                .document
-                .connect(id, out_key, old.to_object, old.to_socket)
-            && let Some(connection) = session.document.connection(cid)
-        {
-            deltas.push(ObjectDelta::Connect {
-                id: cid,
-                connection,
-            });
         }
         session.select_only(id);
         session.commit(CommittedEdit::ObjectAdd, deltas);
@@ -751,22 +767,27 @@ mod tests {
         ));
         assert_eq!(session.document().connection_count(), 1);
 
-        let image = add_image(&mut session, "a", b"asset-a");
-        let invert = add_node(&mut session, NodeKind::Invert);
-        let image_wire = connect(&mut session, image, invert);
-        let OpResult::Done(viewer) = place_on(&mut session, NodeKind::ImageOutput, image_wire)
-        else {
-            panic!("place viewer");
+        let sum = add_node(&mut session, NodeKind::Sum);
+        let OpResult::Done(num_wire) = session.exec(ConnectSockets {
+            from_object: value,
+            from_socket: SocketKey::VALUE,
+            to_object: sum,
+            to_socket: SocketKey::VALUES,
+        }) else {
+            panic!("connect");
+        };
+        let OpResult::Done(sink) = place_on(&mut session, NodeKind::Output, num_wire) else {
+            panic!("place output");
         };
         assert!(has_wire(
             &session,
-            image,
-            SocketKey::IMAGE,
-            viewer,
-            SocketKey::IMAGE
+            value,
+            SocketKey::VALUE,
+            sink,
+            SocketKey::INPUT
         ));
-        assert!(session.document().connections_to(invert).is_empty());
-        assert!(session.document().connections_from(viewer).is_empty());
+        assert!(session.document().connections_to(sum).is_empty());
+        assert!(session.document().connections_from(sink).is_empty());
     }
 
     #[test]
@@ -881,5 +902,302 @@ mod tests {
         assert_eq!(session.history().len(), steps);
         assert_eq!(session.document().object_count(), objects);
         assert_eq!(session.document().connection_count(), 0);
+    }
+
+    #[test]
+    fn dragging_node_onto_wire_splices_both_sides_in_one_undo_step() {
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        let mix = add_node(&mut session, NodeKind::Mix);
+        let initial_translation = session.document().object(mix).unwrap().transform().translation;
+
+        session.select_only(mix);
+        let steps = session.history().len();
+        assert!(session.invoke_translate(Vec2::new(10.0, 10.0)).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(110.0, 60.0), HandleKeys::default())
+                .is_done()
+        );
+        assert!(session.modal_translate_moved());
+        assert!(session.modal_confirm_on_wire(wire).is_done());
+
+        assert_eq!(session.history().len(), steps + 1);
+        assert!(session.document().connection(wire).is_none());
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            mix,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+        assert_eq!(session.document().connection_count(), 2);
+        let moved_translation = session.document().object(mix).unwrap().transform().translation;
+        assert_ne!(moved_translation, initial_translation);
+
+        assert!(session.undo());
+        assert_eq!(
+            session.document().object(mix).unwrap().transform().translation,
+            initial_translation
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection(wire)
+                .map(|c| (c.from_object, c.to_object)),
+            Some((image, output))
+        );
+        assert_eq!(session.document().connection_count(), 1);
+
+        assert!(session.redo());
+        assert_eq!(
+            session.document().object(mix).unwrap().transform().translation,
+            moved_translation
+        );
+        assert!(session.document().connection(wire).is_none());
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            mix,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+    }
+
+    #[test]
+    fn alt_dragging_node_onto_wire_duplicates_and_splices_in_one_undo_step() {
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let img1 = add_image(&mut session, "a", b"asset-a");
+        let invert = add_node(&mut session, NodeKind::Invert);
+        let out1 = add_node(&mut session, NodeKind::ImageOutput);
+        let _w1 = connect(&mut session, img1, invert);
+        let _w2 = connect(&mut session, invert, out1);
+
+        let img2 = add_image(&mut session, "b", b"asset-b");
+        let out2 = add_node(&mut session, NodeKind::ImageOutput);
+        let wire2 = connect(&mut session, img2, out2);
+
+        session.select_only(invert);
+        let steps = session.history().len();
+        let objects_before = session.document().object_count();
+        assert!(session.invoke_translate(Vec2::new(10.0, 10.0)).is_done());
+        assert!(
+            session
+                .modal_update_keys(
+                    Vec2::new(120.0, 80.0),
+                    HandleKeys {
+                        shift: false,
+                        control: false,
+                        alt: true,
+                    },
+                )
+                .is_done()
+        );
+        let clone_id = session.selection().active().expect("cloned selection");
+        assert_ne!(clone_id, invert);
+        assert!(session.modal_confirm_on_wire(wire2).is_done());
+
+        assert_eq!(session.history().len(), steps + 1);
+        assert_eq!(session.document().object_count(), objects_before + 1);
+        assert!(session.document().connection(wire2).is_none());
+        assert!(has_wire(&session, img1, SocketKey::IMAGE, invert, SocketKey::IMAGE));
+        assert!(has_wire(&session, invert, SocketKey::IMAGE, out1, SocketKey::IMAGE));
+        assert!(has_wire(&session, img2, SocketKey::IMAGE, clone_id, SocketKey::IMAGE));
+        assert!(has_wire(&session, clone_id, SocketKey::IMAGE, out2, SocketKey::IMAGE));
+        assert_eq!(session.document().connection_count(), 4);
+
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), objects_before);
+        assert!(session.document().object(clone_id).is_none());
+        assert!(session.document().connection(wire2).is_some());
+        assert!(has_wire(&session, img1, SocketKey::IMAGE, invert, SocketKey::IMAGE));
+        assert!(has_wire(&session, invert, SocketKey::IMAGE, out1, SocketKey::IMAGE));
+        assert_eq!(session.document().connection_count(), 3);
+    }
+
+    #[test]
+    fn dragging_incompatible_node_onto_wire_keeps_wire_intact() {
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        let math = add_node(&mut session, NodeKind::Math);
+
+        session.select_only(math);
+        assert!(session.invoke_translate(Vec2::new(0.0, 0.0)).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(50.0, 20.0), HandleKeys::default())
+                .is_done()
+        );
+        assert!(session.modal_confirm_on_wire(wire).is_done());
+
+        assert!(session.document().connection(wire).is_some());
+        assert_eq!(session.document().connection_count(), 1);
+        assert_eq!(
+            session.document().object(math).unwrap().transform().translation,
+            Vec2::new(50.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn dragging_already_wired_node_over_other_wire_does_not_splice() {
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let img1 = add_image(&mut session, "a", b"asset-a");
+        let out1 = add_node(&mut session, NodeKind::ImageOutput);
+        let img2 = add_image(&mut session, "b", b"asset-b");
+        let out2 = add_node(&mut session, NodeKind::ImageOutput);
+        let wire2 = connect(&mut session, img2, out2);
+
+        // 1. Input-only wired
+        let blur_in = add_node(&mut session, NodeKind::Invert);
+        let w_in = connect(&mut session, img1, blur_in);
+        session.select_only(blur_in);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(session.modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default()).is_done());
+        assert!(session.modal_confirm_on_wire(wire2).is_done());
+        assert!(session.document().connection(wire2).is_some());
+
+        // 2. Output-only wired
+        let blur_out = add_node(&mut session, NodeKind::Invert);
+        let w_out = connect(&mut session, blur_out, out1);
+        session.select_only(blur_out);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(session.modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default()).is_done());
+        assert!(session.modal_confirm_on_wire(wire2).is_done());
+        assert!(session.document().connection(wire2).is_some());
+
+        // 3. Fully wired
+        let _ = session.exec(DisconnectSockets { connection: w_in });
+        let _ = session.exec(DisconnectSockets { connection: w_out });
+        let blur_both = add_node(&mut session, NodeKind::Invert);
+        let _ = connect(&mut session, img1, blur_both);
+        let _ = connect(&mut session, blur_both, out1);
+        session.select_only(blur_both);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(session.modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default()).is_done());
+        assert!(session.modal_confirm_on_wire(wire2).is_done());
+        assert!(session.document().connection(wire2).is_some());
+    }
+
+    #[test]
+    fn dragging_mix_with_side_socket_wired_still_splices_free_image_path() {
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let img1 = add_image(&mut session, "a", b"asset-a");
+        let out1 = add_node(&mut session, NodeKind::ImageOutput);
+        let wire1 = connect(&mut session, img1, out1);
+
+        let img2 = add_image(&mut session, "b", b"asset-b");
+        let mix = add_node(&mut session, NodeKind::Mix);
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: img2,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: mix,
+                    to_socket: SocketKey::IMAGE_B,
+                })
+                .is_done()
+        );
+
+        session.select_only(mix);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(session.modal_update_keys(Vec2::new(30.0, 10.0), HandleKeys::default()).is_done());
+        assert!(session.modal_confirm_on_wire(wire1).is_done());
+
+        assert!(session.document().connection(wire1).is_none());
+        assert!(has_wire(&session, img1, SocketKey::IMAGE, mix, SocketKey::IMAGE_A));
+        assert!(has_wire(&session, img2, SocketKey::IMAGE, mix, SocketKey::IMAGE_B));
+        assert!(has_wire(&session, mix, SocketKey::IMAGE, out1, SocketKey::IMAGE));
+        assert_eq!(session.document().connection_count(), 3);
+    }
+
+    #[test]
+    fn clicking_without_moving_does_not_splice_on_wire() {
+        use crate::math::Vec2;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+        let invert = add_node(&mut session, NodeKind::Invert);
+
+        session.select_only(invert);
+        let steps = session.history().len();
+        assert!(session.invoke_translate(Vec2::new(10.0, 10.0)).is_done());
+        assert!(!session.modal_translate_moved());
+        assert!(session.modal_confirm_on_wire(wire).is_done());
+
+        assert_eq!(session.history().len(), steps);
+        assert!(session.document().connection(wire).is_some());
+        assert_eq!(session.document().connection_count(), 1);
+    }
+
+    #[test]
+    fn dragging_node_onto_wire_rejects_cycles() {
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let a = add_node(&mut session, NodeKind::Invert);
+        let b = add_node(&mut session, NodeKind::Invert);
+        let c = add_node(&mut session, NodeKind::Mix);
+
+        // Chain: a -> b, and c feeds b? Let's make: c -> a (via Image_B? no, c.Image -> a.Image)
+        // Wait: if we want c spliced onto a -> b, and c already reaches a (c -> a), or b reaches c (b -> c).
+        // Make b -> c (on c.Image_B) and try to splice c onto a -> b.
+        // Then c.Image -> b would close b -> c -> b!
+        let wire_ab = connect(&mut session, a, b);
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: b,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: c,
+                    to_socket: SocketKey::IMAGE_B,
+                })
+                .is_done()
+        );
+        let conn_ab = session.document().connection(wire_ab).unwrap();
+        assert!(!session.document().wire_splice_for_node(c, conn_ab).connects());
+
+        session.select_only(c);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(session.modal_update_keys(Vec2::new(25.0, 0.0), HandleKeys::default()).is_done());
+        assert!(session.modal_confirm_on_wire(wire_ab).is_done());
+
+        assert!(session.document().connection(wire_ab).is_some());
+        assert_eq!(session.document().connection_count(), 2);
     }
 }

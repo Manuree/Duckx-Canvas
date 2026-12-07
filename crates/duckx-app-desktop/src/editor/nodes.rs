@@ -1,6 +1,7 @@
 //! Node system runtime state, pull-based background evaluation, debounce/cancellation,
 //! `ProcessManager` integration, `get_socket()` wiring, and save-path normalization.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -16,22 +17,24 @@ use duckx_core::{
 };
 use duckx_render::{
     DecodedImage, EvalResolution, ExtraChannel, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot,
-    NodeJobLane,
+    NodeJobLane, text_to_vector_local_opts,
 };
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Window, point, px, size};
 use gpui_duckx::{
     CanvasPointer, NodeConnectFlow, NodeFlowTargetAction, NodeWireCut, SnackbarKind, SocketDefUi,
-    SocketDirectionUi, SocketTypeUi, WIRE_HIT_TOLERANCE_PX, wire_hit_test, wire_intersects_segment,
+    SocketDirectionUi, SocketTypeUi, UI_FONT_FAMILY, WIRE_HIT_TOLERANCE_PX, wire_hit_test,
+    wire_intersects_segment,
 };
 
 use super::helpers::parse_object_key;
 use super::{Drag, Editor, MoveDrag};
-use crate::images::upload_bgra;
+use crate::images::{upload_bgra, upload_rgba};
 use crate::picker::{PickerOutcome, picker_outcome};
 use crate::tasks::{TaskId, TaskKind};
 
 pub(super) const PROCESS_PROMOTION_MS: u64 = 300;
 const PUMP_INTERVAL_MS: u64 = 16;
+const FS_PROBE_TTL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum NodeToolMode {
@@ -84,6 +87,14 @@ pub(crate) struct SinkRuntimeState {
     pub(crate) preview_image: Option<Arc<RenderImage>>,
     /// RGBA of the last preview bake. Used when that bake is already full resolution.
     pub(crate) preview_rgba: Option<Arc<[u8]>>,
+    /// Encoded PNG/TIFF bytes of the last preview bake when targeting canvas Image objects.
+    pub(crate) preview_encoded: Option<Arc<[u8]>>,
+    /// Monotonic sequence bumped on each finished preview bake.
+    pub(crate) preview_seq: u64,
+    /// Per-target-Image sequence already applied to the document.
+    pub(crate) applied_targets: HashMap<ObjectId, u64>,
+    /// Preserved `NodePayload::height` while `height_locked` is temporarily cleared.
+    pub(crate) saved_locked_height: Option<f32>,
     /// Custom extra channels produced by the last preview bake.
     pub(crate) preview_extra_channels: Vec<ExtraChannel>,
     /// Names of custom channels present on the evaluated sink output.
@@ -119,6 +130,22 @@ pub(crate) struct OutputImagePlace {
     pub(crate) job: Option<ActiveSinkJob>,
 }
 
+/// Action offered by a node parameter field's right-click context menu.
+#[derive(Clone, Debug)]
+pub(crate) enum NodeParamMenuTarget {
+    Disconnect { socket: SocketKey },
+    ResetParam { key: String },
+}
+
+/// Open right-click context menu anchored to a node parameter row.
+#[derive(Clone, Debug)]
+pub(crate) struct NodeParamContextMenu {
+    pub(crate) object_id: ObjectId,
+    pub(crate) target: NodeParamMenuTarget,
+    /// Stage-local cursor position (matches `OpenMenu::at` and `CanvasWorkspace::overlay`).
+    pub(crate) position: Point<Pixels>,
+}
+
 pub(crate) struct NodeRuntimeState {
     pub(crate) tool_mode: NodeToolMode,
     pub(crate) open_category: Option<NodeCategory>,
@@ -138,7 +165,14 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) hovered_wire: Option<ConnectionId>,
     /// Socket list opened when a moved wire is released on an object with several compatible sockets.
     pub(crate) wire_move_picker: Option<WireMovePicker>,
+    pub(crate) param_context_menu: Option<NodeParamContextMenu>,
     pub(crate) pump_scheduled: bool,
+    pub(crate) outline_cache: HashMap<ObjectId, u64>,
+    pub(crate) outline_status: HashMap<ObjectId, String>,
+    pub(crate) last_sync_epoch: Option<u64>,
+    pub(crate) has_any_node: bool,
+    pub(crate) fs_meta_cache: HashMap<PathBuf, (Instant, Option<(u64, u128)>)>,
+    pub(crate) auto_save_dir_cache: HashMap<PathBuf, (Instant, bool)>,
 }
 
 /// Drop target chooser for a wire whose endpoint is being moved.
@@ -179,7 +213,14 @@ impl NodeRuntimeState {
             wire_cut: None,
             hovered_wire: None,
             wire_move_picker: None,
+            param_context_menu: None,
             pump_scheduled: false,
+            outline_cache: HashMap::new(),
+            outline_status: HashMap::new(),
+            last_sync_epoch: None,
+            has_any_node: false,
+            fs_meta_cache: HashMap::new(),
+            auto_save_dir_cache: HashMap::new(),
         }
     }
 
@@ -191,6 +232,7 @@ impl NodeRuntimeState {
         self.hover_target = None;
         self.place_picker = None;
         self.wire_move_picker = None;
+        self.param_context_menu = None;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -207,7 +249,14 @@ impl NodeRuntimeState {
         self.wire_cut = None;
         self.hovered_wire = None;
         self.wire_move_picker = None;
+        self.param_context_menu = None;
         self.pump_scheduled = false;
+        self.outline_cache.clear();
+        self.outline_status.clear();
+        self.last_sync_epoch = None;
+        self.has_any_node = false;
+        self.fs_meta_cache.clear();
+        self.auto_save_dir_cache.clear();
         self.tool_mode = NodeToolMode::default();
     }
 }
@@ -227,8 +276,16 @@ pub(crate) fn normalize_auto_save_path(chosen: &Path, doc_path: Option<&Path>) -
 /// Resolves a stored auto-save path (relative to `.duckx` folder or absolute) and reports
 /// whether its parent directory already exists on disk. Never creates directories.
 pub(crate) fn resolve_auto_save_path(stored: &str, doc_path: Option<&Path>) -> (PathBuf, bool) {
+    let resolved = resolve_auto_save_path_only(stored, doc_path);
+    let parent_exists = resolved
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir());
+    (resolved, parent_exists)
+}
+
+fn resolve_auto_save_path_only(stored: &str, doc_path: Option<&Path>) -> PathBuf {
     let candidate = PathBuf::from(stored);
-    let resolved = if candidate.is_relative() {
+    if candidate.is_relative() {
         if let Some(doc_dir) = doc_path.and_then(Path::parent) {
             doc_dir.join(&candidate)
         } else {
@@ -236,16 +293,82 @@ pub(crate) fn resolve_auto_save_path(stored: &str, doc_path: Option<&Path>) -> (
         }
     } else {
         candidate
+    }
+}
+
+fn cached_auto_save_parent_exists(
+    cache: &mut HashMap<PathBuf, (Instant, bool)>,
+    stored: &str,
+    doc_path: Option<&Path>,
+    now: Instant,
+    skip_disk_probe: bool,
+) -> bool {
+    let resolved = resolve_auto_save_path_only(stored, doc_path);
+    let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
     };
-    let parent_exists = resolved
-        .parent()
-        .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir());
-    (resolved, parent_exists)
+    if let Some(&(checked_at, exists)) = cache.get(parent)
+        && (skip_disk_probe || now.duration_since(checked_at) < FS_PROBE_TTL)
+    {
+        return exists;
+    }
+    if skip_disk_probe {
+        return true;
+    }
+    let exists = parent.is_dir();
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(parent.to_path_buf(), (now, exists));
+    exists
+}
+
+fn read_fs_meta_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis());
+    Some((meta.len(), modified_ms))
 }
 
 /// Stable hash covering computation-affecting upstream topology, source assets,
 /// node parameters, and preview resolution (ignoring transform, auto flags, or save path).
 pub(crate) fn upstream_eval_signature(doc: &Document, sink_id: ObjectId) -> u64 {
+    upstream_eval_signature_with_fs(doc, sink_id, &mut |path| read_fs_meta_stamp(path))
+}
+
+fn cached_upstream_eval_signature(
+    doc: &Document,
+    sink_id: ObjectId,
+    cache: &mut HashMap<PathBuf, (Instant, Option<(u64, u128)>)>,
+    now: Instant,
+    skip_disk_probe: bool,
+) -> u64 {
+    upstream_eval_signature_with_fs(doc, sink_id, &mut |path| {
+        if let Some(&(checked_at, stamp)) = cache.get(path)
+            && (skip_disk_probe || now.duration_since(checked_at) < FS_PROBE_TTL)
+        {
+            return stamp;
+        }
+        if skip_disk_probe {
+            return None;
+        }
+        let stamp = read_fs_meta_stamp(path);
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (now, stamp));
+        stamp
+    })
+}
+
+fn upstream_eval_signature_with_fs(
+    doc: &Document,
+    sink_id: ObjectId,
+    fs_meta: &mut impl FnMut(&Path) -> Option<(u64, u128)>,
+) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let subgraph = doc.upstream_subgraph(sink_id);
     subgraph.len().hash(&mut hasher);
@@ -253,7 +376,7 @@ pub(crate) fn upstream_eval_signature(doc: &Document, sink_id: ObjectId) -> u64 
     for obj_id in subgraph {
         obj_id.index().hash(&mut hasher);
         obj_id.generation().hash(&mut hasher);
-        if let Some(payload) = doc.object_payload(obj_id) {
+        if let Some(payload) = doc.object_payload_ref(obj_id) {
             match payload {
                 Payload::Image(img) => {
                     1u8.hash(&mut hasher);
@@ -265,14 +388,10 @@ pub(crate) fn upstream_eval_signature(doc: &Document, sink_id: ObjectId) -> u64 
                     if let NodeParams::ImageInput { source } = &node.params
                         && let duckx_core::ImageInputSource::Path(path) =
                             duckx_core::ImageInputSource::parse(source)
-                        && let Ok(meta) = std::fs::metadata(&path)
+                        && let Some((len, modified_ms)) = fs_meta(Path::new(&path))
                     {
-                        meta.len().hash(&mut hasher);
-                        if let Ok(modified) = meta.modified()
-                            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-                        {
-                            dur.as_millis().hash(&mut hasher);
-                        }
+                        len.hash(&mut hasher);
+                        modified_ms.hash(&mut hasher);
                     }
                 }
                 _ => {
@@ -320,7 +439,7 @@ pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey)
 
 pub(crate) fn object_sockets_ui(doc: &Document, id: ObjectId) -> Vec<SocketDefUi> {
     let mut defs = Vec::new();
-    for def in doc.object_sockets(id) {
+    for def in doc.object_sockets(id).iter() {
         let connected = match def.dir {
             SocketDir::In => doc.connection_to_input(id, def.key).is_some(),
             SocketDir::Out => doc
@@ -474,6 +593,7 @@ impl Editor {
                     image,
                     full_dims,
                     bgra,
+                    encoded_asset,
                     saved_path,
                     elapsed_ms,
                 } => {
@@ -482,6 +602,14 @@ impl Editor {
                         continue;
                     }
                     let rendered = bgra.and_then(|buf| upload_bgra(image.width, image.height, buf));
+                    let targets = if lane == NodeJobLane::Preview {
+                        self.session
+                            .document()
+                            .connected_image_preview_targets(sink_id)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut apply_fresh: Option<(DecodedImage, Option<Arc<RenderImage>>)> = None;
                     if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
                         match lane {
                             NodeJobLane::Preview => {
@@ -497,10 +625,9 @@ impl Editor {
                                 {
                                     self.tasks.complete(tid, None);
                                 }
-                                if let Some(img) = rendered {
-                                    sink.preview_rgba = Some(Arc::clone(&image.rgba));
-                                    sink.preview_image = Some(img);
-                                }
+                                sink.preview_rgba = Some(Arc::clone(&image.rgba));
+                                sink.preview_encoded = encoded_asset.map(Arc::from);
+                                sink.preview_seq = sink.preview_seq.wrapping_add(1).max(1);
                                 sink.preview_extra_channels = image.extra_channels.clone();
                                 sink.extra_channel_names = image
                                     .extra_channels
@@ -512,6 +639,12 @@ impl Editor {
                                 sink.last_elapsed_ms = Some(elapsed_ms);
                                 sink.dirty = false;
                                 sink.eval_state = SinkEvalUiState::Idle;
+                                if targets.is_empty() {
+                                    sink.preview_image = rendered;
+                                } else {
+                                    sink.preview_image = None;
+                                    apply_fresh = Some((image, rendered));
+                                }
                                 if let Some(path) = saved_path {
                                     sink.last_saved_path = Some(path);
                                     sink.auto_save_error = None;
@@ -546,6 +679,9 @@ impl Editor {
                             }
                             NodeJobLane::Place => {}
                         }
+                    }
+                    if let Some(fresh) = apply_fresh {
+                        self.apply_sink_preview_to_targets(sink_id, &targets, Some(fresh));
                     }
                 }
                 NodeEvalEvent::Cancelled {
@@ -670,17 +806,44 @@ impl Editor {
         }
 
         // 2. Gather live sink nodes and prune stale runtime entries.
+        let doc_epoch = self.session.epoch();
+        let modal_structure_dirty = self.session.modal_affects_structure_or_payload();
+        let modal_active = self.session.active_modal().is_some();
+        if !self.nodes.has_any_node
+            && !modal_structure_dirty
+            && self.nodes.last_sync_epoch == Some(doc_epoch)
+            && self.nodes.sinks.is_empty()
+            && self.nodes.outline_cache.is_empty()
+            && self.nodes.output_place.is_none()
+            && self.nodes.hovered_wire.is_none()
+            && self.nodes.output_popover.is_none()
+            && self.nodes.flow.is_idle()
+            && !self.nodes.engine.has_pending()
+        {
+            return;
+        }
         let mut live_sinks: Vec<(ObjectId, OutputSettings)> = Vec::new();
+        let mut has_any_node = false;
+        let mut has_outline_node = false;
         {
             let doc = self.session.document();
-            for (id, _) in doc.iter_objects() {
-                if let Some(Payload::Node(node)) = doc.object_payload(id)
-                    && let NodeParams::ImageOutput(settings) = &node.params
-                {
-                    live_sinks.push((id, settings.clone()));
+            for (id, obj) in doc.iter_objects() {
+                if let Some(Payload::Node(node)) = doc.payload_ref(obj.payload()) {
+                    has_any_node = true;
+                    match &node.params {
+                        NodeParams::ImageOutput(settings) => {
+                            live_sinks.push((id, settings.clone()));
+                        }
+                        NodeParams::CreateOutline { .. } => {
+                            has_outline_node = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
+        self.nodes.has_any_node = has_any_node;
+        self.nodes.last_sync_epoch = (!modal_structure_dirty).then_some(doc_epoch);
         let live_set: HashSet<ObjectId> = live_sinks.iter().map(|(id, _)| *id).collect();
         let stale: Vec<ObjectId> = self
             .nodes
@@ -724,14 +887,39 @@ impl Editor {
         let mut due_sinks: Vec<ObjectId> = Vec::new();
         let mut soonest_delay: Option<Duration> = None;
         let mut changed_sinks: Vec<ObjectId> = Vec::new();
+        let mut height_overrides: Vec<(ObjectId, bool, f32)> = Vec::new();
+        let mut apply_cached_targets: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
 
         for (sink_id, settings) in &live_sinks {
-            let sig = upstream_eval_signature(self.session.document(), *sink_id);
+            let sig = cached_upstream_eval_signature(
+                self.session.document(),
+                *sink_id,
+                &mut self.nodes.fs_meta_cache,
+                now,
+                modal_active,
+            );
+            let targets = self
+                .session
+                .document()
+                .connected_image_preview_targets(*sink_id);
+            let sink_height_locked =
+                match self.session.document().object_payload_ref(*sink_id) {
+                    Some(Payload::Node(node)) if node.height_locked => Some(node.height),
+                    _ => None,
+                };
+            let parent_ok = settings.auto_save_path.as_deref().map(|stored| {
+                cached_auto_save_parent_exists(
+                    &mut self.nodes.auto_save_dir_cache,
+                    stored,
+                    self.doc_io.path.as_deref(),
+                    now,
+                    modal_active,
+                )
+            });
             let sink = self.nodes.sinks.entry(*sink_id).or_default();
 
             // Clear missing-folder warning if folder appeared or path cleared.
-            if let Some(ref stored) = settings.auto_save_path {
-                let (_, parent_ok) = resolve_auto_save_path(stored, self.doc_io.path.as_deref());
+            if let Some(parent_ok) = parent_ok {
                 if !parent_ok {
                     sink.auto_save_error = Some(
                         "Save folder does not exist (directories are not created automatically)."
@@ -783,6 +971,9 @@ impl Editor {
                     if !has_image_input {
                         sink.preview_image = None;
                         sink.preview_rgba = None;
+                        sink.preview_encoded = None;
+                        sink.preview_seq = 0;
+                        sink.applied_targets.clear();
                         sink.preview_extra_channels.clear();
                         sink.extra_channel_names.clear();
                         sink.preview_dims = None;
@@ -790,6 +981,33 @@ impl Editor {
                         sink.dirty = false;
                         sink.eval_state = SinkEvalUiState::Idle;
                     }
+                }
+            }
+
+            // Reconcile connected canvas Image preview targets.
+            sink.applied_targets.retain(|id, _| targets.contains(id));
+            if !targets.is_empty() {
+                sink.preview_image = None;
+                if let Some(locked_h) = sink_height_locked {
+                    sink.saved_locked_height = Some(locked_h);
+                    height_overrides.push((*sink_id, false, 108.0));
+                }
+                if sink.preview_seq > 0
+                    && targets
+                        .iter()
+                        .any(|t| sink.applied_targets.get(t) != Some(&sink.preview_seq))
+                {
+                    apply_cached_targets.push((*sink_id, targets));
+                }
+            } else {
+                if let Some(saved_h) = sink.saved_locked_height.take() {
+                    height_overrides.push((*sink_id, true, saved_h));
+                }
+                if sink.preview_image.is_none()
+                    && let (Some(rgba), Some((pw, ph))) =
+                        (sink.preview_rgba.as_ref(), sink.preview_dims)
+                {
+                    sink.preview_image = upload_rgba(pw, ph, rgba);
                 }
             }
 
@@ -804,6 +1022,17 @@ impl Editor {
                     soonest_delay = Some(soonest_delay.map_or(wait, |cur| cur.min(wait)));
                 }
             }
+        }
+
+        for (id, locked, h) in height_overrides {
+            self.session.set_node_height_override(id, locked, h);
+        }
+        for (sink_id, targets) in apply_cached_targets {
+            self.apply_sink_preview_to_targets(sink_id, &targets, None);
+        }
+        if has_outline_node || !self.nodes.outline_cache.is_empty() {
+            let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
+            self.sync_create_outline_nodes(bundled_fonts);
         }
 
         if let Some(wait) = soonest_delay {
@@ -1001,6 +1230,9 @@ impl Editor {
             let sink = self.nodes.sinks.entry(sink_id).or_default();
             sink.preview_image = None;
             sink.preview_rgba = None;
+            sink.preview_encoded = None;
+            sink.preview_seq = 0;
+            sink.applied_targets.clear();
             sink.preview_extra_channels.clear();
             sink.extra_channel_names.clear();
             sink.preview_dims = None;
@@ -1050,13 +1282,20 @@ impl Editor {
         };
 
         let images = &self.images;
+        let has_image_targets = lane == NodeJobLane::Preview
+            && !self
+                .session
+                .document()
+                .connected_image_preview_targets(sink_id)
+                .is_empty();
         let Some(snapshot) = NodeEvalSnapshot::capture(
             self.session.document(),
             sink_id,
             resolution,
             save_path,
             |asset| images.decoded(asset).cloned(),
-        ) else {
+        )
+        .map(|snap| snap.with_encode_asset(has_image_targets)) else {
             if lane != NodeJobLane::Place {
                 let sink = self.nodes.sinks.entry(sink_id).or_default();
                 sink.eval_state =
@@ -1136,6 +1375,165 @@ impl Editor {
             }
         }
         self.ensure_node_eval_pump(window, cx);
+    }
+
+    fn sync_create_outline_nodes(&mut self, bundled_fonts: &[duckx_render::RasterTextFont]) {
+        let mut outline_nodes: Vec<(ObjectId, bool)> = Vec::new();
+        for (id, obj) in self.session.document().iter_objects() {
+            if let Some(Payload::Node(node)) = self.session.document().payload_ref(obj.payload())
+                && let NodeParams::CreateOutline { split_by_color } = node.params
+            {
+                outline_nodes.push((id, split_by_color));
+            }
+        }
+        let live_ids: HashSet<ObjectId> = outline_nodes.iter().map(|(id, _)| *id).collect();
+        self.nodes.outline_cache.retain(|id, _| live_ids.contains(id));
+        self.nodes.outline_status.retain(|id, _| live_ids.contains(id));
+
+        for (node_id, split_by_color) in outline_nodes {
+            let (source, targets) = {
+                let doc = self.session.document();
+                (
+                    doc.connected_text_source(node_id),
+                    doc.connected_path_targets(node_id),
+                )
+            };
+            let mut hasher = DefaultHasher::new();
+            node_id.hash(&mut hasher);
+            split_by_color.hash(&mut hasher);
+            targets.hash(&mut hasher);
+            if let Some((src_id, ref src_text)) = source {
+                true.hash(&mut hasher);
+                src_id.hash(&mut hasher);
+                self.session
+                    .document()
+                    .object(src_id)
+                    .map(|o| o.generation())
+                    .hash(&mut hasher);
+                src_text.content.hash(&mut hasher);
+                src_text.width.to_bits().hash(&mut hasher);
+                src_text.height.to_bits().hash(&mut hasher);
+                src_text.font_family.hash(&mut hasher);
+                src_text.font_size.to_bits().hash(&mut hasher);
+                src_text.line_height.to_bits().hash(&mut hasher);
+                src_text.letter_spacing.to_bits().hash(&mut hasher);
+                src_text.kerning.hash(&mut hasher);
+                src_text.weight.to_bits().hash(&mut hasher);
+                src_text.italic.hash(&mut hasher);
+                src_text.strikethrough.hash(&mut hasher);
+                src_text.align.as_str().hash(&mut hasher);
+                src_text.padding.to_bits().hash(&mut hasher);
+            } else {
+                false.hash(&mut hasher);
+            }
+            let fp = hasher.finish();
+            if self.nodes.outline_cache.get(&node_id) == Some(&fp) {
+                continue;
+            }
+            self.nodes.outline_cache.insert(node_id, fp);
+
+            let Some((_, src_text)) = source else {
+                self.nodes
+                    .outline_status
+                    .insert(node_id, "Connect a Text source".to_string());
+                continue;
+            };
+
+            let effective_split = split_by_color && targets.len() > 1;
+            match text_to_vector_local_opts(&src_text, UI_FONT_FAMILY, bundled_fonts, effective_split)
+            {
+                Ok(imported) => {
+                    let total_contours: usize = imported
+                        .items
+                        .iter()
+                        .map(|(_, p, _)| p.geometry.subpaths.len())
+                        .sum();
+                    for (idx, target_id) in targets.iter().enumerate() {
+                        if let Some((_, path, _)) =
+                            imported.items.get(idx).or_else(|| imported.items.last())
+                        {
+                            let mut next = path.clone();
+                            next.shift_to_origin();
+                            self.session.overwrite_path_from_node(*target_id, next);
+                        }
+                    }
+                    let status = if targets.is_empty() {
+                        format!("{total_contours} contour(s)")
+                    } else {
+                        format!("{total_contours} contour(s) → {} path(s)", targets.len())
+                    };
+                    self.nodes.outline_status.insert(node_id, status);
+                }
+                Err(err) => {
+                    self.nodes.outline_status.insert(node_id, err);
+                }
+            }
+        }
+    }
+
+    fn apply_sink_preview_to_targets(
+        &mut self,
+        sink_id: ObjectId,
+        targets: &[ObjectId],
+        fresh: Option<(DecodedImage, Option<Arc<RenderImage>>)>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let (fresh_decoded, mut gpu_opt) = match fresh {
+            Some((decoded, gpu)) => (Some(decoded), gpu),
+            None => (None, None),
+        };
+        let (seq, encoded_bytes, decoded_opt) = {
+            let Some(sink) = self.nodes.sinks.get_mut(&sink_id) else {
+                return;
+            };
+            let decoded = fresh_decoded.or_else(|| {
+                let (pw, ph) = sink.preview_dims?;
+                let rgba = sink.preview_rgba.as_ref()?;
+                Some(DecodedImage {
+                    width: pw,
+                    height: ph,
+                    rgba: Arc::clone(rgba),
+                    extra_channels: sink.preview_extra_channels.clone(),
+                })
+            });
+            let encoded = if let Some(cached) = sink.preview_encoded.clone() {
+                cached
+            } else {
+                let Some(ref img) = decoded else {
+                    return;
+                };
+                let Ok(bytes) = duckx_render::encode_decoded_asset(img) else {
+                    return;
+                };
+                let arc: Arc<[u8]> = Arc::from(bytes);
+                sink.preview_encoded = Some(Arc::clone(&arc));
+                arc
+            };
+            (sink.preview_seq, encoded, decoded)
+        };
+
+        for &target_id in targets {
+            let _ = self
+                .session
+                .overwrite_image_bytes_from_node(target_id, &encoded_bytes);
+            if let Some(Payload::Image(img)) = self.session.document().object_payload(target_id)
+                && !self.images.is_uploaded(img.asset)
+                && let Some(ref dec) = decoded_opt
+            {
+                if gpu_opt.is_none() {
+                    gpu_opt = upload_rgba(dec.width, dec.height, &dec.rgba);
+                }
+                if let Some(ref gpu) = gpu_opt {
+                    self.images
+                        .insert_ready(img.asset, dec.clone(), Arc::clone(gpu));
+                }
+            }
+            if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                sink.applied_targets.insert(target_id, seq);
+            }
+        }
     }
 
     /// Stops any active job for the Process Manager `task_id`, cancels the sink in the worker pool,
@@ -1285,9 +1683,79 @@ impl Editor {
             return;
         }
         node.params = params;
-        node.sync_height();
         let _ = self.session.exec(SetNode { id, node, coalesce });
         cx.notify();
+    }
+
+    pub(crate) fn open_node_param_context_menu(
+        &mut self,
+        obj_id: ObjectId,
+        event: gpui_duckx::NodeFieldContextMenu,
+        stage_local: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active_modal().is_some() || self.nodes.output_place.is_some() {
+            return;
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        let closed_existing = self.menu.take().is_some()
+            || self.styles.preset_context_menu.take().is_some()
+            || self.nodes.output_popover.take().is_some()
+            || self.nodes.param_context_menu.take().is_some();
+        self.nodes.flow.cancel();
+
+        let doc = self.session.document();
+        let target = if event.driven
+            && let Some(sk) = event.socket_key.as_deref().and_then(SocketKey::intern)
+            && doc.connection_to_input(obj_id, sk).is_some()
+        {
+            Some(NodeParamMenuTarget::Disconnect { socket: sk })
+        } else if let Some(Payload::Node(node)) = doc.object_payload(obj_id)
+            && node.params.can_reset_param(event.key.as_ref())
+        {
+            Some(NodeParamMenuTarget::ResetParam {
+                key: event.key.to_string(),
+            })
+        } else {
+            None
+        };
+
+        let Some(target) = target else {
+            if closed_existing {
+                cx.notify();
+            }
+            return;
+        };
+        self.nodes.param_context_menu = Some(NodeParamContextMenu {
+            object_id: obj_id,
+            target,
+            position: stage_local,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn reset_node_param(&mut self, id: ObjectId, key: &str, cx: &mut Context<Self>) {
+        let Some(Payload::Node(node)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let mut params = node.params;
+        if params.reset_param(key) {
+            self.set_node_params(id, params, false, cx);
+        }
+    }
+
+    pub(crate) fn reset_all_undriven_node_params(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        let doc = self.session.document();
+        let Some(Payload::Node(node)) = doc.object_payload(id) else {
+            return;
+        };
+        let mut params = node.params;
+        if params.reset_undriven_params(|sk| doc.connection_to_input(id, sk).is_some()) {
+            self.set_node_params(id, params, false, cx);
+        }
     }
 
     pub(crate) fn toggle_node_collapsed(
@@ -1303,7 +1771,6 @@ impl Editor {
             return;
         }
         node.collapsed = collapsed;
-        node.sync_height();
         let _ = self.session.exec(SetNode {
             id,
             node,
@@ -1515,7 +1982,7 @@ impl Editor {
         let Some((source_obj, out_key_str, _)) = self.nodes.flow.pending_source() else {
             return;
         };
-        let Some(out_key) = SocketKey::parse(out_key_str.as_ref()) else {
+        let Some(out_key) = SocketKey::intern(out_key_str.as_ref()) else {
             return;
         };
         let compatible = self
@@ -1558,6 +2025,7 @@ impl Editor {
                 origin,
                 active: true,
                 duplicate: window.modifiers().alt,
+                key_candidate: None,
             }));
             self.ensure_drag_poll(window, cx);
         }

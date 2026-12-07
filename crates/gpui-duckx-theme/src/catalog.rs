@@ -207,6 +207,40 @@ pub struct ThemeCatalog {
     entries: Vec<ThemeEntry>,
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_user_themes_dir(appdata: &Path) -> PathBuf {
+    appdata.join("Duckx").join("DuckxCanvas").join("themes")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_user_themes_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("Duckx")
+        .join("DuckxCanvas")
+        .join("themes")
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn unix_user_themes_dir(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home
+        && !xdg.as_os_str().is_empty()
+    {
+        return Some(xdg.join("duckx").join("duckx-canvas").join("themes"));
+    }
+    if let Some(home) = home
+        && !home.as_os_str().is_empty()
+    {
+        return Some(
+            home.join(".config")
+                .join("duckx")
+                .join("duckx-canvas")
+                .join("themes"),
+        );
+    }
+    None
+}
+
 impl ThemeCatalog {
     /// Creates a catalog containing only the embedded read-only presets.
     pub fn builtins_only() -> Self {
@@ -238,29 +272,23 @@ impl ThemeCatalog {
     /// Platform default folder for user themes (used when no app-configured dir is set).
     pub fn default_user_themes_dir() -> PathBuf {
         #[cfg(target_os = "windows")]
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("DuckxCanvas").join("themes");
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return windows_user_themes_dir(Path::new(&appdata));
         }
         #[cfg(target_os = "macos")]
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("DuckxCanvas")
-                .join("themes");
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return macos_user_themes_dir(Path::new(&home));
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-                && !xdg.is_empty()
-            {
-                return PathBuf::from(xdg).join("duckx-canvas").join("themes");
-            }
-            if let Some(home) = std::env::var_os("HOME") {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join("duckx-canvas")
-                    .join("themes");
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            if let Some(dir) = unix_user_themes_dir(xdg.as_deref(), home.as_deref()) {
+                return dir;
             }
         }
         PathBuf::from("user-themes")
@@ -839,5 +867,45 @@ mod tests {
         catalog.delete(&imported.id).unwrap();
         assert!(!removed_path.exists());
         assert!(catalog.get(&imported.id).is_none());
+    }
+
+    #[test]
+    fn default_user_themes_dirs_nest_under_duckx_namespace() {
+        assert_eq!(
+            windows_user_themes_dir(Path::new(r"C:\Users\SSD\AppData\Roaming")),
+            PathBuf::from(r"C:\Users\SSD\AppData\Roaming")
+                .join("Duckx")
+                .join("DuckxCanvas")
+                .join("themes")
+        );
+        assert_eq!(
+            macos_user_themes_dir(Path::new("/Users/alice")),
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("Duckx")
+                .join("DuckxCanvas")
+                .join("themes")
+        );
+        assert_eq!(
+            unix_user_themes_dir(Some(Path::new("/xdg/cfg")), Some(Path::new("/home/alice"))),
+            Some(
+                PathBuf::from("/xdg/cfg")
+                    .join("duckx")
+                    .join("duckx-canvas")
+                    .join("themes")
+            )
+        );
+        assert_eq!(
+            unix_user_themes_dir(Some(Path::new("")), Some(Path::new("/home/alice"))),
+            Some(
+                PathBuf::from("/home/alice")
+                    .join(".config")
+                    .join("duckx")
+                    .join("duckx-canvas")
+                    .join("themes")
+            )
+        );
+        assert_eq!(unix_user_themes_dir(None, None), None);
     }
 }

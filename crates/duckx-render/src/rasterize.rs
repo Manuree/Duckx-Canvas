@@ -6,25 +6,27 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use cosmic_text::{
-    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
-    Weight, Wrap,
-};
+use cosmic_text::{CacheKey, CacheKeyFlags};
 use duckx_core::{
-    Aabb, AssetId, ComicGrid, Draw, Line, Rgba, Text, TextAlign, Transform2D, Vec2, VectorPath,
-    inset_poly, poly_aabb, round_convex_poly,
+    Aabb, AssetId, ComicGrid, Draw, Line, Rgba, Text, Transform2D, Vec2, VectorPath, inset_poly,
+    poly_aabb, round_convex_poly,
 };
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use resvg::tiny_skia::{
-    BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
+    BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path,
     PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash, Transform as SkiaTransform,
 };
 
 use crate::comic::rasterize_comic_panel_image;
 use crate::decode::DecodedImage;
+use crate::masked_image::BakedMaskedImage;
 use crate::svg::parse_svg_tree;
+use crate::text_engine::{
+    blend_swash_glyph, build_text_buffer, fill_premul_rect_clipped, from_cosmic_color,
+    premul_rgba_to_straight_rgba, rgba_to_u8, with_text_engine,
+};
 
 /// Maximum pixel edge (width or height) produced by [`rasterize_items`].
 pub const MAX_RASTER_EDGE: u32 = 4096;
@@ -185,6 +187,8 @@ pub enum RasterItemKind {
         height: f32,
         bytes: Arc<[u8]>,
         decoded: Option<DecodedImage>,
+        /// Display opacity in `0..=1`.
+        opacity: f32,
     },
     Path {
         path: VectorPath,
@@ -226,43 +230,6 @@ pub struct RasterOutput {
     pub encoded_bytes: Vec<u8>,
 }
 
-struct TextRasterState {
-    font_system: FontSystem,
-    swash_cache: SwashCache,
-    loaded_extra_fonts: bool,
-}
-
-static TEXT_RASTER_STATE: OnceLock<Mutex<TextRasterState>> = OnceLock::new();
-
-pub(crate) fn with_text_raster_state<R>(
-    extra_fonts: &[RasterTextFont],
-    f: impl FnOnce(&mut FontSystem, &mut SwashCache) -> R,
-) -> Result<R, String> {
-    let lock = TEXT_RASTER_STATE.get_or_init(|| {
-        Mutex::new(TextRasterState {
-            font_system: FontSystem::new(),
-            swash_cache: SwashCache::new(),
-            loaded_extra_fonts: false,
-        })
-    });
-    let mut guard = lock
-        .lock()
-        .map_err(|_| "Rasterize failed: text engine lock poisoned".to_string())?;
-    if !guard.loaded_extra_fonts && !extra_fonts.is_empty() {
-        for font_bytes in extra_fonts {
-            if !font_bytes.is_empty() {
-                guard
-                    .font_system
-                    .db_mut()
-                    .load_font_data(font_bytes.clone());
-            }
-        }
-        guard.loaded_extra_fonts = true;
-    }
-    let state = &mut *guard;
-    Ok(f(&mut state.font_system, &mut state.swash_cache))
-}
-
 struct DecodedSourceImage {
     width: u32,
     height: u32,
@@ -274,6 +241,7 @@ enum PreparedKind {
         width: f32,
         height: f32,
         image: DecodedSourceImage,
+        opacity: f32,
     },
     Path {
         path: VectorPath,
@@ -339,7 +307,12 @@ pub fn rasterize_items(
     let mut target_scale = BASE_RASTER_SCALE;
     for item in &prepared {
         match &item.kind {
-            PreparedKind::Image { width, height, image } => {
+            PreparedKind::Image {
+                width,
+                height,
+                image,
+                ..
+            } => {
                 let world_w = (width * item.transform.scale.x).abs().max(1e-3);
                 let world_h = (height * item.transform.scale.y).abs().max(1e-3);
                 let native_density =
@@ -407,13 +380,190 @@ pub fn rasterize_items(
         stroke_scale,
     };
 
-    for item in &prepared {
+    draw_prepared_items(&mut pixmap, ctx, &prepared, extra_fonts)?;
+
+    let straight_rgba = premul_rgba_to_straight_rgba(pixmap.data());
+    let encoded_bytes = format.encode_rgba(pixel_width, pixel_height, &straight_rgba)?;
+    Ok(RasterOutput {
+        world_bounds,
+        pixel_width,
+        pixel_height,
+        encoded_bytes,
+    })
+}
+
+/// Rasterizes `items` back-to-front clipped to the intersection of every world-space
+/// mask path in `mask_paths`, returning straight RGBA pixels and the world AABB covered.
+/// Returns `Ok(None)` when content and masks do not intersect or produce no visible pixels.
+pub fn rasterize_items_masked_rgba(
+    items: &[RasterItem],
+    mask_paths: &[duckx_core::PathData],
+    target_scale: f32,
+    max_dim: f32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<Option<BakedMaskedImage>, String> {
+    if items.is_empty() || mask_paths.is_empty() {
+        return Ok(None);
+    }
+
+    let mut mask_world_bounds: Option<Aabb> = None;
+    for mask_path in mask_paths {
+        let Some(rect) = mask_path
+            .tight_bounds()
+            .or_else(|| mask_path.control_bounds())
+        else {
+            return Ok(None);
+        };
+        let aabb = Aabb {
+            min: Vec2::new(rect.x0 as f32, rect.y0 as f32),
+            max: Vec2::new(rect.x1 as f32, rect.y1 as f32),
+        };
+        mask_world_bounds = Some(match mask_world_bounds {
+            Some(prev) => intersect_aabb(prev, aabb),
+            None => aabb,
+        });
+    }
+    let Some(mask_world_bounds) = mask_world_bounds else {
+        return Ok(None);
+    };
+    if mask_world_bounds.max.x <= mask_world_bounds.min.x
+        || mask_world_bounds.max.y <= mask_world_bounds.min.y
+    {
+        return Ok(None);
+    }
+
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut content_world_bounds: Option<Aabb> = None;
+    for item in items {
+        let (kind, bounds) = prepare_item(item)?;
+        content_world_bounds = Some(match content_world_bounds {
+            Some(acc) => union_aabb(acc, bounds),
+            None => bounds,
+        });
+        prepared.push(PreparedItem {
+            transform: item.transform,
+            kind,
+            bounds,
+        });
+    }
+    let Some(content_world_bounds) = content_world_bounds else {
+        return Ok(None);
+    };
+
+    let mut visible_bounds = intersect_aabb(content_world_bounds, mask_world_bounds);
+    if visible_bounds.max.x <= visible_bounds.min.x
+        || visible_bounds.max.y <= visible_bounds.min.y
+    {
+        return Ok(None);
+    }
+
+    let pad = (1.0 / target_scale.max(0.25)).min(2.0);
+    visible_bounds = expand_aabb(visible_bounds, pad);
+
+    let cap = max_dim.clamp(64.0, MAX_RASTER_EDGE as f32);
+    let longest = visible_bounds.width().max(visible_bounds.height()).max(1.0);
+    let scale = target_scale.max(0.25).min(cap / longest).max(1e-3);
+    let pixel_width = (visible_bounds.width() * scale)
+        .round()
+        .clamp(1.0, cap) as u32;
+    let pixel_height = (visible_bounds.height() * scale)
+        .round()
+        .clamp(1.0, cap) as u32;
+
+    let sx = pixel_width as f32 / visible_bounds.width().max(1e-3);
+    let sy = pixel_height as f32 / visible_bounds.height().max(1e-3);
+    let stroke_scale = 0.5 * (sx + sy);
+
+    let mut pixmap = Pixmap::new(pixel_width, pixel_height)
+        .ok_or_else(|| "Rasterize failed: could not allocate masked output image".to_string())?;
+
+    let ctx = RasterSpace {
+        world_bounds: visible_bounds,
+        sx,
+        sy,
+        stroke_scale,
+    };
+
+    draw_prepared_items(&mut pixmap, ctx, &prepared, extra_fonts)?;
+
+    for mask_path in mask_paths {
+        let Some(skia_path) = build_skia_geometry(ctx, Transform2D::IDENTITY, mask_path, Vec2::ZERO)
+        else {
+            return Ok(None);
+        };
+        let Some(mut mask) = Mask::new(pixel_width, pixel_height) else {
+            return Err("Rasterize failed: could not allocate clip mask".to_string());
+        };
+        let fill_rule = match mask_path.fill_rule {
+            duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
+            duckx_core::FillRule::NonZero => FillRule::Winding,
+        };
+        mask.fill_path(&skia_path, fill_rule, true, SkiaTransform::identity());
+        let cov_data = mask.data();
+        for (px, &cov) in pixmap.data_mut().chunks_exact_mut(4).zip(cov_data.iter()) {
+            if cov == 0 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            } else if cov < 255 {
+                let c = cov as u16;
+                px[0] = ((px[0] as u16 * c + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * c + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * c + 127) / 255) as u8;
+                px[3] = ((px[3] as u16 * c + 127) / 255) as u8;
+            }
+        }
+    }
+
+    if pixmap.data().chunks_exact(4).all(|px| px[3] == 0) {
+        return Ok(None);
+    }
+
+    let straight_rgba = premul_rgba_to_straight_rgba(pixmap.data());
+    Ok(Some(BakedMaskedImage {
+        width: pixel_width,
+        height: pixel_height,
+        rgba: straight_rgba,
+        aabb: (
+            visible_bounds.min.x,
+            visible_bounds.min.y,
+            visible_bounds.max.x,
+            visible_bounds.max.y,
+        ),
+    }))
+}
+
+fn intersect_aabb(a: Aabb, b: Aabb) -> Aabb {
+    Aabb {
+        min: Vec2::new(a.min.x.max(b.min.x), a.min.y.max(b.min.y)),
+        max: Vec2::new(a.max.x.min(b.max.x), a.max.y.min(b.max.y)),
+    }
+}
+
+fn draw_prepared_items(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    prepared: &[PreparedItem],
+    extra_fonts: &[RasterTextFont],
+) -> Result<(), String> {
+    for item in prepared {
         match &item.kind {
-            PreparedKind::Image { width, height, image } => {
-                draw_image(&mut pixmap, ctx, item.transform, *width, *height, image)?;
+            PreparedKind::Image {
+                width,
+                height,
+                image,
+                opacity,
+            } => {
+                draw_image(
+                    pixmap,
+                    ctx,
+                    item.transform,
+                    *width,
+                    *height,
+                    image,
+                    *opacity,
+                )?;
             }
             PreparedKind::Path { path, fallback_fill } => {
-                draw_path(&mut pixmap, ctx, item.transform, path, *fallback_fill);
+                draw_path(pixmap, ctx, item.transform, path, *fallback_fill);
             }
             PreparedKind::Svg {
                 width,
@@ -423,7 +573,7 @@ pub fn rasterize_items(
                 preserve_colors,
             } => {
                 draw_svg(
-                    &mut pixmap,
+                    pixmap,
                     ctx,
                     item.transform,
                     *width,
@@ -439,7 +589,7 @@ pub fn rasterize_items(
                 default_font_family,
             } => {
                 draw_text(
-                    &mut pixmap,
+                    pixmap,
                     ctx,
                     item.transform,
                     text,
@@ -448,25 +598,17 @@ pub fn rasterize_items(
                 )?;
             }
             PreparedKind::Line(line) => {
-                draw_line(&mut pixmap, ctx, item.transform, line);
+                draw_line(pixmap, ctx, item.transform, line);
             }
             PreparedKind::Draw(draw) => {
-                draw_ink(&mut pixmap, ctx, item.transform, draw);
+                draw_ink(pixmap, ctx, item.transform, draw);
             }
             PreparedKind::ComicGrid { grid, sources } => {
-                draw_comic_grid(&mut pixmap, ctx, item.transform, grid, sources)?;
+                draw_comic_grid(pixmap, ctx, item.transform, grid, sources)?;
             }
         }
     }
-
-    let straight_rgba = premul_rgba_to_straight_rgba(pixmap.data());
-    let encoded_bytes = format.encode_rgba(pixel_width, pixel_height, &straight_rgba)?;
-    Ok(RasterOutput {
-        world_bounds,
-        pixel_width,
-        pixel_height,
-        encoded_bytes,
-    })
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -499,6 +641,7 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
             height,
             bytes,
             decoded,
+            opacity,
         } => {
             let image = if let Some(cached) = decoded {
                 DecodedSourceImage {
@@ -517,11 +660,17 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
                 }
             };
             let bounds = abs_box_world_aabb(transform, Vec2::new(*width, *height));
+            let opacity = if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             Ok((
                 PreparedKind::Image {
                     width: *width,
                     height: *height,
                     image,
+                    opacity,
                 },
                 bounds,
             ))
@@ -775,26 +924,6 @@ fn straight_rgba_to_premul_pixmap(
     Ok(pixmap)
 }
 
-fn premul_rgba_to_straight_rgba(premul: &[u8]) -> Vec<u8> {
-    let mut straight = Vec::with_capacity(premul.len());
-    for px in premul.chunks_exact(4) {
-        let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
-        if a == 0 {
-            straight.extend_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
-            straight.extend_from_slice(&[r, g, b, 255]);
-        } else {
-            let a16 = a as u16;
-            let half = a16 / 2;
-            let ur = (((r as u16 * 255) + half) / a16).min(255) as u8;
-            let ug = (((g as u16 * 255) + half) / a16).min(255) as u8;
-            let ub = (((b as u16 * 255) + half) / a16).min(255) as u8;
-            straight.extend_from_slice(&[ur, ug, ub, a]);
-        }
-    }
-    straight
-}
-
 fn box_world_transform(
     transform: Transform2D,
     local_w: f32,
@@ -824,8 +953,9 @@ fn draw_image(
     width: f32,
     height: f32,
     image: &DecodedSourceImage,
+    opacity: f32,
 ) -> Result<(), String> {
-    if image.width == 0 || image.height == 0 {
+    if image.width == 0 || image.height == 0 || opacity <= 0.0 {
         return Ok(());
     }
     let src_pixmap = straight_rgba_to_premul_pixmap(image.width, image.height, &image.rgba)?;
@@ -838,7 +968,7 @@ fn draw_image(
     );
     let full_xform = world_xform.post_concat(ctx.world_to_pixel_transform());
     let paint = PixmapPaint {
-        opacity: 1.0,
+        opacity: opacity.clamp(0.0, 1.0),
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Bilinear,
     };
@@ -1491,10 +1621,9 @@ fn draw_text(
     }
 
     let font_size_px = (text.font_size * ctx.stroke_scale).max(1.0);
-    let line_height_px = (text.line_height * ctx.stroke_scale).max(1.0);
-    let pad_x_px = text.padding.max(0.0) * ctx.sx;
-    let pad_y_px = text.padding.max(0.0) * 0.6 * ctx.sy;
-    let wrap_w_px = (box_w - pad_x_px * 2.0).max(1.0);
+    let pad_x_px = text.padding.max(0.0) * ctx.stroke_scale;
+    let pad_y_px = text.padding.max(0.0) * 0.6 * ctx.stroke_scale;
+    let scale = ctx.stroke_scale.max(0.01);
 
     let clip_x0 = (box_x.floor() as i32).max(0);
     let clip_y0 = (box_y.floor() as i32).max(0);
@@ -1504,67 +1633,18 @@ fn draw_text(
         return Ok(());
     }
 
-    let family_name = text
-        .font_family
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(default_font_family);
     let runs = text.resolved_runs();
     if runs.is_empty() {
         return Ok(());
     }
-    let align = match text.align {
-        TextAlign::Left => Align::Left,
-        TextAlign::Center => Align::Center,
-        TextAlign::Right => Align::Right,
-    };
 
-    with_text_raster_state(extra_fonts, |font_system, swash_cache| {
-        let mut buffer = Buffer::new(font_system, Metrics::new(font_size_px, line_height_px));
-        buffer.set_size(font_system, Some(wrap_w_px), None);
-        buffer.set_wrap(font_system, Wrap::WordOrGlyph);
-
-        let default_attrs = Attrs::new()
-            .family(Family::Name(family_name))
-            .color(to_cosmic_color(text.color))
-            .weight(Weight(text.weight.round().clamp(100.0, 900.0) as u16))
-            .style(if text.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
-
-        let spans: Vec<(&str, Attrs<'_>)> = runs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, run)| {
-                let slice = text.content.get(run.start..run.end)?;
-                let attrs = Attrs::new()
-                    .family(Family::Name(family_name))
-                    .color(to_cosmic_color(run.color))
-                    .weight(Weight(run.weight.round().clamp(100.0, 900.0) as u16))
-                    .style(if run.italic {
-                        Style::Italic
-                    } else {
-                        Style::Normal
-                    })
-                    .metadata(idx);
-                Some((slice, attrs))
-            })
-            .collect();
-
-        buffer.set_rich_text(
-            font_system,
-            spans,
-            &default_attrs,
-            Shaping::Advanced,
-            Some(align),
-        );
-        buffer.shape_until_scroll(font_system, false);
-
+    with_text_engine(extra_fonts, |font_system, swash_cache| {
+        let buffer = build_text_buffer(font_system, text, default_font_family);
+        let pix_w = pixmap.width();
+        let pix_data = pixmap.data_mut();
         let origin_x = box_x + pad_x_px;
         let origin_y = box_y + pad_y_px;
-        let strike_thickness = (1.0 * ctx.stroke_scale).max(font_size_px * 0.06);
+        let strike_thickness = (1.0 * scale).max(font_size_px * 0.06);
 
         for run in buffer.layout_runs() {
             let mut strike_span: Option<(usize, f32, f32)> = None;
@@ -1578,8 +1658,8 @@ fn draw_text(
                     .unwrap_or_else(|| rgba_to_u8(text.color));
 
                 if run_style.is_some_and(|r| r.strikethrough) {
-                    let gx0 = origin_x + glyph.x;
-                    let gx1 = gx0 + glyph.w.max(0.0);
+                    let gx0 = origin_x + glyph.x * scale;
+                    let gx1 = gx0 + glyph.w.max(0.0) * scale;
                     match &mut strike_span {
                         Some((meta, min_x, max_x)) if *meta == glyph.metadata => {
                             *min_x = min_x.min(gx0);
@@ -1590,10 +1670,11 @@ fn draw_text(
                                 .get(*meta)
                                 .map(|r| rgba_to_u8(r.color))
                                 .unwrap_or(base_color);
-                            fill_clipped_rect(
-                                pixmap,
+                            fill_premul_rect_clipped(
+                                pix_data,
+                                pix_w,
                                 *min_x,
-                                origin_y + run.line_y - font_size_px * 0.3,
+                                origin_y + run.line_y * scale - font_size_px * 0.3,
                                 *max_x - *min_x,
                                 strike_thickness,
                                 prev_color,
@@ -1615,10 +1696,11 @@ fn draw_text(
                         .get(meta)
                         .map(|r| rgba_to_u8(r.color))
                         .unwrap_or(base_color);
-                    fill_clipped_rect(
-                        pixmap,
+                    fill_premul_rect_clipped(
+                        pix_data,
+                        pix_w,
                         min_x,
-                        origin_y + run.line_y - font_size_px * 0.3,
+                        origin_y + run.line_y * scale - font_size_px * 0.3,
                         max_x - min_x,
                         strike_thickness,
                         prev_color,
@@ -1629,111 +1711,36 @@ fn draw_text(
                     );
                 }
 
-                let physical = glyph.physical((origin_x, origin_y + run.line_y), 1.0);
-                let Some(img) = swash_cache.get_image(font_system, physical.cache_key) else {
+                let mut flags = glyph.cache_key_flags;
+                flags.insert(CacheKeyFlags::DISABLE_HINTING);
+                let x_off = glyph.font_size * glyph.x_offset;
+                let y_off = glyph.font_size * glyph.y_offset;
+                let (cache_key, px_x, px_y) = CacheKey::new(
+                    glyph.font_id,
+                    glyph.glyph_id,
+                    glyph.font_size * scale,
+                    (
+                        origin_x + (glyph.x + x_off) * scale,
+                        origin_y + (run.line_y + glyph.y - y_off) * scale,
+                    ),
+                    glyph.font_weight,
+                    flags,
+                );
+                let Some(img) = swash_cache.get_image(font_system, cache_key) else {
                     continue;
                 };
-                let gx = physical.x + img.placement.left;
-                let gy = physical.y - img.placement.top;
-                let gw = img.placement.width as i32;
-                let gh = img.placement.height as i32;
-                if gw <= 0 || gh <= 0 {
-                    continue;
-                }
-
-                match img.content {
-                    SwashContent::Mask => {
-                        let [cr, cg, cb, ca] = base_color;
-                        if ca == 0 {
-                            continue;
-                        }
-                        for py in 0..gh {
-                            let dy = gy + py;
-                            if dy < clip_y0 || dy >= clip_y1 {
-                                continue;
-                            }
-                            for px in 0..gw {
-                                let dx = gx + px;
-                                if dx < clip_x0 || dx >= clip_x1 {
-                                    continue;
-                                }
-                                let mask_a = img.data[(py * gw + px) as usize] as u16;
-                                if mask_a == 0 {
-                                    continue;
-                                }
-                                let alpha = (mask_a * ca as u16 + 127) / 255;
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                blend_premul_pixel(
-                                    pixmap,
-                                    dx as u32,
-                                    dy as u32,
-                                    [cr, cg, cb, alpha as u8],
-                                );
-                            }
-                        }
-                    }
-                    SwashContent::Color => {
-                        for py in 0..gh {
-                            let dy = gy + py;
-                            if dy < clip_y0 || dy >= clip_y1 {
-                                continue;
-                            }
-                            for px in 0..gw {
-                                let dx = gx + px;
-                                if dx < clip_x0 || dx >= clip_x1 {
-                                    continue;
-                                }
-                                let idx = ((py * gw + px) * 4) as usize;
-                                let rgba = [
-                                    img.data[idx],
-                                    img.data[idx + 1],
-                                    img.data[idx + 2],
-                                    img.data[idx + 3],
-                                ];
-                                if rgba[3] == 0 {
-                                    continue;
-                                }
-                                blend_premul_pixel(pixmap, dx as u32, dy as u32, rgba);
-                            }
-                        }
-                    }
-                    SwashContent::SubpixelMask => {
-                        let [cr, cg, cb, ca] = base_color;
-                        if ca == 0 {
-                            continue;
-                        }
-                        for py in 0..gh {
-                            let dy = gy + py;
-                            if dy < clip_y0 || dy >= clip_y1 {
-                                continue;
-                            }
-                            for px in 0..gw {
-                                let dx = gx + px;
-                                if dx < clip_x0 || dx >= clip_x1 {
-                                    continue;
-                                }
-                                let idx = ((py * gw + px) * 3) as usize;
-                                let cov = (img.data[idx] as u16
-                                    + img.data[idx + 1] as u16
-                                    + img.data[idx + 2] as u16
-                                    + 1)
-                                    / 3;
-                                let alpha = (cov * ca as u16 + 127) / 255;
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                blend_premul_pixel(
-                                    pixmap,
-                                    dx as u32,
-                                    dy as u32,
-                                    [cr, cg, cb, alpha as u8],
-                                );
-                            }
-                        }
-                    }
-                }
+                blend_swash_glyph(
+                    pix_data,
+                    pix_w,
+                    img,
+                    px_x + img.placement.left,
+                    px_y - img.placement.top,
+                    base_color,
+                    clip_x0,
+                    clip_y0,
+                    clip_x1,
+                    clip_y1,
+                );
             }
 
             if let Some((meta, min_x, max_x)) = strike_span.take() {
@@ -1741,10 +1748,11 @@ fn draw_text(
                     .get(meta)
                     .map(|r| rgba_to_u8(r.color))
                     .unwrap_or_else(|| rgba_to_u8(text.color));
-                fill_clipped_rect(
-                    pixmap,
+                fill_premul_rect_clipped(
+                    pix_data,
+                    pix_w,
                     min_x,
-                    origin_y + run.line_y - font_size_px * 0.3,
+                    origin_y + run.line_y * scale - font_size_px * 0.3,
                     max_x - min_x,
                     strike_thickness,
                     color,
@@ -1758,75 +1766,6 @@ fn draw_text(
     })?;
 
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_clipped_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    straight_rgba: [u8; 4],
-    clip_x0: i32,
-    clip_y0: i32,
-    clip_x1: i32,
-    clip_y1: i32,
-) {
-    if w <= 0.0 || h <= 0.0 || straight_rgba[3] == 0 {
-        return;
-    }
-    let rx0 = (x.floor() as i32).max(clip_x0);
-    let ry0 = (y.floor() as i32).max(clip_y0);
-    let rx1 = ((x + w).ceil() as i32).min(clip_x1);
-    let ry1 = ((y + h).ceil() as i32).min(clip_y1);
-    for py in ry0..ry1 {
-        for px in rx0..rx1 {
-            blend_premul_pixel(pixmap, px as u32, py as u32, straight_rgba);
-        }
-    }
-}
-
-fn blend_premul_pixel(pixmap: &mut Pixmap, x: u32, y: u32, straight_rgba: [u8; 4]) {
-    let sa = straight_rgba[3] as u16;
-    if sa == 0 {
-        return;
-    }
-    let sr = (straight_rgba[0] as u16 * sa + 127) / 255;
-    let sg = (straight_rgba[1] as u16 * sa + 127) / 255;
-    let sb = (straight_rgba[2] as u16 * sa + 127) / 255;
-    let idx = ((y * pixmap.width() + x) * 4) as usize;
-    let dst = &mut pixmap.data_mut()[idx..idx + 4];
-    if sa == 255 {
-        dst[0] = sr as u8;
-        dst[1] = sg as u8;
-        dst[2] = sb as u8;
-        dst[3] = 255;
-    } else {
-        let inv = 255 - sa;
-        dst[0] = (sr + (dst[0] as u16 * inv + 127) / 255).min(255) as u8;
-        dst[1] = (sg + (dst[1] as u16 * inv + 127) / 255).min(255) as u8;
-        dst[2] = (sb + (dst[2] as u16 * inv + 127) / 255).min(255) as u8;
-        dst[3] = (sa + (dst[3] as u16 * inv + 127) / 255).min(255) as u8;
-    }
-}
-
-fn rgba_to_u8(c: Rgba) -> [u8; 4] {
-    [
-        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-    ]
-}
-
-fn to_cosmic_color(c: Rgba) -> cosmic_text::Color {
-    let [r, g, b, a] = rgba_to_u8(c);
-    cosmic_text::Color::rgba(r, g, b, a)
-}
-
-fn from_cosmic_color(c: cosmic_text::Color) -> [u8; 4] {
-    [c.r(), c.g(), c.b(), c.a()]
 }
 
 #[cfg(test)]
@@ -1873,6 +1812,7 @@ mod tests {
                 height: 40.0,
                 bytes: solid_png_bytes(40, 40, [0, 255, 0, 255]),
                 decoded: None,
+                opacity: 1.0,
             },
         };
 
@@ -1929,6 +1869,7 @@ mod tests {
                 height: 20.0,
                 bytes: solid_png_bytes(60, 20, [255, 220, 0, 255]),
                 decoded: None,
+                opacity: 1.0,
             },
         };
 
@@ -2191,5 +2132,120 @@ mod tests {
         assert_eq!(center[3], 0, "donut hole center must be transparent");
         let ring = decoded.get_pixel(out.pixel_width / 8, out.pixel_height / 2).0;
         assert_eq!(ring[3], 255, "donut ring must be opaque");
+    }
+
+    #[test]
+    fn rasterize_items_masked_rgba_clips_path_to_triangle_mask() {
+        use duckx_geom::{FillRule as GeomFillRule, PathAnchor, PathData, Point, SubPath};
+        let mut rect = VectorPath::rectangle(100.0, 100.0, 0.0);
+        rect.fill = Some(Rgba::new(0.1, 0.6, 0.95, 1.0));
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: rect,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let triangle = PathData::single(
+            SubPath::new(
+                vec![
+                    PathAnchor::corner(Point::new(50.0, 10.0)),
+                    PathAnchor::corner(Point::new(90.0, 90.0)),
+                    PathAnchor::corner(Point::new(10.0, 90.0)),
+                ],
+                true,
+            ),
+            GeomFillRule::NonZero,
+        );
+        let baked = rasterize_items_masked_rgba(&[item], &[triangle], 2.0, 1024.0, &[])
+            .unwrap()
+            .expect("expected clipped output");
+        assert!(baked.width > 0 && baked.height > 0);
+        // Center of triangle (50, 60) should be opaque; top-left corner (x=0, y=0) outside triangle must be transparent.
+        let sample = |wx: f32, wy: f32| -> [u8; 4] {
+            let (ax0, ay0, ax1, ay1) = baked.aabb;
+            let px = (((wx - ax0) / (ax1 - ax0)) * baked.width as f32)
+                .floor()
+                .clamp(0.0, (baked.width - 1) as f32) as usize;
+            let py = (((wy - ay0) / (ay1 - ay0)) * baked.height as f32)
+                .floor()
+                .clamp(0.0, (baked.height - 1) as f32) as usize;
+            let off = (py * baked.width as usize + px) * 4;
+            [
+                baked.rgba[off],
+                baked.rgba[off + 1],
+                baked.rgba[off + 2],
+                baked.rgba[off + 3],
+            ]
+        };
+        assert_eq!(sample(50.0, 60.0)[3], 255);
+        assert_eq!(sample(12.0, 12.0)[3], 0);
+    }
+
+    #[test]
+    fn rasterize_items_masked_rgba_intersects_nested_masks() {
+        use duckx_geom::{FillRule as GeomFillRule, PathAnchor, PathData, Point, SubPath};
+        let rect_mask = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            PathData::single(
+                SubPath::new(
+                    vec![
+                        PathAnchor::corner(Point::new(x0, y0)),
+                        PathAnchor::corner(Point::new(x1, y0)),
+                        PathAnchor::corner(Point::new(x1, y1)),
+                        PathAnchor::corner(Point::new(x0, y1)),
+                    ],
+                    true,
+                ),
+                GeomFillRule::NonZero,
+            )
+        };
+        let mut rect = VectorPath::rectangle(100.0, 100.0, 0.0);
+        rect.fill = Some(Rgba::new(0.9, 0.2, 0.3, 1.0));
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: rect,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let mask_a = rect_mask(0.0, 0.0, 60.0, 100.0);
+        let mask_b = rect_mask(40.0, 20.0, 100.0, 80.0);
+        let baked = rasterize_items_masked_rgba(&[item], &[mask_a, mask_b], 2.0, 1024.0, &[])
+            .unwrap()
+            .expect("expected intersected output");
+        let (ax0, ay0, ax1, ay1) = baked.aabb;
+        // Intersection should tightly wrap [40..60, 20..80] (+AA pad).
+        assert!(ax0 >= 37.0 && ax0 <= 41.0, "ax0={ax0}");
+        assert!(ax1 >= 59.0 && ax1 <= 63.0, "ax1={ax1}");
+        assert!(ay0 >= 17.0 && ay0 <= 21.0, "ay0={ay0}");
+        assert!(ay1 >= 79.0 && ay1 <= 83.0, "ay1={ay1}");
+    }
+
+    #[test]
+    fn rasterize_items_masked_rgba_returns_none_for_disjoint_mask() {
+        use duckx_geom::{FillRule as GeomFillRule, PathAnchor, PathData, Point, SubPath};
+        let mut rect = VectorPath::rectangle(40.0, 40.0, 0.0);
+        rect.fill = Some(Rgba::new(0.9, 0.2, 0.3, 1.0));
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: rect,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let far_mask = PathData::single(
+            SubPath::new(
+                vec![
+                    PathAnchor::corner(Point::new(200.0, 200.0)),
+                    PathAnchor::corner(Point::new(250.0, 200.0)),
+                    PathAnchor::corner(Point::new(250.0, 250.0)),
+                    PathAnchor::corner(Point::new(200.0, 250.0)),
+                ],
+                true,
+            ),
+            GeomFillRule::NonZero,
+        );
+        let baked = rasterize_items_masked_rgba(&[item], &[far_mask], 2.0, 1024.0, &[]).unwrap();
+        assert!(baked.is_none());
     }
 }

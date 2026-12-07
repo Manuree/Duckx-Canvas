@@ -126,7 +126,7 @@ Components read sizes from the active density profile, never from literals.
 
 Text-object font list (user content): system fonts (e.g. Arial, Courier New) plus fonts embedded in `.duckx`.
 
-**Bundled fonts must be OFL/MIT-compatible** — legacy assets: CaskaydiaMono Nerd Font Mono (embedded), Google Sans, Kanit (Thai). Never bundle proprietary fonts (legacy `Courier New.ttf` must not be ported). See `THIRD_PARTY_NOTICES.md`.
+**Bundled fonts must be OFL/MIT-compatible** — bundled assets: CaskaydiaMono Nerd Font Mono (`assets/fonts/CaskaydiaMono/`) and Google Sans (`assets/fonts/Google_Sans/`, includes Thai glyphs); `Kanit` remains an optional future Thai display face. Never bundle proprietary fonts (legacy `Courier New.ttf` must not be ported). See `THIRD_PARTY_NOTICES.md`.
 
 Type scale tokens: `text.xs 11 · text.sm 11 · text.md 12 · text.base 13 · text.lg 14 · text.xl 18`.
 
@@ -246,7 +246,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Checkbox` | Binary & indeterminate (`minus` / `check`) checkbox using `Small` frame & contrast-safe icon foreground; supports `Driven` state |
 | `Slider` | All numeric ranges (opacity, blur, size, radius…) |
 | `NumberInput` (draggable) | Type or drag left/right to change value; supports `.integer()`, `.signed(bool)`, `.scrub_speed(f32)`, and `.fill_width()` |
-| `VectorInput` | Multi-axis vector input (`vec2`, `vec3`, `vec4`, `ivec2`) composing `NumberInput` axes with optional `VectorOrientation`, axis color bars (`vector.x/y/z/w` via `.show_axis_colors(bool)` or explicit `.axis_colors(Vec<Color>)`), and proportional ratio lock |
+| `VectorInput` | Multi-axis vector input (`vec2`, `vec3`, `vec4`, `ivec2`) composing `NumberInput` axes with optional `VectorOrientation`, axis color bars (`vector.x/y/z/w` via `.show_axis_colors(bool)` or explicit `.axis_colors(Vec<Color>)`), per-axis `.axis_disabled`, and a proportional ratio lock (trailing, or between the first two axes via `.link_between(true)`) |
 | `TextInput` | Field tokens |
 | `Dropdown` | Field trigger + floating anchored popover (Large → Medium → Small) with optional search filter, groups/separators, icons/color dots, keyboard nav, auto-flip, compact & driven states |
 | `Combobox` | Editable search field plus filtered list. Field mode anchors the list under a Small `TextInput` (`Large` floating menu). Expanded mode is one `Large` floating island: transparent `Medium` frame around the field, divider, then the list. Groups, separators, icons, descriptions, keyboard nav, empty text, compact, driven, and invalid states. Scroll-wheel and middle-click on the menu stay in the menu |
@@ -255,6 +255,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Submenu` | Anchored floating flyout submenu built on `Popover` (`Submenu::new(id, items).trigger(el)`), supporting selectable actions (`SubmenuAction` / `SubmenuItem`), icons, shortcuts, descriptions, sections, separators, optional header/footer slots, scrollable `max_height` list, and empty state (`empty_text`) |
 | `Divider` | Horizontal / vertical |
 | `Scrollbar` | Overlay vertical, horizontal, or dual scrollbar bound to `ScrollHandle` (`ScrollbarAxis`, `ScrollbarVisibility::Auto | Always | OnHover`, `.show_track(bool)`), using `sizes.scrollbar`, `theme.scrollbar.*`, and `frame.radius_min`; supports click-to-jump and thumb drag |
+| `ScrollEdgeFade` | Soft gradient edge fade overlay (`ScrollEdgeFade::vertical(...)` / `::horizontal(...)`) bound to a `ScrollHandle` for scrollable toolbars and panels |
 | `Tooltip` | `title` + optional `description` (shortcut), placement `Right | Bottom`, default `Medium` Frame (`.frame_tier(FrameTier)` override) |
 | `Badge` | Compact status/label pill (`Badge::new(label)`), optional icon, `.filled(bool)`, `.mono()`, `.color(...)` |
 | `Snackbar` | `Success | Warning | Error | Info`, auto-dismiss duration |
@@ -272,11 +273,12 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `ContextMenu` | `180px` floating menu (`Medium` Frame default, `.frame_tier(FrameTier)` override) with items, flyout submenus, separators, shortcuts |
 | `SelectionMarquee` | 1px border regardless of zoom; fill + border from handle tokens (supports `.origin()` / `::from_bounds()`) |
 | `SelectionOverlay` | Borderless canvas `PathBuilder` outline (`handle.selection_width`) + 8 scale handles (`10px`, `frame.radius_min`), `22px` rotation handle, optional 4 corner-radius handles, oriented corners (`::from_corners`) & line mode (`::line`); `CanvasHandle` supports selected (`handle_color` fill + `1px` `handle_border`), unselected (`handle_border` fill + `1px` `handle_color`, e.g. `[]` path anchors), and active (`2px` border) states |
-| `CanvasStage` | Full-size vector/image/card paint & pointer surface (`CanvasShape` + `CanvasGrid`) preserving z-order across canvas layers and interactive card overlays |
+| `CanvasStage` | Full-size vector/image/card paint & pointer surface (`CanvasShape` + `CanvasGrid`) preserving z-order across canvas layers and interactive card overlays; supports shared vector `clip_masks` (`canvas_clip_mask`) |
 | `CanvasWorkspace` | Full desktop canvas shell composing transparent title strip, `ToolDock::sidebar`, `CanvasStage`, `SelectionOverlay`, docked/follow `ObjectBar`, `AssetsPanel`, zoom reset, snackbar, and top-level `Dialog` slot; owns no document state |
 | `CanvasDocument` / `CanvasTodoList` / `CanvasScheduledTasks` / `CanvasCopyFiles` / `CanvasAsciiArtboard` / `CanvasComicGrid` | Core-agnostic canvas card view models, layouts, hit-testers, and renderers mounted on `CanvasStage` (`CanvasDocument` covers Code & Markdown blocks) |
 | `ThemeEditor` | Built-in vs User `ThemeCatalog` manager with swatch previews, duplicate/rename/delete/load/save, live colors/opacity/blur/shadow & Global Frame System editing |
-| `SettingsModal` | Tabs + sections (`Appearance · Canvas · AI Providers · Shortcuts · About`, About always last); Appearance hosts `ThemeEditor` (`framed(false)`); About shows app name/version, the update check button and status, and the repository link; supports floating move & resize via `ModalGeometry` |
+| `AiProvidersPanel` | Settings AI Providers configuration UI (`Bionic LMStudio` default, `Ollama`, `OpenAI-compatible`, `OpenRouter`, and custom providers with endpoint, model picker, connection test, and key/header controls) |
+| `SettingsModal` | Tabs + sections (`Appearance · Canvas · AI Providers · Shortcuts · About`, About always last); Appearance hosts `ThemeEditor` (`framed(false)`) and AI Providers hosts `AiProvidersPanel`; About shows app name/version, the update check button and status, and the repository link; supports floating move & resize via `ModalGeometry` |
 | `UpdateModal` | Centered `560px` modal over the shared backdrop: installed → new version badges, release notes rendered as Markdown (same block parser as the Markdown card) in a scrollable Field frame, progress/status line, footer `Cancel` + primary `Update` (label follows `UpdateModalPhase`: Update / Downloading… / Installing… / Restart Now / Open Release Page / Retry). Cannot be dismissed while busy |
 | `ProcessManager` | Bottom-right `Large` Floating Island (or collapsed `Small` status pill) monitoring background tasks (`ProcessItem`) with progress bars and cancel/dismiss callbacks |
 | `NewDocumentModal` / `OpenDocumentModal` | Centered document launcher modals on `ModalBackdrop` listing recent documents (`RecentDocumentEntry`) alongside new-canvas or open-from-disk actions |
@@ -338,5 +340,5 @@ Legacy has no defined motion tokens. Proposal: `motion.fast 120ms` (hover, press
 - Consolidate legacy token naming into a semantic layer (e.g. `surface.*`, `control.*`) or keep legacy paths for theme-file compatibility?
 - ~~Ship a bundled UI font (Google Sans / Kanit) vs. system default?~~ *(Settled: bundled `Google Sans` static OFL weights as `UI_FONT_FAMILY` — includes Thai glyph coverage; `Kanit` remains optional if an alternate Thai display face is desired later.)*
 - ~~Keep Impeccable Light/Dark presets?~~ *(Settled: promoted as the official Duckx Light, Duckx Dark, and Duckx Dark Deep presets.)*
-- Node socket/wire colors and per-type palette.
+- ~~Node socket/wire colors and per-type palette.~~ *(Settled in §6.4: `node.socket.<type>` and `node.wire*` tokens.)*
 - Motion tokens (§11).

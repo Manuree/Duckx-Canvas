@@ -4,36 +4,34 @@
 > Architecture details: `ARCHITECTURE.md` · Product scope: `PRODUCT.md`
 
 ## Phase 0 — Foundation
-- Cargo workspace (`Cargo.toml`, `crates/`), pinned GPUI version
-- `DESIGN.md`: color, radius, spacing, typography, elevation, component states
-- Port theme JSON (`duckx-light`, `duckx-dark`, `catppuccin-mocha`) from legacy as reference
-- Tabler Icons fetch (`scripts/fetch-icons.ps1`) + commit guard (`.gitignore`, `.githooks/pre-commit`) ✅
-- CI: `cargo fmt`, `clippy`, `test`, Windows build; CI runs the icon fetch and fails if any icon file is tracked
-- CI guard against vendored icons (`.github/workflows/guard.yml`) ✅
-- `THIRD_PARTY_NOTICES.md` ✅ (regenerate crate list with `cargo-about` once `Cargo.lock` exists)
-- README build-from-source steps ✅
-- Open-source prep: LICENSE *(choose license)*, CONTRIBUTING, issue templates
+- [x] Cargo workspace (`Cargo.toml`, `crates/`), pinned GPUI version
+- [x] `DESIGN.md`: color, radius, spacing, typography, elevation, component states
+- [x] Port theme JSON (`duckx-light`, `duckx-dark`, `duckx-dark-deep`, `catppuccin-mocha`)
+- [x] Tabler Icons fetch (`scripts/fetch-icons.ps1`) + commit guard (`.gitignore`, `.githooks/pre-commit`)
+- [x] CI: `cargo fmt`, `clippy`, `test`, Windows/Linux builds & icon guard (`.github/workflows/{build,guard,linux-check,release-windows}.yml`)
+- [x] `THIRD_PARTY_NOTICES.md` (verified against `Cargo.lock`; regenerate full transitive bundle with `cargo-about` for release packages)
+- [x] README build-from-source steps
+- [ ] Open-source prep: LICENSE *(choose license)*, CONTRIBUTING, issue templates
 
-**Exit:** empty workspace builds on CI; `DESIGN.md` defines all tokens.
+**Exit:** empty workspace builds on CI; `DESIGN.md` defines all tokens. *(Met)*
 
 ## Phase 1 — `gpui-duckx` UI Kit & Storybook (no business logic)
-1. `gpui-duckx-theme` — tokens, Nested Curves rule, theme JSON load/save
-2. `gpui-duckx-primitives` — Button, Slider, Switch, TextInput, ColorPicker, Tooltip, Floating Island panel
-3. `gpui-duckx-desktop` — Tool dock, Object bar, Context menu, Settings / Assets modals,
-   Socket picker popover, wire drag preview, driven-property indicator
-4. `gpui-duckx` — umbrella facade crate (`init`, `prelude`, `desktop` feature) for reuse across GPUI apps
-5. `gpui-duckx-story` — story pages, live theme inspector, light/dark switch
-6. (Optional) Mobile device frame simulator
+- [x] `gpui-duckx-theme` — tokens, Nested Curves rule, theme JSON load/save
+- [x] `gpui-duckx-primitives` — Button, Slider, Switch, TextInput, ColorPicker, Dropdown, Combobox, Popover, Submenu, Dialog, Scrollbar, ScrollEdgeFade, Tooltip, Floating Island panel
+- [x] `gpui-duckx-desktop` — Tool dock, Object bar, Context menu, Settings / Assets / Update modals, Socket picker popover, wire drag preview, driven-property indicator, ProcessManager
+- [x] `gpui-duckx` — umbrella facade crate (`init`, `prelude`, `desktop` feature) for reuse across GPUI apps
+- [x] `gpui-duckx-story` — story pages, live theme inspector, light/dark switch
+- [x] Mobile device frame simulator (`DeviceFrame`)
 
 **Exit:** every component has a story with all states (idle/hover/active/disabled);
-switching theme updates everything live.
+switching theme updates everything live. *(Met)*
 
 ## Phase 1.1 — Theme System
-1. `gpui-duckx-theme` — `ThemeCatalog` / directory discovery separating built-in (read-only) presets from user themes, duplicate/rename/delete, JSON save/load
-2. Global Frame System controls — edit rule inputs (`small.radius`, `medium.padding`, `large.padding`, `radius_min`) and auto-derive `medium`/`large` radii via Nested Curves (`R_outer = R_inner + padding`); shared app-wide, never per-component
-3. Theme Manager & Editor UI (`gpui-duckx-desktop` `SettingsModal` + `gpui-duckx-story`) — theme list with swatch previews, edit name, Save/Load/Duplicate/Delete, and live editing of colors, opacity, shadow, and `panel.blur` *(token + translucent surface fallback for now; real glass backdrop blur over canvas depends on `duckx-render` / GPUI support in Phase 2–3)*
+- [x] `gpui-duckx-theme` — `ThemeCatalog` / directory discovery separating built-in (read-only) presets from user themes, duplicate/rename/delete, JSON save/load
+- [x] Global Frame System controls — edit rule inputs (`small.radius`, `medium.padding`, `large.padding`, `radius_min`) and auto-derive `medium`/`large` radii via Nested Curves (`R_outer = R_inner + padding`); shared app-wide, never per-component
+- [x] Theme Manager & Editor UI (`gpui-duckx-desktop` `ThemeEditor` / `SettingsModal` + `gpui-duckx-story`) — theme list with swatch previews, edit name, Save/Load/Duplicate/Delete, and live editing of colors, opacity, shadow, and `panel.blur` *(token + translucent surface fallback for now; real glass backdrop blur over canvas depends on `duckx-render` / GPUI support)*
 
-**Exit:** in `gpui-duckx-story`, a user can switch themes from the list, duplicate and rename a theme, adjust colors/opacity/blur/shadow and global frame rules with live updates, and save/reload the JSON file without losing changes.
+**Exit:** in `gpui-duckx-story`, a user can switch themes from the list, duplicate and rename a theme, adjust colors/opacity/blur/shadow and global frame rules with live updates, and save/reload the JSON file without losing changes. *(Met)*
 
 ## Phase 2 — Core Engine (headless)
 
@@ -127,21 +125,21 @@ The work surface lives in `gpui-duckx` (`CanvasWorkspace`, `CanvasStage`). The a
 **Exit:** the full loop works end-to-end with zero direct UI mutation of data.
 
 ## Phase 4 — Feature Port (from legacy, by priority)
-1. **Essentials** — Text, Shapes, Line/Arrow, Frame, Z-order, Copy/Paste, Find, Style clipboard
-2. **Content** — Code Block, Markdown, Bookmark, Link, SVG/Emoji, Assets panel
-3. **Image tools** — Crop, Flip, Bento, Quick Look, PIP, OCR, Eyedropper
-4. **Vector** — Path edit mode, Draw/Ink, Boolean *(new)*
-5. **Utilities** — Todo, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files, Table *(new)*
-6. **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), 21 `NodeKind`s (including `ImageOutput`, image adjustment/filter/channel/transform/blend/resize/blank nodes, plus 7 lightweight scalar/color/vector/compare/logic nodes), `ProcessManager` integration, `.duckx` v2 graph layout *(frame-based width/axis resize + `Ctrl` content scaling implemented)*
-7. **AI** — local providers, then cloud *(new)*
+- [x] **Essentials** — Text, Shapes, Line/Arrow, Frame, Persistent Groups (`Ctrl+G`) & Clipping Masks, Snapping & Smart Guides, Z-order, Copy/Paste, Find, Style clipboard
+- [x] **Content** — Code Block, Markdown, Bookmark, Link, SVG/Emoji, Assets panel (Assets / SVG / PNG / Emoji)
+- [x] **Image tools** — Crop, Flip, Bento, Quick Look, PIP, OCR (`duckx-services`), Eyedropper
+- [x] **Vector** — Path edit mode (`duckx-geom`), Draw/Ink, Compound paths & Holes, Boolean / Pathfinder (`duckx-pathops`), Text-to-Vector Outline (`duckx-render::text_outline`)
+- [ ] **Utilities** — Todo, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files done; **Table** remaining
+- [x] **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), 22 built-in `NodeKind`s (+ `Custom`), `ProcessManager` integration, `.duckx` v2 graph layout, frame-based width/axis resize + `Ctrl` content scaling *(Stage 5 Vector Nodes tracked in [`plan-svg-vector-remaining-stages.md`](plan-svg-vector-remaining-stages.md))*
+- [x] **AI** — local-first (`Bionic LMStudio`, `Ollama`) and cloud/custom providers (`OpenAI-compatible`, `OpenRouter`, custom named profiles) via `duckx-services`
 
-Each ported kind also joins `load_legacy_v4`, so the legacy sample stops reporting it as skipped.
+Each ported kind also joins `load_legacy_v4` (`17` kinds currently supported), so the legacy sample stops reporting it as skipped.
 
-**Exit:** feature parity with legacy v0.3.0, plus the redesigned Node System.
+**Exit:** feature parity with legacy v0.3.0, plus the redesigned Node System and headless `duckx-cli`.
 
 ## Phase 5 — Release
-- Performance pass, installer/updater, docs, screenshots
-- Public open-source release
+- [x] Packaging & installer scripts (`scripts/package-windows.ps1`, `install.ps1`, `uninstall.ps1`) + GitHub Releases auto-updater (`UpdateModal`)
+- [ ] Performance pass, final docs, screenshots, public open-source release (LICENSE / CONTRIBUTING)
 
 ## Phase 6 — More Platforms (future)
 - macOS / Linux builds

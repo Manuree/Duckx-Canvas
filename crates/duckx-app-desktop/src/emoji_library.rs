@@ -64,10 +64,7 @@ pub fn emoji_catalog() -> &'static [EmojiEntry] {
                     glyph: e.as_str(),
                     name: e.name(),
                     name_lower: e.name().to_ascii_lowercase(),
-                    shortcodes_lower: e
-                        .shortcodes()
-                        .map(|sc| sc.to_ascii_lowercase())
-                        .collect(),
+                    shortcodes_lower: e.shortcodes().map(|sc| sc.to_ascii_lowercase()).collect(),
                     group_lower: group_search_label(e.group()),
                 })
                 .collect()
@@ -182,10 +179,7 @@ mod tests {
     use super::*;
 
     fn temp_settings_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "duckx-emoji-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("duckx-emoji-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("emoji.json")
@@ -206,7 +200,11 @@ mod tests {
         assert!(all.len() > 500);
         assert!(filter_emojis("fire").iter().any(|e| e.glyph == "🔥"));
         assert!(filter_emojis("rocket").iter().any(|e| e.glyph == "🚀"));
-        assert!(filter_emojis("heart").iter().any(|e| e.name_lower.contains("heart")));
+        assert!(
+            filter_emojis("heart")
+                .iter()
+                .any(|e| e.name_lower.contains("heart"))
+        );
         assert!(!filter_emojis("food").is_empty());
     }
 
@@ -214,7 +212,9 @@ mod tests {
     fn recent_emoji_persistence_round_trips_and_caps_at_max() {
         let path = temp_settings_path("recent");
         let mut lib = EmojiLibrary::with_path(path.clone());
-        let samples = ["😀", "😂", "🔥", "🚀", "✨", "🎉", "❤️", "👍", "🙌", "🦆", "🌟", "💡"];
+        let samples = [
+            "😀", "😂", "🔥", "🚀", "✨", "🎉", "❤️", "👍", "🙌", "🦆", "🌟", "💡",
+        ];
         for g in samples {
             lib.note_used(g);
         }

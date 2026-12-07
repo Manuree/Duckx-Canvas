@@ -419,21 +419,27 @@ pub fn decode_png_thumb_bgra(abs_path: &Path, target_edge: u32) -> Option<(u32, 
         .as_deref()
         .and_then(|p| image::open(p).ok())
         .or_else(|| image::open(abs_path).ok())?;
-    let thumb = if loaded.width().max(loaded.height()) > target_edge {
-        loaded.thumbnail(target_edge, target_edge)
-    } else {
-        loaded
-    };
-    let rgba = thumb.to_rgba8();
+    let rgba = loaded.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
-    let mut bgra = rgba.into_raw();
-    for pixel in bgra.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Some((w, h, bgra))
+    let (out_w, out_h, resized) = if w.max(h) > target_edge {
+        let (tw, th) = duckx_render::fit_thumbnail_dimensions(w, h, target_edge);
+        let buf = duckx_render::resize_rgba_premultiplied(
+            rgba.as_raw(),
+            w,
+            h,
+            tw,
+            th,
+            image::imageops::FilterType::Triangle,
+        )?;
+        (tw, th, buf)
+    } else {
+        (w, h, rgba.into_raw())
+    };
+    let bgra = duckx_render::rgba_to_gpu_bgra(out_w, out_h, &resized)?;
+    Some((out_w, out_h, bgra))
 }
 
 #[derive(Clone, Debug)]
@@ -560,7 +566,10 @@ pub fn download_fluent_emoji_3d_blocking(
         let entry = archive
             .by_index(i)
             .map_err(|err| format!("Zip read error: {err}"))?;
-        if !entry.is_dir() && is_3d_png_entry(entry.name()) {
+        if !entry.is_dir()
+            && let Ok(name) = entry.name()
+            && is_3d_png_entry(&name)
+        {
             png_indices.push(i);
         }
     }
@@ -581,7 +590,10 @@ pub fn download_fluent_emoji_3d_blocking(
         let mut entry = archive
             .by_index(i)
             .map_err(|err| format!("Zip read error: {err}"))?;
-        let Some(file_name) = Path::new(entry.name())
+        let Ok(entry_name) = entry.name() else {
+            continue;
+        };
+        let Some(file_name) = Path::new(&*entry_name)
             .file_name()
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
@@ -600,9 +612,20 @@ pub fn download_fluent_emoji_3d_blocking(
             .map_err(|err| format!("Failed to write {file_name}: {err}"))?;
 
         if let Ok(img) = image::load_from_memory(&png_bytes) {
-            let thumb = img.thumbnail(PNG_PICKER_THUMB_SIZE, PNG_PICKER_THUMB_SIZE);
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let (tw, th) = duckx_render::fit_thumbnail_dimensions(w, h, PNG_PICKER_THUMB_SIZE);
             let thumb_path = thumbs_dir.join(&file_name);
-            if let Err(err) = thumb.save(&thumb_path) {
+            if let Some(resized) = duckx_render::resize_rgba_premultiplied(
+                rgba.as_raw(),
+                w,
+                h,
+                tw,
+                th,
+                image::imageops::FilterType::Triangle,
+            ) && let Some(thumb_img) = image::RgbaImage::from_raw(tw, th, resized)
+                && let Err(err) = thumb_img.save(&thumb_path)
+            {
                 log::warn!("Fluent emoji thumb failed for {file_name}: {err}");
             }
         } else {
@@ -625,10 +648,8 @@ mod tests {
     use image::{ImageBuffer, Rgba};
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "duckx-custom-png-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("duckx-custom-png-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -698,12 +719,18 @@ mod tests {
 
     #[test]
     fn is_3d_png_entry_filters_correctly() {
-        assert!(is_3d_png_entry("fluentui-emoji-main/assets/Fire/3D/fire_3d.png"));
+        assert!(is_3d_png_entry(
+            "fluentui-emoji-main/assets/Fire/3D/fire_3d.png"
+        ));
         assert!(is_3d_png_entry(
             "fluentui-emoji-main\\assets\\1st place medal\\3D\\first_place_medal_3d.png"
         ));
-        assert!(!is_3d_png_entry("fluentui-emoji-main/assets/Fire/Color/fire_color.svg"));
-        assert!(!is_3d_png_entry("fluentui-emoji-main/assets/Fire/Flat/fire_flat.svg"));
+        assert!(!is_3d_png_entry(
+            "fluentui-emoji-main/assets/Fire/Color/fire_color.svg"
+        ));
+        assert!(!is_3d_png_entry(
+            "fluentui-emoji-main/assets/Fire/Flat/fire_flat.svg"
+        ));
         assert!(!is_3d_png_entry("fluentui-emoji-main/docs/banner.png"));
     }
 

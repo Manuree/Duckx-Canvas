@@ -1205,7 +1205,7 @@ fn commit_and_exit_number_edit(ctx: &NumberKeyContext, window: &mut Window, cx: 
         next
     });
     if ctx.focus_handle.is_focused(window) {
-        window.blur();
+        window.blur(cx);
     }
     if let (Some(next), Some(cb)) = (parsed, ctx.on_change.as_ref()) {
         cb(next, window, cx);
@@ -1263,9 +1263,9 @@ fn handle_number_key_down(
             }
         });
         match outcome {
-            EnterOutcome::Cancel => window.blur(),
+            EnterOutcome::Cancel => window.blur(cx),
             EnterOutcome::Commit(next) => {
-                window.blur();
+                window.blur(cx);
                 if let (Some(v), Some(cb)) = (next, ctx.on_change.as_ref()) {
                     cb(v, window, cx);
                 }
@@ -1281,7 +1281,7 @@ fn handle_number_key_down(
             s.reset();
             cx.notify();
         });
-        window.blur();
+        window.blur(cx);
         return;
     }
 
@@ -1304,7 +1304,7 @@ fn handle_number_key_down(
             window.focus_next(cx);
         }
         if ctx.focus_handle.is_focused(window) {
-            window.blur();
+            window.blur(cx);
         }
         if let (Some(next), Some(cb)) = (parsed, ctx.on_change.as_ref()) {
             cb(next, window, cx);
@@ -2240,6 +2240,10 @@ pub struct VectorInput {
     width: Option<Pixels>,
     linkable: bool,
     linked: bool,
+    /// When set on a horizontal vector, the ratio lock sits between the first two axes.
+    link_between: bool,
+    /// Per-axis disable flags. A missing entry leaves that axis enabled.
+    axis_disabled: Vec<bool>,
     disabled: bool,
     driven: bool,
     force_state: Option<InteractionState>,
@@ -2273,6 +2277,8 @@ impl VectorInput {
             width: None,
             linkable: false,
             linked: false,
+            link_between: false,
+            axis_disabled: Vec::new(),
             disabled: false,
             driven: false,
             force_state: None,
@@ -2399,6 +2405,20 @@ impl VectorInput {
         self
     }
 
+    /// Places the ratio lock between the first two axes (`[W] lock [H]`) instead of after them.
+    ///
+    /// Applies to horizontal vectors with at least two axes. Other layouts keep the lock trailing.
+    pub fn link_between(mut self, between: bool) -> Self {
+        self.link_between = between;
+        self
+    }
+
+    /// Disables individual axes. Entries past `values.len()` are ignored; missing entries stay enabled.
+    pub fn axis_disabled(mut self, flags: impl IntoIterator<Item = bool>) -> Self {
+        self.axis_disabled = flags.into_iter().collect();
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -2492,9 +2512,14 @@ impl RenderOnce for VectorInput {
         let values_snapshot = Rc::new(self.values.clone());
         let range = self.range.clone();
         let allow_decimal = self.allow_decimal;
-        let linked = self.linked;
+        let axis_locked_off = self.axis_disabled.iter().any(|disabled| *disabled);
+        let link_active = self.linked && !axis_locked_off;
+        let place_link_between =
+            self.linkable && self.link_between && is_horizontal && self.values.len() >= 2;
+        let linked = link_active;
 
         for (ix, val) in self.values.into_iter().enumerate() {
+            let axis_off = self.axis_disabled.get(ix).copied().unwrap_or(false);
             let axis_id = SharedString::from(format!("{}-axis-{ix}", self.id));
             let mut num = NumberInput::new(axis_id, val, range.clone())
                 .fill_width()
@@ -2502,7 +2527,7 @@ impl RenderOnce for VectorInput {
                 .step(self.step)
                 .precision(self.precision)
                 .allow_decimal(allow_decimal)
-                .disabled(self.disabled)
+                .disabled(self.disabled || axis_off)
                 .driven(self.driven)
                 .force_state(self.force_state)
                 .theme(theme.clone())
@@ -2565,6 +2590,17 @@ impl RenderOnce for VectorInput {
             };
 
             axes_container = axes_container.child(slot);
+            if place_link_between && ix == 0 {
+                axes_container = axes_container.child(vector_link_button(
+                    &self.id,
+                    link_active,
+                    is_disabled || axis_locked_off,
+                    is_driven,
+                    &self.on_toggle_link,
+                    &theme,
+                    density,
+                ));
+            }
         }
 
         let mut root = div()
@@ -2577,31 +2613,45 @@ impl RenderOnce for VectorInput {
             .gap(px(gap))
             .child(axes_container);
 
-        if self.linkable {
-            let next_linked = !self.linked;
-            let mut link_btn = Button::icon_square(if self.linked { "link" } else { "unlink" })
-                .id(SharedString::from(format!("{}-link", self.id)))
-                .small()
-                .selected(self.linked)
-                .disabled(is_disabled)
-                .driven(is_driven)
-                .tooltip(if self.linked {
-                    "Unlock ratio"
-                } else {
-                    "Lock ratio"
-                })
-                .theme(theme)
-                .density(density);
-
-            if let Some(cb) = self.on_toggle_link {
-                link_btn = link_btn.on_click(move |w, cx| cb(next_linked, w, cx));
-            }
-
-            root = root.child(div().flex_shrink_0().child(link_btn));
+        if self.linkable && !place_link_between {
+            root = root.child(vector_link_button(
+                &self.id,
+                link_active,
+                is_disabled || axis_locked_off,
+                is_driven,
+                &self.on_toggle_link,
+                &theme,
+                density,
+            ));
         }
 
         root
     }
+}
+
+fn vector_link_button(
+    id: &ElementId,
+    linked: bool,
+    disabled: bool,
+    driven: bool,
+    on_toggle: &Option<BoolCallback>,
+    theme: &Theme,
+    density: Density,
+) -> gpui::AnyElement {
+    let next_linked = !linked;
+    let mut link_btn = Button::icon_square(if linked { "link" } else { "unlink" })
+        .id(SharedString::from(format!("{id}-link")))
+        .small()
+        .selected(linked)
+        .disabled(disabled)
+        .driven(driven)
+        .tooltip(if linked { "Unlock ratio" } else { "Lock ratio" })
+        .theme(theme.clone())
+        .density(density);
+    if let Some(cb) = on_toggle.clone() {
+        link_btn = link_btn.on_click(move |window, cx| cb(next_linked, window, cx));
+    }
+    div().flex_shrink_0().child(link_btn).into_any_element()
 }
 
 type TextCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -3029,7 +3079,7 @@ impl RenderOnce for TextInput {
                                     }
                                 });
                             }
-                            window.blur();
+                            window.blur(cx);
                             if let Some(ref blur_cb) = on_blur {
                                 blur_cb(current_for_blur.clone(), window, cx);
                             }
@@ -3078,7 +3128,7 @@ impl RenderOnce for TextInput {
                     if let Some(ref esc) = on_escape {
                         esc(window, cx);
                     } else {
-                        window.blur();
+                        window.blur(cx);
                     }
                     return;
                 }

@@ -34,8 +34,10 @@ impl OneShot for SetText {
             return OpResult::Done(());
         }
         if self.coalesce
-            && session.text_burst == Some(self.id)
-            && session.history.amend_text(self.id, after.clone())
+            && session.matches_single_burst(CommittedEdit::Text, self.id)
+            && session
+                .history
+                .amend_single_payload(CommittedEdit::Text, self.id, after.clone())
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());
@@ -43,7 +45,6 @@ impl OneShot for SetText {
         if !session.document.replace_payload(self.id, after.clone()) {
             return OpResult::Rejected(crate::ops::OpReject::PollFailed);
         }
-        session.text_burst = self.coalesce.then_some(self.id);
         session.commit(
             CommittedEdit::Text,
             vec![ObjectDelta::Payload {
@@ -52,6 +53,7 @@ impl OneShot for SetText {
                 after,
             }],
         );
+        session.set_single_burst(CommittedEdit::Text, self.id, self.coalesce);
         OpResult::Done(())
     }
 }

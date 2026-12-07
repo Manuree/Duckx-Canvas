@@ -261,7 +261,7 @@ impl Editor {
         conn: &Connection,
         end: SocketDir,
         target: ObjectId,
-    ) -> Vec<&'static SocketDef> {
+    ) -> Vec<SocketDef> {
         let doc = self.session.document();
         match end {
             SocketDir::In => doc.compatible_inputs(conn.from_object, conn.from_socket, target),

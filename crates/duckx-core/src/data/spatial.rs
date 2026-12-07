@@ -102,7 +102,7 @@ impl SpatialIndex {
         let envelope = envelope_of(bounds);
         let mut hits: Vec<Item> = self
             .tree
-            .locate_in_envelope_intersecting(&envelope)
+            .locate_in_envelope_intersecting(envelope)
             .copied()
             .filter(|item| item.aabb().intersects(bounds))
             .collect();
@@ -121,7 +121,7 @@ impl SpatialIndex {
         let envelope = AABB::from_point([point.x, point.y]);
         let mut hits: Vec<Item> = self
             .tree
-            .locate_in_envelope_intersecting(&envelope)
+            .locate_in_envelope_intersecting(envelope)
             .copied()
             .filter(|item| item.aabb().contains(point))
             .collect();

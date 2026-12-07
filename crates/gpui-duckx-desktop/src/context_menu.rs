@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce,
-    SharedString, Styled, Window, canvas, deferred, div, px,
+    AnyElement, App, AvailableSpace, Bounds, Element, GlobalElementId, InspectorElementId,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce, SharedString, Size, Styled,
+    Window, div, point, px, size,
 };
 use gpui_duckx_primitives::{
     Divider, Frame, Icon, Row, SurfaceKind, Text, outside_press_hits_activatable, resolve_theme,
@@ -31,6 +32,11 @@ pub enum ContextMenuItem {
         disabled: bool,
         danger: bool,
     },
+    /// Non-interactive muted helper row (e.g. a modifier hint at the bottom of a submenu).
+    Hint {
+        text: SharedString,
+        icon: Option<SharedString>,
+    },
     Separator,
 }
 
@@ -48,9 +54,19 @@ impl ContextMenuItem {
         }
     }
 
+    pub fn hint(text: impl Into<SharedString>) -> Self {
+        Self::Hint {
+            text: text.into(),
+            icon: None,
+        }
+    }
+
     pub fn with_icon(mut self, name: impl Into<SharedString>) -> Self {
-        if let Self::Action { icon, .. } = &mut self {
-            *icon = Some(name.into());
+        match &mut self {
+            Self::Action { icon, .. } | Self::Hint { icon, .. } => {
+                *icon = Some(name.into());
+            }
+            Self::Separator => {}
         }
         self
     }
@@ -231,6 +247,16 @@ impl ContextMenu {
                     ContextMenuItem::Separator,
                     ContextMenuItem::action("ai_settings", "AI Providers…").with_icon("settings"),
                 ]),
+            ContextMenuItem::action("rasterize", "Rasterize")
+                .with_icon("texture")
+                .with_submenu(vec![
+                    ContextMenuItem::action("rasterize_png", "PNG").with_icon("file-type-png"),
+                    ContextMenuItem::action("rasterize_jpeg", "JPEG").with_icon("file-type-jpg"),
+                    ContextMenuItem::action("rasterize_webp", "WebP").with_icon("photo"),
+                    ContextMenuItem::action("rasterize_bmp", "BMP").with_icon("file-type-bmp"),
+                    ContextMenuItem::Separator,
+                    ContextMenuItem::hint("Hold Shift to replace").with_icon("info-circle"),
+                ]),
             ContextMenuItem::action("lock", "Lock Position")
                 .with_icon("lock")
                 .disabled(true),
@@ -262,6 +288,53 @@ impl ContextMenu {
             menu_width - px(inset) + px(gap)
         };
         (left, px(-inset))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flyout_origin(
+        row_bounds: Bounds<Pixels>,
+        flyout_size: Size<Pixels>,
+        menu_width: Pixels,
+        submenu_on_left: bool,
+        frame_tier: FrameTier,
+        viewport: Size<Pixels>,
+        margin: Pixels,
+        theme: &Theme,
+    ) -> Point<Pixels> {
+        let (rel_left, rel_top) = Self::flyout_offsets(
+            menu_width,
+            flyout_size.width,
+            submenu_on_left,
+            frame_tier,
+            theme,
+        );
+        let mut x = row_bounds.origin.x + rel_left;
+        if viewport.width > px(0.0) {
+            if !submenu_on_left && x + flyout_size.width > viewport.width - margin {
+                let (left_rel, _) =
+                    Self::flyout_offsets(menu_width, flyout_size.width, true, frame_tier, theme);
+                let left_x = row_bounds.origin.x + left_rel;
+                if left_x >= margin {
+                    x = left_x;
+                }
+            } else if submenu_on_left && x < margin {
+                let (right_rel, _) =
+                    Self::flyout_offsets(menu_width, flyout_size.width, false, frame_tier, theme);
+                let right_x = row_bounds.origin.x + right_rel;
+                if right_x + flyout_size.width <= viewport.width - margin {
+                    x = right_x;
+                }
+            }
+            let max_x = (viewport.width - flyout_size.width - margin).max(margin);
+            x = x.clamp(margin, max_x);
+        }
+
+        let mut y = row_bounds.origin.y + rel_top;
+        if viewport.height > px(0.0) {
+            let max_y = (viewport.height - flyout_size.height - margin).max(margin);
+            y = y.clamp(margin, max_y);
+        }
+        point(x, y)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -326,7 +399,7 @@ impl ContextMenu {
             .density(density);
 
             for item in sec {
-                let ContextMenuItem::Action {
+                let (
                     id,
                     label,
                     icon,
@@ -335,9 +408,55 @@ impl ContextMenu {
                     submenu,
                     disabled,
                     danger,
-                } = item
-                else {
-                    continue;
+                ) = match item {
+                    ContextMenuItem::Separator => continue,
+                    ContextMenuItem::Hint { text, icon } => {
+                        let hint_row = div()
+                            .w_full()
+                            .px(px(sizes.inset_x_compact))
+                            .py(px(theme.frame.gap(FrameTier::Small)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme.frame.gap(FrameTier::Small)))
+                            .when_some(icon, |row, ic| {
+                                row.child(
+                                    div().flex_shrink_0().child(
+                                        Icon::new(ic)
+                                            .size(px(sizes.icon_xs))
+                                            .color(theme.text.muted)
+                                            .theme(theme.clone()),
+                                    ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Text::new(text).xs().muted().theme(theme.clone())),
+                            );
+                        group = group.child(hint_row);
+                        continue;
+                    }
+                    ContextMenuItem::Action {
+                        id,
+                        label,
+                        icon,
+                        color_swatch,
+                        shortcut,
+                        submenu,
+                        disabled,
+                        danger,
+                    } => (
+                        id,
+                        label,
+                        icon,
+                        color_swatch,
+                        shortcut,
+                        submenu,
+                        disabled,
+                        danger,
+                    ),
                 };
 
                 let has_submenu = !submenu.is_empty();
@@ -531,38 +650,21 @@ impl ContextMenu {
                         theme,
                         density,
                     );
-                    let writer = sub_bounds_cell.clone();
-                    let tracker = canvas(
-                        |bounds, _, _| bounds,
-                        move |bounds, _, _, _| writer.set(Some(bounds)),
-                    )
-                    .size_full();
-
-                    let (flyout_left, flyout_top) = Self::flyout_offsets(
-                        width,
-                        submenu_width,
+                    let flyout = div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(flyout_panel)
+                        .into_any_element();
+                    group = group.child(ContextMenuFlyoutAnchor {
+                        row: row.into_any_element(),
+                        flyout: Some(flyout),
+                        menu_width: width,
                         submenu_on_left,
                         frame_tier,
-                        theme,
-                    );
-
-                    let wrapper = div().relative().w_full().child(row).child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .left(flyout_left)
-                                .top(flyout_top)
-                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    div()
-                                        .relative()
-                                        .child(div().absolute().inset_0().child(tracker))
-                                        .child(flyout_panel),
-                                ),
-                        )
-                        .with_priority(4),
-                    );
-                    group = group.child(wrapper);
+                        margin: px(layout::CHROME_GAP),
+                        theme: theme.clone(),
+                        sub_bounds_cell: sub_bounds_cell.clone(),
+                    });
                 } else {
                     group = group.child(row);
                 }
@@ -638,9 +740,88 @@ impl RenderOnce for ContextMenu {
     }
 }
 
+struct ContextMenuFlyoutAnchor {
+    row: AnyElement,
+    flyout: Option<AnyElement>,
+    menu_width: Pixels,
+    submenu_on_left: bool,
+    frame_tier: FrameTier,
+    margin: Pixels,
+    theme: Theme,
+    sub_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl Element for ContextMenuFlyoutAnchor {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.row.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.row.prepaint(window, cx);
+        if let Some(mut flyout) = self.flyout.take() {
+            let flyout_size = flyout.layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            let origin = ContextMenu::flyout_origin(
+                bounds,
+                flyout_size,
+                self.menu_width,
+                self.submenu_on_left,
+                self.frame_tier,
+                window.viewport_size(),
+                self.margin,
+                &self.theme,
+            );
+            self.sub_bounds_cell
+                .set(Some(Bounds::new(origin, flyout_size)));
+            window.defer_draw(flyout, origin, 4, None);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.row.paint(window, cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use gpui::px;
+    use gpui::{Bounds, point, px, size};
     use gpui_duckx_theme::{FrameTier, Theme};
 
     use super::ContextMenu;
@@ -680,5 +861,125 @@ mod tests {
             ContextMenu::flyout_offsets(width, sub_width, true, FrameTier::Large, &theme),
             (px(-237.0), px(-13.0))
         );
+    }
+
+    #[test]
+    fn context_menu_hint_supports_optional_icon() {
+        let bare = super::ContextMenuItem::hint("Hold Shift to replace");
+        match bare {
+            super::ContextMenuItem::Hint { text, icon } => {
+                assert_eq!(text.as_ref(), "Hold Shift to replace");
+                assert!(icon.is_none());
+            }
+            _ => panic!("expected ContextMenuItem::Hint"),
+        }
+
+        let with_icon =
+            super::ContextMenuItem::hint("Hold Shift to replace").with_icon("info-circle");
+        match with_icon {
+            super::ContextMenuItem::Hint { text, icon } => {
+                assert_eq!(text.as_ref(), "Hold Shift to replace");
+                assert_eq!(icon.as_deref(), Some("info-circle"));
+            }
+            _ => panic!("expected ContextMenuItem::Hint"),
+        }
+    }
+
+    #[test]
+    fn flyout_origin_keeps_preferred_position_when_inside_viewport() {
+        let theme = Theme::duckx_light();
+        let row = Bounds::new(point(px(200.0), px(300.0)), size(px(170.0), px(34.0)));
+        let flyout = size(px(220.0), px(180.0));
+        let viewport = size(px(1200.0), px(800.0));
+
+        let origin = ContextMenu::flyout_origin(
+            row,
+            flyout,
+            px(180.0),
+            false,
+            FrameTier::Medium,
+            viewport,
+            px(10.0),
+            &theme,
+        );
+        assert_eq!(origin, point(px(379.0), px(295.0)));
+    }
+
+    #[test]
+    fn flyout_origin_clamps_bottom_overflow_to_viewport_margin() {
+        let theme = Theme::duckx_light();
+        let row = Bounds::new(point(px(200.0), px(700.0)), size(px(170.0), px(34.0)));
+        let flyout = size(px(220.0), px(200.0));
+        let viewport = size(px(1200.0), px(800.0));
+        let margin = px(10.0);
+
+        let origin = ContextMenu::flyout_origin(
+            row,
+            flyout,
+            px(180.0),
+            false,
+            FrameTier::Medium,
+            viewport,
+            margin,
+            &theme,
+        );
+        assert_eq!(origin, point(px(379.0), px(590.0)));
+    }
+
+    #[test]
+    fn flyout_origin_clamps_tall_flyout_to_top_margin() {
+        let theme = Theme::duckx_light();
+        let row = Bounds::new(point(px(200.0), px(300.0)), size(px(170.0), px(34.0)));
+        let flyout = size(px(220.0), px(900.0));
+        let viewport = size(px(1200.0), px(600.0));
+        let margin = px(10.0);
+
+        let origin = ContextMenu::flyout_origin(
+            row,
+            flyout,
+            px(180.0),
+            false,
+            FrameTier::Medium,
+            viewport,
+            margin,
+            &theme,
+        );
+        assert_eq!(origin, point(px(379.0), px(10.0)));
+    }
+
+    #[test]
+    fn flyout_origin_flips_horizontally_when_overflowing_edges() {
+        let theme = Theme::duckx_light();
+        let flyout = size(px(220.0), px(180.0));
+        let viewport = size(px(1000.0), px(800.0));
+        let margin = px(10.0);
+
+        // Near right edge: prefers right, flips left cleanly.
+        let right_edge_row = Bounds::new(point(px(780.0), px(200.0)), size(px(170.0), px(34.0)));
+        let flipped_left = ContextMenu::flyout_origin(
+            right_edge_row,
+            flyout,
+            px(180.0),
+            false,
+            FrameTier::Medium,
+            viewport,
+            margin,
+            &theme,
+        );
+        assert_eq!(flipped_left, point(px(551.0), px(195.0)));
+
+        // Near left edge: prefers left, flips right cleanly.
+        let left_edge_row = Bounds::new(point(px(40.0), px(200.0)), size(px(170.0), px(34.0)));
+        let flipped_right = ContextMenu::flyout_origin(
+            left_edge_row,
+            flyout,
+            px(180.0),
+            true,
+            FrameTier::Medium,
+            viewport,
+            margin,
+            &theme,
+        );
+        assert_eq!(flipped_right, point(px(219.0), px(195.0)));
     }
 }

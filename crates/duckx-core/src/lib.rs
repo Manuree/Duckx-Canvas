@@ -11,9 +11,11 @@
 
 pub mod bento;
 pub mod clipboard;
+pub mod command;
 pub mod context;
 pub mod data;
 pub mod draw_ink;
+pub mod events;
 pub mod host;
 pub mod id;
 pub mod io;
@@ -21,6 +23,7 @@ mod io_v2;
 pub mod legacy;
 pub mod math;
 pub mod ops;
+pub mod paths;
 pub mod session;
 pub mod snap_source;
 pub mod snap_targets;
@@ -42,35 +45,38 @@ pub use bento::{
     bento_transform_for_box, compute_bento_layout, compute_bento_layout_with,
 };
 pub use clipboard::{ClipboardBundle, ClipboardConnection, ClipboardObject};
+pub use command::{Command, CommandResult};
 pub use context::{Context, EditorMode, Selection, ToolKind, Viewport};
+pub use events::SessionEvent;
 pub use data::{
     ALL_COMIC_LAYOUT_PRESETS, ALL_TIME_GRANULARITIES, AsciiArtboard, AsciiBoxStyle, AssetStore,
     BlankBackground, BlankUnit, BlendMode, Bookmark, ChannelMode, CodeBlock, ComicEvalResult,
     ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly, Connection, CopyFiles, CopyFilesMode,
-    CopyFilesNodeStatus, CopyFilesSummaryStatus, Document, DocumentError, DocumentTheme, Draw,
-    DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, FrameSource, Group,
-    Image,
-    ImageInputSource, Line, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, Markdown,
-    MarkdownFormat, MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, Object,
-    OutputSettings, PathPoint, Payload, PipState, PreviewResolution, ResizeFilter, ResizeFit,
-    ResizeMode,
-    Rgba, ScalarValue, ScheduledBar, ScheduledTask, ScheduledTasks, SocketDef, SocketDir,
-    SocketKey, SocketType, Svg, Text, TextAlign, TextRunStyle, TextSpan, TimeColumn,
-    TimeColumnGroup, TimeGranularity, TodoList, TodoTask, TodoTaskSeed, VectorPath, VectorXyMode,
-    WireSplice, assign_bar_lanes, clamp_content_offset, clip_poly_halfplane,
+    CopyFilesNodeStatus, CopyFilesSummaryStatus, CustomNodeData, CustomNodeParamDef,
+    CustomParamKind, DimensionAxes, Document, DocumentError,
+    DocumentTheme, Draw, DrawStroke, EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame,
+    FrameSource, Group, Image, ImageInputSource, Line, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN,
+    MAX_CUSTOM_CHANNELS, Markdown, MarkdownFormat, MathOp, NodeCategory, NodeKind, NodeParams,
+    NodePayload, Object, OutputSettings, PathPoint, Payload, PipState, PreviewResolution,
+    ResizeFilter, ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask,
+    ScheduledTasks, SocketDef, SocketDir, SocketKey, SocketType, Svg, Text, TextAlign,
+    TextRunStyle, TextSpan, TimeColumn, TimeColumnGroup, TimeGranularity, TodoList, TodoTask,
+    TodoTaskSeed, VectorPath, VectorXyMode, WireSplice, assign_bar_lanes, can_clip_members,
+    clamp_content_offset, clip_content_ids, clip_mask_id, clip_poly_halfplane,
     code_extension_for_language, code_language_from_extension, code_language_from_filename,
     column_group_label, column_tick_label, compute_columns, content_digest,
     current_local_timestamp, default_code_filename, default_custom_channel_name,
     default_markdown_filename, default_view_range, draw_filled_rect, draw_line, draw_line_styled,
     draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke, expand_frame_members,
-    expand_to_path_ids, flood_fill, format_now_indicator_label, frame_members,
-    frames_fully_containing, group_members, group_tight_aabb, group_time_columns, input_accepts,
-    inset_from_seam, inset_from_seam_right, inset_poly, is_frame, is_group, line_to_cut_params,
-    next_custom_channel_name, node_socket_defs, normalize_open_url, outermost_group,
-    pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb, poly_area, poly_centroid, rect_poly,
-    resolved_custom_channel_name, round_convex_poly, row_lane_count, sanitize_code_filename,
-    sanitize_embedded_url, sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly,
-    snap_timestamp, snap_to_nearest_boundary, socket_defs, stamp_template, stamp_template_styled,
+    expand_group_members, expand_to_path_ids, flood_fill, format_now_indicator_label,
+    frame_members, frames_fully_containing, group_members, group_tight_aabb, group_time_columns,
+    input_accepts, inset_from_seam, inset_from_seam_right, inset_poly, is_clip_group, is_frame,
+    is_group, line_to_cut_params, next_custom_channel_name, node_socket_defs, normalize_open_url,
+    outermost_group, pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb, poly_area,
+    poly_centroid, promote_to_outer_groups, rect_poly, resolved_custom_channel_name,
+    round_convex_poly, row_lane_count, sanitize_code_filename, sanitize_embedded_url,
+    sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly, snap_timestamp,
+    snap_to_nearest_boundary, socket_defs, stamp_template, stamp_template_styled,
     timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible, union_tight_aabb,
 };
 pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
@@ -83,20 +89,24 @@ pub use io::{
 pub use legacy::{LegacyImport, SkipReason, SkippedObject, load_legacy_v4};
 pub use math::{Aabb, Affine2, Transform2D, Vec2};
 pub use ops::{
-    AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms, AssignComicPanelImages,
-    CommittedEdit, ConnectSockets, CopyFilesRuntimePatch, DeleteObjectIds, DeleteObjects,
-    DisconnectSockets, DuplicateObjects, FrameImport, FrameMember, FrameSnapshot, FrameSyncMode,
-    FrameWire, HandleKeys, History, ImportFrames, LineEndpoint, MergeFrameFrom, ModalKind,
-    MoveConnection, MoveConnectionSource, NewObject, OneShot, OpReject, OpResult, PasteObjects,
-    PlaceNodeOnWire, RemoveCustomChannel, RenameObject, ReorderSelection, ReplaceImageBytes,
-    ResizeHandle, RewireSocket, SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock,
-    SetComicGrid, SetCopyFiles, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode,
-    SetObjectUrl, SetParents, SetPath, SetPathFillRule, SetPathFromBase, SetScheduledTasks,
-    SetText, SetTodoList, StackMove, ConvertSvgToPaths, ConvertTextToPaths, GroupObjects,
-    MakeCompoundPath, OutlineStroke, PathfinderApply, PathfinderOp, ReleaseCompoundPath,
-    TextPathReplacement, UngroupObjects,
-    append_frame_snapshot, merge_frame_into_document,
+    AddObject, AddObjectsBatch, AlignKind, AlignObjects, AlignTarget, ApplyPayloads,
+    ApplyTransforms, AssignComicPanelImages, Cardinal, CommittedEdit, ConnectSockets,
+    ConvertSvgToPaths, ConvertTextToPaths, CopyFilesRuntimePatch, DeleteObjectIds, DeleteObjects,
+    DisconnectSockets, DistributeKind, DistributeObjects, DuplicateObjects, FrameImport,
+    FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, GroupObjects, HandleKeys, History,
+    ImportFrames, LineEndpoint, MakeClippingMask, MakeCompoundPath, MergeFrameFrom, ModalKind,
+    MoveConnection, MoveConnectionSource, NewObject, NudgeDistance, NudgeSelection, OneShot,
+    OpReject, OpResult, OutlineStroke, PasteObjects, PathfinderApply, PathfinderOp,
+    PlaceNodeOnWire, ReleaseClippingMask, ReleaseCompoundPath, RemoveCustomChannel, RenameObject,
+    ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle,
+    RewireSocket, SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid,
+    SetCopyFiles, SetDocumentMeta, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode,
+    SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPath, SetPathFillRule,
+    SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, TextPathReplacement,
+    UngroupObjects, append_frame_snapshot, can_align_selection, can_distribute_selection,
+    common_parent_frame, merge_frame_into_document,
 };
+pub use paths::AppPaths;
 pub use session::Session;
 pub use style::{
     PresetSwatchLook, RecentArrowStyle, RecentComicGridStyle, RecentDrawLineStyle,

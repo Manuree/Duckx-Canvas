@@ -32,6 +32,7 @@ const THUMB_EDGE_PX: u32 = 64;
 const MAX_THUMB_UPLOADS_PER_FRAME: usize = 16;
 const THUMB_LRU_CAP: usize = 512;
 const CANVAS_TEXTURE_LRU_CAP: usize = 128;
+const MAX_SVG_RASTERS_PER_FRAME: usize = 2;
 const CANVAS_MAX_UNROTATED_EDGE: u32 = 2048;
 const CANVAS_MAX_ROTATED_EDGE: u32 = 1024;
 const CANVAS_HIT_MASK_MAX_EDGE: u32 = 256;
@@ -286,16 +287,14 @@ pub(crate) fn asset_root_generation(root: &Path) -> u64 {
             .map(system_time_secs)
             .unwrap_or(0);
         hash_gen = hash_gen.wrapping_mul(31).wrapping_add(modified);
-        hash_gen = hash_gen.wrapping_mul(31).wrapping_add(fnv1a64(name.as_bytes()));
+        hash_gen = hash_gen
+            .wrapping_mul(31)
+            .wrapping_add(fnv1a64(name.as_bytes()));
         if path.is_dir() {
             let file_count = fs::read_dir(&path)
                 .map(|rd| {
                     rd.flatten()
-                        .filter(|e| {
-                            e.file_name()
-                                .to_str()
-                                .is_some_and(|n| !n.starts_with('.'))
-                        })
+                        .filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.')))
                         .count()
                 })
                 .unwrap_or(0) as u64;
@@ -661,13 +660,27 @@ pub struct SvgCanvasFrame {
 pub struct SvgCanvasCache {
     trees: HashMap<AssetId, Option<Arc<SvgTree>>>,
     textures: HashMap<SvgTextureKey, SvgCanvasFrame>,
+    hit_masks: HashMap<(AssetId, u16, i16), Option<CanvasHitMask>>,
     lru: VecDeque<SvgTextureKey>,
     pending_drops: Vec<Arc<RenderImage>>,
+    rasters_this_frame: usize,
+    has_deferred: bool,
+    defer_upgrade: bool,
 }
 
 impl SvgCanvasCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn begin_frame(&mut self, defer_upgrade: bool) {
+        self.rasters_this_frame = 0;
+        self.has_deferred = false;
+        self.defer_upgrade = defer_upgrade;
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        self.has_deferred
     }
 
     pub fn flush_drops(&mut self, window: &mut Window) {
@@ -679,6 +692,7 @@ impl SvgCanvasCache {
     pub fn retain_live(&mut self, window: &mut Window, live: &HashSet<AssetId>) {
         self.flush_drops(window);
         self.trees.retain(|id, _| live.contains(id));
+        self.hit_masks.retain(|(id, _, _), _| live.contains(id));
         let stale: Vec<SvgTextureKey> = self
             .textures
             .keys()
@@ -691,6 +705,19 @@ impl SvgCanvasCache {
             }
             self.lru.retain(|k| *k != key);
         }
+    }
+
+    fn fallback_frame(&self, target: &SvgTextureKey) -> Option<(SvgTextureKey, SvgCanvasFrame)> {
+        self.textures
+            .iter()
+            .filter(|(k, _)| {
+                k.asset == target.asset
+                    && k.aspect_q == target.aspect_q
+                    && k.rot_deg == target.rot_deg
+                    && k.tint == target.tint
+            })
+            .max_by_key(|(k, _)| k.res_bucket)
+            .map(|(k, frame)| (*k, frame.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -730,28 +757,37 @@ impl SvgCanvasCache {
             touch_lru(&mut self.lru, key);
             return Some(frame);
         }
+        if let Some((fb_key, fb_frame)) = self.fallback_frame(&key)
+            && (self.defer_upgrade || self.rasters_this_frame >= MAX_SVG_RASTERS_PER_FRAME)
+        {
+            self.has_deferred = true;
+            touch_lru(&mut self.lru, fb_key);
+            return Some(fb_frame);
+        }
 
         let tree = self.get_or_parse_tree(document, asset)?;
         let long = screen_w.max(screen_h).max(1.0);
         let scale = res_bucket as f32 / long;
         let target_w = (screen_w * scale).max(1.0);
         let target_h = (screen_h * scale).max(1.0);
-        let (w, h, bgra) = rasterize_svg_bgra(
-            &tree,
-            target_w,
-            target_h,
-            rot_deg as f32,
-            tint,
-            max_edge,
-        )?;
-        let hit_mask = CanvasHitMask::from_bgra_alpha(
-            w,
-            h,
-            &bgra,
-            CANVAS_HIT_MASK_MAX_EDGE,
-            CANVAS_HIT_MASK_ALPHA_THRESHOLD,
-        );
+        let (w, h, bgra) =
+            rasterize_svg_bgra(&tree, target_w, target_h, rot_deg as f32, tint, max_edge)?;
+        let mask_key = (asset, aspect_q, rot_deg);
+        let hit_mask = if let Some(cached_mask) = self.hit_masks.get(&mask_key) {
+            cached_mask.clone()
+        } else {
+            let mask = CanvasHitMask::from_bgra_alpha(
+                w,
+                h,
+                &bgra,
+                CANVAS_HIT_MASK_MAX_EDGE,
+                CANVAS_HIT_MASK_ALPHA_THRESHOLD,
+            );
+            self.hit_masks.insert(mask_key, mask.clone());
+            mask
+        };
         let texture = upload_bgra(w, h, bgra)?;
+        self.rasters_this_frame += 1;
         let frame = SvgCanvasFrame { texture, hit_mask };
         self.textures.insert(key, frame.clone());
         touch_lru(&mut self.lru, key);
@@ -821,10 +857,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "duckx-custom-svg-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("duckx-custom-svg-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -880,5 +914,50 @@ mod tests {
         assert_eq!(reloaded.recent, lib.settings.recent);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canvas_cache_defers_res_upgrade_when_fallback_exists() {
+        let mut doc = Document::new();
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="red"/></svg>"#;
+        let id = doc
+            .add_svg(
+                "rect",
+                24.0,
+                24.0,
+                Rgba::BLACK,
+                true,
+                svg_bytes,
+                duckx_core::Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let duckx_core::Payload::Svg(svg) = doc.object_payload_ref(id).unwrap() else {
+            panic!("expected svg");
+        };
+        let asset = svg.asset;
+
+        let mut cache = SvgCanvasCache::new();
+        cache.begin_frame(false);
+        let first = cache
+            .frame(&doc, asset, 60.0, 60.0, 0.0, true, Rgba::BLACK)
+            .expect("initial 64px bucket raster");
+        assert!(!cache.has_deferred());
+
+        // During zoom settling (defer_upgrade = true), crossing to 256px bucket returns the 64px fallback immediately.
+        cache.begin_frame(true);
+        let deferred = cache
+            .frame(&doc, asset, 200.0, 200.0, 0.0, true, Rgba::BLACK)
+            .expect("fallback frame");
+        assert!(cache.has_deferred());
+        assert!(Arc::ptr_eq(&first.texture, &deferred.texture));
+
+        // After settling (defer_upgrade = false), it upgrades cleanly and reuses the cached hit mask.
+        cache.begin_frame(false);
+        let upgraded = cache
+            .frame(&doc, asset, 200.0, 200.0, 0.0, true, Rgba::BLACK)
+            .expect("upgraded frame");
+        assert!(!cache.has_deferred());
+        assert!(!Arc::ptr_eq(&first.texture, &upgraded.texture));
     }
 }

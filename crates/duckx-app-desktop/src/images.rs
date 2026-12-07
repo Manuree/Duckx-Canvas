@@ -9,11 +9,24 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
-use duckx_core::{AssetId, Document, ObjectId, Payload, inset_poly};
-use duckx_render::{DecodeCache, DecodeState, DecodedImage, rasterize_comic_panel_image};
+use duckx_core::{
+    Aabb, AssetId, Document, FillRule, ObjectId, PathData, Payload, Rgba as CoreRgba, Transform2D,
+    Vec2, VectorPath, inset_poly,
+};
+use duckx_render::{
+    BakedMaskedImage, ComicRasterSource, DecodeCache, DecodeState, DecodedImage, PathGeometryCache,
+    RasterItem, RasterItemKind, RasterTextFont, rasterize_comic_panel_image,
+};
 use gpui::{RenderImage, Window};
+use gpui_duckx::CanvasHitMask;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
+
+use crate::clip_mask::{
+    ClipBakeOutput, ClipBakePool, ClipBakeRequest, ancestor_clip_masks_world_cached,
+    clip_zoom_bucket, effective_clip_scale, has_ancestor_clip_group, is_clip_mask_object,
+};
+use crate::masked_image_cache::MaskedImageCache;
 
 const SPIN_LIMIT: usize = 16;
 /// Longest edge of a rotated upload. The unrotated frame keeps the decoded size.
@@ -22,14 +35,30 @@ const SPIN_EDGE: u32 = 1024;
 const MAX_UPLOADS_PER_FRAME: usize = 3;
 /// Maximum comic panel rasterizations baked per render frame.
 const MAX_COMIC_PANELS_PER_FRAME: usize = 2;
+/// Maximum async Clip Group textures uploaded to GPUI per render frame.
+const MAX_CLIP_UPLOADS_PER_FRAME: usize = 2;
+/// Soft LRU cap on cached Clip Group textures kept in GPU memory.
+const MAX_CACHED_CLIP_BAKES: usize = 64;
 
 pub type BakedPanelImage = (Arc<RenderImage>, (f32, f32, f32, f32));
 
-#[derive(Clone)]
-struct ComicPanelPaint {
-    texture: Arc<RenderImage>,
-    aabb: (f32, f32, f32, f32),
-    fingerprint: u64,
+/// Clip Group bake: texture with world-relative AABB and alpha hit mask, or empty.
+#[derive(Clone, Debug)]
+pub enum BakedClipContent {
+    Image {
+        texture: Arc<RenderImage>,
+        rel_aabb: (f32, f32, f32, f32),
+        hit_mask: Option<CanvasHitMask>,
+    },
+    Empty,
+}
+
+struct ClipBakeEntry {
+    content_fingerprint: u64,
+    baked_scale: f32,
+    is_preview: bool,
+    last_used_tick: u64,
+    content: BakedClipContent,
 }
 
 pub struct ImageGallery {
@@ -37,7 +66,21 @@ pub struct ImageGallery {
     gpu: HashMap<AssetId, Arc<RenderImage>>,
     spun: HashMap<(AssetId, i32), Arc<RenderImage>>,
     spin_order: Vec<(AssetId, i32)>,
-    comic_panels: HashMap<(ObjectId, u32), ComicPanelPaint>,
+    comic_panels: MaskedImageCache<(ObjectId, u32)>,
+    comic_panel_snapshot: Arc<HashMap<(ObjectId, u32), BakedPanelImage>>,
+    comic_snapshot_dirty: bool,
+    clipped_objects: HashMap<ObjectId, ClipBakeEntry>,
+    clipped_object_snapshot: Arc<HashMap<ObjectId, BakedClipContent>>,
+    clip_snapshot_dirty: bool,
+    clip_bakes: ClipBakePool,
+    live_clip_objects: HashSet<ObjectId>,
+    clip_frame_tick: u64,
+    live_assets: HashSet<AssetId>,
+    live_assets_epoch: Option<u64>,
+    comic_sync_key: Option<(u64, u64)>,
+    comic_has_remaining: bool,
+    has_any_clip_group: bool,
+    clip_topology_epoch: Option<u64>,
 }
 
 impl ImageGallery {
@@ -47,8 +90,33 @@ impl ImageGallery {
             gpu: HashMap::new(),
             spun: HashMap::new(),
             spin_order: Vec::new(),
-            comic_panels: HashMap::new(),
+            comic_panels: MaskedImageCache::new(),
+            comic_panel_snapshot: Arc::new(HashMap::new()),
+            comic_snapshot_dirty: false,
+            clipped_objects: HashMap::new(),
+            clipped_object_snapshot: Arc::new(HashMap::new()),
+            clip_snapshot_dirty: false,
+            clip_bakes: ClipBakePool::new(),
+            live_clip_objects: HashSet::new(),
+            clip_frame_tick: 0,
+            live_assets: HashSet::new(),
+            live_assets_epoch: None,
+            comic_sync_key: None,
+            comic_has_remaining: false,
+            has_any_clip_group: false,
+            clip_topology_epoch: None,
         }
+    }
+
+    /// Invalidates cached per-epoch scans (for example when replacing the open document).
+    pub fn invalidate_sync_cache(&mut self) {
+        self.live_assets_epoch = None;
+        self.comic_sync_key = None;
+        self.comic_has_remaining = false;
+        self.live_clip_objects.clear();
+        self.has_any_clip_group = false;
+        self.clip_topology_epoch = None;
+        self.clip_bakes.clear_pending();
     }
 
     pub fn decoded(&self, asset: AssetId) -> Option<&DecodedImage> {
@@ -61,6 +129,15 @@ impl ImageGallery {
 
     pub fn uploaded(&self, asset: AssetId) -> Option<Arc<RenderImage>> {
         self.gpu.get(&asset).cloned()
+    }
+
+    /// Registers a pre-decoded and pre-uploaded image under `id` so the next canvas frame
+    /// renders immediately without a background decode/upload round-trip.
+    pub fn insert_ready(&mut self, id: AssetId, decoded: DecodedImage, gpu_image: Arc<RenderImage>) {
+        self.decode.insert_ready(id, decoded);
+        self.gpu.entry(id).or_insert(gpu_image);
+        self.live_assets.insert(id);
+        self.invalidate_sync_cache();
     }
 
     /// Returns `Some(progress)` while an image is queued, decoding, or waiting for GPU upload,
@@ -90,29 +167,44 @@ impl ImageGallery {
         &mut self,
         window: &mut Window,
         document: &Document,
+        doc_epoch: u64,
+        modal_active: bool,
         visible_assets: &HashSet<AssetId>,
     ) -> bool {
         self.decode.poll();
-        let mut live: HashSet<AssetId> = HashSet::new();
-        for (_, object) in document.iter_objects() {
-            if let Some(payload) = document.payload(object.payload())
-                && !matches!(payload, Payload::Svg(_))
-            {
-                payload.for_each_asset(&mut |asset| {
-                    live.insert(asset);
-                });
+        if modal_active || self.live_assets_epoch != Some(doc_epoch) {
+            let mut live: HashSet<AssetId> = HashSet::new();
+            for (_, object) in document.iter_objects() {
+                if let Some(payload) = document.payload_ref(object.payload())
+                    && !matches!(payload, Payload::Svg(_))
+                {
+                    payload.for_each_asset(&mut |asset| {
+                        live.insert(asset);
+                    });
+                }
             }
+            self.drop_stale(window, &live);
+            self.live_assets = live;
+            self.live_assets_epoch = (!modal_active).then_some(doc_epoch);
         }
-        self.drop_stale(window, &live);
+
+        if !self.decode.pending()
+            && self
+                .live_assets
+                .iter()
+                .all(|id| self.gpu.contains_key(id) || self.decode.state(*id) == Some(DecodeState::Failed))
+        {
+            return false;
+        }
 
         // Request visible assets with priority first, then remaining offscreen assets.
-        let mut ordered_live: Vec<AssetId> = Vec::with_capacity(live.len());
-        for &id in &live {
+        let mut ordered_live: Vec<AssetId> = Vec::with_capacity(self.live_assets.len());
+        for &id in &self.live_assets {
             if visible_assets.contains(&id) {
                 ordered_live.push(id);
             }
         }
-        for &id in &live {
+        for &id in &self.live_assets {
             if !visible_assets.contains(&id) {
                 ordered_live.push(id);
             }
@@ -163,16 +255,26 @@ impl ImageGallery {
         &mut self,
         window: &mut Window,
         document: &Document,
+        doc_epoch: u64,
+        modal_active: bool,
         skip_rebuild: bool,
         preview_leaf: Option<(ObjectId, u32)>,
     ) -> bool {
         if skip_rebuild {
             return false;
         }
+        let ready_rev = self.decode.ready_revision();
+        if !modal_active
+            && preview_leaf.is_none()
+            && !self.comic_has_remaining
+            && self.comic_sync_key == Some((doc_epoch, ready_rev))
+        {
+            return false;
+        }
         let mut live_keys = HashSet::new();
         let mut jobs = Vec::new();
         for (id, object) in document.iter_objects() {
-            let Some(Payload::ComicGrid(grid)) = document.payload(object.payload()) else {
+            let Some(Payload::ComicGrid(grid)) = document.payload_ref(object.payload()) else {
                 continue;
             };
             let half_stroke = (grid.border_width * 0.5).max(0.0);
@@ -191,6 +293,7 @@ impl ImageGallery {
                 live_keys.insert(key);
                 let preview = preview_leaf == Some(key);
                 let radius = grid.corner_radius.max(0.0);
+                // Quantisation is part of the cache-hit contract; changing it rebakes every panel.
                 let fp = comic_panel_fingerprint(
                     asset,
                     &poly,
@@ -204,15 +307,13 @@ impl ImageGallery {
                     leaf.content_scale,
                     preview,
                 );
-                if self
-                    .comic_panels
-                    .get(&key)
-                    .is_some_and(|entry| entry.fingerprint == fp)
-                {
+                if self.comic_panels.get_fresh(&key, fp).is_some() {
                     continue;
                 }
                 jobs.push((
                     key,
+                    fp,
+                    preview,
                     asset,
                     poly,
                     grid_center,
@@ -220,15 +321,14 @@ impl ImageGallery {
                     leaf.content_offset,
                     leaf.content_scale,
                     radius,
-                    preview,
-                    fp,
                 ));
             }
         }
 
+        // Budget stays inline with this walker.
         let mut built = 0usize;
         let mut has_remaining = false;
-        for (key, asset, poly, grid_center, rotation, offset, scale, radius, preview, fp) in jobs {
+        for (key, fp, preview, asset, poly, grid_center, rotation, offset, scale, radius) in jobs {
             let Some(decoded) = self.decode.get(asset) else {
                 continue;
             };
@@ -251,41 +351,379 @@ impl ImageGallery {
             ) else {
                 continue;
             };
-            let Some(texture) = upload_rgba(baked.width, baked.height, &baked.rgba) else {
-                continue;
-            };
-            built += 1;
-            if let Some(old) = self.comic_panels.insert(
-                key,
-                ComicPanelPaint {
-                    texture,
-                    aabb: baked.aabb,
-                    fingerprint: fp,
-                },
-            ) {
-                let _ = window.drop_image(old.texture);
+            if self
+                .comic_panels
+                .insert(
+                    window,
+                    key,
+                    fp,
+                    &BakedMaskedImage {
+                        width: baked.width,
+                        height: baked.height,
+                        rgba: baked.rgba,
+                        aabb: baked.aabb,
+                    },
+                )
+                .is_some()
+            {
+                built += 1;
             }
         }
 
-        let stale: Vec<(ObjectId, u32)> = self
-            .comic_panels
-            .keys()
-            .copied()
-            .filter(|k| !live_keys.contains(k))
-            .collect();
-        for key in stale {
-            if let Some(old) = self.comic_panels.remove(&key) {
-                let _ = window.drop_image(old.texture);
-            }
+        let removed = self.comic_panels.retain_live(window, &live_keys);
+        if built > 0 || removed {
+            self.comic_snapshot_dirty = true;
         }
+        self.comic_has_remaining = has_remaining;
+        self.comic_sync_key =
+            (!modal_active && preview_leaf.is_none() && !has_remaining)
+                .then_some((doc_epoch, ready_rev));
         has_remaining
     }
 
-    pub fn comic_panel_map(&self) -> HashMap<(ObjectId, u32), BakedPanelImage> {
-        self.comic_panels
-            .iter()
-            .map(|(&key, entry)| (key, (Arc::clone(&entry.texture), entry.aabb)))
-            .collect()
+    pub fn comic_panel_map(&mut self) -> Arc<HashMap<(ObjectId, u32), BakedPanelImage>> {
+        if self.comic_snapshot_dirty {
+            let map: HashMap<(ObjectId, u32), BakedPanelImage> = self
+                .comic_panels
+                .iter()
+                .map(|(&key, entry)| (key, (Arc::clone(&entry.texture), entry.aabb)))
+                .collect();
+            self.comic_panel_snapshot = Arc::new(map);
+            self.comic_snapshot_dirty = false;
+        }
+        Arc::clone(&self.comic_panel_snapshot)
+    }
+
+    /// Schedules background CPU bakes for visible objects inside Clip Groups and uploads
+    /// completed textures within a strict per-frame upload budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_clipped_objects(
+        &mut self,
+        window: &mut Window,
+        document: &Document,
+        doc_epoch: u64,
+        viewport_bounds: Aabb,
+        viewport_zoom: f32,
+        zoom_settling: bool,
+        modal_affects_geometry: bool,
+        clip_mask_preview: Option<(ObjectId, &VectorPath)>,
+        fallback_fill: CoreRgba,
+        default_font_family: &str,
+        extra_fonts: &'static [RasterTextFont],
+        mut path_cache: Option<&mut PathGeometryCache>,
+    ) -> bool {
+        // Phase A: refresh clip topology only when doc_epoch changes.
+        if self.clip_topology_epoch != Some(doc_epoch) {
+            self.live_clip_objects.clear();
+            for (id, object) in document.iter_objects() {
+                if is_clip_mask_object(document, id) {
+                    continue;
+                }
+                if !document
+                    .payload_ref(object.payload())
+                    .is_some_and(is_clip_bake_payload)
+                {
+                    continue;
+                }
+                if has_ancestor_clip_group(document, id) {
+                    self.live_clip_objects.insert(id);
+                }
+            }
+            self.has_any_clip_group = !self.live_clip_objects.is_empty();
+            self.clip_topology_epoch = Some(doc_epoch);
+
+            let stale: Vec<ObjectId> = self
+                .clipped_objects
+                .keys()
+                .copied()
+                .filter(|id| !self.live_clip_objects.contains(id))
+                .collect();
+            for id in stale {
+                self.clip_snapshot_dirty = true;
+                if let Some(old) = self.clipped_objects.remove(&id) {
+                    drop_clip_entry_texture(window, old);
+                }
+            }
+            self.clip_bakes.retain_live(&self.live_clip_objects);
+        }
+
+        // Phase B: upload ready bakes from background worker pool (bounded per frame).
+        for done in self.clip_bakes.take_ready(MAX_CLIP_UPLOADS_PER_FRAME) {
+            if !self.live_clip_objects.contains(&done.id) {
+                continue;
+            }
+            if let Some(existing) = self.clipped_objects.get(&done.id)
+                && existing.content_fingerprint == done.content_fingerprint
+                && !existing.is_preview
+                && (done.is_preview || existing.baked_scale >= done.baked_scale)
+            {
+                continue;
+            }
+            let content = match done.output {
+                ClipBakeOutput::Image {
+                    padded_width,
+                    padded_height,
+                    padded_bgra,
+                    rel_aabb,
+                    hit_mask,
+                } => {
+                    let Some(texture) = upload_bgra_raw(padded_width, padded_height, padded_bgra)
+                    else {
+                        continue;
+                    };
+                    BakedClipContent::Image {
+                        texture,
+                        rel_aabb,
+                        hit_mask,
+                    }
+                }
+                ClipBakeOutput::Empty => BakedClipContent::Empty,
+            };
+            self.clip_snapshot_dirty = true;
+            if let Some(old) = self.clipped_objects.insert(
+                done.id,
+                ClipBakeEntry {
+                    content_fingerprint: done.content_fingerprint,
+                    baked_scale: done.baked_scale,
+                    is_preview: done.is_preview,
+                    last_used_tick: self.clip_frame_tick,
+                    content,
+                },
+            ) {
+                drop_clip_entry_texture(window, old);
+            }
+        }
+
+        // Phase C: fast exit if no clip groups exist in the document.
+        if !self.has_any_clip_group {
+            return false;
+        }
+
+        // Phase D: inspect only clipped objects near/within the current viewport.
+        self.clip_frame_tick = self.clip_frame_tick.wrapping_add(1);
+        let vw = (viewport_bounds.max.x - viewport_bounds.min.x).max(0.0);
+        let vh = (viewport_bounds.max.y - viewport_bounds.min.y).max(0.0);
+        let pad_x = (vw * 0.25).max(64.0);
+        let pad_y = (vh * 0.25).max(64.0);
+        let expanded_bounds = Aabb {
+            min: Vec2::new(viewport_bounds.min.x - pad_x, viewport_bounds.min.y - pad_y),
+            max: Vec2::new(viewport_bounds.max.x + pad_x, viewport_bounds.max.y + pad_y),
+        };
+        let visible_clipped: Vec<ObjectId> = document
+            .query_viewport(expanded_bounds)
+            .into_iter()
+            .filter(|id| self.live_clip_objects.contains(id))
+            .collect();
+
+        let zoom_bucket = clip_zoom_bucket(viewport_zoom);
+        let mut mask_world_cache: HashMap<ObjectId, PathData> = HashMap::new();
+
+        for id in visible_clipped {
+            if let Some(entry) = self.clipped_objects.get_mut(&id) {
+                entry.last_used_tick = self.clip_frame_tick;
+            }
+            let Some(object) = document.object(id) else {
+                continue;
+            };
+            let Some(payload) = document.payload_ref(object.payload()) else {
+                continue;
+            };
+            let masks = ancestor_clip_masks_world_cached(
+                document,
+                id,
+                clip_mask_preview,
+                path_cache.as_deref_mut(),
+                &mut mask_world_cache,
+            );
+            if masks.is_empty() {
+                continue;
+            }
+
+            let obj_transform = object.transform();
+            let neg_shift = Transform2D {
+                translation: Vec2::new(-obj_transform.translation.x, -obj_transform.translation.y),
+                ..Transform2D::IDENTITY
+            }
+            .to_affine(Vec2::ZERO);
+            let rel_transform = Transform2D {
+                translation: Vec2::ZERO,
+                rotation: obj_transform.rotation,
+                scale: obj_transform.scale,
+            };
+
+            let any_mask_preview = masks.iter().any(|(_, _, _, is_prev)| *is_prev);
+            let preview = modal_affects_geometry || any_mask_preview;
+            let rel_masks: Vec<PathData> = masks
+                .iter()
+                .map(|(_, _, world_path, _)| world_path.transformed(neg_shift))
+                .collect();
+
+            let decoded_dims = match payload {
+                Payload::Image(img) => self.decode.get(img.asset).map(|d| (d.width, d.height)),
+                _ => None,
+            };
+            let effective_scale =
+                effective_clip_scale(payload, decoded_dims, zoom_bucket, rel_transform);
+            let (target_scale, max_dim) = if preview {
+                (effective_scale.min(2.0), 768.0)
+            } else {
+                (effective_scale, 2048.0)
+            };
+
+            let content_fp = clip_content_fingerprint(
+                id,
+                object.generation(),
+                rel_transform,
+                matches!(payload, Payload::Path(_)).then_some(fallback_fill),
+                &rel_masks,
+            );
+            if let Some(entry) = self.clipped_objects.get(&id)
+                && entry.content_fingerprint == content_fp
+            {
+                if !preview && !entry.is_preview && entry.baked_scale >= target_scale - 1e-3 {
+                    continue;
+                }
+                if preview && entry.baked_scale >= target_scale - 1e-3 {
+                    continue;
+                }
+                if zoom_settling && !preview {
+                    continue;
+                }
+            }
+
+            let Some(kind) =
+                self.build_clip_raster_kind(document, payload, fallback_fill, default_font_family)
+            else {
+                continue;
+            };
+
+            let job_key = clip_job_key(content_fp, target_scale, preview);
+            let priority = preview || !self.clipped_objects.contains_key(&id);
+            self.clip_bakes.submit(ClipBakeRequest {
+                id,
+                job_key,
+                content_fingerprint: content_fp,
+                baked_scale: target_scale,
+                is_preview: preview,
+                priority,
+                item: RasterItem {
+                    transform: rel_transform,
+                    kind,
+                },
+                rel_masks,
+                target_scale,
+                max_dim,
+                extra_fonts,
+            });
+        }
+
+        // Phase E: soft LRU eviction for off-screen cached textures when over budget.
+        if self.clipped_objects.len() > MAX_CACHED_CLIP_BAKES {
+            let mut evictable: Vec<(ObjectId, u64)> = self
+                .clipped_objects
+                .iter()
+                .filter(|(_, entry)| entry.last_used_tick != self.clip_frame_tick)
+                .map(|(&id, entry)| (id, entry.last_used_tick))
+                .collect();
+            evictable.sort_by_key(|(_, tick)| *tick);
+            for (id, _) in evictable {
+                if self.clipped_objects.len() <= MAX_CACHED_CLIP_BAKES {
+                    break;
+                }
+                self.clip_snapshot_dirty = true;
+                if let Some(old) = self.clipped_objects.remove(&id) {
+                    drop_clip_entry_texture(window, old);
+                }
+            }
+        }
+
+        self.clip_bakes.has_pending()
+    }
+
+    pub fn clipped_object_map(&mut self) -> Arc<HashMap<ObjectId, BakedClipContent>> {
+        if self.clip_snapshot_dirty {
+            let map: HashMap<ObjectId, BakedClipContent> = self
+                .clipped_objects
+                .iter()
+                .map(|(&id, entry)| (id, entry.content.clone()))
+                .collect();
+            self.clipped_object_snapshot = Arc::new(map);
+            self.clip_snapshot_dirty = false;
+        }
+        Arc::clone(&self.clipped_object_snapshot)
+    }
+
+    fn build_clip_raster_kind(
+        &self,
+        document: &Document,
+        payload: &Payload,
+        fallback_fill: CoreRgba,
+        default_font_family: &str,
+    ) -> Option<RasterItemKind> {
+        match payload {
+            Payload::Image(image) => {
+                let decoded = self.decode.get(image.asset)?;
+                Some(RasterItemKind::Image {
+                    width: image.width,
+                    height: image.height,
+                    bytes: Arc::from([]),
+                    decoded: Some(decoded.clone()),
+                    opacity: duckx_core::Image::clamp_opacity(image.opacity),
+                })
+            }
+            Payload::Path(path) => Some(RasterItemKind::Path {
+                path: path.clone(),
+                fallback_fill,
+            }),
+            Payload::Svg(svg) => {
+                let bytes = document.asset_bytes(svg.asset)?;
+                Some(RasterItemKind::Svg {
+                    width: svg.width,
+                    height: svg.height,
+                    bytes,
+                    color: svg.color,
+                    preserve_colors: svg.preserve_colors,
+                })
+            }
+            Payload::Text(text) => Some(RasterItemKind::Text {
+                text: text.clone(),
+                default_font_family: default_font_family.to_string(),
+            }),
+            Payload::Line(line) => Some(RasterItemKind::Line(line.clone())),
+            Payload::Draw(draw) => Some(RasterItemKind::Draw(draw.clone())),
+            Payload::ComicGrid(grid) => {
+                let mut sources = HashMap::new();
+                let mut missing = false;
+                grid.for_each_asset(&mut |asset| {
+                    if sources.contains_key(&asset) {
+                        return;
+                    }
+                    let Some(bytes) = document.asset_bytes(asset) else {
+                        missing = true;
+                        return;
+                    };
+                    let Some(decoded) = self.decode.get(asset) else {
+                        missing = true;
+                        return;
+                    };
+                    sources.insert(
+                        asset,
+                        ComicRasterSource {
+                            bytes,
+                            decoded: Some(decoded.clone()),
+                        },
+                    );
+                });
+                if missing {
+                    return None;
+                }
+                Some(RasterItemKind::ComicGrid {
+                    grid: grid.clone(),
+                    sources,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Texture for `rotation_degrees` (clockwise, screen space). Zero uses the
@@ -451,7 +889,92 @@ fn rotate_rgba(src: &[u8], width: u32, height: u32, degrees: f32) -> (u32, u32, 
     (out_w, out_h, dst)
 }
 
-pub(crate) fn upload_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+fn drop_clip_entry_texture(window: &mut Window, entry: ClipBakeEntry) {
+    if let BakedClipContent::Image { texture, .. } = entry.content {
+        let _ = window.drop_image(texture);
+    }
+}
+
+fn is_clip_bake_payload(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::Image(_)
+            | Payload::Path(_)
+            | Payload::Svg(_)
+            | Payload::Text(_)
+            | Payload::Line(_)
+            | Payload::Draw(_)
+            | Payload::ComicGrid(_)
+    )
+}
+
+fn clip_content_fingerprint(
+    id: ObjectId,
+    generation: u64,
+    rel_transform: Transform2D,
+    fallback_fill: Option<CoreRgba>,
+    rel_masks: &[PathData],
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    1_u64.hash(&mut hasher);
+    id.index().hash(&mut hasher);
+    id.generation().hash(&mut hasher);
+    generation.hash(&mut hasher);
+    rel_transform.rotation.to_bits().hash(&mut hasher);
+    rel_transform.scale.x.to_bits().hash(&mut hasher);
+    rel_transform.scale.y.to_bits().hash(&mut hasher);
+    if let Some(fill) = fallback_fill {
+        fill.r.to_bits().hash(&mut hasher);
+        fill.g.to_bits().hash(&mut hasher);
+        fill.b.to_bits().hash(&mut hasher);
+        fill.a.to_bits().hash(&mut hasher);
+    }
+    for mask in rel_masks {
+        match mask.fill_rule {
+            FillRule::EvenOdd => 0_u8.hash(&mut hasher),
+            FillRule::NonZero => 1_u8.hash(&mut hasher),
+        }
+        mask.subpaths.len().hash(&mut hasher);
+        for sp in &mask.subpaths {
+            sp.closed.hash(&mut hasher);
+            sp.points.len().hash(&mut hasher);
+            for pt in &sp.points {
+                ((pt.anchor.x * 16.0).round() as i64).hash(&mut hasher);
+                ((pt.anchor.y * 16.0).round() as i64).hash(&mut hasher);
+                if let Some(h) = pt.handle_in {
+                    1_u8.hash(&mut hasher);
+                    ((h.x * 16.0).round() as i64).hash(&mut hasher);
+                    ((h.y * 16.0).round() as i64).hash(&mut hasher);
+                } else {
+                    0_u8.hash(&mut hasher);
+                }
+                if let Some(h) = pt.handle_out {
+                    1_u8.hash(&mut hasher);
+                    ((h.x * 16.0).round() as i64).hash(&mut hasher);
+                    ((h.y * 16.0).round() as i64).hash(&mut hasher);
+                } else {
+                    0_u8.hash(&mut hasher);
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
+
+fn clip_job_key(content_fp: u64, target_scale: f32, preview: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content_fp.hash(&mut hasher);
+    ((target_scale * 64.0).round() as u32).hash(&mut hasher);
+    preview.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn rgba_into_bgra(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    duckx_render::rgba_to_gpu_bgra(width, height, rgba)
+}
+
+/// Uploads a pre-swizzled BGRA buffer verbatim without adding edge-clamp padding.
+pub(crate) fn upload_bgra_raw(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     if width == 0 || height == 0 || bgra.len() != (width as usize) * (height as usize) * 4 {
         return None;
     }
@@ -461,14 +984,31 @@ pub(crate) fn upload_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<
     )))
 }
 
-fn upload_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<RenderImage>> {
-    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
-        return None;
+/// Uploads a BGRA buffer with a 1px edge-clamped border so GPUI's shared-atlas
+/// bilinear sampler cannot bleed `(0, 0, 0, 0)` or neighboring tiles into edges.
+pub(crate) fn upload_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let (pw, ph, padded) = duckx_render::pad_bgra_edge_clamp(width, height, &bgra)?;
+    upload_bgra_raw(pw, ph, padded)
+}
+
+/// Returns the edge-clamp padding (in texels per side) present on `image`.
+pub(crate) fn gpu_image_edge_pad(image: &RenderImage) -> u32 {
+    let sz = image.size(0);
+    let max_padded =
+        (duckx_render::MAX_PADDED_GPU_EDGE + duckx_render::GPU_IMAGE_EDGE_PAD * 2) as i32;
+    if sz.width.0 >= 3
+        && sz.height.0 >= 3
+        && sz.width.0 <= max_padded
+        && sz.height.0 <= max_padded
+    {
+        duckx_render::GPU_IMAGE_EDGE_PAD
+    } else {
+        0
     }
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for chunk in rgba.chunks_exact(4) {
-        bgra.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
-    }
+}
+
+pub(crate) fn upload_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<RenderImage>> {
+    let bgra = rgba_into_bgra(width, height, rgba)?;
     upload_bgra(width, height, bgra)
 }
 
@@ -487,7 +1027,8 @@ fn comic_panel_fingerprint(
     preview: bool,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    1_u64.hash(&mut hasher);
+    // Salt `2`: Coverage::AntiAliased Comic bake (was `1` for Binary).
+    2_u64.hash(&mut hasher);
     asset.as_bytes().hash(&mut hasher);
     preview.hash(&mut hasher);
     ((gap * 10.0).round() as i32).hash(&mut hasher);
@@ -519,5 +1060,79 @@ mod tests {
         let (_, _, rotated) = rotate_rgba(&src, 2, 2, 90.0);
         let right = &rotated[4..8];
         assert_eq!(right, &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn comic_panel_fingerprint_is_stable_and_changes_with_preview_and_vertices() {
+        let asset = AssetId::from_digest([7; 32]);
+        let poly = [(0.0_f32, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let a = comic_panel_fingerprint(
+            asset,
+            &poly,
+            4.0,
+            2.0,
+            8.0,
+            100.0,
+            80.0,
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            false,
+        );
+        let b = comic_panel_fingerprint(
+            asset,
+            &poly,
+            4.0,
+            2.0,
+            8.0,
+            100.0,
+            80.0,
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            false,
+        );
+        assert_eq!(a, b);
+        let preview = comic_panel_fingerprint(
+            asset,
+            &poly,
+            4.0,
+            2.0,
+            8.0,
+            100.0,
+            80.0,
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            true,
+        );
+        assert_ne!(a, preview);
+        let mut moved = poly;
+        moved[0].0 += 0.2;
+        let shifted = comic_panel_fingerprint(
+            asset,
+            &moved,
+            4.0,
+            2.0,
+            8.0,
+            100.0,
+            80.0,
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            false,
+        );
+        assert_ne!(a, shifted);
+    }
+
+    #[test]
+    fn upload_bgra_pads_small_images_and_reports_edge_pad() {
+        let bgra = vec![255u8; 70 * 68 * 4];
+        let uploaded = upload_bgra(70, 68, bgra).expect("upload 70x68");
+        assert_eq!(uploaded.size(0), gpui::size(gpui::DevicePixels(72), gpui::DevicePixels(70)));
+        assert_eq!(gpu_image_edge_pad(&uploaded), duckx_render::GPU_IMAGE_EDGE_PAD);
+
+        let raw_1x1 = upload_bgra_raw(1, 1, vec![0, 0, 0, 0]).expect("raw 1x1");
+        assert_eq!(gpu_image_edge_pad(&raw_1x1), 0);
     }
 }

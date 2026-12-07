@@ -18,13 +18,14 @@
 //! the baseline captured at gesture start; releasing `Ctrl` mid-drag restores
 //! baseline parameters cleanly. Rotate spins every selected object around its
 //! own center; Shift snaps that rotation to 45° the same way the legacy drag
-//! did (snap the delta, then snap the sum).
+//! did (snap the delta, then snap the sum). A selected group scales and rotates
+//! its members around the member bounds. The stored group frame follows that box.
 
 use std::collections::HashSet;
 
-use crate::ObjectId;
+use crate::{ConnectionId, ObjectId};
 use crate::context::{Context, Viewport};
-use crate::data::{Document, Line, Payload, ResizeMode};
+use crate::data::{Document, Line, Payload, ResizeMode, expand_group_members, is_group};
 use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OpReject, OpResult};
@@ -139,6 +140,10 @@ pub struct TranslateModal {
 }
 
 impl TranslateModal {
+    pub(crate) fn has_duplicates(&self) -> bool {
+        self.duplicated.is_some()
+    }
+
     fn step_delta(&mut self, viewport: Viewport, screen: Vec2, keys: HandleKeys) -> Vec2 {
         let current_world = viewport.screen_to_world(screen);
         let raw_step = Vec2::new(
@@ -274,6 +279,8 @@ pub struct ScaleModal {
     handle: ResizeHandle,
     target: ScaleTarget,
     baselines: Vec<ScaleBaseline>,
+    /// Invisible group frame rewritten to the gesture box after members scale.
+    fit_group: Option<ObjectId>,
 }
 
 impl ScaleModal {
@@ -313,17 +320,24 @@ impl ScaleModal {
                 - f32::from(sign_x) * axis_x.y * half_w
                 - f32::from(sign_y) * axis_y.y * half_h,
         );
-        let from_pin = Vec2::new(pointer.x - pin.x, pointer.y - pin.y);
+        let (from_anchor, extent_mul) = if keys.alt {
+            (
+                Vec2::new(pointer.x - center.x, pointer.y - center.y),
+                2.0_f32,
+            )
+        } else {
+            (Vec2::new(pointer.x - pin.x, pointer.y - pin.y), 1.0_f32)
+        };
         let mut new_scale = baseline.scale;
         let mut used_half_w = half_w;
         let mut used_half_h = half_h;
         if sign_x != 0 && size.x.abs() > 1e-4 {
-            let full = (f32::from(sign_x) * dot(from_pin, axis_x)).max(MIN_EXTENT);
+            let full = (extent_mul * f32::from(sign_x) * dot(from_anchor, axis_x)).max(MIN_EXTENT);
             new_scale.x = full / size.x;
             used_half_w = full * 0.5;
         }
         if sign_y != 0 && size.y.abs() > 1e-4 {
-            let full = (f32::from(sign_y) * dot(from_pin, axis_y)).max(MIN_EXTENT);
+            let full = (extent_mul * f32::from(sign_y) * dot(from_anchor, axis_y)).max(MIN_EXTENT);
             new_scale.y = full / size.y;
             used_half_h = full * 0.5;
         }
@@ -335,14 +349,18 @@ impl ScaleModal {
             used_half_w = size.x * new_scale.x.abs() * 0.5;
             used_half_h = size.y * new_scale.y.abs() * 0.5;
         }
-        let new_center = Vec2::new(
-            pin.x
-                + f32::from(sign_x) * axis_x.x * used_half_w
-                + f32::from(sign_y) * axis_y.x * used_half_h,
-            pin.y
-                + f32::from(sign_x) * axis_x.y * used_half_w
-                + f32::from(sign_y) * axis_y.y * used_half_h,
-        );
+        let new_center = if keys.alt {
+            center
+        } else {
+            Vec2::new(
+                pin.x
+                    + f32::from(sign_x) * axis_x.x * used_half_w
+                    + f32::from(sign_y) * axis_y.x * used_half_h,
+                pin.y
+                    + f32::from(sign_x) * axis_x.y * used_half_w
+                    + f32::from(sign_y) * axis_y.y * used_half_h,
+            )
+        };
         let ratio_x = ratio(new_scale.x, baseline.scale.x);
         let ratio_y = ratio(new_scale.y, baseline.scale.y);
         let style_scale = style_scale_factor(ratio_x, ratio_y);
@@ -392,14 +410,18 @@ impl ScaleModal {
                     target_payload.set_frame_size(target_w, target_h);
                     let actual = target_payload.size();
                     let actual_center = if entry.id == reference {
-                        Vec2::new(
-                            pin.x
-                                + f32::from(sign_x) * axis_x.x * (actual.x * 0.5)
-                                + f32::from(sign_y) * axis_y.x * (actual.y * 0.5),
-                            pin.y
-                                + f32::from(sign_x) * axis_x.y * (actual.x * 0.5)
-                                + f32::from(sign_y) * axis_y.y * (actual.y * 0.5),
-                        )
+                        if keys.alt {
+                            center
+                        } else {
+                            Vec2::new(
+                                pin.x
+                                    + f32::from(sign_x) * axis_x.x * (actual.x * 0.5)
+                                    + f32::from(sign_y) * axis_y.x * (actual.y * 0.5),
+                                pin.y
+                                    + f32::from(sign_x) * axis_x.y * (actual.x * 0.5)
+                                    + f32::from(sign_y) * axis_y.y * (actual.y * 0.5),
+                            )
+                        }
                     } else {
                         target_center
                     };
@@ -441,14 +463,21 @@ impl ScaleModal {
                 - f32::from(sign_x) * axis_x.y * half_w
                 - f32::from(sign_y) * axis_y.y * half_h,
         );
-        let from_pin = Vec2::new(pointer.x - pin.x, pointer.y - pin.y);
+        let (from_anchor, extent_mul) = if keys.alt {
+            (
+                Vec2::new(pointer.x - frame.center.x, pointer.y - frame.center.y),
+                2.0_f32,
+            )
+        } else {
+            (Vec2::new(pointer.x - pin.x, pointer.y - pin.y), 1.0_f32)
+        };
         let mut next_w = if sign_x != 0 {
-            (f32::from(sign_x) * dot(from_pin, axis_x)).max(MIN_EXTENT)
+            (extent_mul * f32::from(sign_x) * dot(from_anchor, axis_x)).max(MIN_EXTENT)
         } else {
             frame.size.x
         };
         let mut next_h = if sign_y != 0 {
-            (f32::from(sign_y) * dot(from_pin, axis_y)).max(MIN_EXTENT)
+            (extent_mul * f32::from(sign_y) * dot(from_anchor, axis_y)).max(MIN_EXTENT)
         } else {
             frame.size.y
         };
@@ -461,16 +490,20 @@ impl ScaleModal {
             next_w = (frame.size.x * factor).max(MIN_EXTENT);
             next_h = (frame.size.y * factor).max(MIN_EXTENT);
         }
-        let used_half_w = next_w * 0.5;
-        let used_half_h = next_h * 0.5;
-        let new_center = Vec2::new(
-            pin.x
-                + f32::from(sign_x) * axis_x.x * used_half_w
-                + f32::from(sign_y) * axis_y.x * used_half_h,
-            pin.y
-                + f32::from(sign_x) * axis_x.y * used_half_w
-                + f32::from(sign_y) * axis_y.y * used_half_h,
-        );
+        let new_center = if keys.alt {
+            frame.center
+        } else {
+            let used_half_w = next_w * 0.5;
+            let used_half_h = next_h * 0.5;
+            Vec2::new(
+                pin.x
+                    + f32::from(sign_x) * axis_x.x * used_half_w
+                    + f32::from(sign_y) * axis_y.x * used_half_h,
+                pin.y
+                    + f32::from(sign_x) * axis_x.y * used_half_w
+                    + f32::from(sign_y) * axis_y.y * used_half_h,
+            )
+        };
         let ratio_x = ratio(next_w, frame.size.x);
         let ratio_y = ratio(next_h, frame.size.y);
         let style_scale = style_scale_factor(ratio_x, ratio_y);
@@ -481,6 +514,9 @@ impl ScaleModal {
         };
 
         for entry in &self.baselines {
+            if self.fit_group == Some(entry.id) {
+                continue;
+            }
             if let Payload::Line(baseline_line) = &entry.payload {
                 let (w_from, w_to) = baseline_line.world_endpoints(entry.transform);
                 let mut next_line = baseline_line.clone();
@@ -605,6 +641,35 @@ impl ScaleModal {
                 }
             }
         }
+        self.write_fit_group(
+            document,
+            new_center,
+            Vec2::new(next_w, next_h),
+            frame.rotation,
+        );
+    }
+
+    fn write_fit_group(&self, document: &mut Document, center: Vec2, size: Vec2, rotation: f32) {
+        let Some(group_id) = self.fit_group else {
+            return;
+        };
+        let Some(entry) = self.baselines.iter().find(|entry| entry.id == group_id) else {
+            return;
+        };
+        let Payload::Group(mut group) = entry.payload.clone() else {
+            return;
+        };
+        group.set_frame_size(size.x, size.y);
+        let next = Transform2D {
+            translation: Vec2::new(center.x - size.x * 0.5, center.y - size.y * 0.5),
+            rotation,
+            scale: Vec2::new(1.0, 1.0),
+        };
+        let payload = Payload::Group(group);
+        if document.object_payload(group_id).as_ref() != Some(&payload) {
+            document.replace_payload(group_id, payload);
+        }
+        document.set_transform(group_id, next);
     }
 
     fn restore(&self, session: &mut Session) {
@@ -634,6 +699,8 @@ pub struct RotateModal {
     orbit_around_pivot: bool,
     initial_group_rotation: f32,
     baselines: Vec<RotateBaseline>,
+    /// Group frame kept on the member box: id, oriented size, and the payload to restore.
+    fit_group: Option<(ObjectId, Vec2, Payload)>,
 }
 
 impl RotateModal {
@@ -649,6 +716,13 @@ impl RotateModal {
                 raw
             };
             for entry in &self.baselines {
+                if self
+                    .fit_group
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == entry.id)
+                {
+                    continue;
+                }
                 let mut next = entry.transform;
                 let c0 = center_of(entry.transform, entry.size);
                 let rel =
@@ -663,6 +737,7 @@ impl RotateModal {
                 }
                 document.set_transform(entry.id, next);
             }
+            self.write_fit_group(document, delta);
             return;
         }
         for entry in &self.baselines {
@@ -676,9 +751,39 @@ impl RotateModal {
         }
     }
 
+    fn write_fit_group(&self, document: &mut Document, delta: f32) {
+        let Some((group_id, size, baseline)) = &self.fit_group else {
+            return;
+        };
+        let Payload::Group(mut group) = baseline.clone() else {
+            return;
+        };
+        group.set_frame_size(size.x, size.y);
+        let next = Transform2D {
+            translation: Vec2::new(
+                self.pivot_world.x - size.x * 0.5,
+                self.pivot_world.y - size.y * 0.5,
+            ),
+            rotation: self.initial_group_rotation + delta,
+            scale: Vec2::new(1.0, 1.0),
+        };
+        let payload = Payload::Group(group);
+        if document.object_payload(*group_id).as_ref() != Some(&payload) {
+            document.replace_payload(*group_id, payload);
+        }
+        document.set_transform(*group_id, next);
+    }
+
     fn restore(&self, session: &mut Session) {
         for entry in &self.baselines {
             session.document.set_transform(entry.id, entry.transform);
+        }
+        if let Some((group_id, _, baseline)) = &self.fit_group
+            && session.document.object_payload(*group_id).as_ref() != Some(baseline)
+        {
+            session
+                .document
+                .replace_payload(*group_id, baseline.clone());
         }
     }
 }
@@ -788,11 +893,16 @@ fn selection_group_frame(
     document: &Document,
     selection: &crate::context::Selection,
 ) -> Option<SelectionGroupFrame> {
-    let entries: Vec<(Transform2D, Payload)> = selection
+    let ids: Vec<ObjectId> = selection.iter().collect();
+    frame_of_objects(document, &ids)
+}
+
+fn frame_of_objects(document: &Document, ids: &[ObjectId]) -> Option<SelectionGroupFrame> {
+    let entries: Vec<(Transform2D, Payload)> = ids
         .iter()
         .filter_map(|id| {
-            let transform = document.object(id)?.transform();
-            let payload = document.object_payload(id)?;
+            let transform = document.object(*id)?.transform();
+            let payload = document.object_payload(*id)?;
             Some((transform, payload))
         })
         .collect();
@@ -877,6 +987,107 @@ fn selected_scales(session: &Session) -> Vec<ScaleBaseline> {
         .collect()
 }
 
+fn expand_selected_group_scales(
+    document: &Document,
+    mut baselines: Vec<ScaleBaseline>,
+) -> Vec<ScaleBaseline> {
+    let ids: Vec<ObjectId> = baselines.iter().map(|entry| entry.id).collect();
+    for id in expand_group_members(document, &ids) {
+        if baselines.iter().any(|entry| entry.id == id) {
+            continue;
+        }
+        let Some(transform) = document.object(id).map(|object| object.transform()) else {
+            continue;
+        };
+        let Some(payload) = document.object_payload(id) else {
+            continue;
+        };
+        let size = payload.size();
+        baselines.push(ScaleBaseline {
+            id,
+            transform,
+            size,
+            payload,
+        });
+    }
+    baselines
+}
+
+/// Scales a group's members around their own bounds. Returns `None` when
+/// `reference` is not a group or it has no members.
+fn group_unit_scale(
+    document: &Document,
+    handle: ResizeHandle,
+    reference: ObjectId,
+    mut baselines: Vec<ScaleBaseline>,
+) -> Option<ScaleModal> {
+    if !is_group(document, reference) {
+        return None;
+    }
+    let member_ids: Vec<ObjectId> = expand_group_members(document, &[reference])
+        .into_iter()
+        .filter(|id| *id != reference)
+        .collect();
+    if member_ids.is_empty() {
+        return None;
+    }
+    let frame = frame_of_objects(document, &member_ids)?;
+    for id in member_ids {
+        if baselines.iter().any(|entry| entry.id == id) {
+            continue;
+        }
+        let transform = document.object(id)?.transform();
+        let payload = document.object_payload(id)?;
+        let size = payload.size();
+        baselines.push(ScaleBaseline {
+            id,
+            transform,
+            size,
+            payload,
+        });
+    }
+    Some(ScaleModal {
+        handle,
+        target: ScaleTarget::Group(frame),
+        baselines,
+        fit_group: Some(reference),
+    })
+}
+
+/// Orbits a group's members around the member-bounds center.
+fn group_unit_rotate(
+    document: &Document,
+    origin_screen: Vec2,
+    reference: ObjectId,
+) -> Option<RotateModal> {
+    let ids = expand_group_members(document, &[reference]);
+    let member_ids: Vec<ObjectId> = ids.iter().copied().filter(|id| *id != reference).collect();
+    let frame = frame_of_objects(document, &member_ids)?;
+    if !frame.rotatable {
+        return None;
+    }
+    let group_payload = document.object_payload(reference)?;
+    let mut baselines = Vec::new();
+    for id in ids {
+        let payload = document.object_payload(id)?;
+        let transform = document.object(id)?.transform();
+        baselines.push(RotateBaseline {
+            id,
+            transform,
+            size: payload.size(),
+            rotatable: id == reference || payload.supports_rotation(),
+        });
+    }
+    Some(RotateModal {
+        origin_screen,
+        pivot_world: frame.center,
+        orbit_around_pivot: true,
+        initial_group_rotation: frame.rotation,
+        baselines,
+        fit_group: Some((reference, frame.size, group_payload)),
+    })
+}
+
 fn push_transform_delta(
     document: &Document,
     id: ObjectId,
@@ -900,7 +1111,7 @@ impl Session {
             return OpResult::Rejected(OpReject::ModalBusy);
         }
         let selected: Vec<ObjectId> = self.selection().iter().collect();
-        let expanded = crate::data::expand_frame_members(&self.document, &selected);
+        let expanded = crate::data::selection_move_ids(&self.document, &selected);
         let baselines: Vec<(ObjectId, Transform2D)> = expanded
             .iter()
             .filter_map(|id| {
@@ -928,7 +1139,26 @@ impl Session {
         selection_group_frame(&self.document, self.selection())
     }
 
+    /// Oriented bounds of a group's members. `None` when `group_id` is not a group
+    /// or the group has no members.
+    pub fn group_selection_frame(&self, group_id: ObjectId) -> Option<SelectionGroupFrame> {
+        if !is_group(&self.document, group_id) {
+            return None;
+        }
+        let member_ids: Vec<ObjectId> = expand_group_members(&self.document, &[group_id])
+            .into_iter()
+            .filter(|id| *id != group_id)
+            .collect();
+        if member_ids.is_empty() {
+            return None;
+        }
+        frame_of_objects(&self.document, &member_ids)
+    }
+
     /// Starts a scale gesture. `reference` is the object whose handle was grabbed.
+    ///
+    /// A group scales its members around the member bounds and refits its frame
+    /// to that box. The stored group rectangle is not the gesture frame.
     pub fn invoke_scale(&mut self, handle: ResizeHandle, reference: ObjectId) -> OpResult<()> {
         if self.modal.is_some() {
             return OpResult::Rejected(OpReject::ModalBusy);
@@ -940,10 +1170,18 @@ impl Session {
         if !ref_entry.payload.supports_resize() {
             return OpResult::Rejected(OpReject::PollFailed);
         }
+        if is_group(&self.document, reference)
+            && let Some(modal) =
+                group_unit_scale(&self.document, handle, reference, baselines.clone())
+        {
+            self.modal = Some(ActiveModalOp::Scale(modal));
+            return OpResult::Done(());
+        }
         self.modal = Some(ActiveModalOp::Scale(ScaleModal {
             handle,
             target: ScaleTarget::Reference(reference),
             baselines,
+            fit_group: None,
         }));
         OpResult::Done(())
     }
@@ -961,26 +1199,49 @@ impl Session {
         {
             return OpResult::Rejected(OpReject::PollFailed);
         }
-        let target = if baselines.len() == 1 {
-            ScaleTarget::Reference(baselines[0].id)
-        } else {
-            let Some(frame) = self.selection_group_frame() else {
-                return OpResult::Rejected(OpReject::PollFailed);
-            };
-            ScaleTarget::Group(frame)
+        if baselines.len() == 1 {
+            let id = baselines[0].id;
+            if is_group(&self.document, id)
+                && let Some(modal) = group_unit_scale(&self.document, handle, id, baselines.clone())
+            {
+                self.modal = Some(ActiveModalOp::Scale(modal));
+                return OpResult::Done(());
+            }
+            self.modal = Some(ActiveModalOp::Scale(ScaleModal {
+                handle,
+                target: ScaleTarget::Reference(id),
+                baselines,
+                fit_group: None,
+            }));
+            return OpResult::Done(());
+        }
+        let baselines = expand_selected_group_scales(&self.document, baselines);
+        let Some(frame) = self.selection_group_frame() else {
+            return OpResult::Rejected(OpReject::PollFailed);
         };
         self.modal = Some(ActiveModalOp::Scale(ScaleModal {
             handle,
-            target,
+            target: ScaleTarget::Group(frame),
             baselines,
+            fit_group: None,
         }));
         OpResult::Done(())
     }
 
     /// Starts a rotate gesture around `reference`'s center.
+    ///
+    /// A group orbits its members around the member-bounds center, including
+    /// when the group payload itself does not rotate.
     pub fn invoke_rotate(&mut self, origin_screen: Vec2, reference: ObjectId) -> OpResult<()> {
         if self.modal.is_some() {
             return OpResult::Rejected(OpReject::ModalBusy);
+        }
+        if is_group(&self.document, reference) {
+            let Some(modal) = group_unit_rotate(&self.document, origin_screen, reference) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            self.modal = Some(ActiveModalOp::Rotate(modal));
+            return OpResult::Done(());
         }
         let Some(ref_payload) = self.document.object_payload(reference) else {
             return OpResult::Rejected(OpReject::PollFailed);
@@ -1016,6 +1277,7 @@ impl Session {
             orbit_around_pivot: false,
             initial_group_rotation: 0.0,
             baselines,
+            fit_group: None,
         }));
         OpResult::Done(())
     }
@@ -1031,7 +1293,7 @@ impl Session {
         if !frame.rotatable {
             return OpResult::Rejected(OpReject::PollFailed);
         }
-        let baselines: Vec<RotateBaseline> = self
+        let mut baselines: Vec<RotateBaseline> = self
             .selection()
             .iter()
             .filter_map(|id| {
@@ -1048,12 +1310,31 @@ impl Session {
         if baselines.is_empty() {
             return OpResult::Rejected(OpReject::PollFailed);
         }
+        let selected_ids: Vec<ObjectId> = baselines.iter().map(|entry| entry.id).collect();
+        for id in expand_group_members(&self.document, &selected_ids) {
+            if baselines.iter().any(|entry| entry.id == id) {
+                continue;
+            }
+            let Some(payload) = self.document.object_payload(id) else {
+                continue;
+            };
+            let Some(transform) = self.document.object(id).map(|object| object.transform()) else {
+                continue;
+            };
+            baselines.push(RotateBaseline {
+                id,
+                transform,
+                size: payload.size(),
+                rotatable: payload.supports_rotation(),
+            });
+        }
         self.modal = Some(ActiveModalOp::Rotate(RotateModal {
             origin_screen,
             pivot_world: frame.center,
             orbit_around_pivot: baselines.len() > 1,
             initial_group_rotation: frame.rotation,
             baselines,
+            fit_group: None,
         }));
         OpResult::Done(())
     }
@@ -1144,6 +1425,9 @@ impl Session {
         let Some(ActiveModalOp::Translate(modal)) = modal else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
+        if modal.snap_offset == offset {
+            return OpResult::Done(());
+        }
         modal.snap_offset = offset;
         let delta = Vec2::new(
             modal.placed.x + modal.snap_offset.x,
@@ -1191,8 +1475,31 @@ impl Session {
         OpResult::Done(())
     }
 
+    /// True while a translate modal is active and at least one object has moved or duplicated.
+    pub fn modal_translate_moved(&self) -> bool {
+        let Some(ActiveModalOp::Translate(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        modal.duplicated.is_some()
+            || modal.baselines.iter().any(|(id, before)| {
+                self.document
+                    .object(*id)
+                    .is_some_and(|obj| obj.transform() != *before)
+            })
+    }
+
     /// Keeps the live transforms (and Ctrl-scaled parameters) and records one history entry when they changed.
     pub fn modal_confirm(&mut self) -> OpResult<()> {
+        self.modal_confirm_inner(None)
+    }
+
+    /// Keeps live transforms and, when confirming a moved/duplicated single node, splices it
+    /// onto `connection` in the same undo step using the shared wire-splice helper.
+    pub fn modal_confirm_on_wire(&mut self, connection: ConnectionId) -> OpResult<()> {
+        self.modal_confirm_inner(Some(connection))
+    }
+
+    fn modal_confirm_inner(&mut self, splice_wire: Option<ConnectionId>) -> OpResult<()> {
         let Some(modal) = self.modal.take() else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
@@ -1220,7 +1527,12 @@ impl Session {
         let mut deltas = Vec::new();
         let kind = match modal {
             ActiveModalOp::Translate(modal) => {
-                if let Some(dup) = modal.duplicated {
+                let single_moved_id = if let Some(dup) = &modal.duplicated {
+                    (dup.clones.len() == 1).then(|| dup.clones[0])
+                } else {
+                    (modal.baselines.len() == 1).then(|| modal.baselines[0].0)
+                };
+                let kind = if let Some(dup) = modal.duplicated {
                     for id in dup.clones {
                         if let Some(state) = self.document.snapshot(id) {
                             deltas.push(ObjectDelta::Add { id, state });
@@ -1232,7 +1544,23 @@ impl Session {
                         push_transform_delta(&self.document, id, before, &mut deltas);
                     }
                     CommittedEdit::TransformTranslate
+                };
+                if !deltas.is_empty()
+                    && let (Some(node_id), Some(cid)) = (single_moved_id, splice_wire)
+                    && let Some(conn) = self.document.connection(cid)
+                {
+                    let splice = self.document.wire_splice_for_node(node_id, conn);
+                    if splice.connects() {
+                        crate::ops::connect::splice_node_into_wire(
+                            &mut self.document,
+                            node_id,
+                            cid,
+                            splice,
+                            &mut deltas,
+                        );
+                    }
                 }
+                kind
             }
             ActiveModalOp::Scale(modal) => {
                 for entry in modal.baselines {
@@ -1250,6 +1578,16 @@ impl Session {
                 CommittedEdit::TransformScale
             }
             ActiveModalOp::Rotate(modal) => {
+                if let Some((group_id, _, baseline)) = modal.fit_group.clone()
+                    && let Some(after) = self.document.object_payload(group_id)
+                    && after != baseline
+                {
+                    deltas.push(ObjectDelta::Payload {
+                        id: group_id,
+                        before: baseline,
+                        after,
+                    });
+                }
                 for entry in modal.baselines {
                     push_transform_delta(&self.document, entry.id, entry.transform, &mut deltas);
                 }
@@ -3543,5 +3881,458 @@ mod tests {
         );
         let rect_obj = session.document().object(rect_id).unwrap();
         assert!((rect_obj.transform().scale.x - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scaling_a_clip_group_scales_mask_and_content_from_member_bounds() {
+        use crate::ops::MakeClippingMask;
+
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(mask) = session.exec(AddObject {
+            name: "mask".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(photo) = session.exec(AddObject {
+            name: "photo".into(),
+            object: NewObject::Image {
+                width: 80.0,
+                height: 40.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add photo");
+        };
+        let OpResult::Done(group) = session.exec(MakeClippingMask {
+            ids: vec![mask, photo],
+        }) else {
+            panic!("make clip");
+        };
+        assert_eq!(session.selection().iter().collect::<Vec<_>>(), vec![group]);
+
+        let Payload::Group(mut drifted) = session.document().object_payload(group).unwrap() else {
+            panic!("group");
+        };
+        drifted.width = 10.0;
+        drifted.height = 10.0;
+        assert!(
+            session
+                .document_mut()
+                .replace_payload(group, Payload::Group(drifted))
+        );
+        assert!(session.document_mut().set_transform(
+            group,
+            Transform2D {
+                translation: Vec2::new(200.0, 200.0),
+                ..Transform2D::IDENTITY
+            },
+        ));
+        let frame = session.group_selection_frame(group).unwrap();
+        assert!((frame.size.x - 80.0).abs() < 1e-3);
+        assert!((frame.size.y - 40.0).abs() < 1e-3);
+        assert!((frame.center.x - 40.0).abs() < 1e-3);
+        assert!((frame.center.y - 20.0).abs() < 1e-3);
+
+        assert!(session.invoke_scale(ResizeHandle::East, group).is_done());
+        let target = session
+            .context()
+            .viewport()
+            .world_to_screen(Vec2::new(160.0, 20.0));
+        assert!(session.modal_update(target).is_done());
+
+        let photo_t = session.document().object(photo).unwrap().transform();
+        assert!((photo_t.scale.x - 2.0).abs() < 1e-3);
+        assert!((photo_t.scale.y - 1.0).abs() < 1e-3);
+        assert!((photo_t.translation.x - 40.0).abs() < 1e-2);
+        let mask_t = session.document().object(mask).unwrap().transform();
+        assert!((mask_t.scale.x - 2.0).abs() < 1e-3);
+        assert!((mask_t.scale.y - 1.0).abs() < 1e-3);
+        let Payload::Group(fitted) = session.document().object_payload(group).unwrap() else {
+            panic!("group");
+        };
+        assert!((fitted.width - 160.0).abs() < 1e-2);
+        assert!((fitted.height - 40.0).abs() < 1e-2);
+        assert!(fitted.clip);
+        let group_t = session.document().object(group).unwrap().transform();
+        assert!((group_t.translation.x - 0.0).abs() < 1e-2);
+        assert!((group_t.translation.y - 0.0).abs() < 1e-2);
+
+        assert!(session.modal_confirm().is_done());
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::TransformScale)
+        );
+        assert!(session.undo());
+        let photo_back = session.document().object(photo).unwrap().transform();
+        assert!((photo_back.scale.x - 1.0).abs() < 1e-3);
+        let Payload::Group(restored) = session.document().object_payload(group).unwrap() else {
+            panic!("group");
+        };
+        assert!((restored.width - 10.0).abs() < 1e-3);
+        assert!(
+            (session
+                .document()
+                .object(group)
+                .unwrap()
+                .transform()
+                .translation
+                .x
+                - 200.0)
+                .abs()
+                < 1e-3
+        );
+
+        let viewport = session.context().viewport();
+        let pivot = viewport.world_to_screen(Vec2::new(40.0, 20.0));
+        let start = Vec2::new(pivot.x + 30.0, pivot.y);
+        assert!(session.invoke_rotate(start, group).is_done());
+        assert!(
+            session
+                .modal_update(Vec2::new(pivot.x, pivot.y + 30.0))
+                .is_done()
+        );
+        let quarter = std::f32::consts::FRAC_PI_2;
+        assert!(
+            (session
+                .document()
+                .object(photo)
+                .unwrap()
+                .transform()
+                .rotation
+                - quarter)
+                .abs()
+                < 1e-3
+        );
+        assert!(
+            (session
+                .document()
+                .object(mask)
+                .unwrap()
+                .transform()
+                .rotation
+                - quarter)
+                .abs()
+                < 1e-3
+        );
+        let mask_center = {
+            let t = session.document().object(mask).unwrap().transform();
+            Vec2::new(t.translation.x + 20.0, t.translation.y + 20.0)
+        };
+        assert!((mask_center.x - 40.0).abs() < 1e-2);
+        assert!((mask_center.y - 0.0).abs() < 1e-2);
+        assert!(session.modal_cancel().is_done());
+        assert!(
+            (session
+                .document()
+                .object(photo)
+                .unwrap()
+                .transform()
+                .rotation)
+                .abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn alt_scale_resizes_single_object_around_center_and_combines_with_shift_and_ctrl() {
+        let mut session = Session::new(Vec2::new(200.0, 200.0));
+        let mut rect = VectorPath::rectangle(10.0, 10.0, 4.0);
+        rect.stroke_width = 2.0;
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "box".into(),
+            object: NewObject::Path(rect),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add box failed");
+        };
+        let vp = session.context().viewport();
+
+        // Alt + East edge drag expands symmetrically around center (5, 5).
+        assert!(session.invoke_scale(ResizeHandle::East, id).is_done());
+        let east_2x = vp.world_to_screen(Vec2::new(15.0, 5.0));
+        let alt_only = HandleKeys {
+            shift: false,
+            control: false,
+            alt: true,
+        };
+        assert!(session.modal_update_keys(east_2x, alt_only).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - 2.0).abs() < 1e-3);
+        assert!((t.scale.y - 1.0).abs() < 1e-3);
+        assert!((t.translation.x - 0.0).abs() < 1e-3);
+        assert!((t.translation.y - 0.0).abs() < 1e-3);
+
+        // Releasing Alt mid-drag switches back to opposite-edge (west) pinning.
+        let plain = HandleKeys::default();
+        assert!(session.modal_update_keys(east_2x, plain).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - 1.5).abs() < 1e-3);
+        assert!((t.translation.x - 2.5).abs() < 1e-3);
+
+        // Dragging past center with Alt clamps to MIN_EXTENT while keeping center fixed.
+        let past_center = vp.world_to_screen(Vec2::new(2.0, 5.0));
+        assert!(session.modal_update_keys(past_center, alt_only).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - MIN_EXTENT / 10.0).abs() < 1e-3);
+        assert!((t.translation.x - 0.0).abs() < 1e-3);
+        assert!(session.modal_cancel().is_done());
+
+        // Corner drag with Alt keeps aspect unless Shift is held, and Ctrl scales parameters.
+        assert!(session.invoke_scale(ResizeHandle::SouthEast, id).is_done());
+        let corner_pt = vp.world_to_screen(Vec2::new(15.0, 11.0));
+        assert!(session.modal_update_keys(corner_pt, alt_only).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - 2.0).abs() < 1e-3);
+        assert!((t.scale.y - 2.0).abs() < 1e-3);
+        assert!((t.translation.x - 0.0).abs() < 1e-3);
+        assert!((t.translation.y - 0.0).abs() < 1e-3);
+
+        let alt_shift = HandleKeys {
+            shift: true,
+            control: false,
+            alt: true,
+        };
+        assert!(session.modal_update_keys(corner_pt, alt_shift).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - 2.0).abs() < 1e-3);
+        assert!((t.scale.y - 1.2).abs() < 1e-3);
+        assert!((t.translation.x - 0.0).abs() < 1e-3);
+        assert!((t.translation.y - 0.0).abs() < 1e-3);
+
+        let alt_ctrl = HandleKeys {
+            shift: false,
+            control: true,
+            alt: true,
+        };
+        let history_before = session.history().len();
+        assert!(session.modal_update_keys(corner_pt, alt_ctrl).is_done());
+        let Payload::Path(p) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!((p.corner_radius - 8.0).abs() < 1e-3);
+        assert!((p.stroke_width - 4.0).abs() < 1e-3);
+        assert!(session.modal_confirm().is_done());
+        assert_eq!(session.history().len(), history_before + 1);
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::TransformScale)
+        );
+        assert!(session.undo());
+        let t_undo = session.document().object(id).unwrap().transform();
+        assert!((t_undo.scale.x - 1.0).abs() < 1e-3);
+        let Payload::Path(p_undo) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!((p_undo.corner_radius - 4.0).abs() < 1e-3);
+        assert!((p_undo.stroke_width - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn alt_scale_frame_bounds_rotated_and_min_clamped_keeps_center_fixed() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let mut text = crate::Text::new("rot");
+        text.width = 40.0;
+        text.height = 20.0;
+        let OpResult::Done(text_id) = session.exec(AddObject {
+            name: "rot".into(),
+            object: NewObject::Text(text),
+            transform: Transform2D {
+                translation: Vec2::ZERO,
+                rotation: std::f32::consts::FRAC_PI_2,
+                scale: Vec2::new(1.0, 1.0),
+            },
+            parent: None,
+        }) else {
+            panic!("add rotated text failed");
+        };
+
+        let vp = session.context().viewport();
+        let alt_only = HandleKeys {
+            shift: false,
+            control: false,
+            alt: true,
+        };
+        // At 90° rotation, local +X points +Y in world; center is (20, 10).
+        assert!(session.invoke_scale(ResizeHandle::East, text_id).is_done());
+        let target = vp.world_to_screen(Vec2::new(20.0, 50.0));
+        assert!(session.modal_update_keys(target, alt_only).is_done());
+        let Payload::Text(rot_text) = session.document().object_payload(text_id).unwrap() else {
+            panic!("expected text");
+        };
+        assert!((rot_text.width - 80.0).abs() < 1e-3);
+        assert!((rot_text.height - 20.0).abs() < 1e-3);
+        let t = session.document().object(text_id).unwrap().transform();
+        let world_center = center_of(t, Vec2::new(rot_text.width, rot_text.height));
+        assert!((world_center.x - 20.0).abs() < 1e-3);
+        assert!((world_center.y - 10.0).abs() < 1e-3);
+        assert!(session.modal_confirm().is_done());
+
+        // Min-clamped FrameBounds object (Node) keeps center fixed when Alt is held.
+        let OpResult::Done(node_id) = session.exec(AddObject {
+            name: "Invert".into(),
+            object: NewObject::Node(crate::NodePayload::new(crate::NodeKind::Invert)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add node failed");
+        };
+        let Payload::Node(start_node) = session.document().object_payload(node_id).unwrap() else {
+            panic!("expected node");
+        };
+        let min_w = start_node.kind().default_width();
+        let start_center = Vec2::new(start_node.width * 0.5, start_node.height * 0.5);
+        session.select_only(node_id);
+        assert!(session.invoke_scale(ResizeHandle::East, node_id).is_done());
+        let clamped_pt = vp.world_to_screen(Vec2::new(start_center.x + 10.0, start_center.y));
+        assert!(session.modal_update_keys(clamped_pt, alt_only).is_done());
+        let Payload::Node(clamped_node) = session.document().object_payload(node_id).unwrap() else {
+            panic!("expected node");
+        };
+        assert!((clamped_node.width - min_w).abs() < 1e-2);
+        let node_t = session.document().object(node_id).unwrap().transform();
+        let node_center = center_of(node_t, Vec2::new(clamped_node.width, clamped_node.height));
+        assert!((node_center.x - start_center.x).abs() < 1e-2);
+        assert!((node_center.y - start_center.y).abs() < 1e-2);
+        assert!(session.modal_cancel().is_done());
+    }
+
+    #[test]
+    fn alt_group_scale_and_fit_group_keep_frame_center_fixed() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(rect_id) = session.exec(AddObject {
+            name: "rect".into(),
+            object: NewObject::Path(VectorPath::rectangle(20.0, 20.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rect failed");
+        };
+        let mut text = crate::Text::new("b");
+        text.width = 20.0;
+        text.height = 20.0;
+        let OpResult::Done(text_id) = session.exec(AddObject {
+            name: "text".into(),
+            object: NewObject::Text(text),
+            transform: Transform2D {
+                translation: Vec2::new(40.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add text failed");
+        };
+
+        // Multi-selection frame is 60x20 centered at (30, 10).
+        session.select_set([rect_id, text_id]);
+        let vp = session.context().viewport();
+        let target = vp.world_to_screen(Vec2::new(90.0, 20.0));
+
+        assert!(session.invoke_group_scale(ResizeHandle::SouthEast).is_done());
+        let alt_shift = HandleKeys {
+            shift: true,
+            control: false,
+            alt: true,
+        };
+        assert!(session.modal_update_keys(target, alt_shift).is_done());
+        let r_t = session.document().object(rect_id).unwrap().transform();
+        let r_c = center_of(r_t, Vec2::new(20.0, 20.0));
+        assert!((r_t.scale.x - 2.0).abs() < 1e-3);
+        assert!((r_t.scale.y - 1.0).abs() < 1e-3);
+        assert!((r_c.x - (-10.0)).abs() < 1e-3);
+        assert!((r_c.y - 10.0).abs() < 1e-3);
+        let Payload::Text(tx) = session.document().object_payload(text_id).unwrap() else {
+            panic!("expected text");
+        };
+        assert!((tx.width - 40.0).abs() < 1e-3);
+        assert!((tx.height - 20.0).abs() < 1e-3);
+        let t_c = center_of(
+            session.document().object(text_id).unwrap().transform(),
+            Vec2::new(tx.width, tx.height),
+        );
+        assert!((t_c.x - 70.0).abs() < 1e-3);
+        assert!((t_c.y - 10.0).abs() < 1e-3);
+
+        // Without Shift, aspect stays locked (2x on both axes) around (30, 10).
+        let alt_only = HandleKeys {
+            shift: false,
+            control: false,
+            alt: true,
+        };
+        assert!(session.modal_update_keys(target, alt_only).is_done());
+        let r_t = session.document().object(rect_id).unwrap().transform();
+        assert!((r_t.scale.x - 2.0).abs() < 1e-3);
+        assert!((r_t.scale.y - 2.0).abs() < 1e-3);
+        let r_c = center_of(r_t, Vec2::new(20.0, 20.0));
+        assert!((r_c.x - (-10.0)).abs() < 1e-3);
+        assert!((r_c.y - 10.0).abs() < 1e-3);
+        assert!(session.modal_confirm().is_done());
+        assert!(session.undo());
+
+        // Explicit Group unit scale with Alt keeps member-bounds center (30, 10) fixed.
+        let OpResult::Done(group_id) = session.exec(crate::ops::GroupObjects {
+            ids: vec![rect_id, text_id],
+        }) else {
+            panic!("group objects failed");
+        };
+        session.select_only(group_id);
+        assert!(session.invoke_scale(ResizeHandle::East, group_id).is_done());
+        let east_2x = vp.world_to_screen(Vec2::new(90.0, 10.0));
+        assert!(session.modal_update_keys(east_2x, alt_only).is_done());
+        let Payload::Group(fitted) = session.document().object_payload(group_id).unwrap() else {
+            panic!("expected group");
+        };
+        assert!((fitted.width - 120.0).abs() < 1e-2);
+        assert!((fitted.height - 20.0).abs() < 1e-2);
+        let group_c = center_of(
+            session.document().object(group_id).unwrap().transform(),
+            Vec2::new(fitted.width, fitted.height),
+        );
+        assert!((group_c.x - 30.0).abs() < 1e-2);
+        assert!((group_c.y - 10.0).abs() < 1e-2);
+        assert!(session.modal_confirm().is_done());
+        assert!(session.undo());
+        let Payload::Group(undone_group) = session.document().object_payload(group_id).unwrap()
+        else {
+            panic!("expected group");
+        };
+        assert!((undone_group.width - 60.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn modal_set_snap_offset_zero_is_noop_when_already_zero() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(id) = session.exec(crate::ops::AddObject {
+            name: "box".into(),
+            object: crate::ops::NewObject::Path(VectorPath::rectangle(40.0, 20.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add box failed");
+        };
+        session.select_only(id);
+        assert!(session.invoke_translate(Vec2::new(0.0, 0.0)).is_done());
+        assert!(!session.modal_affects_structure_or_payload());
+        assert!(!session.modal_affects_geometry());
+        assert!(session.modal_update(Vec2::new(15.0, 25.0)).is_done());
+        let after_move = session.document().object(id).unwrap().transform();
+        assert!(session.modal_set_snap_offset(Vec2::ZERO).is_done());
+        assert_eq!(session.document().object(id).unwrap().transform(), after_move);
+        assert!(
+            session
+                .modal_set_snap_offset(Vec2::new(2.0, -3.0))
+                .is_done()
+        );
+        let after_snap = session.document().object(id).unwrap().transform();
+        assert_eq!(
+            after_snap.translation,
+            Vec2::new(after_move.translation.x + 2.0, after_move.translation.y - 3.0)
+        );
+        assert!(session.modal_confirm().is_done());
     }
 }

@@ -3,22 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gpui_duckx::AppConfig;
+use duckx_core::AppPaths;
 
-const RECENT_DOCS_FILE: &str = "recent_documents.json";
 pub const MAX_RECENT_DOCUMENTS: usize = 10;
 pub const TOPBAR_RECENT_FILE_COUNT: usize = gpui_duckx::chrome_layout::TOPBAR_RECENT_FILE_COUNT;
 
-fn config_dir() -> PathBuf {
-    AppConfig::default_path()
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 pub fn recent_documents_path() -> PathBuf {
-    config_dir().join(RECENT_DOCS_FILE)
+    AppPaths::resolve().recent_docs_path()
 }
 
 pub fn load_recent_documents() -> Vec<PathBuf> {
@@ -131,7 +122,7 @@ fn parse_recent_documents(raw: &str) -> Vec<PathBuf> {
             out
         }
         Err(err) => {
-            log::warn!("failed to parse {RECENT_DOCS_FILE}: {err:#}");
+            log::warn!("failed to parse recent_documents.json: {err:#}");
             Vec::new()
         }
     }

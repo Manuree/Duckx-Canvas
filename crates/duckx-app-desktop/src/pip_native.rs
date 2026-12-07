@@ -299,8 +299,7 @@ mod windows {
         };
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let clickthrough_bits =
-                (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
+            let clickthrough_bits = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
             if enabled {
                 if (ex_style & clickthrough_bits) != clickthrough_bits {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | clickthrough_bits);

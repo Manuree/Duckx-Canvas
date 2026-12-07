@@ -396,6 +396,7 @@ impl Button {
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(2.0),
+            inset: false,
         }
     }
 
@@ -660,6 +661,7 @@ impl Button {
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(6.0),
                 spread_radius: px(0.0),
+                inset: false,
             }])
         }
     }

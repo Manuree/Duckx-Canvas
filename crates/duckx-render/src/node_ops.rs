@@ -17,7 +17,7 @@ use duckx_core::{
     resolved_custom_channel_name,
 };
 use image::imageops::FilterType;
-use image::{GrayImage, RgbaImage, imageops};
+use image::{GrayImage, imageops};
 
 use crate::decode::{DecodedImage, ExtraChannel};
 
@@ -164,6 +164,41 @@ pub(crate) fn apply(
             let src = require(req, SocketKey::IMAGE)?;
             Ok(apply_threshold(src, *threshold, req.cancel)
                 .map(|img| vec![(SocketKey::IMAGE, img)]))
+        }
+        NodeParams::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        } => {
+            let src = require(req, SocketKey::IMAGE)?;
+            let scale_px = if req.pixel_scale.is_finite() && req.pixel_scale > 0.0 {
+                req.pixel_scale
+            } else {
+                1.0
+            };
+            Ok(apply_chroma_key(
+                src,
+                ChromaKeyArgs {
+                    key_rgb: [*key_r, *key_g, *key_b],
+                    similarity: *similarity,
+                    smoothness: *smoothness,
+                    spill: *spill,
+                    clip_black: *clip_black,
+                    clip_white: *clip_white,
+                    choke_px: *choke * scale_px,
+                    feather_px: *feather * scale_px,
+                    invert_matte: *invert_matte,
+                },
+                req.cancel,
+            ))
         }
         NodeParams::Filters { filter, radius } => {
             let src = require(req, SocketKey::IMAGE)?;
@@ -566,6 +601,335 @@ fn apply_threshold(
     })
 }
 
+struct ChromaKeyArgs {
+    key_rgb: [f32; 3],
+    similarity: f32,
+    smoothness: f32,
+    spill: f32,
+    clip_black: f32,
+    clip_white: f32,
+    choke_px: f32,
+    feather_px: f32,
+    invert_matte: bool,
+}
+
+#[inline]
+fn rgb_to_ycbcr_bt709(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let cb = -0.114_572_11 * r - 0.385_427_9 * g + 0.5 * b;
+    let cr = 0.5 * r - 0.454_152_9 * g - 0.045_847_09 * b;
+    (y, cb, cr)
+}
+
+#[inline]
+fn ycbcr_bt709_to_rgb(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
+    let r = (y + 1.5748 * cr).clamp(0.0, 1.0);
+    let g = (y - 0.18732427 * cb - 0.46812427 * cr).clamp(0.0, 1.0);
+    let b = (y + 1.8556 * cb).clamp(0.0, 1.0);
+    (r, g, b)
+}
+
+fn morph_matte_separable(
+    matte: &[f32],
+    w: usize,
+    h: usize,
+    radius: i32,
+    erode: bool,
+    cancel: &AtomicBool,
+) -> Option<Vec<f32>> {
+    if radius <= 0 || w == 0 || h == 0 {
+        return Some(matte.to_vec());
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        if y % STRIP_ROWS as usize == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let row = y * w;
+        for x in 0..w {
+            let x0 = (x as i32 - radius).max(0) as usize;
+            let x1 = (x as i32 + radius).min(w as i32 - 1) as usize;
+            let mut acc = matte[row + x0];
+            if erode {
+                for sx in (x0 + 1)..=x1 {
+                    acc = acc.min(matte[row + sx]);
+                }
+            } else {
+                for sx in (x0 + 1)..=x1 {
+                    acc = acc.max(matte[row + sx]);
+                }
+            }
+            tmp[row + x] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        if y % STRIP_ROWS as usize == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y0 = (y as i32 - radius).max(0) as usize;
+        let y1 = (y as i32 + radius).min(h as i32 - 1) as usize;
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = tmp[y0 * w + x];
+            if erode {
+                for sy in (y0 + 1)..=y1 {
+                    acc = acc.min(tmp[sy * w + x]);
+                }
+            } else {
+                for sy in (y0 + 1)..=y1 {
+                    acc = acc.max(tmp[sy * w + x]);
+                }
+            }
+            out[row + x] = acc;
+        }
+    }
+    Some(out)
+}
+
+fn blur_matte_gaussian(
+    matte: &[f32],
+    w: usize,
+    h: usize,
+    feather_px: f32,
+    cancel: &AtomicBool,
+) -> Option<Vec<f32>> {
+    let radius = feather_px.ceil().clamp(1.0, 32.0) as i32;
+    let sigma = (feather_px * 0.5).max(0.35);
+    let mut kernel = Vec::with_capacity((radius * 2 + 1) as usize);
+    let mut sum = 0.0f32;
+    for i in -radius..=radius {
+        let x = i as f32;
+        let weight = (-x * x / (2.0 * sigma * sigma)).exp();
+        kernel.push(weight);
+        sum += weight;
+    }
+    if sum > 0.0 {
+        for weight in &mut kernel {
+            *weight /= sum;
+        }
+    }
+
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        if y % STRIP_ROWS as usize == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, &weight) in kernel.iter().enumerate() {
+                let sx = (x as i32 + k as i32 - radius).clamp(0, w as i32 - 1) as usize;
+                acc += matte[row + sx] * weight;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        if y % STRIP_ROWS as usize == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, &weight) in kernel.iter().enumerate() {
+                let sy = (y as i32 + k as i32 - radius).clamp(0, h as i32 - 1) as usize;
+                acc += tmp[sy * w + x] * weight;
+            }
+            out[row + x] = acc.clamp(0.0, 1.0);
+        }
+    }
+    Some(out)
+}
+
+fn apply_chroma_key(
+    src: &DecodedImage,
+    args: ChromaKeyArgs,
+    cancel: &AtomicBool,
+) -> Option<Vec<(SocketKey, DecodedImage)>> {
+    let w = src.width.max(1);
+    let h = src.height.max(1);
+    let wu = w as usize;
+    let hu = h as usize;
+    let pixels = wu * hu;
+    if src.rgba.len() < pixels * 4 {
+        return None;
+    }
+
+    let (key_y, key_cb, key_cr) = rgb_to_ycbcr_bt709(
+        (args.key_rgb[0] / 255.0).clamp(0.0, 1.0),
+        (args.key_rgb[1] / 255.0).clamp(0.0, 1.0),
+        (args.key_rgb[2] / 255.0).clamp(0.0, 1.0),
+    );
+    let key_chroma = key_cb.hypot(key_cr);
+    // Achromatic keys (black/gray/white) lack chroma separation, so smoothly blend in luma distance.
+    let luma_weight = (1.0 - key_chroma / 0.05).clamp(0.0, 1.0);
+    let sim = (args.similarity / 100.0).clamp(0.0, 1.0) * 0.6;
+    let smo = (args.smoothness / 100.0).clamp(0.0, 1.0) * 0.5;
+    let cb_lo = (args.clip_black / 100.0).clamp(0.0, 1.0);
+    let cw_hi = (args.clip_white / 100.0).clamp(0.0, 1.0);
+    let apply_clip = cb_lo > 0.0 || cw_hi < 1.0;
+
+    let mut matte = vec![0.0f32; pixels];
+    let mut y = 0u32;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y_end = (y + STRIP_ROWS).min(h);
+        for row in y..y_end {
+            let row_px = row as usize * wu;
+            for x in 0..wu {
+                let idx = row_px + x;
+                let o = idx * 4;
+                let r = src.rgba[o] as f32 / 255.0;
+                let g = src.rgba[o + 1] as f32 / 255.0;
+                let b = src.rgba[o + 2] as f32 / 255.0;
+                let (py, cb, cr) = rgb_to_ycbcr_bt709(r, g, b);
+                let dist_cbcr = (cb - key_cb).hypot(cr - key_cr);
+                let dist = if luma_weight > 0.0 {
+                    dist_cbcr.hypot((py - key_y) * luma_weight)
+                } else {
+                    dist_cbcr
+                };
+                let mut m = if smo <= 1e-5 {
+                    if dist <= sim { 0.0 } else { 1.0 }
+                } else {
+                    let t = ((dist - sim) / smo).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                if apply_clip {
+                    m = if cw_hi <= cb_lo + 1e-5 {
+                        if m >= cw_hi { 1.0 } else { 0.0 }
+                    } else {
+                        ((m - cb_lo) / (cw_hi - cb_lo)).clamp(0.0, 1.0)
+                    };
+                }
+                matte[idx] = m;
+            }
+        }
+        y = y_end;
+    }
+
+    let choke_px = args.choke_px.clamp(-16.0, 16.0);
+    if choke_px.abs() >= 0.25 {
+        let erode = choke_px > 0.0;
+        let abs_c = choke_px.abs();
+        let r_lo = abs_c.floor() as i32;
+        let r_hi = abs_c.ceil() as i32;
+        let frac = abs_c - r_lo as f32;
+        let hi_buf = morph_matte_separable(&matte, wu, hu, r_hi, erode, cancel)?;
+        if frac > 1e-4 && r_hi != r_lo {
+            let lo_buf = if r_lo > 0 {
+                morph_matte_separable(&matte, wu, hu, r_lo, erode, cancel)?
+            } else {
+                matte
+            };
+            matte = lo_buf
+                .into_iter()
+                .zip(hi_buf)
+                .map(|(lo, hi)| lo + (hi - lo) * frac)
+                .collect();
+        } else {
+            matte = hi_buf;
+        }
+    }
+
+    let feather_px = args.feather_px.clamp(0.0, 32.0);
+    if feather_px >= 0.25 {
+        matte = blur_matte_gaussian(&matte, wu, hu, feather_px, cancel)?;
+    }
+
+    let despill_amt = if args.invert_matte {
+        0.0
+    } else {
+        (args.spill / 100.0).clamp(0.0, 1.0)
+    };
+    let despill_dir = (despill_amt > 1e-4 && key_chroma > 0.04)
+        .then(|| (key_cb / key_chroma, key_cr / key_chroma));
+
+    let mut rgba_out = vec![0u8; pixels * 4];
+    let mut bw_out = vec![0u8; pixels * 4];
+    let mut y = 0u32;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y_end = (y + STRIP_ROWS).min(h);
+        for row in y..y_end {
+            let row_px = row as usize * wu;
+            for x in 0..wu {
+                let idx = row_px + x;
+                let o = idx * 4;
+                let m = if args.invert_matte {
+                    1.0 - matte[idx]
+                } else {
+                    matte[idx]
+                }
+                .clamp(0.0, 1.0);
+                let src_a = src.rgba[o + 3] as f32 / 255.0;
+                let out_a = ((src_a * m) * 255.0).round().clamp(0.0, 255.0) as u8;
+
+                let (out_r, out_g, out_b) = if let Some((ux, uy)) = despill_dir {
+                    let r = src.rgba[o] as f32 / 255.0;
+                    let g = src.rgba[o + 1] as f32 / 255.0;
+                    let b = src.rgba[o + 2] as f32 / 255.0;
+                    let (py, cb, cr) = rgb_to_ycbcr_bt709(r, g, b);
+                    let proj = cb * ux + cr * uy;
+                    if proj > 0.0 {
+                        let new_cb = cb - proj * despill_amt * ux;
+                        let new_cr = cr - proj * despill_amt * uy;
+                        let (nr, ng, nb) = ycbcr_bt709_to_rgb(py, new_cb, new_cr);
+                        (
+                            (nr * 255.0).round().clamp(0.0, 255.0) as u8,
+                            (ng * 255.0).round().clamp(0.0, 255.0) as u8,
+                            (nb * 255.0).round().clamp(0.0, 255.0) as u8,
+                        )
+                    } else {
+                        (src.rgba[o], src.rgba[o + 1], src.rgba[o + 2])
+                    }
+                } else {
+                    (src.rgba[o], src.rgba[o + 1], src.rgba[o + 2])
+                };
+
+                rgba_out[o] = out_r;
+                rgba_out[o + 1] = out_g;
+                rgba_out[o + 2] = out_b;
+                rgba_out[o + 3] = out_a;
+
+                bw_out[o] = out_a;
+                bw_out[o + 1] = out_a;
+                bw_out[o + 2] = out_a;
+                bw_out[o + 3] = 255;
+            }
+        }
+        y = y_end;
+    }
+
+    Some(vec![
+        (
+            SocketKey::IMAGE,
+            DecodedImage {
+                width: w,
+                height: h,
+                rgba: std::sync::Arc::<[u8]>::from(rgba_out),
+                extra_channels: src.extra_channels.clone(),
+            },
+        ),
+        (
+            SocketKey::BW,
+            DecodedImage {
+                width: w,
+                height: h,
+                rgba: std::sync::Arc::<[u8]>::from(bw_out),
+                extra_channels: Vec::new(),
+            },
+        ),
+    ])
+}
+
 fn apply_filter(
     src: &DecodedImage,
     filter: FilterMode,
@@ -643,7 +1007,7 @@ fn convolve_separable(
         return Some(clone_image(src));
     }
     let r = kernel.len() as i32 / 2;
-    let mut tmp = vec![0u8; src.rgba.len()];
+    let mut tmp = vec![[0.0f32; 4]; w * h];
     for y in 0..h {
         if y % STRIP_ROWS as usize == 0 && cancel.load(Ordering::Relaxed) {
             return None;
@@ -653,14 +1017,13 @@ fn convolve_separable(
             for (k, &weight) in kernel.iter().enumerate() {
                 let sx = (x as i32 + k as i32 - r).clamp(0, w as i32 - 1) as usize;
                 let i = (y * w + sx) * 4;
-                for (c, slot) in acc.iter_mut().enumerate() {
-                    *slot += src.rgba[i + c] as f32 * weight;
-                }
+                let a = src.rgba[i + 3] as f32 / 255.0;
+                acc[0] += src.rgba[i] as f32 * a * weight;
+                acc[1] += src.rgba[i + 1] as f32 * a * weight;
+                acc[2] += src.rgba[i + 2] as f32 * a * weight;
+                acc[3] += a * weight;
             }
-            let o = (y * w + x) * 4;
-            for (c, &val) in acc.iter().enumerate() {
-                tmp[o + c] = val.round().clamp(0.0, 255.0) as u8;
-            }
+            tmp[y * w + x] = acc;
         }
     }
     let mut dst = vec![0u8; src.rgba.len()];
@@ -672,14 +1035,20 @@ fn convolve_separable(
             let mut acc = [0.0f32; 4];
             for (k, &weight) in kernel.iter().enumerate() {
                 let sy = (y as i32 + k as i32 - r).clamp(0, h as i32 - 1) as usize;
-                let i = (sy * w + x) * 4;
-                for (c, slot) in acc.iter_mut().enumerate() {
-                    *slot += tmp[i + c] as f32 * weight;
+                let px = tmp[sy * w + x];
+                for c in 0..4 {
+                    acc[c] += px[c] * weight;
                 }
             }
             let o = (y * w + x) * 4;
-            for (c, &val) in acc.iter().enumerate() {
-                dst[o + c] = val.round().clamp(0.0, 255.0) as u8;
+            if acc[3] <= 1.0 / 512.0 {
+                dst[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let inv_a = 1.0 / acc[3];
+                dst[o] = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
+                dst[o + 1] = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
+                dst[o + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
+                dst[o + 3] = (acc[3] * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -713,11 +1082,15 @@ fn unsharp(
             .enumerate()
         {
             let o = start + idx * 4;
-            for c in 0..3 {
-                let v = s[c] as f32 + (s[c] as f32 - b[c] as f32);
-                dst[o + c] = v.round().clamp(0.0, 255.0) as u8;
+            if s[3] == 0 {
+                dst[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                for c in 0..3 {
+                    let v = s[c] as f32 + (s[c] as f32 - b[c] as f32);
+                    dst[o + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                dst[o + 3] = s[3];
             }
-            dst[o + 3] = s[3];
         }
         y = y_end;
     }
@@ -845,11 +1218,17 @@ fn resize_image(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let Some(buf) = RgbaImage::from_raw(src.width, src.height, src.rgba.to_vec()) else {
+    let ft = filter_type(filter);
+    let Some(out) = crate::alpha::resize_rgba_premultiplied(
+        &src.rgba,
+        src.width,
+        src.height,
+        w,
+        h,
+        ft,
+    ) else {
         return Some(clone_image(src));
     };
-    let ft = filter_type(filter);
-    let out = imageops::resize(&buf, w, h, ft);
     let mut extra_channels = Vec::with_capacity(src.extra_channels.len());
     for ch in &src.extra_channels {
         if cancel.load(Ordering::Relaxed) {
@@ -872,7 +1251,7 @@ fn resize_image(
     Some(DecodedImage {
         width: w,
         height: h,
-        rgba: std::sync::Arc::<[u8]>::from(out.into_raw()),
+        rgba: std::sync::Arc::<[u8]>::from(out),
         extra_channels,
     })
 }
@@ -1179,7 +1558,8 @@ fn blend_pixel(mode: BlendMode, base_px: [u8; 4], top_px: [u8; 4], t_opacity: f3
         let cb = base_px[c] as f32 / 255.0;
         let cs = top_px[c] as f32 / 255.0;
         let blended = blend_channel(mode, cb, cs);
-        let co = (blended * ta + cb * ba * (1.0 - ta)) / out_a;
+        let src_term = (1.0 - ba) * cs + ba * blended;
+        let co = (src_term * ta + cb * ba * (1.0 - ta)) / out_a;
         out[c] = (co * 255.0).round().clamp(0.0, 255.0) as u8;
     }
     out[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -1640,7 +2020,7 @@ fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use duckx_core::NodeParams;
+    use duckx_core::{NodeKind, NodeParams};
 
     fn solid_img(w: u32, h: u32, px: [u8; 4]) -> ArcImage {
         let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
@@ -2095,5 +2475,305 @@ mod tests {
             (resampled.width as usize) * (resampled.height as usize)
         );
         assert!(resampled.extra_channels[0].data.iter().any(|&v| v == 99));
+    }
+
+    fn run_all(
+        params: NodeParams,
+        images: HashMap<SocketKey, ArcImage>,
+    ) -> HashMap<SocketKey, DecodedImage> {
+        let cancel = AtomicBool::new(false);
+        let req = PixelRequest {
+            images: &images,
+            params: &params,
+            resize_to: None,
+            rgb_size: (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
+            blank_size: (1, 1),
+            pixel_scale: 1.0,
+            cancel: &cancel,
+        };
+        apply(&req).unwrap().unwrap().into_iter().collect()
+    }
+
+    #[test]
+    fn chroma_key_keys_green_preserves_straight_alpha_and_outputs_bw() {
+        let mut rgba = Vec::new();
+        // (0,0): chroma green -> keyed out
+        rgba.extend_from_slice(&[0, 177, 64, 255]);
+        // (1,0): semi-transparent pure red foreground -> straight RGB preserved, alpha stays 128
+        rgba.extend_from_slice(&[220, 20, 30, 128]);
+        let src = std::sync::Arc::new(DecodedImage::new_rgba(2, 1, std::sync::Arc::from(rgba)));
+        let mut images = HashMap::new();
+        images.insert(SocketKey::IMAGE, src);
+
+        let outs = run_all(NodeParams::default_for(NodeKind::ChromaKey), images);
+        let out_rgba = &outs[&SocketKey::IMAGE];
+        let out_bw = &outs[&SocketKey::BW];
+
+        assert_eq!(pixel(out_rgba, 0, 0)[3], 0);
+        // Straight alpha: RGB must remain ~[220, 20, 30], NOT premultiplied [110, 10, 15].
+        let fg = pixel(out_rgba, 1, 0);
+        assert_eq!(fg[3], 128);
+        assert!(fg[0] >= 215, "expected straight red >= 215, got {:?}", fg);
+
+        assert_eq!(pixel(out_bw, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel(out_bw, 1, 0), [128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn chroma_key_generalized_despill_handles_green_and_blue_screens() {
+        // Green screen spill on a gray subject: green dominates, opposite skin/red tone stays intact.
+        let mut g_rgba = Vec::new();
+        g_rgba.extend_from_slice(&[95, 160, 100, 255]); // greenish spill on gray
+        g_rgba.extend_from_slice(&[210, 130, 110, 255]); // warm skin tone (opposite green)
+        let mut g_in = HashMap::new();
+        g_in.insert(
+            SocketKey::IMAGE,
+            std::sync::Arc::new(DecodedImage::new_rgba(2, 1, std::sync::Arc::from(g_rgba))),
+        );
+        let g_out = &run_all(
+            NodeParams::ChromaKey {
+                key_r: 0.0,
+                key_g: 255.0,
+                key_b: 0.0,
+                similarity: 10.0,
+                smoothness: 5.0,
+                spill: 100.0,
+                clip_black: 0.0,
+                clip_white: 100.0,
+                choke: 0.0,
+                feather: 0.0,
+                invert_matte: false,
+            },
+            g_in,
+        )[&SocketKey::IMAGE];
+        let despilled_green = pixel(g_out, 0, 0);
+        assert!(
+            despilled_green[1] < 150 && despilled_green[1] <= despilled_green[0].max(despilled_green[2]) + 15,
+            "expected green spill reduced, got {:?}",
+            despilled_green
+        );
+        // Warm skin tone has negative projection onto green key direction -> untouched.
+        assert_eq!(pixel(g_out, 1, 0), [210, 130, 110, 255]);
+
+        // Blue screen spill on a gray subject: blue reduced toward neutral while keeping luminance.
+        let mut b_in = HashMap::new();
+        b_in.insert(SocketKey::IMAGE, solid_img(1, 1, [90, 95, 175, 255]));
+        let b_out = &run_all(
+            NodeParams::ChromaKey {
+                key_r: 0.0,
+                key_g: 0.0,
+                key_b: 255.0,
+                similarity: 10.0,
+                smoothness: 5.0,
+                spill: 100.0,
+                clip_black: 0.0,
+                clip_white: 100.0,
+                choke: 0.0,
+                feather: 0.0,
+                invert_matte: false,
+            },
+            b_in,
+        )[&SocketKey::IMAGE];
+        let despilled_blue = pixel(b_out, 0, 0);
+        assert!(
+            despilled_blue[2] < 130,
+            "expected blue spill reduced, got {:?}",
+            despilled_blue
+        );
+    }
+
+    #[test]
+    fn chroma_key_clip_choke_feather_and_invert() {
+        // 5x1 strip: [green, green, green, red, red]
+        let mut raw = Vec::new();
+        for _ in 0..3 {
+            raw.extend_from_slice(&[0, 177, 64, 255]);
+        }
+        for _ in 0..2 {
+            raw.extend_from_slice(&[220, 40, 40, 255]);
+        }
+        let mut images = HashMap::new();
+        images.insert(
+            SocketKey::IMAGE,
+            std::sync::Arc::new(DecodedImage::new_rgba(5, 1, std::sync::Arc::from(raw))),
+        );
+
+        // Positive choke (shrink foreground) erodes pixel (3,0) adjacent to green.
+        let choked = &run_all(
+            NodeParams::ChromaKey {
+                key_r: 0.0,
+                key_g: 177.0,
+                key_b: 64.0,
+                similarity: 25.0,
+                smoothness: 10.0,
+                spill: 0.0,
+                clip_black: 0.0,
+                clip_white: 100.0,
+                choke: 1.0,
+                feather: 0.0,
+                invert_matte: false,
+            },
+            images.clone(),
+        )[&SocketKey::BW];
+        assert_eq!(pixel(choked, 3, 0)[0], 0);
+        assert_eq!(pixel(choked, 4, 0)[0], 255);
+
+        // Negative choke (expand foreground) expands into pixel (2,0).
+        let expanded = &run_all(
+            NodeParams::ChromaKey {
+                key_r: 0.0,
+                key_g: 177.0,
+                key_b: 64.0,
+                similarity: 25.0,
+                smoothness: 10.0,
+                spill: 0.0,
+                clip_black: 0.0,
+                clip_white: 100.0,
+                choke: -1.0,
+                feather: 0.0,
+                invert_matte: false,
+            },
+            images.clone(),
+        )[&SocketKey::BW];
+        assert_eq!(pixel(expanded, 2, 0)[0], 255);
+        assert_eq!(pixel(expanded, 1, 0)[0], 0);
+
+        // Feather softens edge at (2,0) and (3,0) to intermediate values.
+        let feathered = &run_all(
+            NodeParams::ChromaKey {
+                key_r: 0.0,
+                key_g: 177.0,
+                key_b: 64.0,
+                similarity: 25.0,
+                smoothness: 10.0,
+                spill: 0.0,
+                clip_black: 0.0,
+                clip_white: 100.0,
+                choke: 0.0,
+                feather: 2.0,
+                invert_matte: false,
+            },
+            images.clone(),
+        )[&SocketKey::BW];
+        let edge_bg = pixel(feathered, 2, 0)[0];
+        let edge_fg = pixel(feathered, 3, 0)[0];
+        assert!(edge_bg > 0 && edge_bg < edge_fg && edge_fg < 255);
+
+        // Invert matte flips foreground/background.
+        let inverted = &run_all(
+            NodeParams::ChromaKey {
+                key_r: 0.0,
+                key_g: 177.0,
+                key_b: 64.0,
+                similarity: 25.0,
+                smoothness: 10.0,
+                spill: 0.0,
+                clip_black: 20.0,
+                clip_white: 80.0,
+                choke: 0.0,
+                feather: 0.0,
+                invert_matte: true,
+            },
+            images,
+        )[&SocketKey::BW];
+        assert_eq!(pixel(inverted, 0, 0)[0], 255);
+        assert_eq!(pixel(inverted, 4, 0)[0], 0);
+    }
+
+    #[test]
+    fn blur_and_resize_and_multiply_preserve_clean_alpha_edges() {
+        // 1. GaussianBlur on a yellow block surrounded by transparent black keeps yellow RGB.
+        let mut src = vec![0u8; 5 * 5 * 4];
+        for y in 1..4 {
+            for x in 1..4 {
+                let o = (y * 5 + x) * 4;
+                src[o..o + 4].copy_from_slice(&[255, 220, 0, 255]);
+            }
+        }
+        let mut blur_in = HashMap::new();
+        blur_in.insert(
+            SocketKey::IMAGE,
+            std::sync::Arc::new(DecodedImage::new_rgba(
+                5,
+                5,
+                std::sync::Arc::<[u8]>::from(src),
+            )),
+        );
+        let blurred = run(
+            NodeParams::Filters {
+                filter: FilterMode::GaussianBlur,
+                radius: 1.5,
+            },
+            blur_in,
+        );
+        let edge = pixel(&blurred, 0, 2);
+        assert!(edge[3] > 0 && edge[3] < 255);
+        assert!(
+            edge[0] >= 250 && edge[1] >= 215 && edge[2] <= 5,
+            "blur darkened transparent edge: {edge:?}"
+        );
+
+        // 2. ResizeImage (Triangle) on yellow + transparent black keeps yellow RGB on fringe.
+        let mut resize_in = HashMap::new();
+        resize_in.insert(
+            SocketKey::IMAGE,
+            stripe(&[
+                [255, 220, 0, 255],
+                [255, 220, 0, 255],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ]),
+        );
+        let cancel = AtomicBool::new(false);
+        let resize_params = NodeParams::ResizeImage {
+            filter: ResizeFilter::Triangle,
+            fit: duckx_core::ResizeFit::Pixels,
+            width: 3,
+            height: 1,
+            scale: 100.0,
+            long_edge: 1920,
+            lock_ratio: false,
+        };
+        let resize_req = PixelRequest {
+            images: &resize_in,
+            params: &resize_params,
+            resize_to: Some((3, 1)),
+            rgb_size: (3, 1),
+            blank_size: (1, 1),
+            pixel_scale: 1.0,
+            cancel: &cancel,
+        };
+        let resized = apply(&resize_req).unwrap().unwrap().pop().unwrap().1;
+        let mid = pixel(&resized, 1, 0);
+        assert!(mid[3] > 0 && mid[3] < 255);
+        assert!(
+            mid[0] >= 250 && mid[1] >= 215 && mid[2] <= 5,
+            "resize darkened transparent edge: {mid:?}"
+        );
+
+        // 3. BlendingEffect::Multiply over transparent and semi-transparent base does not turn black.
+        let mut blend_over_transparent = HashMap::new();
+        blend_over_transparent.insert(SocketKey::IMAGE_A, solid_img(1, 1, [0, 0, 0, 0]));
+        blend_over_transparent.insert(SocketKey::IMAGE_B, solid_img(1, 1, [255, 220, 0, 255]));
+        let out_t = run(
+            NodeParams::BlendingEffect {
+                mode: BlendMode::Multiply,
+                opacity: 100.0,
+            },
+            blend_over_transparent,
+        );
+        assert_eq!(pixel(&out_t, 0, 0), [255, 220, 0, 255]);
+
+        let mut blend_over_semi = HashMap::new();
+        blend_over_semi.insert(SocketKey::IMAGE_A, solid_img(1, 1, [255, 255, 255, 128]));
+        blend_over_semi.insert(SocketKey::IMAGE_B, solid_img(1, 1, [255, 220, 0, 255]));
+        let out_s = run(
+            NodeParams::BlendingEffect {
+                mode: BlendMode::Multiply,
+                opacity: 100.0,
+            },
+            blend_over_semi,
+        );
+        assert_eq!(pixel(&out_s, 0, 0), [255, 220, 0, 255]);
     }
 }

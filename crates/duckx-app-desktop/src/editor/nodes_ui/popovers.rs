@@ -137,6 +137,8 @@ impl Editor {
 
         // 1. Committed Bezier wires (painted behind cards; red on hover or slash intersection).
         let moving_wire = self.wire_move_band();
+        let drag_insert_wire = self.drag_splice_wire();
+        let mut insert_marker: Option<(Point<Pixels>, Point<Pixels>)> = None;
         for (cid, conn) in doc.iter_connections() {
             if moving_wire
                 .as_ref()
@@ -156,9 +158,11 @@ impl Editor {
                 .wire_cut
                 .as_ref()
                 .is_some_and(|cut| cut.hits_wire(from_pt, to_pt));
+            let is_drag_insert = drag_insert_wire == Some(cid);
             let is_hover_hit =
                 self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire == Some(cid);
-            let insert_hit = is_hover_hit && self.place_wire_would_connect(cid);
+            let insert_hit =
+                is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
             layer = layer.child(
                 WirePreview::new(from_pt, to_pt)
                     .dashed(false)
@@ -171,7 +175,7 @@ impl Editor {
                     .density(density),
             );
             if insert_hit {
-                layer = layer.child(wire_insert_marker(from_pt, to_pt, theme, density));
+                insert_marker = Some((from_pt, to_pt));
             }
         }
         if let Some(band) = moving_wire {
@@ -295,13 +299,13 @@ impl Editor {
                         }
                         if this.nodes.flow.is_carrying() {
                             if dir == SocketDirectionUi::Output
-                                && let Some(sk) = SocketKey::parse(key.as_ref())
+                                && let Some(sk) = SocketKey::intern(key.as_ref())
                             {
                                 this.start_carrying_wire(obj_id, sk, p, cx);
                             }
                             return;
                         }
-                        let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                        let Some(sk) = SocketKey::intern(key.as_ref()) else {
                             return;
                         };
                         let socket_dir = match dir {
@@ -326,7 +330,7 @@ impl Editor {
                 let view = view.clone();
                 move |dir, key, _, cx| {
                     if dir == SocketDirectionUi::Input
-                        && let Some(sk) = SocketKey::parse(key.as_ref())
+                        && let Some(sk) = SocketKey::intern(key.as_ref())
                     {
                         view.update(cx, |this, cx| {
                             if this.nodes.flow.is_carrying() {
@@ -344,13 +348,14 @@ impl Editor {
                             cx.notify();
                             return;
                         }
-                        if let Some(sk) = SocketKey::parse(key.as_ref()) {
-                            let d = match dir {
-                                SocketDirectionUi::Input => SocketDir::In,
-                                SocketDirectionUi::Output => SocketDir::Out,
-                            };
-                            this.disconnect_socket_wires(obj_id, d, sk, cx);
-                        }
+                        let Some(sk) = SocketKey::intern(key.as_ref()) else {
+                            return;
+                        };
+                        let d = match dir {
+                            SocketDirectionUi::Input => SocketDir::In,
+                            SocketDirectionUi::Output => SocketDir::Out,
+                        };
+                        this.disconnect_socket_wires(obj_id, d, sk, cx);
                     });
                 }
             })
@@ -393,6 +398,10 @@ impl Editor {
                     .top(bounds.origin.y)
                     .child(card),
             );
+        }
+
+        if let Some((from_pt, to_pt)) = insert_marker {
+            layer = layer.child(wire_insert_marker(from_pt, to_pt, theme, density));
         }
 
         if let Some(hover) = self.socket_hover_element(theme) {
@@ -439,7 +448,7 @@ impl Editor {
                     .on_pick_down({
                         let view = view.clone();
                         move |key, pos, _, cx| {
-                            let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                            let Some(sk) = SocketKey::intern(key.as_ref()) else {
                                 return;
                             };
                             let p = to_stage_vec2(pos, &sb);
@@ -493,7 +502,7 @@ impl Editor {
                     .on_pick({
                         let view = view.clone();
                         move |key, _, cx| {
-                            let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                            let Some(sk) = SocketKey::intern(key.as_ref()) else {
                                 return;
                             };
                             view.update(cx, |this, cx| {
@@ -560,7 +569,7 @@ impl Editor {
                     .on_pick({
                         let view = view.clone();
                         move |key, _, cx| {
-                            let Some(sk) = SocketKey::parse(key.as_ref()) else {
+                            let Some(sk) = SocketKey::intern(key.as_ref()) else {
                                 return;
                             };
                             view.update(cx, |this, cx| {

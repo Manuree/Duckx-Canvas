@@ -6,13 +6,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use duckx_core::{AddObject, NewObject, ObjectId, Transform2D, Vec2};
+use duckx_core::{AddObject, NewObject, ObjectId, Payload, Transform2D, Vec2};
 use duckx_render::{DecodedImage, NodeJobLane};
-use gpui::{
-    AnyElement, Context, ImageSource, IntoElement, ParentElement, Styled, StyledImage, Window, div,
-    img,
-};
-use gpui_duckx::{SnackbarKind, Theme, to_hsla};
+use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
+use gpui_duckx::{ClampedImage, SnackbarKind, Theme, to_hsla};
 
 use super::helpers::{centered_placement_bounds, fit_edge};
 use super::nodes::{OutputImagePlace, PROCESS_PROMOTION_MS};
@@ -43,6 +40,24 @@ pub(super) fn output_place_origin(center: Vec2, width: f32, height: f32) -> Vec2
 }
 
 impl Editor {
+    fn output_place_preview_texture(&self, sink_id: ObjectId) -> Option<Arc<gpui::RenderImage>> {
+        let sink = self.nodes.sinks.get(&sink_id)?;
+        if let Some(preview) = sink.preview_image.clone() {
+            return Some(preview);
+        }
+        let doc = self.session.document();
+        for target_id in doc.connected_image_preview_targets(sink_id) {
+            if let Some(Payload::Image(img)) = doc.object_payload(target_id)
+                && let Some(uploaded) = self.images.uploaded(img.asset)
+            {
+                return Some(uploaded);
+            }
+        }
+        let (pw, ph) = sink.preview_dims?;
+        let rgba = sink.preview_rgba.as_ref()?;
+        crate::images::upload_rgba(pw, ph, rgba)
+    }
+
     pub(super) fn begin_output_image_place(
         &mut self,
         sink_id: ObjectId,
@@ -60,7 +75,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        let Some(sink) = self.nodes.sinks.get(&sink_id) else {
+        let Some(preview) = self.output_place_preview_texture(sink_id) else {
             self.show_toast(
                 SnackbarKind::Warning,
                 "Process the image before placing",
@@ -68,14 +83,7 @@ impl Editor {
             );
             return;
         };
-        let Some(preview) = sink.preview_image.clone() else {
-            self.show_toast(
-                SnackbarKind::Warning,
-                "Process the image before placing",
-                cx,
-            );
-            return;
-        };
+        let sink = self.nodes.sinks.get(&sink_id).expect("sink exists");
         let (pixel_w, pixel_h) = sink.preview_dims.unwrap_or((1, 1));
         let (full_w, full_h) = sink.full_dims.unwrap_or((pixel_w, pixel_h));
         let rgba = sink.preview_rgba.clone();
@@ -205,12 +213,13 @@ impl Editor {
                         .border_dashed()
                         .border_color(accent)
                         .overflow_hidden()
-                        .child(
-                            img(ImageSource::Render(image))
-                                .size_full()
+                        .child({
+                            let edge_pad = crate::images::gpu_image_edge_pad(&image);
+                            ClampedImage::new(image)
+                                .edge_pad(edge_pad)
                                 .object_fit(gpui::ObjectFit::Contain)
-                                .opacity(0.92),
-                        ),
+                                .opacity(0.92)
+                        }),
                 )
                 .into_any_element(),
         )
@@ -221,12 +230,7 @@ impl Editor {
             return;
         };
         let sink_id = place.sink_id;
-        let Some(preview) = self
-            .nodes
-            .sinks
-            .get(&sink_id)
-            .and_then(|sink| sink.preview_image.clone())
-        else {
+        let Some(preview) = self.output_place_preview_texture(sink_id) else {
             self.cancel_output_image_place();
             return;
         };

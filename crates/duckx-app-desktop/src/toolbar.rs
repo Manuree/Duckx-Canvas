@@ -4,16 +4,20 @@ use duckx_core::{
     ALL_BENTO_PATTERNS, ALL_COMIC_LAYOUT_PRESETS, AsciiArtboard, AsciiBoxStyle, Bookmark,
     CodeBlock, ComicGrid, DocumentTheme, Draw, EditorMode, Line, Markdown, MarkdownFormat,
     ObjectId, Payload, Rgba, StylePreset, StylePresetFamily, Text, TextAlign, ToolKind,
-    preset_swatch_look,
+    is_clip_group, preset_swatch_look,
 };
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Pixels, SharedString, Styled, div, prelude::*, px,
 };
+use std::sync::Arc;
+
+use duckx_render::{FontFamilyInfo, RasterTextFont};
 use gpui_duckx::{
-    Button, Color, Density, Divider, DropdownOption, Frame, FrameTier, Icon, MONO_FONT_FAMILY,
-    NumberInput, ObjectBar, ObjectBarColor, ObjectBarFollow, ObjectBarItem, ObjectBarPopover,
-    PopoverPlacement, Row, Text as UiText, TextSize, Theme, chrome_layout, to_hsla,
+    Button, Color, Column, Combobox, Density, Divider, Dropdown, DropdownItem, DropdownOption,
+    Frame, FrameTier, Icon, MONO_FONT_FAMILY, NumberInput, ObjectBar, ObjectBarColor,
+    ObjectBarFollow, ObjectBarItem, ObjectBarPopover, PopoverPlacement, Row, Text as UiText,
+    TextSize, Theme, UI_FONT_FAMILY, chrome_layout, to_hsla,
 };
 
 use crate::comic::ComicEditTool;
@@ -21,8 +25,81 @@ use crate::editor::{
     AsciiEditTool, COPY_IMAGE_ICON, DEFAULT_STROKE, DrawToolMode, Editor, PathEditTool,
     StrokeDashTarget, StylePresetContextMenu, TextChrome, core_rgba, reveal_stroke, ui_color,
 };
+use crate::font_store::{is_font_favorite, save_font_favorites, toggle_font_favorite};
 use crate::platform_host::GpuiTextMeasurer;
 use crate::project::{project_selection_bounds, project_visual_bounds};
+
+/// Transient UI state + persisted font catalog/favorites for the [`Editor::text_bar`] popover.
+#[derive(Default)]
+pub(crate) struct TextBarState {
+    pub(crate) popover_open: bool,
+    pub(crate) font_combobox_open: bool,
+    pub(crate) weight_dropdown_open: bool,
+    pub(crate) child_menu_closed_at: Option<std::time::Instant>,
+    pub(crate) font_favorites: Vec<String>,
+    pub(crate) font_catalog: Vec<FontFamilyInfo>,
+}
+
+impl TextBarState {
+    pub(crate) fn load() -> Self {
+        Self {
+            popover_open: false,
+            font_combobox_open: false,
+            weight_dropdown_open: false,
+            child_menu_closed_at: None,
+            font_favorites: crate::font_store::load_font_favorites(),
+            font_catalog: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ensure_catalog(&mut self, bundled_fonts: &[RasterTextFont]) {
+        if self.font_catalog.is_empty()
+            && let Ok(list) = duckx_render::list_font_families(bundled_fonts)
+        {
+            self.font_catalog = list;
+        }
+    }
+
+    pub(crate) fn close_popovers(&mut self) {
+        self.popover_open = false;
+        self.font_combobox_open = false;
+        self.weight_dropdown_open = false;
+        self.child_menu_closed_at = None;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.close_popovers();
+    }
+}
+
+fn weight_label(w: u16) -> String {
+    let name = match w {
+        100 => "Thin",
+        200 => "ExtraLight",
+        300 => "Light",
+        400 => "Regular",
+        500 => "Medium",
+        600 => "SemiBold",
+        700 => "Bold",
+        800 => "ExtraBold",
+        900 => "Black",
+        _ => "",
+    };
+    if name.is_empty() {
+        w.to_string()
+    } else {
+        format!("{w} {name}")
+    }
+}
+
+fn nearest_weight(weights: &[u16], target: f32) -> u16 {
+    let t = target.round() as i32;
+    weights
+        .iter()
+        .copied()
+        .min_by_key(|&w| (i32::from(w) - t).abs())
+        .unwrap_or(400)
+}
 
 const STYLE_PRESET_SWATCH_SIZE: f32 = 42.0;
 const STYLE_PRESET_SWATCH_HOVER_PADDING: f32 = 3.0;
@@ -167,6 +244,9 @@ impl Editor {
             Payload::Frame(frame) => self.frame_bar(id, &frame, theme, density, cx),
             Payload::AsciiArtboard(ascii) => self.ascii_bar(&ascii, theme, density, cx),
             Payload::ComicGrid(grid) => self.comic_grid_bar(&grid, theme, density, cx),
+            Payload::Group(_) if select_like && is_clip_group(self.session.document(), id) => {
+                self.clip_group_bar(theme, density, cx)
+            }
             _ => return None,
         };
         if bento_image_count >= 2
@@ -445,14 +525,49 @@ impl Editor {
             .density(density)
     }
 
+    fn clip_group_bar(&self, theme: &Theme, density: Density, cx: &mut Context<Self>) -> ObjectBar {
+        let view = cx.entity();
+        ObjectBar::empty()
+            .id("canvas-clip-group-bar")
+            .section([ObjectBarItem::icon_button("clip-edit-mask", "mask")
+                .tooltip("Edit clipping mask")
+                .tooltip_shortcut("Tab")
+                .on_click({
+                    let view = view;
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.toggle_path_edit(None);
+                            cx.notify();
+                        });
+                    }
+                })])
+            .theme(theme.clone())
+            .density(density)
+    }
+
     fn path_bar(&self, theme: &Theme, density: Density, cx: &mut Context<Self>) -> ObjectBar {
         let view = cx.entity();
         let editing = self.session.context().mode() == EditorMode::EditPath;
+        let editing_clip_mask = editing
+            && self.session.selection().active().is_some_and(|id| {
+                self.session
+                    .document()
+                    .object(id)
+                    .and_then(|o| o.parent())
+                    .is_some_and(|parent| is_clip_group(self.session.document(), parent))
+            });
 
         let mode_btn =
             ObjectBarItem::icon_button("path-mode", if editing { "vector-bezier" } else { "box" })
                 .selected(editing)
-                .tooltip(if editing { "Edit Mode" } else { "Object Mode" })
+                .tooltip(if editing_clip_mask {
+                    "Done editing mask"
+                } else if editing {
+                    "Edit Mode"
+                } else {
+                    "Object Mode"
+                })
+                .tooltip_shortcut("Tab")
                 .on_click({
                     let view = view.clone();
                     move |_, cx| {
@@ -749,12 +864,12 @@ impl Editor {
                     if this.stroke_dash_open != Some(dash_target)
                         || this.picker.is_some()
                         || this.styles.presets_open
-                        || this.text_paragraph_open
+                        || this.text_bar.popover_open
                     {
                         this.picker = None;
                         this.styles.presets_open = false;
                         this.styles.preset_context_menu = None;
-                        this.text_paragraph_open = false;
+                        this.text_bar.close_popovers();
                         this.stroke_dash_open = Some(dash_target);
                         cx.notify();
                     }
@@ -771,7 +886,7 @@ impl Editor {
                         this.picker = None;
                         this.styles.presets_open = false;
                         this.styles.preset_context_menu = None;
-                        this.text_paragraph_open = false;
+                        this.text_bar.close_popovers();
                     }
                     cx.notify();
                 });
@@ -954,7 +1069,7 @@ impl Editor {
                         this.path_edit.round_open = false;
                         this.path_edit.pathfinder_more_open = false;
                         this.stroke_dash_open = None;
-                        this.text_paragraph_open = false;
+                        this.text_bar.close_popovers();
                         this.picker = None;
                         this.styles.presets_open = false;
                         cx.notify();
@@ -983,35 +1098,37 @@ impl Editor {
             .content({
                 let view = view.clone();
                 move |theme, density| {
-                    let tool_btn =
-                        |id: &'static str, icon: &'static str, tip: &'static str, kind: PathEditTool| {
-                            let selected = tool == kind;
-                            let view = view.clone();
-                            Button::icon_square(icon)
-                                .id(id)
-                                .small()
-                                .selected(selected)
-                                .tooltip(tip)
-                                .on_click(move |_, cx| {
-                                    view.update(cx, |this, cx| {
-                                        let next = if this.path_edit.tool == kind {
-                                            PathEditTool::Select
-                                        } else {
-                                            kind
-                                        };
-                                        this.path_edit.tool = next;
-                                        this.path_edit.point_tools_open = false;
-                                        if next != PathEditTool::AddLine {
-                                            this.path_edit.pen = None;
-                                        }
-                                        this.path_edit.round = None;
-                                        this.path_edit.round_open = false;
-                                        cx.notify();
-                                    });
-                                })
-                                .theme(theme.clone())
-                                .density(density)
-                        };
+                    let tool_btn = |id: &'static str,
+                                    icon: &'static str,
+                                    tip: &'static str,
+                                    kind: PathEditTool| {
+                        let selected = tool == kind;
+                        let view = view.clone();
+                        Button::icon_square(icon)
+                            .id(id)
+                            .small()
+                            .selected(selected)
+                            .tooltip(tip)
+                            .on_click(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    let next = if this.path_edit.tool == kind {
+                                        PathEditTool::Select
+                                    } else {
+                                        kind
+                                    };
+                                    this.path_edit.tool = next;
+                                    this.path_edit.point_tools_open = false;
+                                    if next != PathEditTool::AddLine {
+                                        this.path_edit.pen = None;
+                                    }
+                                    this.path_edit.round = None;
+                                    this.path_edit.round_open = false;
+                                    cx.notify();
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density)
+                    };
                     Row::new()
                         .gap_small()
                         .align_center(true)
@@ -1070,7 +1187,7 @@ impl Editor {
                         this.path_edit.point_tools_open = false;
                         this.path_edit.pathfinder_more_open = false;
                         this.stroke_dash_open = None;
-                        this.text_paragraph_open = false;
+                        this.text_bar.close_popovers();
                         this.picker = None;
                         this.styles.presets_open = false;
                         cx.notify();
@@ -1200,7 +1317,8 @@ impl Editor {
                                                 let view = view.clone();
                                                 move |value, _, cx| {
                                                     view.update(cx, |this, cx| {
-                                                        this.path_edit.round_radius = value.max(0.0);
+                                                        this.path_edit.round_radius =
+                                                            value.max(0.0);
                                                         if let Some(base) =
                                                             this.path_edit.round.clone()
                                                         {
@@ -1318,7 +1436,7 @@ impl Editor {
                             }
                         }),
                 )
-                .item(self.text_paragraph_item(text.align, text.line_height, cx))
+                .item(self.text_character_paragraph_item(text, cx))
             })
             .section([
                 ObjectBarItem::number("text-size", text.font_size, 6.0..=512.0)
@@ -1380,64 +1498,94 @@ impl Editor {
             ])
             .section([self.text_create_outline_item(cx)])
             .section_with(|g| {
-                g.item(self.text_translate_item(active_id, cx)).when(
-                    self.session.selection().len() == 1,
-                    |g| g.item(self.embed_link_item(active_id, cx)),
-                )
+                g.item(self.text_translate_item(active_id, cx))
+                    .when(self.session.selection().len() == 1, |g| {
+                        g.item(self.embed_link_item(active_id, cx))
+                    })
             })
             .theme(theme.clone())
             .density(density)
     }
 
-    /// Paragraph tool: GPUI currently supports align (L/C/R) and line height.
-    /// Letter spacing is not available on the pinned GPUI yet.
-    fn text_paragraph_item(
+    /// Character & Paragraph popover: font family combobox with favorites, weight,
+    /// alignment (L/C/R), and line height.
+    fn text_character_paragraph_item(
         &self,
-        align: TextAlign,
-        line_height: f32,
+        text: &Text,
         cx: &mut Context<Self>,
     ) -> ObjectBarPopover {
         let view = cx.entity();
-        let open = self.text_paragraph_open;
+        let open = self.text_bar.popover_open;
+        let align = text.align;
+        let line_height = text.line_height;
+        let active_weight = text.weight;
+        let active_family: String = text
+            .font_family
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(UI_FONT_FAMILY)
+            .to_string();
 
-        let mut trigger = ObjectBarItem::icon_button("text-paragraph-btn", "pilcrow")
+        let (catalog, favorites) = if open {
+            (
+                self.text_bar.font_catalog.clone(),
+                self.text_bar.font_favorites.clone(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let mut trigger = ObjectBarItem::icon_button("text-paragraph-btn", "typography")
             .selected(open)
             .on_click({
                 let view = view.clone();
                 move |_, cx| {
                     view.update(cx, |this, cx| {
-                        let opening = !this.text_paragraph_open;
-                        this.text_paragraph_open = opening;
+                        let opening = !this.text_bar.popover_open;
+                        this.text_bar.popover_open = opening;
                         if opening {
                             this.picker = None;
                             this.stroke_dash_open = None;
                             this.styles.presets_open = false;
                             this.styles.preset_context_menu = None;
+                        } else {
+                            this.text_bar.close_popovers();
                         }
                         cx.notify();
                     });
                 }
             });
         if !open {
+            let align_label = match align {
+                TextAlign::Left => "Align left",
+                TextAlign::Center => "Align center",
+                TextAlign::Right => "Align right",
+                TextAlign::Justify => "Justify",
+            };
             trigger = trigger
-                .tooltip("Paragraph")
-                .tooltip_description(match align {
-                    TextAlign::Left => "Align left",
-                    TextAlign::Center => "Align center",
-                    TextAlign::Right => "Align right",
-                });
+                .tooltip("Character & Paragraph")
+                .tooltip_description(format!("{active_family} · {align_label}"));
         }
 
         ObjectBarItem::popover_for("text-paragraph", trigger)
             .open(open)
             .placement(PopoverPlacement::BottomLeft)
-            .frame(Frame::medium().row().align_center())
+            .frame(Frame::medium().col())
             .on_close({
                 let view = view.clone();
                 move |_, cx| {
                     view.update(cx, |this, cx| {
-                        if this.text_paragraph_open {
-                            this.text_paragraph_open = false;
+                        if this.text_bar.font_combobox_open
+                            || this.text_bar.weight_dropdown_open
+                            || this
+                                .text_bar
+                                .child_menu_closed_at
+                                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(80))
+                        {
+                            return;
+                        }
+                        if this.text_bar.popover_open {
+                            this.text_bar.close_popovers();
                             cx.notify();
                         }
                     });
@@ -1446,82 +1594,270 @@ impl Editor {
             .content({
                 let view = view.clone();
                 move |theme, density| {
-                    let align_btn =
-                        |id: &'static str, icon: &'static str, tip: &'static str, next: TextAlign| {
-                            let selected = align == next;
-                            let view = view.clone();
-                            Button::icon_square(icon)
-                                .id(id)
-                                .small()
-                                .selected(selected)
-                                .tooltip(tip)
-                                .on_click(move |_, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.edit_active_text(cx, |text| {
-                                            text.align = next;
-                                        });
-                                        this.text_paragraph_open = false;
-                                        cx.notify();
+                    let mut items: Vec<DropdownItem> = Vec::new();
+                    let fav_entries: Vec<&FontFamilyInfo> = catalog
+                        .iter()
+                        .filter(|f| is_font_favorite(&favorites, &f.name))
+                        .collect();
+                    if !fav_entries.is_empty() {
+                        items.push(DropdownItem::Group("Favorites".into()));
+                        for fam in &fav_entries {
+                            items.push(DropdownItem::Option(
+                                DropdownOption::new(fam.name.clone(), fam.name.clone())
+                                    .favorite(true),
+                            ));
+                        }
+                        items.push(DropdownItem::Separator);
+                    }
+                    items.push(DropdownItem::Group("All Fonts".into()));
+                    if catalog.is_empty() {
+                        let is_fav = is_font_favorite(&favorites, UI_FONT_FAMILY);
+                        items.push(DropdownItem::Option(
+                            DropdownOption::new(UI_FONT_FAMILY, UI_FONT_FAMILY).favorite(is_fav),
+                        ));
+                    } else {
+                        if !catalog
+                            .iter()
+                            .any(|f| f.name.eq_ignore_ascii_case(&active_family))
+                        {
+                            let is_fav = is_font_favorite(&favorites, &active_family);
+                            items.push(DropdownItem::Option(
+                                DropdownOption::new(active_family.clone(), active_family.clone())
+                                    .favorite(is_fav),
+                            ));
+                        }
+                        for fam in &catalog {
+                            let is_fav = is_font_favorite(&favorites, &fam.name);
+                            items.push(DropdownItem::Option(
+                                DropdownOption::new(fam.name.clone(), fam.name.clone())
+                                    .favorite(is_fav),
+                            ));
+                        }
+                    }
+
+                    let family_weights: Vec<u16> = catalog
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(&active_family))
+                        .map(|f| f.weights.clone())
+                        .filter(|w| !w.is_empty())
+                        .unwrap_or_else(|| vec![400, 500, 600, 700]);
+                    let current_weight = nearest_weight(&family_weights, active_weight);
+                    let weight_options: Vec<DropdownOption> = family_weights
+                        .iter()
+                        .map(|&w| DropdownOption::new(w.to_string(), weight_label(w)))
+                        .collect();
+
+                    let menu_w = match density {
+                        Density::Desktop => px(264.0),
+                        Density::Touch => px(304.0),
+                    };
+
+                    let font_combo = Combobox::from_items(
+                        "text-font-family",
+                        items,
+                        Some(SharedString::from(active_family.clone())),
+                    )
+                    .compact()
+                    .width(menu_w)
+                    .max_menu_height(px(260.0))
+                    .placeholder("Search fonts…")
+                    .empty_text("No matching font")
+                    .on_open_change({
+                        let view = view.clone();
+                        move |is_open, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.text_bar.font_combobox_open = is_open;
+                                if !is_open {
+                                    this.text_bar.child_menu_closed_at =
+                                        Some(std::time::Instant::now());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_toggle_favorite({
+                        let view = view.clone();
+                        move |fam, _, cx| {
+                            let fam = fam.to_string();
+                            view.update(cx, |this, cx| {
+                                toggle_font_favorite(&mut this.text_bar.font_favorites, &fam);
+                                save_font_favorites(&this.text_bar.font_favorites);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_select({
+                        let view = view.clone();
+                        move |chosen, _, cx| {
+                            let chosen_str = chosen.to_string();
+                            view.update(cx, |this, cx| {
+                                let clamped_weight = this
+                                    .text_bar
+                                    .font_catalog
+                                    .iter()
+                                    .find(|f| f.name.eq_ignore_ascii_case(&chosen_str))
+                                    .map(|f| f.weights.as_slice())
+                                    .filter(|w| !w.is_empty())
+                                    .map(|w| nearest_weight(w, active_weight));
+                                this.edit_active_text(cx, |text| {
+                                    text.font_family = if chosen_str == UI_FONT_FAMILY {
+                                        None
+                                    } else {
+                                        Some(Arc::from(chosen_str.as_str()))
+                                    };
+                                    if let Some(w) = clamped_weight {
+                                        text.weight = f32::from(w);
+                                    }
+                                });
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+
+                    let weight_dropdown = Dropdown::new(
+                        "text-font-weight",
+                        weight_options,
+                        Some(SharedString::from(current_weight.to_string())),
+                    )
+                    .compact()
+                    .width(match density {
+                        Density::Desktop => px(132.0),
+                        Density::Touch => px(152.0),
+                    })
+                    .on_open_change({
+                        let view = view.clone();
+                        move |is_open, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.text_bar.weight_dropdown_open = is_open;
+                                if !is_open {
+                                    this.text_bar.child_menu_closed_at =
+                                        Some(std::time::Instant::now());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_select({
+                        let view = view.clone();
+                        move |val, _, cx| {
+                            if let Ok(w) = val.parse::<u16>() {
+                                view.update(cx, |this, cx| {
+                                    this.edit_active_text(cx, |text| {
+                                        text.weight = f32::from(w);
                                     });
-                                })
-                                .theme(theme.clone())
-                                .density(density)
-                        };
-                    Row::new()
+                                });
+                            }
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+
+                    let align_btn = |id: &'static str,
+                                     icon: &'static str,
+                                     tip: &'static str,
+                                     next: TextAlign| {
+                        let selected = align == next;
+                        let view = view.clone();
+                        Button::icon_square(icon)
+                            .id(id)
+                            .small()
+                            .selected(selected)
+                            .tooltip(tip)
+                            .on_click(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.edit_active_text(cx, |text| {
+                                        text.align = next;
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density)
+                    };
+
+                    Column::new()
                         .gap_small()
-                        .align_center(true)
                         .theme(theme.clone())
                         .density(density)
-                        .child(align_btn(
-                            "text-align-left",
-                            "align-left",
-                            "Align left",
-                            TextAlign::Left,
-                        ))
-                        .child(align_btn(
-                            "text-align-center",
-                            "align-center",
-                            "Align center",
-                            TextAlign::Center,
-                        ))
-                        .child(align_btn(
-                            "text-align-right",
-                            "align-right",
-                            "Align right",
-                            TextAlign::Right,
-                        ))
                         .child(
-                            Divider::vertical()
-                                .length(px(density.sizes().chip))
+                            UiText::new("Character")
+                                .xs()
+                                .semibold()
+                                .muted()
+                                .theme(theme.clone()),
+                        )
+                        .child(font_combo)
+                        .child(weight_dropdown)
+                        .child(Divider::horizontal().theme(theme.clone()))
+                        .child(
+                            UiText::new("Paragraph")
+                                .xs()
+                                .semibold()
+                                .muted()
                                 .theme(theme.clone()),
                         )
                         .child(
-                            Icon::new("line-height")
-                                .size(px(density.sizes().icon_small))
-                                .color(theme.text.secondary)
-                                .theme(theme.clone()),
-                        )
-                        .child(
-                            NumberInput::new("text-line-height", line_height, 1.0..=2048.0)
-                                .integer()
-                                .compact()
-                                .show_steppers(false)
-                                .show_label(false)
-                                .tooltip("Line height")
-                                .width(NumberInput::compact_digits_width(3, theme, density))
-                                .on_change({
-                                    let view = view.clone();
-                                    move |value, _, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.edit_active_text(cx, |text| {
-                                                text.line_height = value.max(1.0);
-                                                text.ensure_height_for_content();
-                                            });
-                                        });
-                                    }
-                                })
+                            Row::new()
+                                .gap_small()
+                                .align_center(true)
                                 .theme(theme.clone())
-                                .density(density),
+                                .density(density)
+                                .child(align_btn(
+                                    "text-align-left",
+                                    "align-left",
+                                    "Align left",
+                                    TextAlign::Left,
+                                ))
+                                .child(align_btn(
+                                    "text-align-center",
+                                    "align-center",
+                                    "Align center",
+                                    TextAlign::Center,
+                                ))
+                                .child(align_btn(
+                                    "text-align-right",
+                                    "align-right",
+                                    "Align right",
+                                    TextAlign::Right,
+                                ))
+                                .child(
+                                    Divider::vertical()
+                                        .length(px(density.sizes().chip))
+                                        .theme(theme.clone()),
+                                )
+                                .child(
+                                    Icon::new("line-height")
+                                        .size(px(density.sizes().icon_small))
+                                        .color(theme.text.secondary)
+                                        .theme(theme.clone()),
+                                )
+                                .child(
+                                    NumberInput::new(
+                                        "text-line-height",
+                                        line_height,
+                                        1.0..=2048.0,
+                                    )
+                                    .integer()
+                                    .compact()
+                                    .show_steppers(false)
+                                    .show_label(false)
+                                    .tooltip("Line height")
+                                    .width(NumberInput::compact_digits_width(3, theme, density))
+                                    .on_change({
+                                        let view = view.clone();
+                                        move |value, _, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_active_text(cx, |text| {
+                                                    text.line_height = value.max(1.0);
+                                                    text.ensure_height_for_content();
+                                                });
+                                            });
+                                        }
+                                    })
+                                    .theme(theme.clone())
+                                    .density(density),
+                                ),
                         )
                         .into_any_element()
                 }
@@ -1997,7 +2333,7 @@ impl Editor {
                     view.update(cx, |this, cx| {
                         this.picker = None;
                         this.stroke_dash_open = None;
-                        this.text_paragraph_open = false;
+                        this.text_bar.close_popovers();
                         this.styles.presets_open = false;
                         this.styles.preset_context_menu = None;
                         this.comic.layout_popover_open = !this.comic.layout_popover_open;
@@ -2157,6 +2493,18 @@ impl Editor {
                     );
                     if grid.leaf_image(leaf_id).is_some() {
                         g = g
+                            .item(
+                                ObjectBarItem::icon_button("comic-copy-image", COPY_IMAGE_ICON)
+                                    .tooltip("Copy panel image (Ctrl+Shift+V pastes in place)")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                let _ = this.copy_selected_comic_panel_image(cx);
+                                            });
+                                        }
+                                    }),
+                            )
                             .item(
                                 ObjectBarItem::icon_button("comic-reset-view", "zoom-reset")
                                     .tooltip("Reset image pan & zoom")
@@ -2327,14 +2675,38 @@ impl Editor {
         let view = cx.entity();
         let mut bar = ObjectBar::empty().id("canvas-image-bar");
         if single {
+            let opacity = match self.session.document().object_payload(id) {
+                Some(Payload::Image(image)) => duckx_core::Image::clamp_opacity(image.opacity),
+                _ => 1.0,
+            };
             let mut actions = Vec::new();
+            actions.push(
+                ObjectBarItem::number("image-opacity", (opacity * 100.0).round(), 0.0..=100.0)
+                    .integer()
+                    .icon("opacity")
+                    .tooltip("Opacity")
+                    .tooltip_description("Image opacity (0–100%)")
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.edit_active_image(true, cx, |image| {
+                                    image.opacity = (value / 100.0).clamp(0.0, 1.0);
+                                });
+                            });
+                        }
+                    })
+                    .into(),
+            );
             if let Some(pull) = self.pull_socket_button(id, cx) {
                 actions.push(pull);
             }
             actions.push(
                 ObjectBarItem::icon_button("image-crop", "crop")
                     .tooltip("Crop Image")
-                    .tooltip_description("Crop a region into a new image")
+                    .tooltip_description(
+                        "Crop a region into a new image · Crop Here replaces the original",
+                    )
                     .on_click({
                         let view = view.clone();
                         move |window, cx| {
@@ -2460,9 +2832,7 @@ impl Editor {
             ObjectBarItem::icon_button("svg-preserve-colors", "palette")
                 .selected(svg.preserve_colors)
                 .tooltip("Use original colors")
-                .tooltip_description(
-                    "Toggle between original SVG colors and single-color tint",
-                )
+                .tooltip_description("Toggle between original SVG colors and single-color tint")
                 .on_click({
                     let view = view.clone();
                     move |_, cx| {
@@ -2961,7 +3331,7 @@ impl Editor {
                             None
                         } else {
                             this.stroke_dash_open = None;
-                            this.text_paragraph_open = false;
+                            this.text_bar.close_popovers();
                             this.styles.presets_open = false;
                             this.styles.preset_context_menu = None;
                             this.comic.layout_popover_open = false;
@@ -3100,7 +3470,7 @@ impl Editor {
                         if this.styles.presets_open {
                             this.picker = None;
                             this.stroke_dash_open = None;
-                            this.text_paragraph_open = false;
+                            this.text_bar.close_popovers();
                         }
                         this.styles.preset_context_menu = None;
                         cx.notify();
@@ -3170,7 +3540,7 @@ impl Editor {
                         ))
                         .overflow_x_scroll()
                         .track_scroll(&scroll_handle)
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .children(swatches)
                         .into_any_element()
                 };

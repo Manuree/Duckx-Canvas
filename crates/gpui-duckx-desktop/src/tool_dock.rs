@@ -7,12 +7,12 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Styled, Window,
-    div, img, point, px,
+    App, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString,
+    Styled, Window, div, img, point, px,
 };
 use gpui_duckx_primitives::{
-    Button, Column, Divider, Frame, PopoverPlacement, Submenu, SubmenuAction, SubmenuItem,
-    resolve_theme,
+    Button, Column, Divider, Frame, PopoverPlacement, ScrollEdgeFade, Submenu, SubmenuAction,
+    SubmenuItem, SurfaceKind, resolve_theme,
 };
 use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
 
@@ -617,6 +617,16 @@ impl RenderOnce for ToolDock {
         }
 
         if !self.groups.is_empty() {
+            let scrollable = self.fill_height || self.max_height.is_some();
+            let scroll_handle = if scrollable {
+                let scroll_key: SharedString = format!("{}-scroll-handle", self.id).into();
+                let scroll_state =
+                    window.use_keyed_state(scroll_key, cx, |_, _| ScrollHandle::new());
+                Some(scroll_state.read(cx).clone())
+            } else {
+                None
+            };
+
             let mut tools_col = div()
                 .id(SharedString::from(format!("{}-scroll", self.id)))
                 .flex()
@@ -628,11 +638,12 @@ impl RenderOnce for ToolDock {
                     d.flex_1()
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .on_scroll_wheel(|_, _, cx| {
+                        .on_scroll(|_, _, cx| {
                             cx.stop_propagation();
                         })
                 })
-                .when_some(self.max_height, |d, mh| d.max_h(mh).overflow_y_scroll());
+                .when_some(self.max_height, |d, mh| d.max_h(mh).overflow_y_scroll())
+                .when_some(scroll_handle.as_ref(), |d, handle| d.track_scroll(handle));
 
             let last_ix = self.groups.len().saturating_sub(1);
             for (ix, grp) in self.groups.into_iter().enumerate() {
@@ -653,7 +664,28 @@ impl RenderOnce for ToolDock {
                     tools_col = tools_col.child(Divider::horizontal().theme(theme.clone()));
                 }
             }
-            dock = dock.child(tools_col);
+
+            if let Some(handle) = scroll_handle {
+                let mut scroll_wrap = div()
+                    .relative()
+                    .w_full()
+                    .when(self.fill_height, |d| {
+                        d.flex().flex_col().flex_1().min_h(px(0.0))
+                    })
+                    .child(tools_col)
+                    .child(
+                        ScrollEdgeFade::vertical(&handle)
+                            .surface(SurfaceKind::Panel)
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                if self.fill_height {
+                    scroll_wrap = scroll_wrap.flex_1().min_h(px(0.0));
+                }
+                dock = dock.child(scroll_wrap);
+            } else {
+                dock = dock.child(tools_col);
+            }
         }
 
         if !self.footer.is_empty() {

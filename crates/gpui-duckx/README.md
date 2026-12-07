@@ -8,8 +8,8 @@ A **Canvas & Floating Island** UI kit for [GPUI](https://www.gpui.rs/), designed
 |-------|------|
 | `gpui-duckx` | Umbrella facade crate — single dependency for applications (`use gpui_duckx::prelude::*;`) |
 | `gpui-duckx-theme` | Platform-agnostic design tokens, Nested Curves Frame System, `Density`, and theme JSON I/O |
-| `gpui-duckx-primitives` | Core GPUI widgets (`Frame`, `Island`, `Button`, inputs, `ColorPicker`, overlays, Tabler `Icon`) |
-| `gpui-duckx-desktop` | Desktop Canvas & Floating Island chrome (`WindowTitleBar`, `ToolDock`, `ObjectBar`, `ContextMenu`, selection overlays, node socket UI, modals) |
+| `gpui-duckx-primitives` | Core GPUI widgets (`Frame`, `Island`, `Button`, inputs, `Dropdown`, `Combobox`, `ColorPicker`, `Popover`, `Submenu`, `Dialog`, `Modal`, `ModalBackdrop`, `Scrollbar`, `ScrollEdgeFade`, `Tooltip`, Tabler `Icon`) |
+| `gpui-duckx-desktop` | Desktop Canvas & Floating Island chrome (`WindowTitleBar`, `ToolDock`, `CanvasWorkspace`, `CanvasStage`, `ObjectBar`, `ContextMenu`, `SelectionOverlay`, `NodeCard`/`NodeField`, `ThemeEditor`, `AiProvidersPanel`, `UpdateModal`, `ProcessManager`, `DuckxPromptView`, modals) |
 | `gpui-duckx-story` | Interactive Storybook & Theme Inspector app for previewing and stress-testing all components |
 
 ## Using in Another GPUI App
@@ -28,7 +28,7 @@ To use only tokens and primitives without desktop-specific islands/chrome:
 gpui-duckx = { path = "../Duckx Canvas/crates/gpui-duckx", default-features = false }
 ```
 
-Initialize the global theme on app startup and build Floating Island UIs:
+Register filesystem assets (`FilesystemAssets::discover()`), initialize the global theme (`gpui_duckx::init(cx)`), and install themed in-app `window.prompt` dialogs (`gpui_duckx::install_dialog_prompts(cx)`) on startup, then call `gpui_duckx::begin_activatable_frame(window, cx)` at the top of your root view `render`:
 
 ```rust,no_run
 use gpui::{App, IntoElement};
@@ -36,9 +36,10 @@ use gpui_duckx::prelude::*;
 
 fn startup(cx: &mut App) {
     gpui_duckx::init(cx);
+    gpui_duckx::install_dialog_prompts(cx);
 }
 
-fn toolbar_example() -> impl IntoElement {
+fn floating_toolbar() -> impl IntoElement {
     Frame::floating().child(
         Frame::medium()
             .transparent()
