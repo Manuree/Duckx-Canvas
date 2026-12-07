@@ -303,11 +303,8 @@ impl Editor {
     ) -> bool {
         // Resolve the hit object at the active group scope (outermost group when at
         // top level, or direct child of `isolated_group` when editing inside a group).
-        let Some(id) = resolve_in_scope(
-            self.session.document(),
-            id,
-            self.session.isolated_group(),
-        ) else {
+        let Some(id) = resolve_in_scope(self.session.document(), id, self.session.isolated_group())
+        else {
             return false;
         };
         let key_candidate = (!alt
@@ -525,7 +522,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        if self.text_bar.popover_open {
+        if self.text_bar.popover_open || self.text_bar.background_open {
             self.text_bar.close_popovers();
             cx.notify();
             return;
@@ -1375,9 +1372,12 @@ impl Editor {
             Some(Payload::TodoList(_)) => CardKind::Todo,
             Some(Payload::ScheduledTasks(_)) => CardKind::Scheduled,
             Some(Payload::CopyFiles(_)) => CardKind::CopyFiles,
-            Some(Payload::Text(_) | Payload::Bookmark(_) | Payload::AsciiArtboard(_) | Payload::Frame(_)) => {
-                CardKind::InlineEdit
-            }
+            Some(
+                Payload::Text(_)
+                | Payload::Bookmark(_)
+                | Payload::AsciiArtboard(_)
+                | Payload::Frame(_),
+            ) => CardKind::InlineEdit,
             _ => CardKind::Other,
         };
         match kind {
@@ -1387,14 +1387,18 @@ impl Editor {
                 }
                 click_count >= 2 && self.try_begin_document_edit(id, at, window, cx)
             }
-            CardKind::Todo => self.try_todo_pointer_down(id, at, shift, alt, click_count, window, cx),
+            CardKind::Todo => {
+                self.try_todo_pointer_down(id, at, shift, alt, click_count, window, cx)
+            }
             CardKind::Scheduled => {
                 self.try_scheduled_tasks_pointer_down(id, at, shift, alt, click_count, window, cx)
             }
             CardKind::CopyFiles => {
                 self.try_copy_files_pointer_down(id, at, shift, alt, click_count, window, cx)
             }
-            CardKind::InlineEdit => click_count >= 2 && self.try_begin_document_edit(id, at, window, cx),
+            CardKind::InlineEdit => {
+                click_count >= 2 && self.try_begin_document_edit(id, at, window, cx)
+            }
             CardKind::Other => false,
         }
     }

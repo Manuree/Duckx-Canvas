@@ -399,65 +399,57 @@ impl ContextMenu {
             .density(density);
 
             for item in sec {
-                let (
-                    id,
-                    label,
-                    icon,
-                    color_swatch,
-                    shortcut,
-                    submenu,
-                    disabled,
-                    danger,
-                ) = match item {
-                    ContextMenuItem::Separator => continue,
-                    ContextMenuItem::Hint { text, icon } => {
-                        let hint_row = div()
-                            .w_full()
-                            .px(px(sizes.inset_x_compact))
-                            .py(px(theme.frame.gap(FrameTier::Small)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme.frame.gap(FrameTier::Small)))
-                            .when_some(icon, |row, ic| {
-                                row.child(
-                                    div().flex_shrink_0().child(
-                                        Icon::new(ic)
-                                            .size(px(sizes.icon_xs))
-                                            .color(theme.text.muted)
-                                            .theme(theme.clone()),
-                                    ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Text::new(text).xs().muted().theme(theme.clone())),
-                            );
-                        group = group.child(hint_row);
-                        continue;
-                    }
-                    ContextMenuItem::Action {
-                        id,
-                        label,
-                        icon,
-                        color_swatch,
-                        shortcut,
-                        submenu,
-                        disabled,
-                        danger,
-                    } => (
-                        id,
-                        label,
-                        icon,
-                        color_swatch,
-                        shortcut,
-                        submenu,
-                        disabled,
-                        danger,
-                    ),
-                };
+                let (id, label, icon, color_swatch, shortcut, submenu, disabled, danger) =
+                    match item {
+                        ContextMenuItem::Separator => continue,
+                        ContextMenuItem::Hint { text, icon } => {
+                            let hint_row = div()
+                                .w_full()
+                                .px(px(sizes.inset_x_compact))
+                                .py(px(theme.frame.gap(FrameTier::Small)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme.frame.gap(FrameTier::Small)))
+                                .when_some(icon, |row, ic| {
+                                    row.child(
+                                        div().flex_shrink_0().child(
+                                            Icon::new(ic)
+                                                .size(px(sizes.icon_xs))
+                                                .color(theme.text.muted)
+                                                .theme(theme.clone()),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Text::new(text).xs().muted().theme(theme.clone())),
+                                );
+                            group = group.child(hint_row);
+                            continue;
+                        }
+                        ContextMenuItem::Action {
+                            id,
+                            label,
+                            icon,
+                            color_swatch,
+                            shortcut,
+                            submenu,
+                            disabled,
+                            danger,
+                        } => (
+                            id,
+                            label,
+                            icon,
+                            color_swatch,
+                            shortcut,
+                            submenu,
+                            disabled,
+                            danger,
+                        ),
+                    };
 
                 let has_submenu = !submenu.is_empty();
                 let is_sub_open = has_submenu && open_submenu.is_some_and(|open| open == &id);

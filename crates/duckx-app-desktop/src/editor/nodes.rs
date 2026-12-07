@@ -902,11 +902,10 @@ impl Editor {
                 .session
                 .document()
                 .connected_image_preview_targets(*sink_id);
-            let sink_height_locked =
-                match self.session.document().object_payload_ref(*sink_id) {
-                    Some(Payload::Node(node)) if node.height_locked => Some(node.height),
-                    _ => None,
-                };
+            let sink_height_locked = match self.session.document().object_payload_ref(*sink_id) {
+                Some(Payload::Node(node)) if node.height_locked => Some(node.height),
+                _ => None,
+            };
             let parent_ok = settings.auto_save_path.as_deref().map(|stored| {
                 cached_auto_save_parent_exists(
                     &mut self.nodes.auto_save_dir_cache,
@@ -1387,8 +1386,12 @@ impl Editor {
             }
         }
         let live_ids: HashSet<ObjectId> = outline_nodes.iter().map(|(id, _)| *id).collect();
-        self.nodes.outline_cache.retain(|id, _| live_ids.contains(id));
-        self.nodes.outline_status.retain(|id, _| live_ids.contains(id));
+        self.nodes
+            .outline_cache
+            .retain(|id, _| live_ids.contains(id));
+        self.nodes
+            .outline_status
+            .retain(|id, _| live_ids.contains(id));
 
         for (node_id, split_by_color) in outline_nodes {
             let (source, targets) = {
@@ -1440,8 +1443,12 @@ impl Editor {
             };
 
             let effective_split = split_by_color && targets.len() > 1;
-            match text_to_vector_local_opts(&src_text, UI_FONT_FAMILY, bundled_fonts, effective_split)
-            {
+            match text_to_vector_local_opts(
+                &src_text,
+                UI_FONT_FAMILY,
+                bundled_fonts,
+                effective_split,
+            ) {
                 Ok(imported) => {
                     let total_contours: usize = imported
                         .items

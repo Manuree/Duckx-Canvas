@@ -133,7 +133,12 @@ impl ImageGallery {
 
     /// Registers a pre-decoded and pre-uploaded image under `id` so the next canvas frame
     /// renders immediately without a background decode/upload round-trip.
-    pub fn insert_ready(&mut self, id: AssetId, decoded: DecodedImage, gpu_image: Arc<RenderImage>) {
+    pub fn insert_ready(
+        &mut self,
+        id: AssetId,
+        decoded: DecodedImage,
+        gpu_image: Arc<RenderImage>,
+    ) {
         self.decode.insert_ready(id, decoded);
         self.gpu.entry(id).or_insert(gpu_image);
         self.live_assets.insert(id);
@@ -189,10 +194,9 @@ impl ImageGallery {
         }
 
         if !self.decode.pending()
-            && self
-                .live_assets
-                .iter()
-                .all(|id| self.gpu.contains_key(id) || self.decode.state(*id) == Some(DecodeState::Failed))
+            && self.live_assets.iter().all(|id| {
+                self.gpu.contains_key(id) || self.decode.state(*id) == Some(DecodeState::Failed)
+            })
         {
             return false;
         }
@@ -375,9 +379,8 @@ impl ImageGallery {
             self.comic_snapshot_dirty = true;
         }
         self.comic_has_remaining = has_remaining;
-        self.comic_sync_key =
-            (!modal_active && preview_leaf.is_none() && !has_remaining)
-                .then_some((doc_epoch, ready_rev));
+        self.comic_sync_key = (!modal_active && preview_leaf.is_none() && !has_remaining)
+            .then_some((doc_epoch, ready_rev));
         has_remaining
     }
 
@@ -996,10 +999,7 @@ pub(crate) fn gpu_image_edge_pad(image: &RenderImage) -> u32 {
     let sz = image.size(0);
     let max_padded =
         (duckx_render::MAX_PADDED_GPU_EDGE + duckx_render::GPU_IMAGE_EDGE_PAD * 2) as i32;
-    if sz.width.0 >= 3
-        && sz.height.0 >= 3
-        && sz.width.0 <= max_padded
-        && sz.height.0 <= max_padded
+    if sz.width.0 >= 3 && sz.height.0 >= 3 && sz.width.0 <= max_padded && sz.height.0 <= max_padded
     {
         duckx_render::GPU_IMAGE_EDGE_PAD
     } else {
@@ -1129,8 +1129,14 @@ mod tests {
     fn upload_bgra_pads_small_images_and_reports_edge_pad() {
         let bgra = vec![255u8; 70 * 68 * 4];
         let uploaded = upload_bgra(70, 68, bgra).expect("upload 70x68");
-        assert_eq!(uploaded.size(0), gpui::size(gpui::DevicePixels(72), gpui::DevicePixels(70)));
-        assert_eq!(gpu_image_edge_pad(&uploaded), duckx_render::GPU_IMAGE_EDGE_PAD);
+        assert_eq!(
+            uploaded.size(0),
+            gpui::size(gpui::DevicePixels(72), gpui::DevicePixels(70))
+        );
+        assert_eq!(
+            gpu_image_edge_pad(&uploaded),
+            duckx_render::GPU_IMAGE_EDGE_PAD
+        );
 
         let raw_1x1 = upload_bgra_raw(1, 1, vec![0, 0, 0, 0]).expect("raw 1x1");
         assert_eq!(gpu_image_edge_pad(&raw_1x1), 0);

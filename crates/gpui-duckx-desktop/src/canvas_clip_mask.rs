@@ -116,9 +116,14 @@ pub(crate) fn paint_shape_with_clip_masks(
     if intersected.is_empty() {
         return;
     }
-    window.with_content_mask(Some(ContentMask { bounds: intersected }), |window| {
-        paint_one(bounds, shape, window, cx);
-    });
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: intersected,
+        }),
+        |window| {
+            paint_one(bounds, shape, window, cx);
+        },
+    );
 }
 
 /// Paints `shapes` using `paint_one`, masking unbaked clipped shapes to the

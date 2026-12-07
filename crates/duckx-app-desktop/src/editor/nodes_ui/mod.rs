@@ -23,10 +23,10 @@ use gpui::{
 use gpui_duckx::{
     Button, CanvasGesture, ClampedImage, Color, Density, DropdownOption, Frame, Icon, NodeCard,
     NodeConnectFlow, NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind,
-    NodeWireCut, NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement,
-    SegmentedOption, SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText,
-    Theme, WireCutOverlay, WirePreview, canvas_safe_insets, socket_picker_at_cursor,
-    socket_picker_height, socket_picker_position, wire_bezier_point,
+    NodeWireCut, NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
+    SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,
+    WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
+    socket_picker_position, wire_bezier_point,
 };
 
 use super::Editor;

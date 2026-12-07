@@ -178,8 +178,7 @@ impl Editor {
                 match res {
                     Ok(window_handle) => {
                         if !was_pending || editor.pip_is_active(id) {
-                            let _ =
-                                window_handle.update(cx, |_, window, _| window.remove_window());
+                            let _ = window_handle.update(cx, |_, window, _| window.remove_window());
                         } else {
                             editor.pip.overlays.push(PipOverlay {
                                 object_id: id,

@@ -21,11 +21,9 @@ impl Editor {
         let has_connections = doc
             .iter_connections()
             .any(|(_, c)| in_isolation_scope(c.from_object) && in_isolation_scope(c.to_object));
-        let has_nodes = doc
-            .iter_objects()
-            .any(|(id, _)| {
-                in_isolation_scope(id) && matches!(doc.object_payload(id), Some(Payload::Node(_)))
-            });
+        let has_nodes = doc.iter_objects().any(|(id, _)| {
+            in_isolation_scope(id) && matches!(doc.object_payload(id), Some(Payload::Node(_)))
+        });
         let get_socket_mode = self.session.context().tool() == ToolKind::Node
             && self.nodes.tool_mode == NodeToolMode::GetSocket;
 
@@ -172,8 +170,7 @@ impl Editor {
             let is_drag_insert = drag_insert_wire == Some(cid);
             let is_hover_hit =
                 self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire == Some(cid);
-            let insert_hit =
-                is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
+            let insert_hit = is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
             layer = layer.child(
                 WirePreview::new(from_pt, to_pt)
                     .dashed(false)

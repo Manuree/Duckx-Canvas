@@ -255,7 +255,9 @@ pub(super) fn non_alpha_pixel_bounds(
         let Some(first_x) = (0..w).find(|&x| row[x * 4 + 3] > 0) else {
             continue;
         };
-        let last_x = (first_x..w).rfind(|&x| row[x * 4 + 3] > 0).unwrap_or(first_x);
+        let last_x = (first_x..w)
+            .rfind(|&x| row[x * 4 + 3] > 0)
+            .unwrap_or(first_x);
         if !found {
             min_x = first_x;
             max_x = last_x;
@@ -592,11 +594,7 @@ impl Editor {
             Ok(Some(bounds)) => bounds,
             Ok(None) => {
                 if notify_empty {
-                    self.show_toast(
-                        SnackbarKind::Warning,
-                        "No non-transparent pixels found",
-                        cx,
-                    );
+                    self.show_toast(SnackbarKind::Warning, "No non-transparent pixels found", cx);
                 }
                 return;
             }

@@ -184,6 +184,12 @@ impl ObjectBarItem {
         };
         Some(el)
     }
+
+    /// Renders this item with an explicit theme so it can sit inside another popover.
+    pub fn into_any_element(self, theme: &Theme, density: Density) -> AnyElement {
+        self.render_into(theme, density)
+            .unwrap_or_else(|| div().into_any_element())
+    }
 }
 
 /// Group of [`ObjectBarItem`] controls rendered inside a transparent `Frame::small()` row and

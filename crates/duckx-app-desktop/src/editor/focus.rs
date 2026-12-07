@@ -138,11 +138,13 @@ fn object_ids_for_row(session: &Session, key: &AssetRowKey) -> Vec<ObjectId> {
         AssetRowKey::Image(asset) => session
             .document()
             .iter_objects()
-            .filter_map(|(id, object)| match session.document().payload(object.payload())? {
-                Payload::Image(image) => (image.asset == *asset).then_some(id),
-                Payload::Svg(svg) => (svg.asset == *asset).then_some(id),
-                _ => None,
-            })
+            .filter_map(
+                |(id, object)| match session.document().payload(object.payload())? {
+                    Payload::Image(image) => (image.asset == *asset).then_some(id),
+                    Payload::Svg(svg) => (svg.asset == *asset).then_some(id),
+                    _ => None,
+                },
+            )
             .collect(),
         AssetRowKey::Object(id) => session
             .document()

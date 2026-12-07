@@ -1,12 +1,11 @@
 //! Bottom-left Align & Distribute popover and canvas Key Object highlight overlay.
 
 use duckx_core::{
-    AlignKind, AlignObjects, AlignTarget, DistributeKind, DistributeObjects, EditorMode,
-    ObjectId, Payload, Transform2D, Vec2, can_align_selection, can_distribute_selection,
-    common_parent_frame,
+    AlignKind, AlignObjects, AlignTarget, DistributeKind, DistributeObjects, EditorMode, ObjectId,
+    Payload, Transform2D, Vec2, can_align_selection, can_distribute_selection, common_parent_frame,
 };
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, PathBuilder, Point, Pixels, Styled, Window,
+    AnyElement, Context, IntoElement, ParentElement, PathBuilder, Pixels, Point, Styled, Window,
     canvas, div, point, px,
 };
 use gpui_duckx::{
@@ -201,58 +200,77 @@ impl Editor {
                 .into_any_element()
         };
 
-        let align_btn = |id: &'static str, icon: &'static str, tip: &'static str, kind: AlignKind| {
-            let view = view.clone();
-            Button::icon_square(icon)
-                .id(id)
-                .small()
-                .tooltip(tip)
-                .on_click(move |_, cx| {
-                    view.update(cx, |this, cx| this.run_align(kind, cx));
-                })
-                .theme(theme.clone())
-                .density(density)
-        };
+        let align_btn =
+            |id: &'static str, icon: &'static str, tip: &'static str, kind: AlignKind| {
+                let view = view.clone();
+                Button::icon_square(icon)
+                    .id(id)
+                    .small()
+                    .tooltip(tip)
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| this.run_align(kind, cx));
+                    })
+                    .theme(theme.clone())
+                    .density(density)
+            };
 
         let divider_h = px(density.sizes().button_sm);
         let align_row = Row::new()
             .gap_small()
             .theme(theme.clone())
             .density(density)
-            .child(align_btn("align-left", "layout-align-left", "Align Left", AlignKind::Left))
+            .child(align_btn(
+                "align-left",
+                "layout-align-left",
+                "Align Left",
+                AlignKind::Left,
+            ))
             .child(align_btn(
                 "align-center-h",
                 "layout-align-center",
                 "Align Horizontal Centers",
                 AlignKind::CenterH,
             ))
-            .child(align_btn("align-right", "layout-align-right", "Align Right", AlignKind::Right))
+            .child(align_btn(
+                "align-right",
+                "layout-align-right",
+                "Align Right",
+                AlignKind::Right,
+            ))
             .child(Divider::vertical().length(divider_h).theme(theme.clone()))
-            .child(align_btn("align-top", "layout-align-top", "Align Top", AlignKind::Top))
+            .child(align_btn(
+                "align-top",
+                "layout-align-top",
+                "Align Top",
+                AlignKind::Top,
+            ))
             .child(align_btn(
                 "align-center-v",
                 "layout-align-middle",
                 "Align Vertical Centers",
                 AlignKind::CenterV,
             ))
-            .child(align_btn("align-bottom", "layout-align-bottom", "Align Bottom", AlignKind::Bottom));
+            .child(align_btn(
+                "align-bottom",
+                "layout-align-bottom",
+                "Align Bottom",
+                AlignKind::Bottom,
+            ));
 
-        let dist_btn = |id: &'static str,
-                        icon: &'static str,
-                        tip: &'static str,
-                        kind: DistributeKind| {
-            let view = view.clone();
-            Button::icon_square(icon)
-                .id(id)
-                .small()
-                .disabled(!can_distribute)
-                .tooltip(tip)
-                .on_click(move |_, cx| {
-                    view.update(cx, |this, cx| this.run_distribute(kind, cx));
-                })
-                .theme(theme.clone())
-                .density(density)
-        };
+        let dist_btn =
+            |id: &'static str, icon: &'static str, tip: &'static str, kind: DistributeKind| {
+                let view = view.clone();
+                Button::icon_square(icon)
+                    .id(id)
+                    .small()
+                    .disabled(!can_distribute)
+                    .tooltip(tip)
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| this.run_distribute(kind, cx));
+                    })
+                    .theme(theme.clone())
+                    .density(density)
+            };
 
         let mut bottom_row = Row::new()
             .gap_small()
@@ -341,8 +359,7 @@ impl Editor {
 
     /// Bold stage overlay highlighting the active Key Object during multi-selection.
     pub(crate) fn key_object_overlay_layer(&self, theme: &Theme) -> Option<AnyElement> {
-        if self.session.context().mode() != EditorMode::Object
-            || self.session.selection().len() < 2
+        if self.session.context().mode() != EditorMode::Object || self.session.selection().len() < 2
         {
             return None;
         }

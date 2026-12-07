@@ -1329,9 +1329,7 @@ impl Editor {
     }
 
     pub(super) fn is_placing_asset(&self) -> bool {
-        self.custom_svg.is_placing()
-            || self.custom_png.is_placing()
-            || self.emoji.is_placing()
+        self.custom_svg.is_placing() || self.custom_png.is_placing() || self.emoji.is_placing()
     }
 
     pub(crate) fn note_recent_document(&mut self, path: &Path) {

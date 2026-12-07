@@ -625,12 +625,7 @@ impl PipWindow {
         self.sync_state_to_editor(window, None, cx);
     }
 
-    fn handle_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.locked {
             return;
         }
@@ -804,13 +799,13 @@ impl Render for PipWindow {
                             cx.notify();
                         }),
                     )
-                    .on_scroll(cx.listener(
-                        |this: &mut Self, event: &ScrollEvent, window, cx| {
+                    .on_scroll(
+                        cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
                             this.handle_scroll(event, window, cx);
                             cx.stop_propagation();
                             cx.notify();
-                        },
-                    ))
+                        }),
+                    )
             });
 
         if let Some(image) = display_image {
@@ -1123,10 +1118,16 @@ mod tests {
         // 2x1: left red [0, 0, 255, 255], right blue [255, 0, 0, 255] in BGRA.
         let src = vec![0, 0, 255, 255, 255, 0, 0, 255];
         let uploaded = crate::images::upload_bgra(2, 1, src).expect("upload 2x1");
-        assert_eq!(uploaded.size(0), size(gpui::DevicePixels(4), gpui::DevicePixels(3)));
+        assert_eq!(
+            uploaded.size(0),
+            size(gpui::DevicePixels(4), gpui::DevicePixels(3))
+        );
 
         let mirrored = mirror_render_image_h(&uploaded).expect("mirrored");
-        assert_eq!(mirrored.size(0), size(gpui::DevicePixels(4), gpui::DevicePixels(3)));
+        assert_eq!(
+            mirrored.size(0),
+            size(gpui::DevicePixels(4), gpui::DevicePixels(3))
+        );
 
         let bytes = mirrored.as_bytes(0).expect("mirrored bytes");
         // Row 1 (middle row): [blue border, blue, red, red border].

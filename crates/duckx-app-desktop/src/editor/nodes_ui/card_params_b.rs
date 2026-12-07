@@ -322,8 +322,7 @@ impl Editor {
                 let eff_cw =
                     effective_scalar_input(doc, obj_id, SocketKey::CLIP_WHITE, *clip_white);
                 let eff_choke = effective_scalar_input(doc, obj_id, SocketKey::CHOKE, *choke);
-                let eff_feather =
-                    effective_scalar_input(doc, obj_id, SocketKey::FEATHER, *feather);
+                let eff_feather = effective_scalar_input(doc, obj_id, SocketKey::FEATHER, *feather);
                 let eff_inv = doc
                     .connection_to_input(obj_id, SocketKey::INVERT_MATTE)
                     .and_then(|(_, conn)| {
@@ -1223,11 +1222,7 @@ impl Editor {
     }
 }
 
-fn with_custom_param(
-    custom: &CustomNodeData,
-    key: &str,
-    value: serde_json::Value,
-) -> NodeParams {
+fn with_custom_param(custom: &CustomNodeData, key: &str, value: serde_json::Value) -> NodeParams {
     let mut next = custom.clone();
     if !next.params.is_object() {
         next.params = serde_json::Value::Object(serde_json::Map::new());
@@ -1327,16 +1322,14 @@ fn populate_custom_node_params(
             }
             CustomParamKind::String => {
                 let val = current.as_str().unwrap_or("").to_string();
-                card = card.child(
-                    NodeField::string(key.clone(), val)
-                        .label(label)
-                        .on_change(move |next, _, cx| {
-                            let updated = with_custom_param(&base, &key, serde_json::json!(next));
-                            v.update(cx, |this, cx| {
-                                this.set_node_params(obj_id, updated, false, cx);
-                            });
-                        }),
-                );
+                card = card.child(NodeField::string(key.clone(), val).label(label).on_change(
+                    move |next, _, cx| {
+                        let updated = with_custom_param(&base, &key, serde_json::json!(next));
+                        v.update(cx, |this, cx| {
+                            this.set_node_params(obj_id, updated, false, cx);
+                        });
+                    },
+                ));
             }
             CustomParamKind::Enum { options } => {
                 let selected = current
@@ -1362,18 +1355,15 @@ fn populate_custom_node_params(
             }
             CustomParamKind::Color => {
                 let color = custom_color_from_json(current);
-                card = card.child(
-                    NodeField::color(key.clone(), color)
-                        .label(label)
-                        .on_change(move |next, _, cx| {
-                            let [r, g, b] = next.to_rgb8();
-                            let updated =
-                                with_custom_param(&base, &key, serde_json::json!([r, g, b]));
-                            v.update(cx, |this, cx| {
-                                this.set_node_params(obj_id, updated, false, cx);
-                            });
-                        }),
-                );
+                card = card.child(NodeField::color(key.clone(), color).label(label).on_change(
+                    move |next, _, cx| {
+                        let [r, g, b] = next.to_rgb8();
+                        let updated = with_custom_param(&base, &key, serde_json::json!([r, g, b]));
+                        v.update(cx, |this, cx| {
+                            this.set_node_params(obj_id, updated, false, cx);
+                        });
+                    },
+                ));
             }
         }
     }

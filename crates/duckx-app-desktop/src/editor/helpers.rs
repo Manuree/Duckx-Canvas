@@ -73,8 +73,7 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
         Some(Payload::Node(n)) => n.kind().default_title(),
         None => "Object",
     };
-    let display_name = payload_display_name(payload)
-        .unwrap_or_else(|| object.name().to_string());
+    let display_name = payload_display_name(payload).unwrap_or_else(|| object.name().to_string());
     let mut rows = vec![
         ("Name".into(), display_name.into()),
         ("Type".into(), kind.into()),

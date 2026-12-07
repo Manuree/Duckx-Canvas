@@ -1250,8 +1250,8 @@ impl RenderOnce for CanvasStage {
         let bg = to_hsla(bg_color);
         let grid_color = theme.canvas.grid;
         let backdrop_color = to_hsla(theme.backdrop());
-        let card_shadow = (theme.panel_shadow_opacity > 0.0)
-            .then(|| theme.shadow(Elevation::Floating));
+        let card_shadow =
+            (theme.panel_shadow_opacity > 0.0).then(|| theme.shadow(Elevation::Floating));
         let shapes = self.shapes;
         let split = self.backdrop_split.map(|s| s.min(shapes.len()));
         let grid = self.grid;
@@ -1396,7 +1396,14 @@ impl RenderOnce for CanvasStage {
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, cx| {
-                            paint_shape_indices(bounds, &batch_shapes, &indices, card_shadow, window, cx);
+                            paint_shape_indices(
+                                bounds,
+                                &batch_shapes,
+                                &indices,
+                                card_shadow,
+                                window,
+                                cx,
+                            );
                         },
                     )
                     .absolute()
@@ -1666,7 +1673,13 @@ fn render_opacity_image_shape(
         canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
-                paint_shape_batch(bounds, std::slice::from_ref(&shape), card_shadow, window, cx);
+                paint_shape_batch(
+                    bounds,
+                    std::slice::from_ref(&shape),
+                    card_shadow,
+                    window,
+                    cx,
+                );
             },
         )
         .absolute()
@@ -2083,7 +2096,11 @@ fn paint_outline(
     }
 }
 
-pub(super) fn trace_outline(path: &mut PathBuilder, stage: Bounds<Pixels>, outline: &CanvasOutline) {
+pub(super) fn trace_outline(
+    path: &mut PathBuilder,
+    stage: Bounds<Pixels>,
+    outline: &CanvasOutline,
+) {
     for contour in &outline.contours {
         if contour.points.len() < 2 {
             continue;
@@ -2279,8 +2296,8 @@ fn paint_label(
                         CanvasFillRule::EvenOdd => GpuiFillRule::EvenOdd,
                         CanvasFillRule::NonZero => GpuiFillRule::NonZero,
                     };
-                    let mut fill_path =
-                        PathBuilder::default().with_style(PathStyle::Fill(FillOptions { fill_rule }));
+                    let mut fill_path = PathBuilder::default()
+                        .with_style(PathStyle::Fill(FillOptions { fill_rule }));
                     trace_outline(&mut fill_path, stage, &run.outline);
                     if let Ok(path) = fill_path.build() {
                         window.paint_path(path, to_hsla(run.color));
@@ -2390,7 +2407,10 @@ mod tests {
             hit_test_shapes(10.0, 10.0, &shapes).as_deref(),
             Some("photo")
         );
-        assert_eq!(hit_test_shapes(80.0, 80.0, &shapes).as_deref(), Some("back"));
+        assert_eq!(
+            hit_test_shapes(80.0, 80.0, &shapes).as_deref(),
+            Some("back")
+        );
     }
 
     #[test]

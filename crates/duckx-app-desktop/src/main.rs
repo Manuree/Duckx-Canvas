@@ -3,8 +3,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
-mod clipboard;
 mod clip_mask;
+mod clipboard;
 mod comic;
 mod copy_files;
 mod copy_files_modal;

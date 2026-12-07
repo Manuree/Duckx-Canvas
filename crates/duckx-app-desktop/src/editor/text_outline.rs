@@ -90,14 +90,14 @@ impl Editor {
         };
 
         let fonts = super::rasterize::collect_bundled_fonts(cx);
-        let imported = match text_to_vector_local_opts(&src_text, UI_FONT_FAMILY, fonts, split_by_color)
-        {
-            Ok(imported) => imported,
-            Err(err) => {
-                self.show_toast(SnackbarKind::Warning, err, cx);
-                return;
-            }
-        };
+        let imported =
+            match text_to_vector_local_opts(&src_text, UI_FONT_FAMILY, fonts, split_by_color) {
+                Ok(imported) => imported,
+                Err(err) => {
+                    self.show_toast(SnackbarKind::Warning, err, cx);
+                    return;
+                }
+            };
         if imported.items.is_empty() {
             self.show_toast(SnackbarKind::Warning, "No outlineable glyphs found", cx);
             return;

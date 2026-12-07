@@ -193,8 +193,9 @@ pub fn project_with_documents(
             session.document().object_payload_ref(*id),
             Some(Payload::Frame(_))
         );
-        let in_scope = isolated_group
-            .is_none_or(|group_id| duckx_core::is_in_group_subtree(session.document(), *id, group_id));
+        let in_scope = isolated_group.is_none_or(|group_id| {
+            duckx_core::is_in_group_subtree(session.document(), *id, group_id)
+        });
         (u8::from(in_scope), u8::from(!frame))
     });
     for id in visible {
@@ -220,9 +221,13 @@ pub fn project_with_documents(
                     rel_aabb,
                     hit_mask: clip_hit,
                 } => {
-                    let placed =
-                        place_clipped_world_bake(viewport, object.transform().translation, *rel_aabb);
-                    let opacity = if matches!(&payload, Payload::Image(img) if img.opacity <= 0.001) {
+                    let placed = place_clipped_world_bake(
+                        viewport,
+                        object.transform().translation,
+                        *rel_aabb,
+                    );
+                    let opacity = if matches!(&payload, Payload::Image(img) if img.opacity <= 0.001)
+                    {
                         0.0
                     } else {
                         1.0
@@ -1503,8 +1508,14 @@ fn project_visible_text_vector_runs(
             let l0 = transform.unmap_point(viewport.screen_to_world(vis_min), pivot);
             let l1 = transform.unmap_point(viewport.screen_to_world(vis_max), pivot);
             let mapped = Aabb {
-                min: Vec2::new(l0.x.min(l1.x).max(box_local.min.x), l0.y.min(l1.y).max(box_local.min.y)),
-                max: Vec2::new(l0.x.max(l1.x).min(box_local.max.x), l0.y.max(l1.y).min(box_local.max.y)),
+                min: Vec2::new(
+                    l0.x.min(l1.x).max(box_local.min.x),
+                    l0.y.min(l1.y).max(box_local.min.y),
+                ),
+                max: Vec2::new(
+                    l0.x.max(l1.x).min(box_local.max.x),
+                    l0.y.max(l1.y).min(box_local.max.y),
+                ),
             };
             if mapped.min.x >= mapped.max.x || mapped.min.y >= mapped.max.y {
                 return Vec::new();
@@ -3916,14 +3927,16 @@ mod tests {
         text.line_height = 30.0;
         text.width = 240.0;
         text.height = 60.0;
-        assert!(session
-            .exec(AddObject {
-                name: "text".into(),
-                object: NewObject::Text(text),
-                transform: Transform2D::IDENTITY,
-                parent: None,
-            })
-            .is_done());
+        assert!(
+            session
+                .exec(AddObject {
+                    name: "text".into(),
+                    object: NewObject::Text(text),
+                    transform: Transform2D::IDENTITY,
+                    parent: None,
+                })
+                .is_done()
+        );
 
         let mut cache = duckx_render::TextOutlineCache::new();
         let (shapes, _, _) = project_with_documents(
@@ -3951,14 +3964,16 @@ mod tests {
         text.line_height = 220.0;
         text.width = 600.0;
         text.height = 260.0;
-        assert!(session
-            .exec(AddObject {
-                name: "big".into(),
-                object: NewObject::Text(text),
-                transform: Transform2D::IDENTITY,
-                parent: None,
-            })
-            .is_done());
+        assert!(
+            session
+                .exec(AddObject {
+                    name: "big".into(),
+                    object: NewObject::Text(text),
+                    transform: Transform2D::IDENTITY,
+                    parent: None,
+                })
+                .is_done()
+        );
 
         let mut cache = duckx_render::TextOutlineCache::new();
         let (shapes_1, _, _) = project_with_documents(
@@ -4019,14 +4034,16 @@ mod tests {
         text.line_height = 220.0;
         text.width = 4000.0;
         text.height = 260.0;
-        assert!(session
-            .exec(AddObject {
-                name: "wide".into(),
-                object: NewObject::Text(text),
-                transform: Transform2D::IDENTITY,
-                parent: None,
-            })
-            .is_done());
+        assert!(
+            session
+                .exec(AddObject {
+                    name: "wide".into(),
+                    object: NewObject::Text(text),
+                    transform: Transform2D::IDENTITY,
+                    parent: None,
+                })
+                .is_done()
+        );
 
         let mut cache = duckx_render::TextOutlineCache::new();
         // 1) Wide viewport centered on the box: every glyph is visible.
@@ -4131,17 +4148,19 @@ mod tests {
         text.line_height = 220.0;
         text.width = 400.0;
         text.height = 260.0;
-        assert!(session
-            .exec(AddObject {
-                name: "far".into(),
-                object: NewObject::Text(text),
-                transform: Transform2D {
-                    translation: Vec2::new(10_000.0, 10_000.0),
-                    ..Transform2D::IDENTITY
-                },
-                parent: None,
-            })
-            .is_done());
+        assert!(
+            session
+                .exec(AddObject {
+                    name: "far".into(),
+                    object: NewObject::Text(text),
+                    transform: Transform2D {
+                        translation: Vec2::new(10_000.0, 10_000.0),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent: None,
+                })
+                .is_done()
+        );
 
         let mut cache = duckx_render::TextOutlineCache::new();
         let (shapes, _, _) = project_with_documents(

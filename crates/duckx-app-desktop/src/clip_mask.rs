@@ -146,7 +146,10 @@ pub(crate) fn ancestor_clip_masks_world_cached(
                 let affine = transform.to_affine(path.size());
                 let world_path = match cached_local {
                     Some(geom) => geom.as_ref().transformed(affine),
-                    None => path.resolved_geometry(transform.scale).as_ref().transformed(affine),
+                    None => path
+                        .resolved_geometry(transform.scale)
+                        .as_ref()
+                        .transformed(affine),
                 };
                 world_cache.insert(mask_id, world_path.clone());
                 (world_path, false)
@@ -361,8 +364,7 @@ impl ClipBakePool {
                         self.ready.insert(done.id, done);
                     }
                 }
-                ClipBakeEvent::Failed { id, job_key }
-                | ClipBakeEvent::Skipped { id, job_key } => {
+                ClipBakeEvent::Failed { id, job_key } | ClipBakeEvent::Skipped { id, job_key } => {
                     if self.pending.get(&id) == Some(&job_key) {
                         self.pending.remove(&id);
                     }
@@ -480,8 +482,7 @@ fn execute_clip_bake_request(req: ClipBakeRequest) -> ClipBakeEvent {
             let Some(bgra) = rgba_to_gpu_bgra(baked.width, baked.height, &baked.rgba) else {
                 return ClipBakeEvent::Failed { id, job_key };
             };
-            let hit_mask =
-                CanvasHitMask::from_bgra_alpha(baked.width, baked.height, &bgra, 256, 8);
+            let hit_mask = CanvasHitMask::from_bgra_alpha(baked.width, baked.height, &bgra, 256, 8);
             let Some((padded_width, padded_height, padded_bgra)) =
                 pad_bgra_edge_clamp(baked.width, baked.height, &bgra)
             else {
@@ -534,27 +535,18 @@ mod tests {
             opacity: 1.0,
         });
         // Native scale = max(1200/400, 600/200) = 3.0 -> zooming to 8x caps at 3.0.
-        let capped = effective_clip_scale(
-            &img_payload,
-            Some((1200, 600)),
-            8.0,
-            Transform2D::IDENTITY,
-        );
+        let capped =
+            effective_clip_scale(&img_payload, Some((1200, 600)), 8.0, Transform2D::IDENTITY);
         assert!((capped - 3.0).abs() < 1e-4);
 
         // Low-res image (100x50 over 400x200 -> 0.25) clamps to floor of 2.0 for crisp mask AA.
-        let floored = effective_clip_scale(
-            &img_payload,
-            Some((100, 50)),
-            8.0,
-            Transform2D::IDENTITY,
-        );
+        let floored =
+            effective_clip_scale(&img_payload, Some((100, 50)), 8.0, Transform2D::IDENTITY);
         assert!((floored - 2.0).abs() < 1e-4);
 
         // Vector paths always preserve the full zoom bucket.
         let path_payload = Payload::Path(VectorPath::rectangle(100.0, 100.0, 0.0));
-        let vector_scale =
-            effective_clip_scale(&path_payload, None, 8.0, Transform2D::IDENTITY);
+        let vector_scale = effective_clip_scale(&path_payload, None, 8.0, Transform2D::IDENTITY);
         assert!((vector_scale - 8.0).abs() < 1e-4);
     }
 

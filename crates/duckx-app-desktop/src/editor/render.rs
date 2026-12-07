@@ -92,7 +92,8 @@ impl Render for Editor {
         if scan_dirty {
             let mut live_svg_assets: HashSet<AssetId> = HashSet::new();
             for (_, object) in self.session.document().iter_objects() {
-                if let Some(Payload::Svg(svg)) = self.session.document().payload_ref(object.payload())
+                if let Some(Payload::Svg(svg)) =
+                    self.session.document().payload_ref(object.payload())
                 {
                     live_svg_assets.insert(svg.asset);
                 }

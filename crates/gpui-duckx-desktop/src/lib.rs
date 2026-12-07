@@ -5,8 +5,8 @@
 
 pub mod ai_providers;
 pub mod canvas;
-mod canvas_clip_mask;
 pub mod canvas_ascii;
+mod canvas_clip_mask;
 pub mod canvas_comic;
 pub mod canvas_copy_files;
 pub mod canvas_document;

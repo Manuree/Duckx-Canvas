@@ -914,10 +914,8 @@ impl RenderOnce for CanvasWorkspace {
         );
         let overflow_probe_label: SharedString = format!("+{}", visible_recent.len()).into();
         let (pill_widths, overflow_pill_width) = {
-            let width_cache = window.use_state::<HashMap<(SharedString, u32, u8), f32>>(
-                cx,
-                |_, _| HashMap::new(),
-            );
+            let width_cache = window
+                .use_state::<HashMap<(SharedString, u32, u8), f32>>(cx, |_, _| HashMap::new());
             let font_size_bits = theme.typography.size(TextSize::Xs).to_bits();
             let density_tag = match density {
                 Density::Desktop => 0u8,

@@ -557,7 +557,8 @@ impl Editor {
             .document()
             .iter_objects()
             .filter_map(|(id, object)| {
-                let Payload::Bookmark(bm) = self.session.document().payload_ref(object.payload())?
+                let Payload::Bookmark(bm) =
+                    self.session.document().payload_ref(object.payload())?
                 else {
                     return None;
                 };
@@ -952,9 +953,8 @@ impl Editor {
                         .with_icon("corner-left-up")
                         .with_shortcut("Esc"),
                 );
-                empty_items.push(
-                    ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"),
-                );
+                empty_items
+                    .push(ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"));
                 empty_items.push(ContextMenuItem::Separator);
             }
             empty_items.extend([
@@ -1080,9 +1080,7 @@ impl Editor {
                         .with_icon("layers-intersect")
                         .with_shortcut("Double-click"),
                 );
-                items.push(
-                    ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"),
-                );
+                items.push(ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"));
             }
             items.push(item);
             items.push(ContextMenuItem::Separator);
@@ -1415,9 +1413,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let items = match &menu.target {
-            NodeParamMenuTarget::Disconnect { .. } => vec![
-                ContextMenuItem::action("disconnect", "Disconnect").with_icon("unlink"),
-            ],
+            NodeParamMenuTarget::Disconnect { .. } => {
+                vec![ContextMenuItem::action("disconnect", "Disconnect").with_icon("unlink")]
+            }
             NodeParamMenuTarget::ResetParam { key } => {
                 let is_default = match self.session.document().object_payload(menu.object_id) {
                     Some(Payload::Node(node)) => node.params.is_param_default(key),

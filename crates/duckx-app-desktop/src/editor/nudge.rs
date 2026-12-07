@@ -62,7 +62,11 @@ impl Editor {
         let step = NudgeDistance::from_modifiers(control, shift).screen_px() / zoom;
         let unit = cardinal.unit();
         let world = Vec2::new(unit.x * step, unit.y * step);
-        if !offset_anchors(&mut path, &self.path_edit.points, transform.unmap_vector(world)) {
+        if !offset_anchors(
+            &mut path,
+            &self.path_edit.points,
+            transform.unmap_vector(world),
+        ) {
             return true;
         }
         let continuing = self.path_edit.nudge_burst.as_ref().is_some_and(|burst| {
@@ -99,7 +103,10 @@ fn offset_anchors(path: &mut VectorPath, selected: &[PathPointRef], local: Vec2)
     }
     let mut by_contour: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for point in selected {
-        by_contour.entry(point.contour).or_default().push(point.index);
+        by_contour
+            .entry(point.contour)
+            .or_default()
+            .push(point.index);
     }
     let mut any = false;
     for (contour, indexes) in by_contour {
@@ -122,7 +129,7 @@ fn offset_anchors(path: &mut VectorPath, selected: &[PathPointRef], local: Vec2)
 
 #[cfg(test)]
 mod tests {
-    use super::{offset_anchors, nudge_cardinal};
+    use super::{nudge_cardinal, offset_anchors};
     use crate::editor::PathPointRef;
     use duckx_core::{
         AddObject, Cardinal, NewObject, OpResult, Payload, RenameObject, Session, SetPath,
@@ -154,7 +161,10 @@ mod tests {
     }
 
     fn near(a: Vec2, b: Vec2) {
-        assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "{a} != {b}");
+        assert!(
+            (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3,
+            "{a} != {b}"
+        );
     }
 
     #[test]
@@ -174,7 +184,10 @@ mod tests {
         let stay_before = world_anchor(&session, id, 0);
         let move_before = world_anchor(&session, id, 1);
         let history_before = session.history().len();
-        let selected = [PathPointRef { contour: 0, index: 1 }];
+        let selected = [PathPointRef {
+            contour: 0,
+            index: 1,
+        }];
 
         for _ in 0..2 {
             let Payload::Path(mut path) = session.document().object_payload(id).unwrap() else {

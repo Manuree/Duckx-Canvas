@@ -108,10 +108,7 @@ mod tests {
         save_font_favorites_at(&path, &favs);
 
         let loaded = load_font_favorites_at(&path);
-        assert_eq!(
-            loaded,
-            vec!["Google Sans".to_string(), "Inter".to_string()]
-        );
+        assert_eq!(loaded, vec!["Google Sans".to_string(), "Inter".to_string()]);
 
         assert!(!toggle_font_favorite(&mut favs, "inter"));
         assert_eq!(favs, vec!["Google Sans".to_string()]);

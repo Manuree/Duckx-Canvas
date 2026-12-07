@@ -33,6 +33,8 @@ use crate::project::{project_selection_bounds, project_visual_bounds};
 #[derive(Default)]
 pub(crate) struct TextBarState {
     pub(crate) popover_open: bool,
+    /// Fill, stroke, stroke width, and corner radius.
+    pub(crate) background_open: bool,
     pub(crate) font_combobox_open: bool,
     pub(crate) weight_dropdown_open: bool,
     pub(crate) child_menu_closed_at: Option<std::time::Instant>,
@@ -44,6 +46,7 @@ impl TextBarState {
     pub(crate) fn load() -> Self {
         Self {
             popover_open: false,
+            background_open: false,
             font_combobox_open: false,
             weight_dropdown_open: false,
             child_menu_closed_at: None,
@@ -60,11 +63,16 @@ impl TextBarState {
         }
     }
 
-    pub(crate) fn close_popovers(&mut self) {
+    pub(crate) fn close_character_popover(&mut self) {
         self.popover_open = false;
         self.font_combobox_open = false;
         self.weight_dropdown_open = false;
         self.child_menu_closed_at = None;
+    }
+
+    pub(crate) fn close_popovers(&mut self) {
+        self.close_character_popover();
+        self.background_open = false;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -575,16 +583,18 @@ impl Editor {
         ObjectBar::empty()
             .id("canvas-group-bar")
             .section(primary_section)
-            .section([ObjectBarItem::icon_button("group-ungroup", "layers-linked")
-                .tooltip("Ungroup")
-                .tooltip_shortcut("Ctrl+Shift+G")
-                .on_click({
-                    move |_, cx| {
-                        view.update(cx, |this, cx| {
-                            this.ungroup_selection(cx);
-                        });
-                    }
-                })])
+            .section(
+                [ObjectBarItem::icon_button("group-ungroup", "layers-linked")
+                    .tooltip("Ungroup")
+                    .tooltip_shortcut("Ctrl+Shift+G")
+                    .on_click({
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.ungroup_selection(cx);
+                            });
+                        }
+                    })],
+            )
             .theme(theme.clone())
             .density(density)
     }
@@ -880,6 +890,25 @@ impl Editor {
         }
     }
 
+    /// Closes unrelated chrome before the dash popover opens.
+    /// Text stroke lives inside the background popover, so that popover stays up.
+    fn dismiss_chrome_around_stroke(&mut self, target: StrokeTarget) {
+        self.picker = None;
+        self.styles.presets_open = false;
+        self.styles.preset_context_menu = None;
+        if matches!(target, StrokeTarget::Text) {
+            self.text_bar.close_character_popover();
+        } else {
+            self.text_bar.close_popovers();
+        }
+    }
+
+    fn note_text_bar_child_closed(&mut self) {
+        if self.text_bar.background_open {
+            self.text_bar.child_menu_closed_at = Some(std::time::Instant::now());
+        }
+    }
+
     fn stroke_width_item(
         &self,
         dash_target: StrokeDashTarget,
@@ -910,10 +939,7 @@ impl Editor {
                         || this.styles.presets_open
                         || this.text_bar.popover_open
                     {
-                        this.picker = None;
-                        this.styles.presets_open = false;
-                        this.styles.preset_context_menu = None;
-                        this.text_bar.close_popovers();
+                        this.dismiss_chrome_around_stroke(target);
                         this.stroke_dash_open = Some(dash_target);
                         cx.notify();
                     }
@@ -927,10 +953,7 @@ impl Editor {
                     let opening = this.stroke_dash_open != Some(dash_target);
                     this.stroke_dash_open = opening.then_some(dash_target);
                     if opening {
-                        this.picker = None;
-                        this.styles.presets_open = false;
-                        this.styles.preset_context_menu = None;
-                        this.text_bar.close_popovers();
+                        this.dismiss_chrome_around_stroke(target);
                     }
                     cx.notify();
                 });
@@ -965,6 +988,7 @@ impl Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         if this.stroke_dash_open.take().is_some() {
+                            this.note_text_bar_child_closed();
                             cx.notify();
                         }
                     });
@@ -1511,35 +1535,8 @@ impl Editor {
                         }
                     }),
             ])
-            .section([
-                self.toolbar_color("text-ink", "Ink", TextChrome::Ink, ink, cx),
-                self.toolbar_color("text-fill", "Fill", TextChrome::Fill, text.fill, cx),
-                self.toolbar_color("text-stroke", "Stroke", TextChrome::Stroke, text.stroke, cx),
-            ])
-            .section([self.stroke_width_item(
-                StrokeDashTarget::Object(active_id),
-                StrokeTarget::Text,
-                StrokeFields {
-                    stroke_width: text.stroke_width,
-                    border_dashed: text.border_dashed,
-                    border_dash_length: text.border_dash_length,
-                    border_dash_gap: text.border_dash_gap,
-                },
-                cx,
-            )])
-            .section([
-                ObjectBarItem::number("text-radius", text.corner_radius, 0.0..=512.0)
-                    .integer()
-                    .icon("border-radius")
-                    .tooltip("Border radius")
-                    .on_change(move |value, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.edit_active_text(cx, |text| {
-                                text.corner_radius = value.max(0.0);
-                            });
-                        });
-                    }),
-            ])
+            .section([self.toolbar_color("text-ink", "Ink", TextChrome::Ink, ink, cx)])
+            .section([self.text_background_item(active_id, text, cx)])
             .section([self.text_create_outline_item(cx)])
             .section_with(|g| {
                 g.item(self.text_translate_item(active_id, cx))
@@ -1549,6 +1546,114 @@ impl Editor {
             })
             .theme(theme.clone())
             .density(density)
+    }
+
+    /// Fill, stroke, dash, and corner radius, tucked behind one trigger.
+    fn text_background_item(
+        &self,
+        active_id: ObjectId,
+        text: &Text,
+        cx: &mut Context<Self>,
+    ) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.text_bar.background_open;
+        let child_overlay = self.picker.is_some() || self.stroke_dash_open.is_some();
+
+        let mut trigger = ObjectBarItem::icon_button("text-background-btn", "background")
+            .selected(open)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let opening = !this.text_bar.background_open;
+                        this.text_bar.background_open = opening;
+                        this.picker = None;
+                        this.stroke_dash_open = None;
+                        if opening {
+                            this.text_bar.close_character_popover();
+                            this.styles.presets_open = false;
+                            this.styles.preset_context_menu = None;
+                            this.comic.layout_popover_open = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        if !open {
+            trigger = trigger
+                .tooltip("Background")
+                .tooltip_description("Fill, stroke, and corner radius");
+        }
+
+        let mut popover = ObjectBarItem::popover_for("text-background", trigger)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().row().align_center())
+            .consume_outside_press(!child_overlay)
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.picker.is_some()
+                            || this.stroke_dash_open.is_some()
+                            || this.text_bar.child_menu_closed_at.is_some_and(|closed| {
+                                closed.elapsed() < std::time::Duration::from_millis(80)
+                            })
+                        {
+                            return;
+                        }
+                        if this.text_bar.background_open {
+                            this.text_bar.background_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+
+        if open {
+            let fill = self.toolbar_color("text-fill", "Fill", TextChrome::Fill, text.fill, cx);
+            let stroke =
+                self.toolbar_color("text-stroke", "Stroke", TextChrome::Stroke, text.stroke, cx);
+            let stroke_width = self.stroke_width_item(
+                StrokeDashTarget::Object(active_id),
+                StrokeTarget::Text,
+                StrokeFields {
+                    stroke_width: text.stroke_width,
+                    border_dashed: text.border_dashed,
+                    border_dash_length: text.border_dash_length,
+                    border_dash_gap: text.border_dash_gap,
+                },
+                cx,
+            );
+            let radius = ObjectBarItem::number("text-radius", text.corner_radius, 0.0..=512.0)
+                .integer()
+                .icon("border-radius")
+                .tooltip("Corner radius")
+                .on_change({
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_text(cx, |text| {
+                                text.corner_radius = value.max(0.0);
+                            });
+                        });
+                    }
+                });
+            popover = popover.content(move |theme, density| {
+                Row::new()
+                    .gap_medium()
+                    .align_center(true)
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(ObjectBarItem::from(fill).into_any_element(theme, density))
+                    .child(ObjectBarItem::from(stroke).into_any_element(theme, density))
+                    .child(ObjectBarItem::from(stroke_width).into_any_element(theme, density))
+                    .child(ObjectBarItem::from(radius).into_any_element(theme, density))
+                    .into_any_element()
+            });
+        }
+
+        popover
     }
 
     /// Character & Paragraph popover: font family combobox with favorites, weight,
@@ -1590,6 +1695,8 @@ impl Editor {
                         if opening {
                             this.picker = None;
                             this.stroke_dash_open = None;
+                            this.text_bar.background_open = false;
+                            this.text_bar.child_menu_closed_at = None;
                             this.styles.presets_open = false;
                             this.styles.preset_context_menu = None;
                         } else {
@@ -1877,30 +1984,26 @@ impl Editor {
                                         .theme(theme.clone()),
                                 )
                                 .child(
-                                    NumberInput::new(
-                                        "text-line-height",
-                                        line_height,
-                                        1.0..=2048.0,
-                                    )
-                                    .integer()
-                                    .compact()
-                                    .show_steppers(false)
-                                    .show_label(false)
-                                    .tooltip("Line height")
-                                    .width(NumberInput::compact_digits_width(3, theme, density))
-                                    .on_change({
-                                        let view = view.clone();
-                                        move |value, _, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.edit_active_text(cx, |text| {
-                                                    text.line_height = value.max(1.0);
-                                                    text.ensure_height_for_content();
+                                    NumberInput::new("text-line-height", line_height, 1.0..=2048.0)
+                                        .integer()
+                                        .compact()
+                                        .show_steppers(false)
+                                        .show_label(false)
+                                        .tooltip("Line height")
+                                        .width(NumberInput::compact_digits_width(3, theme, density))
+                                        .on_change({
+                                            let view = view.clone();
+                                            move |value, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.edit_active_text(cx, |text| {
+                                                        text.line_height = value.max(1.0);
+                                                        text.ensure_height_for_content();
+                                                    });
                                                 });
-                                            });
-                                        }
-                                    })
-                                    .theme(theme.clone())
-                                    .density(density),
+                                            }
+                                        })
+                                        .theme(theme.clone())
+                                        .density(density),
                                 ),
                         )
                         .into_any_element()
@@ -3375,7 +3478,14 @@ impl Editor {
                             None
                         } else {
                             this.stroke_dash_open = None;
-                            this.text_bar.close_popovers();
+                            let keep_background =
+                                matches!(which, TextChrome::Fill | TextChrome::Stroke)
+                                    && this.text_bar.background_open;
+                            if keep_background {
+                                this.text_bar.close_character_popover();
+                            } else {
+                                this.text_bar.close_popovers();
+                            }
                             this.styles.presets_open = false;
                             this.styles.preset_context_menu = None;
                             this.comic.layout_popover_open = false;
@@ -3390,6 +3500,9 @@ impl Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         if this.picker == Some(which) {
+                            if matches!(which, TextChrome::Fill | TextChrome::Stroke) {
+                                this.note_text_bar_child_closed();
+                            }
                             this.picker = None;
                             cx.notify();
                         }

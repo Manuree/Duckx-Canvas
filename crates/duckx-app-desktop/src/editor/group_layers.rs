@@ -285,12 +285,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn select_layer_row(
-        &mut self,
-        id: ObjectId,
-        shift: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn select_layer_row(&mut self, id: ObjectId, shift: bool, cx: &mut Context<Self>) {
         let doc = self.session.document();
         if doc.object(id).is_none() {
             return;
@@ -339,10 +334,9 @@ impl Editor {
         }
         let doc = self.session.document();
         let isolated = self.session.isolated_group();
-        let geometry = self
-            .group_layers
-            .geometry
-            .unwrap_or_else(|| initial_group_layers_geometry(viewport, density, self.chrome.assets_open));
+        let geometry = self.group_layers.geometry.unwrap_or_else(|| {
+            initial_group_layers_geometry(viewport, density, self.chrome.assets_open)
+        });
         let view = cx.entity();
 
         let mut breadcrumb_row = Frame::medium()
@@ -717,8 +711,8 @@ fn initial_group_layers_geometry(
 mod tests {
     use super::*;
     use duckx_core::{
-        AddObject, GroupObjects, MakeClippingMask, NewObject, OpResult, Session, Transform2D,
-        Vec2, VectorPath,
+        AddObject, GroupObjects, MakeClippingMask, NewObject, OpResult, Session, Transform2D, Vec2,
+        VectorPath,
     };
 
     #[test]
@@ -752,9 +746,7 @@ mod tests {
         let OpResult::Done(clip) = session.exec(MakeClippingMask { ids: vec![a, b] }) else {
             panic!("make clip");
         };
-        let OpResult::Done(outer) = session.exec(GroupObjects {
-            ids: vec![clip, c],
-        }) else {
+        let OpResult::Done(outer) = session.exec(GroupObjects { ids: vec![clip, c] }) else {
             panic!("group outer");
         };
 
