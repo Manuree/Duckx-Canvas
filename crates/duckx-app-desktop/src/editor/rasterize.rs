@@ -99,7 +99,7 @@ impl Editor {
         if ids.is_empty() {
             self.show_toast(
                 SnackbarKind::Warning,
-                "Select an image, shape, text, vector, comic grid, or clip group to rasterize",
+                "Select an image, shape, text, vector, comic grid, or group to rasterize",
                 cx,
             );
             return;
@@ -123,7 +123,7 @@ impl Editor {
         if collected.items.is_empty() {
             self.show_toast(
                 SnackbarKind::Warning,
-                "Nothing rasterizable in this Clip Group",
+                "Nothing rasterizable in this selection",
                 cx,
             );
             return;
@@ -345,7 +345,7 @@ mod tests {
         let mut clip = Group::new(40.0, 40.0);
         clip.clip = true;
         assert!(is_rasterizable(&Payload::Group(clip)));
-        assert!(!is_rasterizable(&Payload::Group(Group::new(40.0, 40.0))));
+        assert!(is_rasterizable(&Payload::Group(Group::new(40.0, 40.0))));
         assert!(!is_rasterizable(&Payload::Frame(Frame::new(100.0, 100.0))));
         assert!(!is_rasterizable(&Payload::Bookmark(Bookmark::new(
             "Bookmark",
@@ -403,5 +403,58 @@ mod tests {
         assert!(!resolved.contains(&photo));
         // Back-to-front: comic was created before the clip group.
         assert_eq!(resolved, vec![comic, group]);
+    }
+
+    #[test]
+    fn resolve_and_replace_regular_group_in_one_undo_step() {
+        use duckx_core::{GroupObjects, ReplaceObjectsWithImage};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(a) = session.exec(AddObject {
+            name: "a".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add a");
+        };
+        let OpResult::Done(b) = session.exec(AddObject {
+            name: "b".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(60.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add b");
+        };
+        let OpResult::Done(group) = session.exec(GroupObjects { ids: vec![a, b] }) else {
+            panic!("group");
+        };
+
+        let resolved = resolve_rasterize_ids(session.document(), [group]);
+        assert_eq!(resolved, vec![group]);
+
+        let OpResult::Done(replaced) = session.exec(ReplaceObjectsWithImage {
+            name: "Group-raster.png".into(),
+            width: 100.0,
+            height: 40.0,
+            bytes: vec![1, 2, 3, 4],
+            transform: Transform2D::IDENTITY,
+            parent: None,
+            remove_ids: resolved,
+        }) else {
+            panic!("replace group");
+        };
+        assert!(session.document().object(replaced).is_some());
+        assert!(session.document().object(group).is_none());
+        assert!(session.document().object(a).is_none());
+        assert!(session.document().object(b).is_none());
+
+        assert!(session.undo());
+        assert!(session.document().object(group).is_some());
+        assert!(session.document().object(a).is_some());
+        assert!(session.document().object(b).is_some());
     }
 }

@@ -13,11 +13,19 @@ impl Editor {
         let viewport = self.session.context().viewport();
         let zoom = viewport.zoom();
         let view = cx.entity();
+        let isolated = self.session.isolated_group();
+        let in_isolation_scope = |id: ObjectId| {
+            isolated.is_none_or(|group_id| duckx_core::is_in_group_subtree(doc, id, group_id))
+        };
 
-        let has_connections = doc.connection_count() > 0;
+        let has_connections = doc
+            .iter_connections()
+            .any(|(_, c)| in_isolation_scope(c.from_object) && in_isolation_scope(c.to_object));
         let has_nodes = doc
             .iter_objects()
-            .any(|(id, _)| matches!(doc.object_payload(id), Some(Payload::Node(_))));
+            .any(|(id, _)| {
+                in_isolation_scope(id) && matches!(doc.object_payload(id), Some(Payload::Node(_)))
+            });
         let get_socket_mode = self.session.context().tool() == ToolKind::Node
             && self.nodes.tool_mode == NodeToolMode::GetSocket;
 
@@ -140,6 +148,9 @@ impl Editor {
         let drag_insert_wire = self.drag_splice_wire();
         let mut insert_marker: Option<(Point<Pixels>, Point<Pixels>)> = None;
         for (cid, conn) in doc.iter_connections() {
+            if !in_isolation_scope(conn.from_object) || !in_isolation_scope(conn.to_object) {
+                continue;
+            }
             if moving_wire
                 .as_ref()
                 .is_some_and(|band| band.connection == cid)
@@ -268,6 +279,9 @@ impl Editor {
 
         // 3. Connected socket chips on non-node canvas objects (e.g. source-only Image objects).
         for (obj_id, _) in doc.iter_objects() {
+            if !in_isolation_scope(obj_id) {
+                continue;
+            }
             let Some(payload) = doc.object_payload(obj_id) else {
                 continue;
             };
@@ -370,7 +384,7 @@ impl Editor {
         let node_cards = node_card_paint_order(
             doc.iter_objects()
                 .filter_map(|(obj_id, _)| match doc.object_payload(obj_id) {
-                    Some(Payload::Node(node)) => Some((obj_id, node)),
+                    Some(Payload::Node(node)) if in_isolation_scope(obj_id) => Some((obj_id, node)),
                     _ => None,
                 }),
             |id| selection.contains(id),

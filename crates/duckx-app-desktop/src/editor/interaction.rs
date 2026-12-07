@@ -216,19 +216,29 @@ impl Editor {
                     return;
                 }
                 let alt = pointer.alt || window.modifiers().alt;
-                if !alt
-                    && let Some(id) = pointer.hit.as_deref().and_then(parse_object_key)
-                    && self.try_interactive_card_pointer_down(
-                        id,
-                        pointer.position,
-                        pointer.shift,
-                        alt,
-                        pointer.click_count,
-                        window,
-                        cx,
-                    )
-                {
-                    return;
+                if let Some(raw_id) = pointer.hit.as_deref().and_then(parse_object_key) {
+                    let doc = self.session.document();
+                    let resolved = resolve_in_scope(doc, raw_id, self.session.isolated_group());
+                    if let Some(target_id) = resolved {
+                        if is_group(doc, target_id) {
+                            if pointer.click_count >= 2 && !alt && !pointer.shift {
+                                self.enter_group_level(target_id, Some(raw_id), cx);
+                                return;
+                            }
+                        } else if !alt
+                            && self.try_interactive_card_pointer_down(
+                                target_id,
+                                pointer.position,
+                                pointer.shift,
+                                alt,
+                                pointer.click_count,
+                                window,
+                                cx,
+                            )
+                        {
+                            return;
+                        }
+                    }
                 }
                 self.begin_select(pointer, window, cx);
             }
@@ -258,6 +268,14 @@ impl Editor {
             self.cut_wire(wire_id, cx);
             return;
         }
+        if self.session.isolated_group().is_some()
+            && pointer.click_count >= 2
+            && !pointer.shift
+            && !alt
+        {
+            self.exit_group_level(cx);
+            return;
+        }
         self.nodes.hovered_wire = None;
         let previous = self.session.selection().iter().collect();
         if !pointer.shift {
@@ -283,9 +301,15 @@ impl Editor {
         alt: bool,
         screen: Vec2,
     ) -> bool {
-        // Match Document::hit_test: canvas hits leaf shapes, but select the
-        // outermost Group so Clip Group mask+content stay one transform block.
-        let id = outermost_group(self.session.document(), id).unwrap_or(id);
+        // Resolve the hit object at the active group scope (outermost group when at
+        // top level, or direct child of `isolated_group` when editing inside a group).
+        let Some(id) = resolve_in_scope(
+            self.session.document(),
+            id,
+            self.session.isolated_group(),
+        ) else {
+            return false;
+        };
         let key_candidate = (!alt
             && !shift
             && self.session.selection().len() >= 2
@@ -331,9 +355,10 @@ impl Editor {
         ]) else {
             return;
         };
-        let hits = promote_to_outer_groups(
+        let hits = promote_in_scope(
             self.session.document(),
             self.session.document().query_viewport(bounds),
+            self.session.isolated_group(),
         );
         if marquee.extend {
             self.session.select_extend(hits);
@@ -674,6 +699,15 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.session.isolated_group().is_some() {
+            self.exit_group_level(cx);
+            return;
+        }
+        if self.group_layers.open {
+            self.group_layers.open = false;
+            cx.notify();
+            return;
+        }
         if self.session.context().tool() != ToolKind::Select {
             self.set_tool("select", window, cx);
         }
@@ -720,22 +754,36 @@ impl Editor {
                 alt,
                 click_count,
             } => {
-                if let Some(id) = parse_object_key(id.as_ref()) {
+                if let Some(raw_id) = parse_object_key(id.as_ref()) {
                     let alt = alt || window.modifiers().alt;
-                    if !alt
-                        && self.try_interactive_card_pointer_down(
-                            id,
-                            at,
-                            shift,
-                            alt,
-                            click_count,
-                            window,
-                            cx,
-                        )
-                    {
-                        return;
+                    let doc = self.session.document();
+                    let resolved = resolve_in_scope(doc, raw_id, self.session.isolated_group());
+                    if let Some(target_id) = resolved {
+                        if is_group(doc, target_id) {
+                            if click_count >= 2 && !alt && !shift {
+                                self.enter_group_level(target_id, Some(raw_id), cx);
+                                return;
+                            }
+                        } else if !alt
+                            && self.try_interactive_card_pointer_down(
+                                target_id,
+                                at,
+                                shift,
+                                alt,
+                                click_count,
+                                window,
+                                cx,
+                            )
+                        {
+                            return;
+                        }
                     }
-                    self.arm_object_drag(id, shift, alt, Vec2::new(at.x.as_f32(), at.y.as_f32()));
+                    self.arm_object_drag(
+                        raw_id,
+                        shift,
+                        alt,
+                        Vec2::new(at.x.as_f32(), at.y.as_f32()),
+                    );
                 }
             }
             CanvasGesture::Scale { id, handle, at } => {

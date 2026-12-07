@@ -213,6 +213,9 @@ impl Editor {
         density: Density,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.session.isolated_group().is_some() {
+            return None;
+        }
         let document = self.session.document();
         let viewport = self.session.context().viewport();
         let zoom = viewport.zoom();

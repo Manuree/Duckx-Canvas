@@ -128,6 +128,7 @@ pub struct CanvasWorkspace {
     settings_open: bool,
     active_tool: SharedString,
     shapes: Vec<CanvasShape>,
+    backdrop_split: Option<usize>,
     selections: Vec<CanvasSelection>,
     bookmarks: Vec<BookmarkEntry>,
     recent_files: Vec<RecentDocumentEntry>,
@@ -369,6 +370,7 @@ impl CanvasWorkspace {
             settings_open: false,
             active_tool: "select".into(),
             shapes: Vec::new(),
+            backdrop_split: None,
             selections: Vec::new(),
             bookmarks: Vec::new(),
             recent_files: Vec::new(),
@@ -456,6 +458,11 @@ impl CanvasWorkspace {
 
     pub fn shapes(mut self, shapes: Vec<CanvasShape>) -> Self {
         self.shapes = shapes;
+        self
+    }
+
+    pub fn backdrop_split(mut self, split: Option<usize>) -> Self {
+        self.backdrop_split = split;
         self
     }
 
@@ -1009,11 +1016,14 @@ impl RenderOnce for CanvasWorkspace {
 
         let stage_bounds = Rc::new(Cell::new(None));
         let shared_shapes: Rc<[CanvasShape]> = Rc::from(self.shapes);
+        let backdrop_split = self.backdrop_split;
+        let hit_start = backdrop_split.map_or(0, |s| s.min(shared_shapes.len()));
         let secondary = self
             .on_pointer_down
             .clone()
             .map(|cb| (cb, Rc::clone(&shared_shapes)));
         let mut stage = CanvasStage::from_shared(shared_shapes)
+            .backdrop_split(backdrop_split)
             .grid(self.grid)
             .crosshair(placing)
             .reported_size(self.stage_size)
@@ -1122,7 +1132,7 @@ impl RenderOnce for CanvasWorkspace {
                             ev.modifiers,
                             ev.click_count,
                             PointerButton::Secondary,
-                            &shapes,
+                            &shapes[hit_start..],
                         ),
                         window,
                         cx,

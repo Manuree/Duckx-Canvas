@@ -206,6 +206,7 @@ impl Editor {
         grid.gap = style.gap;
 
         let name = format!("Comic Grid {}", self.session.document().object_count() + 1);
+        let parent = self.session.isolated_group();
         let added = self.session.exec(AddObject {
             name,
             object: NewObject::ComicGrid(grid),
@@ -213,7 +214,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         if let OpResult::Done(id) = added {
             self.session.select_only(id);

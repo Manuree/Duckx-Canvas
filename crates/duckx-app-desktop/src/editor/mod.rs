@@ -16,6 +16,7 @@ mod flip;
 mod focus;
 mod frame;
 mod frame_sync;
+mod group_layers;
 mod helpers;
 mod image_save;
 mod inline_edit;
@@ -73,8 +74,8 @@ use duckx_core::{
     },
     draw_line_styled, draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke,
     expand_frame_members, flood_fill, frames_fully_containing, is_clip_group, is_group,
-    objects_sharing_style, outermost_group, pen_stamp, pen_stroke, pick, primary_style_fill,
-    promote_to_outer_groups, snap_to_nearest_boundary, style_signature,
+    objects_sharing_style, pen_stamp, pen_stroke, pick, primary_style_fill, promote_in_scope,
+    resolve_in_scope, snap_to_nearest_boundary, style_signature,
 };
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
@@ -1039,6 +1040,7 @@ pub struct Editor {
     /// Ratio lock for the bottom-left dimension field. Stays across selection changes.
     dimension_linked: bool,
     pub(crate) align: align::AlignUiState,
+    pub(crate) group_layers: group_layers::GroupLayersState,
     pub(crate) render_sync: RenderSyncCache,
 }
 
@@ -1104,6 +1106,7 @@ impl Editor {
             embed_link: embed_link::EmbedLinkUiState::new(cx.focus_handle()),
             dimension_linked: false,
             align: align::AlignUiState::default(),
+            group_layers: group_layers::GroupLayersState::default(),
             render_sync: RenderSyncCache::default(),
         };
         editor.register_close_handler(window, cx);
@@ -1264,6 +1267,7 @@ impl Editor {
         self.custom_png.close_popovers();
         self.embed_link.close_popovers();
         self.align.close_popovers();
+        self.group_layers.close_popovers();
     }
 
     pub(crate) fn clear_document_transient_state(&mut self) {
@@ -1303,6 +1307,7 @@ impl Editor {
         self.cancel_text_extractions();
         self.text_translate.reset();
         self.snap.reset();
+        self.group_layers.reset();
         self.task_ui.reset_document_state();
         self.path_cache.clear();
         self.text_outline_cache.clear();

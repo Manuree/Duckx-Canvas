@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use duckx_core::{
     AssetId, Document, ObjectId, Payload, Rgba, Transform2D, Vec2, clip_content_ids,
-    clip_mask_id, is_clip_group,
+    clip_mask_id, group_ancestors, group_members, is_clip_group, is_group,
 };
 
 use crate::decode::DecodedImage;
@@ -34,7 +34,37 @@ pub fn is_rasterizable(payload: &Payload) -> bool {
             | Payload::Line(_)
             | Payload::Draw(_)
             | Payload::ComicGrid(_)
-    ) || matches!(payload, Payload::Group(group) if group.clip)
+            | Payload::Group(_)
+    )
+}
+
+fn group_has_rasterizable_content(
+    document: &Document,
+    group_id: ObjectId,
+    visited: &mut HashSet<ObjectId>,
+) -> bool {
+    if !visited.insert(group_id) || !is_group(document, group_id) {
+        return false;
+    }
+    if is_clip_group(document, group_id) {
+        if clip_mask_id(document, group_id).is_none() {
+            return false;
+        }
+        return clip_content_ids(document, group_id)
+            .into_iter()
+            .any(|id| match document.object_payload(id) {
+                Some(Payload::Group(_)) => group_has_rasterizable_content(document, id, visited),
+                Some(payload) => is_rasterizable(&payload),
+                None => false,
+            });
+    }
+    group_members(document, group_id)
+        .into_iter()
+        .any(|id| match document.object_payload(id) {
+            Some(Payload::Group(_)) => group_has_rasterizable_content(document, id, visited),
+            Some(payload) => is_rasterizable(&payload),
+            None => false,
+        })
 }
 
 /// Builds the output object name for a rasterized selection.
@@ -74,14 +104,15 @@ fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'
     }
 }
 
-/// Collapses Clip Group members to their parent group, drops non-rasterizable
-/// items and duplicates, and sorts back-to-front in stack order.
+/// Collapses Clip Group members to their parent Clip Group, deduplicates descendants
+/// when an enclosing Group is also selected, drops non-rasterizable or empty groups,
+/// and sorts back-to-front in stack order.
 pub fn resolve_rasterize_ids(
     document: &Document,
     selected: impl IntoIterator<Item = ObjectId>,
 ) -> Vec<ObjectId> {
-    let mut entries: Vec<(i32, u32, u32, ObjectId)> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut candidates: Vec<ObjectId> = Vec::new();
+    let mut candidate_set = HashSet::new();
     for id in selected {
         let resolved = if is_clip_group(document, id) {
             id
@@ -92,7 +123,20 @@ pub fn resolve_rasterize_ids(
         } else {
             id
         };
-        if !seen.insert(resolved) {
+        if !candidate_set.insert(resolved) {
+            continue;
+        }
+        candidates.push(resolved);
+    }
+
+    let mut entries: Vec<(i32, u32, u32, ObjectId)> = Vec::new();
+    for resolved in candidates {
+        // If an enclosing group is also in `candidate_set`, skip this descendant so
+        // marquee or stack-order sweeps never rasterize both the group and its children.
+        if group_ancestors(document, resolved)
+            .into_iter()
+            .any(|ancestor| candidate_set.contains(&ancestor))
+        {
             continue;
         }
         let Some(object) = document.object(resolved) else {
@@ -102,6 +146,11 @@ pub fn resolve_rasterize_ids(
             continue;
         };
         if !is_rasterizable(&payload) {
+            continue;
+        }
+        if matches!(payload, Payload::Group(_))
+            && !group_has_rasterizable_content(document, resolved, &mut HashSet::new())
+        {
             continue;
         }
         entries.push((
@@ -292,6 +341,112 @@ fn raster_item_kind_for_payload(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_clip_content_member(
+    document: &Document,
+    member_id: ObjectId,
+    mask_affine: duckx_geom::Affine,
+    mask_geom: &duckx_core::PathData,
+    fallback_fill: Rgba,
+    default_font_family: &str,
+    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
+    local_cache: &mut HashMap<AssetId, DecodedImage>,
+    items: &mut Vec<RasterItem>,
+    has_text: &mut bool,
+    visited: &mut HashSet<ObjectId>,
+) -> Result<(), String> {
+    let Some(content_obj) = document.object(member_id) else {
+        return Ok(());
+    };
+    let Some(payload) = document.object_payload(member_id) else {
+        return Ok(());
+    };
+    if let Payload::Group(_) = &payload {
+        if !visited.insert(member_id) {
+            return Ok(());
+        }
+        if is_clip_group(document, member_id) {
+            push_clip_group_raster_items(
+                document,
+                member_id,
+                fallback_fill,
+                default_font_family,
+                decoded_lookup,
+                local_cache,
+                items,
+                has_text,
+            )?;
+            return Ok(());
+        }
+        for child_id in group_members(document, member_id) {
+            push_clip_content_member(
+                document,
+                child_id,
+                mask_affine,
+                mask_geom,
+                fallback_fill,
+                default_font_family,
+                decoded_lookup,
+                local_cache,
+                items,
+                has_text,
+                visited,
+            )?;
+        }
+        return Ok(());
+    }
+    if let Payload::Image(image) = &payload {
+        let Some(decoded) =
+            resolve_decoded_image(document, image.asset, decoded_lookup, local_cache)
+        else {
+            return Err("Rasterize failed: could not decode clipped image".into());
+        };
+        let image_size = Vec2::new(image.width, image.height);
+        let image_affine = content_obj.transform().to_affine(image_size);
+        let mask_to_local = image_affine.inverse() * mask_affine;
+        let mask = MaskShape::Path(mask_geom.clone());
+        let Some(baked) = rasterize_masked_image(&MaskedImageOptions {
+            source_rgba: &decoded.rgba,
+            src_w: decoded.width,
+            src_h: decoded.height,
+            mask: &mask,
+            fit: FitMode::Stretch,
+            coverage: Coverage::AntiAliased,
+            content_offset: (0.0, 0.0),
+            content_scale: 1.0,
+            rotation_radians: content_obj.transform().rotation,
+            pivot: (image.width * 0.5, image.height * 0.5),
+            max_dim: 4096.0,
+            mask_to_local: Some(mask_to_local),
+            content_bounds: Some((0.0, 0.0, image.width, image.height)),
+        }) else {
+            return Err("Rasterize failed: could not bake clipped image".into());
+        };
+        items.push(clipped_image_raster_item(
+            content_obj.transform(),
+            image,
+            &baked,
+        ));
+        return Ok(());
+    }
+    if let Some(kind) = raster_item_kind_for_payload(
+        document,
+        &payload,
+        fallback_fill,
+        default_font_family,
+        decoded_lookup,
+        local_cache,
+        has_text,
+    )? {
+        items.push(RasterItem {
+            transform: content_obj.transform(),
+            kind,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_clip_group_raster_items(
     document: &Document,
     group_id: ObjectId,
@@ -316,46 +471,73 @@ fn push_clip_group_raster_items(
     let mask_geom = mask_path
         .resolved_geometry(mask_obj.transform().scale)
         .into_owned();
+    let mut visited = HashSet::from([group_id]);
 
     for content_id in clip_content_ids(document, group_id) {
-        let Some(content_obj) = document.object(content_id) else {
+        push_clip_content_member(
+            document,
+            content_id,
+            mask_affine,
+            &mask_geom,
+            fallback_fill,
+            default_font_family,
+            decoded_lookup,
+            local_cache,
+            items,
+            has_text,
+            &mut visited,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_group_raster_items(
+    document: &Document,
+    group_id: ObjectId,
+    fallback_fill: Rgba,
+    default_font_family: &str,
+    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
+    local_cache: &mut HashMap<AssetId, DecodedImage>,
+    items: &mut Vec<RasterItem>,
+    has_text: &mut bool,
+    visited: &mut HashSet<ObjectId>,
+) -> Result<(), String> {
+    if !visited.insert(group_id) || !is_group(document, group_id) {
+        return Ok(());
+    }
+    for member_id in group_members(document, group_id) {
+        let Some(member_obj) = document.object(member_id) else {
             continue;
         };
-        let Some(payload) = document.object_payload(content_id) else {
+        let Some(payload) = document.object_payload(member_id) else {
             continue;
         };
-        if let Payload::Image(image) = &payload {
-            let Some(decoded) =
-                resolve_decoded_image(document, image.asset, decoded_lookup, local_cache)
-            else {
-                return Err("Rasterize failed: could not decode clipped image".into());
-            };
-            let image_size = Vec2::new(image.width, image.height);
-            let image_affine = content_obj.transform().to_affine(image_size);
-            let mask_to_local = image_affine.inverse() * mask_affine;
-            let mask = MaskShape::Path(mask_geom.clone());
-            let Some(baked) = rasterize_masked_image(&MaskedImageOptions {
-                source_rgba: &decoded.rgba,
-                src_w: decoded.width,
-                src_h: decoded.height,
-                mask: &mask,
-                fit: FitMode::Stretch,
-                coverage: Coverage::AntiAliased,
-                content_offset: (0.0, 0.0),
-                content_scale: 1.0,
-                rotation_radians: content_obj.transform().rotation,
-                pivot: (image.width * 0.5, image.height * 0.5),
-                max_dim: 4096.0,
-                mask_to_local: Some(mask_to_local),
-                content_bounds: Some((0.0, 0.0, image.width, image.height)),
-            }) else {
-                return Err("Rasterize failed: could not bake clipped image".into());
-            };
-            items.push(clipped_image_raster_item(
-                content_obj.transform(),
-                image,
-                &baked,
-            ));
+        if matches!(&payload, Payload::Group(group) if group.clip) {
+            push_clip_group_raster_items(
+                document,
+                member_id,
+                fallback_fill,
+                default_font_family,
+                decoded_lookup,
+                local_cache,
+                items,
+                has_text,
+            )?;
+            continue;
+        }
+        if matches!(&payload, Payload::Group(_)) {
+            push_group_raster_items(
+                document,
+                member_id,
+                fallback_fill,
+                default_font_family,
+                decoded_lookup,
+                local_cache,
+                items,
+                has_text,
+                visited,
+            )?;
             continue;
         }
         if let Some(kind) = raster_item_kind_for_payload(
@@ -368,7 +550,7 @@ fn push_clip_group_raster_items(
             has_text,
         )? {
             items.push(RasterItem {
-                transform: content_obj.transform(),
+                transform: member_obj.transform(),
                 kind,
             });
         }
@@ -423,6 +605,20 @@ pub fn collect_document_raster_items(
                 &mut local_cache,
                 &mut items,
                 &mut has_text,
+            )?;
+            continue;
+        }
+        if matches!(&payload, Payload::Group(_)) {
+            push_group_raster_items(
+                document,
+                id,
+                fallback_fill,
+                default_font_family,
+                &decoded_lookup,
+                &mut local_cache,
+                &mut items,
+                &mut has_text,
+                &mut HashSet::new(),
             )?;
             continue;
         }
@@ -561,5 +757,137 @@ mod tests {
         };
         let resolved = resolve_rasterize_ids(session.document(), [mask, photo, group]);
         assert_eq!(resolved, vec![group]);
+    }
+
+    #[test]
+    fn resolve_and_rasterize_regular_and_nested_groups() {
+        use duckx_core::{Bookmark, DeleteObjectIds, GroupObjects};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add a");
+        };
+        let OpResult::Done(b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(50.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add b");
+        };
+        let OpResult::Done(c) = session.exec(AddObject {
+            name: "C".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(110.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add c");
+        };
+        let OpResult::Done(inner) = session.exec(GroupObjects { ids: vec![a, b] }) else {
+            panic!("inner");
+        };
+        let OpResult::Done(outer) = session.exec(GroupObjects {
+            ids: vec![inner, c],
+        }) else {
+            panic!("outer");
+        };
+
+        // Selecting a single child inside a regular group stays on that child.
+        assert_eq!(resolve_rasterize_ids(session.document(), [a]), vec![a]);
+
+        // Selecting outer + descendants deduplicates to outer only.
+        assert_eq!(
+            resolve_rasterize_ids(session.document(), [a, b, inner, c, outer]),
+            vec![outer]
+        );
+
+        // Rasterizing the outer group composites all nested members.
+        let out = rasterize_document_objects(
+            session.document(),
+            &[outer],
+            &DocumentRasterOptions::default(),
+        )
+        .expect("rasterize outer group");
+        assert!(out.pixel_width >= 150);
+        assert!(out.pixel_height >= 40);
+        assert!(out.encoded_bytes.starts_with(b"\x89PNG"));
+
+        // Empty or non-visual groups (only Bookmark) are skipped by resolve_rasterize_ids.
+        let OpResult::Done(bm1) = session.exec(AddObject {
+            name: "BM1".into(),
+            object: NewObject::Bookmark(Bookmark::new(
+                "One",
+                Rgba::BLACK,
+                Rgba::new(1.0, 1.0, 1.0, 1.0),
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("bm1");
+        };
+        let OpResult::Done(bm2) = session.exec(AddObject {
+            name: "BM2".into(),
+            object: NewObject::Bookmark(Bookmark::new(
+                "Two",
+                Rgba::BLACK,
+                Rgba::new(1.0, 1.0, 1.0, 1.0),
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("bm2");
+        };
+        let OpResult::Done(bm_group) = session.exec(GroupObjects {
+            ids: vec![bm1, bm2],
+        }) else {
+            panic!("bm_group");
+        };
+        assert!(resolve_rasterize_ids(session.document(), [bm_group]).is_empty());
+
+        let OpResult::Done(e1) = session.exec(AddObject {
+            name: "E1".into(),
+            object: NewObject::Path(VectorPath::rectangle(20.0, 20.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("e1");
+        };
+        let OpResult::Done(e2) = session.exec(AddObject {
+            name: "E2".into(),
+            object: NewObject::Path(VectorPath::rectangle(20.0, 20.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("e2");
+        };
+        let OpResult::Done(empty_group) = session.exec(GroupObjects { ids: vec![e1, e2] }) else {
+            panic!("empty group");
+        };
+        assert!(
+            session
+                .exec(DeleteObjectIds { ids: vec![e1, e2] })
+                .is_done()
+        );
+        assert!(resolve_rasterize_ids(session.document(), [empty_group]).is_empty());
+
+        // Headless empty-target sweep still includes outer regular group once.
+        let out_all = rasterize_document_objects(
+            session.document(),
+            &[],
+            &DocumentRasterOptions::default(),
+        )
+        .expect("rasterize all");
+        assert!(out_all.pixel_width >= 150);
     }
 }

@@ -902,6 +902,7 @@ struct GridLattice {
 #[derive(IntoElement)]
 pub struct CanvasStage {
     shapes: Rc<[CanvasShape]>,
+    backdrop_split: Option<usize>,
     grid: Option<CanvasGrid>,
     crosshair: bool,
     reported_size: Size<Pixels>,
@@ -927,6 +928,7 @@ impl CanvasStage {
     pub(crate) fn from_shared(shapes: Rc<[CanvasShape]>) -> Self {
         Self {
             shapes,
+            backdrop_split: None,
             grid: None,
             crosshair: false,
             reported_size: Size {
@@ -950,6 +952,14 @@ impl CanvasStage {
 
     pub fn grid(mut self, grid: Option<CanvasGrid>) -> Self {
         self.grid = grid;
+        self
+    }
+
+    /// Paints a Settings-style `theme.backdrop()` scrim after `split` shapes so
+    /// background shapes (`..split`) are dimmed and non-interactive while shapes
+    /// at `split..` paint above the backdrop.
+    pub fn backdrop_split(mut self, split: Option<usize>) -> Self {
+        self.backdrop_split = split;
         self
     }
 
@@ -1239,9 +1249,11 @@ impl RenderOnce for CanvasStage {
         let bg_color = theme.canvas.bg;
         let bg = to_hsla(bg_color);
         let grid_color = theme.canvas.grid;
+        let backdrop_color = to_hsla(theme.backdrop());
         let card_shadow = (theme.panel_shadow_opacity > 0.0)
             .then(|| theme.shadow(Elevation::Floating));
         let shapes = self.shapes;
+        let split = self.backdrop_split.map(|s| s.min(shapes.len()));
         let grid = self.grid;
         let bounds_cell = Rc::new(Cell::new(None));
         let paint_shapes = shapes.clone();
@@ -1304,7 +1316,32 @@ impl RenderOnce for CanvasStage {
                         if let Some(grid) = grid {
                             paint_grid(bounds, grid, grid_color, bg_color, window);
                         }
-                        paint_shape_batch(bounds, &paint_shapes, card_shadow, window, cx);
+                        if let Some(split_at) = split {
+                            paint_shape_batch(
+                                bounds,
+                                &paint_shapes[..split_at],
+                                card_shadow,
+                                window,
+                                cx,
+                            );
+                            window.paint_quad(quad(
+                                bounds,
+                                px(0.0),
+                                backdrop_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::default(),
+                            ));
+                            paint_shape_batch(
+                                bounds,
+                                &paint_shapes[split_at..],
+                                card_shadow,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            paint_shape_batch(bounds, &paint_shapes, card_shadow, window, cx);
+                        }
                     },
                 )
                 .absolute()
@@ -1366,7 +1403,32 @@ impl RenderOnce for CanvasStage {
                     .inset_0(),
                 )
             };
+            let paint_backdrop = |stage: gpui::Stateful<gpui::Div>| {
+                stage.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            window.paint_quad(quad(
+                                bounds,
+                                px(0.0),
+                                backdrop_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::default(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            };
+            let mut backdrop_painted = false;
             for (idx, shape) in paint_shapes.iter().enumerate() {
+                if split == Some(idx) && !backdrop_painted {
+                    stage = flush_run(stage, &mut run);
+                    stage = paint_backdrop(stage);
+                    backdrop_painted = true;
+                }
                 if let Some(doc) = &shape.document {
                     stage = flush_run(stage, &mut run);
                     stage = stage.child(render_canvas_document(shape, doc));
@@ -1390,6 +1452,9 @@ impl RenderOnce for CanvasStage {
                 }
             }
             stage = flush_run(stage, &mut run);
+            if split.is_some() && !backdrop_painted {
+                stage = paint_backdrop(stage);
+            }
         }
 
         let down = self.on_pointer_down;
@@ -1399,6 +1464,7 @@ impl RenderOnce for CanvasStage {
         let on_pan_start = self.on_pan_start;
         let on_pan = self.on_pan;
         let on_pan_end = self.on_pan_end;
+        let hit_start = split.unwrap_or(0);
         let shapes_down = shapes.clone();
         let shapes_move = shapes.clone();
         let shapes_up = shapes;
@@ -1417,7 +1483,7 @@ impl RenderOnce for CanvasStage {
                             ev.modifiers,
                             ev.click_count,
                             PointerButton::Primary,
-                            &shapes_down,
+                            &shapes_down[hit_start..],
                         ),
                         window,
                         cx,
@@ -1437,7 +1503,7 @@ impl RenderOnce for CanvasStage {
                         ev.modifiers,
                         1,
                         PointerButton::Primary,
-                        &shapes_move,
+                        &shapes_move[hit_start..],
                     ),
                     window,
                     cx,
@@ -1457,7 +1523,7 @@ impl RenderOnce for CanvasStage {
                         ev.modifiers,
                         1,
                         PointerButton::Primary,
-                        &shapes_up,
+                        &shapes_up[hit_start..],
                     ),
                     window,
                     cx,

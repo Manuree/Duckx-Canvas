@@ -355,6 +355,7 @@ impl Editor {
         let shift = path.shift_to_origin();
         self.styles.recent.apply_to_path(&mut path);
         let name = format!("Path {}", self.session.document().object_count() + 1);
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::Path(path),
@@ -362,7 +363,7 @@ impl Editor {
                 translation: shift,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         cx.notify();
     }

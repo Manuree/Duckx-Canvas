@@ -244,9 +244,7 @@ impl Editor {
             Payload::Frame(frame) => self.frame_bar(id, &frame, theme, density, cx),
             Payload::AsciiArtboard(ascii) => self.ascii_bar(&ascii, theme, density, cx),
             Payload::ComicGrid(grid) => self.comic_grid_bar(&grid, theme, density, cx),
-            Payload::Group(_) if select_like && is_clip_group(self.session.document(), id) => {
-                self.clip_group_bar(theme, density, cx)
-            }
+            Payload::Group(_) if select_like => self.group_bar(id, theme, density, cx),
             _ => return None,
         };
         if bento_image_count >= 2
@@ -525,19 +523,65 @@ impl Editor {
             .density(density)
     }
 
-    fn clip_group_bar(&self, theme: &Theme, density: Density, cx: &mut Context<Self>) -> ObjectBar {
+    fn group_bar(
+        &self,
+        id: ObjectId,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
         let view = cx.entity();
-        ObjectBar::empty()
-            .id("canvas-clip-group-bar")
-            .section([ObjectBarItem::icon_button("clip-edit-mask", "mask")
-                .tooltip("Edit clipping mask")
-                .tooltip_shortcut("Tab")
+        let is_clip = is_clip_group(self.session.document(), id);
+        let mut primary_section = vec![
+            ObjectBarItem::icon_button("group-layers", "stack-2")
+                .selected(self.group_layers.open)
+                .tooltip("Layers")
                 .on_click({
-                    let view = view;
+                    let view = view.clone();
                     move |_, cx| {
                         view.update(cx, |this, cx| {
-                            this.toggle_path_edit(None);
-                            cx.notify();
+                            this.toggle_group_layers(Some(id), cx);
+                        });
+                    }
+                }),
+            ObjectBarItem::icon_button("group-enter", "layers-intersect")
+                .tooltip("Edit group")
+                .tooltip_shortcut("Double-click")
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.enter_group_level(id, None, cx);
+                        });
+                    }
+                }),
+        ];
+        if is_clip {
+            primary_section.push(
+                ObjectBarItem::icon_button("clip-edit-mask", "mask")
+                    .tooltip("Edit clipping mask")
+                    .tooltip_shortcut("Tab")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.toggle_path_edit(None);
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
+        }
+        ObjectBar::empty()
+            .id("canvas-group-bar")
+            .section(primary_section)
+            .section([ObjectBarItem::icon_button("group-ungroup", "layers-linked")
+                .tooltip("Ungroup")
+                .tooltip_shortcut("Ctrl+Shift+G")
+                .on_click({
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.ungroup_selection(cx);
                         });
                     }
                 })])

@@ -187,12 +187,15 @@ pub fn project_with_documents(
     let zoom = viewport.zoom();
     let mut shapes = Vec::new();
     let mut visible = session.document().query_viewport(viewport.world_bounds());
+    let isolated_group = session.isolated_group();
     visible.sort_by_key(|id| {
         let frame = matches!(
             session.document().object_payload_ref(*id),
             Some(Payload::Frame(_))
         );
-        u8::from(!frame)
+        let in_scope = isolated_group
+            .is_none_or(|group_id| duckx_core::is_in_group_subtree(session.document(), *id, group_id));
+        (u8::from(in_scope), u8::from(!frame))
     });
     for id in visible {
         let Some(object) = session.document().object(id) else {
@@ -1104,12 +1107,75 @@ pub fn project_bounds(session: &Session, id: ObjectId) -> Option<gpui::Bounds<Pi
     })
 }
 
+/// Index in `shapes` where objects inside the active `isolated_group` subtree begin.
+///
+/// Returns `None` when not in group isolation, or `Some(shapes.len())` when isolated
+/// and no foreground group shape is currently visible.
+pub fn backdrop_split_index(session: &Session, shapes: &[CanvasShape]) -> Option<usize> {
+    let active_group = session.isolated_group()?;
+    let document = session.document();
+    Some(
+        shapes
+            .iter()
+            .position(|shape| {
+                parse_object_key_str(shape.id.as_ref())
+                    .is_some_and(|id| duckx_core::is_in_group_subtree(document, id, active_group))
+            })
+            .unwrap_or(shapes.len()),
+    )
+}
+
+fn parse_object_key_str(key: &str) -> Option<ObjectId> {
+    let (index, generation) = key.split_once(':')?;
+    let index = index.parse::<u32>().ok()?;
+    let generation = generation.parse::<u32>().ok()?;
+    ObjectId::from_parts(index, generation)
+}
+
 /// Screen-space axis-aligned bounding box covering rotated object corners, used to anchor
 /// follow-object chrome cleanly around rotated shapes.
 pub fn project_visual_bounds(session: &Session, id: ObjectId) -> Option<gpui::Bounds<Pixels>> {
     let object = session.document().object(id)?;
     let payload = session.document().object_payload(id)?;
     let viewport = session.context().viewport();
+    if let Some(frame) = session.group_selection_frame(id) {
+        let transform = Transform2D {
+            translation: Vec2::new(
+                frame.center.x - frame.size.x * 0.5,
+                frame.center.y - frame.size.y * 0.5,
+            ),
+            rotation: frame.rotation,
+            scale: Vec2::new(1.0, 1.0),
+        };
+        let placed = place_box(viewport, transform, frame.size);
+        if placed.rotation_degrees.abs() < 0.05 {
+            return Some(gpui::Bounds {
+                origin: placed.origin,
+                size: placed.size,
+            });
+        }
+        let corners = gpui_duckx::desktop::selection::box_corners(
+            placed.size.width,
+            placed.size.height,
+            placed.rotation_degrees,
+        );
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for corner in corners {
+            let x = (placed.origin.x + corner.x).as_f32();
+            let y = (placed.origin.y + corner.y).as_f32();
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        return Some(gpui::Bounds {
+            origin: point(px(min_x), px(min_y)),
+            size: size(px(max_x - min_x), px(max_y - min_y)),
+        });
+    }
     if let Payload::Line(line) = &payload {
         let (start, end) = line_screen_endpoints(viewport, object.transform(), line);
         let min_x = start.x.as_f32().min(end.x.as_f32());

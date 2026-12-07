@@ -295,11 +295,20 @@ impl Document {
     /// Path objects perform exact compound-path fill/stroke hit-testing so clicks inside holes
     /// pass through to objects behind them. A frame is chosen only when no other object matches.
     pub fn hit_test(&self, point: Vec2) -> Option<ObjectId> {
+        self.hit_test_in_scope(point, None)
+    }
+
+    /// Scoped variant of [`Self::hit_test`]: when `scope` is `Some(group_id)`, only descendants
+    /// of `group_id` can hit and the result promotes to a direct child of `group_id`.
+    pub fn hit_test_in_scope(&self, point: Vec2, scope: Option<ObjectId>) -> Option<ObjectId> {
         let hits: Vec<ObjectId> = self
             .index
             .hits_at(point)
             .into_iter()
-            .filter(|id| self.object_hits_point(*id, point))
+            .filter(|id| {
+                crate::data::resolve_in_scope(self, *id, scope).is_some()
+                    && self.object_hits_point(*id, point)
+            })
             .collect();
         let leaf = hits
             .iter()
@@ -311,7 +320,7 @@ impl Document {
                     .find(|id| !crate::data::is_frame(self, *id))
             })
             .or_else(|| hits.first().copied())?;
-        Some(crate::data::outermost_group(self, leaf).unwrap_or(leaf))
+        crate::data::resolve_in_scope(self, leaf, scope)
     }
 
     fn object_hits_point(&self, id: ObjectId, point: Vec2) -> bool {

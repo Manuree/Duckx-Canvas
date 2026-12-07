@@ -47,8 +47,9 @@ pub use frame::{
 pub use graph::{ScalarValue, WireSplice};
 pub use group::{
     Group, can_clip_members, clip_content_ids, clip_mask_id, collect_group_tree,
-    expand_group_members, expand_to_path_ids, group_members, group_tight_aabb, is_clip_group,
-    is_group, outermost_group, promote_to_outer_groups, union_tight_aabb,
+    expand_group_members, expand_to_path_ids, group_ancestors, group_chain, group_members,
+    group_tight_aabb, is_clip_group, is_descendant_of_group, is_group, is_in_group_subtree,
+    outermost_group, promote_in_scope, promote_to_outer_groups, resolve_in_scope, union_tight_aabb,
 };
 pub use node_payload::{
     BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, CustomNodeParamDef,

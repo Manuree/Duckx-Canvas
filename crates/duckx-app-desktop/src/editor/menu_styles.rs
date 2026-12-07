@@ -50,7 +50,9 @@ impl Editor {
             .as_deref()
             .and_then(parse_object_key)
             .filter(|id| self.session.document().object(*id).is_some())
-            .map(|id| outermost_group(self.session.document(), id).unwrap_or(id));
+            .and_then(|id| {
+                resolve_in_scope(self.session.document(), id, self.session.isolated_group())
+            });
         if let Some(id) = hit
             && !self.session.selection().contains(id)
         {
@@ -700,6 +702,34 @@ impl Editor {
                 self.ungroup_selection(cx);
                 return;
             }
+            "group_enter" => {
+                let target = self
+                    .menu
+                    .take()
+                    .and_then(|m| m.target)
+                    .or_else(|| self.session.selection().active());
+                if let Some(group_id) = target
+                    && is_group(self.session.document(), group_id)
+                {
+                    self.enter_group_level(group_id, None, cx);
+                }
+                return;
+            }
+            "group_layers" => {
+                let target = self
+                    .menu
+                    .take()
+                    .and_then(|m| m.target)
+                    .or_else(|| self.session.selection().active())
+                    .filter(|&id| is_group(self.session.document(), id));
+                self.open_group_layers(target, cx);
+                return;
+            }
+            "group_exit_level" => {
+                self.menu = None;
+                self.exit_group_level(cx);
+                return;
+            }
             "make_clipping_mask" => {
                 self.menu = None;
                 self.make_clipping_mask(cx);
@@ -915,7 +945,19 @@ impl Editor {
     pub(super) fn menu_items(&self, menu: &OpenMenu, cx: &gpui::App) -> Vec<ContextMenuItem> {
         let can_paste = clipboard::can_paste_from_clipboard(cx);
         let Some(target) = menu.target else {
-            return vec![
+            let mut empty_items = Vec::new();
+            if self.session.isolated_group().is_some() {
+                empty_items.push(
+                    ContextMenuItem::action("group_exit_level", "Exit Group Level")
+                        .with_icon("corner-left-up")
+                        .with_shortcut("Esc"),
+                );
+                empty_items.push(
+                    ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"),
+                );
+                empty_items.push(ContextMenuItem::Separator);
+            }
+            empty_items.extend([
                 ContextMenuItem::action("paste", "Paste")
                     .with_icon("clipboard")
                     .with_shortcut("Ctrl+V")
@@ -924,7 +966,8 @@ impl Editor {
                     .with_icon("clipboard")
                     .with_shortcut("Ctrl+Shift+V")
                     .disabled(!can_paste),
-            ];
+            ]);
+            return empty_items;
         };
 
         let document = self.session.document();
@@ -1031,6 +1074,16 @@ impl Editor {
         ]);
 
         if let Some(item) = self.group_menu_item() {
+            if !multi && is_group(document, target) {
+                items.push(
+                    ContextMenuItem::action("group_enter", "Edit Group")
+                        .with_icon("layers-intersect")
+                        .with_shortcut("Double-click"),
+                );
+                items.push(
+                    ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"),
+                );
+            }
             items.push(item);
             items.push(ContextMenuItem::Separator);
         }

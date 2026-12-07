@@ -94,6 +94,7 @@ impl Session {
         self.history = History::new();
         self.modal = None;
         self.context.selection_mut().clear();
+        self.context.set_isolated_group(None);
         self.epoch = 0;
         self.next_epoch = 0;
         self.saved_epoch = 0;
@@ -252,6 +253,56 @@ impl Session {
         self.context.set_tool(tool);
     }
 
+    pub fn isolated_group(&self) -> Option<ObjectId> {
+        self.context.isolated_group()
+    }
+
+    /// Enters group-isolation editing for `group_id` when it is a live [`Payload::Group`].
+    pub fn enter_group(&mut self, group_id: ObjectId) -> bool {
+        if !crate::data::is_group(&self.document, group_id) {
+            return false;
+        }
+        self.context.set_isolated_group(Some(group_id));
+        self.clear_selection();
+        true
+    }
+
+    /// Steps out one level of group isolation, selecting the exited group when still live.
+    pub fn exit_group_level(&mut self) -> bool {
+        let Some(gid) = self.context.isolated_group() else {
+            return false;
+        };
+        let parent_group = self
+            .document
+            .object(gid)
+            .and_then(|o| o.parent())
+            .filter(|&p| crate::data::is_group(&self.document, p));
+        self.context.set_isolated_group(parent_group);
+        if self.document.object(gid).is_some() {
+            self.select_only(gid);
+        } else {
+            self.clear_selection();
+        }
+        true
+    }
+
+    /// Exits group isolation completely back to the top-level canvas.
+    pub fn exit_group_isolation(&mut self) -> bool {
+        let Some(gid) = self.context.isolated_group() else {
+            return false;
+        };
+        let outer = crate::data::outermost_group(&self.document, gid).unwrap_or(gid);
+        self.context.set_isolated_group(None);
+        if self.document.object(outer).is_some() {
+            self.select_only(outer);
+        } else if self.document.object(gid).is_some() {
+            self.select_only(gid);
+        } else {
+            self.clear_selection();
+        }
+        true
+    }
+
     /// Selects only `id` when it is a live object.
     pub fn select_only(&mut self, id: ObjectId) -> bool {
         if self.document.object(id).is_none() {
@@ -354,7 +405,7 @@ impl Session {
         true
     }
 
-    /// Drops selection entries whose objects are gone.
+    /// Drops selection entries whose objects are gone and clears stale group isolation.
     pub fn sync_selection(&mut self) {
         let stale: Vec<ObjectId> = self
             .context
@@ -364,6 +415,11 @@ impl Session {
             .collect();
         for id in stale {
             self.context.selection_mut().deselect(id);
+        }
+        if let Some(gid) = self.context.isolated_group()
+            && !crate::data::is_group(&self.document, gid)
+        {
+            self.context.set_isolated_group(None);
         }
     }
 }
@@ -566,5 +622,118 @@ mod tests {
         assert_eq!(session.context().mode(), EditorMode::EditText);
         assert_eq!(session.context().tool(), ToolKind::Text);
         assert_eq!(session.document().object_count(), 0);
+    }
+
+    #[test]
+    fn group_isolation_scope_hierarchy_hit_test_and_sync_cleanup() {
+        use crate::data::{
+            group_chain, is_descendant_of_group, is_in_group_subtree, promote_in_scope,
+            resolve_in_scope,
+        };
+        use crate::ops::{GroupObjects, OpResult, UngroupObjects};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add A");
+        };
+        let OpResult::Done(b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(60.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add B");
+        };
+        let OpResult::Done(c) = session.exec(AddObject {
+            name: "C".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(140.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add C");
+        };
+        let OpResult::Done(outside) = session.exec(AddObject {
+            name: "Outside".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(300.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add Outside");
+        };
+
+        let OpResult::Done(inner) = session.exec(GroupObjects { ids: vec![a, b] }) else {
+            panic!("inner group");
+        };
+        let OpResult::Done(outer) = session.exec(GroupObjects {
+            ids: vec![inner, c],
+        }) else {
+            panic!("outer group");
+        };
+
+        let doc = session.document();
+        assert_eq!(group_chain(doc, inner), vec![outer, inner]);
+        assert!(is_descendant_of_group(doc, a, outer));
+        assert!(is_descendant_of_group(doc, a, inner));
+        assert!(is_in_group_subtree(doc, outer, outer));
+        assert!(!is_in_group_subtree(doc, outside, outer));
+
+        assert_eq!(resolve_in_scope(doc, a, None), Some(outer));
+        assert_eq!(resolve_in_scope(doc, a, Some(outer)), Some(inner));
+        assert_eq!(resolve_in_scope(doc, a, Some(inner)), Some(a));
+        assert_eq!(resolve_in_scope(doc, outside, Some(outer)), None);
+        assert_eq!(
+            promote_in_scope(doc, [a, b, c, outside], Some(outer)),
+            vec![inner, c]
+        );
+
+        assert_eq!(doc.hit_test(Vec2::new(10.0, 10.0)), Some(outer));
+        assert_eq!(
+            doc.hit_test_in_scope(Vec2::new(10.0, 10.0), Some(outer)),
+            Some(inner)
+        );
+        assert_eq!(
+            doc.hit_test_in_scope(Vec2::new(10.0, 10.0), Some(inner)),
+            Some(a)
+        );
+        assert_eq!(
+            doc.hit_test_in_scope(Vec2::new(310.0, 10.0), Some(outer)),
+            None
+        );
+
+        assert!(!session.enter_group(a));
+        assert!(session.enter_group(outer));
+        assert_eq!(session.isolated_group(), Some(outer));
+        assert!(session.selection().is_empty());
+
+        assert!(session.enter_group(inner));
+        assert_eq!(session.isolated_group(), Some(inner));
+
+        assert!(session.exit_group_level());
+        assert_eq!(session.isolated_group(), Some(outer));
+        assert_eq!(session.selection().active(), Some(inner));
+
+        assert!(session.enter_group(inner));
+        assert!(session.exit_group_isolation());
+        assert_eq!(session.isolated_group(), None);
+        assert_eq!(session.selection().active(), Some(outer));
+
+        // Ungrouping an isolated group clears stale isolation via sync_selection.
+        assert!(session.enter_group(inner));
+        assert!(session.exec(UngroupObjects { id: inner }).is_done());
+        assert_eq!(session.isolated_group(), None);
     }
 }

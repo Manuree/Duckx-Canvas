@@ -148,11 +148,102 @@ pub fn promote_to_outer_groups(
     document: &Document,
     ids: impl IntoIterator<Item = ObjectId>,
 ) -> Vec<ObjectId> {
+    promote_in_scope(document, ids, None)
+}
+
+/// Walks up from `id` collecting enclosing [`Payload::Group`] ancestors, outermost first.
+///
+/// Excludes `id` itself and stops when reaching a non-group parent or `None`.
+pub fn group_ancestors(document: &Document, id: ObjectId) -> Vec<ObjectId> {
+    let mut ancestors = Vec::new();
+    let mut current = id;
+    let limit = document.stack_order().len().saturating_add(1);
+    for _ in 0..limit {
+        let Some(parent) = document.object(current).and_then(|o| o.parent()) else {
+            break;
+        };
+        if is_group(document, parent) {
+            if ancestors.contains(&parent) {
+                break;
+            }
+            ancestors.push(parent);
+            current = parent;
+        } else {
+            break;
+        }
+    }
+    ancestors.reverse();
+    ancestors
+}
+
+/// Chain of enclosing groups ending at `group_id` (`[outermost, ..., group_id]`).
+///
+/// Returns empty when `group_id` is not a live [`Payload::Group`].
+pub fn group_chain(document: &Document, group_id: ObjectId) -> Vec<ObjectId> {
+    if !is_group(document, group_id) {
+        return Vec::new();
+    }
+    let mut chain = group_ancestors(document, group_id);
+    chain.push(group_id);
+    chain
+}
+
+/// True when `id` has `group_id` as a strict [`Payload::Group`] ancestor.
+pub fn is_descendant_of_group(document: &Document, id: ObjectId, group_id: ObjectId) -> bool {
+    group_ancestors(document, id).contains(&group_id)
+}
+
+/// True when `id` is `group_id` itself or any descendant inside its group tree.
+pub fn is_in_group_subtree(document: &Document, id: ObjectId, group_id: ObjectId) -> bool {
+    id == group_id || is_descendant_of_group(document, id, group_id)
+}
+
+/// Resolves a hit object `id` to the selectable object at the active group `scope`.
+///
+/// - When `scope` is `None`: promotes to the outermost enclosing group (or `id` itself).
+/// - When `scope` is `Some(active_group)`: returns `None` if `id` is outside `active_group`;
+///   otherwise returns the direct child of `active_group` on the ancestor path from `id`
+///   (either a leaf object or a nested subgroup directly inside `active_group`).
+pub fn resolve_in_scope(
+    document: &Document,
+    id: ObjectId,
+    scope: Option<ObjectId>,
+) -> Option<ObjectId> {
+    let Some(active_group) = scope else {
+        return Some(outermost_group(document, id).unwrap_or(id));
+    };
+    if !is_descendant_of_group(document, id, active_group) {
+        return None;
+    }
+    let mut current = id;
+    let limit = document.stack_order().len().saturating_add(1);
+    for _ in 0..limit {
+        let parent = document.object(current).and_then(|o| o.parent())?;
+        if parent == active_group {
+            return Some(current);
+        }
+        if is_group(document, parent) {
+            current = parent;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Promotes `ids` to their selectable representatives inside `scope`, preserving first-seen order.
+pub fn promote_in_scope(
+    document: &Document,
+    ids: impl IntoIterator<Item = ObjectId>,
+    scope: Option<ObjectId>,
+) -> Vec<ObjectId> {
     let mut out = Vec::new();
     for id in ids {
-        let id = outermost_group(document, id).unwrap_or(id);
-        if !out.contains(&id) {
-            out.push(id);
+        let Some(resolved) = resolve_in_scope(document, id, scope) else {
+            continue;
+        };
+        if !out.contains(&resolved) {
+            out.push(resolved);
         }
     }
     out

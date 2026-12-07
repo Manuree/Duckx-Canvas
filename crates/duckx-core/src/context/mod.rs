@@ -3,6 +3,8 @@
 //! This is session state. It is not stored in the document and it is not an
 //! operator.
 
+use crate::ObjectId;
+
 mod selection;
 mod viewport;
 
@@ -112,6 +114,7 @@ pub struct Context {
     tool: ToolKind,
     selection: Selection,
     viewport: Viewport,
+    isolated_group: Option<ObjectId>,
 }
 
 impl Context {
@@ -121,6 +124,7 @@ impl Context {
             tool: ToolKind::Select,
             selection: Selection::new(),
             viewport,
+            isolated_group: None,
         }
     }
 
@@ -140,12 +144,20 @@ impl Context {
         self.viewport
     }
 
+    pub fn isolated_group(&self) -> Option<ObjectId> {
+        self.isolated_group
+    }
+
     pub fn set_mode(&mut self, mode: EditorMode) {
         self.mode = mode;
     }
 
     pub fn set_tool(&mut self, tool: ToolKind) {
         self.tool = tool;
+    }
+
+    pub(crate) fn set_isolated_group(&mut self, group: Option<ObjectId>) {
+        self.isolated_group = group;
     }
 
     pub fn viewport_mut(&mut self) -> &mut Viewport {

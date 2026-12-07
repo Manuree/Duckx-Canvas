@@ -277,6 +277,7 @@ impl Editor {
             return;
         };
         let name = format!("Draw {}", self.session.document().object_count() + 1);
+        let parent = self.session.isolated_group();
         if let OpResult::Done(id) = self.session.exec(AddObject {
             name,
             object: NewObject::Draw(draw),
@@ -284,7 +285,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         }) {
             self.checkpoint_recent_style(id);
             cx.notify();
@@ -438,6 +439,7 @@ impl Editor {
         };
         self.styles.recent.apply_to_path(&mut path);
         let name = format!("{label} {}", self.session.document().object_count() + 1);
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::Path(path),
@@ -445,7 +447,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_mode(EditorMode::Object);
         self.path_edit.points.clear();
@@ -534,6 +536,7 @@ impl Editor {
         self.styles.recent.apply_to_line(&mut line, draft.is_arrow);
         let label = if draft.is_arrow { "Arrow" } else { "Line" };
         let name = format!("{label} {}", self.session.document().object_count() + 1);
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::Line(line),
@@ -541,7 +544,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         cx.notify();
     }
@@ -1016,6 +1019,7 @@ impl Editor {
             style_store::save_recent_styles(&self.styles.recent);
         }
         let name = format!("Polygon {}", self.session.document().object_count() + 1);
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::Path(path),
@@ -1023,7 +1027,7 @@ impl Editor {
                 translation: pending.translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_mode(EditorMode::Object);
         self.path_edit.points.clear();
@@ -1093,6 +1097,7 @@ impl Editor {
         code.width = width.max(CodeBlock::MIN_WIDTH);
         code.height = height.max(CodeBlock::MIN_HEIGHT);
         let name = code.filename.to_string();
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::CodeBlock(code),
@@ -1100,7 +1105,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_tool(ToolKind::Select);
         cx.notify();
@@ -1119,6 +1124,7 @@ impl Editor {
         md.width = width.max(Markdown::MIN_WIDTH);
         md.height = height.max(Markdown::MIN_HEIGHT);
         let name = md.filename.to_string();
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::Markdown(md),
@@ -1126,7 +1132,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_tool(ToolKind::Select);
         cx.notify();
@@ -1140,6 +1146,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let todo = TodoList::with_size(width, height);
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name: "Todo List".into(),
             object: NewObject::TodoList(todo),
@@ -1147,7 +1154,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_tool(ToolKind::Select);
         cx.notify();
@@ -1164,6 +1171,7 @@ impl Editor {
         let mut cf = CopyFiles::with_size(width, height);
         cf.set_label(&self.next_copy_files_label());
         let name = cf.label.to_string();
+        let parent = self.session.isolated_group();
         let OpResult::Done(id) = self.session.exec(AddObject {
             name,
             object: NewObject::CopyFiles(cf),
@@ -1171,7 +1179,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         }) else {
             return;
         };
@@ -1187,6 +1195,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let grid = ScheduledTasks::with_size(width, height);
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name: "Scheduled Tasks".into(),
             object: NewObject::ScheduledTasks(grid),
@@ -1194,7 +1203,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_tool(ToolKind::Select);
         cx.notify();
@@ -1212,6 +1221,7 @@ impl Editor {
             "Ascii Artboard {}",
             self.session.document().object_count() + 1
         );
+        let parent = self.session.isolated_group();
         let _ = self.session.exec(AddObject {
             name,
             object: NewObject::AsciiArtboard(ascii),
@@ -1219,7 +1229,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         self.session.set_tool(ToolKind::Select);
         cx.notify();
@@ -1239,6 +1249,7 @@ impl Editor {
         text.width = width.max(MIN_BOX_EXTENT);
         text.height = height.max(MIN_BOX_EXTENT);
         text.ensure_height_for_content();
+        let parent = self.session.isolated_group();
         let added = self.session.exec(AddObject {
             name: format!("Text {}", self.session.document().object_count() + 1),
             object: NewObject::Text(text),
@@ -1246,7 +1257,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent,
         });
         let OpResult::Done(id) = added else {
             self.finish_creation_tool(false);

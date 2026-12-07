@@ -267,6 +267,7 @@ impl Render for Editor {
         ) {
             selections.clear();
         }
+        let backdrop_split = crate::project::backdrop_split_index(&self.session, &shapes);
         self.push_previews(&mut shapes, theme.accent);
         self.push_rect_from_bounds_preview(&mut shapes, theme.accent);
         if decoding
@@ -299,6 +300,7 @@ impl Render for Editor {
             .focus(focus)
             .active_tool(self.tool_id())
             .shapes(shapes)
+            .backdrop_split(backdrop_split)
             .selections(selections)
             .bookmarks(self.render_sync.bookmark_entries.clone())
             .marquee(self.marquee_bounds())
@@ -883,6 +885,9 @@ impl Render for Editor {
         if let Some(progress) = text_translate_progress {
             stage_layers.push(progress);
         }
+        if let Some(iso_bar) = self.group_isolation_bar_layer(&theme, density, cx) {
+            stage_layers.push(iso_bar);
+        }
         if let Some(layer) = stack_stage_layers(stage_layers) {
             workspace = workspace.stage_overlay(layer);
         }
@@ -1252,6 +1257,10 @@ impl Render for Editor {
             self.path_layer_overlay(window.viewport_size(), &theme, density, cx)
         {
             workspace = workspace.overlay(layer_modal);
+        } else if let Some(group_layers_modal) =
+            self.group_layers_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            workspace = workspace.overlay(group_layers_modal);
         }
         div()
             .size_full()
