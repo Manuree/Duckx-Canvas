@@ -1121,7 +1121,68 @@ fn selection_quads(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
+
+    fn finish_callback_reads_the_draft(
+        cx: &mut gpui::TestAppContext,
+        content: &str,
+        single_line: bool,
+        key: &str,
+    ) {
+        if single_line {
+            cx.update(bind_text_keys);
+        }
+        let seen = Rc::new(RefCell::new(None));
+        let flag = seen.clone();
+        let expected = content.to_string();
+        let content = expected.clone();
+        let (session, cx) = cx.add_window_view(move |_window, cx| {
+            let weak = cx.entity().downgrade();
+            let flag = flag.clone();
+            let mut session = TextSession::new(
+                cx,
+                content,
+                false,
+                |_range, _replacement, _window, _app| {},
+                move |_window, app| {
+                    let draft = weak
+                        .upgrade()
+                        .expect("session")
+                        .read(app)
+                        .content()
+                        .to_string();
+                    *flag.borrow_mut() = Some(draft);
+                },
+            );
+            session.single_line = single_line;
+            session.frame = Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(200.0), px(80.0)),
+            };
+            session
+        });
+        cx.update(|window, cx| {
+            let focus = session.read(cx).focus_handle.clone();
+            focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert_eq!(seen.borrow().as_deref(), Some(expected.as_str()));
+    }
+
+    #[gpui::test]
+    fn escape_while_editing_text_reports_the_draft(cx: &mut gpui::TestAppContext) {
+        finish_callback_reads_the_draft(cx, "hello", false, "escape");
+    }
+
+    #[gpui::test]
+    fn enter_on_a_single_line_field_reports_the_draft(cx: &mut gpui::TestAppContext) {
+        finish_callback_reads_the_draft(cx, "title", true, "enter");
+    }
 
     #[test]
     fn resolve_position_result_preserves_past_end_and_before_start_edges() {
