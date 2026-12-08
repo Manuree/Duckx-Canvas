@@ -1433,7 +1433,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "duckx-app-desktop"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chrono",
  "duckx-core",
@@ -1465,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "duckx-core",
  "duckx-render",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chrono",
  "criterion",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-geom"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "kurbo",
  "serde",
@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-pathops"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "duckx-geom",
  "i_overlay",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-render"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "cosmic-text",
  "duckx-core",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-services"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "duckx-core",
  "image",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "gpui",
  "gpui-duckx-desktop",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-desktop"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "gpui",
  "gpui-duckx-primitives",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-primitives"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "gpui",
  "gpui-duckx-theme",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-story"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-theme"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "serde",

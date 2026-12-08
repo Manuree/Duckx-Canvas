@@ -17,7 +17,7 @@ members = [
 default-members = ["crates/gpui-duckx-story"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.100"
 publish = false
