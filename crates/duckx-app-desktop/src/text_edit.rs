@@ -154,6 +154,15 @@ impl TextSession {
         (self.on_change)(range, replacement, window, cx);
     }
 
+    fn invoke_after_update(
+        &self,
+        callback: TextSessionCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.defer(cx, move |window, cx| callback(window, cx));
+    }
+
     fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
@@ -303,7 +312,7 @@ impl TextSession {
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
         if self.single_line {
-            (self.on_finish)(window, cx);
+            self.invoke_after_update(self.on_finish.clone(), window, cx);
         } else {
             self.replace_text_in_range(None, "\n", window, cx);
         }
@@ -371,11 +380,8 @@ impl TextSession {
         let chord = mods.control || mods.platform;
         if key == "escape" && !chord && !mods.alt {
             cx.stop_propagation();
-            if let Some(on_cancel) = &self.on_cancel {
-                on_cancel(window, cx);
-            } else {
-                (self.on_finish)(window, cx);
-            }
+            let callback = self.on_cancel.clone().unwrap_or_else(|| self.on_finish.clone());
+            self.invoke_after_update(callback, window, cx);
         }
         // Let other key-down events finish propagating without `stop_propagation()`:
         // `gpui_windows` only runs `TranslateMessage` (which produces `WM_CHAR` and IME
