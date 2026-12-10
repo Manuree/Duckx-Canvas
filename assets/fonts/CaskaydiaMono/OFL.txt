@@ -1,5 +1,5 @@
-Copyright (c) Microsoft Corporation / Nerd Fonts Contributors (ryanoasis/nerd-fonts).
-Patched Cascadia Code (CaskaydiaMono Nerd Font Mono).
+Copyright (c) 2019 - Present, Microsoft Corporation,
+with Reserved Font Name Cascadia Code.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Platform-agnostic design tokens, Frame System (Nested Curves), and theme JSON I/O for gpui-duckx"
 
 [dependencies]

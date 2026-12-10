@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Pure PathData boolean and pathfinder operations (no document or UI dependencies)."
 
 [dependencies]

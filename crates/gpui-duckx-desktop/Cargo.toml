@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Desktop Canvas and Floating Island chrome components for gpui-duckx"
 
 [dependencies]

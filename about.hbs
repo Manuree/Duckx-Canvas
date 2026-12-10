@@ -1,0 +1,47 @@
+# Third-Party License Texts
+
+Full license texts for the third-party Rust crates that are compiled into the Windows release binary of Duckx Canvas
+(`duckx-canvas.exe`; graph: `duckx-app-desktop`, target `x86_64-pc-windows-msvc`, normal dependencies only).
+
+This file is generated with [cargo-about](https://github.com/EmbarkStudios/cargo-about). To regenerate it, run from the repository root:
+
+```
+cargo about generate --manifest-path crates/duckx-app-desktop/Cargo.toml --locked --fail about.hbs -o THIRD_PARTY_LICENSES.md
+```
+
+See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the overview, bundled assets (fonts, icons, themes), the OCR models and the EUPL-1.2 notes.
+
+Duckx Canvas itself is licensed under MPL-2.0 (see [`LICENSE`](LICENSE)). The overview below therefore also counts the 10 Duckx
+workspace crates that are part of the app; they are left out of the crate table, which lists the 394 third-party crate versions.
+
+## Overview of licenses
+
+| License | Crates using it |
+|---------|-----------------|
+{{#each overview~}}
+| {{{name}}} (`{{id}}`) | {{count}} |
+{{/each}}
+
+## Crates
+
+| Crate | Version | License expression | License text(s) | Source |
+|-------|---------|--------------------|-----------------|--------|
+{{#each crates~}}
+{{#if package.source}}| {{package.name}} | {{package.version}} | `{{package.license}}` | {{{license}}} | {{#if package.repository}}[repo]({{package.repository}}){{else}}[crates.io](https://crates.io/crates/{{package.name}}){{/if}} |
+{{/if}}{{/each}}
+
+## License texts
+
+{{#each licenses}}
+### {{{name}}} (`{{id}}`)
+
+Used by:
+{{#each used_by~}}
+- {{crate.name}} {{crate.version}}{{#if path}} (from `{{path}}`){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}

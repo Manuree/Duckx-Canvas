@@ -1,0 +1,49 @@
+# cargo-deny configuration for Duckx Canvas.
+# Run in CI:  cargo deny --locked --workspace --exclude-dev check licenses bans sources
+[graph]
+# Only what ships. Add macOS/Linux triples when those ports exist.
+targets = ["x86_64-pc-windows-msvc"]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Permissive allow-list (SPDX ids actually seen in the Windows graph + common safe ones).
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "MPL-2.0",                        # Duckx Canvas itself (see LICENSE)
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "0BSD",
+  "CC0-1.0",
+  "Unlicense",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+]
+# Copyleft that is consciously accepted. REMOVE these three lines when opendefocus is
+# replaced / moved to a separately distributed addon.
+exceptions = [
+  { allow = ["EUPL-1.2"], crate = "opendefocus" },
+  { allow = ["EUPL-1.2"], crate = "bokeh-creator" },
+  { allow = ["EUPL-1.2"], crate = "circle-of-confusion" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true   # workspace path deps carry no version
+deny = [
+  # Make accidental GPL-licensed zed crates (e.g. editor/workspace/etc.) a hard error.
+  { crate = "zed" }, { crate = "editor" }, { crate = "workspace" }, { crate = "project" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/zed-industries/zed"]
