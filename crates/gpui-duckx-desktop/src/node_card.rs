@@ -97,6 +97,8 @@ pub struct NodeCard {
     active_output: Option<SharedString>,
     driven_sources: Vec<(SharedString, SharedString)>,
     header_actions: Vec<AnyElement>,
+    pin_selected: bool,
+    on_pin: Option<ActionCallback>,
     items: Vec<NodeItem>,
     footer: Option<AnyElement>,
     on_click: Option<ActionCallback>,
@@ -116,6 +118,10 @@ pub struct NodeCard {
     /// Body, header, and frame grips let clicks through to `on_click`.
     clicks_pass_through: bool,
     zoom: f32,
+    /// Lower clamp for `zoom`. Canvas cards use `0.1`. A fitted pin may sit lower.
+    zoom_floor: f32,
+    /// Zoom scales the card and still draws the body below the collapse threshold.
+    keep_body: bool,
     /// Scales theme and control metrics only. Outer width and height stay on `zoom`.
     metrics_scale: f32,
     theme: Option<Theme>,
@@ -148,6 +154,8 @@ impl NodeCard {
             active_output: None,
             driven_sources: Vec::new(),
             header_actions: Vec::new(),
+            pin_selected: false,
+            on_pin: None,
             items: Vec::new(),
             footer: None,
             on_click: None,
@@ -166,6 +174,8 @@ impl NodeCard {
             on_frame_resize: None,
             clicks_pass_through: false,
             zoom: 1.0,
+            zoom_floor: 0.1,
+            keep_body: false,
             metrics_scale: 1.0,
             theme: None,
             density: None,
@@ -300,6 +310,13 @@ impl NodeCard {
         self
     }
 
+    /// Trailing header pin. Drawn inside the card with the zoom-scaled theme, same as collapse.
+    pub fn on_pin(mut self, pinned: bool, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.pin_selected = pinned;
+        self.on_pin = Some(Rc::new(cb));
+        self
+    }
+
     pub fn child(mut self, item: impl Into<NodeItem>) -> Self {
         self.items.push(item.into());
         self
@@ -428,6 +445,21 @@ impl NodeCard {
         self
     }
 
+    /// Uniform scale that may sit below the canvas zoom floor, without hiding the body.
+    ///
+    /// A pinned card uses this so its frame fits the window and keeps its aspect ratio.
+    pub fn fit_zoom(mut self, zoom: f32) -> Self {
+        let z = if zoom.is_finite() && zoom > 0.0 {
+            zoom.min(1.0)
+        } else {
+            1.0
+        };
+        self.zoom = z;
+        self.zoom_floor = z.min(0.1);
+        self.keep_body = true;
+        self
+    }
+
     /// Scales theme and control metrics. Outer width and height still follow [`Self::zoom`].
     pub fn metrics_scale(mut self, scale: f32) -> Self {
         self.metrics_scale = scale;
@@ -474,8 +506,13 @@ impl NodeCard {
 impl RenderOnce for NodeCard {
     fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (base_theme, density) = resolve_theme(cx, self.theme.take(), self.density);
+        let floor = if self.zoom_floor.is_finite() && self.zoom_floor > 0.0 {
+            self.zoom_floor
+        } else {
+            0.1
+        };
         let z = if self.zoom.is_finite() {
-            self.zoom.clamp(0.1, 8.0)
+            self.zoom.clamp(floor, 8.0)
         } else {
             1.0
         };
@@ -484,7 +521,7 @@ impl RenderOnce for NodeCard {
         } else {
             1.0
         };
-        let zoom_collapsed = z < crate::nodes::NODE_COLLAPSED_ZOOM_THRESHOLD;
+        let zoom_collapsed = !self.keep_body && z < crate::nodes::NODE_COLLAPSED_ZOOM_THRESHOLD;
         let theme_scale = z * metrics;
         let theme = if (theme_scale - 1.0).abs() > 1e-4 {
             base_theme.scaled(theme_scale)
@@ -626,6 +663,26 @@ impl RenderOnce for NodeCard {
         }
 
         if !zoom_collapsed {
+            if self.on_pin.is_some() {
+                let pin_selected = self.pin_selected;
+                let mut pin_btn = Button::icon_square("pin")
+                    .id(SharedString::from(format!("{}-pin", self.id)))
+                    .small()
+                    .ghost()
+                    .selected(pin_selected)
+                    .disabled(self.disabled)
+                    .tooltip(if pin_selected {
+                        "Unpin parameters"
+                    } else {
+                        "Pin parameters"
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+                if !pass_through && let Some(cb) = self.on_pin.take() {
+                    pin_btn = pin_btn.on_click(move |w, cx| cb(w, cx));
+                }
+                title_bar = title_bar.child(div().flex_shrink_0().child(pin_btn));
+            }
             for action in self.header_actions {
                 title_bar = title_bar.child(div().flex_shrink_0().child(action));
             }
@@ -902,6 +959,29 @@ mod tests {
             card.driven_sources,
             vec![(SharedString::from("scale"), SharedString::from("Math.Out"))]
         );
+    }
+
+    #[test]
+    fn node_card_fit_zoom_keeps_a_scale_below_the_canvas_floor() {
+        let fitted = NodeCard::new("n", "Node").fit_zoom(0.04);
+        assert!((fitted.zoom - 0.04).abs() < 1e-4);
+        assert!(fitted.keep_body);
+        assert!(fitted.zoom_floor <= fitted.zoom);
+
+        let identity = NodeCard::new("n", "Node").fit_zoom(4.0);
+        assert!((identity.zoom - 1.0).abs() < 1e-4);
+        assert!(identity.keep_body);
+    }
+
+    #[test]
+    fn node_card_pin_uses_the_card_callback() {
+        let idle = NodeCard::new("n", "Node");
+        assert!(idle.on_pin.is_none());
+        assert!(!idle.pin_selected);
+
+        let pinned = NodeCard::new("n", "Node").on_pin(true, |_, _| {});
+        assert!(pinned.on_pin.is_some());
+        assert!(pinned.pin_selected);
     }
 
     #[test]

@@ -10,11 +10,11 @@ use std::collections::{HashSet, VecDeque};
 use crate::data::document::{Document, DocumentError};
 use crate::data::node_payload::{
     BlankBackground, BlankUnit, ChannelMode, ImageInputSource, MAX_CUSTOM_CHANNELS, NodeKind,
-    NodeParams, VectorXyMode,
+    NodeParams, ResizeFit, VectorXyMode,
 };
 use crate::data::nodes::{
-    Connection, SocketDef, SocketDir, SocketKey, SocketType, find_socket, input_accepts,
-    node_socket_defs, socket_defs, types_compatible,
+    Connection, SocketDef, SocketDir, SocketKey, find_socket, input_accepts, node_socket_defs,
+    socket_defs, types_compatible,
 };
 use crate::data::payload::Payload;
 use crate::{AssetId, ConnectionId, ObjectId};
@@ -159,18 +159,19 @@ fn full_transform_canvas_size(
     (extent(max_x), extent(max_y))
 }
 
-/// First socket of `ty` in `dir`. A socket named `prefer_first` wins, then `prefer_second`.
+/// First socket in `dir` that `accepts` returns true for.
+/// A socket named `prefer_first` wins, then `prefer_second`.
 fn pick_splice_socket(
     defs: &[SocketDef],
     dir: SocketDir,
-    ty: SocketType,
+    mut accepts: impl FnMut(&SocketDef) -> bool,
     prefer_first: SocketKey,
     prefer_second: SocketKey,
 ) -> Option<SocketKey> {
     let mut first = None;
     let mut second = None;
     for def in defs {
-        if def.dir != dir || !types_compatible(ty, def.ty) {
+        if def.dir != dir || !accepts(def) {
             continue;
         }
         if def.key == prefer_first {
@@ -224,12 +225,7 @@ impl Document {
     }
 
     /// Looks up one socket definition on `id` by key and direction (`get_socket()`).
-    pub fn get_socket(
-        &self,
-        id: ObjectId,
-        key: SocketKey,
-        dir: SocketDir,
-    ) -> Option<SocketDef> {
+    pub fn get_socket(&self, id: ObjectId, key: SocketKey, dir: SocketDir) -> Option<SocketDef> {
         let payload = self.object_payload(id)?;
         find_socket(&payload, key, dir)
     }
@@ -295,7 +291,9 @@ impl Document {
     /// Which sockets on a new node of `params` can sit on `connection`.
     ///
     /// A matching socket name wins over the first socket of that type, so a
-    /// height wire prefers `height` over an earlier `width` socket.
+    /// height wire prefers `height` over an earlier `width` socket. The output
+    /// keeps the type already flowing on the wire. An image wired into a mask
+    /// number continues from an image output that mask accepts.
     pub fn wire_splice(&self, connection: Connection, params: &NodeParams) -> WireSplice {
         let Some(from_def) = self.get_socket(
             connection.from_object,
@@ -310,21 +308,31 @@ impl Document {
             return WireSplice::default();
         };
         let defs = node_socket_defs(params);
+        let flow = from_def.ty;
         WireSplice {
             input: pick_splice_socket(
                 &defs,
                 SocketDir::In,
-                from_def.ty,
+                |def| types_compatible(flow, def.ty),
                 connection.from_socket,
                 connection.to_socket,
             ),
             output: pick_splice_socket(
                 &defs,
                 SocketDir::Out,
-                to_def.ty,
+                |def| def.ty == flow && input_accepts(def.ty, &to_def),
                 connection.to_socket,
                 connection.from_socket,
-            ),
+            )
+            .or_else(|| {
+                pick_splice_socket(
+                    &defs,
+                    SocketDir::Out,
+                    |def| input_accepts(def.ty, &to_def),
+                    connection.to_socket,
+                    connection.from_socket,
+                )
+            }),
         }
     }
 
@@ -685,6 +693,16 @@ impl Document {
                         let stored = node.params.clone();
                         self.blank_scalar_output(id, &stored, key, stack)
                     }
+                    (NodeParams::Rasterize { scale }, key)
+                        if key == SocketKey::WIDTH || key == SocketKey::HEIGHT =>
+                    {
+                        let (w, h) = self.rasterize_output_size(id, *scale)?;
+                        if key == SocketKey::WIDTH {
+                            Some(ScalarValue::Number(w as f32))
+                        } else {
+                            Some(ScalarValue::Number(h as f32))
+                        }
+                    }
                     (NodeParams::ImageOutput(_), key)
                         if key == SocketKey::WIDTH
                             || key == SocketKey::HEIGHT
@@ -806,10 +824,14 @@ impl Document {
             r,
             g,
             b,
-        } = *params
+            gradient,
+        } = params
         else {
             return None;
         };
+        let (width, height, unit, ppi, background, r, g, b) =
+            (*width, *height, *unit, *ppi, *background, *r, *g, *b);
+        let gradient = gradient.clone();
         let stored_ppi = ppi;
         let ppi = self.wired_number(id, SocketKey::PPI, stack).unwrap_or(ppi);
         let unit_out = self
@@ -847,6 +869,7 @@ impl Document {
             r,
             g,
             b,
+            gradient,
         };
         resolved.sanitize();
         Some(resolved)
@@ -932,6 +955,7 @@ impl Document {
                     NodeParams::Blank { .. } => self
                         .resolve_blank(id, &node.params, stack)?
                         .blank_pixel_size(),
+                    NodeParams::Rasterize { scale } => self.rasterize_output_size(id, *scale),
                     NodeParams::RgbColor { .. } => Some((64, 64)),
                     NodeParams::ResizeImage {
                         fit,
@@ -951,7 +975,24 @@ impl Document {
                             .wired_number(id, SocketKey::HEIGHT, stack)
                             .map(clamp_pixel_dim)
                             .unwrap_or(img_h);
-                        Some(fit.output_size(*width, *height, *scale, *long_edge, base_w, base_h))
+                        let (size_w, size_h) = match fit {
+                            ResizeFit::Pixels => (
+                                clamp_pixel_dim(self.eval_number_input(
+                                    id,
+                                    SocketKey::OUT_W,
+                                    *width as f32,
+                                    stack,
+                                )),
+                                clamp_pixel_dim(self.eval_number_input(
+                                    id,
+                                    SocketKey::OUT_H,
+                                    *height as f32,
+                                    stack,
+                                )),
+                            ),
+                            ResizeFit::Scale | ResizeFit::LongEdge => (*width, *height),
+                        };
+                        Some(fit.output_size(size_w, size_h, *scale, *long_edge, base_w, base_h))
                     }
                     NodeParams::Transform {
                         x,
@@ -1004,6 +1045,7 @@ impl Document {
                     | NodeParams::Threshold { .. }
                     | NodeParams::ChromaKey { .. }
                     | NodeParams::Filters { .. }
+                    | NodeParams::DepthOfField { .. }
                     | NodeParams::Channels {
                         mode: ChannelMode::Separate,
                         ..
@@ -1018,6 +1060,59 @@ impl Document {
         })();
         stack.remove(&(id, SocketKey::IMAGE));
         result
+    }
+
+    fn rasterize_output_size(&self, id: ObjectId, scale: f32) -> Option<(u32, u32)> {
+        let bounds = self.rasterize_source_bounds(id)?;
+        Some(crate::raster_pixel_size(bounds, scale))
+    }
+
+    /// World bounds of the source Rasterize will bake.
+    ///
+    /// A connected Path wins over Object. A Create Outline path uses the text
+    /// box that feeds it, so width and height match the baked bitmap.
+    pub fn rasterize_source_bounds(&self, id: ObjectId) -> Option<crate::Aabb> {
+        if let Some((_, conn)) = self.connection_to_input(id, SocketKey::PATH) {
+            return self.rasterize_path_source_bounds(conn.from_object);
+        }
+        let (_, conn) = self.connection_to_input(id, SocketKey::OBJECT)?;
+        self.object_raster_bounds(conn.from_object)
+    }
+
+    pub fn rasterize_path_source_bounds(&self, source_id: ObjectId) -> Option<crate::Aabb> {
+        match self.object_payload(source_id)? {
+            Payload::Node(node) if matches!(node.params, NodeParams::CreateOutline { .. }) => {
+                self.outline_text_bounds(source_id)
+            }
+            Payload::Node(node) if matches!(node.params, NodeParams::FillStroke { .. }) => {
+                let (_, conn) = self.connection_to_input(source_id, SocketKey::PATH)?;
+                match self.object_payload(conn.from_object)? {
+                    Payload::Path(path) => Some(Self::bounds_at_origin(path.tight_bounds())),
+                    _ => self.rasterize_path_source_bounds(conn.from_object),
+                }
+            }
+            _ => self.object_raster_bounds(source_id),
+        }
+    }
+
+    fn outline_text_bounds(&self, outline_id: ObjectId) -> Option<crate::Aabb> {
+        let (src_id, text) = self.connected_text_source(outline_id)?;
+        if matches!(self.object_payload(src_id), Some(Payload::Text(_))) {
+            return self.object_raster_bounds(src_id);
+        }
+        Some(crate::Aabb {
+            min: crate::math::Vec2::ZERO,
+            max: crate::math::Vec2::new(text.width.max(1.0), text.height.max(1.0)),
+        })
+    }
+
+    fn bounds_at_origin(bounds: crate::Aabb) -> crate::Aabb {
+        let width = (bounds.max.x - bounds.min.x).max(1.0);
+        let height = (bounds.max.y - bounds.min.y).max(1.0);
+        crate::Aabb {
+            min: crate::math::Vec2::ZERO,
+            max: crate::math::Vec2::new(width, height),
+        }
     }
 
     fn eval_wired_image_full_dims(
@@ -1124,7 +1219,9 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::node_payload::{MathOp, NodeKind, NodePayload};
+    use crate::data::node_payload::{
+        MathOp, NodeKind, NodeParams, NodePayload, ResizeFilter, ResizeFit,
+    };
     use crate::data::nodes::{SocketDir, SocketType, socket_defs};
     use crate::data::payload::VectorPath;
     use crate::math::Transform2D;
@@ -1175,13 +1272,12 @@ mod tests {
             )
             .unwrap();
         let defs = socket_defs(&doc.object_payload(photo).unwrap());
+        assert_eq!(defs.iter().filter(|d| d.dir == SocketDir::In).count(), 1);
+        assert_eq!(defs.iter().filter(|d| d.dir == SocketDir::Out).count(), 5);
         assert_eq!(
-            defs.iter().filter(|d| d.dir == SocketDir::In).count(),
-            1
-        );
-        assert_eq!(
-            defs.iter().filter(|d| d.dir == SocketDir::Out).count(),
-            4
+            doc.get_socket(photo, SocketKey::OBJECT, SocketDir::Out)
+                .map(|d| d.ty),
+            Some(SocketType::Object)
         );
         assert_eq!(
             doc.get_socket(photo, SocketKey::IMAGE, SocketDir::In)
@@ -1220,6 +1316,123 @@ mod tests {
         assert_eq!(
             doc.eval_lightweight_output(photo, SocketKey::NAME),
             Some(ScalarValue::Text("hero.png".to_string()))
+        );
+    }
+
+    #[test]
+    fn image_output_size_follows_new_w_and_ignores_it_for_scale() {
+        let mut doc = Document::new();
+        let photo = image(&mut doc, "src", &png(10, 4));
+        let resize = doc
+            .add_node(
+                "Resize",
+                NodePayload::from_params(
+                    NodeParams::ResizeImage {
+                        filter: ResizeFilter::Nearest,
+                        fit: ResizeFit::Pixels,
+                        width: 2,
+                        height: 2,
+                        scale: 100.0,
+                        long_edge: 1920,
+                        lock_ratio: false,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = node(&mut doc, NodeKind::ImageOutput);
+        let new_w = doc
+            .add_node(
+                "nw",
+                NodePayload::from_params(NodeParams::Value { value: 6.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let new_h = doc
+            .add_node(
+                "nh",
+                NodePayload::from_params(NodeParams::Value { value: 3.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(photo, SocketKey::IMAGE, resize, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(new_w, SocketKey::VALUE, resize, SocketKey::OUT_W)
+            .unwrap();
+        doc.connect(new_h, SocketKey::VALUE, resize, SocketKey::OUT_H)
+            .unwrap();
+        doc.connect(resize, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::WIDTH),
+            Some(ScalarValue::Number(6.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(3.0))
+        );
+
+        let Payload::Node(mut node) = doc.object_payload(resize).unwrap() else {
+            panic!("resize");
+        };
+        node.params = NodeParams::ResizeImage {
+            filter: ResizeFilter::Nearest,
+            fit: ResizeFit::Scale,
+            width: 2,
+            height: 2,
+            scale: 100.0,
+            long_edge: 1920,
+            lock_ratio: false,
+        };
+        doc.replace_payload(resize, Payload::Node(node));
+        let base_w = doc
+            .add_node(
+                "bw",
+                NodePayload::from_params(NodeParams::Value { value: 8.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let base_h = doc
+            .add_node(
+                "bh",
+                NodePayload::from_params(NodeParams::Value { value: 5.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(base_w, SocketKey::VALUE, resize, SocketKey::WIDTH)
+            .unwrap();
+        doc.connect(base_h, SocketKey::VALUE, resize, SocketKey::HEIGHT)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::WIDTH),
+            Some(ScalarValue::Number(8.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(out, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(5.0))
+        );
+    }
+
+    #[test]
+    fn depth_of_field_accepts_image_on_depth_and_number_on_focus() {
+        let mut doc = Document::new();
+        let source = node(&mut doc, NodeKind::ImageOutput);
+        let dof = node(&mut doc, NodeKind::DepthOfField);
+        let value = node(&mut doc, NodeKind::Value);
+
+        doc.connect(source, SocketKey::IMAGE, dof, SocketKey::DEPTH)
+            .unwrap();
+        doc.connect(value, SocketKey::VALUE, dof, SocketKey::FOCUS)
+            .unwrap();
+        assert_eq!(
+            doc.connect(source, SocketKey::IMAGE, dof, SocketKey::FOCUS),
+            Err(DocumentError::IncompatibleSockets)
         );
     }
 
@@ -1558,7 +1771,7 @@ mod tests {
 
     #[test]
     fn blank_parameter_sockets_drive_the_page_and_read_back() {
-        use crate::data::node_payload::{BlankBackground, BlankUnit};
+        use crate::data::node_payload::{BlankBackground, BlankGradient, BlankUnit};
         use crate::data::payload::Text;
 
         let mut doc = Document::new();
@@ -1636,6 +1849,7 @@ mod tests {
                         r: 0.0,
                         g: 0.0,
                         b: 0.0,
+                        gradient: BlankGradient::default(),
                     },
                     false,
                 ),
@@ -1712,6 +1926,7 @@ mod tests {
                         r: 0.0,
                         g: 0.0,
                         b: 0.0,
+                        gradient: BlankGradient::default(),
                     },
                     false,
                 ),
@@ -1919,5 +2134,220 @@ mod tests {
         assert_eq!(src_id, text_id);
         assert_eq!(src_text.content.as_ref(), "ABC");
         assert_eq!(doc.connected_path_targets(outline_id), vec![path_id]);
+    }
+
+    fn raster_node(doc: &mut Document, scale: f32) -> ObjectId {
+        doc.add_node(
+            "Rasterize",
+            NodePayload::from_params(NodeParams::Rasterize { scale }, false),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rasterize_width_and_height_follow_canvas_units() {
+        let mut doc = Document::new();
+        let path = doc
+            .add_path(
+                "Rect",
+                VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let raster = raster_node(&mut doc, 1.0);
+        doc.connect(path, SocketKey::OBJECT, raster, SocketKey::OBJECT)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(80.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(40.0))
+        );
+
+        assert!(doc.replace_payload(
+            raster,
+            Payload::Node(NodePayload::from_params(
+                NodeParams::Rasterize { scale: 2.0 },
+                false,
+            )),
+        ));
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(160.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(80.0))
+        );
+
+        let photo = image(&mut doc, "pixels", &png(8, 8));
+        assert!(
+            doc.connect(photo, SocketKey::IMAGE, raster, SocketKey::OBJECT)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rasterize_path_input_wins_and_outline_uses_text_box() {
+        let mut doc = Document::new();
+        let wide = doc
+            .add_path(
+                "Wide",
+                VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let small = doc
+            .add_path(
+                "Small",
+                VectorPath::rectangle(20.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let raster = raster_node(&mut doc, 1.0);
+        doc.connect(wide, SocketKey::OBJECT, raster, SocketKey::OBJECT)
+            .unwrap();
+        doc.connect(small, SocketKey::PATH, raster, SocketKey::PATH)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(20.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(10.0))
+        );
+
+        let text_id = doc
+            .add_text("Label", crate::Text::new("4K"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let outline = doc
+            .add_node(
+                "Outline",
+                NodePayload::new(NodeKind::CreateOutline),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(text_id, SocketKey::TEXT, outline, SocketKey::TEXT)
+            .unwrap();
+        let (path_wire, _) = doc.connection_to_input(raster, SocketKey::PATH).unwrap();
+        assert!(doc.disconnect(path_wire));
+        doc.connect(outline, SocketKey::PATH, raster, SocketKey::PATH)
+            .unwrap();
+        let bounds = doc.object_raster_bounds(text_id).unwrap();
+        let (width, height) = crate::raster_pixel_size(bounds, 1.0);
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(width as f32))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(height as f32))
+        );
+    }
+
+    #[test]
+    fn rasterize_x5_clamps_long_edge_and_shares_the_reduced_scale() {
+        let mut doc = Document::new();
+        let path = doc
+            .add_path(
+                "Wide",
+                VectorPath::rectangle(1000.0, 100.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let raster = raster_node(&mut doc, 5.0);
+        doc.connect(path, SocketKey::OBJECT, raster, SocketKey::OBJECT)
+            .unwrap();
+        let width = doc
+            .eval_lightweight_output(raster, SocketKey::WIDTH)
+            .and_then(|v| v.as_number())
+            .unwrap();
+        let height = doc
+            .eval_lightweight_output(raster, SocketKey::HEIGHT)
+            .and_then(|v| v.as_number())
+            .unwrap();
+        let long_px = (1000.0_f32 * 5.0).min(4096.0);
+        let short_px = ((100.0_f32 * long_px) / 1000.0).round();
+        assert_eq!(long_px, 4096.0);
+        assert_eq!(width, 4096.0);
+        assert_eq!(height, short_px);
+        assert!(short_px < 500.0);
+    }
+
+    #[test]
+    fn rasterize_image_reports_canvas_box_not_file_pixels() {
+        let mut doc = Document::new();
+        let photo = doc
+            .add_image(
+                "photo",
+                100.0,
+                50.0,
+                &png(400, 200),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let raster = raster_node(&mut doc, 1.0);
+        doc.connect(photo, SocketKey::OBJECT, raster, SocketKey::OBJECT)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(photo, SocketKey::WIDTH),
+            Some(ScalarValue::Number(400.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(100.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(50.0))
+        );
+    }
+
+    #[test]
+    fn rasterize_source_resize_changes_later_pixel_size() {
+        let mut doc = Document::new();
+        let path = doc
+            .add_path(
+                "Rect",
+                VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let raster = raster_node(&mut doc, 1.0);
+        doc.connect(path, SocketKey::OBJECT, raster, SocketKey::OBJECT)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(80.0))
+        );
+        assert!(doc.replace_payload(path, Payload::Path(VectorPath::rectangle(120.0, 30.0, 0.0)),));
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::WIDTH),
+            Some(ScalarValue::Number(120.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(30.0))
+        );
+    }
+
+    #[test]
+    fn rasterize_with_nothing_connected_has_no_size() {
+        let mut doc = Document::new();
+        let raster = raster_node(&mut doc, 2.0);
+        assert_eq!(doc.eval_lightweight_output(raster, SocketKey::WIDTH), None);
+        assert_eq!(doc.eval_lightweight_output(raster, SocketKey::HEIGHT), None);
     }
 }

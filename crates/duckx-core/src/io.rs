@@ -2389,6 +2389,128 @@ mod tests {
     }
 
     #[test]
+    fn rasterize_v2_round_trips_custom_scale() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Raster",
+            NodePayload::from_params(NodeParams::Rasterize { scale: 2.5 }, false),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "Raster")),
+            doc.object_payload(find_by_name(&doc, "Raster"))
+        );
+        match loaded.object_payload(find_by_name(&loaded, "Raster")) {
+            Some(crate::Payload::Node(node)) => {
+                assert!(matches!(
+                    node.params,
+                    NodeParams::Rasterize { scale } if (scale - 2.5).abs() < 1e-4
+                ));
+            }
+            other => panic!("expected rasterize node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rasterize_scale_accepts_numbers_and_legacy_labels() {
+        let cases = [
+            (serde_json::json!({"scale": 9.0}), 9.0),
+            (serde_json::json!({"scale": "5"}), 5.0),
+            (serde_json::json!({"scale": "x4"}), 4.0),
+            (serde_json::json!({"scale": "2.5"}), 2.5),
+            (serde_json::json!({"scale": 100.0}), 64.0),
+            (serde_json::json!({"scale": "nope"}), 2.0),
+            (serde_json::json!({}), 2.0),
+        ];
+        for (params, expect) in cases {
+            let node = crate::io_v2::node_from_serde_parts("rasterize", false, params, None)
+                .expect("parse rasterize");
+            match node.params {
+                NodeParams::Rasterize { scale } => {
+                    assert!((scale - expect).abs() < 1e-4, "{scale} != {expect}")
+                }
+                other => panic!("expected rasterize node, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn depth_of_field_v2_round_trips_focus_and_size() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Dof",
+            NodePayload::from_params(
+                NodeParams::DepthOfField {
+                    bokeh: crate::BokehShape::Blades,
+                    focus: 0.2,
+                    range: 0.35,
+                    size: 12.0,
+                    max_size: Some(48.0),
+                    lens: crate::LensEffects {
+                        catseye: 0.4,
+                        astigmatism: 0.0,
+                        barndoors: 0.25,
+                        axial: 0.5,
+                        axial_colors: crate::AxialFringe::GreenPurple,
+                        eclipsed: true,
+                    },
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let bytes = save_duckx(&doc).expect("save depth of field");
+        let loaded = load_duckx(&bytes).expect("load depth of field");
+        let id = find_by_name(&loaded, "Dof");
+        match loaded.object_payload(id) {
+            Some(Payload::Node(node)) => match node.params {
+                NodeParams::DepthOfField {
+                    bokeh,
+                    focus,
+                    range,
+                    size,
+                    max_size,
+                    lens,
+                } => {
+                    assert_eq!(bokeh, crate::BokehShape::Blades);
+                    assert!((focus - 0.2).abs() < 1e-5);
+                    assert!((range - 0.35).abs() < 1e-5);
+                    assert!((size - 12.0).abs() < 1e-5);
+                    assert_eq!(max_size, Some(48.0));
+                    assert!((lens.catseye - 0.4).abs() < 1e-5);
+                    assert_eq!(lens.astigmatism, 0.0);
+                    assert!((lens.barndoors - 0.25).abs() < 1e-5);
+                    assert!((lens.axial - 0.5).abs() < 1e-5);
+                    assert_eq!(lens.axial_colors, crate::AxialFringe::GreenPurple);
+                    assert!(lens.eclipsed);
+                }
+                ref other => panic!("expected depth of field params, got {other:?}"),
+            },
+            other => panic!("expected a node payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn depth_of_field_v2_missing_bokeh_is_circle() {
+        let parsed: crate::io_v2::V2DepthOfFieldParams =
+            serde_json::from_str(r#"{"focus":0.2,"size":12.0}"#).expect("parse depth of field");
+        assert_eq!(parsed.bokeh, "circle");
+        assert_eq!(parsed.range, 0.0);
+        assert_eq!(parsed.max_size, None);
+        assert_eq!(parsed.catseye, 0.0);
+        assert_eq!(parsed.astigmatism, 0.0);
+        assert_eq!(parsed.barndoors, 0.0);
+        assert_eq!(parsed.axial, 0.0);
+        assert_eq!(parsed.axial_colors, "red-blue");
+        assert!(!parsed.eclipsed);
+    }
+
+    #[test]
     fn chroma_key_node_and_dual_output_wires_round_trip() {
         let mut doc = Document::new();
         let src = doc
@@ -3096,6 +3218,75 @@ mod tests {
             crate::io_v2::asset_extension(&[0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]),
             "exr"
         );
+    }
+
+    #[test]
+    fn v2_blank_legacy_params_default_the_gradient() {
+        let legacy = node_from_serde_parts(
+            "blank",
+            false,
+            serde_json::json!({
+                "width": 100.0,
+                "height": 50.0,
+                "unit": "px",
+                "ppi": 72.0,
+                "background": "white",
+                "r": 1.0,
+                "g": 2.0,
+                "b": 3.0
+            }),
+            None,
+        )
+        .expect("legacy blank");
+        let crate::NodeParams::Blank {
+            background,
+            r,
+            gradient,
+            ..
+        } = legacy.params
+        else {
+            panic!("blank");
+        };
+        assert_eq!(background, crate::BlankBackground::White);
+        assert_eq!(r, 1.0);
+        assert!(gradient.approx_eq(&crate::BlankGradient::default()));
+
+        let mut authored = crate::BlankGradient::default();
+        authored.angle = 90.0;
+        authored.stops[0].r = 10.0;
+        let saved = node_from_serde_parts(
+            "blank",
+            false,
+            serde_json::json!({
+                "width": 8.0,
+                "height": 8.0,
+                "unit": "px",
+                "ppi": 72.0,
+                "background": "gradient",
+                "r": 255.0,
+                "g": 255.0,
+                "b": 255.0,
+                "gradient": {
+                    "angle": 90.0,
+                    "stops": [
+                        { "position": 0.0, "r": 10.0, "g": 255.0, "b": 255.0, "a": 1.0 },
+                        { "position": 1.0, "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 }
+                    ]
+                }
+            }),
+            None,
+        )
+        .expect("gradient blank");
+        let crate::NodeParams::Blank {
+            background,
+            gradient,
+            ..
+        } = saved.params
+        else {
+            panic!("blank");
+        };
+        assert_eq!(background, crate::BlankBackground::Gradient);
+        assert!(gradient.approx_eq(&authored));
     }
 
     #[test]

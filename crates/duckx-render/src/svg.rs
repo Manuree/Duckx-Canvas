@@ -2,9 +2,7 @@
 
 use std::fmt::Write as _;
 
-use duckx_core::{
-    FillRule, PathData, Rgba, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath,
-};
+use duckx_core::{FillRule, PathData, Rgba, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath};
 use duckx_geom::{Affine, BezPath, Point};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
@@ -292,13 +290,19 @@ fn collect_usvg_group(
 ) {
     let group_opacity = (inherited_opacity * group.opacity().get()).clamp(0.0, 1.0);
     if group.clip_path().is_some() {
-        push_skip_unique(&mut out.skipped, "clipPath is not supported in editable paths");
+        push_skip_unique(
+            &mut out.skipped,
+            "clipPath is not supported in editable paths",
+        );
     }
     if group.mask().is_some() {
         push_skip_unique(&mut out.skipped, "mask is not supported in editable paths");
     }
     if !group.filters().is_empty() {
-        push_skip_unique(&mut out.skipped, "SVG filters are not supported in editable paths");
+        push_skip_unique(
+            &mut out.skipped,
+            "SVG filters are not supported in editable paths",
+        );
     }
 
     for node in group.children() {
@@ -526,7 +530,10 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
             None => ("#4c8dff".to_string(), None),
         };
 
-        let _ = write!(svg, r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#);
+        let _ = write!(
+            svg,
+            r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
+        );
         if let Some(op) = fill_opacity
             && op < 0.999
         {
@@ -695,7 +702,12 @@ mod tests {
         let imported = svg_to_vector(svg, 40.0, 40.0, None).unwrap();
         assert_eq!(imported.items.len(), 1);
         assert!(imported.skipped.iter().any(|s| s.contains("clipPath")));
-        assert!(imported.skipped.iter().any(|s| s.contains("linearGradient")));
+        assert!(
+            imported
+                .skipped
+                .iter()
+                .any(|s| s.contains("linearGradient"))
+        );
     }
 
     #[test]

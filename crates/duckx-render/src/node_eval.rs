@@ -17,14 +17,17 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use duckx_core::{
-    AssetId, ChannelMode, CustomNodeData, Document, ImageInputSource, MAX_CUSTOM_CHANNELS,
-    NodeKind, NodeParams, ObjectId, Payload, PreviewResolution, SocketDir, SocketKey, SocketType,
+    Aabb, AssetId, ChannelMode, CustomNodeData, Document, ImageInputSource, MAX_CUSTOM_CHANNELS,
+    NodeKind, NodeParams, ObjectId, Payload, PreviewResolution, ResizeFit, Rgba, SocketDir,
+    SocketKey, SocketType, Transform2D, raster_pixel_size,
 };
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage};
 
 use crate::decode::{DecodedImage, ExtraChannel};
+use crate::document_raster::{collect_document_raster_items, is_rasterizable};
 use crate::node_ops::{self, PixelRequest, RGB_NATIVE_SIZE};
+use crate::rasterize::{RasterItem, RasterTextFont, rasterize_items_exact};
 
 const STRIP_ROWS: u32 = 64;
 const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -62,12 +65,27 @@ pub struct ImageWire {
     pub from_socket: SocketKey,
 }
 
+/// Canvas object baked into a Rasterize node at capture time.
+#[derive(Clone, Debug)]
+pub struct RasterBake {
+    pub items: Vec<RasterItem>,
+    pub fonts: Vec<RasterTextFont>,
+    pub world_bounds: Aabb,
+    pub full_width: u32,
+    pub full_height: u32,
+    pub source_id: ObjectId,
+    /// [`Document::raster_source_stamp`] at capture. Covers child edits inside a group.
+    pub source_stamp: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct EvalNodeSpec {
     pub id: ObjectId,
     pub params: NodeParams,
     pub image_wires: Vec<ImageWire>,
     pub scalar_inputs: HashMap<SocketKey, f32>,
+    /// Set only for [`NodeKind::Rasterize`].
+    pub raster: Option<RasterBake>,
 }
 
 /// Immutable, `Send`-safe snapshot of one sink's upstream subgraph.
@@ -92,6 +110,18 @@ impl NodeEvalSnapshot {
         resolution: EvalResolution,
         save_path: Option<PathBuf>,
         decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+    ) -> Option<Self> {
+        Self::capture_with_fonts(doc, sink_id, resolution, save_path, decoded_lookup, &[])
+    }
+
+    /// Like [`Self::capture`], plus bundled font bytes for Rasterize text.
+    pub fn capture_with_fonts(
+        doc: &Document,
+        sink_id: ObjectId,
+        resolution: EvalResolution,
+        save_path: Option<PathBuf>,
+        decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+        extra_fonts: &[RasterTextFont],
     ) -> Option<Self> {
         let Some(Payload::Node(sink_node)) = doc.object_payload(sink_id) else {
             return None;
@@ -133,6 +163,15 @@ impl NodeEvalSnapshot {
                     }
                     if node.kind().is_lightweight() {
                         continue;
+                    }
+                    let mut raster = None;
+                    if let NodeParams::Rasterize { scale } = &node.params {
+                        match capture_rasterize(doc, obj_id, *scale, &decoded_lookup, extra_fonts) {
+                            Ok(bake) => raster = Some(bake),
+                            Err(err) => {
+                                load_errors.insert(obj_id, err);
+                            }
+                        }
                     }
                     let sockets = doc.object_sockets(obj_id);
                     let mut image_wires = Vec::new();
@@ -183,6 +222,7 @@ impl NodeEvalSnapshot {
                         params,
                         image_wires,
                         scalar_inputs,
+                        raster,
                     });
                 }
                 _ => {}
@@ -205,6 +245,202 @@ impl NodeEvalSnapshot {
         self.encode_asset = encode_asset;
         self
     }
+}
+
+fn capture_rasterize(
+    doc: &Document,
+    node_id: ObjectId,
+    scale: f32,
+    decoded_lookup: &impl Fn(AssetId) -> Option<DecodedImage>,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    if let Some((_, conn)) = doc.connection_to_input(node_id, SocketKey::PATH) {
+        return capture_rasterize_path(doc, conn.from_object, scale, extra_fonts);
+    }
+    let Some((_, conn)) = doc.connection_to_input(node_id, SocketKey::OBJECT) else {
+        return Err("No object connected".to_string());
+    };
+    capture_rasterize_object(doc, conn.from_object, scale, decoded_lookup, extra_fonts)
+}
+
+fn capture_rasterize_path(
+    doc: &Document,
+    source_id: ObjectId,
+    scale: f32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let Some(payload) = doc.object_payload(source_id) else {
+        return Err("Path cannot be rasterized".to_string());
+    };
+    if let Payload::Node(node) = &payload
+        && let NodeParams::CreateOutline { split_by_color } = node.params
+    {
+        return capture_outline_path(doc, source_id, split_by_color, scale, extra_fonts);
+    }
+    if let Payload::Node(node) = &payload
+        && matches!(node.params, NodeParams::FillStroke { .. })
+    {
+        return capture_fill_stroke_path(doc, source_id, scale, extra_fonts);
+    }
+    if !is_rasterizable(&payload) {
+        return Err("Path cannot be rasterized".to_string());
+    }
+    capture_rasterize_object(doc, source_id, scale, &|_| None, extra_fonts)
+}
+
+fn capture_outline_path(
+    doc: &Document,
+    outline_id: ObjectId,
+    split_by_color: bool,
+    scale: f32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let Some((text_id, text)) = doc.connected_text_source(outline_id) else {
+        return Err("Connect a Text source".to_string());
+    };
+    let transform = if matches!(doc.object_payload(text_id), Some(Payload::Text(_))) {
+        doc.object(text_id)
+            .map(|object| object.transform())
+            .unwrap_or(Transform2D::IDENTITY)
+    } else {
+        Transform2D::IDENTITY
+    };
+    let imported = crate::text_outline::text_to_vector_in_world_opts(
+        &text,
+        transform,
+        "Google Sans",
+        extra_fonts,
+        split_by_color,
+    )?;
+    let fallback_fill = Rgba::new(0.25, 0.26, 0.30, 1.0);
+    let items: Vec<RasterItem> = imported
+        .items
+        .into_iter()
+        .map(|(_, path, transform)| RasterItem {
+            transform,
+            kind: crate::rasterize::RasterItemKind::Path {
+                path,
+                fallback_fill,
+            },
+        })
+        .collect();
+    if items.is_empty() {
+        return Err("Path cannot be rasterized".to_string());
+    }
+    let Some(world_bounds) = doc.rasterize_path_source_bounds(outline_id) else {
+        return Err("Path cannot be rasterized".to_string());
+    };
+    finish_raster_bake(
+        text_id,
+        outline_source_stamp(doc, text_id, &text),
+        world_bounds,
+        scale,
+        items,
+        false,
+        extra_fonts,
+    )
+}
+
+fn outline_source_stamp(doc: &Document, text_id: ObjectId, text: &duckx_core::Text) -> u64 {
+    if matches!(doc.object_payload(text_id), Some(Payload::Text(_))) {
+        return doc.raster_source_stamp(text_id);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text_id.hash(&mut hasher);
+    text.content.hash(&mut hasher);
+    text.font_size.to_bits().hash(&mut hasher);
+    text.width.to_bits().hash(&mut hasher);
+    text.height.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn capture_fill_stroke_path(
+    doc: &Document,
+    node_id: ObjectId,
+    scale: f32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let path = crate::styled_path_from_fill_stroke(doc, node_id, "Google Sans", extra_fonts)?;
+    let world_bounds = crate::fill_stroke::fill_stroke_raster_bounds(&path);
+    let items = vec![RasterItem {
+        transform: Transform2D::IDENTITY,
+        kind: crate::rasterize::RasterItemKind::Path {
+            path,
+            fallback_fill: Rgba::new(0.25, 0.26, 0.30, 1.0),
+        },
+    }];
+    finish_raster_bake(
+        node_id,
+        crate::fill_stroke_source_stamp(doc, node_id),
+        world_bounds,
+        scale,
+        items,
+        false,
+        extra_fonts,
+    )
+}
+
+fn capture_rasterize_object(
+    doc: &Document,
+    source_id: ObjectId,
+    scale: f32,
+    decoded_lookup: &impl Fn(AssetId) -> Option<DecodedImage>,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let Some(payload) = doc.object_payload(source_id) else {
+        return Err("Object cannot be rasterized".to_string());
+    };
+    if !is_rasterizable(&payload) {
+        return Err("Object cannot be rasterized".to_string());
+    }
+    let Some(world_bounds) = doc.object_raster_bounds(source_id) else {
+        return Err("Object cannot be rasterized".to_string());
+    };
+    let collected = collect_document_raster_items(
+        doc,
+        &[source_id],
+        Rgba::new(0.25, 0.26, 0.30, 1.0),
+        "Google Sans",
+        decoded_lookup,
+    )?;
+    if collected.items.is_empty() {
+        return Err("Object cannot be rasterized".to_string());
+    }
+    finish_raster_bake(
+        source_id,
+        doc.raster_source_stamp(source_id),
+        world_bounds,
+        scale,
+        collected.items,
+        collected.has_text,
+        extra_fonts,
+    )
+}
+
+fn finish_raster_bake(
+    source_id: ObjectId,
+    source_stamp: u64,
+    world_bounds: duckx_core::Aabb,
+    scale: f32,
+    items: Vec<RasterItem>,
+    has_text: bool,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let (full_width, full_height) = raster_pixel_size(world_bounds, scale);
+    let fonts = if has_text {
+        extra_fonts.to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(RasterBake {
+        items,
+        fonts,
+        world_bounds,
+        full_width,
+        full_height,
+        source_id,
+        source_stamp,
+    })
 }
 
 /// Collects only the image-carrying upstream subgraph for `sink_id` in topological order.
@@ -995,6 +1231,37 @@ fn execute_snapshot_inner(
                     vec![(SocketKey::IMAGE, arc)]
                 }
             }
+            NodeParams::Rasterize { .. } => {
+                if let Some(err) = snap.load_errors.get(&node.id) {
+                    return Err(err.clone());
+                }
+                let Some(bake) = node.raster.as_ref() else {
+                    return Err("No object connected".to_string());
+                };
+                full_dims.get_or_insert((bake.full_width, bake.full_height));
+                let (tw, th) = scale_dims(bake.full_width, bake.full_height, snap.resolution);
+                let key = CacheKey::Node {
+                    node_id: node.id,
+                    input_fp,
+                    params_fp,
+                    socket: SocketKey::IMAGE,
+                    width: tw,
+                    height: th,
+                };
+                let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
+                if let Some((hit, _)) = cached {
+                    vec![(SocketKey::IMAGE, hit)]
+                } else {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let image =
+                        rasterize_items_exact(&bake.items, bake.world_bounds, tw, th, &bake.fonts)?;
+                    let arc = Arc::new(image);
+                    remember(cache, key, &arc, input_fp, params_fp);
+                    vec![(SocketKey::IMAGE, arc)]
+                }
+            }
             NodeParams::Custom(custom) => {
                 let Some(executor) = custom_executor else {
                     return Err(format!(
@@ -1228,6 +1495,10 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
         NodeParams::Filters { radius, .. } => take(radius, SocketKey::RADIUS),
         NodeParams::BlendingEffect { opacity, .. } => take(opacity, SocketKey::OPACITY),
         NodeParams::Mix { factor } => take(factor, SocketKey::FACTOR),
+        NodeParams::DepthOfField { focus, size, .. } => {
+            take(focus, SocketKey::FOCUS);
+            take(size, SocketKey::SIZE);
+        }
         NodeParams::Transform {
             x,
             y,
@@ -1308,7 +1579,22 @@ fn resize_plan(
         .copied()
         .map(dim_from_scalar)
         .unwrap_or(img_h);
-    let (w, h) = fit.output_size(*width, *height, *scale, *long_edge, base_w, base_h);
+    let (size_w, size_h) = match fit {
+        ResizeFit::Pixels => (
+            node.scalar_inputs
+                .get(&SocketKey::OUT_W)
+                .copied()
+                .map(dim_from_scalar)
+                .unwrap_or(*width),
+            node.scalar_inputs
+                .get(&SocketKey::OUT_H)
+                .copied()
+                .map(dim_from_scalar)
+                .unwrap_or(*height),
+        ),
+        ResizeFit::Scale | ResizeFit::LongEdge => (*width, *height),
+    };
+    let (w, h) = fit.output_size(size_w, size_h, *scale, *long_edge, base_w, base_h);
     Some(scale_dims(w, h, resolution))
 }
 
@@ -1375,9 +1661,25 @@ fn decode_encoded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Arc<Decode
 fn hash_params_for_node(params: &NodeParams, node: &EvalNodeSpec) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     params.eval_hash(&mut h);
-    if matches!(params, NodeParams::ResizeImage { .. }) {
+    if let NodeParams::Rasterize { .. } = params {
+        if let Some(bake) = &node.raster {
+            bake.source_id.hash(&mut h);
+            bake.source_stamp.hash(&mut h);
+            bake.world_bounds.min.x.to_bits().hash(&mut h);
+            bake.world_bounds.min.y.to_bits().hash(&mut h);
+            bake.world_bounds.max.x.to_bits().hash(&mut h);
+            bake.world_bounds.max.y.to_bits().hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+    }
+    if let NodeParams::ResizeImage { fit, .. } = params {
         hash_resize_scalar(node.scalar_inputs.get(&SocketKey::WIDTH), &mut h);
         hash_resize_scalar(node.scalar_inputs.get(&SocketKey::HEIGHT), &mut h);
+        if *fit == ResizeFit::Pixels {
+            hash_resize_scalar(node.scalar_inputs.get(&SocketKey::OUT_W), &mut h);
+            hash_resize_scalar(node.scalar_inputs.get(&SocketKey::OUT_H), &mut h);
+        }
     }
     h.finish()
 }
@@ -1713,7 +2015,8 @@ fn save_image_atomic_no_mkdir(
 mod tests {
     use super::*;
     use duckx_core::{
-        BlankBackground, BlankUnit, NodeKind, NodeParams, NodePayload, OutputSettings, Transform2D,
+        BlankBackground, BlankGradient, BlankUnit, NodeKind, NodeParams, NodePayload,
+        OutputSettings, Transform2D,
     };
     use std::time::Duration;
 
@@ -2311,6 +2614,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn resize_pixels_follows_new_size_and_scale_keeps_the_base() {
+        use duckx_core::{ResizeFilter, ResizeFit, SocketKey};
+
+        let out_w = SocketKey::parse("out_w").unwrap();
+        let out_h = SocketKey::parse("out_h").unwrap();
+        assert_eq!(out_w, SocketKey::OUT_W);
+        assert_eq!(out_h, SocketKey::OUT_H);
+        assert_eq!(SocketKey::intern("out_w"), Some(SocketKey::OUT_W));
+        assert_eq!(SocketKey::intern("out_h"), Some(SocketKey::OUT_H));
+        assert_eq!(out_w.display_label(), "New W");
+        assert_eq!(out_h.display_label(), "New H");
+
+        let eval = |fit, width, height, scale, wires: &[(f32, SocketKey)]| {
+            let mut doc = Document::new();
+            let bytes = solid_png(10, 4, [8, 8, 8, 255]);
+            let src = doc
+                .add_image("src", 10.0, 4.0, &bytes, Transform2D::IDENTITY, None)
+                .unwrap();
+            let resize = doc
+                .add_node(
+                    "Resize",
+                    NodePayload::from_params(
+                        NodeParams::ResizeImage {
+                            filter: ResizeFilter::Nearest,
+                            fit,
+                            width,
+                            height,
+                            scale,
+                            long_edge: 1920,
+                            lock_ratio: false,
+                        },
+                        false,
+                    ),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            let out = doc
+                .add_node(
+                    "Out",
+                    NodePayload::new(NodeKind::ImageOutput),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            doc.connect(src, SocketKey::IMAGE, resize, SocketKey::IMAGE)
+                .unwrap();
+            for (i, (value, socket)) in wires.iter().enumerate() {
+                let value_node = doc
+                    .add_node(
+                        format!("v{i}"),
+                        NodePayload::from_params(NodeParams::Value { value: *value }, false),
+                        Transform2D::IDENTITY,
+                        None,
+                    )
+                    .unwrap();
+                doc.connect(value_node, SocketKey::VALUE, resize, *socket)
+                    .unwrap();
+            }
+            doc.connect(resize, SocketKey::IMAGE, out, SocketKey::IMAGE)
+                .unwrap();
+            let mut engine = NodeEvalEngine::new();
+            let snap =
+                NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+            let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+            let NodeEvalEvent::Finished { image, .. } = drain_until_done(&mut engine, out, job)
+            else {
+                panic!("expected Finished");
+            };
+            (image.width, image.height)
+        };
+
+        assert_eq!(
+            eval(
+                ResizeFit::Pixels,
+                2,
+                2,
+                100.0,
+                &[(6.0, SocketKey::OUT_W), (3.0, SocketKey::OUT_H)]
+            ),
+            (6, 3)
+        );
+        assert_eq!(
+            eval(ResizeFit::Pixels, 2, 2, 100.0, &[(6.0, SocketKey::OUT_W)]),
+            (6, 2)
+        );
+        assert_eq!(
+            eval(
+                ResizeFit::Scale,
+                2,
+                2,
+                100.0,
+                &[
+                    (6.0, SocketKey::WIDTH),
+                    (3.0, SocketKey::HEIGHT),
+                    (9.0, SocketKey::OUT_W),
+                    (9.0, SocketKey::OUT_H),
+                ]
+            ),
+            (6, 3)
+        );
+    }
+
     fn eval_blank(
         params: NodeParams,
         resolution: EvalResolution,
@@ -2365,6 +2772,7 @@ mod tests {
                 r: 9.0,
                 g: 9.0,
                 b: 9.0,
+                gradient: BlankGradient::default(),
             },
             EvalResolution::Preview(PreviewResolution::Percent(50)),
         );
@@ -2382,6 +2790,7 @@ mod tests {
                 r: 200.0,
                 g: 10.0,
                 b: 10.0,
+                gradient: BlankGradient::default(),
             },
             EvalResolution::Full,
         );
@@ -2399,12 +2808,62 @@ mod tests {
                 r: 1.0,
                 g: 2.0,
                 b: 3.0,
+                gradient: BlankGradient::default(),
             },
             EvalResolution::Full,
         );
         assert_eq!((w, h), (200, 100));
         assert_eq!(full, (200, 100));
         assert_eq!(px, [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn blank_gradient_runs_from_the_top_stop_to_the_bottom_stop() {
+        let mut doc = Document::new();
+        let blank = doc
+            .add_node(
+                "Blank",
+                NodePayload::from_params(
+                    NodeParams::Blank {
+                        width: 4.0,
+                        height: 4.0,
+                        unit: BlankUnit::Pixels,
+                        ppi: 72.0,
+                        background: BlankBackground::Gradient,
+                        r: 9.0,
+                        g: 9.0,
+                        b: 9.0,
+                        gradient: BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(blank, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+        let mut engine = NodeEvalEngine::new();
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let (job, _) = engine.submit(NodeJobLane::FullSave, snap);
+        let NodeEvalEvent::Finished { image, .. } = drain_until_done(&mut engine, out, job) else {
+            panic!("expected Finished");
+        };
+        assert_eq!((image.width, image.height), (4, 4));
+        let gradient = BlankGradient::default();
+        assert_eq!(&image.rgba[..4], &gradient.pixel(0, 0, 4, 4));
+        let last = image.rgba.len() - 4;
+        assert_eq!(&image.rgba[last..], &gradient.pixel(3, 3, 4, 4));
+        assert!(image.rgba[0] > image.rgba[last]);
     }
 
     #[test]
@@ -2423,6 +2882,7 @@ mod tests {
                         r: 4.0,
                         g: 5.0,
                         b: 6.0,
+                        gradient: BlankGradient::default(),
                     },
                     false,
                 ),
@@ -2605,14 +3065,11 @@ mod tests {
             };
             assert_eq!(&img_r.rgba[..4], &[20, 20, 20, 255]);
 
-            let snap_a1 = NodeEvalSnapshot::capture(
-                &reload_doc,
-                out_a1,
-                EvalResolution::Full,
-                None,
-                |_| None,
-            )
-            .unwrap();
+            let snap_a1 =
+                NodeEvalSnapshot::capture(&reload_doc, out_a1, EvalResolution::Full, None, |_| {
+                    None
+                })
+                .unwrap();
             let (ja1, _) = engine.submit(NodeJobLane::Preview, snap_a1);
             let NodeEvalEvent::Finished { image: img_a1, .. } =
                 drain_until_done(&mut engine, out_a1, ja1)
@@ -2652,7 +3109,11 @@ mod tests {
                 let out_key = SocketKey::intern("image_out").unwrap();
                 Ok(vec![(
                     out_key,
-                    Arc::new(DecodedImage::new_rgba(src.width, src.height, Arc::from(rgba))),
+                    Arc::new(DecodedImage::new_rgba(
+                        src.width,
+                        src.height,
+                        Arc::from(rgba),
+                    )),
                 )])
             }
         }
@@ -2932,11 +3393,7 @@ mod tests {
             )
             .unwrap();
 
-        let src = DecodedImage::new_rgba(
-            4,
-            2,
-            Arc::<[u8]>::from(img_buf.into_raw()),
-        );
+        let src = DecodedImage::new_rgba(4, 2, Arc::<[u8]>::from(img_buf.into_raw()));
         let cancel = AtomicBool::new(false);
         let resized = resize_bilinear_cancellable(&src, 3, 2, &cancel).unwrap();
         let mid_rgba = &resized.rgba[4..8];
@@ -2971,12 +3428,308 @@ mod tests {
         .unwrap();
         let mut engine = NodeEvalEngine::new();
         let (job_id, _) = engine.submit(NodeJobLane::Preview, snap);
-        let NodeEvalEvent::Finished { image, bgra, .. } = drain_until_done(&mut engine, out, job_id)
+        let NodeEvalEvent::Finished { image, bgra, .. } =
+            drain_until_done(&mut engine, out, job_id)
         else {
             panic!("expected Finished");
         };
         assert_eq!(&image.rgba[8..12], &[0, 0, 0, 0]);
         let bgra = bgra.unwrap();
         assert_eq!(&bgra[8..12], &[0, 220, 255, 0]);
+    }
+
+    fn raster_graph(
+        doc: &mut duckx_core::Document,
+        scale: f32,
+    ) -> (duckx_core::ObjectId, duckx_core::ObjectId) {
+        let raster = doc
+            .add_node(
+                "Rasterize",
+                NodePayload::from_params(NodeParams::Rasterize { scale }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(
+            raster,
+            duckx_core::SocketKey::IMAGE,
+            out,
+            duckx_core::SocketKey::IMAGE,
+        )
+        .unwrap();
+        (raster, out)
+    }
+
+    #[test]
+    fn rasterize_node_bakes_rectangle_at_x1_and_x2() {
+        let mut doc = duckx_core::Document::new();
+        let path = doc
+            .add_path(
+                "Rect",
+                duckx_core::VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let (raster, out) = raster_graph(&mut doc, 1.0);
+        doc.connect(
+            path,
+            duckx_core::SocketKey::OBJECT,
+            raster,
+            duckx_core::SocketKey::OBJECT,
+        )
+        .unwrap();
+
+        let full =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let image = eval_snapshot_blocking(&full, None).unwrap();
+        assert_eq!((image.width, image.height), (80, 40));
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH),
+            Some(duckx_core::ScalarValue::Number(80.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::HEIGHT),
+            Some(duckx_core::ScalarValue::Number(40.0))
+        );
+
+        doc.replace_payload(
+            raster,
+            duckx_core::Payload::Node(NodePayload::from_params(
+                NodeParams::Rasterize { scale: 2.0 },
+                false,
+            )),
+        );
+        let full =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let image = eval_snapshot_blocking(&full, None).unwrap();
+        assert_eq!((image.width, image.height), (160, 80));
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH),
+            Some(duckx_core::ScalarValue::Number(160.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::HEIGHT),
+            Some(duckx_core::ScalarValue::Number(80.0))
+        );
+
+        let preview = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(50)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let small = eval_snapshot_blocking(&preview, None).unwrap();
+        assert_eq!((small.width, small.height), (80, 40));
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH),
+            Some(duckx_core::ScalarValue::Number(160.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::HEIGHT),
+            Some(duckx_core::ScalarValue::Number(80.0))
+        );
+    }
+
+    #[test]
+    fn rasterize_node_x5_image_matches_clamped_socket_size() {
+        let mut doc = duckx_core::Document::new();
+        let path = doc
+            .add_path(
+                "Wide",
+                duckx_core::VectorPath::rectangle(1000.0, 100.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let (raster, out) = raster_graph(&mut doc, 5.0);
+        doc.connect(
+            path,
+            duckx_core::SocketKey::OBJECT,
+            raster,
+            duckx_core::SocketKey::OBJECT,
+        )
+        .unwrap();
+        let width = doc
+            .eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH)
+            .and_then(|v| v.as_number())
+            .unwrap() as u32;
+        let height = doc
+            .eval_lightweight_output(raster, duckx_core::SocketKey::HEIGHT)
+            .and_then(|v| v.as_number())
+            .unwrap() as u32;
+        assert_eq!(width, 4096);
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let image = eval_snapshot_blocking(&snap, None).unwrap();
+        assert_eq!((image.width, image.height), (width, height));
+        assert!(height < 500);
+    }
+
+    #[test]
+    fn rasterize_node_image_object_uses_canvas_box() {
+        let mut doc = duckx_core::Document::new();
+        let photo = doc
+            .add_image(
+                "photo",
+                100.0,
+                50.0,
+                &solid_png(400, 200, [20, 40, 60, 255]),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let (raster, out) = raster_graph(&mut doc, 1.0);
+        doc.connect(
+            photo,
+            duckx_core::SocketKey::OBJECT,
+            raster,
+            duckx_core::SocketKey::OBJECT,
+        )
+        .unwrap();
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let image = eval_snapshot_blocking(&snap, None).unwrap();
+        assert_eq!((image.width, image.height), (100, 50));
+        assert_ne!((image.width, image.height), (400, 200));
+    }
+
+    #[test]
+    fn rasterize_node_path_socket_bakes_rectangle_and_outline_text() {
+        let mut doc = duckx_core::Document::new();
+        let path = doc
+            .add_path(
+                "Rect",
+                duckx_core::VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let (raster, out) = raster_graph(&mut doc, 1.0);
+        doc.connect(
+            path,
+            duckx_core::SocketKey::PATH,
+            raster,
+            duckx_core::SocketKey::PATH,
+        )
+        .unwrap();
+        let image = eval_snapshot_blocking(
+            &NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((image.width, image.height), (80, 40));
+
+        let text_id = doc
+            .add_text(
+                "Label",
+                duckx_core::Text::new("A"),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let outline = doc
+            .add_node(
+                "Outline",
+                NodePayload::new(NodeKind::CreateOutline),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(
+            text_id,
+            duckx_core::SocketKey::TEXT,
+            outline,
+            duckx_core::SocketKey::TEXT,
+        )
+        .unwrap();
+        let (path_wire, _) = doc
+            .connection_to_input(raster, duckx_core::SocketKey::PATH)
+            .unwrap();
+        assert!(doc.disconnect(path_wire));
+        doc.connect(
+            outline,
+            duckx_core::SocketKey::PATH,
+            raster,
+            duckx_core::SocketKey::PATH,
+        )
+        .unwrap();
+        let bounds = doc.object_raster_bounds(text_id).unwrap();
+        let (width, height) = raster_pixel_size(bounds, 1.0);
+        let outlined = eval_snapshot_blocking(
+            &NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((outlined.width, outlined.height), (width, height));
+        assert!(
+            outlined.rgba.chunks(4).any(|px| px[3] > 0),
+            "outline raster should draw glyph pixels"
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH),
+            Some(duckx_core::ScalarValue::Number(width as f32))
+        );
+    }
+
+    #[test]
+    fn rasterize_node_without_object_returns_error_and_no_image() {
+        let mut doc = duckx_core::Document::new();
+        let (_raster, out) = raster_graph(&mut doc, 2.0);
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let err = eval_snapshot_blocking(&snap, None).unwrap_err();
+        assert_eq!(err, "No object connected");
+    }
+
+    #[test]
+    fn rasterize_node_later_eval_follows_source_size() {
+        let mut doc = duckx_core::Document::new();
+        let path = doc
+            .add_path(
+                "Rect",
+                duckx_core::VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let (raster, out) = raster_graph(&mut doc, 1.0);
+        doc.connect(
+            path,
+            duckx_core::SocketKey::OBJECT,
+            raster,
+            duckx_core::SocketKey::OBJECT,
+        )
+        .unwrap();
+        let first = eval_snapshot_blocking(
+            &NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((first.width, first.height), (80, 40));
+        doc.replace_payload(
+            path,
+            duckx_core::Payload::Path(duckx_core::VectorPath::rectangle(120.0, 30.0, 0.0)),
+        );
+        let second = eval_snapshot_blocking(
+            &NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((second.width, second.height), (120, 30));
+        assert_eq!(
+            doc.eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH),
+            Some(duckx_core::ScalarValue::Number(120.0))
+        );
     }
 }

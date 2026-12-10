@@ -26,6 +26,17 @@ impl Editor {
                 return;
             }
         }
+        if self.nodes.wire_duplicate.is_some() {
+            if pointer.button == PointerButton::Secondary {
+                self.cancel_wire_duplicate();
+                cx.notify();
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.commit_wire_duplicate(screen, window, cx);
+                return;
+            }
+        }
         if self.custom_svg.is_placing() {
             if pointer.button == PointerButton::Secondary {
                 self.custom_svg.placing = None;
@@ -144,7 +155,7 @@ impl Editor {
             ToolKind::Arrow => {
                 self.begin_line_draft(true, screen, world, pointer.shift, window, cx)
             }
-            ToolKind::Path => self.pen_down(pointer, world, window.modifiers().alt, window, cx),
+            ToolKind::Path => self.pen_down(pointer, world, window.modifiers().control, window, cx),
             ToolKind::Image => self.prompt_image(world, window.modifiers().control, window, cx),
             ToolKind::Text => {
                 self.begin_box_draft(DraftKind::Text, screen, pointer.shift, window, cx)
@@ -212,7 +223,7 @@ impl Editor {
                 if self.session.context().mode() == EditorMode::EditPath
                     && self.path_edit.tool != PathEditTool::Select
                 {
-                    self.pen_edit_click(pointer, world, window.modifiers().alt, window, cx);
+                    self.pen_edit_click(pointer, world, window.modifiers().control, window, cx);
                     return;
                 }
                 let alt = pointer.alt || window.modifiers().alt;
@@ -528,6 +539,10 @@ impl Editor {
             return;
         }
         if self.cancel_output_image_place() {
+            cx.notify();
+            return;
+        }
+        if self.cancel_wire_duplicate() {
             cx.notify();
             return;
         }

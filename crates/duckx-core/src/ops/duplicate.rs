@@ -1,10 +1,12 @@
-//! `object.duplicate`.
+//! `object.duplicate` and `node.duplicate_with_wires`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ObjectId;
 use crate::context::Context;
-use crate::data::{Document, DocumentError, expand_frame_members, frames_fully_containing};
+use crate::data::{
+    Document, DocumentError, Payload, expand_frame_members, frames_fully_containing,
+};
 use crate::math::Vec2;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
@@ -36,54 +38,400 @@ impl OneShot for DuplicateObjects {
             .into_iter()
             .filter(|id| expanded_set.contains(id))
             .collect();
-        let mut clones = Vec::with_capacity(sources.len());
-        let mut source_to_clone = std::collections::HashMap::with_capacity(sources.len());
-        for source in sources {
-            let Some(clone) = session.document.clone_object(source) else {
-                for clone in clones {
-                    session.document.remove_object(clone);
-                }
-                return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
-                    source,
-                )));
-            };
-            source_to_clone.insert(source, clone);
-            clones.push(clone);
-        }
-        for (&source, &clone) in &source_to_clone {
-            let parent = session
-                .document
-                .object(source)
-                .and_then(|object| object.parent());
-            if let Some(parent) = parent
-                && let Some(&mapped) = source_to_clone.get(&parent)
-            {
-                let _ = session.document.set_parent(clone, Some(mapped));
-            }
-            if let Some(mut transform) = session.document.object(clone).map(|o| o.transform()) {
-                transform.translation.x += OFFSET.x;
-                transform.translation.y += OFFSET.y;
-                session.document.set_transform(clone, transform);
-            }
-            let parent = session
-                .document
-                .object(clone)
-                .and_then(|object| object.parent());
-            if let Some(parent) = parent
-                && !frames_fully_containing(&session.document, clone).contains(&parent)
-            {
-                let _ = session.document.set_parent(clone, None);
-            }
-        }
-        let deltas = clones
-            .iter()
-            .filter_map(|id| {
-                let state = session.document.snapshot(*id)?;
-                Some(ObjectDelta::Add { id: *id, state })
-            })
-            .collect();
+        let (clones, _) = match clone_sources(session, &sources, OFFSET) {
+            Ok(cloned) => cloned,
+            Err(err) => return OpResult::Rejected(OpReject::Document(err)),
+        };
+        let deltas = add_deltas(session, &clones);
         session.select_set(clones.iter().copied());
         session.commit(CommittedEdit::ObjectDuplicate, deltas);
         OpResult::Done(clones)
+    }
+}
+
+/// Clones one node at `translation` and reconnects every incoming wire from the
+/// same sources. Upstream objects are not copied. Outgoing wires stay on the
+/// original. One undo step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DuplicateNodeWithWires {
+    pub source: ObjectId,
+    pub translation: Vec2,
+}
+
+impl OneShot for DuplicateNodeWithWires {
+    type Output = ObjectId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(document.object_payload(self.source), Some(Payload::Node(_)))
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
+        let Some(clone) = session.document.clone_object(self.source) else {
+            return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
+                self.source,
+            )));
+        };
+        if let Some(mut transform) = session
+            .document
+            .object(clone)
+            .map(|object| object.transform())
+        {
+            transform.translation = self.translation;
+            session.document.set_transform(clone, transform);
+        }
+        let parent = session
+            .document
+            .object(clone)
+            .and_then(|object| object.parent());
+        if let Some(parent) = parent
+            && !frames_fully_containing(&session.document, clone).contains(&parent)
+        {
+            let _ = session.document.set_parent(clone, None);
+        }
+        let incoming: Vec<_> = session
+            .document
+            .connections_to(self.source)
+            .into_iter()
+            .map(|(_, connection)| {
+                (
+                    connection.from_object,
+                    connection.from_socket,
+                    connection.to_socket,
+                )
+            })
+            .collect();
+        let mut connected = Vec::with_capacity(incoming.len());
+        for (from_object, from_socket, to_socket) in incoming {
+            match session
+                .document
+                .connect(from_object, from_socket, clone, to_socket)
+            {
+                Ok(id) => connected.push(id),
+                Err(_) => {
+                    session.document.remove_object(clone);
+                    return OpResult::Rejected(OpReject::PollFailed);
+                }
+            }
+        }
+        let mut deltas = add_deltas(session, &[clone]);
+        for id in connected {
+            if let Some(connection) = session.document.connection(id) {
+                deltas.push(ObjectDelta::Connect { id, connection });
+            }
+        }
+        session.select_only(clone);
+        session.commit(CommittedEdit::ObjectDuplicate, deltas);
+        OpResult::Done(clone)
+    }
+}
+
+fn clone_sources(
+    session: &mut Session,
+    sources: &[ObjectId],
+    offset: Vec2,
+) -> Result<(Vec<ObjectId>, HashMap<ObjectId, ObjectId>), DocumentError> {
+    let mut clones = Vec::with_capacity(sources.len());
+    let mut source_to_clone = HashMap::with_capacity(sources.len());
+    for &source in sources {
+        let Some(clone) = session.document.clone_object(source) else {
+            for clone in clones {
+                session.document.remove_object(clone);
+            }
+            return Err(DocumentError::MissingObject(source));
+        };
+        source_to_clone.insert(source, clone);
+        clones.push(clone);
+    }
+    for (&source, &clone) in &source_to_clone {
+        let parent = session
+            .document
+            .object(source)
+            .and_then(|object| object.parent());
+        if let Some(parent) = parent
+            && let Some(&mapped) = source_to_clone.get(&parent)
+        {
+            let _ = session.document.set_parent(clone, Some(mapped));
+        }
+        if let Some(mut transform) = session
+            .document
+            .object(clone)
+            .map(|object| object.transform())
+        {
+            transform.translation.x += offset.x;
+            transform.translation.y += offset.y;
+            session.document.set_transform(clone, transform);
+        }
+        let parent = session
+            .document
+            .object(clone)
+            .and_then(|object| object.parent());
+        if let Some(parent) = parent
+            && !frames_fully_containing(&session.document, clone).contains(&parent)
+        {
+            let _ = session.document.set_parent(clone, None);
+        }
+    }
+    Ok((clones, source_to_clone))
+}
+
+fn add_deltas(session: &Session, clones: &[ObjectId]) -> Vec<ObjectDelta> {
+    clones
+        .iter()
+        .filter_map(|id| {
+            let state = session.document.snapshot(*id)?;
+            Some(ObjectDelta::Add { id: *id, state })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{NodeKind, NodePayload, SocketKey};
+    use crate::math::Transform2D;
+    use crate::ops::{AddObject, ConnectSockets, NewObject};
+
+    fn session() -> Session {
+        Session::new(Vec2::new(800.0, 600.0))
+    }
+
+    fn add_image(session: &mut Session, name: &str, at: Vec2) -> ObjectId {
+        match session.exec(AddObject {
+            name: name.to_string(),
+            object: NewObject::Image {
+                width: 8.0,
+                height: 8.0,
+                bytes: name.as_bytes().to_vec(),
+            },
+            transform: Transform2D {
+                translation: at,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("add image failed: {reason:?}"),
+        }
+    }
+
+    fn add_node(session: &mut Session, kind: NodeKind, at: Vec2) -> ObjectId {
+        match session.exec(AddObject {
+            name: kind.default_title().to_string(),
+            object: NewObject::Node(NodePayload::new(kind)),
+            transform: Transform2D {
+                translation: at,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("add node failed: {reason:?}"),
+        }
+    }
+
+    fn connect(
+        session: &mut Session,
+        from: ObjectId,
+        from_socket: SocketKey,
+        to: ObjectId,
+        to_socket: SocketKey,
+    ) {
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: from,
+                    from_socket,
+                    to_object: to,
+                    to_socket,
+                })
+                .is_done(),
+            "connect failed"
+        );
+    }
+
+    fn translation(session: &Session, id: ObjectId) -> Vec2 {
+        session
+            .document()
+            .object(id)
+            .unwrap()
+            .transform()
+            .translation
+    }
+
+    fn has_wire(
+        session: &Session,
+        from: ObjectId,
+        from_socket: SocketKey,
+        to: ObjectId,
+        to_socket: SocketKey,
+    ) -> bool {
+        session
+            .document()
+            .connections_from(from)
+            .iter()
+            .any(|(_, c)| {
+                c.from_socket == from_socket && c.to_object == to && c.to_socket == to_socket
+            })
+    }
+
+    #[test]
+    fn duplicate_with_wires_copies_only_the_node_and_replays_incoming_wires() {
+        let mut session = session();
+        let image = add_image(&mut session, "plate", Vec2::new(0.0, 0.0));
+        let invert = add_node(&mut session, NodeKind::Invert, Vec2::new(40.0, 0.0));
+        let output = add_node(&mut session, NodeKind::ImageOutput, Vec2::new(80.0, 0.0));
+        let downstream = add_node(&mut session, NodeKind::Filters, Vec2::new(400.0, 0.0));
+        connect(
+            &mut session,
+            image,
+            SocketKey::IMAGE,
+            invert,
+            SocketKey::IMAGE,
+        );
+        connect(
+            &mut session,
+            invert,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE,
+        );
+        connect(
+            &mut session,
+            output,
+            SocketKey::IMAGE,
+            downstream,
+            SocketKey::IMAGE,
+        );
+        let before_objects = session.document().object_count();
+        let before_wires = session.document().iter_connections().count();
+        let edits = session.history().len();
+        let placed = Vec2::new(300.0, 40.0);
+
+        let clone = match session.exec(DuplicateNodeWithWires {
+            source: output,
+            translation: placed,
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("duplicate with wires failed: {reason:?}"),
+        };
+
+        assert_eq!(session.document().object_count(), before_objects + 1);
+        assert_eq!(
+            session.document().iter_connections().count(),
+            before_wires + 1
+        );
+        assert_eq!(translation(&session, clone), placed);
+        assert_eq!(session.selection().active(), Some(clone));
+        assert_eq!(session.history().len(), edits + 1);
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::ObjectDuplicate)
+        );
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            clone,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            output,
+            SocketKey::IMAGE,
+            downstream,
+            SocketKey::IMAGE
+        ));
+        assert!(!has_wire(
+            &session,
+            clone,
+            SocketKey::IMAGE,
+            downstream,
+            SocketKey::IMAGE
+        ));
+        assert!(session.document().object(image).is_some());
+        assert!(session.document().object(invert).is_some());
+
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), before_objects);
+        assert_eq!(session.document().iter_connections().count(), before_wires);
+        assert!(session.document().object(clone).is_none());
+        assert!(has_wire(
+            &session,
+            output,
+            SocketKey::IMAGE,
+            downstream,
+            SocketKey::IMAGE
+        ));
+
+        assert!(session.redo());
+        assert_eq!(session.document().object_count(), before_objects + 1);
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            clone,
+            SocketKey::IMAGE
+        ));
+    }
+
+    #[test]
+    fn duplicate_with_wires_replays_every_incoming_socket() {
+        let mut session = session();
+        let value = add_node(&mut session, NodeKind::Value, Vec2::ZERO);
+        let math = add_node(&mut session, NodeKind::Math, Vec2::new(80.0, 0.0));
+        let other = add_node(&mut session, NodeKind::Value, Vec2::new(0.0, 80.0));
+        connect(&mut session, value, SocketKey::VALUE, math, SocketKey::A);
+        connect(&mut session, other, SocketKey::VALUE, math, SocketKey::B);
+
+        let clone = match session.exec(DuplicateNodeWithWires {
+            source: math,
+            translation: Vec2::new(200.0, 10.0),
+        }) {
+            OpResult::Done(id) => id,
+            OpResult::Rejected(reason) => panic!("duplicate with wires failed: {reason:?}"),
+        };
+
+        assert_eq!(session.document().object_count(), 4);
+        assert_eq!(session.document().connections_to(clone).len(), 2);
+        assert_eq!(session.document().connections_to(math).len(), 2);
+        assert_eq!(session.document().connections_from(value).len(), 2);
+        assert!(has_wire(
+            &session,
+            value,
+            SocketKey::VALUE,
+            clone,
+            SocketKey::A
+        ));
+        assert!(has_wire(
+            &session,
+            other,
+            SocketKey::VALUE,
+            clone,
+            SocketKey::B
+        ));
+    }
+
+    #[test]
+    fn duplicate_with_wires_rejects_a_non_node() {
+        let mut session = session();
+        let image = add_image(&mut session, "only", Vec2::ZERO);
+        let objects = session.document().object_count();
+        let edits = session.history().len();
+        assert!(matches!(
+            session.exec(DuplicateNodeWithWires {
+                source: image,
+                translation: Vec2::new(10.0, 10.0),
+            }),
+            OpResult::Rejected(OpReject::PollFailed)
+        ));
+        assert_eq!(session.document().object_count(), objects);
+        assert_eq!(session.history().len(), edits);
     }
 }

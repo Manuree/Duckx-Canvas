@@ -145,7 +145,10 @@ mod tests {
                 break;
             }
         }
-        assert!(found_partial, "expected anti-aliased fringe on rounded edge");
+        assert!(
+            found_partial,
+            "expected anti-aliased fringe on rounded edge"
+        );
     }
 
     #[test]

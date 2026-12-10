@@ -32,6 +32,7 @@ pub struct Text {
     truncate: bool,
     group_hover: Option<(SharedString, Color)>,
     group_active: Option<(ElementId, SharedString, Color)>,
+    font_family: Option<SharedString>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -49,6 +50,7 @@ impl Text {
             truncate: false,
             group_hover: None,
             group_active: None,
+            font_family: None,
             theme: None,
             density: None,
         }
@@ -135,6 +137,12 @@ impl Text {
         self
     }
 
+    /// Draws the string in `family`. Missing glyphs stay with the platform fallback.
+    pub fn font_family(mut self, family: impl Into<SharedString>) -> Self {
+        self.font_family = Some(family.into());
+        self
+    }
+
     pub fn nowrap(mut self) -> Self {
         self.nowrap = true;
         self
@@ -185,12 +193,14 @@ impl RenderOnce for Text {
         };
         let font_size = px(theme.typography.size(self.size));
 
-        let mut d = div()
-            .font_family(if self.mono {
-                MONO_FONT_FAMILY
-            } else {
-                UI_FONT_FAMILY
-            })
+        let family = if let Some(family) = self.font_family {
+            family
+        } else if self.mono {
+            MONO_FONT_FAMILY.into()
+        } else {
+            UI_FONT_FAMILY.into()
+        };
+        let mut d = div().font_family(family)
             .text_size(font_size)
             .font_weight(self.weight)
             .text_color(to_hsla(color));

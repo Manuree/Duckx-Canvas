@@ -23,13 +23,13 @@
 
 use std::collections::HashSet;
 
-use crate::{ConnectionId, ObjectId};
 use crate::context::{Context, Viewport};
 use crate::data::{Document, Line, Payload, ResizeMode, expand_group_members, is_group};
 use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OpReject, OpResult};
 use crate::session::Session;
+use crate::{ConnectionId, ObjectId};
 
 const MIN_EXTENT: f32 = 8.0;
 const SLOW_MOVE_FACTOR: f32 = 0.1;
@@ -4191,7 +4191,8 @@ mod tests {
         assert!(session.invoke_scale(ResizeHandle::East, node_id).is_done());
         let clamped_pt = vp.world_to_screen(Vec2::new(start_center.x + 10.0, start_center.y));
         assert!(session.modal_update_keys(clamped_pt, alt_only).is_done());
-        let Payload::Node(clamped_node) = session.document().object_payload(node_id).unwrap() else {
+        let Payload::Node(clamped_node) = session.document().object_payload(node_id).unwrap()
+        else {
             panic!("expected node");
         };
         assert!((clamped_node.width - min_w).abs() < 1e-2);
@@ -4233,7 +4234,11 @@ mod tests {
         let vp = session.context().viewport();
         let target = vp.world_to_screen(Vec2::new(90.0, 20.0));
 
-        assert!(session.invoke_group_scale(ResizeHandle::SouthEast).is_done());
+        assert!(
+            session
+                .invoke_group_scale(ResizeHandle::SouthEast)
+                .is_done()
+        );
         let alt_shift = HandleKeys {
             shift: true,
             control: false,
@@ -4322,7 +4327,10 @@ mod tests {
         assert!(session.modal_update(Vec2::new(15.0, 25.0)).is_done());
         let after_move = session.document().object(id).unwrap().transform();
         assert!(session.modal_set_snap_offset(Vec2::ZERO).is_done());
-        assert_eq!(session.document().object(id).unwrap().transform(), after_move);
+        assert_eq!(
+            session.document().object(id).unwrap().transform(),
+            after_move
+        );
         assert!(
             session
                 .modal_set_snap_offset(Vec2::new(2.0, -3.0))
@@ -4331,7 +4339,10 @@ mod tests {
         let after_snap = session.document().object(id).unwrap().transform();
         assert_eq!(
             after_snap.translation,
-            Vec2::new(after_move.translation.x + 2.0, after_move.translation.y - 3.0)
+            Vec2::new(
+                after_move.translation.x + 2.0,
+                after_move.translation.y - 3.0
+            )
         );
         assert!(session.modal_confirm().is_done());
     }

@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use duckx_core::{
-    AssetId, Document, ObjectId, Payload, Rgba, Transform2D, Vec2, clip_content_ids,
-    clip_mask_id, group_ancestors, group_members, is_clip_group, is_group,
+    AssetId, Document, ObjectId, Payload, Rgba, Transform2D, Vec2, clip_content_ids, clip_mask_id,
+    group_ancestors, group_members, is_clip_group, is_group,
 };
 
 use crate::decode::DecodedImage;
@@ -50,13 +50,13 @@ fn group_has_rasterizable_content(
         if clip_mask_id(document, group_id).is_none() {
             return false;
         }
-        return clip_content_ids(document, group_id)
-            .into_iter()
-            .any(|id| match document.object_payload(id) {
+        return clip_content_ids(document, group_id).into_iter().any(|id| {
+            match document.object_payload(id) {
                 Some(Payload::Group(_)) => group_has_rasterizable_content(document, id, visited),
                 Some(payload) => is_rasterizable(&payload),
                 None => false,
-            });
+            }
+        });
     }
     group_members(document, group_id)
         .into_iter()
@@ -882,12 +882,9 @@ mod tests {
         assert!(resolve_rasterize_ids(session.document(), [empty_group]).is_empty());
 
         // Headless empty-target sweep still includes outer regular group once.
-        let out_all = rasterize_document_objects(
-            session.document(),
-            &[],
-            &DocumentRasterOptions::default(),
-        )
-        .expect("rasterize all");
+        let out_all =
+            rasterize_document_objects(session.document(), &[], &DocumentRasterOptions::default())
+                .expect("rasterize all");
         assert!(out_all.pixel_width >= 150);
     }
 }

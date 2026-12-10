@@ -693,6 +693,16 @@ impl Editor {
                 return;
             }
             "duplicate" => return self.exec_menu_op(DuplicateObjects, window, cx),
+            "duplicate_with_wires" => {
+                let target = self.menu.take().and_then(|menu| menu.target);
+                if self.inline_edit.target.is_some() {
+                    self.finish_text_edit(window, cx);
+                }
+                if let Some(id) = target {
+                    self.begin_wire_duplicate(id, window, cx);
+                }
+                return;
+            }
             "group" => {
                 self.menu = None;
                 self.group_selection(cx);
@@ -1070,8 +1080,15 @@ impl Editor {
             ContextMenuItem::action("duplicate", "Duplicate")
                 .with_icon("copy-plus")
                 .with_shortcut("Ctrl+D"),
-            ContextMenuItem::Separator,
         ]);
+        if matches!(payload, Some(Payload::Node(_))) {
+            items.push(
+                ContextMenuItem::action("duplicate_with_wires", "Duplicate with Wire")
+                    .with_icon("git-branch")
+                    .with_shortcut("Ctrl+Shift+D"),
+            );
+        }
+        items.push(ContextMenuItem::Separator);
 
         if let Some(item) = self.group_menu_item() {
             if !multi && is_group(document, target) {

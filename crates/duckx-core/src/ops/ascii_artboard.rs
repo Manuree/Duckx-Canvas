@@ -35,9 +35,11 @@ impl OneShot for SetAsciiArtboard {
         }
         if self.coalesce
             && session.matches_single_burst(CommittedEdit::AsciiArtboard, self.id)
-            && session
-                .history
-                .amend_single_payload(CommittedEdit::AsciiArtboard, self.id, after.clone())
+            && session.history.amend_single_payload(
+                CommittedEdit::AsciiArtboard,
+                self.id,
+                after.clone(),
+            )
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());

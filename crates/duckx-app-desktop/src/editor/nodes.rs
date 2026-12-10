@@ -17,7 +17,7 @@ use duckx_core::{
 };
 use duckx_render::{
     DecodedImage, EvalResolution, ExtraChannel, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot,
-    NodeJobLane, text_to_vector_local_opts,
+    NodeJobLane, styled_path_from_fill_stroke, text_to_vector_local_opts,
 };
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Window, point, px, size};
 use gpui_duckx::{
@@ -153,6 +153,9 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) sinks: HashMap<ObjectId, SinkRuntimeState>,
     pub(crate) output_popover: Option<(ObjectId, OutputPopoverKind)>,
     pub(crate) output_place: Option<OutputImagePlace>,
+    /// Selected node armed for Duplicate with Wire. The ghost follows the cursor
+    /// until a click places the copy and reconnects its incoming wires.
+    pub(crate) wire_duplicate: Option<ObjectId>,
     pub(crate) flow: NodeConnectFlow<ObjectId>,
     /// Stage-local point where the socket menu was opened.
     pub(crate) picker_cursor: Option<Point<Pixels>>,
@@ -169,10 +172,34 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) pump_scheduled: bool,
     pub(crate) outline_cache: HashMap<ObjectId, u64>,
     pub(crate) outline_status: HashMap<ObjectId, String>,
+    pub(crate) fill_stroke_cache: HashMap<ObjectId, u64>,
+    pub(crate) fill_stroke_status: HashMap<ObjectId, String>,
     pub(crate) last_sync_epoch: Option<u64>,
     pub(crate) has_any_node: bool,
     pub(crate) fs_meta_cache: HashMap<PathBuf, (Instant, Option<(u64, u128)>)>,
     pub(crate) auto_save_dir_cache: HashMap<PathBuf, (Instant, bool)>,
+    /// Depth of Field cards whose Lens section is expanded. Cleared with the document, not on a canvas click.
+    pub(crate) lens_section_open: HashSet<ObjectId>,
+    /// Stage-space parameter cards. Order is paint order. The last entry is in front.
+    /// Editor runtime only. Not undoable and not serialized.
+    pub(crate) pins: Vec<PinnedNode>,
+    pub(crate) pin_drag: Option<PinDrag>,
+}
+
+/// A node parameter card stuck to the stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinnedNode {
+    pub id: ObjectId,
+    /// Stage-local top-left. Independent of viewport pan and zoom.
+    pub origin: Point<Pixels>,
+}
+
+/// Active drag of a [`PinnedNode`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinDrag {
+    pub id: ObjectId,
+    /// Stage-local cursor minus origin at mouse-down.
+    pub grab: Point<Pixels>,
 }
 
 /// Drop target chooser for a wire whose endpoint is being moved.
@@ -205,6 +232,7 @@ impl NodeRuntimeState {
             sinks: HashMap::new(),
             output_popover: None,
             output_place: None,
+            wire_duplicate: None,
             flow: NodeConnectFlow::Idle,
             picker_cursor: None,
             hover_target: None,
@@ -217,10 +245,15 @@ impl NodeRuntimeState {
             pump_scheduled: false,
             outline_cache: HashMap::new(),
             outline_status: HashMap::new(),
+            fill_stroke_cache: HashMap::new(),
+            fill_stroke_status: HashMap::new(),
             last_sync_epoch: None,
             has_any_node: false,
             fs_meta_cache: HashMap::new(),
             auto_save_dir_cache: HashMap::new(),
+            lens_section_open: HashSet::new(),
+            pins: Vec::new(),
+            pin_drag: None,
         }
     }
 
@@ -242,6 +275,7 @@ impl NodeRuntimeState {
         self.open_category = None;
         self.output_popover = None;
         self.output_place = None;
+        self.wire_duplicate = None;
         self.flow.cancel();
         self.picker_cursor = None;
         self.hover_target = None;
@@ -253,11 +287,16 @@ impl NodeRuntimeState {
         self.pump_scheduled = false;
         self.outline_cache.clear();
         self.outline_status.clear();
+        self.fill_stroke_cache.clear();
+        self.fill_stroke_status.clear();
         self.last_sync_epoch = None;
         self.has_any_node = false;
         self.fs_meta_cache.clear();
         self.auto_save_dir_cache.clear();
+        self.lens_section_open.clear();
         self.tool_mode = NodeToolMode::default();
+        self.pins.clear();
+        self.pin_drag = None;
     }
 }
 
@@ -364,6 +403,37 @@ fn cached_upstream_eval_signature(
     })
 }
 
+fn object_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
+    doc.connections_from(id)
+        .into_iter()
+        .any(|(_, conn)| match conn.from_socket {
+            SocketKey::OBJECT => true,
+            SocketKey::PATH => {
+                conn.to_socket == SocketKey::PATH && rasterize_node(doc, conn.to_object)
+            }
+            SocketKey::TEXT => outline_feeds_rasterize(doc, conn.to_object),
+            _ => false,
+        })
+}
+
+fn rasterize_node(doc: &Document, id: ObjectId) -> bool {
+    matches!(
+        doc.object_payload(id),
+        Some(Payload::Node(node)) if matches!(node.params, NodeParams::Rasterize { .. })
+    )
+}
+
+fn outline_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
+    matches!(
+        doc.object_payload(id),
+        Some(Payload::Node(node)) if matches!(node.params, NodeParams::CreateOutline { .. })
+    ) && doc.connections_from(id).into_iter().any(|(_, conn)| {
+        conn.from_socket == SocketKey::PATH
+            && conn.to_socket == SocketKey::PATH
+            && rasterize_node(doc, conn.to_object)
+    })
+}
+
 fn upstream_eval_signature_with_fs(
     doc: &Document,
     sink_id: ObjectId,
@@ -381,6 +451,9 @@ fn upstream_eval_signature_with_fs(
                 Payload::Image(img) => {
                     1u8.hash(&mut hasher);
                     img.asset.hash(&mut hasher);
+                    if object_feeds_rasterize(doc, obj_id) {
+                        doc.raster_source_stamp(obj_id).hash(&mut hasher);
+                    }
                 }
                 Payload::Node(node) => {
                     2u8.hash(&mut hasher);
@@ -398,6 +471,9 @@ fn upstream_eval_signature_with_fs(
                     3u8.hash(&mut hasher);
                     payload.size().x.to_bits().hash(&mut hasher);
                     payload.size().y.to_bits().hash(&mut hasher);
+                    if object_feeds_rasterize(doc, obj_id) {
+                        doc.raster_source_stamp(obj_id).hash(&mut hasher);
+                    }
                 }
             }
         }
@@ -421,6 +497,7 @@ pub(crate) fn socket_type_to_ui(ty: SocketType) -> SocketTypeUi {
         SocketType::Bool => SocketTypeUi::Bool,
         SocketType::Path => SocketTypeUi::Path,
         SocketType::Style => SocketTypeUi::Style,
+        SocketType::Object => SocketTypeUi::Object,
     }
 }
 
@@ -510,6 +587,52 @@ pub(crate) fn sink_display_title(doc: &Document, sink_id: ObjectId) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("Output Image");
     format!("Node: {name}")
+}
+
+fn hash_fill_stroke_chain(
+    doc: &Document,
+    id: ObjectId,
+    hasher: &mut DefaultHasher,
+    seen: &mut HashSet<ObjectId>,
+) {
+    if seen.len() >= 32 || !seen.insert(id) {
+        return;
+    }
+    id.hash(hasher);
+    doc.object(id)
+        .map(|object| object.generation())
+        .hash(hasher);
+    let Some(payload) = doc.object_payload(id) else {
+        return;
+    };
+    match payload {
+        Payload::Node(node) if matches!(node.params, NodeParams::FillStroke { .. }) => {
+            for key in [
+                SocketKey::PATH,
+                SocketKey::FILL,
+                SocketKey::STROKE,
+                SocketKey::WIDTH,
+            ] {
+                if let Some((_, conn)) = doc.connection_to_input(id, key) {
+                    hash_fill_stroke_chain(doc, conn.from_object, hasher, seen);
+                }
+            }
+            let _ = node;
+        }
+        Payload::Node(node) if matches!(node.params, NodeParams::CreateOutline { .. }) => {
+            if let Some((text_id, text)) = doc.connected_text_source(id) {
+                hash_fill_stroke_chain(doc, text_id, hasher, seen);
+                text.content.hash(hasher);
+                text.font_size.to_bits().hash(hasher);
+                text.color.r.to_bits().hash(hasher);
+                text.color.g.to_bits().hash(hasher);
+                text.color.b.to_bits().hash(hasher);
+                text.color.a.to_bits().hash(hasher);
+            }
+            let _ = node;
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn effective_scalar_input(
@@ -814,6 +937,7 @@ impl Editor {
             && self.nodes.last_sync_epoch == Some(doc_epoch)
             && self.nodes.sinks.is_empty()
             && self.nodes.outline_cache.is_empty()
+            && self.nodes.fill_stroke_cache.is_empty()
             && self.nodes.output_place.is_none()
             && self.nodes.hovered_wire.is_none()
             && self.nodes.output_popover.is_none()
@@ -825,6 +949,7 @@ impl Editor {
         let mut live_sinks: Vec<(ObjectId, OutputSettings)> = Vec::new();
         let mut has_any_node = false;
         let mut has_outline_node = false;
+        let mut has_fill_stroke_node = false;
         {
             let doc = self.session.document();
             for (id, obj) in doc.iter_objects() {
@@ -836,6 +961,9 @@ impl Editor {
                         }
                         NodeParams::CreateOutline { .. } => {
                             has_outline_node = true;
+                        }
+                        NodeParams::FillStroke { .. } => {
+                            has_fill_stroke_node = true;
                         }
                         _ => {}
                     }
@@ -1029,9 +1157,18 @@ impl Editor {
         for (sink_id, targets) in apply_cached_targets {
             self.apply_sink_preview_to_targets(sink_id, &targets, None);
         }
-        if has_outline_node || !self.nodes.outline_cache.is_empty() {
+        if has_outline_node
+            || has_fill_stroke_node
+            || !self.nodes.outline_cache.is_empty()
+            || !self.nodes.fill_stroke_cache.is_empty()
+        {
             let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
-            self.sync_create_outline_nodes(bundled_fonts);
+            if has_outline_node || !self.nodes.outline_cache.is_empty() {
+                self.sync_create_outline_nodes(bundled_fonts);
+            }
+            if has_fill_stroke_node || !self.nodes.fill_stroke_cache.is_empty() {
+                self.sync_fill_stroke_nodes(bundled_fonts);
+            }
         }
 
         if let Some(wait) = soonest_delay {
@@ -1287,12 +1424,14 @@ impl Editor {
                 .document()
                 .connected_image_preview_targets(sink_id)
                 .is_empty();
-        let Some(snapshot) = NodeEvalSnapshot::capture(
+        let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
+        let Some(snapshot) = NodeEvalSnapshot::capture_with_fonts(
             self.session.document(),
             sink_id,
             resolution,
             save_path,
             |asset| images.decoded(asset).cloned(),
+            bundled_fonts,
         )
         .map(|snap| snap.with_encode_asset(has_image_targets)) else {
             if lane != NodeJobLane::Place {
@@ -1473,6 +1612,66 @@ impl Editor {
                 }
                 Err(err) => {
                     self.nodes.outline_status.insert(node_id, err);
+                }
+            }
+        }
+    }
+
+    fn sync_fill_stroke_nodes(&mut self, bundled_fonts: &[duckx_render::RasterTextFont]) {
+        let mut nodes: Vec<ObjectId> = Vec::new();
+        for (id, obj) in self.session.document().iter_objects() {
+            if let Some(Payload::Node(node)) = self.session.document().payload_ref(obj.payload())
+                && matches!(node.params, NodeParams::FillStroke { .. })
+            {
+                nodes.push(id);
+            }
+        }
+        let live_ids: HashSet<ObjectId> = nodes.iter().copied().collect();
+        self.nodes
+            .fill_stroke_cache
+            .retain(|id, _| live_ids.contains(id));
+        self.nodes
+            .fill_stroke_status
+            .retain(|id, _| live_ids.contains(id));
+
+        for node_id in nodes {
+            let targets = self.session.document().connected_path_targets(node_id);
+            let mut hasher = DefaultHasher::new();
+            node_id.hash(&mut hasher);
+            targets.hash(&mut hasher);
+            hash_fill_stroke_chain(
+                self.session.document(),
+                node_id,
+                &mut hasher,
+                &mut HashSet::new(),
+            );
+            let fp = hasher.finish();
+            if self.nodes.fill_stroke_cache.get(&node_id) == Some(&fp) {
+                continue;
+            }
+            self.nodes.fill_stroke_cache.insert(node_id, fp);
+
+            match styled_path_from_fill_stroke(
+                self.session.document(),
+                node_id,
+                UI_FONT_FAMILY,
+                bundled_fonts,
+            ) {
+                Ok(path) => {
+                    let contours = path.contour_count();
+                    for target_id in &targets {
+                        self.session
+                            .overwrite_styled_path_from_node(*target_id, path.clone());
+                    }
+                    let status = if targets.is_empty() {
+                        format!("{contours} contour(s)")
+                    } else {
+                        format!("{contours} contour(s) → {} path(s)", targets.len())
+                    };
+                    self.nodes.fill_stroke_status.insert(node_id, status);
+                }
+                Err(err) => {
+                    self.nodes.fill_stroke_status.insert(node_id, err);
                 }
             }
         }
@@ -1702,7 +1901,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.active_modal().is_some() || self.nodes.output_place.is_some() {
+        if self.session.active_modal().is_some()
+            || self.nodes.output_place.is_some()
+            || self.nodes.wire_duplicate.is_some()
+        {
             return;
         }
         if self.inline_edit.target.is_some() {
@@ -2378,7 +2580,7 @@ impl Editor {
 mod tests {
     use super::*;
     use duckx_core::math::Vec2;
-    use duckx_core::{PreviewResolution, Session};
+    use duckx_core::{Group, PreviewResolution, Session, SetText, Text};
 
     #[test]
     fn normalize_and_resolve_save_path_prefers_doc_relative_and_never_creates_dirs() {
@@ -2500,5 +2702,204 @@ mod tests {
         );
         let sig2 = upstream_eval_signature(session.document(), sink_id);
         assert_ne!(sig2, sig1);
+    }
+
+    #[test]
+    fn rasterize_signature_tracks_text_edits_and_group_children() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(text_id) = session.exec(AddObject {
+            name: "Label".into(),
+            object: NewObject::Text(Text::new("4K")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add text");
+        };
+        let OpResult::Done(raster_id) = session.exec(AddObject {
+            name: "Raster".into(),
+            object: NewObject::Node(NodePayload::from_params(
+                NodeParams::Rasterize { scale: 2.0 },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rasterize");
+        };
+        let OpResult::Done(sink_id) = session.exec(AddObject {
+            name: "Out".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add output");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: text_id,
+                    from_socket: SocketKey::OBJECT,
+                    to_object: raster_id,
+                    to_socket: SocketKey::OBJECT,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: raster_id,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: sink_id,
+                    to_socket: SocketKey::IMAGE,
+                })
+                .is_done()
+        );
+        let sig_text = upstream_eval_signature(session.document(), sink_id);
+        assert!(
+            session
+                .exec(SetText {
+                    id: text_id,
+                    text: Text::new("8K"),
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        assert_ne!(
+            upstream_eval_signature(session.document(), sink_id),
+            sig_text
+        );
+        let (text_wire, _) = session
+            .document()
+            .connection_to_input(raster_id, SocketKey::OBJECT)
+            .expect("text wire");
+        assert!(
+            session
+                .exec(DisconnectSockets {
+                    connection: text_wire,
+                })
+                .is_done()
+        );
+
+        let OpResult::Done(group_id) = session.exec(AddObject {
+            name: "Group".into(),
+            object: NewObject::Group(Group::new(200.0, 80.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add group");
+        };
+        let OpResult::Done(child_id) = session.exec(AddObject {
+            name: "Child".into(),
+            object: NewObject::Text(Text::new("child")),
+            transform: Transform2D::IDENTITY,
+            parent: Some(group_id),
+        }) else {
+            panic!("add child");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: group_id,
+                    from_socket: SocketKey::OBJECT,
+                    to_object: raster_id,
+                    to_socket: SocketKey::OBJECT,
+                })
+                .is_done()
+        );
+        let sig_group = upstream_eval_signature(session.document(), sink_id);
+        assert!(
+            session
+                .exec(SetText {
+                    id: child_id,
+                    text: Text::new("edited"),
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        assert_ne!(
+            upstream_eval_signature(session.document(), sink_id),
+            sig_group
+        );
+    }
+
+    #[test]
+    fn rasterize_signature_tracks_outline_text() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(text_id) = session.exec(AddObject {
+            name: "Label".into(),
+            object: NewObject::Text(Text::new("4K")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add text");
+        };
+        let OpResult::Done(outline_id) = session.exec(AddObject {
+            name: "Outline".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::CreateOutline)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add outline");
+        };
+        let OpResult::Done(raster_id) = session.exec(AddObject {
+            name: "Raster".into(),
+            object: NewObject::Node(NodePayload::from_params(
+                NodeParams::Rasterize { scale: 2.0 },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rasterize");
+        };
+        let OpResult::Done(sink_id) = session.exec(AddObject {
+            name: "Out".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add output");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: text_id,
+                    from_socket: SocketKey::TEXT,
+                    to_object: outline_id,
+                    to_socket: SocketKey::TEXT,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: outline_id,
+                    from_socket: SocketKey::PATH,
+                    to_object: raster_id,
+                    to_socket: SocketKey::PATH,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: raster_id,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: sink_id,
+                    to_socket: SocketKey::IMAGE,
+                })
+                .is_done()
+        );
+        let sig = upstream_eval_signature(session.document(), sink_id);
+        assert!(
+            session
+                .exec(SetText {
+                    id: text_id,
+                    text: Text::new("8K"),
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        assert_ne!(upstream_eval_signature(session.document(), sink_id), sig);
     }
 }

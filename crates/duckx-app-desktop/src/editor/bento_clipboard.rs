@@ -301,6 +301,89 @@ impl Editor {
         }
     }
 
+    /// Arms a place-ghost for the active node. A click drops the copy and
+    /// reconnects the wires that feed the original.
+    pub(crate) fn duplicate_selection_with_wires(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_dispatch_canvas_clipboard() {
+            return;
+        }
+        let Some(id) = self.session.selection().active() else {
+            return;
+        };
+        self.begin_wire_duplicate(id, window, cx);
+    }
+
+    pub(crate) fn begin_wire_duplicate(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.session.document().object_payload(id),
+            Some(Payload::Node(_))
+        ) {
+            return;
+        }
+        self.cancel_output_image_place();
+        self.custom_svg.placing = None;
+        self.custom_png.placing = None;
+        self.emoji.placing = None;
+        self.menu = None;
+        self.bento.popover_open = false;
+        self.bento.session = None;
+        self.nodes.close_popovers();
+        self.nodes.wire_duplicate = Some(id);
+        self.placement_cursor = self.last_cursor_screen;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_wire_duplicate(&mut self) -> bool {
+        if self.nodes.wire_duplicate.take().is_none() {
+            return false;
+        }
+        self.placement_cursor = None;
+        true
+    }
+
+    pub(super) fn commit_wire_duplicate(
+        &mut self,
+        screen: Vec2,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.nodes.wire_duplicate.take() else {
+            return;
+        };
+        let Some(Payload::Node(node)) = self.session.document().object_payload(source) else {
+            self.placement_cursor = None;
+            cx.notify();
+            return;
+        };
+        let world = self.session.context().viewport().screen_to_world(screen);
+        let translation = Vec2::new(world.x - node.width * 0.5, world.y - node.height * 0.5);
+        self.placement_cursor = None;
+        if self
+            .session
+            .exec(DuplicateNodeWithWires {
+                source,
+                translation,
+            })
+            .is_done()
+        {
+            self.bento.popover_open = false;
+            self.bento.session = None;
+            self.sync_copy_files_after_document_mutation();
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn copy_image_to_system_clipboard(&mut self, id: ObjectId, cx: &mut Context<Self>) {
         let Some(Payload::Image(img)) = self.session.document().object_payload(id) else {
             return;

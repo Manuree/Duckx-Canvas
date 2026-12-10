@@ -717,6 +717,9 @@ mod tests {
             "Google Sans",
             &fonts,
         );
-        assert!(spaced > kern_on + 40.0, "expected tracking growth: {spaced}");
+        assert!(
+            spaced > kern_on + 40.0,
+            "expected tracking growth: {spaced}"
+        );
     }
 }

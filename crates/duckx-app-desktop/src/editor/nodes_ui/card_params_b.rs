@@ -588,6 +588,8 @@ impl Editor {
                 );
                 let w_driven = doc.connection_to_input(obj_id, SocketKey::WIDTH).is_some();
                 let h_driven = doc.connection_to_input(obj_id, SocketKey::HEIGHT).is_some();
+                let out_w_driven = doc.connection_to_input(obj_id, SocketKey::OUT_W).is_some();
+                let out_h_driven = doc.connection_to_input(obj_id, SocketKey::OUT_H).is_some();
                 let base_w = w_driven.then(|| {
                     effective_scalar_input(doc, obj_id, SocketKey::WIDTH, width as f32)
                         .round()
@@ -642,7 +644,9 @@ impl Editor {
                         Some(SharedString::from(fit.as_str())),
                     )
                     .label("Fit")
-                    .tooltip("Pixels types W and H. Scale and Long edge use the connected base.")
+                    .tooltip(
+                        "Pixels uses New W and New H. Scale and Long edge use the connected base.",
+                    )
                     .on_select(move |val, _, cx| {
                         if let Some(next_fit) = ResizeFit::parse(val.as_ref()) {
                             vfit.update(cx, |this, cx| {
@@ -676,20 +680,43 @@ impl Editor {
                 }
                 match fit {
                     ResizeFit::Pixels => {
+                        let shown_w = if out_w_driven {
+                            effective_scalar_input(doc, obj_id, SocketKey::OUT_W, width as f32)
+                                .round()
+                                .clamp(1.0, 16_384.0) as i32
+                        } else {
+                            width as i32
+                        };
+                        let shown_h = if out_h_driven {
+                            effective_scalar_input(doc, obj_id, SocketKey::OUT_H, height as f32)
+                                .round()
+                                .clamp(1.0, 16_384.0) as i32
+                        } else {
+                            height as i32
+                        };
                         card = card.child(
                             NodeField::row("size")
                                 .child(
-                                    NodeField::int("out-w", width as i32, 1..=16384)
+                                    NodeField::int("out-w", shown_w, 1..=16384)
+                                        .socket_key(Some(SharedString::from(
+                                            SocketKey::OUT_W.as_str(),
+                                        )))
                                         .label("W")
-                                        .tooltip("Output width in pixels")
+                                        .tooltip(
+                                            "Output width in pixels. Connect New W to match another image.",
+                                        )
                                         .on_change(move |next, _, cx| {
-                                            let (next_w, next_h) = NodeParams::apply_locked_resize(
-                                                aspect.0,
-                                                aspect.1,
-                                                lock_ratio,
-                                                true,
-                                                next.max(1) as u32,
-                                            );
+                                            let (next_w, next_h) = if out_h_driven {
+                                                ((next.max(1) as u32).min(16_384), height)
+                                            } else {
+                                                NodeParams::apply_locked_resize(
+                                                    aspect.0,
+                                                    aspect.1,
+                                                    lock_ratio,
+                                                    true,
+                                                    next.max(1) as u32,
+                                                )
+                                            };
                                             vw.update(cx, |this, cx| {
                                                 this.set_node_params(
                                                     obj_id,
@@ -734,17 +761,26 @@ impl Editor {
                                         }),
                                 )
                                 .child(
-                                    NodeField::int("out-h", height as i32, 1..=16384)
+                                    NodeField::int("out-h", shown_h, 1..=16384)
+                                        .socket_key(Some(SharedString::from(
+                                            SocketKey::OUT_H.as_str(),
+                                        )))
                                         .label("H")
-                                        .tooltip("Output height in pixels")
+                                        .tooltip(
+                                            "Output height in pixels. Connect New H to match another image.",
+                                        )
                                         .on_change(move |next, _, cx| {
-                                            let (next_w, next_h) = NodeParams::apply_locked_resize(
-                                                aspect.0,
-                                                aspect.1,
-                                                lock_ratio,
-                                                false,
-                                                next.max(1) as u32,
-                                            );
+                                            let (next_w, next_h) = if out_w_driven {
+                                                (width, (next.max(1) as u32).min(16_384))
+                                            } else {
+                                                NodeParams::apply_locked_resize(
+                                                    aspect.0,
+                                                    aspect.1,
+                                                    lock_ratio,
+                                                    false,
+                                                    next.max(1) as u32,
+                                                )
+                                            };
                                             vh.update(cx, |this, cx| {
                                                 this.set_node_params(
                                                     obj_id,
@@ -1174,6 +1210,171 @@ impl Editor {
                             .socket_type(SocketTypeUi::Number),
                     );
             }
+            NodeParams::FillStroke { fill_on, .. } => {
+                let fill_on = *fill_on;
+                let paint = duckx_render::fill_stroke_paint(doc, obj_id, &node.params);
+                let fill = Color {
+                    r: paint.fill.r,
+                    g: paint.fill.g,
+                    b: paint.fill.b,
+                    a: paint.fill.a,
+                };
+                let stroke = Color {
+                    r: paint.stroke.r,
+                    g: paint.stroke.g,
+                    b: paint.stroke.b,
+                    a: paint.stroke.a,
+                };
+                let status = self
+                    .nodes
+                    .fill_stroke_status
+                    .get(&obj_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Connect a Path".to_string());
+                let current = node.params.clone();
+                let v_fill = view.clone();
+                let v_on = view.clone();
+                let v_stroke = view.clone();
+                let v_width = view.clone();
+                let v_add = view.clone();
+                let v_rem = view.clone();
+                let palette = self.themes.custom_palette_colors();
+                card = card
+                    .child(NodeField::display("status", status).label("Status"))
+                    .child(
+                        NodeField::color("fill", fill)
+                            .label("Fill")
+                            .tooltip("Fill color")
+                            .tooltip_description(
+                                "A wired color replaces this swatch and turns the fill on",
+                            )
+                            .custom_colors(palette.clone())
+                            .on_add_color({
+                                let v_add = v_add.clone();
+                                move |next, _, cx| {
+                                    v_add.update(cx, |this, cx| {
+                                        if this.themes.add_palette_color(next) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_remove_color({
+                                let v_rem = v_rem.clone();
+                                move |next, _, cx| {
+                                    v_rem.update(cx, |this, cx| {
+                                        if this.themes.remove_palette_color(next) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_change({
+                                let current = current.clone();
+                                move |next, _, cx| {
+                                    let mut next_params = current.clone();
+                                    if let NodeParams::FillStroke {
+                                        fill_r,
+                                        fill_g,
+                                        fill_b,
+                                        fill_a,
+                                        ..
+                                    } = &mut next_params
+                                    {
+                                        *fill_r = next.r;
+                                        *fill_g = next.g;
+                                        *fill_b = next.b;
+                                        *fill_a = next.a;
+                                    }
+                                    v_fill.update(cx, |this, cx| {
+                                        this.set_node_params(obj_id, next_params, true, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        NodeField::bool("fill-on", fill_on)
+                            .socket_key(None)
+                            .label("Fill")
+                            .tooltip("Turn the fill on or off")
+                            .on_change({
+                                let current = current.clone();
+                                move |next, _, cx| {
+                                    let mut next_params = current.clone();
+                                    if let NodeParams::FillStroke { fill_on, .. } = &mut next_params
+                                    {
+                                        *fill_on = next;
+                                    }
+                                    v_on.update(cx, |this, cx| {
+                                        this.set_node_params(obj_id, next_params, false, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        NodeField::color("stroke", stroke)
+                            .label("Stroke")
+                            .tooltip("Stroke color")
+                            .custom_colors(palette)
+                            .on_add_color(move |next, _, cx| {
+                                v_add.update(cx, |this, cx| {
+                                    if this.themes.add_palette_color(next) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .on_remove_color(move |next, _, cx| {
+                                v_rem.update(cx, |this, cx| {
+                                    if this.themes.remove_palette_color(next) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .on_change({
+                                let current = current.clone();
+                                move |next, _, cx| {
+                                    let mut next_params = current.clone();
+                                    if let NodeParams::FillStroke {
+                                        stroke_r,
+                                        stroke_g,
+                                        stroke_b,
+                                        stroke_a,
+                                        ..
+                                    } = &mut next_params
+                                    {
+                                        *stroke_r = next.r;
+                                        *stroke_g = next.g;
+                                        *stroke_b = next.b;
+                                        *stroke_a = next.a;
+                                    }
+                                    v_stroke.update(cx, |this, cx| {
+                                        this.set_node_params(obj_id, next_params, true, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        NodeField::float("width", paint.stroke_width, 0.0..=255.0)
+                            .label("Width")
+                            .step(0.5)
+                            .precision(1)
+                            .tooltip("Stroke width")
+                            .on_change({
+                                let current = current;
+                                move |next, _, cx| {
+                                    let mut next_params = current.clone();
+                                    if let NodeParams::FillStroke { stroke_width, .. } =
+                                        &mut next_params
+                                    {
+                                        *stroke_width = next;
+                                    }
+                                    v_width.update(cx, |this, cx| {
+                                        this.set_node_params(obj_id, next_params, true, cx);
+                                    });
+                                }
+                            }),
+                    );
+            }
             NodeParams::CreateOutline { split_by_color } => {
                 let split = *split_by_color;
                 let status = self
@@ -1213,6 +1414,307 @@ impl Editor {
                             }),
                     );
             }
+            NodeParams::DepthOfField {
+                bokeh,
+                focus,
+                range,
+                size,
+                max_size,
+                lens,
+            } => {
+                let (bokeh, focus, range, size, max_size, lens) =
+                    (*bokeh, *focus, *range, *size, *max_size, *lens);
+                let eff_focus = effective_scalar_input(doc, obj_id, SocketKey::FOCUS, focus);
+                let eff_size = effective_scalar_input(doc, obj_id, SocketKey::SIZE, size);
+                let lens_open = self.nodes.lens_section_open.contains(&obj_id);
+                let v_bokeh = view.clone();
+                let v_focus = view.clone();
+                let v_range = view.clone();
+                let v_size = view.clone();
+                let v_max = view.clone();
+                let v_section = view.clone();
+                let v_catseye = view.clone();
+                let v_astig = view.clone();
+                let v_barn = view.clone();
+                let v_axial = view.clone();
+                let v_colors = view.clone();
+                let v_eclipse = view.clone();
+                card = card
+                    .child(
+                        NodeField::dropdown_options(
+                            "bokeh",
+                            enum_dropdown_options(&BokehShape::ALL, |m| m.as_str(), |m| m.label()),
+                            Some(SharedString::from(bokeh.as_str())),
+                        )
+                        .label("Bokeh")
+                        .on_select(move |val, _, cx| {
+                            if let Some(next) = BokehShape::parse(val.as_ref()) {
+                                v_bokeh.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            next, focus, range, size, max_size, lens,
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    )
+                    .child(
+                        NodeField::float(SocketKey::FOCUS.as_str(), eff_focus, 0.0..=1.0)
+                            .label("Focus")
+                            .step(0.01)
+                            .precision(2)
+                            .slider(true)
+                            .on_change(move |next, _, cx| {
+                                v_focus.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            bokeh, next, range, size, max_size, lens,
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::float("range", range, 0.0..=1.0)
+                            .label("Range")
+                            .step(0.01)
+                            .precision(2)
+                            .slider(true)
+                            .tooltip("Sharp band around Focus")
+                            .tooltip_description(
+                                "Needs a depth map. The band is wider on the far side.",
+                            )
+                            .on_change(move |next, _, cx| {
+                                v_range.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            bokeh, focus, next, size, max_size, lens,
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::float(SocketKey::SIZE.as_str(), eff_size, 0.0..=128.0)
+                            .label("Size")
+                            .step(0.5)
+                            .precision(1)
+                            .slider(true)
+                            .on_change(move |next, _, cx| {
+                                v_size.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            bokeh, focus, range, next, max_size, lens,
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::float("max", max_size.unwrap_or(eff_size), 0.0..=128.0)
+                            .label("Max")
+                            .step(0.5)
+                            .precision(1)
+                            .slider(true)
+                            .tooltip("Blur radius limit")
+                            .tooltip_description("Follows Size until you set it")
+                            .on_change(move |next, _, cx| {
+                                v_max.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            bokeh,
+                                            focus,
+                                            range,
+                                            size,
+                                            Some(next),
+                                            lens,
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::section("lens", "Lens")
+                            .collapsed(!lens_open)
+                            .on_toggle(move |collapsed, _, cx| {
+                                v_section.update(cx, |this, cx| {
+                                    if collapsed {
+                                        this.nodes.lens_section_open.remove(&obj_id);
+                                    } else {
+                                        this.nodes.lens_section_open.insert(obj_id);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .child(lens_amount(
+                                "catseye",
+                                "Catseye",
+                                lens.catseye,
+                                move |next, _, cx| {
+                                    v_catseye.update(cx, |this, cx| {
+                                        let mut next_lens = lens;
+                                        next_lens.catseye = next;
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh, focus, range, size, max_size, next_lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .child(lens_amount(
+                                "astigmatism",
+                                "Astigmatism",
+                                lens.astigmatism,
+                                move |next, _, cx| {
+                                    v_astig.update(cx, |this, cx| {
+                                        let mut next_lens = lens;
+                                        next_lens.astigmatism = next;
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh, focus, range, size, max_size, next_lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .child(lens_amount(
+                                "barndoors",
+                                "Barndoors",
+                                lens.barndoors,
+                                move |next, _, cx| {
+                                    v_barn.update(cx, |this, cx| {
+                                        let mut next_lens = lens;
+                                        next_lens.barndoors = next;
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh, focus, range, size, max_size, next_lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .child(lens_amount(
+                                "axial",
+                                "Axial",
+                                lens.axial,
+                                move |next, _, cx| {
+                                    v_axial.update(cx, |this, cx| {
+                                        let mut next_lens = lens;
+                                        next_lens.axial = next;
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh, focus, range, size, max_size, next_lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .optional_child((lens.axial > 0.01).then(|| {
+                                NodeField::dropdown_options(
+                                    "axial-colors",
+                                    enum_dropdown_options(
+                                        &AxialFringe::ALL,
+                                        |m| m.as_str(),
+                                        |m| m.label(),
+                                    ),
+                                    Some(SharedString::from(lens.axial_colors.as_str())),
+                                )
+                                .label("Colors")
+                                .on_select(move |val, _, cx| {
+                                    if let Some(next) = AxialFringe::parse(val.as_ref()) {
+                                        v_colors.update(cx, |this, cx| {
+                                            let mut next_lens = lens;
+                                            next_lens.axial_colors = next;
+                                            this.set_node_params(
+                                                obj_id,
+                                                depth_of_field_params(
+                                                    bokeh, focus, range, size, max_size, next_lens,
+                                                ),
+                                                false,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                            }))
+                            .child(
+                                NodeField::bool("eclipsed", lens.eclipsed)
+                                    .label("Eclipsed")
+                                    .tooltip("Needs a depth map")
+                                    .tooltip_description(
+                                        "Blurred foreground cuts into the bokeh behind it",
+                                    )
+                                    .on_change(move |next, _, cx| {
+                                        v_eclipse.update(cx, |this, cx| {
+                                            let mut next_lens = lens;
+                                            next_lens.eclipsed = next;
+                                            this.set_node_params(
+                                                obj_id,
+                                                depth_of_field_params(
+                                                    bokeh, focus, range, size, max_size, next_lens,
+                                                ),
+                                                false,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    );
+            }
+            NodeParams::Rasterize { scale } => {
+                let scale = *scale;
+                let view = view.clone();
+                card = card.child(
+                    NodeField::float("scale", scale, RASTER_SCALE_MIN..=RASTER_SCALE_MAX)
+                        .label("Scale")
+                        .unit("×")
+                        .step(0.25)
+                        .precision(2)
+                        .tooltip("Scale")
+                        .tooltip_description(
+                            "Pixels per canvas unit. The long edge still stops at 4096.",
+                        )
+                        .on_change(move |next, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::Rasterize { scale: next },
+                                    true,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+            }
             NodeParams::Custom(custom) => {
                 card = populate_custom_node_params(card, obj_id, custom, view);
             }
@@ -1220,6 +1722,38 @@ impl Editor {
         }
         card
     }
+}
+
+fn depth_of_field_params(
+    bokeh: BokehShape,
+    focus: f32,
+    range: f32,
+    size: f32,
+    max_size: Option<f32>,
+    lens: LensEffects,
+) -> NodeParams {
+    NodeParams::DepthOfField {
+        bokeh,
+        focus,
+        range,
+        size,
+        max_size,
+        lens,
+    }
+}
+
+fn lens_amount(
+    key: &'static str,
+    label: &'static str,
+    value: f32,
+    on_change: impl Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui_duckx::NodeFloat {
+    NodeField::float(key, value, 0.0..=1.0)
+        .label(label)
+        .step(0.01)
+        .precision(2)
+        .slider(true)
+        .on_change(on_change)
 }
 
 fn with_custom_param(custom: &CustomNodeData, key: &str, value: serde_json::Value) -> NodeParams {

@@ -35,9 +35,11 @@ impl OneShot for SetCodeBlock {
         }
         if self.coalesce
             && session.matches_single_burst(CommittedEdit::CodeBlock, self.id)
-            && session
-                .history
-                .amend_single_payload(CommittedEdit::CodeBlock, self.id, after.clone())
+            && session.history.amend_single_payload(
+                CommittedEdit::CodeBlock,
+                self.id,
+                after.clone(),
+            )
         {
             session.document.replace_payload(self.id, after);
             return OpResult::Done(());

@@ -33,10 +33,14 @@ impl SocketKey {
     pub const IMAGE_B: Self = Self("image_b");
     pub const WIDTH: Self = Self("width");
     pub const HEIGHT: Self = Self("height");
+    pub const OUT_W: Self = Self("out_w");
+    pub const OUT_H: Self = Self("out_h");
     pub const NAME: Self = Self("name");
     pub const TEXT: Self = Self("text");
     pub const PATH: Self = Self("path");
     pub const COLOR: Self = Self("color");
+    pub const FILL: Self = Self("fill");
+    pub const STROKE: Self = Self("stroke");
     pub const AMOUNT: Self = Self("amount");
     pub const IN_BLACK: Self = Self("in_black");
     pub const IN_WHITE: Self = Self("in_white");
@@ -56,6 +60,9 @@ impl SocketKey {
     pub const LIGHTNESS: Self = Self("lightness");
     pub const THRESHOLD: Self = Self("threshold");
     pub const RADIUS: Self = Self("radius");
+    pub const DEPTH: Self = Self("depth");
+    pub const FOCUS: Self = Self("focus");
+    pub const SIZE: Self = Self("size");
     pub const VECTOR: Self = Self("vector");
     pub const X: Self = Self("x");
     pub const Y: Self = Self("y");
@@ -80,6 +87,7 @@ impl SocketKey {
     pub const CHOKE: Self = Self("choke");
     pub const FEATHER: Self = Self("feather");
     pub const INVERT_MATTE: Self = Self("invert_matte");
+    pub const OBJECT: Self = Self("object");
     pub const CUSTOM_0: Self = Self("custom_0");
     pub const CUSTOM_1: Self = Self("custom_1");
     pub const CUSTOM_2: Self = Self("custom_2");
@@ -125,10 +133,14 @@ impl SocketKey {
             "image_b" => "Image B",
             "width" => "Width",
             "height" => "Height",
+            "out_w" => "New W",
+            "out_h" => "New H",
             "name" => "Name",
             "text" => "Text",
             "path" => "Path",
             "color" => "Color",
+            "fill" => "Fill",
+            "stroke" => "Stroke",
             "amount" => "Amount",
             "in_black" => "In Black",
             "in_white" => "In White",
@@ -148,6 +160,9 @@ impl SocketKey {
             "lightness" => "Lightness",
             "threshold" => "Threshold",
             "radius" => "Radius",
+            "depth" => "Depth",
+            "focus" => "Focus",
+            "size" => "Size",
             "vector" => "Vector(x,y)",
             "x" => "X",
             "y" => "Y",
@@ -172,6 +187,7 @@ impl SocketKey {
             "choke" => "Choke",
             "feather" => "Feather",
             "invert_matte" => "Invert",
+            "object" => "Object",
             "custom_0" => "Alpha 1",
             "custom_1" => "Alpha 2",
             "custom_2" => "Alpha 3",
@@ -191,10 +207,14 @@ impl SocketKey {
             "image_b" => Some(Self::IMAGE_B),
             "width" => Some(Self::WIDTH),
             "height" => Some(Self::HEIGHT),
+            "out_w" => Some(Self::OUT_W),
+            "out_h" => Some(Self::OUT_H),
             "name" => Some(Self::NAME),
             "text" => Some(Self::TEXT),
             "path" => Some(Self::PATH),
             "color" => Some(Self::COLOR),
+            "fill" => Some(Self::FILL),
+            "stroke" => Some(Self::STROKE),
             "amount" => Some(Self::AMOUNT),
             "in_black" => Some(Self::IN_BLACK),
             "in_white" => Some(Self::IN_WHITE),
@@ -214,6 +234,9 @@ impl SocketKey {
             "lightness" => Some(Self::LIGHTNESS),
             "threshold" => Some(Self::THRESHOLD),
             "radius" => Some(Self::RADIUS),
+            "depth" => Some(Self::DEPTH),
+            "focus" => Some(Self::FOCUS),
+            "size" => Some(Self::SIZE),
             "vector" => Some(Self::VECTOR),
             "x" => Some(Self::X),
             "y" => Some(Self::Y),
@@ -238,6 +261,7 @@ impl SocketKey {
             "choke" => Some(Self::CHOKE),
             "feather" => Some(Self::FEATHER),
             "invert_matte" => Some(Self::INVERT_MATTE),
+            "object" => Some(Self::OBJECT),
             "custom_0" => Some(Self::CUSTOM_0),
             "custom_1" => Some(Self::CUSTOM_1),
             "custom_2" => Some(Self::CUSTOM_2),
@@ -305,6 +329,8 @@ pub enum SocketType {
     Bool,
     Path,
     Style,
+    /// A canvas object. Accepts only another Object socket. Image stays pixels.
+    Object,
 }
 
 impl SocketType {
@@ -318,6 +344,7 @@ impl SocketType {
             Self::Bool => "bool",
             Self::Path => "path",
             Self::Style => "style",
+            Self::Object => "object",
         }
     }
 
@@ -331,6 +358,7 @@ impl SocketType {
             "bool" => Some(Self::Bool),
             "path" => Some(Self::Path),
             "style" => Some(Self::Style),
+            "object" => Some(Self::Object),
             _ => None,
         }
     }
@@ -421,17 +449,28 @@ const PATH: &[SocketDef] = &[
     s_out(SocketKey::PATH, SocketType::Path),
     s_out(SocketKey::WIDTH, SocketType::Number),
     s_out(SocketKey::HEIGHT, SocketType::Number),
+    s_out(SocketKey::OBJECT, SocketType::Object),
 ];
 
 const PATH_DIMS: &[SocketDef] = &[
     s_out(SocketKey::WIDTH, SocketType::Number),
     s_out(SocketKey::HEIGHT, SocketType::Number),
+    s_out(SocketKey::OBJECT, SocketType::Object),
 ];
 
 const TEXT: &[SocketDef] = &[
     s_in(SocketKey::TEXT, SocketType::Text),
     s_out(SocketKey::TEXT, SocketType::Text),
     s_out(SocketKey::COLOR, SocketType::Color),
+];
+
+/// Text objects are rasterizable. The shared [`TEXT`] table is also used by
+/// Code, Markdown, Bookmark, and the other text-like payloads, which are not.
+const TEXT_OBJECT: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::COLOR, SocketType::Color),
+    s_out(SocketKey::OBJECT, SocketType::Object),
 ];
 
 /// Image object: accepts an RGBA input wire and exports pixels plus the file's pixel width, height, and name.
@@ -441,6 +480,7 @@ const IMAGE: &[SocketDef] = &[
     s_out(SocketKey::WIDTH, SocketType::Number),
     s_out(SocketKey::HEIGHT, SocketType::Number),
     s_out(SocketKey::NAME, SocketType::Text),
+    s_out(SocketKey::OBJECT, SocketType::Object),
 ];
 
 const NODE_INVERT: &[SocketDef] = &[
@@ -569,6 +609,8 @@ const NODE_RESIZE: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_in(SocketKey::WIDTH, SocketType::Number),
     s_in(SocketKey::HEIGHT, SocketType::Number),
+    s_in(SocketKey::OUT_W, SocketType::Number),
+    s_in(SocketKey::OUT_H, SocketType::Number),
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
@@ -583,6 +625,14 @@ const NODE_MIX: &[SocketDef] = &[
     s_in(SocketKey::IMAGE_A, SocketType::Image),
     s_in(SocketKey::IMAGE_B, SocketType::Image),
     s_in_mask(SocketKey::FACTOR),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_DEPTH_OF_FIELD: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::DEPTH, SocketType::Image),
+    s_in(SocketKey::FOCUS, SocketType::Number),
+    s_in(SocketKey::SIZE, SocketType::Number),
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
@@ -636,21 +686,40 @@ const NODE_CREATE_OUTLINE: &[SocketDef] = &[
     s_out(SocketKey::PATH, SocketType::Path),
 ];
 
+const NODE_FILL_STROKE: &[SocketDef] = &[
+    s_in(SocketKey::PATH, SocketType::Path),
+    s_in(SocketKey::FILL, SocketType::Color),
+    s_in(SocketKey::STROKE, SocketType::Color),
+    s_in(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::PATH, SocketType::Path),
+];
+
+const NODE_RASTERIZE: &[SocketDef] = &[
+    s_in(SocketKey::OBJECT, SocketType::Object),
+    s_in(SocketKey::PATH, SocketType::Path),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+];
+
+const OBJECT_OUT: &[SocketDef] = &[s_out(SocketKey::OBJECT, SocketType::Object)];
+
 /// Schema for `payload`'s kind.
 pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
     match payload {
         Payload::Path(_) => Cow::Borrowed(PATH),
         Payload::Draw(_) | Payload::Line(_) | Payload::ComicGrid(_) => Cow::Borrowed(PATH_DIMS),
         Payload::Image(_) => Cow::Borrowed(IMAGE),
-        Payload::Text(_)
-        | Payload::CodeBlock(_)
+        Payload::Text(_) => Cow::Borrowed(TEXT_OBJECT),
+        Payload::CodeBlock(_)
         | Payload::Markdown(_)
         | Payload::Bookmark(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
-        Payload::Frame(_) | Payload::Group(_) | Payload::Svg(_) => Cow::Borrowed(&[]),
+        Payload::Svg(_) | Payload::Group(_) => Cow::Borrowed(OBJECT_OUT),
+        Payload::Frame(_) => Cow::Borrowed(&[]),
         Payload::Node(node) => node_socket_defs(&node.params),
     }
 }
@@ -684,6 +753,7 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::BlendingEffect { .. } => Cow::Borrowed(NODE_BLENDING),
         NodeParams::Mix { .. } => Cow::Borrowed(NODE_MIX),
         NodeParams::Transform { .. } => Cow::Borrowed(NODE_TRANSFORM),
+        NodeParams::DepthOfField { .. } => Cow::Borrowed(NODE_DEPTH_OF_FIELD),
         NodeParams::Math { .. } => Cow::Borrowed(NODE_MATH),
         NodeParams::VectorXy { mode, .. } => Cow::Borrowed(match mode {
             VectorXyMode::Separate => NODE_VECTOR_SEPARATE,
@@ -693,15 +763,13 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::Logic { .. } => Cow::Borrowed(NODE_LOGIC),
         NodeParams::NodeGroup => Cow::Borrowed(NODE_GROUP),
         NodeParams::CreateOutline { .. } => Cow::Borrowed(NODE_CREATE_OUTLINE),
+        NodeParams::FillStroke { .. } => Cow::Borrowed(NODE_FILL_STROKE),
+        NodeParams::Rasterize { .. } => Cow::Borrowed(NODE_RASTERIZE),
         NodeParams::Custom(custom) => Cow::Owned(custom.sockets.clone()),
     }
 }
 
-pub(crate) fn find_socket(
-    payload: &Payload,
-    key: SocketKey,
-    dir: SocketDir,
-) -> Option<SocketDef> {
+pub(crate) fn find_socket(payload: &Payload, key: SocketKey, dir: SocketDir) -> Option<SocketDef> {
     socket_defs(payload)
         .iter()
         .copied()

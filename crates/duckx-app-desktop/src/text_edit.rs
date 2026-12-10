@@ -380,7 +380,10 @@ impl TextSession {
         let chord = mods.control || mods.platform;
         if key == "escape" && !chord && !mods.alt {
             cx.stop_propagation();
-            let callback = self.on_cancel.clone().unwrap_or_else(|| self.on_finish.clone());
+            let callback = self
+                .on_cancel
+                .clone()
+                .unwrap_or_else(|| self.on_finish.clone());
             self.invoke_after_update(callback, window, cx);
         }
         // Let other key-down events finish propagating without `stop_propagation()`:

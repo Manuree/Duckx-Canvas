@@ -226,7 +226,10 @@ fn append_unit_shift(
             continue;
         };
         let mut after = before;
-        after.translation = Vec2::new(before.translation.x + delta.x, before.translation.y + delta.y);
+        after.translation = Vec2::new(
+            before.translation.x + delta.x,
+            before.translation.y + delta.y,
+        );
         if after != before {
             moves.push((id, before, after));
         }
@@ -239,8 +242,7 @@ fn plan_align(
     op: AlignObjects,
 ) -> Vec<(ObjectId, Transform2D, Transform2D)> {
     let units = collect_unit_aabbs(document, selection);
-    let Some((target, fixed_unit)) =
-        resolve_target_aabb(document, selection, &units, op.target)
+    let Some((target, fixed_unit)) = resolve_target_aabb(document, selection, &units, op.target)
     else {
         return Vec::new();
     };
@@ -461,27 +463,74 @@ mod tests {
 
         // Reset via undo and test CenterH, Right, Top, CenterV, Bottom.
         assert!(session.undo());
-        assert!(session.exec(AlignObjects { kind: AlignKind::CenterH, target: AlignTarget::Auto }).is_done());
-        assert_close((aabb(&session, a).min.x + aabb(&session, a).max.x) * 0.5, 90.0);
-        assert_close((aabb(&session, b).min.x + aabb(&session, b).max.x) * 0.5, 90.0);
+        assert!(
+            session
+                .exec(AlignObjects {
+                    kind: AlignKind::CenterH,
+                    target: AlignTarget::Auto
+                })
+                .is_done()
+        );
+        assert_close(
+            (aabb(&session, a).min.x + aabb(&session, a).max.x) * 0.5,
+            90.0,
+        );
+        assert_close(
+            (aabb(&session, b).min.x + aabb(&session, b).max.x) * 0.5,
+            90.0,
+        );
 
         assert!(session.undo());
-        assert!(session.exec(AlignObjects { kind: AlignKind::Right, target: AlignTarget::Auto }).is_done());
+        assert!(
+            session
+                .exec(AlignObjects {
+                    kind: AlignKind::Right,
+                    target: AlignTarget::Auto
+                })
+                .is_done()
+        );
         assert_close(aabb(&session, a).max.x, 170.0);
         assert_close(aabb(&session, b).max.x, 170.0);
 
         assert!(session.undo());
-        assert!(session.exec(AlignObjects { kind: AlignKind::Top, target: AlignTarget::Auto }).is_done());
+        assert!(
+            session
+                .exec(AlignObjects {
+                    kind: AlignKind::Top,
+                    target: AlignTarget::Auto
+                })
+                .is_done()
+        );
         assert_close(aabb(&session, a).min.y, 20.0);
         assert_close(aabb(&session, b).min.y, 20.0);
 
         assert!(session.undo());
-        assert!(session.exec(AlignObjects { kind: AlignKind::CenterV, target: AlignTarget::Auto }).is_done());
-        assert_close((aabb(&session, a).min.y + aabb(&session, a).max.y) * 0.5, 70.0);
-        assert_close((aabb(&session, b).min.y + aabb(&session, b).max.y) * 0.5, 70.0);
+        assert!(
+            session
+                .exec(AlignObjects {
+                    kind: AlignKind::CenterV,
+                    target: AlignTarget::Auto
+                })
+                .is_done()
+        );
+        assert_close(
+            (aabb(&session, a).min.y + aabb(&session, a).max.y) * 0.5,
+            70.0,
+        );
+        assert_close(
+            (aabb(&session, b).min.y + aabb(&session, b).max.y) * 0.5,
+            70.0,
+        );
 
         assert!(session.undo());
-        assert!(session.exec(AlignObjects { kind: AlignKind::Bottom, target: AlignTarget::Auto }).is_done());
+        assert!(
+            session
+                .exec(AlignObjects {
+                    kind: AlignKind::Bottom,
+                    target: AlignTarget::Auto
+                })
+                .is_done()
+        );
         assert_close(aabb(&session, a).max.y, 120.0);
         assert_close(aabb(&session, b).max.y, 120.0);
     }
@@ -547,11 +596,17 @@ mod tests {
                 })
                 .is_done()
         );
-        assert_close((aabb(&session, a).min.x + aabb(&session, a).max.x) * 0.5, 300.0);
+        assert_close(
+            (aabb(&session, a).min.x + aabb(&session, a).max.x) * 0.5,
+            300.0,
+        );
 
         // Multiple objects inside same Frame with ParentFrame target align to Frame edges.
         session.select_set([a, b]);
-        assert_eq!(common_parent_frame(session.document(), &[a, b]), Some(frame));
+        assert_eq!(
+            common_parent_frame(session.document(), &[a, b]),
+            Some(frame)
+        );
         assert!(
             session
                 .exec(AlignObjects {
@@ -648,7 +703,10 @@ mod tests {
 
         // < 3 objects rejected
         session.select_set([a, b]);
-        assert!(!can_distribute_selection(session.document(), session.selection()));
+        assert!(!can_distribute_selection(
+            session.document(),
+            session.selection()
+        ));
         assert_eq!(
             session.exec(DistributeObjects {
                 kind: DistributeKind::Horizontal,
@@ -657,7 +715,10 @@ mod tests {
         );
 
         session.select_set([a, b, c, d]);
-        assert!(can_distribute_selection(session.document(), session.selection()));
+        assert!(can_distribute_selection(
+            session.document(),
+            session.selection()
+        ));
         assert_eq!(
             session.exec(DistributeObjects {
                 kind: DistributeKind::Horizontal,

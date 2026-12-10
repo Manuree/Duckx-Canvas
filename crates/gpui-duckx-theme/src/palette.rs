@@ -49,7 +49,10 @@ pub fn sanitize_custom_colors(colors: &[Color]) -> Vec<Color> {
         if is_builtin_palette_color(norm) {
             continue;
         }
-        if !out.iter().any(|&existing| same_palette_color(existing, norm)) {
+        if !out
+            .iter()
+            .any(|&existing| same_palette_color(existing, norm))
+        {
             out.push(norm);
         }
     }
@@ -58,7 +61,10 @@ pub fn sanitize_custom_colors(colors: &[Color]) -> Vec<Color> {
 
 /// Drops built-in gradient presets and deduplicates custom gradients by CSS representation.
 pub fn sanitize_custom_gradients(gradients: &[LinearGradient]) -> Vec<LinearGradient> {
-    let builtin_css: Vec<String> = preset_gradients().iter().map(LinearGradient::to_css).collect();
+    let builtin_css: Vec<String> = preset_gradients()
+        .iter()
+        .map(LinearGradient::to_css)
+        .collect();
     let mut out = Vec::new();
     let mut seen_css = Vec::new();
     for g in gradients {
@@ -184,7 +190,9 @@ impl UserColorPalette {
 
     pub fn contains_custom_gradient(&self, gradient: &LinearGradient) -> bool {
         let css = gradient.to_css();
-        self.gradients.iter().any(|existing| existing.to_css() == css)
+        self.gradients
+            .iter()
+            .any(|existing| existing.to_css() == css)
     }
 
     pub fn contains_any_gradient(&self, gradient: &LinearGradient) -> bool {
@@ -254,10 +262,7 @@ mod tests {
             "colors": ["#ffffff", "#1e293b", "#1E293B80", "not-a-color", "#e11d48", "#c77dff"]
         }"##;
         let pal = UserColorPalette::from_json(raw);
-        assert_eq!(
-            pal.colors(),
-            &[Color::hex(0x1e293b), Color::hex(0xe11d48)]
-        );
+        assert_eq!(pal.colors(), &[Color::hex(0x1e293b), Color::hex(0xe11d48)]);
 
         let serialized = pal.to_json_pretty().unwrap();
         let reloaded = UserColorPalette::from_json(&serialized);
@@ -282,11 +287,7 @@ mod tests {
         }
         assert!(pal.gradients().is_empty());
 
-        let custom = LinearGradient::two_stop(
-            25.0,
-            Color::hex(0x1e293b),
-            Color::hex(0xe11d48),
-        );
+        let custom = LinearGradient::two_stop(25.0, Color::hex(0x1e293b), Color::hex(0xe11d48));
         assert!(!is_builtin_gradient(&custom));
         assert!(pal.add_gradient(custom.clone()));
         assert!(!pal.add_gradient(custom.clone()));

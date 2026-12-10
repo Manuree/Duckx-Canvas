@@ -255,6 +255,9 @@ impl Editor {
             Payload::Group(_) if select_like => self.group_bar(id, theme, density, cx),
             _ => return None,
         };
+        if let Some(pull) = self.pull_socket_button(id, cx) {
+            bar = bar.section([pull]);
+        }
         if bento_image_count >= 2
             && !matches!(
                 self.session.document().object_payload(id),
@@ -1755,7 +1758,8 @@ impl Editor {
                         for fam in &fav_entries {
                             items.push(DropdownItem::Option(
                                 DropdownOption::new(fam.name.clone(), fam.name.clone())
-                                    .favorite(true),
+                                    .favorite(true)
+                                    .preview_font(fam.name.clone()),
                             ));
                         }
                         items.push(DropdownItem::Separator);
@@ -1764,7 +1768,9 @@ impl Editor {
                     if catalog.is_empty() {
                         let is_fav = is_font_favorite(&favorites, UI_FONT_FAMILY);
                         items.push(DropdownItem::Option(
-                            DropdownOption::new(UI_FONT_FAMILY, UI_FONT_FAMILY).favorite(is_fav),
+                            DropdownOption::new(UI_FONT_FAMILY, UI_FONT_FAMILY)
+                                .favorite(is_fav)
+                                .preview_font(UI_FONT_FAMILY),
                         ));
                     } else {
                         if !catalog
@@ -1774,14 +1780,16 @@ impl Editor {
                             let is_fav = is_font_favorite(&favorites, &active_family);
                             items.push(DropdownItem::Option(
                                 DropdownOption::new(active_family.clone(), active_family.clone())
-                                    .favorite(is_fav),
+                                    .favorite(is_fav)
+                                    .preview_font(active_family.clone()),
                             ));
                         }
                         for fam in &catalog {
                             let is_fav = is_font_favorite(&favorites, &fam.name);
                             items.push(DropdownItem::Option(
                                 DropdownOption::new(fam.name.clone(), fam.name.clone())
-                                    .favorite(is_fav),
+                                    .favorite(is_fav)
+                                    .preview_font(fam.name.clone()),
                             ));
                         }
                     }
@@ -2845,9 +2853,6 @@ impl Editor {
                     })
                     .into(),
             );
-            if let Some(pull) = self.pull_socket_button(id, cx) {
-                actions.push(pull);
-            }
             actions.push(
                 ObjectBarItem::icon_button("image-crop", "crop")
                     .tooltip("Crop Image")

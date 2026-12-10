@@ -7,9 +7,7 @@ use duckx_core::{Document, FillRule, ObjectId, PathData, Payload, Vec2, VectorPa
 use lyon_path::Path;
 use lyon_path::math::point;
 use lyon_tessellation::geometry_builder::simple_builder;
-use lyon_tessellation::{
-    FillOptions, FillRule as LyonFillRule, FillTessellator, VertexBuffers,
-};
+use lyon_tessellation::{FillOptions, FillRule as LyonFillRule, FillTessellator, VertexBuffers};
 
 /// Local-space fill mesh. World translation is applied by the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,7 +134,11 @@ impl PathGeometryCache {
     }
 
     /// Returns cached fillet-resolved geometry for `id`, computing it on a cache miss.
-    pub fn resolved_geometry(&mut self, document: &Document, id: ObjectId) -> Option<Arc<PathData>> {
+    pub fn resolved_geometry(
+        &mut self,
+        document: &Document,
+        id: ObjectId,
+    ) -> Option<Arc<PathData>> {
         let object = document.object(id)?;
         let Payload::Path(path) = document.payload(object.payload())? else {
             return None;
@@ -148,7 +150,10 @@ impl PathGeometryCache {
         if let Some(geom) = self.entries.get(&key) {
             return Some(Arc::clone(geom));
         }
-        let geom = Arc::new(path.resolved_geometry(object.transform().scale).into_owned());
+        let geom = Arc::new(
+            path.resolved_geometry(object.transform().scale)
+                .into_owned(),
+        );
         self.builds += 1;
         self.entries.insert(key, Arc::clone(&geom));
         Some(geom)
@@ -188,9 +193,7 @@ fn tessellate_path(path: &VectorPath, scale: Vec2, zoom: f32) -> Option<Mesh> {
                 let c1 = current
                     .handle_out
                     .map_or(current.anchor, |off| current.anchor + off);
-                let c2 = next
-                    .handle_in
-                    .map_or(next.anchor, |off| next.anchor + off);
+                let c2 = next.handle_in.map_or(next.anchor, |off| next.anchor + off);
                 builder.cubic_bezier_to(
                     point(c1.x as f32, c1.y as f32),
                     point(c2.x as f32, c2.y as f32),

@@ -15,6 +15,7 @@ use gpui_duckx_theme::{Color, Density, FrameTier, TextSize, Theme};
 use crate::button::{Button, ButtonSize};
 use crate::feedback::Tooltip;
 use crate::icon::Icon;
+use crate::number_scrub::{self, scrub_delta, scrub_multiplier};
 use crate::panel::Frame;
 use crate::text::Text;
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla};
@@ -22,7 +23,13 @@ use crate::theme_ext::{InteractionState, resolve_theme, to_hsla};
 #[derive(Clone)]
 struct ScrubDrag {
     id: ElementId,
-    start_val: f32,
+}
+
+struct NumberScrubDrag {
+    id: ElementId,
+    raw: Cell<f32>,
+    last_x: Cell<Option<f32>>,
+    locked: Cell<bool>,
 }
 
 struct EmptyDragPreview;
@@ -1006,14 +1013,9 @@ impl RenderOnce for Slider {
                     }
                 });
                 let drag_id = track_id.clone();
-                let current_val = self.value;
-                track = track.on_drag(
-                    ScrubDrag {
-                        id: drag_id,
-                        start_val: current_val,
-                    },
-                    |_, _, _, cx| cx.new(|_| EmptyDragPreview),
-                );
+                track = track.on_drag(ScrubDrag { id: drag_id }, |_, _, _, cx| {
+                    cx.new(|_| EmptyDragPreview)
+                });
                 let cb_move = cb;
                 track = track.on_drag_move::<ScrubDrag>(
                     move |ev: &DragMoveEvent<ScrubDrag>, window, cx| {
@@ -1104,6 +1106,23 @@ fn normalize_number_value(value: f32, min: f32, max: f32, allow_decimal: bool) -
     } else {
         clamped.round().clamp(min, max)
     }
+}
+
+/// Advances the unrounded scrub accumulator and returns the value to publish.
+///
+/// At either end of the range the accumulator snaps to that end, so dragging
+/// back does not first have to unwind travel that was already clamped away.
+fn apply_scrub(raw: f32, delta: f32, min: f32, max: f32, allow_decimal: bool) -> (f32, f32) {
+    let next = raw + delta;
+    let shown = normalize_number_value(next, min, max, allow_decimal);
+    // Snap only when travel went outside the range. Rounding onto an integer
+    // bound must keep the fraction, or fine drags could never leave that bound.
+    let stored = if next < min || next > max {
+        shown
+    } else {
+        next
+    };
+    (stored, shown)
 }
 
 fn strip_trailing_unit<'a>(raw: &'a str, unit: &str) -> &'a str {
@@ -1512,6 +1531,10 @@ fn handle_number_key_down(
 }
 
 /// Draggable numeric field with optional `-`/`+` steppers, inline label, hover tooltip, and double-click typing (DESIGN.md §9.1).
+///
+/// Horizontal drags accumulate pointer travel. Shift multiplies that travel by 10 and Ctrl or Cmd by 0.1.
+/// On Windows the pointer stays on the field, so the value keeps changing past the screen edge, and the
+/// pointer returns to the field when the button is released or the window loses focus.
 #[derive(IntoElement)]
 pub struct NumberInput {
     id: ElementId,
@@ -2026,34 +2049,80 @@ impl RenderOnce for NumberInput {
                     })
                 })
                 .on_drag(
-                    ScrubDrag {
+                    NumberScrubDrag {
                         id: drag_id.clone(),
-                        start_val: val,
+                        raw: Cell::new(val),
+                        last_x: Cell::new(None),
+                        locked: Cell::new(false),
                     },
                     |_, _, _, cx| cx.new(|_| EmptyDragPreview),
                 )
-                .on_drag_move::<ScrubDrag>(move |ev: &DragMoveEvent<ScrubDrag>, window, cx| {
-                    if drag_edit_state
-                        .as_ref()
-                        .is_some_and(|st| st.read(cx).editing)
-                    {
-                        return;
-                    }
-                    let (same, start_val) = {
-                        let drag = ev.drag(cx);
-                        (drag.id == drag_id, drag.start_val)
-                    };
-                    if same {
-                        let dx = ev.event.position.x.as_f32()
-                            - (ev.bounds.left().as_f32() + ev.bounds.size.width.as_f32() * 0.5);
-                        let delta = (dx / 6.0) * step * scrub_speed;
-                        cb(
-                            normalize_number_value(start_val + delta, min, max, allow_decimal),
-                            window,
-                            cx,
-                        );
-                    }
-                });
+                .on_drag_move::<NumberScrubDrag>(
+                    move |ev: &DragMoveEvent<NumberScrubDrag>, window, cx| {
+                        if drag_edit_state
+                            .as_ref()
+                            .is_some_and(|st| st.read(cx).editing)
+                        {
+                            number_scrub::end();
+                            return;
+                        }
+                        let mods = ev.event.modifiers;
+                        let pointer_x = ev.event.position.x.as_f32();
+                        let field_bounds = ev.bounds;
+                        let next = {
+                            let drag = ev.drag(cx);
+                            if drag.id != drag_id {
+                                return;
+                            }
+                            if !drag.locked.get() && drag.last_x.get().is_none() {
+                                // Claim the gesture before `begin`. A nested mouse move from
+                                // the cursor clip must not start a second lock.
+                                drag.locked.set(true);
+                                if !number_scrub::begin(window, field_bounds) {
+                                    drag.locked.set(false);
+                                    drag.last_x.set(Some(pointer_x));
+                                }
+                            }
+                            let dx = if drag.locked.get() {
+                                match number_scrub::sample_dx() {
+                                    Some(dx) => dx,
+                                    None => return,
+                                }
+                            } else {
+                                let last = drag.last_x.get().unwrap_or(pointer_x);
+                                drag.last_x.set(Some(pointer_x));
+                                pointer_x - last
+                            };
+                            if dx == 0.0 {
+                                None
+                            } else {
+                                let (next, shown) = apply_scrub(
+                                    drag.raw.get(),
+                                    scrub_delta(
+                                        dx,
+                                        step,
+                                        scrub_speed,
+                                        scrub_multiplier(mods.shift, mods.control || mods.platform),
+                                    ),
+                                    min,
+                                    max,
+                                    allow_decimal,
+                                );
+                                drag.raw.set(next);
+                                Some(shown)
+                            }
+                        };
+                        if number_scrub::warp_ready() {
+                            cx.foreground_executor()
+                                .spawn(async { number_scrub::flush_warp() })
+                                .detach();
+                        }
+                        let Some(next) = next else {
+                            return;
+                        };
+                        cb(next, window, cx);
+                    },
+                );
         }
 
         if interactive && let Some(on_click) = self.on_click {
@@ -3429,6 +3498,30 @@ mod tests {
         assert_eq!(cb.label.as_deref(), Some("Enabled"));
         assert!(cb.disabled);
         assert!(cb.driven);
+    }
+
+    #[test]
+    fn scrub_snaps_the_accumulator_at_the_ends_and_keeps_integer_fractions() {
+        let (raw, shown) = apply_scrub(10.0, 0.4, 0.0, 100.0, false);
+        assert!((raw - 10.4).abs() < 1e-4);
+        assert_eq!(shown, 10.0);
+
+        let (raw, shown) = apply_scrub(raw, 0.2, 0.0, 100.0, false);
+        assert!((raw - 10.6).abs() < 1e-4);
+        assert_eq!(shown, 11.0);
+
+        let (raw, shown) = apply_scrub(99.0, 5.0, 0.0, 100.0, true);
+        assert_eq!(shown, 100.0);
+        assert_eq!(raw, 100.0);
+        let (raw, shown) = apply_scrub(raw, -1.0, 0.0, 100.0, true);
+        assert_eq!(shown, 99.0);
+        assert_eq!(raw, 99.0);
+
+        let (raw, shown) = apply_scrub(0.0, 0.4, 0.0, 100.0, false);
+        assert!((raw - 0.4).abs() < 1e-4);
+        assert_eq!(shown, 0.0);
+        let (_, shown) = apply_scrub(raw, 0.2, 0.0, 100.0, false);
+        assert_eq!(shown, 1.0);
     }
 
     #[test]

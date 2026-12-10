@@ -1,14 +1,37 @@
+use super::super::centered_placement_bounds;
+use super::super::nodes::PinDrag;
+use super::pin::{NodeCardSurface, pin_chrome_insets, pin_stage_rect, prune_pins};
 use super::*;
 
 impl Editor {
     /// Stage-local layer rendering wires, non-node object socket rails/chips,
     /// `NodeCard` widgets, active connection wires, `SocketPicker`, cut slash, and Output popovers.
     pub(crate) fn node_graph_stage_layer(
-        &self,
+        &mut self,
         theme: &Theme,
         density: Density,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        {
+            let live = {
+                let doc = self.session.document();
+                self.nodes
+                    .pins
+                    .iter()
+                    .filter(|pin| matches!(doc.object_payload(pin.id), Some(Payload::Node(_))))
+                    .map(|pin| pin.id)
+                    .collect::<Vec<_>>()
+            };
+            prune_pins(&mut self.nodes.pins, |id| live.contains(&id));
+            if self
+                .nodes
+                .pin_drag
+                .is_some_and(|drag| !self.nodes.pins.iter().any(|pin| pin.id == drag.id))
+            {
+                self.nodes.pin_drag = None;
+            }
+        }
+
         let doc = self.session.document();
         let viewport = self.session.context().viewport();
         let zoom = viewport.zoom();
@@ -29,6 +52,7 @@ impl Editor {
 
         if !has_connections
             && !has_nodes
+            && self.nodes.pins.is_empty()
             && self.nodes.flow.is_idle()
             && self.nodes.wire_cut.is_none()
             && self.nodes.output_popover.is_none()
@@ -41,19 +65,25 @@ impl Editor {
         let is_cutting = self.nodes.wire_cut.is_some();
         let is_hover_wire =
             self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire.is_some();
-        let is_placing = self.nodes.output_place.is_some();
+        let is_placing = self.nodes.output_place.is_some() || self.nodes.wire_duplicate.is_some();
         let place_open = self.nodes.place_picker.is_some();
         let hover_armed = self.socket_hover_armed();
 
         let stage_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
         let tracker_bounds_cell = stage_bounds_cell.clone();
         let tracker_entity = view.clone();
+        let pin_theme = theme.clone();
+        let pin_density = density;
+        let pin_drag_live = self.nodes.pin_drag.is_some();
         let stage_tracker = canvas(
             |bounds, _, _| bounds,
             move |bounds, _, window, _| {
                 tracker_bounds_cell.set(Some(bounds));
                 if !place_open && (is_carrying || is_cutting || is_hover_wire || is_placing) {
                     window.set_window_cursor_style(CursorStyle::Crosshair);
+                }
+                if pin_drag_live {
+                    window.set_window_cursor_style(CursorStyle::ClosedHand);
                 }
                 if is_placing {
                     let move_active = Rc::new(Cell::new(true));
@@ -71,11 +101,17 @@ impl Editor {
                         }
                         let local = Vec2::new(x, y);
                         move_entity.update(cx, |this, cx| {
-                            let Some(place) = &this.nodes.output_place else {
+                            let placing = this.nodes.output_place.is_some()
+                                || this.nodes.wire_duplicate.is_some();
+                            if !placing {
                                 move_active.set(false);
                                 return;
-                            };
-                            if place.pending_screen.is_some()
+                            }
+                            if this
+                                .nodes
+                                .output_place
+                                .as_ref()
+                                .is_some_and(|place| place.pending_screen.is_some())
                                 || this.placement_cursor == Some(local)
                             {
                                 return;
@@ -134,6 +170,53 @@ impl Editor {
                         });
                     });
                 }
+                let pin_move_entity = tracker_entity.clone();
+                let pin_move_bounds = tracker_bounds_cell.clone();
+                let pin_move_theme = pin_theme.clone();
+                window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let dragging = pin_move_entity.update(cx, |this, cx| {
+                        let Some(drag) = this.nodes.pin_drag else {
+                            return false;
+                        };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.nodes.pin_drag = None;
+                            cx.notify();
+                            return true;
+                        }
+                        this.move_pinned_node(
+                            drag,
+                            ev.position,
+                            &pin_move_bounds,
+                            &pin_move_theme,
+                            pin_density,
+                        );
+                        cx.notify();
+                        true
+                    });
+                    if dragging {
+                        cx.stop_propagation();
+                    }
+                });
+                let pin_up_entity = tracker_entity.clone();
+                window.on_mouse_event::<MouseUpEvent>(move |ev, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    let ended = pin_up_entity.update(cx, |this, cx| {
+                        if this.nodes.pin_drag.is_none() {
+                            return false;
+                        }
+                        this.nodes.pin_drag = None;
+                        cx.notify();
+                        true
+                    });
+                    if ended {
+                        cx.stop_propagation();
+                    }
+                });
             },
         )
         .absolute()
@@ -274,6 +357,59 @@ impl Editor {
             NodeConnectFlow::Idle | NodeConnectFlow::PickingOutput { .. } => {}
         }
 
+        // Pending Duplicate-with-Wire: one dashed curve per incoming wire, from the
+        // live source socket to that input on the placement ghost. Paint only.
+        if let Some(source) = self.nodes.wire_duplicate
+            && in_isolation_scope(source)
+            && let Some(cursor) = self.placement_cursor
+            && let Some(payload) = doc.object_payload(source)
+            && matches!(payload, Payload::Node(_))
+        {
+            let ghost = centered_placement_bounds(cursor, payload.size(), zoom);
+            let ghost_sockets = object_sockets_ui(doc, source);
+            for (_, conn) in doc.connections_to(source) {
+                if !in_isolation_scope(conn.from_object) {
+                    continue;
+                }
+                let Some(from_bounds) = object_screen_bounds(doc, viewport, conn.from_object)
+                else {
+                    continue;
+                };
+                let from_sockets = object_sockets_ui(doc, conn.from_object);
+                let Some(from_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                    from_bounds,
+                    SocketDirectionUi::Output,
+                    &from_sockets,
+                    conn.from_socket.as_str(),
+                    stack_width,
+                ) else {
+                    continue;
+                };
+                let Some(to_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                    ghost,
+                    SocketDirectionUi::Input,
+                    &ghost_sockets,
+                    conn.to_socket.as_str(),
+                    stack_width,
+                ) else {
+                    continue;
+                };
+                let sock_color = doc
+                    .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                    .map(|def| socket_type_to_ui(def.ty).color(theme))
+                    .unwrap_or_else(|| theme.wire());
+                layer = layer.child(
+                    WirePreview::new(from_pt, to_pt)
+                        .dashed(true)
+                        .color(sock_color)
+                        .zoom(zoom)
+                        .show_endpoints(false)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+        }
+
         // 3. Connected socket chips on non-node canvas objects (e.g. source-only Image objects).
         for (obj_id, _) in doc.iter_objects() {
             if !in_isolation_scope(obj_id) {
@@ -355,7 +491,7 @@ impl Editor {
                 let view = view.clone();
                 move |dir, key, _, cx| {
                     view.update(cx, |this, cx| {
-                        if this.cancel_output_image_place() {
+                        if this.cancel_output_image_place() || this.cancel_wire_duplicate() {
                             cx.notify();
                             return;
                         }
@@ -393,6 +529,7 @@ impl Editor {
             let Some(card) = self.build_node_card(
                 obj_id,
                 &node,
+                NodeCardSurface::Canvas,
                 &stage_bounds_cell,
                 selection.contains(obj_id),
                 zoom,
@@ -407,6 +544,37 @@ impl Editor {
                     .absolute()
                     .left(bounds.origin.x)
                     .top(bounds.origin.y)
+                    .child(card),
+            );
+        }
+
+        // Pins stay in stage space, including nodes outside the isolation group.
+        let pinned_nodes = self.nodes.pins.clone();
+        for pin in pinned_nodes {
+            let Some(Payload::Node(node)) = doc.object_payload(pin.id) else {
+                continue;
+            };
+            let Some(card) = self.build_node_card(
+                pin.id,
+                &node,
+                NodeCardSurface::Pinned,
+                &stage_bounds_cell,
+                selection.contains(pin.id),
+                zoom,
+                theme,
+                density,
+                cx,
+            ) else {
+                continue;
+            };
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(pin.origin.x)
+                    .top(pin.origin.y)
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(card),
             );
         }
@@ -926,5 +1094,31 @@ impl Editor {
         }
 
         children
+    }
+
+    fn move_pinned_node(
+        &mut self,
+        drag: PinDrag,
+        cursor: Point<Pixels>,
+        stage_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
+        theme: &Theme,
+        density: Density,
+    ) {
+        let local = to_stage_point(cursor, stage_bounds);
+        let raw = point(local.x - drag.grab.x, local.y - drag.grab.y);
+        let screen = self.session.context().viewport().screen_size();
+        let stage = pin_stage_rect(stage_bounds.get(), screen);
+        let insets = pin_chrome_insets(
+            theme,
+            density,
+            self.has_docked_object_bar(),
+            self.chrome.assets_open,
+        );
+        let origin = self.clamp_pinned_origin(drag.id, raw, stage, insets, theme, density);
+        if let Some(pin) = self.nodes.pins.iter_mut().find(|pin| pin.id == drag.id) {
+            pin.origin = origin;
+        } else {
+            self.nodes.pin_drag = None;
+        }
     }
 }

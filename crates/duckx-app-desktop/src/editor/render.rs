@@ -111,27 +111,26 @@ impl Render for Editor {
             &visible_assets,
         );
         self.sync_pip_window_textures(window, cx);
-        let skip_comic_rebuild =
-            matches!(self.drag, Some(Drag::ComicSeam(_) | Drag::ComicKnife(_)));
-        let preview_leaf = match &self.drag {
-            Some(Drag::ComicContent(drag)) => Some((drag.id, drag.leaf_id)),
-            _ => None,
-        };
+        let viewport = self.session.context().viewport();
+        let viewport_bounds = viewport.world_bounds();
+        let viewport_zoom = viewport.zoom();
+        let display_scale = window.scale_factor().clamp(1.0, 3.0);
+        let comic_interactive = modal_geometry_dirty || self.is_comic_settling();
         let baking_panels = self.images.sync_comic_panels(
             window,
             self.session.document(),
             doc_epoch,
+            viewport_bounds,
+            viewport_zoom,
+            display_scale,
+            zoom_settling,
             modal_geometry_dirty,
-            skip_comic_rebuild,
-            preview_leaf,
+            comic_interactive,
         );
         let clip_mask_preview_path = match &self.drag {
             Some(Drag::Point(drag)) => Some((drag.id, drag.path.clone())),
             _ => None,
         };
-        let viewport = self.session.context().viewport();
-        let viewport_bounds = viewport.world_bounds();
-        let viewport_zoom = viewport.zoom();
         let fallback_fill = self.fallback_path_fill();
         let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
         if self.text_bar.popover_open {
@@ -271,13 +270,10 @@ impl Render for Editor {
         let backdrop_split = crate::project::backdrop_split_index(&self.session, &shapes);
         self.push_previews(&mut shapes, theme.accent);
         self.push_rect_from_bounds_preview(&mut shapes, theme.accent);
-        if decoding
-            || baking_panels
-            || baking_clips
-            || has_deferred_svg
-            || self.tasks.has_running()
-            || self.tasks.has_expiring()
-        {
+        if baking_panels || baking_clips {
+            self.request_bake_pump(cx);
+        }
+        if decoding || has_deferred_svg || self.tasks.has_running() || self.tasks.has_expiring() {
             self.request_task_pump(cx);
         }
         let screen = self.session.context().viewport().screen_size();
@@ -426,6 +422,14 @@ impl Render for Editor {
                     });
                 }
             })
+            .on_duplicate_with_wires({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.duplicate_selection_with_wires(window, cx);
+                    });
+                }
+            })
             .on_files_dropped({
                 let view = cx.entity();
                 move |at, paths, window, cx| {
@@ -464,9 +468,12 @@ impl Render for Editor {
                             Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
                         this.last_cursor_screen = Some(screen);
                         this.disarm_continuous_place_if_needed(window.modifiers().control, cx);
-                        let placing = this.nodes.output_place.is_some() || this.is_placing_asset();
+                        let placing = this.nodes.output_place.is_some()
+                            || this.nodes.wire_duplicate.is_some()
+                            || this.is_placing_asset();
                         if placing
                             && (this.is_placing_asset()
+                                || this.nodes.wire_duplicate.is_some()
                                 || this
                                     .nodes
                                     .output_place
@@ -841,6 +848,8 @@ impl Render for Editor {
             extra_stage_overlay = Some(popup.into_any_element());
         } else if let Some(overlay) = self.draft_controls(&theme, density, cx) {
             extra_stage_overlay = Some(overlay.into_any_element());
+        } else if let Some(ghost) = self.wire_duplicate_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
         } else if let Some(ghost) = self.placement_preview_overlay(&theme) {
             extra_stage_overlay = Some(ghost);
         }

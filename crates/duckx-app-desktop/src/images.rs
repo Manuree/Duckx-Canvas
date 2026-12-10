@@ -14,8 +14,8 @@ use duckx_core::{
     Vec2, VectorPath, inset_poly,
 };
 use duckx_render::{
-    BakedMaskedImage, ComicRasterSource, DecodeCache, DecodeState, DecodedImage, PathGeometryCache,
-    RasterItem, RasterItemKind, RasterTextFont, rasterize_comic_panel_image,
+    ComicRasterSource, DecodeCache, DecodeState, DecodedImage, PathGeometryCache, RasterItem,
+    RasterItemKind, RasterTextFont,
 };
 use gpui::{RenderImage, Window};
 use gpui_duckx::CanvasHitMask;
@@ -26,21 +26,44 @@ use crate::clip_mask::{
     ClipBakeOutput, ClipBakePool, ClipBakeRequest, ancestor_clip_masks_world_cached,
     clip_zoom_bucket, effective_clip_scale, has_ancestor_clip_group, is_clip_mask_object,
 };
-use crate::masked_image_cache::MaskedImageCache;
+use crate::comic_bake::{
+    COMIC_PREVIEW_MAX_DIM, ComicBakePool, ComicBakeRequest, ComicPanelKey,
+    comic_panel_can_use_direct_gpu, comic_panel_rotated_aabb, comic_target_max_dim,
+};
 
 const SPIN_LIMIT: usize = 16;
 /// Longest edge of a rotated upload. The unrotated frame keeps the decoded size.
 const SPIN_EDGE: u32 = 1024;
 /// Maximum newly-decoded textures uploaded to GPUI per render frame.
 const MAX_UPLOADS_PER_FRAME: usize = 3;
-/// Maximum comic panel rasterizations baked per render frame.
-const MAX_COMIC_PANELS_PER_FRAME: usize = 2;
+/// Maximum async Comic panel textures uploaded to GPUI per render frame.
+const MAX_COMIC_UPLOADS_PER_FRAME: usize = 6;
+/// Soft LRU cap on cached Comic panel textures kept in GPU memory.
+const MAX_CACHED_COMIC_BAKES: usize = 128;
 /// Maximum async Clip Group textures uploaded to GPUI per render frame.
 const MAX_CLIP_UPLOADS_PER_FRAME: usize = 2;
 /// Soft LRU cap on cached Clip Group textures kept in GPU memory.
 const MAX_CACHED_CLIP_BAKES: usize = 64;
 
-pub type BakedPanelImage = (Arc<RenderImage>, (f32, f32, f32, f32));
+#[derive(Clone, Debug)]
+pub struct BakedPanelImage {
+    pub texture: Arc<RenderImage>,
+    pub aabb: (f32, f32, f32, f32),
+    /// True while a newer bake for changed panel geometry (resize/seam/rotate) is in flight.
+    pub geometry_stale: bool,
+}
+
+struct ComicPanelBakeEntry {
+    content_fingerprint: u64,
+    geometry_fingerprint: u64,
+    baked_max_dim: f32,
+    is_preview: bool,
+    geometry_stale: bool,
+    last_seq: u64,
+    last_used_tick: u64,
+    texture: Arc<RenderImage>,
+    aabb: (f32, f32, f32, f32),
+}
 
 /// Clip Group bake: texture with world-relative AABB and alpha hit mask, or empty.
 #[derive(Clone, Debug)]
@@ -57,6 +80,7 @@ struct ClipBakeEntry {
     content_fingerprint: u64,
     baked_scale: f32,
     is_preview: bool,
+    last_seq: u64,
     last_used_tick: u64,
     content: BakedClipContent,
 }
@@ -66,9 +90,15 @@ pub struct ImageGallery {
     gpu: HashMap<AssetId, Arc<RenderImage>>,
     spun: HashMap<(AssetId, i32), Arc<RenderImage>>,
     spin_order: Vec<(AssetId, i32)>,
-    comic_panels: MaskedImageCache<(ObjectId, u32)>,
-    comic_panel_snapshot: Arc<HashMap<(ObjectId, u32), BakedPanelImage>>,
+    comic_panels: HashMap<ComicPanelKey, ComicPanelBakeEntry>,
+    comic_panel_snapshot: Arc<HashMap<ComicPanelKey, BakedPanelImage>>,
     comic_snapshot_dirty: bool,
+    comic_bakes: ComicBakePool,
+    live_comic_grids: HashSet<ObjectId>,
+    live_comic_panels: HashSet<ComicPanelKey>,
+    has_any_comic_grid: bool,
+    comic_topology_epoch: Option<u64>,
+    comic_frame_tick: u64,
     clipped_objects: HashMap<ObjectId, ClipBakeEntry>,
     clipped_object_snapshot: Arc<HashMap<ObjectId, BakedClipContent>>,
     clip_snapshot_dirty: bool,
@@ -77,8 +107,6 @@ pub struct ImageGallery {
     clip_frame_tick: u64,
     live_assets: HashSet<AssetId>,
     live_assets_epoch: Option<u64>,
-    comic_sync_key: Option<(u64, u64)>,
-    comic_has_remaining: bool,
     has_any_clip_group: bool,
     clip_topology_epoch: Option<u64>,
 }
@@ -90,9 +118,15 @@ impl ImageGallery {
             gpu: HashMap::new(),
             spun: HashMap::new(),
             spin_order: Vec::new(),
-            comic_panels: MaskedImageCache::new(),
+            comic_panels: HashMap::new(),
             comic_panel_snapshot: Arc::new(HashMap::new()),
             comic_snapshot_dirty: false,
+            comic_bakes: ComicBakePool::new(),
+            live_comic_grids: HashSet::new(),
+            live_comic_panels: HashSet::new(),
+            has_any_comic_grid: false,
+            comic_topology_epoch: None,
+            comic_frame_tick: 0,
             clipped_objects: HashMap::new(),
             clipped_object_snapshot: Arc::new(HashMap::new()),
             clip_snapshot_dirty: false,
@@ -101,8 +135,6 @@ impl ImageGallery {
             clip_frame_tick: 0,
             live_assets: HashSet::new(),
             live_assets_epoch: None,
-            comic_sync_key: None,
-            comic_has_remaining: false,
             has_any_clip_group: false,
             clip_topology_epoch: None,
         }
@@ -111,8 +143,11 @@ impl ImageGallery {
     /// Invalidates cached per-epoch scans (for example when replacing the open document).
     pub fn invalidate_sync_cache(&mut self) {
         self.live_assets_epoch = None;
-        self.comic_sync_key = None;
-        self.comic_has_remaining = false;
+        self.live_comic_grids.clear();
+        self.live_comic_panels.clear();
+        self.has_any_comic_grid = false;
+        self.comic_topology_epoch = None;
+        self.comic_bakes.clear_pending();
         self.live_clip_objects.clear();
         self.has_any_clip_group = false;
         self.clip_topology_epoch = None;
@@ -253,38 +288,142 @@ impl ImageGallery {
         self.decode.pending() || pending_upload
     }
 
-    /// Rebuilds baked cover-fitted polygon-masked textures for Comic Grid panels whose
-    /// geometry, rotation, image, or crop changed (capped per frame to avoid UI hitches).
+    /// Schedules background CPU bakes for visible Comic Grid panels whose geometry, rotation,
+    /// image, crop, or target screen resolution changed, and uploads completed textures within a
+    /// strict per-frame upload budget.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_comic_panels(
         &mut self,
         window: &mut Window,
         document: &Document,
         doc_epoch: u64,
+        viewport_bounds: Aabb,
+        viewport_zoom: f32,
+        display_scale: f32,
+        zoom_settling: bool,
         modal_active: bool,
-        skip_rebuild: bool,
-        preview_leaf: Option<(ObjectId, u32)>,
+        interactive_preview: bool,
     ) -> bool {
-        if skip_rebuild {
+        // Phase A: refresh comic grid / panel topology when doc_epoch changes or a modal mutates it.
+        if modal_active || self.comic_topology_epoch != Some(doc_epoch) {
+            self.live_comic_grids.clear();
+            self.live_comic_panels.clear();
+            for (id, object) in document.iter_objects() {
+                let Some(Payload::ComicGrid(grid)) = document.payload_ref(object.payload()) else {
+                    continue;
+                };
+                self.live_comic_grids.insert(id);
+                let half_stroke = (grid.border_width * 0.5).max(0.0);
+                let eval = grid.evaluate();
+                for leaf in eval.leaves {
+                    if leaf.image_asset.is_none() {
+                        continue;
+                    }
+                    let poly = inset_poly(&leaf.polygon, half_stroke);
+                    if poly.len() < 3 {
+                        continue;
+                    }
+                    self.live_comic_panels.insert((id, leaf.node_id));
+                }
+            }
+            self.has_any_comic_grid = !self.live_comic_grids.is_empty();
+            self.comic_topology_epoch = (!modal_active).then_some(doc_epoch);
+
+            let stale: Vec<ComicPanelKey> = self
+                .comic_panels
+                .keys()
+                .copied()
+                .filter(|key| !self.live_comic_panels.contains(key))
+                .collect();
+            for key in stale {
+                self.comic_snapshot_dirty = true;
+                if let Some(old) = self.comic_panels.remove(&key) {
+                    let _ = window.drop_image(old.texture);
+                }
+            }
+            self.comic_bakes.retain_live(&self.live_comic_panels);
+        }
+
+        // Phase B: upload ready bakes from background worker pool (bounded per frame).
+        for done in self.comic_bakes.take_ready(MAX_COMIC_UPLOADS_PER_FRAME) {
+            if !self.live_comic_panels.contains(&done.key) {
+                continue;
+            }
+            if let Some(existing) = self.comic_panels.get(&done.key) {
+                if existing.last_seq > done.seq {
+                    continue;
+                }
+                if existing.content_fingerprint == done.content_fingerprint
+                    && !existing.is_preview
+                    && (done.is_preview || existing.baked_max_dim >= done.baked_max_dim)
+                {
+                    continue;
+                }
+            }
+            let Some(texture) =
+                upload_bgra_raw(done.padded_width, done.padded_height, done.padded_bgra)
+            else {
+                continue;
+            };
+            self.comic_snapshot_dirty = true;
+            if let Some(old) = self.comic_panels.insert(
+                done.key,
+                ComicPanelBakeEntry {
+                    content_fingerprint: done.content_fingerprint,
+                    geometry_fingerprint: done.geometry_fingerprint,
+                    baked_max_dim: done.baked_max_dim,
+                    is_preview: done.is_preview,
+                    geometry_stale: false,
+                    last_seq: done.seq,
+                    last_used_tick: self.comic_frame_tick,
+                    texture,
+                    aabb: done.aabb,
+                },
+            ) {
+                let _ = window.drop_image(old.texture);
+            }
+        }
+
+        // Phase C: fast exit if no Comic Grids exist in the document.
+        if !self.has_any_comic_grid {
             return false;
         }
-        let ready_rev = self.decode.ready_revision();
-        if !modal_active
-            && preview_leaf.is_none()
-            && !self.comic_has_remaining
-            && self.comic_sync_key == Some((doc_epoch, ready_rev))
-        {
-            return false;
-        }
-        let mut live_keys = HashSet::new();
-        let mut jobs = Vec::new();
-        for (id, object) in document.iter_objects() {
+
+        // Phase D: inspect only Comic Grids near/within the current viewport.
+        self.comic_frame_tick = self.comic_frame_tick.wrapping_add(1);
+        let vw = (viewport_bounds.max.x - viewport_bounds.min.x).max(0.0);
+        let vh = (viewport_bounds.max.y - viewport_bounds.min.y).max(0.0);
+        let pad_x = (vw * 0.25).max(64.0);
+        let pad_y = (vh * 0.25).max(64.0);
+        let expanded_bounds = Aabb {
+            min: Vec2::new(viewport_bounds.min.x - pad_x, viewport_bounds.min.y - pad_y),
+            max: Vec2::new(viewport_bounds.max.x + pad_x, viewport_bounds.max.y + pad_y),
+        };
+        let visible_grids: Vec<ObjectId> = document
+            .query_viewport(expanded_bounds)
+            .into_iter()
+            .filter(|id| self.live_comic_grids.contains(id))
+            .collect();
+
+        let zoom = viewport_zoom.max(0.05);
+        let scale_factor = display_scale.clamp(1.0, 3.0);
+
+        for id in visible_grids {
+            let Some(object) = document.object(id) else {
+                continue;
+            };
             let Some(Payload::ComicGrid(grid)) = document.payload_ref(object.payload()) else {
                 continue;
             };
             let half_stroke = (grid.border_width * 0.5).max(0.0);
-            let rotation = object.transform().rotation;
+            let obj_transform = object.transform();
+            let rotation = obj_transform.rotation;
+            let obj_sx = obj_transform.scale.x.abs().max(1e-3);
+            let obj_sy = obj_transform.scale.y.abs().max(1e-3);
             let grid_center = (grid.width * 0.5, grid.height * 0.5);
+            let radius = grid.corner_radius.max(0.0);
             let eval = grid.evaluate();
+
             for leaf in eval.leaves {
                 let Some(asset) = leaf.image_asset else {
                     continue;
@@ -294,11 +433,26 @@ impl ImageGallery {
                     continue;
                 }
                 let key = (id, leaf.node_id);
-                live_keys.insert(key);
-                let preview = preview_leaf == Some(key);
-                let radius = grid.corner_radius.max(0.0);
-                // Quantisation is part of the cache-hit contract; changing it rebakes every panel.
-                let fp = comic_panel_fingerprint(
+                // Axis-aligned rectangular panels are rendered directly on the GPU using the
+                // already-uploaded source texture, so skip CPU baking whenever `self.gpu` is ready.
+                if comic_panel_can_use_direct_gpu(&poly, obj_transform)
+                    && self.gpu.contains_key(&asset)
+                {
+                    if let Some(old) = self.comic_panels.remove(&key) {
+                        let _ = window.drop_image(old.texture);
+                        self.comic_snapshot_dirty = true;
+                    }
+                    continue;
+                }
+                let geo_fp = comic_panel_geometry_fingerprint(
+                    &poly,
+                    grid.gap,
+                    grid.border_width,
+                    grid.width,
+                    grid.height,
+                    rotation,
+                );
+                let content_fp = comic_panel_fingerprint(
                     asset,
                     &poly,
                     grid.gap,
@@ -309,87 +463,111 @@ impl ImageGallery {
                     rotation,
                     leaf.content_offset,
                     leaf.content_scale,
-                    preview,
                 );
-                if self.comic_panels.get_fresh(&key, fp).is_some() {
-                    continue;
+
+                let (rxmin, rymin, rxmax, rymax) =
+                    comic_panel_rotated_aabb(&poly, grid_center, rotation);
+                let raw_w = (rxmax - rxmin).max(1.0);
+                let raw_h = (rymax - rymin).max(1.0);
+                let physical_edge = (raw_w * obj_sx).max(raw_h * obj_sy) * zoom * scale_factor;
+                let full_max_dim = comic_target_max_dim(physical_edge);
+                let preview = interactive_preview && full_max_dim > COMIC_PREVIEW_MAX_DIM;
+                let target_max_dim = if preview {
+                    COMIC_PREVIEW_MAX_DIM
+                } else {
+                    full_max_dim
+                };
+
+                if let Some(entry) = self.comic_panels.get_mut(&key) {
+                    entry.last_used_tick = self.comic_frame_tick;
+                    let next_stale = entry.geometry_fingerprint != geo_fp;
+                    if entry.geometry_stale != next_stale {
+                        entry.geometry_stale = next_stale;
+                        self.comic_snapshot_dirty = true;
+                    }
                 }
-                jobs.push((
+
+                if let Some(entry) = self.comic_panels.get(&key)
+                    && entry.content_fingerprint == content_fp
+                {
+                    if !preview && !entry.is_preview && entry.baked_max_dim >= target_max_dim - 1e-3
+                    {
+                        continue;
+                    }
+                    if preview && entry.baked_max_dim >= target_max_dim - 1e-3 {
+                        continue;
+                    }
+                    if zoom_settling && !preview {
+                        continue;
+                    }
+                }
+
+                let Some(decoded) = self.decode.get(asset) else {
+                    continue;
+                };
+                let job_key = comic_job_key(content_fp, target_max_dim, preview);
+                let priority = preview || !self.comic_panels.contains_key(&key);
+                self.comic_bakes.submit(ComicBakeRequest {
                     key,
-                    fp,
-                    preview,
-                    asset,
+                    job_key,
+                    seq: 0,
+                    content_fingerprint: content_fp,
+                    geometry_fingerprint: geo_fp,
+                    baked_max_dim: target_max_dim,
+                    is_preview: preview,
+                    priority,
+                    source_rgba: Arc::clone(&decoded.rgba),
+                    src_w: decoded.width,
+                    src_h: decoded.height,
                     poly,
                     grid_center,
-                    rotation,
-                    leaf.content_offset,
-                    leaf.content_scale,
+                    rotation_radians: rotation,
+                    content_offset: leaf.content_offset,
+                    content_scale: leaf.content_scale,
+                    max_dim: target_max_dim,
                     radius,
-                ));
+                });
             }
         }
 
-        // Budget stays inline with this walker.
-        let mut built = 0usize;
-        let mut has_remaining = false;
-        for (key, fp, preview, asset, poly, grid_center, rotation, offset, scale, radius) in jobs {
-            let Some(decoded) = self.decode.get(asset) else {
-                continue;
-            };
-            if !preview && built >= MAX_COMIC_PANELS_PER_FRAME {
-                has_remaining = true;
-                continue;
-            }
-            let max_dim = if preview { 768.0 } else { 4096.0 };
-            let Some(baked) = rasterize_comic_panel_image(
-                &decoded.rgba,
-                decoded.width,
-                decoded.height,
-                &poly,
-                grid_center,
-                rotation,
-                offset,
-                scale,
-                max_dim,
-                radius,
-            ) else {
-                continue;
-            };
-            if self
-                .comic_panels
-                .insert(
-                    window,
-                    key,
-                    fp,
-                    &BakedMaskedImage {
-                        width: baked.width,
-                        height: baked.height,
-                        rgba: baked.rgba,
-                        aabb: baked.aabb,
-                    },
-                )
-                .is_some()
-            {
-                built += 1;
-            }
-        }
-
-        let removed = self.comic_panels.retain_live(window, &live_keys);
-        if built > 0 || removed {
-            self.comic_snapshot_dirty = true;
-        }
-        self.comic_has_remaining = has_remaining;
-        self.comic_sync_key = (!modal_active && preview_leaf.is_none() && !has_remaining)
-            .then_some((doc_epoch, ready_rev));
-        has_remaining
-    }
-
-    pub fn comic_panel_map(&mut self) -> Arc<HashMap<(ObjectId, u32), BakedPanelImage>> {
-        if self.comic_snapshot_dirty {
-            let map: HashMap<(ObjectId, u32), BakedPanelImage> = self
+        // Phase E: soft LRU eviction for off-screen cached textures when over budget.
+        if self.comic_panels.len() > MAX_CACHED_COMIC_BAKES {
+            let mut evictable: Vec<(ComicPanelKey, u64)> = self
                 .comic_panels
                 .iter()
-                .map(|(&key, entry)| (key, (Arc::clone(&entry.texture), entry.aabb)))
+                .filter(|(_, entry)| entry.last_used_tick != self.comic_frame_tick)
+                .map(|(&key, entry)| (key, entry.last_used_tick))
+                .collect();
+            evictable.sort_by_key(|(_, tick)| *tick);
+            for (key, _) in evictable {
+                if self.comic_panels.len() <= MAX_CACHED_COMIC_BAKES {
+                    break;
+                }
+                self.comic_snapshot_dirty = true;
+                if let Some(old) = self.comic_panels.remove(&key) {
+                    let _ = window.drop_image(old.texture);
+                }
+            }
+        }
+
+        self.comic_bakes.has_pending()
+    }
+
+    pub fn comic_panel_map(&mut self) -> Arc<HashMap<ComicPanelKey, BakedPanelImage>> {
+        if self.comic_snapshot_dirty {
+            let map: HashMap<ComicPanelKey, BakedPanelImage> = self
+                .comic_panels
+                .iter()
+                .map(|(&key, entry)| {
+                    (
+                        key,
+                        BakedPanelImage {
+                            texture: Arc::clone(&entry.texture),
+                            aabb: entry.aabb,
+                            geometry_stale: entry.geometry_stale,
+                        },
+                    )
+                })
                 .collect();
             self.comic_panel_snapshot = Arc::new(map);
             self.comic_snapshot_dirty = false;
@@ -455,12 +633,16 @@ impl ImageGallery {
             if !self.live_clip_objects.contains(&done.id) {
                 continue;
             }
-            if let Some(existing) = self.clipped_objects.get(&done.id)
-                && existing.content_fingerprint == done.content_fingerprint
-                && !existing.is_preview
-                && (done.is_preview || existing.baked_scale >= done.baked_scale)
-            {
-                continue;
+            if let Some(existing) = self.clipped_objects.get(&done.id) {
+                if existing.last_seq > done.seq {
+                    continue;
+                }
+                if existing.content_fingerprint == done.content_fingerprint
+                    && !existing.is_preview
+                    && (done.is_preview || existing.baked_scale >= done.baked_scale)
+                {
+                    continue;
+                }
             }
             let content = match done.output {
                 ClipBakeOutput::Image {
@@ -489,6 +671,7 @@ impl ImageGallery {
                     content_fingerprint: done.content_fingerprint,
                     baked_scale: done.baked_scale,
                     is_preview: done.is_preview,
+                    last_seq: done.seq,
                     last_used_tick: self.clip_frame_tick,
                     content,
                 },
@@ -605,6 +788,7 @@ impl ImageGallery {
             self.clip_bakes.submit(ClipBakeRequest {
                 id,
                 job_key,
+                seq: 0,
                 content_fingerprint: content_fp,
                 baked_scale: target_scale,
                 is_preview: preview,
@@ -1024,13 +1208,11 @@ fn comic_panel_fingerprint(
     rotation_rad: f32,
     content_offset: (f32, f32),
     content_scale: f32,
-    preview: bool,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    // Salt `2`: Coverage::AntiAliased Comic bake (was `1` for Binary).
-    2_u64.hash(&mut hasher);
+    // Salt `3`: viewport-aware async Coverage::AntiAliased Comic bake.
+    3_u64.hash(&mut hasher);
     asset.as_bytes().hash(&mut hasher);
-    preview.hash(&mut hasher);
     ((gap * 10.0).round() as i32).hash(&mut hasher);
     ((border * 10.0).round() as i32).hash(&mut hasher);
     ((radius * 10.0).round() as i32).hash(&mut hasher);
@@ -1044,6 +1226,36 @@ fn comic_panel_fingerprint(
         ((x * 10.0).round() as i32).hash(&mut hasher);
         ((y * 10.0).round() as i32).hash(&mut hasher);
     }
+    hasher.finish()
+}
+
+fn comic_panel_geometry_fingerprint(
+    poly: &[(f32, f32)],
+    gap: f32,
+    border: f32,
+    grid_w: f32,
+    grid_h: f32,
+    rotation_rad: f32,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    1_u64.hash(&mut hasher);
+    ((gap * 10.0).round() as i32).hash(&mut hasher);
+    ((border * 10.0).round() as i32).hash(&mut hasher);
+    ((grid_w * 10.0).round() as i32).hash(&mut hasher);
+    ((grid_h * 10.0).round() as i32).hash(&mut hasher);
+    ((rotation_rad.to_degrees().rem_euclid(360.0) * 2.0).round() as i32).hash(&mut hasher);
+    for &(x, y) in poly {
+        ((x * 10.0).round() as i32).hash(&mut hasher);
+        ((y * 10.0).round() as i32).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn comic_job_key(content_fp: u64, target_max_dim: f32, preview: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content_fp.hash(&mut hasher);
+    (target_max_dim.round() as u32).hash(&mut hasher);
+    preview.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1063,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn comic_panel_fingerprint_is_stable_and_changes_with_preview_and_vertices() {
+    fn comic_panel_fingerprint_is_stable_and_changes_with_job_resolution_and_vertices() {
         let asset = AssetId::from_digest([7; 32]);
         let poly = [(0.0_f32, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let a = comic_panel_fingerprint(
@@ -1077,7 +1289,6 @@ mod tests {
             0.0,
             (0.0, 0.0),
             1.0,
-            false,
         );
         let b = comic_panel_fingerprint(
             asset,
@@ -1090,10 +1301,14 @@ mod tests {
             0.0,
             (0.0, 0.0),
             1.0,
-            false,
         );
         assert_eq!(a, b);
-        let preview = comic_panel_fingerprint(
+        assert_ne!(
+            comic_job_key(a, 512.0, true),
+            comic_job_key(a, 1024.0, false)
+        );
+        let geo_a = comic_panel_geometry_fingerprint(&poly, 4.0, 2.0, 100.0, 80.0, 0.0);
+        let content_scaled = comic_panel_fingerprint(
             asset,
             &poly,
             4.0,
@@ -1102,11 +1317,11 @@ mod tests {
             100.0,
             80.0,
             0.0,
-            (0.0, 0.0),
-            1.0,
-            true,
+            (5.0, -3.0),
+            1.5,
         );
-        assert_ne!(a, preview);
+        assert_ne!(a, content_scaled);
+
         let mut moved = poly;
         moved[0].0 += 0.2;
         let shifted = comic_panel_fingerprint(
@@ -1120,9 +1335,10 @@ mod tests {
             0.0,
             (0.0, 0.0),
             1.0,
-            false,
         );
         assert_ne!(a, shifted);
+        let geo_shifted = comic_panel_geometry_fingerprint(&moved, 4.0, 2.0, 100.0, 80.0, 0.0);
+        assert_ne!(geo_a, geo_shifted);
     }
 
     #[test]

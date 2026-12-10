@@ -870,6 +870,31 @@ impl Editor {
         }
     }
 
+    pub(super) fn wire_duplicate_overlay(&self, theme: &Theme) -> Option<AnyElement> {
+        let source = self.nodes.wire_duplicate?;
+        let cursor = self.placement_cursor?;
+        let Payload::Node(node) = self.session.document().object_payload(source)? else {
+            return None;
+        };
+        let name = self
+            .session
+            .document()
+            .object(source)
+            .map(|object| object.name().trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| node.kind().default_title().to_string());
+        let zoom = self.session.context().viewport().zoom();
+        let bounds = centered_placement_bounds(cursor, Vec2::new(node.width, node.height), zoom);
+        Some(object_placement_ghost(
+            &name,
+            node.kind().icon(),
+            bounds,
+            zoom,
+            8.0,
+            theme,
+        ))
+    }
+
     pub(super) fn placement_preview_overlay(&self, theme: &Theme) -> Option<AnyElement> {
         if self.inline_edit.target.is_some()
             || self.drag.is_some()

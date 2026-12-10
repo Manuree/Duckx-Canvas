@@ -855,6 +855,7 @@ pub fn project_with_documents(
                     grid,
                     object.transform(),
                     viewport,
+                    &mut image_frame,
                     &mut comic_panel,
                 );
                 (
@@ -1657,7 +1658,8 @@ fn build_canvas_comic_grid(
     grid: &ComicGrid,
     transform: Transform2D,
     viewport: Viewport,
-    comic_panel: &mut impl FnMut(ObjectId, u32) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32))>,
+    image_frame: &mut impl FnMut(AssetId, f32) -> Option<Arc<RenderImage>>,
+    comic_panel: &mut impl FnMut(ObjectId, u32) -> Option<crate::images::BakedPanelImage>,
 ) -> CanvasComicGrid {
     let eval = grid.evaluate();
     let zoom = viewport.zoom();
@@ -1683,10 +1685,69 @@ fn build_canvas_comic_grid(
             if vertices.len() < 3 {
                 return None;
             }
-            let image =
-                comic_panel(id, leaf.node_id).map(|(texture, (rxmin, rymin, rxmax, rymax))| {
+            let direct_gpu = leaf.image_asset.and_then(|asset| {
+                if !crate::comic_bake::comic_panel_can_use_direct_gpu(poly_slice, transform) {
+                    return None;
+                }
+                let raw_texture = image_frame(asset, 0.0)?;
+                let (xmin, ymin, xmax, ymax) = crate::comic_bake::poly_slice_aabb(poly_slice);
+                let aw = (xmax - xmin).max(1.0);
+                let ah = (ymax - ymin).max(1.0);
+                let edge_pad = crate::images::gpu_image_edge_pad(&raw_texture);
+                let content_size = gpui_duckx::clamped_content_size(raw_texture.size(0), edge_pad);
+                let iw = content_size.width.0.max(1) as f32;
+                let ih = content_size.height.0.max(1) as f32;
+                let scale = leaf.content_scale.max(1.0);
+                let cover = (aw / iw).max(ah / ih) * scale;
+                let dw = iw * cover;
+                let dh = ih * cover;
+                let (ox_off, oy_off) =
+                    duckx_core::clamp_content_offset(aw, ah, iw, ih, scale, leaf.content_offset);
+                let ox = xmin + (aw - dw) * 0.5 + ox_off;
+                let oy = ymin + (ah - dh) * 0.5 + oy_off;
+
+                let clip_p0 = screen_point(viewport, transform, Vec2::new(xmin, ymin), pivot);
+                let clip_p1 = screen_point(viewport, transform, Vec2::new(xmax, ymax), pivot);
+                let clip_bounds = Bounds::new(
+                    point(clip_p0.x.min(clip_p1.x), clip_p0.y.min(clip_p1.y)),
+                    size(
+                        (clip_p1.x - clip_p0.x).abs().max(px(1.0)),
+                        (clip_p1.y - clip_p0.y).abs().max(px(1.0)),
+                    ),
+                );
+
+                let img_p0 = screen_point(viewport, transform, Vec2::new(ox, oy), pivot);
+                let img_p1 = screen_point(viewport, transform, Vec2::new(ox + dw, oy + dh), pivot);
+                let img_bounds = Bounds::new(
+                    point(img_p0.x.min(img_p1.x), img_p0.y.min(img_p1.y)),
+                    size(
+                        (img_p1.x - img_p0.x).abs().max(px(1.0)),
+                        (img_p1.y - img_p0.y).abs().max(px(1.0)),
+                    ),
+                );
+                Some(CanvasComicPanelImage {
+                    texture: raw_texture,
+                    edge_pad,
+                    bounds: img_bounds,
+                    clip_bounds: Some(clip_bounds),
+                })
+            });
+
+            let image = direct_gpu.or_else(|| {
+                comic_panel(id, leaf.node_id).map(|baked| {
                     // `rasterize_comic_panel_image` bakes clockwise `transform.rotation` around `pivot`
                     // and returns `(rxmin, rymin, rxmax, rymax)` already in rotated grid-local coords.
+                    // When geometry changed (resize/seam/rotate) and a new bake is in flight, map the
+                    // stale texture onto the current panel's rotated AABB so it stays locked to borders.
+                    let (rxmin, rymin, rxmax, rymax) = if baked.geometry_stale {
+                        crate::comic_bake::comic_panel_rotated_aabb(
+                            poly_slice,
+                            (pivot.x, pivot.y),
+                            transform.rotation,
+                        )
+                    } else {
+                        baked.aabb
+                    };
                     let map_baked = |rx: f32, ry: f32| {
                         let wx =
                             (rx - pivot.x) * transform.scale.x + pivot.x + transform.translation.x;
@@ -1700,16 +1761,18 @@ fn build_canvas_comic_grid(
                     let min_y = p0.y.min(p1.y);
                     let max_x = p0.x.max(p1.x);
                     let max_y = p0.y.max(p1.y);
-                    let edge_pad = crate::images::gpu_image_edge_pad(&texture);
+                    let edge_pad = crate::images::gpu_image_edge_pad(&baked.texture);
                     CanvasComicPanelImage {
-                        texture,
+                        texture: baked.texture,
                         edge_pad,
                         bounds: Bounds::new(
                             point(px(min_x), px(min_y)),
                             size(px((max_x - min_x).max(1.0)), px((max_y - min_y).max(1.0))),
                         ),
+                        clip_bounds: None,
                     }
-                });
+                })
+            });
             Some(CanvasComicPanel {
                 vertices,
                 corner_radius: px((grid.corner_radius * zoom).max(0.0)),
@@ -3457,7 +3520,11 @@ mod tests {
             |_, _, _, _, _, _| None,
             |_| None,
             |_obj_id, leaf_id| {
-                (leaf_id == first_leaf).then(|| (dummy_frame.clone(), (10.0, 20.0, 190.0, 280.0)))
+                (leaf_id == first_leaf).then(|| crate::images::BakedPanelImage {
+                    texture: dummy_frame.clone(),
+                    aabb: (10.0, 20.0, 190.0, 280.0),
+                    geometry_stale: false,
+                })
             },
             None,
             None,
@@ -3475,12 +3542,140 @@ mod tests {
         assert_eq!(first_img.bounds.size.width, px(180.0));
         assert_eq!(first_img.bounds.size.height, px(260.0));
 
+        // When geometry_stale is true, projection uses the current panel's AABB instead of stale aabb.
+        let (stale_shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_obj_id, leaf_id| {
+                (leaf_id == first_leaf).then(|| crate::images::BakedPanelImage {
+                    texture: dummy_frame.clone(),
+                    aabb: (0.0, 0.0, 50.0, 50.0),
+                    geometry_stale: true,
+                })
+            },
+            None,
+            None,
+        );
+        let stale_projected = stale_shapes[0]
+            .comic_grid
+            .as_ref()
+            .expect("stale projected comic grid");
+        let stale_img = stale_projected.panels[0]
+            .image
+            .as_ref()
+            .expect("stale panel image");
+        assert_ne!(stale_img.bounds.size.width, px(50.0));
+        assert_ne!(stale_img.bounds.size.height, px(50.0));
+
         let viewport = session.context().viewport();
         let sample = Vec2::new(137.5, 245.0);
         let screen = comic_local_to_screen(&grid, transform, viewport, sample);
         let round_tripped = screen_to_comic_local(&grid, transform, viewport, screen);
         assert!((round_tripped.x - sample.x).abs() < 0.01);
         assert!((round_tripped.y - sample.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn rectangular_comic_panel_uses_direct_gpu_projection_and_pans_immediately() {
+        let mut session = Session::new(Vec2::new(1280.0, 800.0));
+        let mut grid = ComicGrid::with_size(200.0, 200.0);
+        grid.border_width = 0.0;
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Rect Comic".into(),
+            object: NewObject::ComicGrid(grid),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add comic grid");
+        };
+        assert!(
+            session
+                .exec(duckx_core::AssignComicPanelImages {
+                    id,
+                    assignments: vec![(0, b"wide-panel-image".to_vec())],
+                })
+                .is_done()
+        );
+        let Payload::ComicGrid(grid) = session.document().object_payload(id).unwrap() else {
+            panic!("comic grid payload");
+        };
+        let asset = grid.leaf_image(0).expect("assigned leaf asset");
+
+        // 200x100 source image inside 200x200 panel -> cover scales to 400x200 so horizontal pan works.
+        let wide_frame = crate::images::upload_rgba(200, 100, &vec![255u8; 200 * 100 * 4])
+            .expect("upload wide frame");
+
+        let project_once = |sess: &Session| {
+            project_with_documents(
+                sess,
+                (Color::hex(0xff0000), Color::hex(0x00ff00)),
+                DocumentViewState::default(),
+                |requested, degrees| {
+                    (requested == asset && degrees == 0.0).then(|| wide_frame.clone())
+                },
+                |_, _, _, _, _, _| None,
+                |_| None,
+                |_, _| None,
+                None,
+                None,
+            )
+        };
+
+        let (shapes_a, _, _) = project_once(&session);
+        let img_a = shapes_a[0].comic_grid.as_ref().unwrap().panels[0]
+            .image
+            .as_ref()
+            .expect("direct GPU image");
+        assert!(img_a.clip_bounds.is_some());
+        assert_eq!(img_a.bounds.size.width, px(400.0));
+        assert_eq!(img_a.bounds.size.height, px(200.0));
+
+        // Pan the image inside the panel without any CPU panel bake.
+        assert!(
+            session
+                .exec(duckx_core::SetComicGrid {
+                    id,
+                    grid: {
+                        let mut panned = grid.clone();
+                        panned.set_leaf_content_transform(0, (25.0, 0.0), 1.0);
+                        panned
+                    },
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        let (shapes_b, _, _) = project_once(&session);
+        let img_b = shapes_b[0].comic_grid.as_ref().unwrap().panels[0]
+            .image
+            .as_ref()
+            .expect("panned direct GPU image");
+        assert_eq!(img_b.clip_bounds, img_a.clip_bounds);
+        assert!((img_b.bounds.origin.x - img_a.bounds.origin.x - px(25.0)).abs() < px(0.01));
+
+        // Slanted or rotated panels must fall back to CPU baked panel textures (`clip_bounds == None`).
+        let mut slanted = ComicGrid::with_size(200.0, 200.0);
+        slanted.apply_layout_preset(duckx_core::ComicLayoutPreset::MangaAction);
+        let first_slanted_leaf = slanted.evaluate().leaves[0].node_id;
+        slanted.set_leaf_image(first_slanted_leaf, Some(asset));
+        assert!(
+            session
+                .exec(duckx_core::SetComicGrid {
+                    id,
+                    grid: slanted,
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        let (shapes_slanted, _, _) = project_once(&session);
+        assert!(
+            shapes_slanted[0].comic_grid.as_ref().unwrap().panels[0]
+                .image
+                .is_none()
+        );
     }
 
     #[test]

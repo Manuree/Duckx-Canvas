@@ -35,12 +35,28 @@ fn hole_hit_test_respects_fill_rule_and_winding() {
         FillRule::EvenOdd,
     );
     let bez_eo = same_winding_eo.to_bezpath();
-    assert!(fill_contains(&bez_eo, FillRule::EvenOdd, Point::new(10.0, 10.0)));
-    assert!(!fill_contains(&bez_eo, FillRule::EvenOdd, Point::new(50.0, 50.0)));
-    assert!(!fill_contains(&bez_eo, FillRule::EvenOdd, Point::new(120.0, 50.0)));
+    assert!(fill_contains(
+        &bez_eo,
+        FillRule::EvenOdd,
+        Point::new(10.0, 10.0)
+    ));
+    assert!(!fill_contains(
+        &bez_eo,
+        FillRule::EvenOdd,
+        Point::new(50.0, 50.0)
+    ));
+    assert!(!fill_contains(
+        &bez_eo,
+        FillRule::EvenOdd,
+        Point::new(120.0, 50.0)
+    ));
 
     // NonZero with same winding fills the center
-    assert!(fill_contains(&bez_eo, FillRule::NonZero, Point::new(50.0, 50.0)));
+    assert!(fill_contains(
+        &bez_eo,
+        FillRule::NonZero,
+        Point::new(50.0, 50.0)
+    ));
 
     // NonZero with opposite winding carves out the hole
     let opp_winding_nz = PathData::new(
@@ -51,8 +67,16 @@ fn hole_hit_test_respects_fill_rule_and_winding() {
         FillRule::NonZero,
     );
     let bez_nz = opp_winding_nz.to_bezpath();
-    assert!(fill_contains(&bez_nz, FillRule::NonZero, Point::new(10.0, 10.0)));
-    assert!(!fill_contains(&bez_nz, FillRule::NonZero, Point::new(50.0, 50.0)));
+    assert!(fill_contains(
+        &bez_nz,
+        FillRule::NonZero,
+        Point::new(10.0, 10.0)
+    ));
+    assert!(!fill_contains(
+        &bez_nz,
+        FillRule::NonZero,
+        Point::new(50.0, 50.0)
+    ));
 }
 
 #[test]
@@ -70,7 +94,11 @@ fn tight_bounds_is_tighter_than_control_bounds_when_handles_overshoot() {
     let ctrl = path.control_bounds().unwrap();
     let tight = path.tight_bounds().unwrap();
     assert!((ctrl.y1 - 120.0).abs() < 1e-6);
-    assert!((tight.y1 - 90.0).abs() < 1e-4, "expected 90, got {}", tight.y1);
+    assert!(
+        (tight.y1 - 90.0).abs() < 1e-4,
+        "expected 90, got {}",
+        tight.y1
+    );
     assert!(tight.y1 < ctrl.y1);
 }
 
@@ -99,14 +127,25 @@ fn bezpath_and_svg_d_round_trip_including_quad_and_holes() {
     assert!(d.contains('Z'));
 
     let re_bp = data.to_bezpath();
-    assert!(fill_contains(&re_bp, FillRule::EvenOdd, Point::new(10.0, 50.0)));
-    assert!(!fill_contains(&re_bp, FillRule::EvenOdd, Point::new(50.0, 50.0)));
+    assert!(fill_contains(
+        &re_bp,
+        FillRule::EvenOdd,
+        Point::new(10.0, 50.0)
+    ));
+    assert!(!fill_contains(
+        &re_bp,
+        FillRule::EvenOdd,
+        Point::new(50.0, 50.0)
+    ));
 }
 
 #[test]
 fn make_and_release_compound_preserve_contours() {
     let a = PathData::single(rect_subpath(0.0, 0.0, 50.0, 50.0, false), FillRule::EvenOdd);
-    let b = PathData::single(rect_subpath(10.0, 10.0, 40.0, 40.0, false), FillRule::EvenOdd);
+    let b = PathData::single(
+        rect_subpath(10.0, 10.0, 40.0, 40.0, false),
+        FillRule::EvenOdd,
+    );
     let compound = PathData::make_compound([a, b], FillRule::EvenOdd).unwrap();
     assert_eq!(compound.subpaths.len(), 2);
     let released = compound.release_compound();
@@ -117,7 +156,10 @@ fn make_and_release_compound_preserve_contours() {
 
 #[test]
 fn nearest_stroke_and_marquee_checks() {
-    let path = PathData::single(rect_subpath(0.0, 0.0, 100.0, 100.0, false), FillRule::EvenOdd);
+    let path = PathData::single(
+        rect_subpath(0.0, 0.0, 100.0, 100.0, false),
+        FillRule::EvenOdd,
+    );
     let hit = nearest_on_path(&path, Point::new(50.0, 3.0)).unwrap();
     assert!((hit.point.x - 50.0).abs() < 1e-6);
     assert!(hit.point.y.abs() < 1e-6);
@@ -135,7 +177,10 @@ fn nearest_stroke_and_marquee_checks() {
 
 #[test]
 fn rounded_corners_and_safe_flatten_work() {
-    let path = PathData::single(rect_subpath(0.0, 0.0, 100.0, 60.0, false), FillRule::EvenOdd);
+    let path = PathData::single(
+        rect_subpath(0.0, 0.0, 100.0, 60.0, false),
+        FillRule::EvenOdd,
+    );
     let rounded = path.with_rounded_corners(10.0, Vec2::new(1.0, 1.0));
     assert_eq!(rounded.subpaths[0].points.len(), 8);
 
@@ -161,13 +206,22 @@ fn rounded_corners_and_safe_flatten_work() {
 fn snap_math_helpers() {
     assert_eq!(snap_to_grid(13.0, 10.0, 0.0), 10.0);
     assert_eq!(snap_to_grid(16.0, 10.0, 3.0), 13.0);
-    assert_eq!(snap_point_to_grid(Point::new(12.0, 18.0), 10.0), Point::new(10.0, 20.0));
-    assert_eq!(closest_target(10.0, [0.0, 11.2, 9.5], 2.0), Some((9.5, -0.5)));
+    assert_eq!(
+        snap_point_to_grid(Point::new(12.0, 18.0), 10.0),
+        Point::new(10.0, 20.0)
+    );
+    assert_eq!(
+        closest_target(10.0, [0.0, 11.2, 9.5], 2.0),
+        Some((9.5, -0.5))
+    );
     let c = constrain_angle(Vec2::new(10.0, 9.0), 45.0);
     assert!((c.x - c.y).abs() < 1e-6);
 
-    let shifted = PathData::single(rect_subpath(10.0, 20.0, 50.0, 60.0, false), FillRule::EvenOdd)
-        .transformed(Affine::translate((5.0, -5.0)));
+    let shifted = PathData::single(
+        rect_subpath(10.0, 20.0, 50.0, 60.0, false),
+        FillRule::EvenOdd,
+    )
+    .transformed(Affine::translate((5.0, -5.0)));
     let b = shifted.control_bounds().unwrap();
     assert!((b.x0 - 15.0).abs() < 1e-6 && (b.y0 - 15.0).abs() < 1e-6);
 }
@@ -223,7 +277,9 @@ fn round_corners_skips_smooth_points_and_preserves_adjacent_bezier_curves() {
     );
     let orig_seg_in = teardrop.segment(1);
     let orig_seg_out = teardrop.segment(2);
-    let selected = teardrop.round_corners(&[2], 12.0).expect("teardrop bottom should round");
+    let selected = teardrop
+        .round_corners(&[2], 12.0)
+        .expect("teardrop bottom should round");
     assert_eq!(teardrop.points.len(), 4);
     assert_eq!(selected, vec![2, 3]);
     // Adjacent curved arms stay intact and non-None.
@@ -243,6 +299,12 @@ fn round_corners_skips_smooth_points_and_preserves_adjacent_bezier_curves() {
     let min_out = (0..=200)
         .map(|k| orig_seg_out.eval(k as f64 / 200.0).distance(after))
         .fold(f64::INFINITY, f64::min);
-    assert!(min_in < 0.6, "before anchor not on original incoming curve: {min_in}");
-    assert!(min_out < 0.6, "after anchor not on original outgoing curve: {min_out}");
+    assert!(
+        min_in < 0.6,
+        "before anchor not on original incoming curve: {min_in}"
+    );
+    assert!(
+        min_out < 0.6,
+        "after anchor not on original outgoing curve: {min_out}"
+    );
 }

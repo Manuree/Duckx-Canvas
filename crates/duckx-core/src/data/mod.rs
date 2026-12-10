@@ -34,7 +34,7 @@ pub use comic_grid::{
     seam_segment_on_poly, split_poly_by_line,
 };
 pub use copy_files::{CopyFiles, CopyFilesMode, CopyFilesNodeStatus, CopyFilesSummaryStatus};
-pub use document::{Document, DocumentError};
+pub use document::{Document, DocumentError, MAX_RASTER_EDGE, raster_pixel_size};
 pub use document_block::{
     CodeBlock, DocumentTheme, Markdown, MarkdownFormat, code_extension_for_language,
     code_language_from_extension, code_language_from_filename, default_code_filename,
@@ -52,11 +52,13 @@ pub use group::{
     outermost_group, promote_in_scope, promote_to_outer_groups, resolve_in_scope, union_tight_aabb,
 };
 pub use node_payload::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, CustomNodeParamDef,
-    CustomParamKind, FilterMode, ImageInputSource, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN,
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
+    BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef, CustomParamKind,
+    FilterMode, ImageInputSource, LensEffects, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN,
     MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, OutputSettings,
-    PreviewResolution, ResizeFilter, ResizeFit, VectorXyMode, default_custom_channel_name,
-    next_custom_channel_name, resolved_custom_channel_name,
+    PreviewResolution, RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter,
+    ResizeFit, VectorXyMode, default_custom_channel_name, next_custom_channel_name,
+    resolved_custom_channel_name, sanitize_raster_scale,
 };
 pub use nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,

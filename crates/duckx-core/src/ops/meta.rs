@@ -1,11 +1,11 @@
 //! History-tracked metadata operators for objects and documents.
 
+use crate::ObjectId;
 use crate::context::Context;
 use crate::data::Document;
 use crate::ops::history::{CommittedEdit, ObjectDelta};
 use crate::ops::{OneShot, OpReject, OpResult};
 use crate::session::Session;
-use crate::ObjectId;
 
 /// Sets or removes one namespaced metadata key on an object in a single undo step.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,7 +68,10 @@ impl OneShot for SetDocumentMeta {
         if before == self.value {
             return OpResult::Done(());
         }
-        if !session.document.set_meta(self.key.clone(), self.value.clone()) {
+        if !session
+            .document
+            .set_meta(self.key.clone(), self.value.clone())
+        {
             return OpResult::Rejected(OpReject::PollFailed);
         }
         session.commit(

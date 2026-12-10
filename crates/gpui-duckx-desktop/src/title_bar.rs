@@ -471,7 +471,10 @@ impl RenderOnce for WindowTitleBar {
         };
 
         if win_controls_enabled {
-            bar = bar.window_control_area(WindowControlArea::Drag);
+            // Block hits behind the strip. On Windows a caption click is still
+            // delivered as a mouse-down, and `stop_propagation` from a node card
+            // under the bar cancels the window drag.
+            bar = bar.occlude().window_control_area(WindowControlArea::Drag);
 
             if !is_windows {
                 let drag_state =

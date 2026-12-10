@@ -16,6 +16,9 @@ exr = "1.74"
 flate2.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }
 lyon_path = "1"
+ndarray = "0.17"
+opendefocus = "0.3.4"
+pollster = "0.4"
 lyon_tessellation.workspace = true
 resvg = "0.50"
 tiff = "0.11"

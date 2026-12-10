@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duckx_core::{
-    BlendMode, ChannelMode, FilterMode, MAX_CUSTOM_CHANNELS, NodeParams, ResizeFilter, SocketKey,
-    resolved_custom_channel_name,
+    BlankGradient, BlankGradientAxis, BlendMode, ChannelMode, FilterMode, MAX_CUSTOM_CHANNELS,
+    NodeParams, ResizeFilter, SocketKey, resolved_custom_channel_name,
 };
 use image::imageops::FilterType;
 use image::{GrayImage, imageops};
@@ -119,9 +119,13 @@ pub(crate) fn apply(
         }
         NodeParams::Blank { .. } => {
             let (w, h) = req.blank_size;
-            let fill = req.params.blank_fill().unwrap_or([255, 255, 255, 255]);
-            Ok(solid_rgba(fill, w.max(1), h.max(1), req.cancel)
-                .map(|img| vec![(SocketKey::IMAGE, img)]))
+            let image = if let Some(gradient) = req.params.blank_gradient() {
+                gradient_rgba(gradient, w.max(1), h.max(1), req.cancel)
+            } else {
+                let fill = req.params.blank_fill().unwrap_or([255, 255, 255, 255]);
+                solid_rgba(fill, w.max(1), h.max(1), req.cancel)
+            };
+            Ok(image.map(|img| vec![(SocketKey::IMAGE, img)]))
         }
         NodeParams::Channels {
             mode,
@@ -217,6 +221,17 @@ pub(crate) fn apply(
         NodeParams::Mix { factor } => {
             Ok(mix_pair(req, *factor)?.map(|img| vec![(SocketKey::IMAGE, img)]))
         }
+        NodeParams::DepthOfField {
+            bokeh,
+            focus,
+            range,
+            size,
+            max_size,
+            lens,
+        } => Ok(crate::depth_of_field::render(
+            req, *bokeh, *focus, *range, *size, *max_size, *lens,
+        )?
+        .map(|img| vec![(SocketKey::IMAGE, img)])),
         NodeParams::Transform {
             x,
             y,
@@ -292,6 +307,40 @@ fn solid_rgba(px: [u8; 4], w: u32, h: u32, cancel: &AtomicBool) -> Option<Decode
         let end = y_end as usize * w as usize * 4;
         for chunk in rgba[start..end].chunks_exact_mut(4) {
             chunk.copy_from_slice(&px);
+        }
+        y = y_end;
+    }
+    Some(DecodedImage {
+        width: w,
+        height: h,
+        rgba: std::sync::Arc::<[u8]>::from(rgba),
+        extra_channels: Vec::new(),
+    })
+}
+
+fn gradient_rgba(
+    gradient: &BlankGradient,
+    w: u32,
+    h: u32,
+    cancel: &AtomicBool,
+) -> Option<DecodedImage> {
+    let w = w.max(1);
+    let h = h.max(1);
+    let axis = BlankGradientAxis::new(w, h, gradient.angle);
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut y = 0u32;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y_end = (y + STRIP_ROWS).min(h);
+        for row in y..y_end {
+            let row_start = row as usize * w as usize * 4;
+            for x in 0..w {
+                let px = gradient.sample(axis.t(x, row));
+                let i = row_start + x as usize * 4;
+                rgba[i..i + 4].copy_from_slice(&px);
+            }
         }
         y = y_end;
     }
@@ -1219,14 +1268,9 @@ fn resize_image(
         return None;
     }
     let ft = filter_type(filter);
-    let Some(out) = crate::alpha::resize_rgba_premultiplied(
-        &src.rgba,
-        src.width,
-        src.height,
-        w,
-        h,
-        ft,
-    ) else {
+    let Some(out) =
+        crate::alpha::resize_rgba_premultiplied(&src.rgba, src.width, src.height, w, h, ft)
+    else {
         return Some(clone_image(src));
     };
     let mut extra_channels = Vec::with_capacity(src.extra_channels.len());
@@ -2548,7 +2592,8 @@ mod tests {
         )[&SocketKey::IMAGE];
         let despilled_green = pixel(g_out, 0, 0);
         assert!(
-            despilled_green[1] < 150 && despilled_green[1] <= despilled_green[0].max(despilled_green[2]) + 15,
+            despilled_green[1] < 150
+                && despilled_green[1] <= despilled_green[0].max(despilled_green[2]) + 15,
             "expected green spill reduced, got {:?}",
             despilled_green
         );

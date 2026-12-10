@@ -42,6 +42,8 @@ pub struct DropdownOption {
     pub color_dot: Option<Color>,
     pub favorite: Option<bool>,
     pub disabled: bool,
+    /// When set, the label is drawn in this face so a font list previews itself.
+    pub preview_font: Option<SharedString>,
 }
 
 impl DropdownOption {
@@ -56,6 +58,7 @@ impl DropdownOption {
             color_dot: None,
             favorite: None,
             disabled: false,
+            preview_font: None,
         }
     }
 
@@ -91,6 +94,12 @@ impl DropdownOption {
 
     pub fn favorite(mut self, is_favorite: bool) -> Self {
         self.favorite = Some(is_favorite);
+        self
+    }
+
+    /// Draws the option label in `family`.
+    pub fn preview_font(mut self, family: impl Into<SharedString>) -> Self {
+        self.preview_font = Some(family.into());
         self
     }
 }
@@ -1031,8 +1040,8 @@ impl RenderOnce for Dropdown {
                                     .when(opt.description.is_some(), |d| {
                                         d.gap(px(theme.frame.radius_min))
                                     })
-                                    .child(
-                                        Text::new(opt.label.clone())
+                                    .child({
+                                        let mut label = Text::new(opt.label.clone())
                                             .md()
                                             .color(if is_selected {
                                                 theme.button.active_fg
@@ -1040,8 +1049,12 @@ impl RenderOnce for Dropdown {
                                                 theme.text.primary
                                             })
                                             .truncate()
-                                            .theme(theme.clone()),
-                                    );
+                                            .theme(theme.clone());
+                                        if let Some(family) = opt.preview_font.clone() {
+                                            label = label.font_family(family);
+                                        }
+                                        label
+                                    });
                                 if let Some(ref desc) = opt.description {
                                     left_info = left_info.child(
                                         Text::new(desc.clone())
@@ -1266,6 +1279,18 @@ impl RenderOnce for Dropdown {
                 let query_empty = search_query.is_empty();
 
                 let popover_wrapper = div()
+                    .relative()
+                    .child(
+                        canvas(
+                            |bounds, window, cx| {
+                                remember_activatable_hitbox(bounds, window, cx);
+                                bounds
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                         cx.stop_propagation();
                         if is_searchable {
@@ -1520,6 +1545,9 @@ mod tests {
         assert!(dd.clearable);
         assert_eq!(dd.open, Some(true));
         assert!(opts[1].disabled);
+        assert!(opts[0].preview_font.is_none());
+        let previewed = DropdownOption::new("arial", "Arial").preview_font("Arial");
+        assert_eq!(previewed.preview_font.as_deref(), Some("Arial"));
     }
 
     #[test]

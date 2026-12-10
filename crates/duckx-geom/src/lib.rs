@@ -16,6 +16,7 @@ pub mod snap;
 #[cfg(test)]
 mod tests;
 
+pub use hit::NearestHit;
 pub use kurbo;
 pub use kurbo::{
     Affine, BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv,
@@ -24,4 +25,3 @@ pub use kurbo::{
 pub use path::{
     AnchorKind, AnchorRef, FillRule, PathAnchor, PathData, StrokeCap, StrokeJoin, SubPath,
 };
-pub use hit::NearestHit;

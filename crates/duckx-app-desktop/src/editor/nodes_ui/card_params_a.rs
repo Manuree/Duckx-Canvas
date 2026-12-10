@@ -354,13 +354,15 @@ impl Editor {
                                 .into_any_element()
                         };
 
-                    card = card.child(
-                        NodeField::preview("preview", preview_content)
-                            .show_label(false)
-                            .height(px(116.0))
-                            .fill_height(node.height_locked)
-                            .checkerboard(true),
-                    );
+                    let mut preview = NodeField::preview("preview", preview_content)
+                        .show_label(false)
+                        .checkerboard(true);
+                    if let Some(height) = ctx.pin_preview {
+                        preview = preview.height(px(height));
+                    } else {
+                        preview = preview.height(px(116.0)).fill_height(node.height_locked);
+                    }
+                    card = card.child(preview);
                 }
 
                 // Minimal icon-only control row: `[Process][Auto Process]`, `photo-scan`, `photo`, `[Save][Auto Save]`, `folder`/`folder-x`.
@@ -818,7 +820,9 @@ impl Editor {
                 r,
                 g,
                 b,
+                gradient,
             } => {
+                let stored_gradient = gradient.clone();
                 let (stored_w, stored_h, stored_unit, stored_ppi, stored_bg, r, g, b) =
                     (*width, *height, *unit, *ppi, *background, *r, *g, *b);
                 let (width, height, unit, ppi, background) = match doc.resolved_blank_params(obj_id)
@@ -852,24 +856,28 @@ impl Editor {
                             .step(step)
                             .precision(decimals)
                             .tooltip("Page width in the selected unit")
-                            .on_change(move |next, _, cx| {
-                                let next = blank_length_to_stored(
-                                    next, unit, stored_unit, ppi, stored_ppi,
-                                );
-                                vw.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        blank_params(
-                                            (next, stored_h),
-                                            stored_unit,
-                                            stored_ppi,
-                                            stored_bg,
-                                            (r, g, b),
-                                        ),
-                                        true,
-                                        cx,
+                            .on_change({
+                                let stored_gradient = stored_gradient.clone();
+                                move |next, _, cx| {
+                                    let next = blank_length_to_stored(
+                                        next, unit, stored_unit, ppi, stored_ppi,
                                     );
-                                });
+                                    vw.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            blank_params(
+                                                (next, stored_h),
+                                                stored_unit,
+                                                stored_ppi,
+                                                stored_bg,
+                                                (r, g, b),
+                                                stored_gradient.clone(),
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
                     )
                     .child(
@@ -878,24 +886,28 @@ impl Editor {
                             .step(step)
                             .precision(decimals)
                             .tooltip("Page height in the selected unit")
-                            .on_change(move |next, _, cx| {
-                                let next = blank_length_to_stored(
-                                    next, unit, stored_unit, ppi, stored_ppi,
-                                );
-                                vh.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        blank_params(
-                                            (stored_w, next),
-                                            stored_unit,
-                                            stored_ppi,
-                                            stored_bg,
-                                            (r, g, b),
-                                        ),
-                                        true,
-                                        cx,
+                            .on_change({
+                                let stored_gradient = stored_gradient.clone();
+                                move |next, _, cx| {
+                                    let next = blank_length_to_stored(
+                                        next, unit, stored_unit, ppi, stored_ppi,
                                     );
-                                });
+                                    vh.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            blank_params(
+                                                (stored_w, next),
+                                                stored_unit,
+                                                stored_ppi,
+                                                stored_bg,
+                                                (r, g, b),
+                                                stored_gradient.clone(),
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
                     )
                     .child(
@@ -906,28 +918,40 @@ impl Editor {
                         )
                         .label("Unit")
                         .tooltip("Switching units keeps the same pixel size")
-                        .on_select(move |val, _, cx| {
-                            let Some(next_unit) = BlankUnit::parse(val.as_ref()) else {
-                                return;
-                            };
-                            let next_w =
-                                BlankUnit::convert(stored_w, stored_unit, next_unit, stored_ppi);
-                            let next_h =
-                                BlankUnit::convert(stored_h, stored_unit, next_unit, stored_ppi);
-                            vu.update(cx, |this, cx| {
-                                this.set_node_params(
-                                    obj_id,
-                                    blank_params(
-                                        (next_w, next_h),
-                                        next_unit,
-                                        stored_ppi,
-                                        stored_bg,
-                                        (r, g, b),
-                                    ),
-                                    false,
-                                    cx,
+                        .on_select({
+                            let stored_gradient = stored_gradient.clone();
+                            move |val, _, cx| {
+                                let Some(next_unit) = BlankUnit::parse(val.as_ref()) else {
+                                    return;
+                                };
+                                let next_w = BlankUnit::convert(
+                                    stored_w,
+                                    stored_unit,
+                                    next_unit,
+                                    stored_ppi,
                                 );
-                            });
+                                let next_h = BlankUnit::convert(
+                                    stored_h,
+                                    stored_unit,
+                                    next_unit,
+                                    stored_ppi,
+                                );
+                                vu.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        blank_params(
+                                            (next_w, next_h),
+                                            next_unit,
+                                            stored_ppi,
+                                            stored_bg,
+                                            (r, g, b),
+                                            stored_gradient.clone(),
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }
                         }),
                     )
                     .child(
@@ -940,21 +964,25 @@ impl Editor {
                         .tooltip(
                             "Pixels per inch. Changes the bitmap when the unit is inches or centimeters",
                         )
-                        .on_change(move |next, _, cx| {
-                            vp.update(cx, |this, cx| {
-                                this.set_node_params(
-                                    obj_id,
-                                    blank_params(
-                                        (stored_w, stored_h),
-                                        stored_unit,
-                                        next as f32,
-                                        stored_bg,
-                                        (r, g, b),
-                                    ),
-                                    true,
-                                    cx,
-                                );
-                            });
+                        .on_change({
+                            let stored_gradient = stored_gradient.clone();
+                            move |next, _, cx| {
+                                vp.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        blank_params(
+                                            (stored_w, stored_h),
+                                            stored_unit,
+                                            next as f32,
+                                            stored_bg,
+                                            (r, g, b),
+                                            stored_gradient.clone(),
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }
                         }),
                     )
                     .child(
@@ -968,38 +996,70 @@ impl Editor {
                             Some(SharedString::from(background.as_str())),
                         )
                         .label("Background")
-                        .tooltip("White, black, a custom color, or fully transparent")
-                        .on_select(move |val, _, cx| {
-                            let Some(next_bg) = BlankBackground::parse(val.as_ref()) else {
-                                return;
-                            };
-                            vb.update(cx, |this, cx| {
-                                this.set_node_params(
-                                    obj_id,
-                                    blank_params(
-                                        (stored_w, stored_h),
-                                        stored_unit,
-                                        stored_ppi,
-                                        next_bg,
-                                        (r, g, b),
-                                    ),
-                                    false,
-                                    cx,
-                                );
-                            });
+                        .tooltip("White, black, a custom color, a linear gradient, or fully transparent")
+                        .on_select({
+                            let stored_gradient = stored_gradient.clone();
+                            move |val, _, cx| {
+                                let Some(next_bg) = BlankBackground::parse(val.as_ref()) else {
+                                    return;
+                                };
+                                vb.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        blank_params(
+                                            (stored_w, stored_h),
+                                            stored_unit,
+                                            stored_ppi,
+                                            next_bg,
+                                            (r, g, b),
+                                            stored_gradient.clone(),
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }
                         }),
                     );
-                if background == BlankBackground::Custom {
-                    let color = Color::rgb8(
-                        r.round().clamp(0.0, 255.0) as u8,
-                        g.round().clamp(0.0, 255.0) as u8,
-                        b.round().clamp(0.0, 255.0) as u8,
-                    );
+                if matches!(
+                    background,
+                    BlankBackground::Custom | BlankBackground::Gradient
+                ) {
+                    let gradient_mode = background == BlankBackground::Gradient;
+                    let fill = if gradient_mode {
+                        ColorFill::from(blank_gradient_to_linear(&stored_gradient))
+                    } else {
+                        ColorFill::from(Color::rgb8(
+                            r.round().clamp(0.0, 255.0) as u8,
+                            g.round().clamp(0.0, 255.0) as u8,
+                            b.round().clamp(0.0, 255.0) as u8,
+                        ))
+                    };
+                    let default_fill = if gradient_mode {
+                        ColorFill::from(blank_gradient_to_linear(&BlankGradient::default()))
+                    } else {
+                        ColorFill::from(Color::rgb8(255, 255, 255))
+                    };
+                    let (field_key, field_label, field_tip) = if gradient_mode {
+                        (
+                            "gradient",
+                            "Gradient",
+                            "Linear gradient across the page. Kept when you switch background",
+                        )
+                    } else {
+                        (
+                            "color",
+                            "Color",
+                            "Custom page color. Switch to a gradient from this picker. Kept when you switch background",
+                        )
+                    };
                     card = card.child(
-                        NodeField::color("color", color)
-                            .label("Color")
-                            .tooltip("Custom page color. Kept when you switch background")
+                        NodeField::color_fill(field_key, fill)
+                            .label(field_label)
+                            .tooltip(field_tip)
+                            .default_value(default_fill)
                             .custom_colors(self.themes.custom_palette_colors())
+                            .custom_gradients(self.themes.custom_palette_gradients())
                             .on_add_color({
                                 let view = vc.clone();
                                 move |next, _, cx| {
@@ -1020,22 +1080,61 @@ impl Editor {
                                     });
                                 }
                             })
-                            .on_change(move |next, _, cx| {
-                                let [nr, ng, nb] = next.to_rgb8();
-                                vc.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        blank_params(
-                                            (stored_w, stored_h),
-                                            stored_unit,
-                                            stored_ppi,
-                                            stored_bg,
-                                            (nr as f32, ng as f32, nb as f32),
+                            .on_add_gradient({
+                                let view = vc.clone();
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if this.themes.add_palette_gradient(next) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_remove_gradient({
+                                let view = vc.clone();
+                                move |next, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if this.themes.remove_palette_gradient(&next) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_fill_change({
+                                let view = vc.clone();
+                                let stored_gradient = stored_gradient.clone();
+                                move |next, _, cx| {
+                                    let (next_bg, rgb, next_gradient) = match next {
+                                        ColorFill::Solid(color) => {
+                                            let [nr, ng, nb] = color.to_rgb8();
+                                            (
+                                                BlankBackground::Custom,
+                                                (nr as f32, ng as f32, nb as f32),
+                                                stored_gradient.clone(),
+                                            )
+                                        }
+                                        ColorFill::LinearGradient(next) => (
+                                            BlankBackground::Gradient,
+                                            (r, g, b),
+                                            linear_to_blank_gradient(&next),
                                         ),
-                                        true,
-                                        cx,
-                                    );
-                                });
+                                    };
+                                    view.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            blank_params(
+                                                (stored_w, stored_h),
+                                                stored_unit,
+                                                stored_ppi,
+                                                next_bg,
+                                                rgb,
+                                                next_gradient,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
                     );
                 }

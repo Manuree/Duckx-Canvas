@@ -195,7 +195,14 @@ pub fn text_to_vector_local_opts(
                 } else {
                     text.color
                 };
-                match glyph_outline_bezpath(font_system, swash_cache, glyph, pad_x, pad_y, run.line_y) {
+                match glyph_outline_bezpath(
+                    font_system,
+                    swash_cache,
+                    glyph,
+                    pad_x,
+                    pad_y,
+                    run.line_y,
+                ) {
                     GlyphOutlineOutcome::Outline(bez) => {
                         extend_bezpath(&mut bucket_mut(&mut buckets, color).bez, &bez);
                         outlined += 1;
@@ -247,8 +254,7 @@ pub fn text_to_vector_local_opts(
                     } else {
                         text.color
                     };
-                    if let Some(strike_bez) =
-                        strike_rect_bezpath(min_x, max_x, y, strike_thickness)
+                    if let Some(strike_bez) = strike_rect_bezpath(min_x, max_x, y, strike_thickness)
                     {
                         extend_bezpath(&mut bucket_mut(&mut buckets, prev_color).bez, &strike_bez);
                     }
@@ -404,7 +410,14 @@ fn build_cached_text_outlines(
                     !s.is_empty() && s.chars().all(|c| c.is_whitespace() || c.is_control())
                 });
 
-                match glyph_outline_bezpath(font_system, swash_cache, glyph, pad_x, pad_y, run.line_y) {
+                match glyph_outline_bezpath(
+                    font_system,
+                    swash_cache,
+                    glyph,
+                    pad_x,
+                    pad_y,
+                    run.line_y,
+                ) {
                     GlyphOutlineOutcome::Outline(bez) => {
                         push_cached_bezpath(&mut glyphs, color, &bez);
                     }
@@ -440,8 +453,7 @@ fn build_cached_text_outlines(
                     }
                 } else if let Some((meta, min_x, max_x, y)) = strike_span.take() {
                     let prev_color = runs.get(meta).map(|r| r.color).unwrap_or(text.color);
-                    if let Some(strike_bez) =
-                        strike_rect_bezpath(min_x, max_x, y, strike_thickness)
+                    if let Some(strike_bez) = strike_rect_bezpath(min_x, max_x, y, strike_thickness)
                     {
                         push_cached_bezpath(&mut glyphs, prev_color, &strike_bez);
                     }
@@ -618,7 +630,11 @@ mod tests {
             .filter_map(|(_, p, _)| p.fill)
             .collect();
         assert!(fills.iter().any(|c| color_eq(*c, text.color)));
-        assert!(fills.iter().any(|c| color_eq(*c, Rgba::new(1.0, 0.0, 0.0, 1.0))));
+        assert!(
+            fills
+                .iter()
+                .any(|c| color_eq(*c, Rgba::new(1.0, 0.0, 0.0, 1.0)))
+        );
     }
 
     #[test]
@@ -806,7 +822,11 @@ mod tests {
             !entry.has_non_vector_glyphs,
             "space between A and B must not mark non-vector glyph"
         );
-        assert_eq!(entry.glyphs.len(), 2, "expected A and B as separate glyph entries");
+        assert_eq!(
+            entry.glyphs.len(),
+            2,
+            "expected A and B as separate glyph entries"
+        );
         assert!(entry.glyphs[0].bounds.max.x < entry.glyphs[1].bounds.min.x);
     }
 

@@ -136,7 +136,8 @@ impl Session {
     fn emit_selection_changed(&mut self) {
         if self.event_recording {
             let selected = self.selection().iter().collect();
-            self.events.push(SessionEvent::SelectionChanged { selected });
+            self.events
+                .push(SessionEvent::SelectionChanged { selected });
         }
     }
 

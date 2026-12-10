@@ -49,6 +49,7 @@ Release packages must include this file plus the full license texts referenced h
 | `windows-sys` (`0.101.0`) | Win32 bindings (Windows target) | MIT OR Apache-2.0 |
 | `raw-window-handle` | Window handle interop (Windows target) | MIT OR Apache-2.0 OR Zlib |
 | `winresource` | Windows executable icon/metadata (build-dep) | MIT |
+| `opendefocus` (`0.3.4`) | Depth of Field node (GPU lens blur). Source: <https://github.com/opendefocus/opendefocus> | EUPL-1.2 |
 
 OCR model files downloaded at runtime by `ocrs` keep their own license (check before bundling).
 
@@ -78,5 +79,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+### EUPL-1.2 — opendefocus
+
+`opendefocus` 0.3.4 is copyleft under EUPL-1.2. `circle-of-confusion` and `bokeh-creator` ship inside that project under the same license. Distributing a binary which links the crate means that derivative is distributed under EUPL-1.2 or a license in the EUPL appendix (GPL, AGPL, LGPL, MPL, EPL, and the others named there). MIT and Apache-2.0 are not in that appendix. `wgpu` stays under its own license. The upstream text is the [LICENSE](https://github.com/opendefocus/opendefocus/blob/main/LICENSE) file in that repository.
 
 Other full texts (Tabler MIT, SIL OFL 1.1, Apache-2.0) are shipped alongside the assets/crates they cover; the release packaging step collects them into `licenses/`.

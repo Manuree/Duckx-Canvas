@@ -391,7 +391,7 @@ pub(super) fn apply_point(
                         &mut pt,
                         handle,
                         matches!(drag.grab, Grab::HandleIn),
-                        !keys.control,
+                        !keys.alt,
                     );
                 }
                 None => {

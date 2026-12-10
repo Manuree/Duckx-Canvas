@@ -57,18 +57,19 @@ use duckx_core::{
     ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms,
     AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, Cardinal, CodeBlock,
     ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
-    DrawStroke, DuplicateObjects, EditorMode, Frame as CanvasFrame, GroupObjects, HandleKeys, Line,
-    LineEndpoint, MakeClippingMask, Markdown, MarkdownFormat, ModalKind, NewObject, NudgeSelection,
-    ObjectId, OneShot, OpReject, OpResult, PasteObjects, PathPoint, Payload, RecentDrawLineStyle,
-    RecentStyles, ReleaseClippingMask, RenameObject, ReorderSelection, ReplaceImageBytes,
-    ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle, Rgba, ScheduledTasks, Session,
-    SetAsciiArtboard, SetBookmark, SetCodeBlock, SetCopyFiles, SetDraw, SetLine, SetMarkdown,
-    SetObjectUrl, SetParents, SetPath, SetPathFromBase, SetScheduledTasks, SetText, SetTodoList,
-    StackMove, StyleClipboard, StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed,
-    ToolKind, Transform2D, UngroupObjects, Vec2, VectorPath, apply_preset_to_payload,
-    apply_style_from_payload, bento_transform_for_box, capture_preset_from_payload, clip_mask_id,
-    code_language_from_extension, compute_bento_layout_with, copy_style_from,
-    default_code_filename, default_markdown_filename, draw_filled_rect,
+    DrawStroke, DuplicateNodeWithWires, DuplicateObjects, EditorMode, Frame as CanvasFrame,
+    GroupObjects, HandleKeys, Line, LineEndpoint, MakeClippingMask, Markdown, MarkdownFormat,
+    ModalKind, NewObject, NudgeSelection, ObjectId, OneShot, OpReject, OpResult, PasteObjects,
+    PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReleaseClippingMask, RenameObject,
+    ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle,
+    Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetCopyFiles,
+    SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath, SetPathFromBase,
+    SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard, StylePresetPayload,
+    StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D, UngroupObjects, Vec2,
+    VectorPath, apply_preset_to_payload, apply_style_from_payload, bento_transform_for_box,
+    capture_preset_from_payload, clip_mask_id, code_language_from_extension,
+    compute_bento_layout_with, copy_style_from, default_code_filename, default_markdown_filename,
+    draw_filled_rect,
     draw_ink::{
         INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
     },
@@ -950,6 +951,7 @@ impl AsciiEditState {
 }
 
 const ZOOM_SETTLE_DELAY: Duration = Duration::from_millis(150);
+const COMIC_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 pub(crate) struct RenderSyncCache {
@@ -958,6 +960,9 @@ pub(crate) struct RenderSyncCache {
     pub(crate) bookmark_entries: Vec<gpui_duckx::BookmarkEntry>,
     pub(crate) last_zoom_at: Option<Instant>,
     pub(crate) zoom_settle_scheduled: bool,
+    pub(crate) last_comic_interact_at: Option<Instant>,
+    pub(crate) comic_settle_scheduled: bool,
+    pub(crate) bake_pump: bool,
 }
 
 impl RenderSyncCache {
@@ -967,6 +972,9 @@ impl RenderSyncCache {
         self.bookmark_entries.clear();
         self.last_zoom_at = None;
         self.zoom_settle_scheduled = false;
+        self.last_comic_interact_at = None;
+        self.comic_settle_scheduled = false;
+        self.bake_pump = false;
     }
 }
 
@@ -1157,6 +1165,44 @@ impl Editor {
         .detach();
     }
 
+    pub(crate) fn is_comic_settling(&self) -> bool {
+        self.render_sync
+            .last_comic_interact_at
+            .is_some_and(|t| t.elapsed() < COMIC_SETTLE_DELAY)
+    }
+
+    pub(crate) fn note_comic_interaction(&mut self, cx: &mut Context<Self>) {
+        self.render_sync.last_comic_interact_at = Some(Instant::now());
+        if self.render_sync.comic_settle_scheduled {
+            return;
+        }
+        self.render_sync.comic_settle_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this
+                    .update(cx, |this, _| {
+                        this.render_sync.last_comic_interact_at.and_then(|t| {
+                            let elapsed = t.elapsed();
+                            (elapsed < COMIC_SETTLE_DELAY).then(|| COMIC_SETTLE_DELAY - elapsed)
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                match wait {
+                    Some(delay) => cx.background_executor().timer(delay).await,
+                    None => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.render_sync.comic_settle_scheduled = false;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     fn publish_theme(&mut self, cx: &mut Context<Self>) {
         set_ui_theme(cx, self.themes.theme.clone(), Density::Desktop);
         self.notify_pip_windows_theme(cx);
@@ -1323,6 +1369,7 @@ impl Editor {
 
     pub(super) fn cancel_asset_placements(&mut self) {
         self.cancel_output_image_place();
+        self.cancel_wire_duplicate();
         self.custom_svg.placing = None;
         self.custom_png.placing = None;
         self.emoji.placing = None;
@@ -1421,6 +1468,7 @@ impl Editor {
         self.last_drag_sample = None;
         self.snap.reset();
         self.cancel_output_image_place();
+        self.cancel_wire_duplicate();
         if id != "path" {
             self.path_edit.pen = None;
         }
@@ -1477,6 +1525,23 @@ impl Editor {
             let _ = this.update(cx, |this, cx| {
                 this.task_ui.pump = false;
                 this.task_ui.anim_phase = (this.task_ui.anim_phase + 0.04).rem_euclid(1.0);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_bake_pump(&mut self, cx: &mut Context<Self>) {
+        if self.render_sync.bake_pump {
+            return;
+        }
+        self.render_sync.bake_pump = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.render_sync.bake_pump = false;
                 cx.notify();
             });
         })

@@ -245,7 +245,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `Switch` | Binary state, `switch.active_bg` |
 | `Checkbox` | Binary & indeterminate (`minus` / `check`) checkbox using `Small` frame & contrast-safe icon foreground; supports `Driven` state |
 | `Slider` | All numeric ranges (opacity, blur, size, radius…) |
-| `NumberInput` (draggable) | Type or drag left/right to change value; supports `.integer()`, `.signed(bool)`, `.scrub_speed(f32)`, and `.fill_width()` |
+| `NumberInput` (draggable) | Type or drag left/right to change value. Drag travel accumulates past the screen edge on Windows, with the pointer held on the field until release or focus loss. Shift scrubs at 10× and Ctrl or Cmd at 0.1×. Supports `.integer()`, `.signed(bool)`, `.scrub_speed(f32)`, and `.fill_width()` |
 | `VectorInput` | Multi-axis vector input (`vec2`, `vec3`, `vec4`, `ivec2`) composing `NumberInput` axes with optional `VectorOrientation`, axis color bars (`vector.x/y/z/w` via `.show_axis_colors(bool)` or explicit `.axis_colors(Vec<Color>)`), per-axis `.axis_disabled`, and a proportional ratio lock (trailing, or between the first two axes via `.link_between(true)`) |
 | `TextInput` | Field tokens |
 | `Dropdown` | Field trigger + floating anchored popover (Large → Medium → Small) with optional search filter, groups/separators, icons/color dots, keyboard nav, auto-flip, compact & driven states |

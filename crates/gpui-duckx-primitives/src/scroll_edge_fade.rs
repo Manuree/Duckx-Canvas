@@ -65,9 +65,7 @@ fn paint_edge_fade(
     base: Color,
     strength: f32,
 ) {
-    if strength <= STRENGTH_EPSILON
-        || bounds.size.width <= px(0.0)
-        || bounds.size.height <= px(0.0)
+    if strength <= STRENGTH_EPSILON || bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0)
     {
         return;
     }

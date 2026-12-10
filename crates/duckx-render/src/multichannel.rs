@@ -206,8 +206,8 @@ fn parse_photoshop_channel_irb(data: &[u8]) -> Vec<String> {
             break;
         }
         pos += padded_name;
-        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-            as usize;
+        let size =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
         if pos + size > data.len() {
             break;
@@ -510,7 +510,8 @@ fn decode_tiff(bytes: &[u8]) -> Result<DecodedImage, String> {
         return Ok(decoded);
     }
 
-    let fallback = image::load_from_memory(bytes).map_err(|e| format!("TIFF decode failed: {e}"))?;
+    let fallback =
+        image::load_from_memory(bytes).map_err(|e| format!("TIFF decode failed: {e}"))?;
     let rgba_img = fallback.to_rgba8();
     Ok(DecodedImage::new_rgba(
         rgba_img.width(),
@@ -563,9 +564,7 @@ fn decode_tiff_rgb_multichannel<R: Read + std::io::Seek>(
         .is_some();
 
     if has_strips {
-        let offsets = dec
-            .find_tag_unsigned_vec::<u64>(Tag::StripOffsets)
-            .ok()??;
+        let offsets = dec.find_tag_unsigned_vec::<u64>(Tag::StripOffsets).ok()??;
         let counts = dec
             .find_tag_unsigned_vec::<u64>(Tag::StripByteCounts)
             .ok()??;
@@ -613,9 +612,7 @@ fn decode_tiff_rgb_multichannel<R: Read + std::io::Seek>(
     } else {
         let tile_w = dec.find_tag_unsigned::<u32>(Tag::TileWidth).ok()?? as usize;
         let tile_h = dec.find_tag_unsigned::<u32>(Tag::TileLength).ok()?? as usize;
-        let offsets = dec
-            .find_tag_unsigned_vec::<u64>(Tag::TileOffsets)
-            .ok()??;
+        let offsets = dec.find_tag_unsigned_vec::<u64>(Tag::TileOffsets).ok()??;
         let counts = dec
             .find_tag_unsigned_vec::<u64>(Tag::TileByteCounts)
             .ok()??;
@@ -909,12 +906,7 @@ fn sanitize_exr_channel_name(raw: &str, index: usize, used: &[String]) -> String
             }
         })
         .collect();
-    if base.is_empty()
-        || matches!(
-            base.to_ascii_uppercase().as_str(),
-            "R" | "G" | "B" | "A"
-        )
-    {
+    if base.is_empty() || matches!(base.to_ascii_uppercase().as_str(), "R" | "G" | "B" | "A") {
         base = format!("Alpha {}", index + 1);
     }
     let mut candidate = base.clone();
@@ -956,18 +948,16 @@ fn decode_exr_channel_map(bytes: &[u8]) -> Vec<(String, String)> {
         if pos + 4 > bytes.len() {
             break;
         }
-        let elen =
-            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
+        let elen = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
         pos += 4;
         if pos + elen + 4 > bytes.len() {
             break;
         }
         let exr_name = String::from_utf8_lossy(&bytes[pos..pos + elen]).into_owned();
         pos += elen;
-        let dlen =
-            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
+        let dlen = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
         pos += 4;
         if pos + dlen > bytes.len() {
             break;
@@ -1185,9 +1175,8 @@ mod tests {
                 name_len + 1
             };
             pos += padded_name;
-            let size =
-                u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-                    as usize;
+            let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
             pos += 4;
             out.push((id, data[pos..pos + size].to_vec()));
             pos += size;
@@ -1287,7 +1276,8 @@ mod tests {
             Some(5)
         );
         assert_eq!(
-            dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).unwrap(),
+            dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
+                .unwrap(),
             Some(vec![8, 8, 8, 8, 8])
         );
         assert_eq!(
@@ -1340,7 +1330,8 @@ mod tests {
             Some(5)
         );
         assert_eq!(
-            dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).unwrap(),
+            dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
+                .unwrap(),
             Some(vec![8, 8, 8, 8, 8])
         );
         assert_eq!(
@@ -1472,11 +1463,7 @@ mod tests {
 
     #[test]
     fn tiff_roundtrips_plain_rgba_without_extra_channels() {
-        let img = DecodedImage::new_rgba(
-            2,
-            1,
-            Arc::from([12, 34, 56, 255, 78, 90, 112, 180]),
-        );
+        let img = DecodedImage::new_rgba(2, 1, Arc::from([12, 34, 56, 255, 78, 90, 112, 180]));
         let tiff_bytes = encode_tiff(&img).expect("encode plain tiff");
         let decoded = decode_image_bytes(&tiff_bytes).expect("decode plain tiff");
         assert_eq!(decoded, img);

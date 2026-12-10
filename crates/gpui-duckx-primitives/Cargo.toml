@@ -10,6 +10,7 @@ description = "Core GPUI widgets built on gpui-duckx-theme tokens and the Floati
 gpui.workspace = true
 gpui-duckx-theme.workspace = true
 image.workspace = true
+raw-window-handle = "0.6"
 smallvec.workspace = true
 
 [target.'cfg(windows)'.dependencies]

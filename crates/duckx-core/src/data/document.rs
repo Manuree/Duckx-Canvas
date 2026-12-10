@@ -1,10 +1,13 @@
 //! Document: objects, payloads, and the asset store (ROADMAP 2.2).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::data::asset::AssetStore;
+use crate::data::group::{group_members, is_group};
 use crate::data::nodes::Connection;
 use crate::data::object::Object;
 use crate::data::payload::{Draw, Image, Line, Payload, Text, VectorPath};
@@ -17,6 +20,51 @@ use crate::data::{
 use crate::id::Arena;
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::{AssetId, ConnectionId, ObjectId, PayloadId};
+
+/// Longest pixel edge produced by canvas rasterization, including the Rasterize node.
+pub const MAX_RASTER_EDGE: u32 = 4096;
+
+/// Pixel size for `pixels_per_unit` over `bounds`.
+///
+/// `scale = pixels_per_unit.min(MAX_RASTER_EDGE / longest_side)`, then each axis
+/// is rounded and clamped to `1..=MAX_RASTER_EDGE`. The long side and the short
+/// side share that reduced scale.
+pub fn raster_pixel_size(bounds: Aabb, pixels_per_unit: f32) -> (u32, u32) {
+    let width = bounds.width().abs();
+    let height = bounds.height().abs();
+    let longest = width.max(height).max(1.0);
+    let ppu = if pixels_per_unit.is_finite() && pixels_per_unit > 0.0 {
+        pixels_per_unit
+    } else {
+        1.0
+    };
+    let long_px = (longest * ppu).min(MAX_RASTER_EDGE as f32).max(1.0);
+    let scale = long_px / longest;
+    let axis = |span: f32| (span * scale).round().clamp(1.0, MAX_RASTER_EDGE as f32) as u32;
+    (axis(width), axis(height))
+}
+
+fn ensure_raster_extent(mut aabb: Aabb, min_extent: f32) -> Aabb {
+    if !aabb.width().is_finite() || aabb.width() < min_extent {
+        let cx = if aabb.min.x.is_finite() && aabb.max.x.is_finite() {
+            (aabb.min.x + aabb.max.x) * 0.5
+        } else {
+            0.0
+        };
+        aabb.min.x = cx - min_extent * 0.5;
+        aabb.max.x = cx + min_extent * 0.5;
+    }
+    if !aabb.height().is_finite() || aabb.height() < min_extent {
+        let cy = if aabb.min.y.is_finite() && aabb.max.y.is_finite() {
+            (aabb.min.y + aabb.max.y) * 0.5
+        } else {
+            0.0
+        };
+        aabb.min.y = cy - min_extent * 0.5;
+        aabb.max.y = cy + min_extent * 0.5;
+    }
+    aabb
+}
 
 /// Failure while editing a [`Document`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +330,91 @@ impl Document {
             }
             Payload::Group(_) => crate::data::group_tight_aabb(self, id),
             _ => Some(transform.world_aabb(payload.size())),
+        }
+    }
+
+    /// World rectangle used by the Rasterize node for both pixel size and drawing.
+    ///
+    /// Starts from [`Self::object_tight_aabb`]. A group is the union of its members'
+    /// raster bounds. A visible path stroke expands the box by half the stroke plus
+    /// one world unit, matching the rasterizer, so the bitmap is not clipped.
+    /// The box is at least 1×1 world units.
+    pub fn object_raster_bounds(&self, id: ObjectId) -> Option<Aabb> {
+        let aabb = if is_group(self, id) {
+            let members = group_members(self, id);
+            if members.is_empty() {
+                self.object_tight_aabb(id)?
+            } else {
+                let mut union: Option<Aabb> = None;
+                for member in members {
+                    let Some(member_bounds) = self.object_raster_bounds(member) else {
+                        continue;
+                    };
+                    union = Some(match union {
+                        Some(acc) => Aabb {
+                            min: Vec2::new(
+                                acc.min.x.min(member_bounds.min.x),
+                                acc.min.y.min(member_bounds.min.y),
+                            ),
+                            max: Vec2::new(
+                                acc.max.x.max(member_bounds.max.x),
+                                acc.max.y.max(member_bounds.max.y),
+                            ),
+                        },
+                        None => member_bounds,
+                    });
+                }
+                union.or_else(|| self.object_tight_aabb(id))?
+            }
+        } else {
+            let mut aabb = self.object_tight_aabb(id)?;
+            if let Some(Payload::Path(path)) = self.object_payload_ref(id)
+                && path.stroke_width > 0.0
+                && path.stroke.a > 0.001
+            {
+                let pad = path.stroke_width * 0.5 + 1.0;
+                aabb = Aabb {
+                    min: Vec2::new(aabb.min.x - pad, aabb.min.y - pad),
+                    max: Vec2::new(aabb.max.x + pad, aabb.max.y + pad),
+                };
+            }
+            aabb
+        };
+        Some(ensure_raster_extent(aabb, 1.0))
+    }
+
+    /// Changes when a Rasterize source's pixels would change.
+    ///
+    /// Content generation covers text, path, and style edits. A group includes
+    /// every member in paint order, plus each member's translation, so a child
+    /// edit or a shuffle inside the group invalidates it. The root object's
+    /// own translation is left out because the bitmap is cropped to its bounds.
+    pub fn raster_source_stamp(&self, id: ObjectId) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.hash_raster_source(id, &mut hasher, false);
+        hasher.finish()
+    }
+
+    fn hash_raster_source(&self, id: ObjectId, hasher: &mut impl Hasher, hash_translation: bool) {
+        let Some(object) = self.object(id) else {
+            return;
+        };
+        object.generation().hash(hasher);
+        let transform = object.transform();
+        transform.scale.x.to_bits().hash(hasher);
+        transform.scale.y.to_bits().hash(hasher);
+        transform.rotation.to_bits().hash(hasher);
+        if hash_translation {
+            transform.translation.x.to_bits().hash(hasher);
+            transform.translation.y.to_bits().hash(hasher);
+        }
+        if !is_group(self, id) {
+            return;
+        }
+        let members = group_members(self, id);
+        members.len().hash(hasher);
+        for member in members {
+            self.hash_raster_source(member, hasher, true);
         }
     }
 

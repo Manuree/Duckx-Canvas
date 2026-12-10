@@ -11,12 +11,12 @@ use gpui::{
     point, px, size,
 };
 use gpui_duckx::{
-    Combobox, Density, DropdownItem, DropdownOption, Theme, canvas_safe_insets,
-    socket_picker_at_cursor, to_hsla, wire_bezier_point,
+    Combobox, Density, DropdownItem, DropdownOption, Theme, WIRE_HIT_TOLERANCE_PX,
+    canvas_safe_insets, socket_picker_at_cursor, to_hsla, wire_bezier_point,
 };
 
 use super::Editor;
-use super::nodes::{NodeToolMode, WirePlacePicker, object_screen_bounds};
+use super::nodes::{NodeToolMode, WirePlacePicker};
 
 const PLACE_MENU_W: f32 = 280.0;
 const PLACE_MENU_H: f32 = 360.0;
@@ -228,7 +228,7 @@ impl Editor {
         doc.wire_splice(conn, &node.params).connects()
     }
 
-    /// Returns the compatible wire overlapped by the currently dragged single node, if any.
+    /// Returns the compatible wire under the pointer while one node is being translated.
     pub(crate) fn drag_splice_wire(&self) -> Option<ConnectionId> {
         if !self.session.modal_translate_moved() {
             return None;
@@ -245,9 +245,11 @@ impl Editor {
         if !matches!(doc.object_payload(node_id), Some(Payload::Node(_))) {
             return None;
         }
-        let viewport = self.session.context().viewport();
-        let bounds = object_screen_bounds(doc, viewport, node_id)?;
-        let mut best: Option<(ConnectionId, f32)> = None;
+        let Some(cursor) = self.last_cursor_screen else {
+            return None;
+        };
+        let cursor = point(px(cursor.x), px(cursor.y));
+        let mut wires = Vec::new();
         for (cid, conn) in doc.iter_connections() {
             if !doc.wire_splice_for_node(node_id, conn).connects() {
                 continue;
@@ -255,14 +257,9 @@ impl Editor {
             let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
                 continue;
             };
-            let Some(dist_sq) = wire_bounds_distance_sq(from_pt, to_pt, bounds) else {
-                continue;
-            };
-            if best.is_none_or(|(_, best_dist)| dist_sq < best_dist) {
-                best = Some((cid, dist_sq));
-            }
+            wires.push((cid, from_pt, to_pt));
         }
-        best.map(|(cid, _)| cid)
+        closest_wire_within_tolerance(&wires, cursor, px(WIRE_HIT_TOLERANCE_PX))
     }
 
     pub(crate) fn wire_place_combobox(
@@ -364,6 +361,7 @@ fn socket_ui_to_core(ty: gpui_duckx::SocketTypeUi) -> SocketType {
         gpui_duckx::SocketTypeUi::Bool => SocketType::Bool,
         gpui_duckx::SocketTypeUi::Path => SocketType::Path,
         gpui_duckx::SocketTypeUi::Style => SocketType::Style,
+        gpui_duckx::SocketTypeUi::Object => SocketType::Object,
     }
 }
 
@@ -493,53 +491,6 @@ fn paint_hover_quad(
 
 const DRAG_WIRE_SAMPLE_STEPS: usize = 24;
 
-fn segment_intersects_aabb(
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    min_x: f32,
-    min_y: f32,
-    max_x: f32,
-    max_y: f32,
-) -> bool {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let mut t0 = 0.0_f32;
-    let mut t1 = 1.0_f32;
-    let checks = [
-        (-dx, ax - min_x),
-        (dx, max_x - ax),
-        (-dy, ay - min_y),
-        (dy, max_y - ay),
-    ];
-    for (p, q) in checks {
-        if p.abs() <= 1e-6 {
-            if q < 0.0 {
-                return false;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return false;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return false;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
-        }
-    }
-    t0 <= t1
-}
-
 fn point_to_segment_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let abx = bx - ax;
     let aby = by - ay;
@@ -556,35 +507,40 @@ fn point_to_segment_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32
     dx * dx + dy * dy
 }
 
-pub(super) fn wire_bounds_distance_sq(
-    from: Point<Pixels>,
-    to: Point<Pixels>,
-    bounds: Bounds<Pixels>,
-) -> Option<f32> {
-    let min_x = bounds.left().as_f32();
-    let max_x = bounds.right().as_f32();
-    let min_y = bounds.top().as_f32();
-    let max_y = bounds.bottom().as_f32();
-    if max_x < min_x || max_y < min_y {
-        return None;
-    }
-    let cx = (min_x + max_x) * 0.5;
-    let cy = (min_y + max_y) * 0.5;
-    let mut best_dist_sq: Option<f32> = None;
-    let mut prev = wire_bezier_point(from, to, 0.0);
-    for i in 1..=DRAG_WIRE_SAMPLE_STEPS {
-        let next = wire_bezier_point(from, to, i as f32 / DRAG_WIRE_SAMPLE_STEPS as f32);
-        let ax = prev.x.as_f32();
-        let ay = prev.y.as_f32();
-        let bx = next.x.as_f32();
-        let by = next.y.as_f32();
-        if segment_intersects_aabb(ax, ay, bx, by, min_x, min_y, max_x, max_y) {
-            let d = point_to_segment_dist_sq(cx, cy, ax, ay, bx, by);
-            best_dist_sq = Some(best_dist_sq.map_or(d, |cur| cur.min(d)));
+/// Closest wire whose sampled curve is within `tolerance` of `cursor`.
+fn closest_wire_within_tolerance<Id: Copy>(
+    wires: &[(Id, Point<Pixels>, Point<Pixels>)],
+    cursor: Point<Pixels>,
+    tolerance: Pixels,
+) -> Option<Id> {
+    let tol = tolerance.as_f32().max(0.0);
+    let tol_sq = tol * tol;
+    let cx = cursor.x.as_f32();
+    let cy = cursor.y.as_f32();
+    let mut best: Option<(Id, f32)> = None;
+    for &(id, from, to) in wires {
+        let mut dist_sq = f32::INFINITY;
+        let mut prev = wire_bezier_point(from, to, 0.0);
+        for step in 1..=DRAG_WIRE_SAMPLE_STEPS {
+            let next = wire_bezier_point(from, to, step as f32 / DRAG_WIRE_SAMPLE_STEPS as f32);
+            let segment_sq = point_to_segment_dist_sq(
+                cx,
+                cy,
+                prev.x.as_f32(),
+                prev.y.as_f32(),
+                next.x.as_f32(),
+                next.y.as_f32(),
+            );
+            if segment_sq < dist_sq {
+                dist_sq = segment_sq;
+            }
+            prev = next;
         }
-        prev = next;
+        if dist_sq <= tol_sq && best.is_none_or(|(_, best_sq)| dist_sq < best_sq) {
+            best = Some((id, dist_sq));
+        }
     }
-    best_dist_sq
+    best.map(|(id, _)| id)
 }
 
 #[cfg(test)]
@@ -623,24 +579,39 @@ mod tests {
     }
 
     #[test]
-    fn wire_bounds_distance_sq_detects_straight_and_curved_crossings_and_ranks_center() {
-        let from = point(px(0.0), px(100.0));
-        let to = point(px(400.0), px(100.0));
-        let centered = Bounds::new(point(px(150.0), px(70.0)), size(px(100.0), px(60.0)));
-        let grazing = Bounds::new(point(px(150.0), px(98.0)), size(px(100.0), px(60.0)));
-        let clear = Bounds::new(point(px(150.0), px(140.0)), size(px(100.0), px(60.0)));
+    fn straight_wire_accepts_a_pointer_on_the_curve_and_rejects_one_thirty_px_away() {
+        let wires = [(1u32, point(px(0.0), px(100.0)), point(px(400.0), px(100.0)))];
+        let tolerance = px(8.0);
+        assert_eq!(
+            closest_wire_within_tolerance(&wires, point(px(200.0), px(100.0)), tolerance),
+            Some(1)
+        );
+        // (200, 130) is 30px from the wire, outside the 8px hit tolerance.
+        // That point sits inside the old grazing node bounds, which started at y=98 with height 60.
+        // Those bounds used to splice because the wire crossed the node body.
+        assert_eq!(
+            closest_wire_within_tolerance(&wires, point(px(200.0), px(130.0)), tolerance),
+            None
+        );
+    }
 
-        let d_center = wire_bounds_distance_sq(from, to, centered).expect("straight wire crosses");
-        let d_graze = wire_bounds_distance_sq(from, to, grazing).expect("grazing wire crosses");
-        assert!(d_center < d_graze);
-        assert!(wire_bounds_distance_sq(from, to, clear).is_none());
-
-        // Curved S-bend wire between vertically offset sockets.
-        let curved_from = point(px(0.0), px(50.0));
-        let curved_to = point(px(300.0), px(250.0));
-        let mid_bounds = Bounds::new(point(px(110.0), px(120.0)), size(px(80.0), px(60.0)));
-        let off_bounds = Bounds::new(point(px(110.0), px(0.0)), size(px(80.0), px(40.0)));
-        assert!(wire_bounds_distance_sq(curved_from, curved_to, mid_bounds).is_some());
-        assert!(wire_bounds_distance_sq(curved_from, curved_to, off_bounds).is_none());
+    #[test]
+    fn nearer_wire_wins_when_two_curves_are_inside_the_hit_tolerance() {
+        let wires = [
+            (
+                100u32,
+                point(px(0.0), px(100.0)),
+                point(px(400.0), px(100.0)),
+            ),
+            (
+                106u32,
+                point(px(0.0), px(106.0)),
+                point(px(400.0), px(106.0)),
+            ),
+        ];
+        assert_eq!(
+            closest_wire_within_tolerance(&wires, point(px(200.0), px(106.0)), px(8.0)),
+            Some(106)
+        );
     }
 }

@@ -504,7 +504,8 @@ impl SubPath {
                     next_points[in_idx[next]].handle_in = None;
                 } else if t1 > t0 + 1e-6 {
                     let trimmed = self.segment(seg_idx).subsegment(t0..t1);
-                    next_points[out_idx[seg_idx]].handle_out = clean_offset(trimmed.p1 - trimmed.p0);
+                    next_points[out_idx[seg_idx]].handle_out =
+                        clean_offset(trimmed.p1 - trimmed.p0);
                     next_points[in_idx[next]].handle_in = clean_offset(trimmed.p2 - trimmed.p3);
                 } else {
                     next_points[out_idx[seg_idx]].handle_out = None;

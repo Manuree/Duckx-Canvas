@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{AssetId, ObjectId};
 use crate::data::{CopyFilesNodeStatus, CopyFilesSummaryStatus, Payload, PipState};
 use crate::host::TextMeasurer;
 use crate::math::Vec2;
 use crate::session::Session;
+use crate::{AssetId, ObjectId};
 
 /// Transient runtime/UI state fields for [`crate::data::CopyFiles`] that can
 /// be synchronized via [`Session::sync_copy_files_runtime_state`] without
@@ -177,11 +177,7 @@ impl Session {
     ///
     /// Returns `true` when the path changed (and bumps the document epoch / marks dirty).
     /// Returns `false` when the object is missing/locked or already matches.
-    pub fn overwrite_path_from_node(
-        &mut self,
-        id: ObjectId,
-        next: crate::VectorPath,
-    ) -> bool {
+    pub fn overwrite_path_from_node(&mut self, id: ObjectId, next: crate::VectorPath) -> bool {
         if self.is_payload_locked_by_modal(id) || !next.is_valid() {
             return false;
         }
@@ -193,6 +189,54 @@ impl Session {
         }
         existing.geometry = next.geometry;
         existing.fill = next.fill;
+        if self.document.replace_payload(id, Payload::Path(existing)) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Overwrites a canvas path's geometry and paint from a Fill & Stroke node.
+    ///
+    /// Geometry, corner radius, fill, stroke, and dash travel with `next`. The path's
+    /// link stays. Returns `false` when the object is missing, locked, or already matches.
+    pub fn overwrite_styled_path_from_node(
+        &mut self,
+        id: ObjectId,
+        next: crate::VectorPath,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) || !next.is_valid() {
+            return false;
+        }
+        let Some(Payload::Path(mut existing)) = self.document.object_payload(id) else {
+            return false;
+        };
+        if existing.geometry == next.geometry
+            && existing.corner_radius == next.corner_radius
+            && existing.fill == next.fill
+            && existing.stroke == next.stroke
+            && existing.stroke_width == next.stroke_width
+            && existing.stroke_cap == next.stroke_cap
+            && existing.stroke_join == next.stroke_join
+            && existing.stroke_miter_limit == next.stroke_miter_limit
+            && existing.border_dashed == next.border_dashed
+            && existing.border_dash_length == next.border_dash_length
+            && existing.border_dash_gap == next.border_dash_gap
+        {
+            return false;
+        }
+        existing.geometry = next.geometry;
+        existing.corner_radius = next.corner_radius;
+        existing.fill = next.fill;
+        existing.stroke = next.stroke;
+        existing.stroke_width = next.stroke_width;
+        existing.stroke_cap = next.stroke_cap;
+        existing.stroke_join = next.stroke_join;
+        existing.stroke_miter_limit = next.stroke_miter_limit;
+        existing.border_dashed = next.border_dashed;
+        existing.border_dash_length = next.border_dash_length;
+        existing.border_dash_gap = next.border_dash_gap;
         if self.document.replace_payload(id, Payload::Path(existing)) {
             self.mark_dirty();
             true
@@ -225,7 +269,8 @@ impl Session {
             if self.is_payload_locked_by_modal(id) {
                 continue;
             }
-            if let Some(Payload::AsciiArtboard(ascii)) = self.document.payload_ref(object.payload()) {
+            if let Some(Payload::AsciiArtboard(ascii)) = self.document.payload_ref(object.payload())
+            {
                 let key = ascii.font_size.to_bits();
                 let cell = *cache
                     .entry(key)

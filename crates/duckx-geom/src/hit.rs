@@ -91,9 +91,11 @@ pub fn intersects_rect(path: &PathData, r: Rect) -> bool {
         Line::new((norm_r.x1, norm_r.y1), (norm_r.x0, norm_r.y1)),
         Line::new((norm_r.x0, norm_r.y1), (norm_r.x0, norm_r.y0)),
     ];
-    path.to_bezpath()
-        .segments()
-        .any(|seg| edges.iter().any(|edge| !seg.intersect_line(*edge).is_empty()))
+    path.to_bezpath().segments().any(|seg| {
+        edges
+            .iter()
+            .any(|edge| !seg.intersect_line(*edge).is_empty())
+    })
 }
 
 fn closed_bezpath(path: &BezPath) -> Cow<'_, BezPath> {

@@ -383,7 +383,7 @@ impl Editor {
         } else {
             None
         };
-        let snapped = self.snap_world(constrained, &siblings, axis, keys.alt);
+        let snapped = self.snap_world(constrained, &siblings, axis, keys.control);
         (
             snapped,
             GestureKeys {

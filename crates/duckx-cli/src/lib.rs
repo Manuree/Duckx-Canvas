@@ -7,12 +7,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use duckx_core::{
-    Command, Document, NodeKind, ObjectId, Payload, SaveOptions, Session, Vec2,
-    load_duckx_package, save_duckx_to_path,
+    Command, Document, NodeKind, ObjectId, Payload, SaveOptions, Session, Vec2, load_duckx_package,
+    save_duckx_to_path,
 };
 use duckx_render::{
-    DocumentRasterOptions, EvalResolution, NodeEvalSnapshot, RasterFormat, discover_bundled_fonts_in,
-    eval_snapshot_blocking, rasterize_document_objects,
+    DocumentRasterOptions, EvalResolution, NodeEvalSnapshot, RasterFormat,
+    discover_bundled_fonts_in, eval_snapshot_blocking, rasterize_document_objects,
 };
 use serde::Serialize;
 
@@ -151,8 +151,8 @@ fn cmd_inspect(args: &[String]) -> Result<String, String> {
         }
     }
     let path = path.ok_or_else(|| "Missing <file.duckx> for `inspect`".to_string())?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
     let loaded = load_duckx_package(&bytes)
         .map_err(|e| format!("Failed to parse `{}`: {e}", path.display()))?;
     let report = build_inspect_report(&loaded.document);
@@ -230,8 +230,8 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
     let input = input.ok_or("Missing <file.duckx> for `export`")?;
     let out_path = out_path.ok_or("Missing `--out <path>` for `export`")?;
     let format = format_from_path(&out_path)?;
-    let bytes = std::fs::read(&input)
-        .map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
+    let bytes =
+        std::fs::read(&input).map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
     let loaded = load_duckx_package(&bytes)
         .map_err(|e| format!("Failed to parse `{}`: {e}", input.display()))?;
 
@@ -325,16 +325,21 @@ fn cmd_render_node(args: &[String]) -> Result<String, String> {
     let input = input.ok_or("Missing <file.duckx> for `render-node`")?;
     let out_path = out_path.ok_or("Missing `--out <path>` for `render-node`")?;
     let format = format_from_path(&out_path)?;
-    let bytes = std::fs::read(&input)
-        .map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
+    let bytes =
+        std::fs::read(&input).map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
     let loaded = load_duckx_package(&bytes)
         .map_err(|e| format!("Failed to parse `{}`: {e}", input.display()))?;
     let sink_id = find_sink(&loaded.document, sink.as_deref())?;
-    let snapshot =
-        NodeEvalSnapshot::capture(&loaded.document, sink_id, EvalResolution::Full, None, |_| {
-            None
-        })
-        .ok_or_else(|| "Selected node is not a valid ImageOutput sink".to_string())?;
+    let fonts = discover_fonts_near_cwd();
+    let snapshot = NodeEvalSnapshot::capture_with_fonts(
+        &loaded.document,
+        sink_id,
+        EvalResolution::Full,
+        None,
+        |_| None,
+        &fonts,
+    )
+    .ok_or_else(|| "Selected node is not a valid ImageOutput sink".to_string())?;
     let decoded = eval_snapshot_blocking(&snapshot, None)?;
     let encoded = format.encode_rgba(decoded.width, decoded.height, &decoded.rgba)?;
     if let Some(parent) = out_path.parent()
@@ -406,8 +411,8 @@ fn cmd_exec(args: &[String]) -> Result<String, String> {
         vec![serde_json::from_str(&raw_json).map_err(|e| format!("Invalid command JSON: {e}"))?]
     };
 
-    let bytes = std::fs::read(&input)
-        .map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
+    let bytes =
+        std::fs::read(&input).map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
     let loaded = load_duckx_package(&bytes)
         .map_err(|e| format!("Failed to parse `{}`: {e}", input.display()))?;
 
@@ -437,8 +442,8 @@ fn cmd_ocr(args: &[String]) -> Result<String, String> {
     let image_path = args
         .first()
         .ok_or_else(|| "Missing <image-path> for `ocr`".to_string())?;
-    let bytes = std::fs::read(image_path)
-        .map_err(|e| format!("Failed to read `{image_path}`: {e}"))?;
+    let bytes =
+        std::fs::read(image_path).map_err(|e| format!("Failed to read `{image_path}`: {e}"))?;
     duckx_services::ocr::run_ocr_blocking(&bytes)
 }
 

@@ -251,6 +251,9 @@ impl Editor {
             .is_done()
         {
             self.checkpoint_recent_style(id);
+            if coalesce {
+                self.note_comic_interaction(cx);
+            }
             cx.notify();
         }
     }
@@ -283,6 +286,9 @@ impl Editor {
             if after != before {
                 updates.push((id, Payload::ComicGrid(after)));
             }
+        }
+        if coalesce && !updates.is_empty() {
+            self.note_comic_interaction(cx);
         }
         self.commit_style_updates(updates, coalesce, cx);
     }
@@ -700,6 +706,7 @@ impl Editor {
                 grid,
                 coalesce: true,
             });
+            self.note_comic_interaction(cx);
             cx.notify();
         }
         true

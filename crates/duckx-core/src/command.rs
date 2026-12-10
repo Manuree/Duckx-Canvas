@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ObjectId;
 use crate::data::{CustomNodeData, NodeParams, NodePayload, SocketKey, Text, VectorPath};
 use crate::math::{Transform2D, Vec2};
 use crate::ops::{
@@ -12,7 +13,6 @@ use crate::ops::{
     RenameObject, SetDocumentMeta, SetObjectMeta,
 };
 use crate::session::Session;
-use crate::ObjectId;
 
 /// Serializable high-level edit command executable against a [`Session`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -226,7 +226,9 @@ impl Session {
                     parent,
                 }) {
                     OpResult::Done(id) => id,
-                    OpResult::Rejected(r) => return Err(format!("add_custom_node rejected: {r:?}")),
+                    OpResult::Rejected(r) => {
+                        return Err(format!("add_custom_node rejected: {r:?}"));
+                    }
                 };
                 let key = self
                     .document()
@@ -425,11 +427,36 @@ mod tests {
         assert!(session.abort_transaction());
         let box_id = session.document().object_by_key(&keys[0]).unwrap();
         assert_eq!(session.document().object(box_id).unwrap().name(), "BoxA");
-        assert!(session.document().object(box_id).unwrap().meta_get("plugin.tag").is_none());
+        assert!(
+            session
+                .document()
+                .object(box_id)
+                .unwrap()
+                .meta_get("plugin.tag")
+                .is_none()
+        );
 
         let events = session.drain_events();
-        assert!(events.iter().any(|e| matches!(e, SessionEvent::Committed { kind: CommittedEdit::Transaction, .. })));
-        assert!(events.iter().any(|e| matches!(e, SessionEvent::Undone { kind: CommittedEdit::Transaction, .. })));
-        assert!(events.iter().any(|e| matches!(e, SessionEvent::Redone { kind: CommittedEdit::Transaction, .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Committed {
+                kind: CommittedEdit::Transaction,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Undone {
+                kind: CommittedEdit::Transaction,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Redone {
+                kind: CommittedEdit::Transaction,
+                ..
+            }
+        )));
     }
 }

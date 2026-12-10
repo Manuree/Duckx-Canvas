@@ -423,7 +423,8 @@ impl Session {
             return false;
         };
         let kind = change.kind;
-        let affected_ids: Vec<ObjectId> = change.deltas.iter().filter_map(ObjectDelta::id).collect();
+        let affected_ids: Vec<ObjectId> =
+            change.deltas.iter().filter_map(ObjectDelta::id).collect();
         self.epoch = change.epoch_before;
         apply(self, &change, true);
         self.history.push_redo(change);
@@ -446,7 +447,8 @@ impl Session {
             return false;
         };
         let kind = change.kind;
-        let affected_ids: Vec<ObjectId> = change.deltas.iter().filter_map(ObjectDelta::id).collect();
+        let affected_ids: Vec<ObjectId> =
+            change.deltas.iter().filter_map(ObjectDelta::id).collect();
         self.epoch = change.epoch_after;
         apply(self, &change, false);
         self.history.push_undo(change);

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::SharedString;
 use gpui_duckx::{
-    AppConfig, Color, FrameTokens, SettingsModalProps, SettingsTab, Theme, ThemeCatalog,
-    ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry,
-    ThemeListItem, UserColorPalette, save_theme_file, slugify_theme_name,
+    AppConfig, Color, FrameTokens, LinearGradient, SettingsModalProps, SettingsTab, Theme,
+    ThemeCatalog, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus,
+    ThemeEntry, ThemeListItem, UserColorPalette, save_theme_file, slugify_theme_name,
 };
 
 pub enum ThemeEffect {
@@ -108,6 +108,26 @@ impl ThemeHost {
 
     pub fn remove_palette_color(&mut self, color: Color) -> bool {
         if !self.color_palette.remove_color(color) {
+            return false;
+        }
+        self.save_color_palette();
+        true
+    }
+
+    pub fn custom_palette_gradients(&self) -> Vec<LinearGradient> {
+        self.color_palette.gradients().to_vec()
+    }
+
+    pub fn add_palette_gradient(&mut self, gradient: LinearGradient) -> bool {
+        if !self.color_palette.add_gradient(gradient) {
+            return false;
+        }
+        self.save_color_palette();
+        true
+    }
+
+    pub fn remove_palette_gradient(&mut self, gradient: &LinearGradient) -> bool {
+        if !self.color_palette.remove_gradient(gradient) {
             return false;
         }
         self.save_color_palette();

@@ -389,10 +389,8 @@ mod tests {
     impl TempTestDir {
         fn new(tag: &str) -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "duckx_svc_scan_{tag}_{}_{seq}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("duckx_svc_scan_{tag}_{}_{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)

@@ -88,7 +88,7 @@ impl Editor {
         &mut self,
         pointer: CanvasPointer,
         world: Vec2,
-        alt: bool,
+        control: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -130,7 +130,7 @@ impl Editor {
                 self.arm_pen(draft, window, cx);
                 return;
             }
-            if alt && let Some(index) = hit_draft_anchor(&draft.points, screen, to_screen) {
+            if control && let Some(index) = hit_draft_anchor(&draft.points, screen, to_screen) {
                 let anchor = draft.points[index].anchor;
                 draft.close_hover = false;
                 draft.drag = Some(PenDrag::Move {
@@ -155,7 +155,7 @@ impl Editor {
             at = snap_axis(origin, world);
         }
         let axis = locked.map(|origin| Vec2::new(at.x - origin.x, at.y - origin.y));
-        at = self.snap_world(at, &siblings, axis, alt);
+        at = self.snap_world(at, &siblings, axis, control);
         draft.redo.clear();
         draft.close_hover = false;
         draft.points.push(PathPoint::corner(at));
@@ -200,7 +200,7 @@ impl Editor {
                     .filter(|(i, _)| *i != index)
                     .map(|(_, point)| *point)
                     .collect();
-                Some((index, self.snap_world(next, &siblings, None, keys.alt)))
+                Some((index, self.snap_world(next, &siblings, None, keys.control)))
             }
             None => {
                 let mut cursor = if keys.shift
@@ -214,7 +214,7 @@ impl Editor {
                     .last()
                     .filter(|_| keys.shift)
                     .map(|origin| Vec2::new(cursor.x - origin.x, cursor.y - origin.y));
-                cursor = self.snap_world(cursor, &anchors, axis, keys.alt);
+                cursor = self.snap_world(cursor, &anchors, axis, keys.control);
                 Some((usize::MAX, cursor))
             }
             _ => None,
@@ -254,12 +254,12 @@ impl Editor {
                     let handle = Vec2::new(tip.x - anchor.x, tip.y - anchor.y);
                     let point = &mut pen.points[index];
                     if closing {
-                        set_draft_handle(point, handle, true, !keys.control);
+                        set_draft_handle(point, handle, true, !keys.alt);
                     } else if index == 0 {
                         point.handle_out = Some(handle);
                         point.handle_in = None;
                     } else {
-                        set_draft_handle(point, handle, false, !keys.control);
+                        set_draft_handle(point, handle, false, !keys.alt);
                     }
                 }
             }
@@ -272,7 +272,7 @@ impl Editor {
                         world
                     };
                     let handle = Vec2::new(tip.x - anchor.x, tip.y - anchor.y);
-                    set_draft_handle(&mut pen.points[index], handle, inbound, !keys.control);
+                    set_draft_handle(&mut pen.points[index], handle, inbound, !keys.alt);
                 }
             }
             Some(PenDrag::Move { .. }) => {}
@@ -589,7 +589,7 @@ impl Editor {
             pointer.position.y.as_f32(),
         ));
         if self.path_edit.tool != PathEditTool::Select {
-            self.pen_edit_click(pointer, world, window.modifiers().alt, window, cx);
+            self.pen_edit_click(pointer, world, window.modifiers().control, window, cx);
             return;
         }
         let Some((id, path, transform)) = self.selected_path() else {
@@ -731,7 +731,7 @@ impl Editor {
         &mut self,
         pointer: CanvasPointer,
         world: Vec2,
-        alt: bool,
+        control: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -755,7 +755,7 @@ impl Editor {
                         close_hover: false,
                     });
                 }
-                self.pen_down(pointer, world, alt, window, cx);
+                self.pen_down(pointer, world, control, window, cx);
             }
             PathEditTool::AddPoint => self.insert_point_at(screen, cx),
             PathEditTool::DeletePoint => self.delete_point_at(screen, cx),

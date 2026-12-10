@@ -8,7 +8,9 @@ pub mod algorithms;
 mod alpha;
 mod comic;
 mod decode;
+mod depth_of_field;
 mod document_raster;
+mod fill_stroke;
 mod masked_image;
 mod multichannel;
 mod node_eval;
@@ -21,20 +23,23 @@ mod text_outline;
 
 pub use alpha::{
     GPU_IMAGE_EDGE_PAD, MAX_PADDED_GPU_EDGE, bleed_bgra_transparent_rgb, fit_thumbnail_dimensions,
-    pad_bgra_edge_clamp, resize_rgba_premultiplied, rgba_to_gpu_bgra,
-    rgba_to_gpu_bgra_cancellable,
+    pad_bgra_edge_clamp, resize_rgba_premultiplied, rgba_to_gpu_bgra, rgba_to_gpu_bgra_cancellable,
 };
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
+pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel};
 pub use document_raster::{
     CollectedRasterItems, DocumentRasterOptions, clipped_image_raster_item,
     collect_document_raster_items, discover_bundled_fonts_in, is_rasterizable,
     rasterize_document_objects, rasterize_output_name, resolve_rasterize_ids,
 };
+pub use duckx_core::MAX_RASTER_EDGE;
+pub use fill_stroke::{
+    FillStrokePaint, fill_stroke_paint, fill_stroke_source_stamp, styled_path_from_fill_stroke,
+};
 pub use masked_image::{
     BakedMaskedImage, Coverage, FitMode, MaskShape, MaskedImageOptions, rasterize_mask_coverage,
     rasterize_masked_image,
 };
-pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel};
 pub use multichannel::{
     decode_image_bytes, encode_exr, encode_tiff, image_dimensions_from_bytes, is_exr_bytes,
     is_tiff_bytes,
@@ -44,16 +49,16 @@ pub use node_eval::{
     NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, SourceImageInput, encode_decoded_asset,
     eval_snapshot_blocking,
 };
+pub use rasterize::{
+    ComicRasterSource, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
+    rasterize_items, rasterize_items_exact, rasterize_items_masked_rgba,
+};
 pub use svg::{
     MAX_SVG_BYTES, SvgTree, SvgVectorImport, parse_svg_tree, rasterize_svg_bgra,
     rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector, svg_to_vector_in_world,
     vector_paths_to_svg,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
-pub use rasterize::{
-    ComicRasterSource, MAX_RASTER_EDGE, RasterFormat, RasterItem, RasterItemKind, RasterOutput,
-    RasterTextFont, rasterize_items, rasterize_items_masked_rgba,
-};
 pub use text_engine::{
     FontFamilyInfo, align_to_cosmic, build_text_buffer, is_text_engine_ready, list_font_families,
     measure_rich_text_max_line_width, measure_text_max_line_width, resolve_font_family,

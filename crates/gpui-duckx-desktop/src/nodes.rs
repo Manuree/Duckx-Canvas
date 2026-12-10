@@ -331,10 +331,11 @@ pub enum SocketTypeUi {
     Bool,
     Path,
     Style,
+    Object,
 }
 
 impl SocketTypeUi {
-    pub const ALL: [SocketTypeUi; 8] = [
+    pub const ALL: [SocketTypeUi; 9] = [
         SocketTypeUi::Number,
         SocketTypeUi::Text,
         SocketTypeUi::Color,
@@ -343,6 +344,7 @@ impl SocketTypeUi {
         SocketTypeUi::Bool,
         SocketTypeUi::Path,
         SocketTypeUi::Style,
+        SocketTypeUi::Object,
     ];
 
     pub fn label(self) -> &'static str {
@@ -355,6 +357,7 @@ impl SocketTypeUi {
             SocketTypeUi::Bool => "Bool",
             SocketTypeUi::Path => "Path",
             SocketTypeUi::Style => "Style",
+            SocketTypeUi::Object => "Object",
         }
     }
 
@@ -366,7 +369,7 @@ impl SocketTypeUi {
             SocketTypeUi::Image => theme.node.socket.image,
             SocketTypeUi::Vec2 => theme.node.socket.vec2,
             SocketTypeUi::Bool => theme.node.socket.bool,
-            SocketTypeUi::Path => theme.node.socket.path,
+            SocketTypeUi::Path | SocketTypeUi::Object => theme.node.socket.path,
             SocketTypeUi::Style => theme.node.socket.style,
         }
     }

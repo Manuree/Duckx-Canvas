@@ -167,9 +167,14 @@ impl Transform2D {
     pub fn to_affine(self, size: Vec2) -> duckx_geom::Affine {
         let px = f64::from(size.x) * 0.5;
         let py = f64::from(size.y) * 0.5;
-        duckx_geom::Affine::translate((px + f64::from(self.translation.x), py + f64::from(self.translation.y)))
-            * duckx_geom::Affine::rotate(f64::from(self.rotation))
-            * duckx_geom::Affine::scale_non_uniform(f64::from(self.scale.x), f64::from(self.scale.y))
+        duckx_geom::Affine::translate((
+            px + f64::from(self.translation.x),
+            py + f64::from(self.translation.y),
+        )) * duckx_geom::Affine::rotate(f64::from(self.rotation))
+            * duckx_geom::Affine::scale_non_uniform(
+                f64::from(self.scale.x),
+                f64::from(self.scale.y),
+            )
             * duckx_geom::Affine::translate((-px, -py))
     }
 }

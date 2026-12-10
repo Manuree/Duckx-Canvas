@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use gpui::{Bounds, Corners, PathBuilder, Pixels, Point, RenderImage, Window, point, px};
+use gpui::{
+    Bounds, ContentMask, Corners, PathBuilder, Pixels, Point, RenderImage, Window, point, px,
+};
 use gpui_duckx_primitives::to_hsla;
 use gpui_duckx_theme::Color;
 
@@ -15,8 +17,12 @@ pub struct CanvasComicPanelImage {
     pub texture: Arc<RenderImage>,
     /// Duplicated edge-clamp border padding (in texels per side) baked into `texture`.
     pub edge_pad: u32,
-    /// Stage-local destination bounds for the pre-baked panel texture.
+    /// Stage-local destination bounds for the painted image (full cover-fitted rect when
+    /// `clip_bounds` is `Some`, or the pre-baked panel texture bounds when `clip_bounds` is `None`).
     pub bounds: Bounds<Pixels>,
+    /// Optional stage-local rectangular clip bounds for direct GPU cover-fit/pan/zoom rendering
+    /// without CPU rebaking.
+    pub clip_bounds: Option<Bounds<Pixels>>,
 }
 
 /// One panel polygon in stage-local coordinates.
@@ -166,13 +172,61 @@ pub(crate) fn paint_canvas_comic_grid(
                 ),
                 size: img.bounds.size,
             };
-            crate::clamped_image::paint_clamped_image(
-                window,
-                dst,
-                Corners::all(px(0.0)),
-                Arc::clone(&img.texture),
-                img.edge_pad,
-            );
+            if let Some(clip) = img.clip_bounds {
+                let clip_dst = Bounds {
+                    origin: point(
+                        stage.origin.x + clip.origin.x,
+                        stage.origin.y + clip.origin.y,
+                    ),
+                    size: clip.size,
+                };
+                if panel.corner_radius > px(0.5) {
+                    let visible = clip_dst.intersect(&dst);
+                    if !visible.is_empty() {
+                        let max_r = clip_dst.size.width.min(clip_dst.size.height) * 0.5;
+                        let radius = panel.corner_radius.min(max_r);
+                        let image_bounds = crate::clamped_image::clamped_image_bounds(
+                            dst,
+                            img.texture.size(0),
+                            img.edge_pad,
+                        );
+                        let _ = window.paint_image(
+                            visible,
+                            image_bounds,
+                            Corners::all(radius),
+                            Arc::clone(&img.texture),
+                            0,
+                            false,
+                        );
+                    }
+                } else {
+                    let intersected = clip_dst.intersect(&window.content_mask().bounds);
+                    if !intersected.is_empty() {
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: intersected,
+                            }),
+                            |window| {
+                                crate::clamped_image::paint_clamped_image(
+                                    window,
+                                    dst,
+                                    Corners::all(px(0.0)),
+                                    Arc::clone(&img.texture),
+                                    img.edge_pad,
+                                );
+                            },
+                        );
+                    }
+                }
+            } else {
+                crate::clamped_image::paint_clamped_image(
+                    window,
+                    dst,
+                    Corners::all(px(0.0)),
+                    Arc::clone(&img.texture),
+                    img.edge_pad,
+                );
+            }
         }
         if draw_stroke {
             let mut stroke_path = PathBuilder::stroke(comic.border_width);

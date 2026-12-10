@@ -9,24 +9,25 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use duckx_core::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, CustomParamKind,
-    FilterMode, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory,
-    NodeKind, NodeParams, NodePayload, ObjectId, Payload, PreviewResolution, ResizeFilter,
-    ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode, default_custom_channel_name,
-    next_custom_channel_name,
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
+    BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode, LensEffects, LogicOp,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
+    NodePayload, ObjectId, Payload, PreviewResolution, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
+    ResizeFilter, ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode,
+    default_custom_channel_name, next_custom_channel_name,
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, SharedString, Size,
-    Styled, canvas, div, point, px, size,
+    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    SharedString, Size, Styled, canvas, div, point, px, size,
 };
 use gpui_duckx::{
-    Button, CanvasGesture, ClampedImage, Color, Density, DropdownOption, Frame, Icon, NodeCard,
-    NodeConnectFlow, NodeField, NodeFileFilter, NodeFlowState, NodeSocketOverlay, NodeStatusKind,
-    NodeWireCut, NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
-    SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,
-    WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
-    socket_picker_position, wire_bezier_point,
+    Button, CanvasGesture, ClampedImage, Color, ColorFill, Density, DropdownOption, Frame,
+    GradientStop, Icon, LinearGradient, NodeCard, NodeConnectFlow, NodeField, NodeFileFilter,
+    NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut, NumberInput, ObjectBar,
+    ObjectBarItem, Popover, PopoverPlacement, SegmentedOption, SocketDirectionUi, SocketPicker,
+    SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay, WirePreview, canvas_safe_insets,
+    socket_picker_at_cursor, socket_picker_height, socket_picker_position, wire_bezier_point,
 };
 
 use super::Editor;
@@ -42,6 +43,7 @@ mod bar;
 mod card;
 mod card_params_a;
 mod card_params_b;
+mod pin;
 mod popovers;
 
 pub(super) struct NodeCardParamCtx<'a> {
@@ -51,6 +53,8 @@ pub(super) struct NodeCardParamCtx<'a> {
     pub view: &'a gpui::Entity<Editor>,
     pub stage_bounds: &'a Rc<Cell<Option<Bounds<Pixels>>>>,
     pub zoom: f32,
+    /// Preview height for a pinned image card. `None` on canvas cards.
+    pub pin_preview: Option<f32>,
     pub theme: &'a Theme,
     pub density: Density,
 }
@@ -178,6 +182,7 @@ pub(super) fn blank_params(
     ppi: f32,
     background: BlankBackground,
     rgb: (f32, f32, f32),
+    gradient: BlankGradient,
 ) -> NodeParams {
     let (width, height) = dims;
     let (r, g, b) = rgb;
@@ -190,6 +195,48 @@ pub(super) fn blank_params(
         r,
         g,
         b,
+        gradient,
+    }
+}
+
+pub(super) fn blank_gradient_to_linear(gradient: &BlankGradient) -> LinearGradient {
+    LinearGradient::new(
+        gradient.angle,
+        gradient
+            .stops
+            .iter()
+            .map(|stop| {
+                let r = stop.r.round().clamp(0.0, 255.0) as u8;
+                let g = stop.g.round().clamp(0.0, 255.0) as u8;
+                let b = stop.b.round().clamp(0.0, 255.0) as u8;
+                let a = if stop.a.is_finite() {
+                    stop.a.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                GradientStop::new(stop.position, Color::rgba8(r, g, b, a))
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn linear_to_blank_gradient(gradient: &LinearGradient) -> BlankGradient {
+    BlankGradient {
+        angle: gradient.angle,
+        stops: gradient
+            .stops
+            .iter()
+            .map(|stop| {
+                let [r, g, b] = stop.color.to_rgb8();
+                BlankGradientStop {
+                    position: stop.position,
+                    r: r as f32,
+                    g: g as f32,
+                    b: b as f32,
+                    a: stop.color.a,
+                }
+            })
+            .collect(),
     }
 }
 

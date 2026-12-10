@@ -1,5 +1,6 @@
 //! `node.set` — replace a `NodePayload` with burst coalescing.
 
+use crate::ConnectionId;
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
@@ -9,7 +10,6 @@ use crate::data::{
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
-use crate::ConnectionId;
 
 /// Replaces the [`NodePayload`] of `id`.
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +89,11 @@ impl OneShot for SetNode {
             after,
         });
         session.commit(CommittedEdit::Node, deltas);
-        session.set_single_burst(CommittedEdit::Node, self.id, self.coalesce && pruned.is_empty());
+        session.set_single_burst(
+            CommittedEdit::Node,
+            self.id,
+            self.coalesce && pruned.is_empty(),
+        );
         OpResult::Done(())
     }
 }

@@ -35,7 +35,10 @@ pub enum Coverage {
 pub enum MaskShape {
     /// Convex polygon in the same space as `pivot` / the output AABB.
     /// `radius > 0.5` fillets with `round_convex_poly` (6 segments).
-    ConvexPoly { points: Vec<(f32, f32)>, radius: f32 },
+    ConvexPoly {
+        points: Vec<(f32, f32)>,
+        radius: f32,
+    },
     /// World- or buffer-space path. Requires [`Coverage::AntiAliased`].
     Path(PathData),
 }
@@ -205,7 +208,17 @@ fn rasterize_convex_poly_image(
 
     let iw = opts.src_w as f32;
     let ih = opts.src_h as f32;
-    let (cover, dw, dh, ox, oy) = fit_image(opts.fit, opts.content_scale, opts.content_offset, aw, ah, iw, ih, xmin, ymin);
+    let (cover, dw, dh, ox, oy) = fit_image(
+        opts.fit,
+        opts.content_scale,
+        opts.content_offset,
+        aw,
+        ah,
+        iw,
+        ih,
+        xmin,
+        ymin,
+    );
 
     let rounded;
     let mask_poly: &Vec<(f32, f32)> = if radius > 0.5 {
@@ -381,30 +394,61 @@ fn rasterize_path_image(
     let coverage = skia_mask.data();
 
     let mut rgba = vec![0u8; (tw as usize) * (th as usize) * 4];
-    for py in 0..th {
-        let ry = rymin + (py as f32 + 0.5) * raw_h / th as f32;
-        for px_i in 0..tw {
-            let cov = coverage[(py * tw + px_i) as usize];
-            if cov == 0 {
-                continue;
+    let step_x = raw_w / tw as f32;
+    let step_y = raw_h / th as f32;
+    let inv_dw_iw = iw / dw;
+    let inv_dh_ih = ih / dh;
+    let max_sx = iw - 1.0;
+    let max_sy = ih - 1.0;
+    let tw_usize = tw as usize;
+
+    if !rotated {
+        for py in 0..th {
+            let ry = rymin + (py as f32 + 0.5) * step_y;
+            let sy = ((ry - oy) * inv_dh_ih).clamp(0.0, max_sy);
+            let row_start = py as usize * tw_usize;
+            let row_cov = &coverage[row_start..row_start + tw_usize];
+            let row_dst = &mut rgba[row_start * 4..(row_start + tw_usize) * 4];
+            for (px_i, &cov) in row_cov.iter().enumerate() {
+                if cov == 0 {
+                    continue;
+                }
+                let rx = rxmin + (px_i as f32 + 0.5) * step_x;
+                let sx = ((rx - ox) * inv_dw_iw).clamp(0.0, max_sx);
+                let mut pix = sample_bilinear(opts.source_rgba, opts.src_w, opts.src_h, sx, sy);
+                if cov < 255 {
+                    pix[3] = ((pix[3] as u16 * cov as u16) / 255) as u8;
+                }
+                let dst = px_i * 4;
+                row_dst[dst..dst + 4].copy_from_slice(&pix);
             }
-            let rx = rxmin + (px_i as f32 + 0.5) * raw_w / tw as f32;
-            let (lx, ly) = if rotated {
+        }
+    } else {
+        for py in 0..th {
+            let ry = rymin + (py as f32 + 0.5) * step_y;
+            let dy = ry - grid_center.1;
+            let dy_sin = dy * sin_r;
+            let dy_cos = dy * cos_r;
+            let row_start = py as usize * tw_usize;
+            let row_cov = &coverage[row_start..row_start + tw_usize];
+            let row_dst = &mut rgba[row_start * 4..(row_start + tw_usize) * 4];
+            for (px_i, &cov) in row_cov.iter().enumerate() {
+                if cov == 0 {
+                    continue;
+                }
+                let rx = rxmin + (px_i as f32 + 0.5) * step_x;
                 let dx = rx - grid_center.0;
-                let dy = ry - grid_center.1;
-                (
-                    grid_center.0 + dx * cos_r + dy * sin_r,
-                    grid_center.1 - dx * sin_r + dy * cos_r,
-                )
-            } else {
-                (rx, ry)
-            };
-            let sx = ((lx - ox) / dw * iw).clamp(0.0, iw - 1.0);
-            let sy = ((ly - oy) / dh * ih).clamp(0.0, ih - 1.0);
-            let mut pix = sample_bilinear(opts.source_rgba, opts.src_w, opts.src_h, sx, sy);
-            pix[3] = ((pix[3] as u16 * cov as u16) / 255) as u8;
-            let dst = ((py * tw + px_i) * 4) as usize;
-            rgba[dst..dst + 4].copy_from_slice(&pix);
+                let lx = grid_center.0 + dx * cos_r + dy_sin;
+                let ly = grid_center.1 - dx * sin_r + dy_cos;
+                let sx = ((lx - ox) * inv_dw_iw).clamp(0.0, max_sx);
+                let sy = ((ly - oy) * inv_dh_ih).clamp(0.0, max_sy);
+                let mut pix = sample_bilinear(opts.source_rgba, opts.src_w, opts.src_h, sx, sy);
+                if cov < 255 {
+                    pix[3] = ((pix[3] as u16 * cov as u16) / 255) as u8;
+                }
+                let dst = px_i * 4;
+                row_dst[dst..dst + 4].copy_from_slice(&pix);
+            }
         }
     }
 
@@ -485,12 +529,7 @@ fn rotate_corners_aabb(
     let mut rmin_y = f32::INFINITY;
     let mut rmax_x = f32::NEG_INFINITY;
     let mut rmax_y = f32::NEG_INFINITY;
-    for &(px, py) in &[
-        (xmin, ymin),
-        (xmax, ymin),
-        (xmax, ymax),
-        (xmin, ymax),
-    ] {
+    for &(px, py) in &[(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)] {
         let dx = px - pivot.0;
         let dy = py - pivot.1;
         let rx = pivot.0 + dx * cos_r - dy * sin_r;
@@ -519,13 +558,32 @@ fn sample_bilinear(src: &[u8], w: u32, h: u32, x: f32, y: f32) -> [u8; 4] {
     let i10 = idx(x1, y0);
     let i01 = idx(x0, y1);
     let i11 = idx(x1, y1);
-    let a00 = src[i00 + 3] as f32 / 255.0;
-    let a10 = src[i10 + 3] as f32 / 255.0;
-    let a01 = src[i01 + 3] as f32 / 255.0;
-    let a11 = src[i11 + 3] as f32 / 255.0;
-    let top_a = a00 * (1.0 - tx) + a10 * tx;
-    let bot_a = a01 * (1.0 - tx) + a11 * tx;
-    let out_a = top_a * (1.0 - ty) + bot_a * ty;
+    let one_m_tx = 1.0 - tx;
+    let one_m_ty = 1.0 - ty;
+    let a00_u8 = src[i00 + 3];
+    let a10_u8 = src[i10 + 3];
+    let a01_u8 = src[i01 + 3];
+    let a11_u8 = src[i11 + 3];
+    if (a00_u8 & a10_u8 & a01_u8 & a11_u8) == 255 {
+        let mut out = [0u8; 4];
+        for c in 0..3 {
+            let top = src[i00 + c] as f32 * one_m_tx + src[i10 + c] as f32 * tx;
+            let bottom = src[i01 + c] as f32 * one_m_tx + src[i11 + c] as f32 * tx;
+            out[c] = (top * one_m_ty + bottom * ty).round().clamp(0.0, 255.0) as u8;
+        }
+        out[3] = 255;
+        return out;
+    }
+    if (a00_u8 | a10_u8 | a01_u8 | a11_u8) == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a00 = a00_u8 as f32 / 255.0;
+    let a10 = a10_u8 as f32 / 255.0;
+    let a01 = a01_u8 as f32 / 255.0;
+    let a11 = a11_u8 as f32 / 255.0;
+    let top_a = a00 * one_m_tx + a10 * tx;
+    let bot_a = a01 * one_m_tx + a11 * tx;
+    let out_a = top_a * one_m_ty + bot_a * ty;
     if out_a <= 1.0 / 512.0 {
         return [0, 0, 0, 0];
     }
@@ -536,9 +594,9 @@ fn sample_bilinear(src: &[u8], w: u32, h: u32, x: f32, y: f32) -> [u8; 4] {
         let p10 = src[i10 + c] as f32 * a10;
         let p01 = src[i01 + c] as f32 * a01;
         let p11 = src[i11 + c] as f32 * a11;
-        let top = p00 * (1.0 - tx) + p10 * tx;
-        let bottom = p01 * (1.0 - tx) + p11 * tx;
-        let premul = top * (1.0 - ty) + bottom * ty;
+        let top = p00 * one_m_tx + p10 * tx;
+        let bottom = p01 * one_m_tx + p11 * tx;
+        let premul = top * one_m_ty + bottom * ty;
         out[c] = (premul * inv_a).round().clamp(0.0, 255.0) as u8;
     }
     out[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -552,10 +610,7 @@ fn skia_fill_rule(rule: FillRule) -> SkiaFillRule {
     }
 }
 
-fn build_skia_path(
-    path: &PathData,
-    to_pixel: impl Fn(f32, f32) -> (f32, f32),
-) -> Option<SkiaPath> {
+fn build_skia_path(path: &PathData, to_pixel: impl Fn(f32, f32) -> (f32, f32)) -> Option<SkiaPath> {
     if !path.is_valid() {
         return None;
     }
@@ -579,9 +634,7 @@ fn build_skia_path(
                 let c1 = current
                     .handle_out
                     .map_or(current.anchor, |off| current.anchor + off);
-                let c2 = next
-                    .handle_in
-                    .map_or(next.anchor, |off| next.anchor + off);
+                let c2 = next.handle_in.map_or(next.anchor, |off| next.anchor + off);
                 let (c1x, c1y) = to_pixel(c1.x as f32, c1.y as f32);
                 let (c2x, c2y) = to_pixel(c2.x as f32, c2.y as f32);
                 pb.cubic_to(c1x, c1y, c2x, c2y, to_x, to_y);
@@ -660,11 +713,26 @@ mod tests {
             radius: 0.0,
         };
         let direct = rasterize_masked_image(&cover_opts(
-            &src, 200, 100, &mask, (25.0, 25.0), 0.0, 4096.0,
+            &src,
+            200,
+            100,
+            &mask,
+            (25.0, 25.0),
+            0.0,
+            4096.0,
         ))
         .expect("direct");
         let wrapped = crate::rasterize_comic_panel_image(
-            &src, 200, 100, &poly, (25.0, 25.0), 0.0, (0.0, 0.0), 1.0, 4096.0, 0.0,
+            &src,
+            200,
+            100,
+            &poly,
+            (25.0, 25.0),
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            4096.0,
+            0.0,
         )
         .expect("wrapper");
         assert_eq!(direct.width, wrapped.width);
@@ -682,12 +750,20 @@ mod tests {
             radius: 0.0,
         };
         let rot = std::f32::consts::FRAC_PI_2;
-        let direct = rasterize_masked_image(&cover_opts(
-            &src, 80, 80, &mask, (50.0, 50.0), rot, 4096.0,
-        ))
-        .expect("direct");
+        let direct =
+            rasterize_masked_image(&cover_opts(&src, 80, 80, &mask, (50.0, 50.0), rot, 4096.0))
+                .expect("direct");
         let wrapped = crate::rasterize_comic_panel_image(
-            &src, 80, 80, &poly, (50.0, 50.0), rot, (0.0, 0.0), 1.0, 4096.0, 0.0,
+            &src,
+            80,
+            80,
+            &poly,
+            (50.0, 50.0),
+            rot,
+            (0.0, 0.0),
+            1.0,
+            4096.0,
+            0.0,
         )
         .expect("wrapper");
         assert_eq!(direct.rgba, wrapped.rgba);
@@ -700,11 +776,26 @@ mod tests {
         };
         let src2 = solid_src(64, 64, [0, 255, 0, 255]);
         let direct2 = rasterize_masked_image(&cover_opts(
-            &src2, 64, 64, &mask2, (32.0, 32.0), 0.0, 4096.0,
+            &src2,
+            64,
+            64,
+            &mask2,
+            (32.0, 32.0),
+            0.0,
+            4096.0,
         ))
         .expect("rounded");
         let wrapped2 = crate::rasterize_comic_panel_image(
-            &src2, 64, 64, &poly2, (32.0, 32.0), 0.0, (0.0, 0.0), 1.0, 4096.0, 16.0,
+            &src2,
+            64,
+            64,
+            &poly2,
+            (32.0, 32.0),
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            4096.0,
+            16.0,
         )
         .expect("rounded wrapper");
         assert_eq!(direct2.rgba, wrapped2.rgba);
@@ -719,11 +810,23 @@ mod tests {
             radius: 0.0,
         };
         let full = rasterize_masked_image(&cover_opts(
-            &src, 2000, 2000, &mask, (1000.0, 1000.0), 0.0, 4096.0,
+            &src,
+            2000,
+            2000,
+            &mask,
+            (1000.0, 1000.0),
+            0.0,
+            4096.0,
         ))
         .expect("full");
         let preview = rasterize_masked_image(&cover_opts(
-            &src, 2000, 2000, &mask, (1000.0, 1000.0), 0.0, 768.0,
+            &src,
+            2000,
+            2000,
+            &mask,
+            (1000.0, 1000.0),
+            0.0,
+            768.0,
         ))
         .expect("preview");
         assert!(full.width.max(full.height) > preview.width.max(preview.height));
@@ -778,19 +881,19 @@ mod tests {
             points: vec![],
             radius: 0.0,
         };
-        assert!(rasterize_masked_image(&cover_opts(
-            &src, 8, 8, &empty, (0.0, 0.0), 0.0, 64.0,
-        ))
-        .is_none());
+        assert!(
+            rasterize_masked_image(&cover_opts(&src, 8, 8, &empty, (0.0, 0.0), 0.0, 64.0,))
+                .is_none()
+        );
         let poly = rect_poly(0.0, 0.0, 8.0, 8.0);
         let mask = MaskShape::ConvexPoly {
             points: poly,
             radius: 0.0,
         };
-        assert!(rasterize_masked_image(&cover_opts(
-            &src, 0, 8, &mask, (4.0, 4.0), 0.0, 64.0,
-        ))
-        .is_none());
+        assert!(
+            rasterize_masked_image(&cover_opts(&src, 0, 8, &mask, (4.0, 4.0), 0.0, 64.0,))
+                .is_none()
+        );
     }
 
     #[test]
@@ -798,7 +901,16 @@ mod tests {
         let src = solid_src(64, 64, [0, 255, 0, 255]);
         let poly = rect_poly(0.0, 0.0, 64.0, 64.0);
         let baked = crate::rasterize_comic_panel_image(
-            &src, 64, 64, &poly, (32.0, 32.0), 0.0, (0.0, 0.0), 1.0, 4096.0, 16.0,
+            &src,
+            64,
+            64,
+            &poly,
+            (32.0, 32.0),
+            0.0,
+            (0.0, 0.0),
+            1.0,
+            4096.0,
+            16.0,
         )
         .expect("bake");
         assert_eq!(baked.rgba[3], 0);
@@ -854,14 +966,9 @@ mod tests {
     #[test]
     fn path_mask_evenodd_keeps_hole_transparent() {
         let path = annulus_path(FillRule::EvenOdd);
-        let baked = rasterize_mask_coverage(
-            &MaskShape::Path(path),
-            64,
-            64,
-            None,
-            Coverage::AntiAliased,
-        )
-        .expect("coverage");
+        let baked =
+            rasterize_mask_coverage(&MaskShape::Path(path), 64, 64, None, Coverage::AntiAliased)
+                .expect("coverage");
         let hole = ((32 * 64 + 32) * 4) as usize;
         assert_eq!(baked.rgba[hole], 0);
         let rim = ((8 * 64 + 8) * 4) as usize;
@@ -906,14 +1013,9 @@ mod tests {
             ),
             FillRule::NonZero,
         );
-        let baked = rasterize_mask_coverage(
-            &MaskShape::Path(path),
-            32,
-            32,
-            None,
-            Coverage::AntiAliased,
-        )
-        .expect("aa");
+        let baked =
+            rasterize_mask_coverage(&MaskShape::Path(path), 32, 32, None, Coverage::AntiAliased)
+                .expect("aa");
         let mut found_partial = false;
         for px in baked.rgba.chunks_exact(4) {
             let a = px[0];
@@ -994,5 +1096,23 @@ mod tests {
         ];
         let mid = sample_bilinear(&src, 2, 1, 0.5, 0.0);
         assert_eq!(mid, [255, 220, 0, 128]);
+    }
+
+    #[test]
+    fn sample_bilinear_opaque_fast_path_interpolates_channels_accurately() {
+        let src = [
+            0, 100, 200, 255, // (0,0)
+            100, 200, 0, 255, // (1,0)
+            200, 0, 100, 255, // (0,1)
+            200, 100, 200, 255, // (1,1)
+        ];
+        assert_eq!(sample_bilinear(&src, 2, 2, 0.5, 0.0), [50, 150, 100, 255]);
+        assert_eq!(sample_bilinear(&src, 2, 2, 0.5, 0.5), [125, 100, 125, 255]);
+
+        let transparent = [0u8; 16];
+        assert_eq!(
+            sample_bilinear(&transparent, 2, 2, 0.25, 0.75),
+            [0, 0, 0, 0]
+        );
     }
 }

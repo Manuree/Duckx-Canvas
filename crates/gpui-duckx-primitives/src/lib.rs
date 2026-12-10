@@ -13,6 +13,7 @@ pub mod feedback;
 pub mod icon;
 pub mod inputs;
 pub mod layout;
+mod number_scrub;
 pub mod panel;
 pub mod popover;
 mod screen_sample;

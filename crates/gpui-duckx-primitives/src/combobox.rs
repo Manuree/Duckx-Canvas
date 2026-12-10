@@ -202,7 +202,10 @@ impl Combobox {
         self
     }
 
-    pub fn on_toggle_favorite(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
+    pub fn on_toggle_favorite(
+        mut self,
+        cb: impl Fn(&str, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_toggle_favorite = Some(Rc::new(cb));
         self
     }
@@ -298,10 +301,7 @@ fn choose(
 enum FlatRow {
     Group(SharedString),
     Separator,
-    Option {
-        opt_ix: usize,
-        opt: DropdownOption,
-    },
+    Option { opt_ix: usize, opt: DropdownOption },
 }
 
 fn flatten_rows(items: &[DropdownItem]) -> (Arc<[FlatRow]>, Vec<usize>, bool) {
@@ -415,6 +415,17 @@ fn render_list(
         return outer.into_any_element();
     }
 
+    let previews_font = rows.iter().any(|row| {
+        matches!(
+            row,
+            FlatRow::Option { opt, .. } if opt.preview_font.is_some()
+        )
+    });
+    let row_h = if previews_font && !ctx.has_descriptions {
+        (row_h * 1.25).ceil()
+    } else {
+        row_h
+    };
     let content_h = rows.len() as f32 * row_h;
     let max_inner_h = (chrome.max_menu_h.as_f32() - chrome.med_pad * 2.0).max(row_h);
     let inner_h = px(content_h.min(max_inner_h));
@@ -477,17 +488,19 @@ fn render_list(
                         let on_select_row = on_select.clone();
                         let on_open_row = on_open.clone();
 
-                        let mut label_col = div().min_w_0().flex().flex_col().child(
-                            Text::new(opt.label.clone())
-                                .md()
-                                .color(if is_selected {
-                                    theme_c.button.active_fg
-                                } else {
-                                    theme_c.text.primary
-                                })
-                                .truncate()
-                                .theme(theme_c.clone()),
-                        );
+                        let mut label = Text::new(opt.label.clone())
+                            .md()
+                            .color(if is_selected {
+                                theme_c.button.active_fg
+                            } else {
+                                theme_c.text.primary
+                            })
+                            .truncate()
+                            .theme(theme_c.clone());
+                        if let Some(family) = opt.preview_font.clone() {
+                            label = label.font_family(family);
+                        }
+                        let mut label_col = div().min_w_0().flex().flex_col().child(label);
                         if let Some(desc) = opt.description.clone() {
                             label_col = label_col.child(
                                 Text::new(desc)
@@ -909,25 +922,26 @@ impl RenderOnce for Combobox {
             )
             .child(field);
         if interactive {
-            field_shell = field_shell.capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
-                if ev.button != MouseButton::Left {
-                    return;
-                }
-                let Some(st) = &st_open else {
-                    return;
-                };
-                if !st.read(cx).open {
-                    st.update(cx, |s, cx| {
-                        s.open = true;
-                        s.query.clear();
-                        s.highlighted_idx = None;
-                        cx.notify();
-                    });
-                    if let Some(cb) = &on_open {
-                        cb(true, window, cx);
+            field_shell =
+                field_shell.capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
+                    if ev.button != MouseButton::Left {
+                        return;
                     }
-                }
-            });
+                    let Some(st) = &st_open else {
+                        return;
+                    };
+                    if !st.read(cx).open {
+                        st.update(cx, |s, cx| {
+                            s.open = true;
+                            s.query.clear();
+                            s.highlighted_idx = None;
+                            cx.notify();
+                        });
+                        if let Some(cb) = &on_open {
+                            cb(true, window, cx);
+                        }
+                    }
+                });
         }
 
         let mut popover = None;
@@ -937,6 +951,18 @@ impl RenderOnce for Combobox {
             let close_state = state.clone();
             let search_focus_down = search_focus.clone();
             let wrapper = div()
+                .relative()
+                .child(
+                    canvas(
+                        |bounds, window, cx| {
+                            remember_activatable_hitbox(bounds, window, cx);
+                            bounds
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     if let Some(handle) = &search_focus_down {

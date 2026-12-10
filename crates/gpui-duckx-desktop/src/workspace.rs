@@ -170,6 +170,7 @@ pub struct CanvasWorkspace {
     on_paste: Option<RcAction>,
     on_paste_in_place: Option<RcAction>,
     on_duplicate: Option<RcAction>,
+    on_duplicate_with_wires: Option<RcAction>,
     on_key_down: Option<RcKeyDown>,
     #[allow(dead_code)]
     can_undo: bool,
@@ -241,6 +242,7 @@ enum PageCommand {
     Paste,
     PasteInPlace,
     Duplicate,
+    DuplicateWithWires,
 }
 
 /// Computes the safe viewport insets inside `CanvasWorkspace` clearing `WindowTitleBar`,
@@ -412,6 +414,7 @@ impl CanvasWorkspace {
             on_paste: None,
             on_paste_in_place: None,
             on_duplicate: None,
+            on_duplicate_with_wires: None,
             on_key_down: None,
             can_undo: false,
             can_redo: false,
@@ -720,6 +723,13 @@ impl CanvasWorkspace {
     /// Ctrl/Cmd+D while the page focus handle is focused.
     pub fn on_duplicate(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_duplicate = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    /// Ctrl/Cmd+Shift+D while the page focus handle is focused.
+    /// Duplicates selected nodes together with the input nodes wired into them.
+    pub fn on_duplicate_with_wires(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_duplicate_with_wires = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -1241,6 +1251,7 @@ impl RenderOnce for CanvasWorkspace {
             let on_paste = self.on_paste.clone();
             let on_paste_in_place = self.on_paste_in_place.clone();
             let on_duplicate = self.on_duplicate.clone();
+            let on_duplicate_with_wires = self.on_duplicate_with_wires.clone();
             let on_key_down = self.on_key_down.clone();
             let dock_submenu_key = dock_submenu.clone();
             let workspace_focus = focus.clone();
@@ -1378,6 +1389,9 @@ impl RenderOnce for CanvasWorkspace {
                         PageCommand::Paste => fire(&on_paste, window, cx),
                         PageCommand::PasteInPlace => fire(&on_paste_in_place, window, cx),
                         PageCommand::Duplicate => fire(&on_duplicate, window, cx),
+                        PageCommand::DuplicateWithWires => {
+                            fire(&on_duplicate_with_wires, window, cx)
+                        }
                         PageCommand::Delete => fire(&on_delete, window, cx),
                         PageCommand::Escape => {
                             if close_dock_submenu(cx) {
@@ -2067,8 +2081,12 @@ fn page_command_for(key: &str, mods: gpui::Modifiers) -> Option<PageCommand> {
         } else {
             PageCommand::Paste
         })
-    } else if key.eq_ignore_ascii_case("d") && !mods.shift && !mods.function {
-        Some(PageCommand::Duplicate)
+    } else if key.eq_ignore_ascii_case("d") && !mods.function {
+        Some(if mods.shift {
+            PageCommand::DuplicateWithWires
+        } else {
+            PageCommand::Duplicate
+        })
     } else if (key == "0" || key.eq_ignore_ascii_case("digit0")) && !mods.shift {
         Some(PageCommand::ResetZoom)
     } else {
@@ -2711,6 +2729,23 @@ mod tests {
             assert!(
                 !cmd.is_global_chord(),
                 "ctrl-{key} must yield to child focus"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_d_triggers_duplicate_with_wires_and_yields_to_child_focus() {
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..gpui::Modifiers::none()
+        };
+        for key in ["d", "D"] {
+            let cmd = page_command_for(key, ctrl_shift).expect("duplicate with wires");
+            assert_eq!(cmd, PageCommand::DuplicateWithWires);
+            assert!(
+                !cmd.is_global_chord(),
+                "ctrl-shift-{key} must yield to child focus"
             );
         }
     }

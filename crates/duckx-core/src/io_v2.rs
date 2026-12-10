@@ -18,9 +18,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
-    BlankBackground, BlankUnit, BlendMode, ChannelMode, CustomNodeData, Document, FilterMode,
-    LogicOp, MathOp, NodeKind, NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution,
-    ResizeFilter, ResizeFit, SocketKey, VectorXyMode,
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
+    BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, LensEffects, LogicOp, MathOp,
+    NodeKind, NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution,
+    RASTER_SCALE_DEFAULT, ResizeFilter, ResizeFit, SocketKey, VectorXyMode, sanitize_raster_scale,
 };
 use crate::io::{
     DocumentMeta, FileComicNode, FilePayload, IoError, SaveOptions, SavedView,
@@ -190,6 +191,61 @@ pub(crate) struct V2RgbParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct V2BlankGradientStop {
+    pub(crate) position: f32,
+    pub(crate) r: f32,
+    pub(crate) g: f32,
+    pub(crate) b: f32,
+    pub(crate) a: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2BlankGradient {
+    pub(crate) angle: f32,
+    pub(crate) stops: Vec<V2BlankGradientStop>,
+}
+
+fn default_v2_blank_gradient() -> V2BlankGradient {
+    blank_gradient_to_v2(&BlankGradient::default())
+}
+
+fn blank_gradient_to_v2(gradient: &BlankGradient) -> V2BlankGradient {
+    V2BlankGradient {
+        angle: gradient.angle,
+        stops: gradient
+            .stops
+            .iter()
+            .map(|stop| V2BlankGradientStop {
+                position: stop.position,
+                r: stop.r,
+                g: stop.g,
+                b: stop.b,
+                a: stop.a,
+            })
+            .collect(),
+    }
+}
+
+fn blank_gradient_from_v2(gradient: V2BlankGradient) -> BlankGradient {
+    BlankGradient {
+        angle: gradient.angle,
+        stops: gradient
+            .stops
+            .into_iter()
+            .map(|stop| BlankGradientStop {
+                position: stop.position,
+                r: stop.r,
+                g: stop.g,
+                b: stop.b,
+                a: stop.a,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct V2BlankParams {
     pub(crate) width: f32,
     pub(crate) height: f32,
@@ -199,6 +255,8 @@ pub(crate) struct V2BlankParams {
     pub(crate) r: f32,
     pub(crate) g: f32,
     pub(crate) b: f32,
+    #[serde(default = "default_v2_blank_gradient")]
+    pub(crate) gradient: V2BlankGradient,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -284,6 +342,34 @@ pub(crate) struct V2MixParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct V2DepthOfFieldParams {
+    #[serde(default = "default_dof_bokeh")]
+    pub(crate) bokeh: String,
+    #[serde(default = "default_dof_focus")]
+    pub(crate) focus: f32,
+    #[serde(default)]
+    pub(crate) range: f32,
+    #[serde(default = "default_dof_size")]
+    pub(crate) size: f32,
+    /// Missing means the blur cap follows `size`, which is how older files were rendered.
+    #[serde(default)]
+    pub(crate) max_size: Option<f32>,
+    #[serde(default)]
+    pub(crate) catseye: f32,
+    #[serde(default)]
+    pub(crate) astigmatism: f32,
+    #[serde(default)]
+    pub(crate) barndoors: f32,
+    #[serde(default)]
+    pub(crate) axial: f32,
+    #[serde(default = "default_axial_colors")]
+    pub(crate) axial_colors: String,
+    #[serde(default)]
+    pub(crate) eclipsed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct V2TransformParams {
     pub(crate) x: f32,
     pub(crate) y: f32,
@@ -314,6 +400,49 @@ pub(crate) struct V2CreateOutlineParams {
     pub(crate) split_by_color: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2FillStrokeParams {
+    pub(crate) fill_r: f32,
+    pub(crate) fill_g: f32,
+    pub(crate) fill_b: f32,
+    pub(crate) fill_a: f32,
+    #[serde(default = "default_true")]
+    pub(crate) fill_on: bool,
+    pub(crate) stroke_r: f32,
+    pub(crate) stroke_g: f32,
+    pub(crate) stroke_b: f32,
+    pub(crate) stroke_a: f32,
+    pub(crate) stroke_width: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2RasterizeParams {
+    #[serde(default = "default_raster_scale", deserialize_with = "de_raster_scale")]
+    pub(crate) scale: f32,
+}
+
+fn default_raster_scale() -> f32 {
+    RASTER_SCALE_DEFAULT
+}
+
+fn de_raster_scale<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let parsed = match value {
+        serde_json::Value::Number(number) => number.as_f64().map(|value| value as f32),
+        serde_json::Value::String(text) => text
+            .trim()
+            .trim_start_matches(['x', 'X'])
+            .parse::<f32>()
+            .ok(),
+        _ => None,
+    };
+    Ok(sanitize_raster_scale(
+        parsed.unwrap_or(RASTER_SCALE_DEFAULT),
+    ))
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -336,6 +465,22 @@ fn default_resize_long_edge() -> u32 {
 
 fn is_default_resize_long_edge(edge: &u32) -> bool {
     *edge == 1920
+}
+
+fn default_dof_bokeh() -> String {
+    BokehShape::Circle.as_str().to_string()
+}
+
+fn default_dof_focus() -> f32 {
+    0.5
+}
+
+fn default_dof_size() -> f32 {
+    16.0
+}
+
+fn default_axial_colors() -> String {
+    AxialFringe::RedBlue.as_str().to_string()
 }
 
 fn default_true() -> bool {
@@ -541,6 +686,7 @@ pub(crate) fn node_to_serde_parts(
             r,
             g,
             b,
+            gradient,
         } => (
             serde_json::to_value(V2BlankParams {
                 width: *width,
@@ -551,6 +697,7 @@ pub(crate) fn node_to_serde_parts(
                 r: *r,
                 g: *g,
                 b: *b,
+                gradient: blank_gradient_to_v2(gradient),
             })
             .expect("serialize blank"),
             None,
@@ -665,6 +812,30 @@ pub(crate) fn node_to_serde_parts(
             serde_json::to_value(V2MixParams { factor: *factor }).expect("serialize mix"),
             None,
         ),
+        NodeParams::DepthOfField {
+            bokeh,
+            focus,
+            range,
+            size,
+            max_size,
+            lens,
+        } => (
+            serde_json::to_value(V2DepthOfFieldParams {
+                bokeh: bokeh.as_str().to_string(),
+                focus: *focus,
+                range: *range,
+                size: *size,
+                max_size: *max_size,
+                catseye: lens.catseye,
+                astigmatism: lens.astigmatism,
+                barndoors: lens.barndoors,
+                axial: lens.axial,
+                axial_colors: lens.axial_colors.as_str().to_string(),
+                eclipsed: lens.eclipsed,
+            })
+            .expect("serialize depth_of_field"),
+            None,
+        ),
         NodeParams::Transform {
             x,
             y,
@@ -705,6 +876,40 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize create_outline"),
             None,
         ),
+        NodeParams::FillStroke {
+            fill_r,
+            fill_g,
+            fill_b,
+            fill_a,
+            fill_on,
+            stroke_r,
+            stroke_g,
+            stroke_b,
+            stroke_a,
+            stroke_width,
+        } => (
+            serde_json::to_value(V2FillStrokeParams {
+                fill_r: *fill_r,
+                fill_g: *fill_g,
+                fill_b: *fill_b,
+                fill_a: *fill_a,
+                fill_on: *fill_on,
+                stroke_r: *stroke_r,
+                stroke_g: *stroke_g,
+                stroke_b: *stroke_b,
+                stroke_a: *stroke_a,
+                stroke_width: *stroke_width,
+            })
+            .expect("serialize fill_stroke"),
+            None,
+        ),
+        NodeParams::Rasterize { scale } => (
+            serde_json::to_value(V2RasterizeParams {
+                scale: sanitize_raster_scale(*scale),
+            })
+            .expect("serialize rasterize"),
+            None,
+        ),
         NodeParams::Custom(custom) => {
             kind = if custom.type_id.starts_with("plugin:") {
                 custom.type_id.clone()
@@ -728,7 +933,10 @@ pub(crate) fn node_from_serde_parts(
 ) -> Result<NodePayload, IoError> {
     let Some(kind) = NodeKind::parse(kind_str) else {
         let custom = parse_custom_node_fallback(kind_str, params_val);
-        return Ok(NodePayload::from_params(NodeParams::Custom(custom), collapsed));
+        return Ok(NodePayload::from_params(
+            NodeParams::Custom(custom),
+            collapsed,
+        ));
     };
     if !matches!(kind, NodeKind::ImageOutput) && output.is_some() {
         return Err(IoError::Invalid(
@@ -796,6 +1004,7 @@ pub(crate) fn node_from_serde_parts(
                 r: p.r,
                 g: p.g,
                 b: p.b,
+                gradient: blank_gradient_from_v2(p.gradient),
             }
         }
         NodeKind::RgbColor => {
@@ -880,6 +1089,28 @@ pub(crate) fn node_from_serde_parts(
             let p: V2MixParams = serde_json::from_value(params_val)?;
             NodeParams::Mix { factor: p.factor }
         }
+        NodeKind::DepthOfField => {
+            let p: V2DepthOfFieldParams = serde_json::from_value(params_val)?;
+            let bokeh =
+                BokehShape::parse(&p.bokeh).ok_or(IoError::Invalid("unknown bokeh shape"))?;
+            let axial_colors = AxialFringe::parse(&p.axial_colors)
+                .ok_or(IoError::Invalid("unknown axial color pair"))?;
+            NodeParams::DepthOfField {
+                bokeh,
+                focus: p.focus,
+                range: p.range,
+                size: p.size,
+                max_size: p.max_size,
+                lens: LensEffects {
+                    catseye: p.catseye,
+                    astigmatism: p.astigmatism,
+                    barndoors: p.barndoors,
+                    axial: p.axial,
+                    axial_colors,
+                    eclipsed: p.eclipsed,
+                },
+            }
+        }
         NodeKind::Transform => {
             let p: V2TransformParams = serde_json::from_value(params_val)?;
             NodeParams::Transform {
@@ -916,6 +1147,27 @@ pub(crate) fn node_from_serde_parts(
             let p: V2CreateOutlineParams = serde_json::from_value(params_val)?;
             NodeParams::CreateOutline {
                 split_by_color: p.split_by_color,
+            }
+        }
+        NodeKind::FillStroke => {
+            let p: V2FillStrokeParams = serde_json::from_value(params_val)?;
+            NodeParams::FillStroke {
+                fill_r: p.fill_r,
+                fill_g: p.fill_g,
+                fill_b: p.fill_b,
+                fill_a: p.fill_a,
+                fill_on: p.fill_on,
+                stroke_r: p.stroke_r,
+                stroke_g: p.stroke_g,
+                stroke_b: p.stroke_b,
+                stroke_a: p.stroke_a,
+                stroke_width: p.stroke_width,
+            }
+        }
+        NodeKind::Rasterize => {
+            let p: V2RasterizeParams = serde_json::from_value(params_val)?;
+            NodeParams::Rasterize {
+                scale: sanitize_raster_scale(p.scale),
             }
         }
         NodeKind::Custom => NodeParams::Custom(parse_custom_node_fallback(kind_str, params_val)),
@@ -1264,7 +1516,9 @@ fn is_safe_extension_entry(name: &str) -> bool {
     (name.starts_with("extensions/") || name.starts_with("plugins/"))
         && !name.starts_with('/')
         && !name.contains('\\')
-        && !name.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        && !name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 pub(crate) type V2ArchiveData = (
@@ -1578,8 +1832,7 @@ pub(crate) fn read_v2_archive(
             .ok_or(IoError::Invalid("missing wire target object"))?;
         let from_socket =
             SocketKey::intern(from_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
-        let to_socket =
-            SocketKey::intern(to_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
+        let to_socket = SocketKey::intern(to_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
         // Resize used to take one Vec2 named `vector`. Width and height are separate inputs now.
         if to_socket == SocketKey::VECTOR
             && matches!(

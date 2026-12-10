@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use cosmic_text::{CacheKey, CacheKeyFlags};
 use duckx_core::{
-    Aabb, AssetId, ComicGrid, Draw, Line, Rgba, Text, Transform2D, Vec2, VectorPath, inset_poly,
-    poly_aabb, round_convex_poly,
+    Aabb, AssetId, ComicGrid, Draw, Line, MAX_RASTER_EDGE, Rgba, Text, Transform2D, Vec2,
+    VectorPath, inset_poly, poly_aabb, round_convex_poly,
 };
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use resvg::tiny_skia::{
@@ -27,9 +27,6 @@ use crate::text_engine::{
     blend_swash_glyph, build_text_buffer, fill_premul_rect_clipped, from_cosmic_color,
     premul_rgba_to_straight_rgba, rgba_to_u8, with_text_engine,
 };
-
-/// Maximum pixel edge (width or height) produced by [`rasterize_items`].
-pub const MAX_RASTER_EDGE: u32 = 4096;
 
 /// Target HiDPI scale factor for vector/text rasterization when no higher-DPI
 /// image requires a denser pixel grid.
@@ -103,7 +100,12 @@ impl RasterFormat {
     }
 
     /// Encodes straight RGBA8 pixels (`width × height × 4`) into this format.
-    pub fn encode_rgba(self, width: u32, height: u32, straight_rgba: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn encode_rgba(
+        self,
+        width: u32,
+        height: u32,
+        straight_rgba: &[u8],
+    ) -> Result<Vec<u8>, String> {
         if width == 0 || height == 0 {
             return Err("Rasterize failed: empty output image".to_string());
         }
@@ -140,7 +142,8 @@ impl RasterFormat {
             }
             Self::Jpeg => {
                 let rgb = composite_rgba_over_white(width, height, straight_rgba)?;
-                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92);
+                let mut encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92);
                 encoder
                     .encode_image(&DynamicImage::ImageRgb8(rgb))
                     .map_err(|err| format!("Rasterize failed: JPEG encode error ({err})"))?;
@@ -281,31 +284,85 @@ pub fn rasterize_items(
     format: RasterFormat,
     extra_fonts: &[RasterTextFont],
 ) -> Result<RasterOutput, String> {
+    let prepared = prepare_items(items)?;
+    let world_bounds = union_prepared_bounds(&prepared)?;
+    let (pixel_width, pixel_height) = automatic_pixel_size(&prepared, world_bounds);
+    let straight_rgba = draw_prepared_rgba(
+        &prepared,
+        world_bounds,
+        pixel_width,
+        pixel_height,
+        extra_fonts,
+    )?;
+    let encoded_bytes = format.encode_rgba(pixel_width, pixel_height, &straight_rgba)?;
+    Ok(RasterOutput {
+        world_bounds,
+        pixel_width,
+        pixel_height,
+        encoded_bytes,
+    })
+}
+
+/// Draws `items` into an exact pixel size mapped from `world_bounds`.
+///
+/// The menu rasterizer computes its automatic density, then uses this same draw.
+/// Straight RGBA matches the other image nodes.
+pub fn rasterize_items_exact(
+    items: &[RasterItem],
+    world_bounds: Aabb,
+    pixel_width: u32,
+    pixel_height: u32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<DecodedImage, String> {
+    if pixel_width == 0 || pixel_height == 0 {
+        return Err("Rasterize failed: empty output image".to_string());
+    }
+    let prepared = prepare_items(items)?;
+    let straight_rgba = draw_prepared_rgba(
+        &prepared,
+        world_bounds,
+        pixel_width,
+        pixel_height,
+        extra_fonts,
+    )?;
+    Ok(DecodedImage::new_rgba(
+        pixel_width,
+        pixel_height,
+        Arc::from(straight_rgba),
+    ))
+}
+
+fn prepare_items(items: &[RasterItem]) -> Result<Vec<PreparedItem>, String> {
     if items.is_empty() {
         return Err("Rasterize failed: no supported objects selected".to_string());
     }
-
     let mut prepared = Vec::with_capacity(items.len());
-    let mut union_bounds: Option<Aabb> = None;
-
     for item in items {
         let (kind, bounds) = prepare_item(item)?;
-        union_bounds = Some(match union_bounds {
-            Some(acc) => union_aabb(acc, bounds),
-            None => bounds,
-        });
         prepared.push(PreparedItem {
             transform: item.transform,
             kind,
             bounds,
         });
     }
+    Ok(prepared)
+}
 
-    let mut world_bounds = union_bounds.ok_or_else(|| "Rasterize failed: empty bounds".to_string())?;
-    world_bounds = ensure_min_bounds(world_bounds, 1.0);
+fn union_prepared_bounds(prepared: &[PreparedItem]) -> Result<Aabb, String> {
+    let mut union_bounds: Option<Aabb> = None;
+    for item in prepared {
+        union_bounds = Some(match union_bounds {
+            Some(acc) => union_aabb(acc, item.bounds),
+            None => item.bounds,
+        });
+    }
+    let world_bounds = union_bounds.ok_or_else(|| "Rasterize failed: empty bounds".to_string())?;
+    Ok(ensure_min_bounds(world_bounds, 1.0))
+}
 
+fn automatic_pixel_size(prepared: &[PreparedItem], world_bounds: Aabb) -> (u32, u32) {
     let mut target_scale = BASE_RASTER_SCALE;
-    for item in &prepared {
+    for item in prepared {
         match &item.kind {
             PreparedKind::Image {
                 width,
@@ -356,40 +413,36 @@ pub fn rasterize_items(
     }
 
     let longest = world_bounds.width().max(world_bounds.height()).max(1.0);
-    let scale = target_scale
-        .min(MAX_RASTER_EDGE as f32 / longest)
-        .max(1e-3);
+    let scale = target_scale.min(MAX_RASTER_EDGE as f32 / longest).max(1e-3);
     let pixel_width = (world_bounds.width() * scale)
         .round()
         .clamp(1.0, MAX_RASTER_EDGE as f32) as u32;
     let pixel_height = (world_bounds.height() * scale)
         .round()
         .clamp(1.0, MAX_RASTER_EDGE as f32) as u32;
+    (pixel_width, pixel_height)
+}
 
+fn draw_prepared_rgba(
+    prepared: &[PreparedItem],
+    world_bounds: Aabb,
+    pixel_width: u32,
+    pixel_height: u32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<Vec<u8>, String> {
     let sx = pixel_width as f32 / world_bounds.width().max(1e-3);
     let sy = pixel_height as f32 / world_bounds.height().max(1e-3);
     let stroke_scale = 0.5 * (sx + sy);
-
     let mut pixmap = Pixmap::new(pixel_width, pixel_height)
         .ok_or_else(|| "Rasterize failed: could not allocate output image".to_string())?;
-
     let ctx = RasterSpace {
         world_bounds,
         sx,
         sy,
         stroke_scale,
     };
-
-    draw_prepared_items(&mut pixmap, ctx, &prepared, extra_fonts)?;
-
-    let straight_rgba = premul_rgba_to_straight_rgba(pixmap.data());
-    let encoded_bytes = format.encode_rgba(pixel_width, pixel_height, &straight_rgba)?;
-    Ok(RasterOutput {
-        world_bounds,
-        pixel_width,
-        pixel_height,
-        encoded_bytes,
-    })
+    draw_prepared_items(&mut pixmap, ctx, prepared, extra_fonts)?;
+    Ok(premul_rgba_to_straight_rgba(pixmap.data()))
 }
 
 /// Rasterizes `items` back-to-front clipped to the intersection of every world-space
@@ -451,8 +504,7 @@ pub fn rasterize_items_masked_rgba(
     };
 
     let mut visible_bounds = intersect_aabb(content_world_bounds, mask_world_bounds);
-    if visible_bounds.max.x <= visible_bounds.min.x
-        || visible_bounds.max.y <= visible_bounds.min.y
+    if visible_bounds.max.x <= visible_bounds.min.x || visible_bounds.max.y <= visible_bounds.min.y
     {
         return Ok(None);
     }
@@ -463,12 +515,8 @@ pub fn rasterize_items_masked_rgba(
     let cap = max_dim.clamp(64.0, MAX_RASTER_EDGE as f32);
     let longest = visible_bounds.width().max(visible_bounds.height()).max(1.0);
     let scale = target_scale.max(0.25).min(cap / longest).max(1e-3);
-    let pixel_width = (visible_bounds.width() * scale)
-        .round()
-        .clamp(1.0, cap) as u32;
-    let pixel_height = (visible_bounds.height() * scale)
-        .round()
-        .clamp(1.0, cap) as u32;
+    let pixel_width = (visible_bounds.width() * scale).round().clamp(1.0, cap) as u32;
+    let pixel_height = (visible_bounds.height() * scale).round().clamp(1.0, cap) as u32;
 
     let sx = pixel_width as f32 / visible_bounds.width().max(1e-3);
     let sy = pixel_height as f32 / visible_bounds.height().max(1e-3);
@@ -487,7 +535,8 @@ pub fn rasterize_items_masked_rgba(
     draw_prepared_items(&mut pixmap, ctx, &prepared, extra_fonts)?;
 
     for mask_path in mask_paths {
-        let Some(skia_path) = build_skia_geometry(ctx, Transform2D::IDENTITY, mask_path, Vec2::ZERO)
+        let Some(skia_path) =
+            build_skia_geometry(ctx, Transform2D::IDENTITY, mask_path, Vec2::ZERO)
         else {
             return Ok(None);
         };
@@ -562,7 +611,10 @@ fn draw_prepared_items(
                     *opacity,
                 )?;
             }
-            PreparedKind::Path { path, fallback_fill } => {
+            PreparedKind::Path {
+                path,
+                fallback_fill,
+            } => {
                 draw_path(pixmap, ctx, item.transform, path, *fallback_fill);
             }
             PreparedKind::Svg {
@@ -675,7 +727,10 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
                 bounds,
             ))
         }
-        RasterItemKind::Path { path, fallback_fill } => {
+        RasterItemKind::Path {
+            path,
+            fallback_fill,
+        } => {
             let bounds = path_visual_bounds(transform, path);
             Ok((
                 PreparedKind::Path {
@@ -780,9 +835,7 @@ fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
             .iter()
             .flat_map(|sp| sp.points.iter())
             .flat_map(|pt| pt.samples())
-            .map(|local| {
-                transform.map_point(Vec2::new(local.x as f32, local.y as f32), size)
-            }),
+            .map(|local| transform.map_point(Vec2::new(local.x as f32, local.y as f32), size)),
     )
     .unwrap_or_else(|| transform.world_aabb(size));
     aabb = union_aabb(aabb, transform.world_aabb(size));
@@ -1062,13 +1115,7 @@ fn draw_comic_grid(
                     line_join: LineJoin::Miter,
                     ..Stroke::default()
                 };
-                pixmap.stroke_path(
-                    &path,
-                    &paint,
-                    &stroke,
-                    SkiaTransform::identity(),
-                    None,
-                );
+                pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
             }
         }
     }
@@ -1125,12 +1172,10 @@ fn place_baked_comic_panel(
     let world_h = (max_y - min_y).max(1e-3);
 
     let src_pixmap = straight_rgba_to_premul_pixmap(baked.width, baked.height, &baked.rgba)?;
-    let xform = SkiaTransform::from_scale(
-        world_w / baked.width as f32,
-        world_h / baked.height as f32,
-    )
-    .post_translate(min_x, min_y)
-    .post_concat(ctx.world_to_pixel_transform());
+    let xform =
+        SkiaTransform::from_scale(world_w / baked.width as f32, world_h / baked.height as f32)
+            .post_translate(min_x, min_y)
+            .post_concat(ctx.world_to_pixel_transform());
     let paint = PixmapPaint {
         opacity: 1.0,
         blend_mode: BlendMode::SourceOver,
@@ -1171,9 +1216,7 @@ fn build_skia_geometry(
                 let c1 = current
                     .handle_out
                     .map_or(current.anchor, |off| current.anchor + off);
-                let c2 = next
-                    .handle_in
-                    .map_or(next.anchor, |off| next.anchor + off);
+                let c2 = next.handle_in.map_or(next.anchor, |off| next.anchor + off);
                 let (c1x, c1y) = ctx.world_to_pixel(
                     transform.map_point(Vec2::new(c1.x as f32, c1.y as f32), pivot),
                 );
@@ -1254,13 +1297,7 @@ fn draw_path(
             } * ctx.stroke_scale;
             stroke.dash = StrokeDash::new(vec![dash.max(0.5), gap.max(0.5)], 0.0);
         }
-        pixmap.stroke_path(
-            &skia_path,
-            &paint,
-            &stroke,
-            SkiaTransform::identity(),
-            None,
-        );
+        pixmap.stroke_path(&skia_path, &paint, &stroke, SkiaTransform::identity(), None);
     }
 }
 
@@ -1343,11 +1380,7 @@ fn draw_svg(
     Ok(())
 }
 
-fn line_arrow_geometry_world(
-    start: Vec2,
-    end: Vec2,
-    line: &Line,
-) -> Option<(f32, f32, f32, f32)> {
+fn line_arrow_geometry_world(start: Vec2, end: Vec2, line: &Line) -> Option<(f32, f32, f32, f32)> {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     let len = dx.hypot(dy);
@@ -1449,9 +1482,7 @@ fn draw_line(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, line
 
 fn draw_ink(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, draw: &Draw) {
     for stroke_data in &draw.strokes {
-        if stroke_data.points.is_empty()
-            || stroke_data.width <= 0.0
-            || stroke_data.color.a <= 0.001
+        if stroke_data.points.is_empty() || stroke_data.width <= 0.0 || stroke_data.color.a <= 0.001
         {
             continue;
         }
@@ -1554,9 +1585,7 @@ fn draw_text(
         if text.border_dashed {
             let rect = VectorPath::rectangle(abs_w, abs_h, text.corner_radius);
             let resolved = rect.resolved_geometry(box_world.scale);
-            if let Some(border_path) =
-                build_skia_geometry(ctx, box_world, &resolved, rect.size())
-            {
+            if let Some(border_path) = build_skia_geometry(ctx, box_world, &resolved, rect.size()) {
                 let dash = if text.border_dash_length > 0.0 {
                     text.border_dash_length
                 } else {
@@ -1789,6 +1818,22 @@ mod tests {
     }
 
     #[test]
+    fn rasterize_items_plain_vector_is_about_two_pixels_per_unit() {
+        let mut rect = VectorPath::rectangle(100.0, 40.0, 0.0);
+        rect.fill = Some(Rgba::new(0.0, 0.0, 1.0, 1.0));
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::Path {
+                path: rect,
+                fallback_fill: Rgba::BLACK,
+            },
+        };
+        let out = rasterize_items(&[item], RasterFormat::Png, &[]).unwrap();
+        assert_eq!((out.pixel_width, out.pixel_height), (200, 80));
+        assert_ne!(out.pixel_width.max(out.pixel_height), 100);
+    }
+
+    #[test]
     fn composites_image_over_path_preserving_z_order_and_stroke_overhang() {
         let mut rect = VectorPath::rectangle(100.0, 80.0, 0.0);
         rect.fill = Some(Rgba::new(0.0, 0.0, 1.0, 0.5));
@@ -1833,7 +1878,10 @@ mod tests {
             ((0.0 - out.world_bounds.min.x) * sx).round() as u32,
             ((0.0 - out.world_bounds.min.y) * sy).round() as u32,
         );
-        assert!(stroke_px[0] > 200 && stroke_px[3] > 200, "stroke={stroke_px:?}");
+        assert!(
+            stroke_px[0] > 200 && stroke_px[3] > 200,
+            "stroke={stroke_px:?}"
+        );
 
         // Center of the green image on top should be opaque green.
         let img_px = decoded.get_pixel(
@@ -1923,7 +1971,10 @@ mod tests {
         let has_dark_glyph = decoded
             .pixels()
             .any(|p| p[0] < 60 && p[1] < 60 && p[2] < 60 && p[3] > 200);
-        assert!(has_red_span, "expected red styled span or strikethrough pixels");
+        assert!(
+            has_red_span,
+            "expected red styled span or strikethrough pixels"
+        );
         assert!(has_dark_glyph, "expected dark glyph pixels");
     }
 
@@ -1998,8 +2049,12 @@ mod tests {
         let decoded = image::load_from_memory(&out.encoded_bytes)
             .unwrap()
             .to_rgba8();
-        let has_red = decoded.pixels().any(|p| p[0] > 200 && p[1] < 40 && p[2] < 40);
-        let has_blue = decoded.pixels().any(|p| p[2] > 200 && p[0] < 40 && p[1] < 40);
+        let has_red = decoded
+            .pixels()
+            .any(|p| p[0] > 200 && p[1] < 40 && p[2] < 40);
+        let has_blue = decoded
+            .pixels()
+            .any(|p| p[2] > 200 && p[0] < 40 && p[1] < 40);
         let has_green = decoded.pixels().any(|p| p[1] > 170 && p[0] < 40);
         let has_orange = decoded
             .pixels()
@@ -2128,9 +2183,13 @@ mod tests {
         let decoded = image::load_from_memory(&out.encoded_bytes)
             .unwrap()
             .to_rgba8();
-        let center = decoded.get_pixel(out.pixel_width / 2, out.pixel_height / 2).0;
+        let center = decoded
+            .get_pixel(out.pixel_width / 2, out.pixel_height / 2)
+            .0;
         assert_eq!(center[3], 0, "donut hole center must be transparent");
-        let ring = decoded.get_pixel(out.pixel_width / 8, out.pixel_height / 2).0;
+        let ring = decoded
+            .get_pixel(out.pixel_width / 8, out.pixel_height / 2)
+            .0;
         assert_eq!(ring[3], 255, "donut ring must be opaque");
     }
 

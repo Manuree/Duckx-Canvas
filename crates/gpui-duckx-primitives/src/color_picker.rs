@@ -3485,8 +3485,7 @@ impl RenderOnce for ColorPicker {
             st.update(cx, |open, _| *open = false);
         }
         let is_open = if interactive {
-            controlled_open
-                .unwrap_or_else(|| open_state.as_ref().is_some_and(|st| *st.read(cx)))
+            controlled_open.unwrap_or_else(|| open_state.as_ref().is_some_and(|st| *st.read(cx)))
         } else {
             false
         };
@@ -3692,9 +3691,7 @@ impl RenderOnce for ColorPicker {
             });
         }
 
-        if !is_open
-            && let Some(tip_title) = tooltip_title
-        {
+        if !is_open && let Some(tip_title) = tooltip_title {
             let tip_desc = tooltip_description;
             let tip_theme = theme.clone();
             trigger = trigger.tooltip(move |_, cx| {

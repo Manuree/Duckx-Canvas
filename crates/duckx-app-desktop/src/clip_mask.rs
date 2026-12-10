@@ -223,6 +223,7 @@ pub(crate) fn clip_mask_outlines(
 pub(crate) struct ClipBakeRequest {
     pub id: ObjectId,
     pub job_key: u64,
+    pub seq: u64,
     pub content_fingerprint: u64,
     pub baked_scale: f32,
     pub is_preview: bool,
@@ -250,6 +251,7 @@ pub(crate) enum ClipBakeOutput {
 pub(crate) struct CompletedClipBake {
     pub id: ObjectId,
     pub job_key: u64,
+    pub seq: u64,
     pub content_fingerprint: u64,
     pub baked_scale: f32,
     pub is_preview: bool,
@@ -274,6 +276,7 @@ struct ClipBakeQueueState {
 pub(crate) struct ClipBakePool {
     pending: HashMap<ObjectId, u64>,
     ready: HashMap<ObjectId, CompletedClipBake>,
+    next_seq: u64,
     shared: Arc<(Mutex<ClipBakeQueueState>, Condvar)>,
     rx: Receiver<ClipBakeEvent>,
     tx: Sender<ClipBakeEvent>,
@@ -292,6 +295,7 @@ impl ClipBakePool {
         Self {
             pending: HashMap::new(),
             ready: HashMap::new(),
+            next_seq: 0,
             shared: Arc::new((Mutex::new(ClipBakeQueueState::default()), Condvar::new())),
             rx,
             tx,
@@ -319,7 +323,7 @@ impl ClipBakePool {
     }
 
     /// Enqueues `req`, coalescing any stale queued job for the same `req.id`.
-    pub(crate) fn submit(&mut self, req: ClipBakeRequest) {
+    pub(crate) fn submit(&mut self, mut req: ClipBakeRequest) {
         if self.pending.get(&req.id) == Some(&req.job_key) {
             return;
         }
@@ -331,6 +335,8 @@ impl ClipBakePool {
             return;
         }
         self.ensure_workers();
+        self.next_seq = self.next_seq.wrapping_add(1);
+        req.seq = self.next_seq;
         let id = req.id;
         let job_key = req.job_key;
         let priority = req.priority;
@@ -356,11 +362,11 @@ impl ClipBakePool {
                     if self.pending.get(&done.id) == Some(&done.job_key) {
                         self.pending.remove(&done.id);
                     }
-                    let superseded = self
-                        .pending
+                    let is_newer_than_ready = self
+                        .ready
                         .get(&done.id)
-                        .is_some_and(|&newer_key| newer_key != done.job_key);
-                    if !superseded {
+                        .is_none_or(|existing| done.seq > existing.seq);
+                    if is_newer_than_ready {
                         self.ready.insert(done.id, done);
                     }
                 }
@@ -491,6 +497,7 @@ fn execute_clip_bake_request(req: ClipBakeRequest) -> ClipBakeEvent {
             ClipBakeEvent::Completed(CompletedClipBake {
                 id,
                 job_key,
+                seq: req.seq,
                 content_fingerprint: req.content_fingerprint,
                 baked_scale: req.baked_scale,
                 is_preview: req.is_preview,
@@ -506,6 +513,7 @@ fn execute_clip_bake_request(req: ClipBakeRequest) -> ClipBakeEvent {
         Ok(None) => ClipBakeEvent::Completed(CompletedClipBake {
             id,
             job_key,
+            seq: req.seq,
             content_fingerprint: req.content_fingerprint,
             baked_scale: req.baked_scale,
             is_preview: req.is_preview,
@@ -571,6 +579,7 @@ mod tests {
         pool.submit(ClipBakeRequest {
             id,
             job_key: 10,
+            seq: 0,
             content_fingerprint: 1,
             baked_scale: 1.0,
             is_preview: true,
@@ -590,6 +599,7 @@ mod tests {
         pool.submit(ClipBakeRequest {
             id,
             job_key: 20,
+            seq: 0,
             content_fingerprint: 1,
             baked_scale: 2.0,
             is_preview: false,

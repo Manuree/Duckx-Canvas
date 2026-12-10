@@ -338,9 +338,10 @@ pub(crate) fn splice_node_into_wire(
 
 /// Places a node on an existing wire and reconnects every compatible side.
 ///
-/// The original wire is removed. An input of the wire's type is fed by the
-/// source, and an output of that type feeds the old target. A side with no
-/// matching socket is left loose. Undo removes the node and restores the wire.
+/// The original wire is removed. The source feeds an input of its type, and
+/// an output of that same type feeds the old target when the target accepts
+/// it. A side with no such socket is left loose. Undo removes the node and
+/// restores the wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaceNodeOnWire {
     pub name: String,
@@ -882,6 +883,135 @@ mod tests {
     }
 
     #[test]
+    fn placing_on_an_image_to_mask_keeps_the_image_feeding_the_mask() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let mix = add_node(&mut session, NodeKind::Mix);
+        let OpResult::Done(wire) = session.exec(ConnectSockets {
+            from_object: image,
+            from_socket: SocketKey::IMAGE,
+            to_object: mix,
+            to_socket: SocketKey::FACTOR,
+        }) else {
+            panic!("connect rgba to factor");
+        };
+        let steps = session.history().len();
+
+        let OpResult::Done(filters) = place_on(&mut session, NodeKind::Filters, wire) else {
+            panic!("place");
+        };
+        assert_eq!(session.history().len(), steps + 1);
+        assert!(session.document().connection(wire).is_none());
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            filters,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            filters,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::FACTOR
+        ));
+        assert_eq!(session.document().connection_count(), 2);
+
+        assert!(session.undo());
+        assert!(session.document().object(filters).is_none());
+        assert_eq!(
+            session.document().connection(wire).map(|connection| (
+                connection.from_object,
+                connection.from_socket,
+                connection.to_object,
+                connection.to_socket
+            )),
+            Some((image, SocketKey::IMAGE, mix, SocketKey::FACTOR))
+        );
+    }
+
+    #[test]
+    fn placing_on_an_image_to_mask_prefers_the_image_output_over_width() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let mix = add_node(&mut session, NodeKind::Mix);
+        let OpResult::Done(wire) = session.exec(ConnectSockets {
+            from_object: image,
+            from_socket: SocketKey::IMAGE,
+            to_object: mix,
+            to_socket: SocketKey::FACTOR,
+        }) else {
+            panic!("connect rgba to factor");
+        };
+
+        let OpResult::Done(output) = place_on(&mut session, NodeKind::ImageOutput, wire) else {
+            panic!("place");
+        };
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            output,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::FACTOR
+        ));
+        assert!(!has_wire(
+            &session,
+            output,
+            SocketKey::WIDTH,
+            mix,
+            SocketKey::FACTOR
+        ));
+    }
+
+    #[test]
+    fn placing_on_a_number_to_mask_keeps_the_number() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let value = add_node(&mut session, NodeKind::Value);
+        let mix = add_node(&mut session, NodeKind::Mix);
+        let OpResult::Done(wire) = session.exec(ConnectSockets {
+            from_object: value,
+            from_socket: SocketKey::VALUE,
+            to_object: mix,
+            to_socket: SocketKey::FACTOR,
+        }) else {
+            panic!("connect number to factor");
+        };
+
+        let OpResult::Done(blank) = place_on(&mut session, NodeKind::Blank, wire) else {
+            panic!("place");
+        };
+        assert!(has_wire(
+            &session,
+            value,
+            SocketKey::VALUE,
+            blank,
+            SocketKey::WIDTH
+        ));
+        assert!(has_wire(
+            &session,
+            blank,
+            SocketKey::WIDTH,
+            mix,
+            SocketKey::FACTOR
+        ));
+        assert!(!has_wire(
+            &session,
+            blank,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::FACTOR
+        ));
+    }
+
+    #[test]
     fn placing_on_a_missing_wire_changes_nothing() {
         let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
         let image = add_image(&mut session, "a", b"asset-a");
@@ -914,7 +1044,12 @@ mod tests {
         let output = add_node(&mut session, NodeKind::ImageOutput);
         let wire = connect(&mut session, image, output);
         let mix = add_node(&mut session, NodeKind::Mix);
-        let initial_translation = session.document().object(mix).unwrap().transform().translation;
+        let initial_translation = session
+            .document()
+            .object(mix)
+            .unwrap()
+            .transform()
+            .translation;
 
         session.select_only(mix);
         let steps = session.history().len();
@@ -944,12 +1079,22 @@ mod tests {
             SocketKey::IMAGE
         ));
         assert_eq!(session.document().connection_count(), 2);
-        let moved_translation = session.document().object(mix).unwrap().transform().translation;
+        let moved_translation = session
+            .document()
+            .object(mix)
+            .unwrap()
+            .transform()
+            .translation;
         assert_ne!(moved_translation, initial_translation);
 
         assert!(session.undo());
         assert_eq!(
-            session.document().object(mix).unwrap().transform().translation,
+            session
+                .document()
+                .object(mix)
+                .unwrap()
+                .transform()
+                .translation,
             initial_translation
         );
         assert_eq!(
@@ -963,7 +1108,12 @@ mod tests {
 
         assert!(session.redo());
         assert_eq!(
-            session.document().object(mix).unwrap().transform().translation,
+            session
+                .document()
+                .object(mix)
+                .unwrap()
+                .transform()
+                .translation,
             moved_translation
         );
         assert!(session.document().connection(wire).is_none());
@@ -1022,18 +1172,54 @@ mod tests {
         assert_eq!(session.history().len(), steps + 1);
         assert_eq!(session.document().object_count(), objects_before + 1);
         assert!(session.document().connection(wire2).is_none());
-        assert!(has_wire(&session, img1, SocketKey::IMAGE, invert, SocketKey::IMAGE));
-        assert!(has_wire(&session, invert, SocketKey::IMAGE, out1, SocketKey::IMAGE));
-        assert!(has_wire(&session, img2, SocketKey::IMAGE, clone_id, SocketKey::IMAGE));
-        assert!(has_wire(&session, clone_id, SocketKey::IMAGE, out2, SocketKey::IMAGE));
+        assert!(has_wire(
+            &session,
+            img1,
+            SocketKey::IMAGE,
+            invert,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            out1,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            img2,
+            SocketKey::IMAGE,
+            clone_id,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            clone_id,
+            SocketKey::IMAGE,
+            out2,
+            SocketKey::IMAGE
+        ));
         assert_eq!(session.document().connection_count(), 4);
 
         assert!(session.undo());
         assert_eq!(session.document().object_count(), objects_before);
         assert!(session.document().object(clone_id).is_none());
         assert!(session.document().connection(wire2).is_some());
-        assert!(has_wire(&session, img1, SocketKey::IMAGE, invert, SocketKey::IMAGE));
-        assert!(has_wire(&session, invert, SocketKey::IMAGE, out1, SocketKey::IMAGE));
+        assert!(has_wire(
+            &session,
+            img1,
+            SocketKey::IMAGE,
+            invert,
+            SocketKey::IMAGE
+        ));
+        assert!(has_wire(
+            &session,
+            invert,
+            SocketKey::IMAGE,
+            out1,
+            SocketKey::IMAGE
+        ));
         assert_eq!(session.document().connection_count(), 3);
     }
 
@@ -1060,7 +1246,12 @@ mod tests {
         assert!(session.document().connection(wire).is_some());
         assert_eq!(session.document().connection_count(), 1);
         assert_eq!(
-            session.document().object(math).unwrap().transform().translation,
+            session
+                .document()
+                .object(math)
+                .unwrap()
+                .transform()
+                .translation,
             Vec2::new(50.0, 20.0)
         );
     }
@@ -1082,7 +1273,11 @@ mod tests {
         let w_in = connect(&mut session, img1, blur_in);
         session.select_only(blur_in);
         assert!(session.invoke_translate(Vec2::ZERO).is_done());
-        assert!(session.modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default()).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default())
+                .is_done()
+        );
         assert!(session.modal_confirm_on_wire(wire2).is_done());
         assert!(session.document().connection(wire2).is_some());
 
@@ -1091,7 +1286,11 @@ mod tests {
         let w_out = connect(&mut session, blur_out, out1);
         session.select_only(blur_out);
         assert!(session.invoke_translate(Vec2::ZERO).is_done());
-        assert!(session.modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default()).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default())
+                .is_done()
+        );
         assert!(session.modal_confirm_on_wire(wire2).is_done());
         assert!(session.document().connection(wire2).is_some());
 
@@ -1103,7 +1302,11 @@ mod tests {
         let _ = connect(&mut session, blur_both, out1);
         session.select_only(blur_both);
         assert!(session.invoke_translate(Vec2::ZERO).is_done());
-        assert!(session.modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default()).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(20.0, 0.0), HandleKeys::default())
+                .is_done()
+        );
         assert!(session.modal_confirm_on_wire(wire2).is_done());
         assert!(session.document().connection(wire2).is_some());
     }
@@ -1133,13 +1336,35 @@ mod tests {
 
         session.select_only(mix);
         assert!(session.invoke_translate(Vec2::ZERO).is_done());
-        assert!(session.modal_update_keys(Vec2::new(30.0, 10.0), HandleKeys::default()).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(30.0, 10.0), HandleKeys::default())
+                .is_done()
+        );
         assert!(session.modal_confirm_on_wire(wire1).is_done());
 
         assert!(session.document().connection(wire1).is_none());
-        assert!(has_wire(&session, img1, SocketKey::IMAGE, mix, SocketKey::IMAGE_A));
-        assert!(has_wire(&session, img2, SocketKey::IMAGE, mix, SocketKey::IMAGE_B));
-        assert!(has_wire(&session, mix, SocketKey::IMAGE, out1, SocketKey::IMAGE));
+        assert!(has_wire(
+            &session,
+            img1,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            img2,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_B
+        ));
+        assert!(has_wire(
+            &session,
+            mix,
+            SocketKey::IMAGE,
+            out1,
+            SocketKey::IMAGE
+        ));
         assert_eq!(session.document().connection_count(), 3);
     }
 
@@ -1190,11 +1415,20 @@ mod tests {
                 .is_done()
         );
         let conn_ab = session.document().connection(wire_ab).unwrap();
-        assert!(!session.document().wire_splice_for_node(c, conn_ab).connects());
+        assert!(
+            !session
+                .document()
+                .wire_splice_for_node(c, conn_ab)
+                .connects()
+        );
 
         session.select_only(c);
         assert!(session.invoke_translate(Vec2::ZERO).is_done());
-        assert!(session.modal_update_keys(Vec2::new(25.0, 0.0), HandleKeys::default()).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(25.0, 0.0), HandleKeys::default())
+                .is_done()
+        );
         assert!(session.modal_confirm_on_wire(wire_ab).is_done());
 
         assert!(session.document().connection(wire_ab).is_some());
