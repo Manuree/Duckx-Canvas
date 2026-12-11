@@ -178,8 +178,6 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) has_any_node: bool,
     pub(crate) fs_meta_cache: HashMap<PathBuf, (Instant, Option<(u64, u128)>)>,
     pub(crate) auto_save_dir_cache: HashMap<PathBuf, (Instant, bool)>,
-    /// Depth of Field cards whose Lens section is expanded. Cleared with the document, not on a canvas click.
-    pub(crate) lens_section_open: HashSet<ObjectId>,
     /// Stage-space parameter cards. Order is paint order. The last entry is in front.
     /// Editor runtime only. Not undoable and not serialized.
     pub(crate) pins: Vec<PinnedNode>,
@@ -251,7 +249,6 @@ impl NodeRuntimeState {
             has_any_node: false,
             fs_meta_cache: HashMap::new(),
             auto_save_dir_cache: HashMap::new(),
-            lens_section_open: HashSet::new(),
             pins: Vec::new(),
             pin_drag: None,
         }
@@ -293,7 +290,6 @@ impl NodeRuntimeState {
         self.has_any_node = false;
         self.fs_meta_cache.clear();
         self.auto_save_dir_cache.clear();
-        self.lens_section_open.clear();
         self.tool_mode = NodeToolMode::default();
         self.pins.clear();
         self.pin_drag = None;

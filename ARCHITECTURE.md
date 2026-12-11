@@ -285,6 +285,9 @@ duckx-canvas/
 │   │       ├── io_v2.rs           #    .duckx v2 split-JSON zip archive reader/writer
 │   │       └── legacy.rs          #    Read-only legacy v4 import
 │   │
+│   ├── duckx-dof/                 # 🔍 Clean-room CPU Depth of Field engine (thin-lens CoC, layered disc blur, rayon)
+│   │                              #    (DofBackend trait so a GPU backend can plug in later)
+│   │
 │   ├── duckx-render/              # ⚡ Platform-agnostic rendering prep & background node evaluation
 │   │                              #    (PathGeometryCache, TessellationCache, DecodeCache, NodeEvalEngine,
 │   │                              #     svg_to_vector, text_outline, masked_image, document_raster)
@@ -332,6 +335,7 @@ duckx-canvas/
 | Context (`context`) | `duckx-core` | Selection, active object, mode, viewport | Drives `poll()` & UI |
 | Operators (`ops`) | `duckx-core` | One-shot + Modal ops + COW Undo/Redo | Only way to mutate document state |
 | Persistence (`io`) | `duckx-core` | `.duckx` zip package | Canvas + deduplicated assets |
+| Depth of Field | `duckx-dof` | Thin-lens CoC, layered disc blur, hole fill, linear light | Pure Rust + `rayon`, no GPU or UI deps |
 | Render Prep & Cache | `duckx-render` | Path tessellation, SVG/text outline, image & node baking | Generation-cached |
 | Domain Services | `duckx-services` | AI providers/translate, on-device OCR, file-sync scan | Feature-gated, zero UI deps |
 | Headless CLI | `duckx-cli` | Inspect, export, node-graph eval, batch ops, OCR | Automation & verification |

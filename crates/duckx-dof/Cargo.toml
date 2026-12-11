@@ -1,0 +1,13 @@
+[package]
+name = "duckx-dof"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Clean-room CPU depth of field engine for Duckx Canvas (layered thin-lens disc blur). No UI framework."
+
+[dependencies]
+rayon.workspace = true
+
+[lints]
+workspace = true

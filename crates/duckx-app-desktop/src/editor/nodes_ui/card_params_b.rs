@@ -1426,42 +1426,11 @@ impl Editor {
                     (*bokeh, *focus, *range, *size, *max_size, *lens);
                 let eff_focus = effective_scalar_input(doc, obj_id, SocketKey::FOCUS, focus);
                 let eff_size = effective_scalar_input(doc, obj_id, SocketKey::SIZE, size);
-                let lens_open = self.nodes.lens_section_open.contains(&obj_id);
-                let v_bokeh = view.clone();
                 let v_focus = view.clone();
                 let v_range = view.clone();
                 let v_size = view.clone();
                 let v_max = view.clone();
-                let v_section = view.clone();
-                let v_catseye = view.clone();
-                let v_astig = view.clone();
-                let v_barn = view.clone();
-                let v_axial = view.clone();
-                let v_colors = view.clone();
-                let v_eclipse = view.clone();
                 card = card
-                    .child(
-                        NodeField::dropdown_options(
-                            "bokeh",
-                            enum_dropdown_options(&BokehShape::ALL, |m| m.as_str(), |m| m.label()),
-                            Some(SharedString::from(bokeh.as_str())),
-                        )
-                        .label("Bokeh")
-                        .on_select(move |val, _, cx| {
-                            if let Some(next) = BokehShape::parse(val.as_ref()) {
-                                v_bokeh.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        depth_of_field_params(
-                                            next, focus, range, size, max_size, lens,
-                                        ),
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                    )
                     .child(
                         NodeField::float(SocketKey::FOCUS.as_str(), eff_focus, 0.0..=1.0)
                             .label("Focus")
@@ -1489,7 +1458,7 @@ impl Editor {
                             .slider(true)
                             .tooltip("Sharp band around Focus")
                             .tooltip_description(
-                                "Needs a depth map. The band is wider on the far side.",
+                                "Needs a depth map. Total depth width kept sharp around Focus.",
                             )
                             .on_change(move |next, _, cx| {
                                 v_range.update(cx, |this, cx| {
@@ -1548,146 +1517,6 @@ impl Editor {
                                     );
                                 });
                             }),
-                    )
-                    .child(
-                        NodeField::section("lens", "Lens")
-                            .collapsed(!lens_open)
-                            .on_toggle(move |collapsed, _, cx| {
-                                v_section.update(cx, |this, cx| {
-                                    if collapsed {
-                                        this.nodes.lens_section_open.remove(&obj_id);
-                                    } else {
-                                        this.nodes.lens_section_open.insert(obj_id);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .child(lens_amount(
-                                "catseye",
-                                "Catseye",
-                                lens.catseye,
-                                move |next, _, cx| {
-                                    v_catseye.update(cx, |this, cx| {
-                                        let mut next_lens = lens;
-                                        next_lens.catseye = next;
-                                        this.set_node_params(
-                                            obj_id,
-                                            depth_of_field_params(
-                                                bokeh, focus, range, size, max_size, next_lens,
-                                            ),
-                                            true,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            ))
-                            .child(lens_amount(
-                                "astigmatism",
-                                "Astigmatism",
-                                lens.astigmatism,
-                                move |next, _, cx| {
-                                    v_astig.update(cx, |this, cx| {
-                                        let mut next_lens = lens;
-                                        next_lens.astigmatism = next;
-                                        this.set_node_params(
-                                            obj_id,
-                                            depth_of_field_params(
-                                                bokeh, focus, range, size, max_size, next_lens,
-                                            ),
-                                            true,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            ))
-                            .child(lens_amount(
-                                "barndoors",
-                                "Barndoors",
-                                lens.barndoors,
-                                move |next, _, cx| {
-                                    v_barn.update(cx, |this, cx| {
-                                        let mut next_lens = lens;
-                                        next_lens.barndoors = next;
-                                        this.set_node_params(
-                                            obj_id,
-                                            depth_of_field_params(
-                                                bokeh, focus, range, size, max_size, next_lens,
-                                            ),
-                                            true,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            ))
-                            .child(lens_amount(
-                                "axial",
-                                "Axial",
-                                lens.axial,
-                                move |next, _, cx| {
-                                    v_axial.update(cx, |this, cx| {
-                                        let mut next_lens = lens;
-                                        next_lens.axial = next;
-                                        this.set_node_params(
-                                            obj_id,
-                                            depth_of_field_params(
-                                                bokeh, focus, range, size, max_size, next_lens,
-                                            ),
-                                            true,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            ))
-                            .optional_child((lens.axial > 0.01).then(|| {
-                                NodeField::dropdown_options(
-                                    "axial-colors",
-                                    enum_dropdown_options(
-                                        &AxialFringe::ALL,
-                                        |m| m.as_str(),
-                                        |m| m.label(),
-                                    ),
-                                    Some(SharedString::from(lens.axial_colors.as_str())),
-                                )
-                                .label("Colors")
-                                .on_select(move |val, _, cx| {
-                                    if let Some(next) = AxialFringe::parse(val.as_ref()) {
-                                        v_colors.update(cx, |this, cx| {
-                                            let mut next_lens = lens;
-                                            next_lens.axial_colors = next;
-                                            this.set_node_params(
-                                                obj_id,
-                                                depth_of_field_params(
-                                                    bokeh, focus, range, size, max_size, next_lens,
-                                                ),
-                                                false,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                })
-                            }))
-                            .child(
-                                NodeField::bool("eclipsed", lens.eclipsed)
-                                    .label("Eclipsed")
-                                    .tooltip("Needs a depth map")
-                                    .tooltip_description(
-                                        "Blurred foreground cuts into the bokeh behind it",
-                                    )
-                                    .on_change(move |next, _, cx| {
-                                        v_eclipse.update(cx, |this, cx| {
-                                            let mut next_lens = lens;
-                                            next_lens.eclipsed = next;
-                                            this.set_node_params(
-                                                obj_id,
-                                                depth_of_field_params(
-                                                    bokeh, focus, range, size, max_size, next_lens,
-                                                ),
-                                                false,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            ),
                     );
             }
             NodeParams::Rasterize { scale } => {
@@ -1740,20 +1569,6 @@ fn depth_of_field_params(
         max_size,
         lens,
     }
-}
-
-fn lens_amount(
-    key: &'static str,
-    label: &'static str,
-    value: f32,
-    on_change: impl Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> gpui_duckx::NodeFloat {
-    NodeField::float(key, value, 0.0..=1.0)
-        .label(label)
-        .step(0.01)
-        .precision(2)
-        .slider(true)
-        .on_change(on_change)
 }
 
 fn with_custom_param(custom: &CustomNodeData, key: &str, value: serde_json::Value) -> NodeParams {

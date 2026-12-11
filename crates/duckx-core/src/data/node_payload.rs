@@ -882,7 +882,7 @@ impl NodeKind {
                 "Moves, rotates, and scales an image around its center. Translation keeps the original top-left as the origin."
             }
             Self::DepthOfField => {
-                "Blurs an image by a depth map. Range widens the sharp band around Focus. Max caps the blur and follows Size until set. Lens adds catseye, astigmatism, barndoors, axial color, and eclipsed bokeh. With no depth map, Size is a uniform blur radius."
+                "Blurs an image by a depth map, in linear light. Range widens the sharp band around Focus. Max caps the blur and follows Size until set. With no depth map, Size is a uniform blur radius."
             }
             Self::Rasterize => {
                 "Bakes one connected canvas object into an RGBA image. Scale is pixels per canvas unit, from 0.25 to 64. The long edge still stops at 4096. This does not use the context menu's automatic photo density."

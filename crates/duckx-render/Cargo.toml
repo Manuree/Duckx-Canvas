@@ -9,6 +9,7 @@ description = "Tessellation and image-decode caches for Duckx Canvas. No UI fram
 [dependencies]
 duckx-core.workspace = true
 duckx-geom.workspace = true
+duckx-dof.workspace = true
 serde_json.workspace = true
 cosmic-text = "0.19"
 swash = "0.2"
@@ -16,9 +17,6 @@ exr = "1.74"
 flate2.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }
 lyon_path = "1"
-ndarray = "0.17"
-opendefocus = "0.3.4"
-pollster = "0.4"
 lyon_tessellation.workspace = true
 resvg = "0.50"
 tiff = "0.11"
