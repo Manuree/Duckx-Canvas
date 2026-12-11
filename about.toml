@@ -19,8 +19,6 @@ accepted = [
     "CC0-1.0",
     "Unlicense",
     "BSL-1.0",
-    "EUPL-1.2",
-    "MPL-2.0",
 ]
 targets = ["x86_64-pc-windows-msvc"]
 ignore-build-dependencies = true

@@ -19,7 +19,7 @@ default-members = ["crates/gpui-duckx-story"]
 
 [workspace.package]
 version = "0.5.3"
-license = "MPL-2.0"
+license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false

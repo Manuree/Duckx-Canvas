@@ -12,7 +12,7 @@
   <img alt="Built with GPUI" src="https://img.shields.io/badge/UI-GPUI-1E1E2E?style=flat-square">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square&logo=windows&logoColor=white">
   <img alt="macOS and Linux coming soon" src="https://img.shields.io/badge/macOS%20%7C%20Linux-coming%20soon-lightgrey?style=flat-square">
-  <img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-blue?style=flat-square">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square">
 </p>
 
 **Duckx Canvas** is a high-performance, GPU-accelerated infinite canvas and graphic editor. Built with **Rust** and powered by **GPUI** (the modern GPU-accelerated UI framework from the creators of Zed Editor), Duckx Canvas is designed to be lightweight, responsive, and aesthetically stunning.
@@ -179,9 +179,9 @@ powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 
 ## 📄 License
 
-Duckx Canvas is licensed under the **Mozilla Public License 2.0** (MPL-2.0). See [`LICENSE`](LICENSE) for the full text.
+Duckx Canvas is licensed under the **Apache License, Version 2.0** (Apache-2.0). See [`LICENSE`](LICENSE) for the full text.
 
-Third-party components keep their own licenses; they are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). The Depth of Field node uses [opendefocus](https://github.com/opendefocus/opendefocus), which is licensed under EUPL-1.2.
+Third-party components keep their own licenses; they are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ---
 ### 🗑️ Uninstallation
