@@ -35,6 +35,10 @@ pub(crate) struct PixelRequest<'a> {
     /// Full resolution is `1.0`. A 50% preview is `0.5`, so a 100px move
     /// lands on the same relative pixel as the full-resolution result.
     pub pixel_scale: f32,
+    /// Ratio of the `IMAGE` input buffer to its full-resolution size, also for
+    /// long-edge previews. Full resolution is `1.0`. Depth of Field scales its
+    /// pixel sizes by this so a preview blurs like the final render.
+    pub buffer_scale: f32,
     pub cancel: &'a AtomicBool,
 }
 
@@ -222,16 +226,15 @@ pub(crate) fn apply(
             Ok(mix_pair(req, *factor)?.map(|img| vec![(SocketKey::IMAGE, img)]))
         }
         NodeParams::DepthOfField {
-            bokeh,
             focus,
             range,
             size,
             max_size,
-            lens,
-        } => Ok(crate::depth_of_field::render(
-            req, *bokeh, *focus, *range, *size, *max_size, *lens,
-        )?
-        .map(|img| vec![(SocketKey::IMAGE, img)])),
+            ..
+        } => Ok(
+            crate::depth_of_field::render(req, *focus, *range, *size, *max_size)?
+                .map(|img| vec![(SocketKey::IMAGE, img)]),
+        ),
         NodeParams::Transform {
             x,
             y,
@@ -2087,6 +2090,7 @@ mod tests {
             rgb_size: (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
             blank_size: (1, 1),
             pixel_scale: 1.0,
+            buffer_scale: 1.0,
             cancel: &cancel,
         };
         apply(&req).unwrap().unwrap().pop().unwrap().1
@@ -2154,6 +2158,7 @@ mod tests {
             rgb_size: (8, 8),
             blank_size: (1, 1),
             pixel_scale: 1.0,
+            buffer_scale: 1.0,
             cancel: &cancel,
         };
         let outs = apply(&req).unwrap().unwrap();
@@ -2209,6 +2214,7 @@ mod tests {
             rgb_size: (8, 8),
             blank_size: (1, 1),
             pixel_scale: 1.0,
+            buffer_scale: 1.0,
             cancel: &cancel,
         };
         let sep_outs = apply(&sep_req).unwrap().unwrap();
@@ -2240,6 +2246,7 @@ mod tests {
             rgb_size: (4, 4),
             blank_size: (1, 1),
             pixel_scale: 1.0,
+            buffer_scale: 1.0,
             cancel: &cancel,
         };
         let out = apply(&req).unwrap().unwrap().pop().unwrap().1;
@@ -2533,6 +2540,7 @@ mod tests {
             rgb_size: (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
             blank_size: (1, 1),
             pixel_scale: 1.0,
+            buffer_scale: 1.0,
             cancel: &cancel,
         };
         apply(&req).unwrap().unwrap().into_iter().collect()
@@ -2786,6 +2794,7 @@ mod tests {
             rgb_size: (3, 1),
             blank_size: (1, 1),
             pixel_scale: 1.0,
+            buffer_scale: 1.0,
             cancel: &cancel,
         };
         let resized = apply(&resize_req).unwrap().unwrap().pop().unwrap().1;

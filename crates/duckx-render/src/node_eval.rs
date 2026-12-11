@@ -1078,6 +1078,10 @@ fn execute_snapshot_inner(
     let mut resolved: HashMap<(ObjectId, SocketKey), (Arc<DecodedImage>, u64)> =
         HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
     let mut full_dims: Option<(u32, u32)> = None;
+    // Buffer-to-full-resolution ratio of every resolved image, for long-edge
+    // previews where each source scales differently.
+    let mut buffer_scales: HashMap<(ObjectId, SocketKey), f32> =
+        HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
 
     for (&obj_id, (asset_id, src)) in &snap.source_images {
         if cancel.load(Ordering::Relaxed) {
@@ -1138,6 +1142,7 @@ fn execute_snapshot_inner(
             }
         };
         resolved.insert((obj_id, SocketKey::IMAGE), (final_img, fp));
+        buffer_scales.insert((obj_id, SocketKey::IMAGE), dims_ratio((tw, th), src_dims));
         step += 1;
         if let Some((tx, job_id)) = progress {
             let _ = tx.send(NodeEvalEvent::Progress {
@@ -1185,6 +1190,16 @@ fn execute_snapshot_inner(
             .map(|(w, h)| scale_dims(w, h, snap.resolution))
             .unwrap_or((1, 1));
         let pixel_scale = buffer_pixel_scale(snap.resolution);
+        let buffer_scale = input_buffer_scale(&wires, &buffer_scales)
+            .or_else(|| blank_native.map(|native| dims_ratio(blank_size, native)))
+            .unwrap_or_else(|| {
+                if matches!(effective_params, NodeParams::RgbColor { .. }) {
+                    dims_ratio(rgb_size, (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE))
+                } else {
+                    pixel_scale
+                }
+            });
+        let mut output_scale = buffer_scale;
         if matches!(effective_params, NodeParams::RgbColor { .. }) {
             full_dims.get_or_insert((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE));
         }
@@ -1240,6 +1255,7 @@ fn execute_snapshot_inner(
                 };
                 full_dims.get_or_insert((bake.full_width, bake.full_height));
                 let (tw, th) = scale_dims(bake.full_width, bake.full_height, snap.resolution);
+                output_scale = dims_ratio((tw, th), (bake.full_width, bake.full_height));
                 let key = CacheKey::Node {
                     node_id: node.id,
                     input_fp,
@@ -1323,6 +1339,7 @@ fn execute_snapshot_inner(
                         rgb_size,
                         blank_size,
                         pixel_scale,
+                        buffer_scale,
                         cancel,
                     };
                     let Some(produced) = node_ops::apply(&request)? else {
@@ -1357,6 +1374,7 @@ fn execute_snapshot_inner(
             input_fp.hash(&mut h);
             params_fp.hash(&mut h);
             resolved.insert((node.id, *socket), (Arc::clone(img), h.finish()));
+            buffer_scales.insert((node.id, *socket), output_scale);
         }
         step += 1;
         if let Some((tx, job_id)) = progress {
@@ -1528,6 +1546,25 @@ fn buffer_pixel_scale(resolution: EvalResolution) -> f32 {
         // in the pixels of the buffer the node actually receives.
         EvalResolution::Preview(PreviewResolution::LongEdge(_)) => 1.0,
     }
+}
+
+/// Long-edge ratio of a scaled buffer to its full-resolution size, at most `1.0`.
+fn dims_ratio(scaled: (u32, u32), full: (u32, u32)) -> f32 {
+    let full_edge = full.0.max(full.1).max(1) as f32;
+    let scaled_edge = scaled.0.max(scaled.1).max(1) as f32;
+    (scaled_edge / full_edge).clamp(0.0001, 1.0)
+}
+
+/// Buffer scale a node works at: its `IMAGE` input, else its first image input.
+fn input_buffer_scale(
+    wires: &[ImageWire],
+    scales: &HashMap<(ObjectId, SocketKey), f32>,
+) -> Option<f32> {
+    let pick = wires
+        .iter()
+        .find(|wire| wire.to_socket == SocketKey::IMAGE)
+        .or_else(|| wires.first())?;
+    scales.get(&(pick.from_object, pick.from_socket)).copied()
 }
 
 fn scale_dims(w: u32, h: u32, resolution: EvalResolution) -> (u32, u32) {
