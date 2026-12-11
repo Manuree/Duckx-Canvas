@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Headless canvas engine for Duckx Canvas (data, context, operators). No UI framework."
 
 [dependencies]

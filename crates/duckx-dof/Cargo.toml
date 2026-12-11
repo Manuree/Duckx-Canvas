@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Clean-room depth of field engine for Duckx Canvas (layered thin-lens disc blur) with CPU and GPU backends. No UI framework."
 
 [features]
