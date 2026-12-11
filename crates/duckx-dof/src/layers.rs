@@ -38,7 +38,7 @@ const NONE: u8 = u8::MAX;
 
 /// Largest blur radius worked on at full resolution; bigger layers are
 /// downsampled by a power of two first.
-fn working_radius(quality: Quality) -> f32 {
+pub(crate) fn working_radius(quality: Quality) -> f32 {
     match quality {
         Quality::High => 16.0,
         Quality::Preview => 8.0,
@@ -47,11 +47,11 @@ fn working_radius(quality: Quality) -> f32 {
 
 /// Half-open pixel rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rect {
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
+pub(crate) struct Rect {
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) x1: usize,
+    pub(crate) y1: usize,
 }
 
 impl Rect {
@@ -64,11 +64,11 @@ impl Rect {
         }
     }
 
-    fn width(self) -> usize {
+    pub(crate) fn width(self) -> usize {
         self.x1 - self.x0
     }
 
-    fn height(self) -> usize {
+    pub(crate) fn height(self) -> usize {
         self.y1 - self.y0
     }
 
@@ -84,10 +84,10 @@ impl Rect {
 
 /// The two layers a pixel contributes to and the share of the first.
 #[derive(Clone, Copy, Debug)]
-struct Split {
-    first: u8,
-    second: u8,
-    share: f32,
+pub(crate) struct Split {
+    pub(crate) first: u8,
+    pub(crate) second: u8,
+    pub(crate) share: f32,
 }
 
 impl Split {
@@ -102,38 +102,54 @@ impl Split {
     }
 }
 
-/// Renders decoded premultiplied colour and a signed CoC field.
-///
-/// When `has_depth` is false the CoC values are ignored and a single uniform
-/// layer of radius `min(size, max_size)` is used instead.
-pub(crate) fn render_layers(
-    col: &[[f32; 4]],
+/// One layer to blur and composite, in back-to-front order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayerJob {
+    /// Layer id as stored in [`Split`].
+    pub(crate) id: u8,
+    /// Disc radius in buffer pixels.
+    pub(crate) radius: f32,
+    /// Bounding rectangle of the layer's own pixels.
+    pub(crate) own: Rect,
+    /// Fill distance under nearer layers, if any nearer layer exists.
+    pub(crate) fill: Option<usize>,
+    /// Rectangle the layer is built, blurred and composited in.
+    pub(crate) work: Rect,
+}
+
+/// The per-pixel layer split and the ordered layer jobs. Shared by the CPU
+/// and GPU backends so both render exactly the same layers.
+pub(crate) struct Schedule {
+    pub(crate) splits: Vec<Split>,
+    pub(crate) jobs: Vec<LayerJob>,
+}
+
+/// Uniform blur radius used when there is no depth map.
+pub(crate) fn uniform_radius(settings: &DofSettings) -> f32 {
+    let size_px = settings.size.clamp(0.0, 128.0) * settings.scale;
+    let max_px = settings.max_size.unwrap_or(settings.size).clamp(0.0, 128.0) * settings.scale;
+    size_px.min(max_px)
+}
+
+/// Power-of-two downsample factor for a blur of `radius`.
+pub(crate) fn pyramid_factor(radius: f32, quality: Quality) -> usize {
+    let limit = working_radius(quality);
+    let mut f = 1_usize;
+    while radius / f as f32 > limit && f < 1 << 20 {
+        f *= 2;
+    }
+    f
+}
+
+/// Splits every pixel between layers and plans the layer jobs. Returns
+/// `None` when no pixel needs any blur.
+pub(crate) fn schedule(
+    alpha: &[f32],
     coc: &[f32],
     w: usize,
     h: usize,
     settings: &DofSettings,
-    has_depth: bool,
-    cancel: &AtomicBool,
-) -> Option<Plane4> {
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    if w == 0 || h == 0 {
-        return Some(Plane4::new(w, h));
-    }
-    let image = Plane4 {
-        w,
-        h,
-        px: col.to_vec(),
-    };
-
-    if !has_depth {
-        let size_px = settings.size.clamp(0.0, 128.0) * settings.scale;
-        let max_px = settings.max_size.unwrap_or(settings.size).clamp(0.0, 128.0) * settings.scale;
-        let radius = size_px.min(max_px);
-        return blur_plane(&image, radius, settings.quality, cancel);
-    }
-
+) -> Option<Schedule> {
     let radii: &[f32] = match settings.quality {
         Quality::High => &RADII_HIGH,
         Quality::Preview => &RADII_PREVIEW,
@@ -145,7 +161,7 @@ pub(crate) fn render_layers(
         .map_or(radii.len(), |i| i + 1);
     let k_count = active_len - 1;
     if k_count == 0 {
-        return Some(image);
+        return None;
     }
     let radii = &radii[..active_len];
 
@@ -195,7 +211,7 @@ pub(crate) fn render_layers(
         })
         .collect();
 
-    let bounds = layer_bounds(&splits, col, w, layer_count);
+    let bounds = layer_bounds(&splits, alpha, w, layer_count);
 
     // Largest radius among populated layers in front of each layer.
     let mut nearer_radius = vec![None::<f32>; layer_count];
@@ -207,19 +223,75 @@ pub(crate) fn render_layers(
         }
     }
 
+    let jobs = (0..layer_count)
+        .filter_map(|layer| {
+            let own = bounds[layer]?;
+            let radius = radius_of(layer);
+            let fill = nearer_radius[layer].map(|nr| (radius.max(nr) + 1.0).ceil() as usize);
+            let fill_rect = own.expand(fill.unwrap_or(0), w, h);
+            let work = fill_rect.expand(radius.ceil() as usize + 2, w, h);
+            Some(LayerJob {
+                id: layer as u8,
+                radius,
+                own,
+                fill,
+                work,
+            })
+        })
+        .collect();
+
+    Some(Schedule { splits, jobs })
+}
+
+/// Renders decoded premultiplied colour and a signed CoC field.
+///
+/// When `has_depth` is false the CoC values are ignored and a single uniform
+/// layer of radius `min(size, max_size)` is used instead.
+pub(crate) fn render_layers(
+    col: &[[f32; 4]],
+    coc: &[f32],
+    w: usize,
+    h: usize,
+    settings: &DofSettings,
+    has_depth: bool,
+    cancel: &AtomicBool,
+) -> Option<Plane4> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if w == 0 || h == 0 {
+        return Some(Plane4::new(w, h));
+    }
+    let image = Plane4 {
+        w,
+        h,
+        px: col.to_vec(),
+    };
+
+    if !has_depth {
+        return blur_plane(&image, uniform_radius(settings), settings.quality, cancel);
+    }
+
+    let alpha: Vec<f32> = col.par_iter().map(|p| p[3]).collect();
+    let Some(Schedule { splits, jobs }) = schedule(&alpha, coc, w, h, settings) else {
+        return Some(image);
+    };
+
     // Weight of the layers not composited yet, per pixel.
-    let mut remaining: Vec<f32> = col.iter().map(|p| p[3]).collect();
+    let mut remaining = alpha;
     let mut acc = Plane4::new(w, h);
 
-    for layer in 0..layer_count {
+    for job in &jobs {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let Some(own) = bounds[layer] else {
-            continue;
-        };
-        let radius = radius_of(layer);
-        let id = layer as u8;
+        let LayerJob {
+            id,
+            radius,
+            own,
+            fill,
+            work,
+        } = *job;
 
         // What is left in `remaining` after this layer is what covers it.
         for y in own.y0..own.y1 {
@@ -229,10 +301,6 @@ pub(crate) fn render_layers(
                 remaining[p] -= splits[p].weight(id, col[p][3]);
             }
         }
-
-        let fill = nearer_radius[layer].map(|nr| (radius.max(nr) + 1.0).ceil() as usize);
-        let fill_rect = own.expand(fill.unwrap_or(0), w, h);
-        let work = fill_rect.expand(radius.ceil() as usize + 2, w, h);
 
         let mut plane = layer_plane(&splits, col, w, id, work);
         if let Some(distance) = fill {
@@ -247,16 +315,16 @@ pub(crate) fn render_layers(
 }
 
 /// Bounding rectangle of every layer that has any weight.
-fn layer_bounds(splits: &[Split], col: &[[f32; 4]], w: usize, layers: usize) -> Vec<Option<Rect>> {
+fn layer_bounds(splits: &[Split], alpha: &[f32], w: usize, layers: usize) -> Vec<Option<Rect>> {
     splits
         .par_chunks(w)
-        .zip(col.par_chunks(w))
+        .zip(alpha.par_chunks(w))
         .enumerate()
         .fold(
             || vec![None::<Rect>; layers],
             |mut acc, (y, (split_row, col_row))| {
                 for (x, (split, px)) in split_row.iter().zip(col_row).enumerate() {
-                    if px[3] <= 0.0 {
+                    if *px <= 0.0 {
                         continue;
                     }
                     let one = Rect {
@@ -404,11 +472,7 @@ fn blur_plane(src: &Plane4, radius: f32, quality: Quality, cancel: &AtomicBool) 
     if radius <= 0.0 || src.is_empty() {
         return Some(src.clone());
     }
-    let limit = working_radius(quality);
-    let mut f = 1_usize;
-    while radius / f as f32 > limit {
-        f *= 2;
-    }
+    let f = pyramid_factor(radius, quality);
     if f == 1 {
         return disc_blur(src, radius, cancel);
     }

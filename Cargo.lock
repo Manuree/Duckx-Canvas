@@ -1495,7 +1495,12 @@ dependencies = [
 name = "duckx-dof"
 version = "0.5.3"
 dependencies = [
+ "bytemuck",
+ "log",
+ "naga",
+ "pollster 0.4.0",
  "rayon",
+ "wgpu",
 ]
 
 [[package]]

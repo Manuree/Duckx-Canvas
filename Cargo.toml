@@ -45,6 +45,11 @@ flate2 = "1"
 lyon_tessellation = "1"
 windows-sys = "0.101"
 rayon = "1"
+bytemuck = "1"
+pollster = "0.4"
+# Same wgpu revision as the GPUI renderer, so the lockfile keeps one wgpu.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "40f4aac8ab1a6c7830f869a4eefd643322a897d5", default-features = false }
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "40f4aac8ab1a6c7830f869a4eefd643322a897d5" }
 
 gpui-duckx = { path = "crates/gpui-duckx" }
 gpui-duckx-theme = { path = "crates/gpui-duckx-theme" }

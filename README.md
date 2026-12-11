@@ -126,6 +126,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Lyon & Kurbo** — 2D vector path geometry and GPU tessellation.
 *   **linesweeper & i_overlay** — Curve-preserving and polygon-snapping Boolean / Pathfinder operations (`duckx-pathops`).
 *   **rayon** — Parallel CPU work, including the clean-room Depth of Field engine (`duckx-dof`).
+*   **wgpu** — GPU compute backend for Depth of Field (Vulkan / DX12 / Metal), with automatic CPU fallback. Set `DUCKX_DOF_GPU=off` to force the CPU.
 *   **resvg, cosmic-text & swash** — SVG rendering, text layout, and vector text outlines.
 *   **image, exr & tiff** — Multi-format image decoding, encoding, and pixel processing (`png`, `jpg`, `webp`, `gif`, `bmp`, `ico`, `tiff`, `exr`).
 *   **ocrs & rten** — On-device OCR for Extract Text.

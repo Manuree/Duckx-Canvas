@@ -6,12 +6,15 @@
 //! disc kernel, and the result is composited back to front.
 //!
 //! The public surface is intentionally small: [`DofImage`], [`DofSettings`],
-//! the [`DofBackend`] trait and [`CpuBackend`]. A future GPU backend can
-//! implement the same trait without changing callers.
+//! the [`DofBackend`] trait, [`CpuBackend`] and, with the default `gpu`
+//! feature, `GpuBackend` (wgpu compute with automatic CPU fallback).
+//! [`AutoBackend`] is the best backend the build has.
 
 mod coc;
 mod color;
 mod disc;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod image;
 mod layers;
 mod nearest;
@@ -23,6 +26,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 pub use coc::depth_luma;
+#[cfg(feature = "gpu")]
+pub use gpu::{GpuBackend, gpu_adapter, last_gpu_fallback};
+
+/// The preferred backend for this build: [`GpuBackend`] with CPU fallback
+/// when the `gpu` feature is on, otherwise [`CpuBackend`].
+#[cfg(feature = "gpu")]
+pub type AutoBackend = GpuBackend;
+/// The preferred backend for this build: [`CpuBackend`] (the `gpu` feature
+/// is off).
+#[cfg(not(feature = "gpu"))]
+pub type AutoBackend = CpuBackend;
 
 /// A borrowed straight-alpha sRGB RGBA8 image.
 #[derive(Clone, Copy, Debug)]
@@ -130,18 +144,83 @@ pub fn render(
     settings: &DofSettings,
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<u8>>, DofError> {
-    let w = image.width as usize;
-    let h = image.height as usize;
+    if cancel.load(Ordering::Relaxed) {
+        validate(image, "image")?;
+        if let Some(depth) = depth {
+            validate(depth, "depth")?;
+        }
+        return Ok(None);
+    }
+    match prepare(image, depth, settings)? {
+        Prepared::Done(out) => Ok(Some(out)),
+        Prepared::Work(work) => Ok(render_cpu(image, &work, cancel)),
+    }
+}
+
+/// Result of the shared, backend-independent preparation step.
+pub(crate) enum Prepared {
+    /// Nothing to blur; this is the final image.
+    Done(Vec<u8>),
+    /// Work for a backend.
+    Work(Work),
+}
+
+/// Sanitized settings plus the CoC field (`None` without a depth map).
+pub(crate) struct Work {
+    pub(crate) settings: DofSettings,
+    pub(crate) coc: Option<Vec<f32>>,
+}
+
+/// Validates the inputs, sanitizes settings and computes the CoC field.
+pub(crate) fn prepare(
+    image: &DofImage<'_>,
+    depth: Option<&DofImage<'_>>,
+    settings: &DofSettings,
+) -> Result<Prepared, DofError> {
     validate(image, "image")?;
     if let Some(depth) = depth {
         validate(depth, "depth")?;
     }
     let settings = sanitize(settings);
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
+    let n = image.width as usize * image.height as usize;
+    let passthrough = || Ok(Prepared::Done(image.rgba[..n * 4].to_vec()));
 
+    let Some(depth) = depth else {
+        let radius = layers::uniform_radius(&settings);
+        if radius <= 0.0 || !radius.is_finite() {
+            return passthrough();
+        }
+        return Ok(Prepared::Work(Work {
+            settings,
+            coc: None,
+        }));
+    };
+
+    let model = coc::CocModel::from_settings(&settings);
+    let coc: Vec<f32> = coc::resample_depth(depth, image.width, image.height)
+        .into_par_iter()
+        .map(|sample| sample.map_or(0.0, |z| model.coc(z)))
+        .collect();
+    let max_abs = coc.par_iter().map(|c| c.abs()).reduce(|| 0.0_f32, f32::max);
+    if max_abs <= 0.0 {
+        return passthrough();
+    }
+    Ok(Prepared::Work(Work {
+        settings,
+        coc: Some(coc),
+    }))
+}
+
+/// Runs prepared work on the CPU. Returns `None` when cancelled.
+pub(crate) fn render_cpu(
+    image: &DofImage<'_>,
+    work: &Work,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let w = image.width as usize;
+    let h = image.height as usize;
     let n = w * h;
+    let settings = &work.settings;
     let lut = color::lut(settings.linear_light);
     let col: Vec<[f32; 4]> = (0..n)
         .into_par_iter()
@@ -157,36 +236,11 @@ pub fn render(
         })
         .collect();
 
-    let has_depth = depth.is_some();
-    let mut coc = vec![0.0_f32; n];
-    if let Some(depth) = depth {
-        let model = coc::CocModel::from_settings(&settings);
-        let sampled = coc::resample_depth(depth, image.width, image.height);
-        for (p, sample) in sampled.into_iter().enumerate() {
-            coc[p] = match sample {
-                Some(z) => model.coc(z),
-                None => 0.0,
-            };
-        }
-    } else {
-        let size_px = settings.size.clamp(0.0, 128.0) * settings.scale;
-        let max_px = settings.max_size.unwrap_or(settings.size).clamp(0.0, 128.0) * settings.scale;
-        let radius = size_px.min(max_px);
-        if radius <= 0.0 || !radius.is_finite() {
-            return Ok(Some(image.rgba[..n * 4].to_vec()));
-        }
-    }
-
-    if has_depth {
-        let max_abs = coc.iter().fold(0.0_f32, |m, c| m.max(c.abs()));
-        if max_abs <= 0.0 {
-            return Ok(Some(image.rgba[..n * 4].to_vec()));
-        }
-    }
-
-    let Some(acc) = layers::render_layers(&col, &coc, w, h, &settings, has_depth, cancel) else {
-        return Ok(None);
+    let (coc, has_depth) = match &work.coc {
+        Some(coc) => (coc.as_slice(), true),
+        None => (&[][..], false),
     };
+    let acc = layers::render_layers(&col, coc, w, h, settings, has_depth, cancel)?;
 
     let mut out = vec![0_u8; n * 4];
     out.par_chunks_mut(4).enumerate().for_each(|(p, dst)| {
@@ -201,8 +255,7 @@ pub fn render(
             dst[3] = (a * 255.0).round() as u8;
         }
     });
-
-    Ok(Some(out))
+    Some(out)
 }
 
 fn validate(image: &DofImage<'_>, name: &str) -> Result<(), DofError> {

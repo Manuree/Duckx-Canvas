@@ -4,10 +4,23 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Clean-room CPU depth of field engine for Duckx Canvas (layered thin-lens disc blur). No UI framework."
+description = "Clean-room depth of field engine for Duckx Canvas (layered thin-lens disc blur) with CPU and GPU backends. No UI framework."
+
+[features]
+default = ["gpu"]
+## wgpu compute backend with automatic CPU fallback.
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:log"]
 
 [dependencies]
 rayon.workspace = true
+bytemuck = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
+
+[dev-dependencies]
+# Offline shader validation with the same Naga revision wgpu compiles with.
+naga = { workspace = true, features = ["wgsl-in", "spv-out", "hlsl-out", "msl-out"] }
 
 [lints]
 workspace = true

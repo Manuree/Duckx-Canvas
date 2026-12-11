@@ -8,7 +8,7 @@
 //! Bokeh shape and lens effects stay on the node for saved files but are not
 //! rendered yet (planned for a later phase).
 
-use duckx_dof::{DofImage, DofSettings, Quality};
+use duckx_dof::{AutoBackend, DofBackend, DofImage, DofSettings, Quality};
 
 use crate::decode::DecodedImage;
 use crate::node_ops::PixelRequest;
@@ -40,7 +40,9 @@ pub(crate) fn render(
         rgba: &img.rgba,
     });
     let settings = shot_settings(focus, range, size, max_size, req.buffer_scale);
-    let rendered = duckx_dof::render(&image, depth_image.as_ref(), &settings, req.cancel)
+    // GPU when available, with automatic CPU fallback.
+    let rendered = AutoBackend::default()
+        .render(&image, depth_image.as_ref(), &settings, req.cancel)
         .map_err(|err| err.to_string())?;
     Ok(rendered.map(|rgba| DecodedImage::new_rgba(src.width, src.height, rgba.into())))
 }

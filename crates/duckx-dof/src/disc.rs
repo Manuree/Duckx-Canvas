@@ -20,12 +20,12 @@ const BAND_ROWS: usize = 32;
 /// pixel position for every `x`: the right end is `t` of the way into pixel
 /// `x + hi`, the left end `s` of the way into pixel `x + lo`.
 #[derive(Clone, Copy, Debug)]
-struct Slice {
-    dy: i64,
-    hi: i64,
-    t: f64,
-    lo: i64,
-    s: f64,
+pub(crate) struct Slice {
+    pub(crate) dy: i64,
+    pub(crate) hi: i64,
+    pub(crate) t: f64,
+    pub(crate) lo: i64,
+    pub(crate) s: f64,
 }
 
 /// Blurs `src` with a flat disc of `radius` pixels.
@@ -103,7 +103,7 @@ pub(crate) fn disc_blur(src: &Plane4, radius: f32, cancel: &AtomicBool) -> Optio
 
 /// Builds the strip table once per call. Each strip's box width equals the
 /// exact area of the disc inside the strip `y in [dy - 0.5, dy + 0.5]`.
-fn build_slices(radius: f32) -> (Vec<Slice>, f64) {
+pub(crate) fn build_slices(radius: f32) -> (Vec<Slice>, f64) {
     let r = radius as f64;
     let n = (r + 0.5).ceil() as i64;
     let mut slices = Vec::with_capacity((2 * n + 1) as usize);
