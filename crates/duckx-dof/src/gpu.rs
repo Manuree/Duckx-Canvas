@@ -21,7 +21,9 @@ use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use crate::layers::{self, LayerJob, Rect, Schedule};
-use crate::{DofBackend, DofError, DofImage, DofSettings, Prepared, Quality, Work, color, disc};
+use crate::{
+    Aperture, DofBackend, DofError, DofImage, DofSettings, Prepared, Quality, Work, color, disc,
+};
 
 /// Longest a single render may keep the GPU busy before it is abandoned.
 const GPU_TIMEOUT: Duration = Duration::from_secs(60);
@@ -897,6 +899,7 @@ fn encode_and_run(
             h,
             layers::uniform_radius(settings),
             settings.quality,
+            settings.aperture,
         )
     } else if let (Some(plan), Some(lb)) = (schedule, bufs.layered.as_ref()) {
         for job in &plan.jobs {
@@ -904,7 +907,15 @@ fn encode_and_run(
                 gpu.submit();
                 return Ok(None);
             }
-            render_layer(&mut gpu, &bufs, lb, job, w, settings.quality);
+            render_layer(
+                &mut gpu,
+                &bufs,
+                lb,
+                job,
+                w,
+                settings.quality,
+                settings.aperture,
+            );
             gpu.submit();
         }
         &bufs.acc
@@ -978,6 +989,7 @@ fn render_layer(
     job: &LayerJob,
     w: usize,
     quality: Quality,
+    aperture: Aperture,
 ) {
     let LayerJob {
         id,
@@ -1068,7 +1080,7 @@ fn render_layer(
         );
     }
 
-    let blurred = blur(gpu, bufs, &lb.plane, cw, ch, radius, quality);
+    let blurred = blur(gpu, bufs, &lb.plane, cw, ch, radius, quality, aperture);
     gpu.dispatch(
         Pass::Composite,
         work_params,
@@ -1087,13 +1099,14 @@ fn blur<'b>(
     h: usize,
     radius: f32,
     quality: Quality,
+    aperture: Aperture,
 ) -> &'b wgpu::Buffer {
     if radius <= 0.0 || !radius.is_finite() || w == 0 || h == 0 {
         return src;
     }
     let f = layers::pyramid_factor(radius, quality);
     if f == 1 {
-        return if disc_blur(gpu, bufs, src, &bufs.blur, w, h, radius) {
+        return if disc_blur(gpu, bufs, src, &bufs.blur, w, h, radius, aperture) {
             &bufs.blur
         } else {
             src
@@ -1120,6 +1133,7 @@ fn blur<'b>(
         ow,
         oh,
         radius / f as f32,
+        aperture,
     ) {
         &bufs.small_blur
     } else {
@@ -1139,8 +1153,8 @@ fn blur<'b>(
     &bufs.blur
 }
 
-/// Exact disc blur of `src` into `dst`. Returns false (and records nothing)
-/// when the disc is empty, so the caller keeps `src`.
+/// Exact aperture blur of `src` into `dst`. Returns false (and records nothing)
+/// when the chord table is empty, so the caller keeps `src`.
 fn disc_blur(
     gpu: &mut Gpu<'_>,
     bufs: &Buffers,
@@ -1149,8 +1163,9 @@ fn disc_blur(
     w: usize,
     h: usize,
     radius: f32,
+    aperture: Aperture,
 ) -> bool {
-    let (slices, sum) = disc::build_slices(radius);
+    let (slices, sum) = disc::aperture_slices(radius, aperture);
     if slices.is_empty() || sum <= 0.0 {
         return false;
     }
@@ -1207,7 +1222,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::{GpuBackend, SHADERS, dilation_steps, shader_source};
-    use crate::{CpuBackend, DofBackend, DofImage, DofSettings, Quality};
+    use crate::{Aperture, CpuBackend, DofBackend, DofImage, DofSettings, Quality};
 
     fn validated(src: &str) -> (naga::Module, naga::valid::ModuleInfo) {
         let module = naga::front::wgsl::parse_str(src)
@@ -1490,6 +1505,35 @@ mod tests {
                 },
             });
         }
+        // Blade chords on the shared slice path, full resolution (radius under 16).
+        let (w, h) = (40_u32, 32_u32);
+        let mut rgba = vec![0_u8; (w * h * 4) as usize];
+        let mut depth = vec![0_u8; rgba.len()];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for px in depth.chunks_exact_mut(4) {
+            px.copy_from_slice(&[210, 210, 210, 255]);
+        }
+        let i = ((16 * w + 20) * 4) as usize;
+        rgba[i..i + 4].copy_from_slice(&[255, 240, 220, 255]);
+        out.push(Scene {
+            name: "blades",
+            w,
+            h,
+            rgba,
+            depth: Some((w, h, depth)),
+            settings: DofSettings {
+                focus: 0.25,
+                size: 9.0,
+                aperture: Aperture::Blades {
+                    count: 5,
+                    rotation_deg: 18.0,
+                    roundness: 0.2,
+                },
+                ..DofSettings::default()
+            },
+        });
         out
     }
 

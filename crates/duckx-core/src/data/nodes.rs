@@ -607,8 +607,6 @@ const NODE_FILTERS: &[SocketDef] = &[
 
 const NODE_RESIZE: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
-    s_in(SocketKey::WIDTH, SocketType::Number),
-    s_in(SocketKey::HEIGHT, SocketType::Number),
     s_in(SocketKey::OUT_W, SocketType::Number),
     s_in(SocketKey::OUT_H, SocketType::Number),
     s_out(SocketKey::IMAGE, SocketType::Image),

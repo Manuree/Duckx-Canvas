@@ -586,25 +586,11 @@ impl Editor {
                     *long_edge,
                     *lock_ratio,
                 );
-                let w_driven = doc.connection_to_input(obj_id, SocketKey::WIDTH).is_some();
-                let h_driven = doc.connection_to_input(obj_id, SocketKey::HEIGHT).is_some();
                 let out_w_driven = doc.connection_to_input(obj_id, SocketKey::OUT_W).is_some();
                 let out_h_driven = doc.connection_to_input(obj_id, SocketKey::OUT_H).is_some();
-                let base_w = w_driven.then(|| {
-                    effective_scalar_input(doc, obj_id, SocketKey::WIDTH, width as f32)
-                        .round()
-                        .clamp(1.0, 16_384.0) as u32
-                });
-                let base_h = h_driven.then(|| {
-                    effective_scalar_input(doc, obj_id, SocketKey::HEIGHT, height as f32)
-                        .round()
-                        .clamp(1.0, 16_384.0) as u32
-                });
+                let source = doc.wired_image_pixel_size(obj_id, SocketKey::IMAGE);
                 let aspect = if lock_ratio {
-                    match (base_w, base_h) {
-                        (Some(bw), Some(bh)) => (bw, bh),
-                        _ => (width, height),
-                    }
+                    source.unwrap_or((width, height))
                 } else {
                     (width, height)
                 };
@@ -644,9 +630,7 @@ impl Editor {
                         Some(SharedString::from(fit.as_str())),
                     )
                     .label("Fit")
-                    .tooltip(
-                        "Pixels uses New W and New H. Scale and Long edge use the connected base.",
-                    )
+                    .tooltip("Pixels uses New W and New H. Scale and Long edge use the image size.")
                     .on_select(move |val, _, cx| {
                         if let Some(next_fit) = ResizeFit::parse(val.as_ref()) {
                             vfit.update(cx, |this, cx| {
@@ -663,20 +647,12 @@ impl Editor {
                         }
                     }),
                 );
-                if w_driven || h_driven {
-                    let base_text = match (base_w, base_h) {
-                        (Some(w), Some(h)) => format!("{w} × {h}"),
-                        (Some(w), None) => format!("W {w}"),
-                        (None, Some(h)) => format!("H {h}"),
-                        (None, None) => String::new(),
-                    };
-                    if !base_text.is_empty() {
-                        card = card.child(
-                            NodeField::display("base", base_text)
-                                .label("Base")
-                                .mono(true),
-                        );
-                    }
+                if let Some((source_w, source_h)) = source {
+                    card = card.child(
+                        NodeField::display("source", format!("{source_w} × {source_h}"))
+                            .label("Source")
+                            .mono(true),
+                    );
                 }
                 match fit {
                     ResizeFit::Pixels => {
@@ -803,7 +779,7 @@ impl Editor {
                                 .step(1.0)
                                 .precision(0)
                                 .unit("%")
-                                .tooltip("Percent of the base size")
+                                .tooltip("Percent of the image size")
                                 .on_change(move |next, _, cx| {
                                     vs.update(cx, |this, cx| {
                                         this.set_node_params(
@@ -845,7 +821,7 @@ impl Editor {
                         );
                     }
                 }
-                if let (Some(bw), Some(bh)) = (base_w, base_h)
+                if let Some((bw, bh)) = source
                     && !matches!(fit, ResizeFit::Pixels)
                 {
                     let (out_w, out_h) = fit.output_size(width, height, scale, long_edge, bw, bh);
@@ -1416,14 +1392,36 @@ impl Editor {
             }
             NodeParams::DepthOfField {
                 bokeh,
+                blades,
+                bokeh_rotation,
+                bokeh_roundness,
                 focus,
                 range,
                 size,
                 max_size,
                 lens,
             } => {
-                let (bokeh, focus, range, size, max_size, lens) =
-                    (*bokeh, *focus, *range, *size, *max_size, *lens);
+                let (
+                    bokeh,
+                    blades,
+                    bokeh_rotation,
+                    bokeh_roundness,
+                    focus,
+                    range,
+                    size,
+                    max_size,
+                    lens,
+                ) = (
+                    *bokeh,
+                    *blades,
+                    *bokeh_rotation,
+                    *bokeh_roundness,
+                    *focus,
+                    *range,
+                    *size,
+                    *max_size,
+                    *lens,
+                );
                 let eff_focus = effective_scalar_input(doc, obj_id, SocketKey::FOCUS, focus);
                 let eff_size = effective_scalar_input(doc, obj_id, SocketKey::SIZE, size);
                 let v_focus = view.clone();
@@ -1442,7 +1440,15 @@ impl Editor {
                                     this.set_node_params(
                                         obj_id,
                                         depth_of_field_params(
-                                            bokeh, next, range, size, max_size, lens,
+                                            bokeh,
+                                            blades,
+                                            bokeh_rotation,
+                                            bokeh_roundness,
+                                            next,
+                                            range,
+                                            size,
+                                            max_size,
+                                            lens,
                                         ),
                                         true,
                                         cx,
@@ -1465,7 +1471,15 @@ impl Editor {
                                     this.set_node_params(
                                         obj_id,
                                         depth_of_field_params(
-                                            bokeh, focus, next, size, max_size, lens,
+                                            bokeh,
+                                            blades,
+                                            bokeh_rotation,
+                                            bokeh_roundness,
+                                            focus,
+                                            next,
+                                            size,
+                                            max_size,
+                                            lens,
                                         ),
                                         true,
                                         cx,
@@ -1484,7 +1498,15 @@ impl Editor {
                                     this.set_node_params(
                                         obj_id,
                                         depth_of_field_params(
-                                            bokeh, focus, range, next, max_size, lens,
+                                            bokeh,
+                                            blades,
+                                            bokeh_rotation,
+                                            bokeh_roundness,
+                                            focus,
+                                            range,
+                                            next,
+                                            max_size,
+                                            lens,
                                         ),
                                         true,
                                         cx,
@@ -1506,6 +1528,9 @@ impl Editor {
                                         obj_id,
                                         depth_of_field_params(
                                             bokeh,
+                                            blades,
+                                            bokeh_rotation,
+                                            bokeh_roundness,
                                             focus,
                                             range,
                                             size,
@@ -1517,6 +1542,199 @@ impl Editor {
                                     );
                                 });
                             }),
+                    );
+                let bokeh_idx = BokehShape::ALL
+                    .iter()
+                    .position(|shape| *shape == bokeh)
+                    .unwrap_or(0);
+                let fringe_idx = AxialFringe::ALL
+                    .iter()
+                    .position(|colors| *colors == lens.axial_colors)
+                    .unwrap_or(0);
+                let v_bokeh = view.clone();
+                let v_blades = view.clone();
+                let v_rotation = view.clone();
+                let v_roundness = view.clone();
+                let v_axial = view.clone();
+                let v_fringe = view.clone();
+                card = card.child(
+                    NodeField::segmented(
+                        "bokeh",
+                        BokehShape::ALL
+                            .iter()
+                            .map(|shape| SegmentedOption::new(shape.label()))
+                            .collect(),
+                        bokeh_idx,
+                    )
+                    .label("Bokeh")
+                    .on_select(move |next_idx, _, cx| {
+                        if let Some(&next_bokeh) = BokehShape::ALL.get(next_idx) {
+                            v_bokeh.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    depth_of_field_params(
+                                        next_bokeh,
+                                        blades,
+                                        bokeh_rotation,
+                                        bokeh_roundness,
+                                        focus,
+                                        range,
+                                        size,
+                                        max_size,
+                                        lens,
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+                );
+                if bokeh == BokehShape::Blades {
+                    card = card
+                        .child(
+                            NodeField::int("blades", i32::from(blades), 3..=8)
+                                .label("Blades")
+                                .on_change(move |next, _, cx| {
+                                    v_blades.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh,
+                                                next.clamp(3, 8) as u8,
+                                                bokeh_rotation,
+                                                bokeh_roundness,
+                                                focus,
+                                                range,
+                                                size,
+                                                max_size,
+                                                lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            NodeField::float("bokeh-rotation", bokeh_rotation, 0.0..=360.0)
+                                .label("Rotation")
+                                .step(1.0)
+                                .precision(1)
+                                .slider(true)
+                                .on_change(move |next, _, cx| {
+                                    v_rotation.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh,
+                                                blades,
+                                                next,
+                                                bokeh_roundness,
+                                                focus,
+                                                range,
+                                                size,
+                                                max_size,
+                                                lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            NodeField::float("bokeh-roundness", bokeh_roundness, 0.0..=1.0)
+                                .label("Roundness")
+                                .step(0.01)
+                                .precision(2)
+                                .slider(true)
+                                .on_change(move |next, _, cx| {
+                                    v_roundness.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            depth_of_field_params(
+                                                bokeh,
+                                                blades,
+                                                bokeh_rotation,
+                                                next,
+                                                focus,
+                                                range,
+                                                size,
+                                                max_size,
+                                                lens,
+                                            ),
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                }
+                card = card
+                    .child(
+                        NodeField::float("axial", lens.axial, 0.0..=1.0)
+                            .label("Axial")
+                            .step(0.01)
+                            .precision(2)
+                            .slider(true)
+                            .on_change(move |next, _, cx| {
+                                v_axial.update(cx, |this, cx| {
+                                    let mut next_lens = lens;
+                                    next_lens.axial = next;
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            bokeh,
+                                            blades,
+                                            bokeh_rotation,
+                                            bokeh_roundness,
+                                            focus,
+                                            range,
+                                            size,
+                                            max_size,
+                                            next_lens,
+                                        ),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::segmented(
+                            "axial-colors",
+                            AxialFringe::ALL
+                                .iter()
+                                .map(|colors| SegmentedOption::new(colors.label()))
+                                .collect(),
+                            fringe_idx,
+                        )
+                        .label("Fringe")
+                        .on_select(move |next_idx, _, cx| {
+                            if let Some(&next_colors) = AxialFringe::ALL.get(next_idx) {
+                                v_fringe.update(cx, |this, cx| {
+                                    let mut next_lens = lens;
+                                    next_lens.axial_colors = next_colors;
+                                    this.set_node_params(
+                                        obj_id,
+                                        depth_of_field_params(
+                                            bokeh,
+                                            blades,
+                                            bokeh_rotation,
+                                            bokeh_roundness,
+                                            focus,
+                                            range,
+                                            size,
+                                            max_size,
+                                            next_lens,
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
                     );
             }
             NodeParams::Rasterize { scale } => {
@@ -1555,6 +1773,9 @@ impl Editor {
 
 fn depth_of_field_params(
     bokeh: BokehShape,
+    blades: u8,
+    bokeh_rotation: f32,
+    bokeh_roundness: f32,
     focus: f32,
     range: f32,
     size: f32,
@@ -1563,6 +1784,9 @@ fn depth_of_field_params(
 ) -> NodeParams {
     NodeParams::DepthOfField {
         bokeh,
+        blades,
+        bokeh_rotation,
+        bokeh_roundness,
         focus,
         range,
         size,

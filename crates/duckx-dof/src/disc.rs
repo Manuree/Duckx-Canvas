@@ -28,11 +28,17 @@ pub(crate) struct Slice {
     pub(crate) s: f64,
 }
 
-/// Blurs `src` with a flat disc of `radius` pixels.
+/// Blurs `src` with the aperture of `radius` pixels.
 ///
 /// Edges are extended by clamping. Returns `None` when the cancel flag was
-/// observed at the start of a work band.
-pub(crate) fn disc_blur(src: &Plane4, radius: f32, cancel: &AtomicBool) -> Option<Plane4> {
+/// observed at the start of a work band. Discs and blade polygons share this
+/// convolver. Only the chord table changes.
+pub(crate) fn disc_blur(
+    src: &Plane4,
+    radius: f32,
+    aperture: crate::Aperture,
+    cancel: &AtomicBool,
+) -> Option<Plane4> {
     if radius <= 0.0 || !radius.is_finite() || src.is_empty() {
         return Some(src.clone());
     }
@@ -40,7 +46,7 @@ pub(crate) fn disc_blur(src: &Plane4, radius: f32, cancel: &AtomicBool) -> Optio
         return None;
     }
 
-    let (slices, sum_a) = build_slices(radius);
+    let (slices, sum_a) = aperture_slices(radius, aperture);
     if slices.is_empty() || sum_a <= 0.0 {
         return Some(src.clone());
     }
@@ -134,6 +140,127 @@ pub(crate) fn build_slices(radius: f32) -> (Vec<Slice>, f64) {
     (slices, sum)
 }
 
+/// Chord table for a sanitized aperture. Discs, and blades at full roundness,
+/// use the analytic disc. Every other blade setting is one polygon chord per row.
+pub(crate) fn aperture_slices(radius: f32, aperture: crate::Aperture) -> (Vec<Slice>, f64) {
+    match aperture {
+        crate::Aperture::Disc => build_slices(radius),
+        crate::Aperture::Blades { roundness, .. } if roundness >= 0.999 => build_slices(radius),
+        crate::Aperture::Blades {
+            count,
+            rotation_deg,
+            roundness,
+        } => polygon_slices(radius, count, rotation_deg, roundness),
+    }
+}
+
+/// Encodes a horizontal chord whose ends, relative to the kernel center, are
+/// `left_end` and `right_end` in pixels. A centered chord (`-hw`, `hw`) matches
+/// [`build_slices`].
+fn encode_chord(dy: i64, left_end: f64, right_end: f64) -> Slice {
+    let hi_k = (right_end + 0.5).floor();
+    let lo_k = (left_end + 0.5).floor();
+    Slice {
+        dy,
+        hi: hi_k as i64,
+        t: right_end - hi_k + 0.5,
+        lo: lo_k as i64,
+        s: left_end - lo_k + 0.5,
+    }
+}
+
+/// Regular polygon inscribed in the circle of `radius`. Rotation 0 places a
+/// vertex at image angle `-pi/2` (up; image y grows downward).
+///
+/// The convolver reads `source(y + dy)`, so a highlight at image offset `-dy`
+/// is the chord of that row, stored point-reflected into gather space.
+fn polygon_slices(radius: f32, count: u8, rotation_deg: f32, roundness: f32) -> (Vec<Slice>, f64) {
+    let r = f64::from(radius);
+    if !(r > 0.0) || !r.is_finite() {
+        return (Vec::new(), 0.0);
+    }
+    let count = count.clamp(3, 8);
+    let verts = polygon_vertices(r, count, rotation_deg);
+    let n = (r + 0.5).ceil() as i64;
+    let roundness = f64::from(roundness).clamp(0.0, 1.0);
+    let mut slices = Vec::with_capacity((2 * n + 1) as usize);
+    let mut sum = 0.0;
+
+    for dy in -n..=n {
+        let y = -(dy as f64);
+        let Some((left, right)) = chord_at(&verts, y) else {
+            continue;
+        };
+        let (left, right) = round_chord(left, right, y, r, roundness);
+        let gather_left = -right;
+        let gather_right = -left;
+        let width = gather_right - gather_left;
+        if width <= 1e-9 {
+            continue;
+        }
+        sum += width;
+        slices.push(encode_chord(dy, gather_left, gather_right));
+    }
+
+    (slices, sum)
+}
+
+fn polygon_vertices(radius: f64, count: u8, rotation_deg: f32) -> Vec<(f64, f64)> {
+    let n = usize::from(count);
+    let rot = f64::from(rotation_deg) * std::f64::consts::PI / 180.0;
+    let step = std::f64::consts::TAU / n as f64;
+    (0..n)
+        .map(|i| {
+            let angle = -std::f64::consts::FRAC_PI_2 + rot + i as f64 * step;
+            (radius * angle.cos(), radius * angle.sin())
+        })
+        .collect()
+}
+
+/// Two intersections of a convex polygon with the horizontal line `y`, or none.
+fn chord_at(verts: &[(f64, f64)], y: f64) -> Option<(f64, f64)> {
+    let n = verts.len();
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut hit = false;
+    for i in 0..n {
+        let (x1, y1) = verts[i];
+        let (x2, y2) = verts[(i + 1) % n];
+        if (y1 - y).abs() <= 1e-12 && (y2 - y).abs() <= 1e-12 {
+            min_x = min_x.min(x1.min(x2));
+            max_x = max_x.max(x1.max(x2));
+            hit = true;
+            continue;
+        }
+        let crosses = (y1 <= y && y <= y2) || (y2 <= y && y <= y1);
+        if !crosses || (y2 - y1).abs() <= 1e-15 {
+            continue;
+        }
+        let t = (y - y1) / (y2 - y1);
+        let x = x1 + t * (x2 - x1);
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        hit = true;
+    }
+    if !hit || max_x - min_x <= 1e-9 {
+        None
+    } else {
+        Some((min_x, max_x))
+    }
+}
+
+fn round_chord(left: f64, right: f64, y: f64, radius: f64, roundness: f64) -> (f64, f64) {
+    if roundness <= 0.0 {
+        return (left, right);
+    }
+    let mid = (left + right) * 0.5;
+    let half = (right - left) * 0.5;
+    let disc_half = (radius * radius - y * y).max(0.0).sqrt();
+    let new_half = half + (disc_half - half) * roundness;
+    let new_mid = mid * (1.0 - roundness);
+    (new_mid - new_half, new_mid + new_half)
+}
+
 /// `F(y) = y * sqrt(r^2 - y^2) + r^2 * asin(y / r)`.
 fn strip_primitive(y: f64, r: f64) -> f64 {
     let inside = (r * r - y * y).max(0.0).sqrt();
@@ -190,8 +317,13 @@ impl PaddedRows {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use super::disc_blur;
+    use super::{build_slices, disc_blur, encode_chord};
+    use crate::Aperture;
     use crate::image::Plane4;
+
+    fn blur(src: &Plane4, radius: f32, cancel: &AtomicBool) -> Option<Plane4> {
+        disc_blur(src, radius, Aperture::Disc, cancel)
+    }
 
     fn constant(w: usize, h: usize, v: [f32; 4]) -> Plane4 {
         Plane4 {
@@ -208,7 +340,7 @@ mod tests {
     #[test]
     fn zero_radius_is_identity() {
         let src = constant(7, 5, [0.2, 0.4, 0.6, 1.0]);
-        let out = disc_blur(&src, 0.0, &no_cancel()).expect("blur");
+        let out = blur(&src, 0.0, &no_cancel()).expect("blur");
         assert_eq!(src.px, out.px);
     }
 
@@ -216,7 +348,7 @@ mod tests {
     fn constant_stays_constant() {
         for radius in [0.3_f32, 1.0, 2.5, 7.0, 24.0] {
             let src = constant(23, 17, [0.31, 0.55, 0.17, 0.8]);
-            let out = disc_blur(&src, radius, &no_cancel()).expect("blur");
+            let out = blur(&src, radius, &no_cancel()).expect("blur");
             for (a, b) in src.px.iter().zip(out.px.iter()) {
                 for c in 0..4 {
                     assert!(
@@ -236,7 +368,7 @@ mod tests {
         let mut src = Plane4::new(w, h);
         let c = 20;
         src.px[c * w + c] = [1.0, 1.0, 1.0, 1.0];
-        let out = disc_blur(&src, 8.0, &no_cancel()).expect("blur");
+        let out = blur(&src, 8.0, &no_cancel()).expect("blur");
 
         let energy: f64 = out.px.iter().map(|p| p[0] as f64).sum();
         assert!((energy - 1.0).abs() < 1e-4, "energy {energy}");
@@ -278,7 +410,7 @@ mod tests {
         }
 
         for radius in [1.5_f32, 4.0, 6.3] {
-            let out = disc_blur(&src, radius, &no_cancel()).expect("blur");
+            let out = blur(&src, radius, &no_cancel()).expect("blur");
             let reference = reference_blur(&src, radius);
             let mut max = 0.0_f32;
             for (a, b) in out.px.iter().zip(reference.px.iter()) {
@@ -343,14 +475,40 @@ mod tests {
     fn cancel_flag_returns_none() {
         let src = constant(8, 8, [1.0; 4]);
         let cancel = AtomicBool::new(true);
-        assert!(disc_blur(&src, 3.0, &cancel).is_none());
+        assert!(blur(&src, 3.0, &cancel).is_none());
+    }
+
+    #[test]
+    fn centered_chord_encoder_matches_build_slices() {
+        for radius in [0.5_f32, 1.0, 3.5, 8.0, 16.0] {
+            let (slices, _) = build_slices(radius);
+            let r = f64::from(radius);
+            let n = (r + 0.5).ceil() as i64;
+            for dy in -n..=n {
+                let lo = (dy as f64 - 0.5).clamp(-r, r);
+                let hi = (dy as f64 + 0.5).clamp(-r, r);
+                let area = super::strip_primitive(hi, r) - super::strip_primitive(lo, r);
+                let found = slices.iter().find(|slice| slice.dy == dy);
+                if area <= 1e-9 {
+                    assert!(found.is_none(), "radius {radius} dy {dy} should be empty");
+                    continue;
+                }
+                let hw = area / 2.0;
+                let encoded = encode_chord(dy, -hw, hw);
+                let slice = found.expect("centered slice");
+                assert_eq!(slice.hi, encoded.hi, "radius {radius} dy {dy}");
+                assert_eq!(slice.lo, encoded.lo, "radius {radius} dy {dy}");
+                assert!((slice.t - encoded.t).abs() < 1e-12);
+                assert!((slice.s - encoded.s).abs() < 1e-12);
+            }
+        }
     }
 
     #[test]
     fn odd_sizes_work() {
         for (w, h) in [(1, 1), (1, 7), (7, 1)] {
             let src = constant(w, h, [0.5, 0.25, 0.75, 1.0]);
-            let out = disc_blur(&src, 2.0, &no_cancel()).expect("blur");
+            let out = blur(&src, 2.0, &no_cancel()).expect("blur");
             assert_eq!(out.w, w);
             assert_eq!(out.h, h);
             assert_eq!(out.px.len(), w * h);

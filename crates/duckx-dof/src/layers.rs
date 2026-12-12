@@ -4,7 +4,8 @@
 //! far layers (behind the focus plane) and a stack of near layers (in front).
 //! Each pixel is shared between the two layers whose radii bracket its CoC, so
 //! the layer weights always add up to the pixel's alpha. Layers are blurred
-//! with an exact disc and composited back to front with premultiplied "over".
+//! with the shared aperture kernel and composited back to front with
+//! premultiplied "over".
 //!
 //! Before a layer is blurred, a nearest-pixel fill paints the layer's own
 //! colour underneath the nearer layers that will cover it. Without it, the holes the
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
+use crate::Aperture;
 use crate::DofSettings;
 use crate::Quality;
 use crate::disc::disc_blur;
@@ -269,7 +271,13 @@ pub(crate) fn render_layers(
     };
 
     if !has_depth {
-        return blur_plane(&image, uniform_radius(settings), settings.quality, cancel);
+        return blur_plane(
+            &image,
+            uniform_radius(settings),
+            settings.quality,
+            settings.aperture,
+            cancel,
+        );
     }
 
     let alpha: Vec<f32> = col.par_iter().map(|p| p[3]).collect();
@@ -307,7 +315,7 @@ pub(crate) fn render_layers(
             fill_under_nearer(&mut plane, &splits, col, &remaining, w, id, work, distance);
         }
 
-        let blurred = blur_plane(&plane, radius, settings.quality, cancel)?;
+        let blurred = blur_plane(&plane, radius, settings.quality, settings.aperture, cancel)?;
         composite(&mut acc, &blurred, work);
     }
 
@@ -466,18 +474,24 @@ fn composite(acc: &mut Plane4, layer: &Plane4, work: Rect) {
         });
 }
 
-/// Disc blur with the pyramid for large radii. A crop that is not on the
+/// Aperture blur with the pyramid for large radii. A crop that is not on the
 /// image edge must have at least `radius + 2` zero pixels of margin.
-fn blur_plane(src: &Plane4, radius: f32, quality: Quality, cancel: &AtomicBool) -> Option<Plane4> {
+fn blur_plane(
+    src: &Plane4,
+    radius: f32,
+    quality: Quality,
+    aperture: Aperture,
+    cancel: &AtomicBool,
+) -> Option<Plane4> {
     if radius <= 0.0 || src.is_empty() {
         return Some(src.clone());
     }
     let f = pyramid_factor(radius, quality);
     if f == 1 {
-        return disc_blur(src, radius, cancel);
+        return disc_blur(src, radius, aperture, cancel);
     }
     let small = downsample(src, f);
-    let small_blur = disc_blur(&small, radius / f as f32, cancel)?;
+    let small_blur = disc_blur(&small, radius / f as f32, aperture, cancel)?;
     Some(upsample(&small_blur, f, src.w, src.h))
 }
 

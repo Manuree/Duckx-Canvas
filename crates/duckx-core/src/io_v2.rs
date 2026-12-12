@@ -366,6 +366,12 @@ pub(crate) struct V2DepthOfFieldParams {
     pub(crate) axial_colors: String,
     #[serde(default)]
     pub(crate) eclipsed: bool,
+    #[serde(default = "default_dof_blades")]
+    pub(crate) blades: u8,
+    #[serde(default)]
+    pub(crate) bokeh_rotation: f32,
+    #[serde(default)]
+    pub(crate) bokeh_roundness: f32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -477,6 +483,10 @@ fn default_dof_focus() -> f32 {
 
 fn default_dof_size() -> f32 {
     16.0
+}
+
+fn default_dof_blades() -> u8 {
+    5
 }
 
 fn default_axial_colors() -> String {
@@ -814,6 +824,9 @@ pub(crate) fn node_to_serde_parts(
         ),
         NodeParams::DepthOfField {
             bokeh,
+            blades,
+            bokeh_rotation,
+            bokeh_roundness,
             focus,
             range,
             size,
@@ -832,6 +845,9 @@ pub(crate) fn node_to_serde_parts(
                 axial: lens.axial,
                 axial_colors: lens.axial_colors.as_str().to_string(),
                 eclipsed: lens.eclipsed,
+                blades: *blades,
+                bokeh_rotation: *bokeh_rotation,
+                bokeh_roundness: *bokeh_roundness,
             })
             .expect("serialize depth_of_field"),
             None,
@@ -1097,6 +1113,9 @@ pub(crate) fn node_from_serde_parts(
                 .ok_or(IoError::Invalid("unknown axial color pair"))?;
             NodeParams::DepthOfField {
                 bokeh,
+                blades: p.blades,
+                bokeh_rotation: p.bokeh_rotation,
+                bokeh_roundness: p.bokeh_roundness,
                 focus: p.focus,
                 range: p.range,
                 size: p.size,
@@ -1833,13 +1852,15 @@ pub(crate) fn read_v2_archive(
         let from_socket =
             SocketKey::intern(from_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
         let to_socket = SocketKey::intern(to_sock_str).ok_or(IoError::Invalid("unknown socket"))?;
-        // Resize used to take one Vec2 named `vector`. Width and height are separate inputs now.
-        if to_socket == SocketKey::VECTOR
-            && matches!(
-                document.object_payload(to_object),
-                Some(Payload::Node(node)) if matches!(node.params, NodeParams::ResizeImage { .. })
-            )
-        {
+        // Resize used to take a Vec2, then separate Width and Height inputs.
+        // The connected image now supplies that size, so those wires are dropped.
+        if matches!(
+            document.object_payload(to_object),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::ResizeImage { .. })
+        ) && matches!(
+            to_socket,
+            SocketKey::VECTOR | SocketKey::WIDTH | SocketKey::HEIGHT
+        ) {
             continue;
         }
         document

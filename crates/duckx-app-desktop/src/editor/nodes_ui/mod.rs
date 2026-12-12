@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use duckx_core::{
-    BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode, BokehShape,
-    ChannelMode, CustomNodeData, CustomParamKind, FilterMode, LensEffects, LogicOp,
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
+    BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode, LensEffects, LogicOp,
     MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
     NodePayload, ObjectId, Payload, PreviewResolution, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
     ResizeFilter, ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode,

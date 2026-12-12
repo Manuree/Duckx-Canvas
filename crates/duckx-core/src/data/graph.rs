@@ -774,6 +774,12 @@ impl Document {
         }
     }
 
+    /// Full pixel size of the image wired into `socket`.
+    pub fn wired_image_pixel_size(&self, id: ObjectId, socket: SocketKey) -> Option<(u32, u32)> {
+        let mut stack = HashSet::new();
+        self.eval_wired_image_full_dims(id, socket, &mut stack)
+    }
+
     /// Encoded pixel size of an image object. The canvas frame and transform are ignored.
     pub fn image_pixel_size(&self, id: ObjectId) -> Option<(u32, u32)> {
         let Payload::Image(img) = self.object_payload(id)? else {
@@ -965,16 +971,8 @@ impl Document {
                         long_edge,
                         ..
                     } => {
-                        let (img_w, img_h) =
+                        let (base_w, base_h) =
                             self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)?;
-                        let base_w = self
-                            .wired_number(id, SocketKey::WIDTH, stack)
-                            .map(clamp_pixel_dim)
-                            .unwrap_or(img_w);
-                        let base_h = self
-                            .wired_number(id, SocketKey::HEIGHT, stack)
-                            .map(clamp_pixel_dim)
-                            .unwrap_or(img_h);
                         let (size_w, size_h) = match fit {
                             ResizeFit::Pixels => (
                                 clamp_pixel_dim(self.eval_number_input(
@@ -990,7 +988,7 @@ impl Document {
                                     stack,
                                 )),
                             ),
-                            ResizeFit::Scale | ResizeFit::LongEdge => (*width, *height),
+                            ResizeFit::Scale | ResizeFit::LongEdge => (base_w, base_h),
                         };
                         Some(fit.output_size(size_w, size_h, *scale, *long_edge, base_w, base_h))
                     }
@@ -1320,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn image_output_size_follows_new_w_and_ignores_it_for_scale() {
+    fn image_output_size_follows_new_w_and_the_image_for_scale() {
         let mut doc = Document::new();
         let photo = image(&mut doc, "src", &png(10, 4));
         let resize = doc
@@ -1389,33 +1387,17 @@ mod tests {
             lock_ratio: false,
         };
         doc.replace_payload(resize, Payload::Node(node));
-        let base_w = doc
-            .add_node(
-                "bw",
-                NodePayload::from_params(NodeParams::Value { value: 8.0 }, false),
-                Transform2D::IDENTITY,
-                None,
-            )
-            .unwrap();
-        let base_h = doc
-            .add_node(
-                "bh",
-                NodePayload::from_params(NodeParams::Value { value: 5.0 }, false),
-                Transform2D::IDENTITY,
-                None,
-            )
-            .unwrap();
-        doc.connect(base_w, SocketKey::VALUE, resize, SocketKey::WIDTH)
-            .unwrap();
-        doc.connect(base_h, SocketKey::VALUE, resize, SocketKey::HEIGHT)
-            .unwrap();
         assert_eq!(
             doc.eval_lightweight_output(out, SocketKey::WIDTH),
-            Some(ScalarValue::Number(8.0))
+            Some(ScalarValue::Number(10.0))
         );
         assert_eq!(
             doc.eval_lightweight_output(out, SocketKey::HEIGHT),
-            Some(ScalarValue::Number(5.0))
+            Some(ScalarValue::Number(4.0))
+        );
+        assert_eq!(
+            doc.wired_image_pixel_size(resize, SocketKey::IMAGE),
+            Some((10, 4))
         );
     }
 

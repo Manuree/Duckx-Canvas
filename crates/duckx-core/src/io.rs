@@ -2445,6 +2445,9 @@ mod tests {
             NodePayload::from_params(
                 NodeParams::DepthOfField {
                     bokeh: crate::BokehShape::Blades,
+                    blades: 6,
+                    bokeh_rotation: 15.0,
+                    bokeh_roundness: 0.35,
                     focus: 0.2,
                     range: 0.35,
                     size: 12.0,
@@ -2471,6 +2474,9 @@ mod tests {
             Some(Payload::Node(node)) => match node.params {
                 NodeParams::DepthOfField {
                     bokeh,
+                    blades,
+                    bokeh_rotation,
+                    bokeh_roundness,
                     focus,
                     range,
                     size,
@@ -2478,6 +2484,9 @@ mod tests {
                     lens,
                 } => {
                     assert_eq!(bokeh, crate::BokehShape::Blades);
+                    assert_eq!(blades, 6);
+                    assert!((bokeh_rotation - 15.0).abs() < 1e-5);
+                    assert!((bokeh_roundness - 0.35).abs() < 1e-5);
                     assert!((focus - 0.2).abs() < 1e-5);
                     assert!((range - 0.35).abs() < 1e-5);
                     assert!((size - 12.0).abs() < 1e-5);
@@ -2508,6 +2517,29 @@ mod tests {
         assert_eq!(parsed.axial, 0.0);
         assert_eq!(parsed.axial_colors, "red-blue");
         assert!(!parsed.eclipsed);
+        assert_eq!(parsed.blades, 5);
+        assert_eq!(parsed.bokeh_rotation, 0.0);
+        assert_eq!(parsed.bokeh_roundness, 0.0);
+        let loaded = crate::io_v2::node_from_serde_parts(
+            "depth_of_field",
+            false,
+            serde_json::json!({"focus": 0.2, "size": 12.0}),
+            None,
+        )
+        .expect("load depth of field without blade fields");
+        match loaded.params {
+            NodeParams::DepthOfField {
+                blades,
+                bokeh_rotation,
+                bokeh_roundness,
+                ..
+            } => {
+                assert_eq!(blades, 5);
+                assert_eq!(bokeh_rotation, 0.0);
+                assert_eq!(bokeh_roundness, 0.0);
+            }
+            other => panic!("expected depth of field params, got {other:?}"),
+        }
     }
 
     #[test]

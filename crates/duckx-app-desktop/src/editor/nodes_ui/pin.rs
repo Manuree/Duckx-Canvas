@@ -10,6 +10,8 @@ use gpui_duckx::{Density, Theme, canvas_safe_insets};
 use super::super::nodes::PinnedNode;
 
 const PIN_SQUARE_PX: f32 = 48.0;
+/// Pinned image cards stay within half the usable window width.
+const PIN_WIDTH_FRACTION: f32 = 0.5;
 
 /// One `build_node_card` call draws one of these. They do not combine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +56,7 @@ pub(crate) fn prune_pins(pins: &mut Vec<PinnedNode>, mut exists: impl FnMut(Obje
 ///
 /// The preview keeps the image aspect and is never larger than the bitmap.
 /// `chrome_x` and `chrome_y` are the header, controls, and padding around that preview.
-/// The returned card fits in `safe_w` by `safe_h`.
+/// Height fits in `safe_h`. Width fits in half of `safe_w`.
 pub(crate) fn pin_image_box(
     image_w: f32,
     image_h: f32,
@@ -63,7 +65,8 @@ pub(crate) fn pin_image_box(
     chrome_x: f32,
     chrome_y: f32,
 ) -> PinImageBox {
-    let max_inner_w = (safe_w - chrome_x).max(1.0);
+    let width_limit = (safe_w * PIN_WIDTH_FRACTION).max(1.0);
+    let max_inner_w = (width_limit - chrome_x).max(1.0);
     let max_preview_h = (safe_h - chrome_y).max(1.0);
     let iw = positive_side(image_w);
     let ih = positive_side(image_h);
@@ -72,7 +75,7 @@ pub(crate) fn pin_image_box(
     let preview_w = iw * scale;
     let preview_h = ih * scale;
     PinImageBox {
-        card_width: (preview_w + chrome_x).min(safe_w.max(1.0)),
+        card_width: (preview_w + chrome_x).min(width_limit),
         card_height: (preview_h + chrome_y).min(safe_h.max(1.0)),
         preview_height: preview_h,
     }
@@ -308,11 +311,24 @@ mod tests {
 
         let wide = pin_image_box(2200.0, 1233.0, 1200.0, 800.0, 32.0, 148.0);
         let wide_inner = wide.card_width - 32.0;
-        assert!(wide.card_width <= 1200.0 + 0.01);
+        assert!(wide.card_width <= 1200.0 * 0.5 + 0.01);
         assert!(wide.card_height <= 800.0 + 0.01);
         assert!((wide_inner / wide.preview_height - 2200.0 / 1233.0).abs() < 1e-3);
         assert!(pin_param_width(240.0, 1200.0) - 240.0 < 1e-3);
         assert!((pin_param_width(240.0, 180.0) - 180.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pin_image_box_caps_card_width_at_half_the_window() {
+        let safe_w = 1600.0;
+        let box_ = pin_image_box(2200.0, 1233.0, safe_w, 1000.0, 32.0, 148.0);
+        assert!(box_.card_width <= safe_w * 0.5 + 0.01);
+        assert!(box_.card_height <= 1000.0 + 0.01);
+        let inner_w = box_.card_width - 32.0;
+        assert!((inner_w / box_.preview_height - 2200.0 / 1233.0).abs() < 1e-3);
+
+        let narrow = pin_image_box(384.0, 688.0, safe_w, 1000.0, 32.0, 148.0);
+        assert!((narrow.card_width - 416.0).abs() < 1e-3);
     }
 
     #[test]

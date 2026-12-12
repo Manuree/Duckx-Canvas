@@ -1,24 +1,34 @@
-//! Depth of Field pixel op, rendered by the clean-room CPU engine in `duckx-dof`.
+//! Depth of Field pixel op, rendered by the clean-room engine in `duckx-dof`.
 //!
 //! Straight sRGB RGBA goes in and comes out. The engine blurs in linear light,
 //! keeps premultiplied alpha internally, and reads the depth map as Rec.709 luma
 //! (bigger is farther, transparent stays on the focal plane). A missing depth map
 //! uses 2D mode, where Size is a uniform blur radius.
 //!
-//! Bokeh shape and lens effects stay on the node for saved files but are not
-//! rendered yet (planned for a later phase).
+//! Circle and Disc render as the analytic disc. Blades render as a polygon
+//! inscribed in that disc. Axial fringe, when a depth map is present and Axial
+//! is above zero, is three passes of that same blur with a per-channel circle
+//! of confusion scale. Catseye, astigmatism, barndoors, and eclipsed stay on
+//! the node and are not rendered.
 
-use duckx_dof::{AutoBackend, DofBackend, DofImage, DofSettings, Quality};
+use duckx_core::{AxialFringe, BokehShape, LensEffects};
+use duckx_dof::{Aperture, AutoBackend, DofBackend, DofImage, DofSettings, Quality};
 
 use crate::decode::DecodedImage;
 use crate::node_ops::PixelRequest;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     req: &PixelRequest<'_>,
+    bokeh: BokehShape,
+    blades: u8,
+    bokeh_rotation: f32,
+    bokeh_roundness: f32,
     focus: f32,
     range: f32,
     size: f32,
     max_size: Option<f32>,
+    lens: LensEffects,
 ) -> Result<Option<DecodedImage>, String> {
     let src = req
         .images
@@ -39,12 +49,67 @@ pub(crate) fn render(
         height: img.height,
         rgba: &img.rgba,
     });
-    let settings = shot_settings(focus, range, size, max_size, req.buffer_scale);
-    // GPU when available, with automatic CPU fallback.
-    let rendered = AutoBackend::default()
-        .render(&image, depth_image.as_ref(), &settings, req.cancel)
-        .map_err(|err| err.to_string())?;
-    Ok(rendered.map(|rgba| DecodedImage::new_rgba(src.width, src.height, rgba.into())))
+    let aperture = match bokeh {
+        BokehShape::Circle | BokehShape::Disc => Aperture::Disc,
+        BokehShape::Blades => Aperture::Blades {
+            count: blades,
+            rotation_deg: bokeh_rotation,
+            roundness: bokeh_roundness,
+        },
+    };
+    let backend = AutoBackend::default();
+    let axial = depth_image.is_some() && lens.axial > 0.0;
+    if !axial {
+        let settings = shot_settings(
+            focus,
+            range,
+            size,
+            max_size,
+            req.buffer_scale,
+            aperture,
+            0.0,
+            0.0,
+        );
+        let rendered = backend
+            .render(&image, depth_image.as_ref(), &settings, req.cancel)
+            .map_err(|err| err.to_string())?;
+        return Ok(rendered.map(|rgba| DecodedImage::new_rgba(src.width, src.height, rgba.into())));
+    }
+    let (bias_r, bias_g, bias_b) = axial_biases(lens.axial_colors);
+    let mut passes = Vec::with_capacity(3);
+    for bias in [bias_r, bias_g, bias_b] {
+        let settings = shot_settings(
+            focus,
+            range,
+            size,
+            max_size,
+            req.buffer_scale,
+            aperture,
+            lens.axial,
+            bias,
+        );
+        match backend
+            .render(&image, depth_image.as_ref(), &settings, req.cancel)
+            .map_err(|err| err.to_string())?
+        {
+            Some(rgba) => passes.push(rgba),
+            None => return Ok(None),
+        }
+    }
+    let merged = duckx_dof::merge_axial_channels(&passes[0], &passes[1], &passes[2]);
+    Ok(Some(DecodedImage::new_rgba(
+        src.width,
+        src.height,
+        merged.into(),
+    )))
+}
+
+fn axial_biases(colors: AxialFringe) -> (f32, f32, f32) {
+    match colors {
+        AxialFringe::RedBlue => (1.0, 0.0, -1.0),
+        AxialFringe::BlueYellow => (-0.5, -0.5, 1.0),
+        AxialFringe::GreenPurple => (-0.5, 1.0, -0.5),
+    }
 }
 
 /// Sizes are authored in full-resolution pixels. `buffer_scale` is the ratio of
@@ -56,6 +121,9 @@ fn shot_settings(
     size: f32,
     max_size: Option<f32>,
     buffer_scale: f32,
+    aperture: Aperture,
+    axial_amount: f32,
+    axial_bias: f32,
 ) -> DofSettings {
     let scale = if buffer_scale.is_finite() && buffer_scale > 0.0 {
         buffer_scale.min(1.0)
@@ -74,6 +142,9 @@ fn shot_settings(
             Quality::High
         },
         linear_light: true,
+        aperture,
+        axial_amount,
+        axial_bias,
     }
 }
 
@@ -136,37 +207,117 @@ mod tests {
         Ok(())
     }
 
-    /// Bokeh shape and lens settings are kept on the node but not rendered yet.
+    /// Catseye, astigmatism, barndoors, and eclipsed are stored and not rendered.
+    /// Blades change a point light. Axial changes it when a depth map is present.
     #[test]
-    fn depth_of_field_ignores_bokeh_and_lens_for_now() -> Result<(), String> {
-        let side = 32u32;
-        let (color, depth) = square_on_depth(side, 8, 24, 255);
-        let mut lens = duckx_core::LensEffects::default();
-        lens.catseye = 1.0;
-        lens.axial = 0.5;
-        lens.eclipsed = true;
+    fn depth_of_field_renders_blades_and_axial_only() -> Result<(), String> {
+        let side = 48u32;
+        let (color, depth) = point_on_depth(side, 220);
+        let mut stored = duckx_core::LensEffects::default();
+        stored.catseye = 1.0;
+        stored.astigmatism = 0.8;
+        stored.barndoors = 0.6;
+        stored.eclipsed = true;
         let plain = render_params(
             side,
             &color,
             Some(&depth),
             &dof_params(
                 BokehShape::Circle,
+                5,
+                0.0,
+                0.0,
                 0.2,
                 0.0,
-                10.0,
+                12.0,
                 None,
                 duckx_core::LensEffects::default(),
             ),
             1.0,
         )?;
-        let fancy = render_params(
+        let stored_only = render_params(
             side,
             &color,
             Some(&depth),
-            &dof_params(BokehShape::Blades, 0.2, 0.0, 10.0, None, lens),
+            &dof_params(
+                BokehShape::Circle,
+                5,
+                0.0,
+                0.0,
+                0.2,
+                0.0,
+                12.0,
+                None,
+                stored,
+            ),
             1.0,
         )?;
-        assert_eq!(plain, fancy);
+        assert_eq!(plain, stored_only);
+        let disc = render_params(
+            side,
+            &color,
+            Some(&depth),
+            &dof_params(
+                BokehShape::Disc,
+                5,
+                0.0,
+                0.0,
+                0.2,
+                0.0,
+                12.0,
+                None,
+                duckx_core::LensEffects::default(),
+            ),
+            1.0,
+        )?;
+        let round = render_params(
+            side,
+            &color,
+            Some(&depth),
+            &dof_params(
+                BokehShape::Blades,
+                5,
+                20.0,
+                1.0,
+                0.2,
+                0.0,
+                12.0,
+                None,
+                duckx_core::LensEffects::default(),
+            ),
+            1.0,
+        )?;
+        assert_eq!(plain, disc);
+        assert_eq!(plain, round);
+        let bladed = render_params(
+            side,
+            &color,
+            Some(&depth),
+            &dof_params(
+                BokehShape::Blades,
+                4,
+                0.0,
+                0.0,
+                0.2,
+                0.0,
+                12.0,
+                None,
+                stored,
+            ),
+            1.0,
+        )?;
+        assert_ne!(plain, bladed);
+        let mut axial = stored;
+        axial.axial = 1.0;
+        axial.axial_colors = duckx_core::AxialFringe::RedBlue;
+        let fringed = render_params(
+            side,
+            &color,
+            Some(&depth),
+            &dof_params(BokehShape::Circle, 5, 0.0, 0.0, 0.2, 0.0, 12.0, None, axial),
+            1.0,
+        )?;
+        assert_ne!(plain, fringed);
         Ok(())
     }
 
@@ -224,6 +375,9 @@ mod tests {
         let images = images(side, &color, Some(&depth));
         let params = dof_params(
             BokehShape::Circle,
+            5,
+            0.0,
+            0.0,
             0.2,
             0.0,
             10.0,
@@ -269,8 +423,27 @@ mod tests {
         (dr * dr + dg * dg + db * db).sqrt()
     }
 
+    fn point_on_depth(side: u32, depth_byte: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut color = vec![0u8; (side * side * 4) as usize];
+        for pixel in color.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let c = side / 2;
+        let i = ((c * side + c) * 4) as usize;
+        color[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        let mut depth = vec![0u8; color.len()];
+        for pixel in depth.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[depth_byte, depth_byte, depth_byte, 255]);
+        }
+        (color, depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dof_params(
         bokeh: BokehShape,
+        blades: u8,
+        bokeh_rotation: f32,
+        bokeh_roundness: f32,
         focus: f32,
         range: f32,
         size: f32,
@@ -279,6 +452,9 @@ mod tests {
     ) -> NodeParams {
         NodeParams::DepthOfField {
             bokeh,
+            blades,
+            bokeh_rotation,
+            bokeh_roundness,
             focus,
             range,
             size,
@@ -338,6 +514,9 @@ mod tests {
     ) -> Result<Vec<u8>, String> {
         let params = dof_params(
             BokehShape::Circle,
+            5,
+            0.0,
+            0.0,
             focus,
             range,
             size,

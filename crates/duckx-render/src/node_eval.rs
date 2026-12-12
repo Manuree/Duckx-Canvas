@@ -1077,7 +1077,9 @@ fn execute_snapshot_inner(
 
     let mut resolved: HashMap<(ObjectId, SocketKey), (Arc<DecodedImage>, u64)> =
         HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
-    let mut full_dims: Option<(u32, u32)> = None;
+    // Full pixel size of every resolved image. Preview buffers are smaller.
+    let mut full_sizes: HashMap<(ObjectId, SocketKey), (u32, u32)> =
+        HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
     // Buffer-to-full-resolution ratio of every resolved image, for long-edge
     // previews where each source scales differently.
     let mut buffer_scales: HashMap<(ObjectId, SocketKey), f32> =
@@ -1105,7 +1107,7 @@ fn execute_snapshot_inner(
             }
         };
         let src_dims = (decoded.width.max(1), decoded.height.max(1));
-        full_dims.get_or_insert(src_dims);
+        full_sizes.insert((obj_id, SocketKey::IMAGE), src_dims);
 
         let (tw, th) = match snap.resolution {
             EvalResolution::Full => src_dims,
@@ -1183,7 +1185,6 @@ fn execute_snapshot_inner(
         let input_fp = input_fp_hasher.finish();
         let effective_params = resolve_node_params(node);
         let params_fp = hash_params_for_node(&effective_params, node);
-        let resize_to = resize_plan(node, &images, &effective_params, snap.resolution);
         let rgb_size = scale_dims(RGB_NATIVE_SIZE, RGB_NATIVE_SIZE, snap.resolution);
         let blank_native = effective_params.blank_pixel_size();
         let blank_size = blank_native
@@ -1199,13 +1200,19 @@ fn execute_snapshot_inner(
                     pixel_scale
                 }
             });
-        let mut output_scale = buffer_scale;
-        if matches!(effective_params, NodeParams::RgbColor { .. }) {
-            full_dims.get_or_insert((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE));
-        }
-        if let Some(native) = blank_native {
-            full_dims.get_or_insert(native);
-        }
+        let native = native_output_size(
+            node,
+            &effective_params,
+            &wires,
+            &images,
+            &full_sizes,
+            blank_native,
+            node.raster
+                .as_ref()
+                .map(|bake| (bake.full_width, bake.full_height)),
+        );
+        let resize_to = matches!(effective_params, NodeParams::ResizeImage { .. })
+            .then(|| scale_dims(native.0, native.1, snap.resolution));
         let planned = node_ops::planned_output_size(
             &effective_params,
             &images,
@@ -1253,9 +1260,7 @@ fn execute_snapshot_inner(
                 let Some(bake) = node.raster.as_ref() else {
                     return Err("No object connected".to_string());
                 };
-                full_dims.get_or_insert((bake.full_width, bake.full_height));
                 let (tw, th) = scale_dims(bake.full_width, bake.full_height, snap.resolution);
-                output_scale = dims_ratio((tw, th), (bake.full_width, bake.full_height));
                 let key = CacheKey::Node {
                     node_id: node.id,
                     input_fp,
@@ -1374,7 +1379,11 @@ fn execute_snapshot_inner(
             input_fp.hash(&mut h);
             params_fp.hash(&mut h);
             resolved.insert((node.id, *socket), (Arc::clone(img), h.finish()));
-            buffer_scales.insert((node.id, *socket), output_scale);
+            full_sizes.insert((node.id, *socket), native);
+            buffer_scales.insert(
+                (node.id, *socket),
+                dims_ratio((img.width, img.height), native),
+            );
         }
         step += 1;
         if let Some((tx, job_id)) = progress {
@@ -1392,7 +1401,10 @@ fn execute_snapshot_inner(
         return Err("Output node produced no image".to_string());
     };
     let final_image = (*final_arc).clone();
-    let full_dims = full_dims.unwrap_or((final_image.width, final_image.height));
+    let full_dims = full_sizes
+        .get(&(snap.sink_id, SocketKey::IMAGE))
+        .copied()
+        .unwrap_or((final_image.width, final_image.height));
 
     let bgra = if lane == NodeJobLane::Preview {
         let Some(swizzled) = crate::alpha::rgba_to_gpu_bgra_cancellable(
@@ -1528,7 +1540,7 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             take(rotation, SocketKey::ROTATION);
             take(scale, SocketKey::SCALE);
         }
-        // Resize W/H wires are the base size, not a replacement for the typed output.
+        // New W / New H stay in scalar inputs. They replace the typed pixel size.
         NodeParams::ResizeImage { .. } => {}
         _ => {}
     }
@@ -1583,11 +1595,89 @@ fn dim_from_scalar(v: f32) -> u32 {
     v.round().clamp(1.0, 16_384.0) as u32
 }
 
-fn resize_plan(
-    node: &EvalNodeSpec,
+fn wired_full_size(
+    wires: &[ImageWire],
+    socket: SocketKey,
+    full_sizes: &HashMap<(ObjectId, SocketKey), (u32, u32)>,
     images: &HashMap<SocketKey, Arc<DecodedImage>>,
+) -> Option<(u32, u32)> {
+    if let Some(wire) = wires.iter().find(|wire| wire.to_socket == socket)
+        && let Some(size) = full_sizes.get(&(wire.from_object, wire.from_socket))
+    {
+        return Some(*size);
+    }
+    images
+        .get(&socket)
+        .map(|img| (img.width.max(1), img.height.max(1)))
+}
+
+/// Full pixel size this node writes, before preview scaling.
+fn native_output_size(
+    node: &EvalNodeSpec,
     params: &NodeParams,
-    resolution: EvalResolution,
+    wires: &[ImageWire],
+    images: &HashMap<SocketKey, Arc<DecodedImage>>,
+    full_sizes: &HashMap<(ObjectId, SocketKey), (u32, u32)>,
+    blank_native: Option<(u32, u32)>,
+    raster_full: Option<(u32, u32)>,
+) -> (u32, u32) {
+    match params {
+        NodeParams::RgbColor { .. } => (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
+        NodeParams::Blank { .. } => blank_native.unwrap_or((1, 1)),
+        NodeParams::Rasterize { .. } => raster_full.unwrap_or((1, 1)),
+        NodeParams::ResizeImage { .. } => {
+            resize_full_target(node, wires, images, full_sizes, params).unwrap_or((1, 1))
+        }
+        NodeParams::Transform {
+            x,
+            y,
+            rotation,
+            scale,
+        } => {
+            let (src_w, src_h) =
+                wired_full_size(wires, SocketKey::IMAGE, full_sizes, images).unwrap_or((1, 1));
+            node_ops::transform_canvas_size(src_w, src_h, *x, *y, *rotation, *scale)
+        }
+        NodeParams::Mix { .. } | NodeParams::BlendingEffect { .. } => {
+            wired_full_size(wires, SocketKey::IMAGE_A, full_sizes, images)
+                .or_else(|| wired_full_size(wires, SocketKey::IMAGE_B, full_sizes, images))
+                .unwrap_or((1, 1))
+        }
+        NodeParams::Channels {
+            mode: ChannelMode::Combine,
+            custom_channels,
+        } => {
+            let mut keys = vec![
+                SocketKey::RGB,
+                SocketKey::R,
+                SocketKey::G,
+                SocketKey::BL,
+                SocketKey::ALPHA,
+            ];
+            let extra = custom_channels.len().min(MAX_CUSTOM_CHANNELS);
+            keys.extend_from_slice(&SocketKey::CUSTOM_CHANNELS[..extra]);
+            keys.into_iter()
+                .find_map(|key| wired_full_size(wires, key, full_sizes, images))
+                .unwrap_or((1, 1))
+        }
+        _ => wired_full_size(wires, SocketKey::IMAGE, full_sizes, images)
+            .or_else(|| {
+                wires.iter().find_map(|wire| {
+                    full_sizes
+                        .get(&(wire.from_object, wire.from_socket))
+                        .copied()
+                })
+            })
+            .unwrap_or((1, 1)),
+    }
+}
+
+fn resize_full_target(
+    node: &EvalNodeSpec,
+    wires: &[ImageWire],
+    images: &HashMap<SocketKey, Arc<DecodedImage>>,
+    full_sizes: &HashMap<(ObjectId, SocketKey), (u32, u32)>,
+    params: &NodeParams,
 ) -> Option<(u32, u32)> {
     let NodeParams::ResizeImage {
         fit,
@@ -1600,22 +1690,8 @@ fn resize_plan(
     else {
         return None;
     };
-    let (img_w, img_h) = images
-        .get(&SocketKey::IMAGE)
-        .map(|img| (img.width.max(1), img.height.max(1)))
-        .unwrap_or((1, 1));
-    let base_w = node
-        .scalar_inputs
-        .get(&SocketKey::WIDTH)
-        .copied()
-        .map(dim_from_scalar)
-        .unwrap_or(img_w);
-    let base_h = node
-        .scalar_inputs
-        .get(&SocketKey::HEIGHT)
-        .copied()
-        .map(dim_from_scalar)
-        .unwrap_or(img_h);
+    let (base_w, base_h) =
+        wired_full_size(wires, SocketKey::IMAGE, full_sizes, images).unwrap_or((1, 1));
     let (size_w, size_h) = match fit {
         ResizeFit::Pixels => (
             node.scalar_inputs
@@ -1629,10 +1705,9 @@ fn resize_plan(
                 .map(dim_from_scalar)
                 .unwrap_or(*height),
         ),
-        ResizeFit::Scale | ResizeFit::LongEdge => (*width, *height),
+        ResizeFit::Scale | ResizeFit::LongEdge => (base_w, base_h),
     };
-    let (w, h) = fit.output_size(size_w, size_h, *scale, *long_edge, base_w, base_h);
-    Some(scale_dims(w, h, resolution))
+    Some(fit.output_size(size_w, size_h, *scale, *long_edge, base_w, base_h))
 }
 
 const OUT_IMAGE: [SocketKey; 1] = [SocketKey::IMAGE];
@@ -1710,13 +1785,11 @@ fn hash_params_for_node(params: &NodeParams, node: &EvalNodeSpec) -> u64 {
             0u8.hash(&mut h);
         }
     }
-    if let NodeParams::ResizeImage { fit, .. } = params {
-        hash_resize_scalar(node.scalar_inputs.get(&SocketKey::WIDTH), &mut h);
-        hash_resize_scalar(node.scalar_inputs.get(&SocketKey::HEIGHT), &mut h);
-        if *fit == ResizeFit::Pixels {
-            hash_resize_scalar(node.scalar_inputs.get(&SocketKey::OUT_W), &mut h);
-            hash_resize_scalar(node.scalar_inputs.get(&SocketKey::OUT_H), &mut h);
-        }
+    if let NodeParams::ResizeImage { fit, .. } = params
+        && *fit == ResizeFit::Pixels
+    {
+        hash_resize_scalar(node.scalar_inputs.get(&SocketKey::OUT_W), &mut h);
+        hash_resize_scalar(node.scalar_inputs.get(&SocketKey::OUT_H), &mut h);
     }
     h.finish()
 }
@@ -2498,7 +2571,7 @@ mod tests {
                 NodePayload::from_params(
                     NodeParams::ResizeImage {
                         filter: ResizeFilter::Nearest,
-                        fit: ResizeFit::Scale,
+                        fit: ResizeFit::Pixels,
                         width: 2,
                         height: 2,
                         scale: 100.0,
@@ -2523,10 +2596,9 @@ mod tests {
             .unwrap();
         doc.connect(threshold, SocketKey::IMAGE, resize, SocketKey::IMAGE)
             .unwrap();
-        doc.connect(vw, SocketKey::VALUE, resize, SocketKey::WIDTH)
+        doc.connect(vw, SocketKey::VALUE, resize, SocketKey::OUT_W)
             .unwrap();
-        let height_wire = doc
-            .connect(vh, SocketKey::VALUE, resize, SocketKey::HEIGHT)
+        doc.connect(vh, SocketKey::VALUE, resize, SocketKey::OUT_H)
             .unwrap();
         doc.connect(resize, SocketKey::IMAGE, out, SocketKey::IMAGE)
             .unwrap();
@@ -2560,10 +2632,6 @@ mod tests {
             .unwrap();
         doc.connect(threshold, SocketKey::IMAGE, resize_px, SocketKey::IMAGE)
             .unwrap();
-        doc.connect(vw, SocketKey::VALUE, resize_px, SocketKey::WIDTH)
-            .unwrap();
-        doc.connect(vh, SocketKey::VALUE, resize_px, SocketKey::HEIGHT)
-            .unwrap();
         doc.connect(resize_px, SocketKey::IMAGE, out_px, SocketKey::IMAGE)
             .unwrap();
 
@@ -2578,7 +2646,7 @@ mod tests {
         assert_eq!(
             (image.width, image.height),
             (2, 2),
-            "typed W/H stay the output when the sockets are connected"
+            "typed W/H are the output when New W and New H are not connected"
         );
 
         let snap =
@@ -2590,19 +2658,9 @@ mod tests {
         else {
             panic!("expected Finished");
         };
-        assert_eq!(full_dims, (4, 2));
+        assert_eq!(full_dims, (6, 3));
         assert_eq!((image.width, image.height), (6, 3));
         assert_eq!(&image.rgba[..4], &[255, 255, 255, 255]);
-
-        // Height falls back to the stored parameter when its wire is removed.
-        assert!(doc.disconnect(height_wire));
-        let snap =
-            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
-        let (job, _) = engine.submit(NodeJobLane::Preview, snap);
-        let NodeEvalEvent::Finished { image, .. } = drain_until_done(&mut engine, out, job) else {
-            panic!("expected Finished");
-        };
-        assert_eq!((image.width, image.height), (6, 2));
 
         let rgb = doc
             .add_node(
@@ -2738,21 +2796,78 @@ mod tests {
             eval(ResizeFit::Pixels, 2, 2, 100.0, &[(6.0, SocketKey::OUT_W)]),
             (6, 2)
         );
+        assert_eq!(eval(ResizeFit::Scale, 2, 2, 100.0, &[]), (10, 4));
+        assert_eq!(eval(ResizeFit::Scale, 2, 2, 50.0, &[]), (5, 2));
         assert_eq!(
             eval(
-                ResizeFit::Scale,
+                ResizeFit::LongEdge,
                 2,
                 2,
                 100.0,
-                &[
-                    (6.0, SocketKey::WIDTH),
-                    (3.0, SocketKey::HEIGHT),
-                    (9.0, SocketKey::OUT_W),
-                    (9.0, SocketKey::OUT_H),
-                ]
+                &[(9.0, SocketKey::OUT_W), (9.0, SocketKey::OUT_H)]
             ),
-            (6, 3)
+            (1920, 768)
         );
+    }
+
+    #[test]
+    fn resize_preview_scales_the_image_size_once() {
+        use duckx_core::{PreviewResolution, ResizeFilter, ResizeFit};
+
+        let mut doc = Document::new();
+        let bytes = solid_png(10, 4, [8, 8, 8, 255]);
+        let src = doc
+            .add_image("src", 10.0, 4.0, &bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let resize = doc
+            .add_node(
+                "Resize",
+                NodePayload::from_params(
+                    NodeParams::ResizeImage {
+                        filter: ResizeFilter::Nearest,
+                        fit: ResizeFit::Scale,
+                        width: 2,
+                        height: 2,
+                        scale: 50.0,
+                        long_edge: 1920,
+                        lock_ratio: false,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(src, SocketKey::IMAGE, resize, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(resize, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+        let mut engine = NodeEvalEngine::new();
+        let snap = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(50)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+        let NodeEvalEvent::Finished {
+            image, full_dims, ..
+        } = drain_until_done(&mut engine, out, job)
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(full_dims, (5, 2));
+        assert_eq!((image.width, image.height), (3, 1));
     }
 
     fn eval_blank(

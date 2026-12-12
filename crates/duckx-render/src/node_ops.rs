@@ -226,15 +226,28 @@ pub(crate) fn apply(
             Ok(mix_pair(req, *factor)?.map(|img| vec![(SocketKey::IMAGE, img)]))
         }
         NodeParams::DepthOfField {
+            bokeh,
+            blades,
+            bokeh_rotation,
+            bokeh_roundness,
             focus,
             range,
             size,
             max_size,
-            ..
-        } => Ok(
-            crate::depth_of_field::render(req, *focus, *range, *size, *max_size)?
-                .map(|img| vec![(SocketKey::IMAGE, img)]),
-        ),
+            lens,
+        } => Ok(crate::depth_of_field::render(
+            req,
+            *bokeh,
+            *blades,
+            *bokeh_rotation,
+            *bokeh_roundness,
+            *focus,
+            *range,
+            *size,
+            *max_size,
+            *lens,
+        )?
+        .map(|img| vec![(SocketKey::IMAGE, img)])),
         NodeParams::Transform {
             x,
             y,
@@ -1765,7 +1778,7 @@ fn near_integer(value: f32) -> bool {
 /// Output size in the input's coordinate space. The original top-left stays
 /// at (0, 0). Growth is only toward positive X/Y, so a positive translation
 /// leaves transparent pixels that Mix and Blend can place onto a larger canvas.
-fn transform_canvas_size(
+pub(crate) fn transform_canvas_size(
     src_w: u32,
     src_h: u32,
     x: f32,

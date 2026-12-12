@@ -2,8 +2,10 @@
 //!
 //! The engine renders a layered thin-lens defocus. A signed circle of
 //! confusion is computed from a depth map, the image is split into a sharp
-//! focus layer plus far and near layers, each layer is blurred with an exact
-//! disc kernel, and the result is composited back to front.
+//! focus layer plus far and near layers, each layer is blurred with one
+//! chord-table kernel (analytic disc, or a blade polygon), and the result is
+//! composited back to front. Axial aberration scales that circle of confusion
+//! per pass. It does not run a second blur.
 //!
 //! The public surface is intentionally small: [`DofImage`], [`DofSettings`],
 //! the [`DofBackend`] trait, [`CpuBackend`] and, with the default `gpu`
@@ -57,6 +59,24 @@ pub enum Quality {
     High,
 }
 
+/// Aperture used by the shared chord-table convolver.
+///
+/// [`Aperture::Disc`] is the analytic disc. [`Aperture::Blades`] is a regular
+/// polygon inscribed in that disc. Roundness `1` is the analytic disc again.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Aperture {
+    #[default]
+    Disc,
+    Blades {
+        /// Blade count, sanitized to `3..=8`.
+        count: u8,
+        /// Degrees. Sanitized to a finite value modulo 360.
+        rotation_deg: f32,
+        /// `0` is the polygon, `1` is the analytic disc.
+        roundness: f32,
+    },
+}
+
 /// Depth-of-field controls. All sizes are authored pixels unless noted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DofSettings {
@@ -74,6 +94,12 @@ pub struct DofSettings {
     pub quality: Quality,
     /// Blur in linear light (true) or directly on sRGB code values (false).
     pub linear_light: bool,
+    /// Disc, or a blade polygon inscribed in the disc.
+    pub aperture: Aperture,
+    /// Axial circle-of-confusion scale amount (`0..=1`). `0` leaves CoC unchanged.
+    pub axial_amount: f32,
+    /// Per-pass channel bias (`-1..=1`). `0` leaves this pass unscaled.
+    pub axial_bias: f32,
 }
 
 impl Default for DofSettings {
@@ -86,8 +112,44 @@ impl Default for DofSettings {
             scale: 1.0,
             quality: Quality::High,
             linear_light: true,
+            aperture: Aperture::Disc,
+            axial_amount: 0.0,
+            axial_bias: 0.0,
         }
     }
+}
+
+/// Merges three straight RGBA8 passes into one image.
+///
+/// Alpha is the widest coverage. Each straight channel is scaled by that
+/// pass's alpha over the widest alpha, so a faint tail does not paint at
+/// full strength across the other passes. A pass with alpha 0 contributes 0.
+pub fn merge_axial_channels(red: &[u8], green: &[u8], blue: &[u8]) -> Vec<u8> {
+    let n = red.len().min(green.len()).min(blue.len()) / 4 * 4;
+    let mut out = vec![0_u8; n];
+    for i in (0..n).step_by(4) {
+        let alpha_r = f32::from(red[i + 3]);
+        let alpha_g = f32::from(green[i + 3]);
+        let alpha_b = f32::from(blue[i + 3]);
+        let alpha = alpha_r.max(alpha_g).max(alpha_b);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let channel = |straight: u8, coverage: f32| -> u8 {
+            if coverage <= 0.0 {
+                0
+            } else {
+                (f32::from(straight) * coverage / alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            }
+        };
+        out[i] = channel(red[i], alpha_r);
+        out[i + 1] = channel(green[i + 1], alpha_g);
+        out[i + 2] = channel(blue[i + 2], alpha_b);
+        out[i + 3] = alpha.round() as u8;
+    }
+    out
 }
 
 /// Errors returned by the engine.
@@ -197,9 +259,14 @@ pub(crate) fn prepare(
     };
 
     let model = coc::CocModel::from_settings(&settings);
+    let amount = settings.axial_amount;
+    let bias = settings.axial_bias;
     let coc: Vec<f32> = coc::resample_depth(depth, image.width, image.height)
         .into_par_iter()
-        .map(|sample| sample.map_or(0.0, |z| model.coc(z)))
+        .map(|sample| {
+            let coc = sample.map_or(0.0, |z| model.coc(z));
+            scale_axial(coc, amount, bias)
+        })
         .collect();
     let max_abs = coc.par_iter().map(|c| c.abs()).reduce(|| 0.0_f32, f32::max);
     if max_abs <= 0.0 {
@@ -300,7 +367,59 @@ fn sanitize(settings: &DofSettings) -> DofSettings {
     } else {
         1.0
     };
+    out.axial_amount = if out.axial_amount.is_finite() {
+        out.axial_amount.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    out.axial_bias = if out.axial_bias.is_finite() {
+        out.axial_bias.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    out.aperture = sanitize_aperture(out.aperture);
     out
+}
+
+fn sanitize_aperture(aperture: Aperture) -> Aperture {
+    match aperture {
+        Aperture::Disc => Aperture::Disc,
+        Aperture::Blades {
+            count,
+            rotation_deg,
+            roundness,
+        } => Aperture::Blades {
+            count: count.clamp(3, 8),
+            rotation_deg: wrap_degrees(rotation_deg),
+            roundness: if roundness.is_finite() {
+                roundness.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        },
+    }
+}
+
+fn wrap_degrees(degrees: f32) -> f32 {
+    if !degrees.is_finite() {
+        return 0.0;
+    }
+    let mut wrapped = degrees % 360.0;
+    if wrapped < 0.0 {
+        wrapped += 360.0;
+    }
+    wrapped
+}
+
+/// Signed circle-of-confusion scale. Zero CoC, zero amount, and zero bias
+/// stay exact. The 0.75 factor keeps a channel off zero at amount 1.
+fn scale_axial(coc: f32, amount: f32, bias: f32) -> f32 {
+    if coc == 0.0 || amount == 0.0 || bias == 0.0 {
+        return coc;
+    }
+    let sign = if coc > 0.0 { 1.0 } else { -1.0 };
+    let scale = (1.0 + 0.75 * amount * bias * sign).clamp(0.25, 1.75);
+    coc * scale
 }
 
 #[cfg(test)]
@@ -845,5 +964,215 @@ mod tests {
             let p = at(&out, w, x, y);
             assert!(p[0] <= 3, "object ghost at ({x},{y}): {p:?}");
         }
+    }
+
+    fn blades(count: u8, rotation_deg: f32, roundness: f32) -> super::Aperture {
+        super::Aperture::Blades {
+            count,
+            rotation_deg,
+            roundness,
+        }
+    }
+
+    fn point(side: usize) -> (Vec<u8>, usize) {
+        let mut rgba = vec![0_u8; side * side * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let c = side / 2;
+        let i = (c * side + c) * 4;
+        rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        (rgba, c)
+    }
+
+    fn channel_at(buf: &[u8], w: usize, x: usize, y: usize, channel: usize) -> u8 {
+        buf[(y * w + x) * 4 + channel]
+    }
+
+    fn farthest(buf: &[u8], w: usize, h: usize, cx: usize, cy: usize, channel: usize) -> f32 {
+        let mut best = 0.0_f32;
+        for y in 0..h {
+            for x in 0..w {
+                if channel_at(buf, w, x, y, channel) > 0 {
+                    let dx = x as f32 - cx as f32;
+                    let dy = y as f32 - cy as f32;
+                    best = best.max((dx * dx + dy * dy).sqrt());
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn merge_axial_channels_keeps_each_pass_and_the_widest_alpha() {
+        let red = [10, 1, 2, 200, 9, 9, 9, 0];
+        let green = [3, 20, 4, 100, 8, 8, 8, 50];
+        let blue = [5, 6, 30, 0, 7, 7, 7, 80];
+        let merged = super::merge_axial_channels(&red, &green, &blue);
+        // Green 20 at alpha 100 becomes 10 once the union alpha is 200.
+        // Green 8 at alpha 50 becomes 5 once the union alpha is 80.
+        assert_eq!(merged, vec![10, 10, 0, 200, 0, 5, 7, 80]);
+        let same = [40_u8, 50, 60, 128, 1, 2, 3, 0];
+        assert_eq!(
+            super::merge_axial_channels(&same, &same, &same),
+            vec![40, 50, 60, 128, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn constant_blades_with_depth_stay_within_one_level() {
+        let (w, h) = (32, 32);
+        let rgba = solid(w, h, [180, 90, 40, 255]);
+        let mut depth = vec![0_u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let luma = if x < w / 2 { 32 } else { 230 };
+                let i = (y * w + x) * 4;
+                depth[i..i + 4].copy_from_slice(&[luma, luma, luma, 255]);
+            }
+        }
+        let settings = DofSettings {
+            focus: 0.35,
+            size: 18.0,
+            aperture: blades(5, 20.0, 0.0),
+            ..DofSettings::default()
+        };
+        let out = run(&rgba, w, h, Some((&depth, w, h)), settings).expect("render");
+        for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact(4)) {
+            for c in 0..4 {
+                assert!(
+                    src[c].abs_diff(dst[c]) <= 1,
+                    "channel {c}: {} vs {}",
+                    src[c],
+                    dst[c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn square_blades_reach_farther_along_the_vertex_than_the_flat() {
+        let side = 64;
+        let (rgba, c) = point(side);
+        let radius = 12.0_f32;
+        let settings = DofSettings {
+            size: radius,
+            aperture: blades(4, 0.0, 0.0),
+            ..DofSettings::default()
+        };
+        let out = run(&rgba, side, side, None, settings).expect("render");
+        let flat = radius * (std::f32::consts::PI / 4.0).cos();
+        let along_vertex = ((flat + radius) * 0.5).round() as i32;
+        assert!(
+            along_vertex as f32 > flat && (along_vertex as f32) < radius,
+            "sample {along_vertex} should sit between flat {flat} and vertex {radius}"
+        );
+        let vertex = channel_at(&out, side, c, c - along_vertex as usize, 0);
+        // Outside the inscribed square's diagonal flat, inside the circle.
+        let diag = 8_usize;
+        let diag_distance = (diag as f32) * std::f32::consts::SQRT_2;
+        assert!(diag_distance > flat);
+        let flat_sample = channel_at(&out, side, c + diag, c - diag, 0);
+        assert!(
+            vertex > 0,
+            "vertex axis at {along_vertex}px is dark (flat radius {flat})"
+        );
+        assert_eq!(
+            flat_sample, 0,
+            "diagonal flat at {diag_distance}px is lit (flat radius {flat})"
+        );
+    }
+
+    #[test]
+    fn blades_at_full_roundness_match_the_disc() {
+        let side = 48;
+        let (rgba, _) = point(side);
+        let disc = DofSettings {
+            size: 10.0,
+            aperture: super::Aperture::Disc,
+            ..DofSettings::default()
+        };
+        let round = DofSettings {
+            aperture: blades(5, 20.0, 1.0),
+            ..disc
+        };
+        let disc_out = run(&rgba, side, side, None, disc).expect("disc");
+        let round_out = run(&rgba, side, side, None, round).expect("round");
+        assert_eq!(disc_out, round_out);
+    }
+
+    #[test]
+    fn axial_red_blue_swaps_extent_with_depth_sign_and_is_idle_otherwise() {
+        let side = 72;
+        let (rgba, c) = point(side);
+        let far = depth_map(side, side, 255);
+        let near = depth_map(side, side, 64);
+        let base = DofSettings {
+            focus: 0.2,
+            size: 8.0,
+            ..DofSettings::default()
+        };
+        let pass = |depth: Option<&[u8]>, amount: f32, bias: f32| {
+            let settings = DofSettings {
+                axial_amount: amount,
+                axial_bias: bias,
+                ..base
+            };
+            let depth = depth.map(|buf| (buf, side, side));
+            run(&rgba, side, side, depth, settings).expect("render")
+        };
+
+        let red = pass(Some(&far), 1.0, 1.0);
+        let green = pass(Some(&far), 1.0, 0.0);
+        let blue = pass(Some(&far), 1.0, -1.0);
+        let merged = super::merge_axial_channels(&red, &green, &blue);
+        let red_extent = farthest(&merged, side, side, c, c, 0);
+        let blue_extent = farthest(&merged, side, side, c, c, 2);
+        assert!(
+            red_extent > blue_extent + 2.0,
+            "far red {red_extent} should outrun blue {blue_extent}"
+        );
+        let unscaled = pass(Some(&far), 0.0, 0.0);
+        assert_eq!(green, unscaled);
+        for i in (0..merged.len()).step_by(4) {
+            assert_eq!(merged[i + 1], unscaled[i + 1]);
+        }
+
+        let near_base = DofSettings { focus: 0.5, ..base };
+        let near_pass = |bias: f32| {
+            let settings = DofSettings {
+                axial_amount: 1.0,
+                axial_bias: bias,
+                ..near_base
+            };
+            run(&rgba, side, side, Some((&near, side, side)), settings).expect("near")
+        };
+        let near_red = near_pass(1.0);
+        let near_blue = near_pass(-1.0);
+        let near_merged = super::merge_axial_channels(&near_red, &near_red, &near_blue);
+        // Green pass is unused here. Blue is the wide channel, red the narrow one.
+        let near_red_extent = farthest(&near_merged, side, side, c, c, 0);
+        let near_blue_extent = farthest(&near_merged, side, side, c, c, 2);
+        assert!(
+            near_blue_extent > near_red_extent + 2.0,
+            "near blue {near_blue_extent} should outrun red {near_red_extent}"
+        );
+
+        let idle = DofSettings {
+            aperture: blades(6, 40.0, 0.25),
+            axial_amount: 0.0,
+            axial_bias: 1.0,
+            ..base
+        };
+        let untouched = DofSettings {
+            aperture: idle.aperture,
+            ..base
+        };
+        assert_eq!(
+            run(&rgba, side, side, Some((&far, side, side)), idle).expect("idle"),
+            run(&rgba, side, side, Some((&far, side, side)), untouched).expect("untouched")
+        );
+
+        assert_eq!(pass(None, 1.0, 1.0), pass(None, 0.0, 0.0));
     }
 }
