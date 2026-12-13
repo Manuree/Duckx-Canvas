@@ -5,15 +5,17 @@
 //! single `tiny-skia` pixmap and encodes the result as PNG, JPEG, WebP, or BMP.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::io::Cursor;
 use std::sync::Arc;
 
 use cosmic_text::{CacheKey, CacheKeyFlags};
 use duckx_core::{
-    Aabb, AssetId, ComicGrid, Draw, Line, MAX_RASTER_EDGE, Rgba, Text, Transform2D, Vec2,
-    VectorPath, inset_poly, poly_aabb, round_convex_poly,
+    Aabb, AssetId, ComicGrid, Draw, Line, MAX_RASTER_EDGE, OutputImageFormat, Rgba, Text,
+    Transform2D, Vec2, VectorPath, inset_poly, poly_aabb, round_convex_poly,
 };
-use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
+#[cfg(test)]
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use resvg::tiny_skia::{
     BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path,
     PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash, Transform as SkiaTransform,
@@ -106,73 +108,20 @@ impl RasterFormat {
         height: u32,
         straight_rgba: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if width == 0 || height == 0 {
-            return Err("Rasterize failed: empty output image".to_string());
-        }
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| "Rasterize failed: output dimensions overflow".to_string())?;
-        if straight_rgba.len() != expected {
-            return Err("Rasterize failed: invalid pixel buffer".to_string());
-        }
-
-        let mut encoded = Cursor::new(Vec::new());
-        match self {
-            Self::Png => {
-                let image = RgbaImage::from_raw(width, height, straight_rgba.to_vec())
-                    .ok_or_else(|| "Rasterize failed: invalid pixel buffer".to_string())?;
-                DynamicImage::ImageRgba8(image)
-                    .write_to(&mut encoded, ImageFormat::Png)
-                    .map_err(|err| format!("Rasterize failed: PNG encode error ({err})"))?;
-            }
-            Self::WebP => {
-                let image = RgbaImage::from_raw(width, height, straight_rgba.to_vec())
-                    .ok_or_else(|| "Rasterize failed: invalid pixel buffer".to_string())?;
-                DynamicImage::ImageRgba8(image)
-                    .write_to(&mut encoded, ImageFormat::WebP)
-                    .map_err(|err| format!("Rasterize failed: WebP encode error ({err})"))?;
-            }
-            Self::Bmp => {
-                let image = RgbaImage::from_raw(width, height, straight_rgba.to_vec())
-                    .ok_or_else(|| "Rasterize failed: invalid pixel buffer".to_string())?;
-                DynamicImage::ImageRgba8(image)
-                    .write_to(&mut encoded, ImageFormat::Bmp)
-                    .map_err(|err| format!("Rasterize failed: BMP encode error ({err})"))?;
-            }
-            Self::Jpeg => {
-                let rgb = composite_rgba_over_white(width, height, straight_rgba)?;
-                let mut encoder =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 92);
-                encoder
-                    .encode_image(&DynamicImage::ImageRgb8(rgb))
-                    .map_err(|err| format!("Rasterize failed: JPEG encode error ({err})"))?;
-            }
-        }
-        Ok(encoded.into_inner())
+        let decoded = DecodedImage::new_rgba(width, height, Arc::<[u8]>::from(straight_rgba));
+        let target = match self {
+            Self::Png => OutputImageFormat::Png,
+            Self::Jpeg => OutputImageFormat::Jpeg,
+            Self::WebP => OutputImageFormat::WebP,
+            Self::Bmp => OutputImageFormat::Bmp,
+        };
+        crate::image_export::encode_image(
+            &decoded,
+            target,
+            &crate::image_export::ImageEncodeOptions::default(),
+        )
+        .map_err(|err| format!("Rasterize failed: {err}"))
     }
-}
-
-/// Composites straight RGBA8 pixels over opaque white `[255, 255, 255]` so
-/// transparent regions do not turn black when encoded as JPEG.
-fn composite_rgba_over_white(
-    width: u32,
-    height: u32,
-    straight_rgba: &[u8],
-) -> Result<RgbImage, String> {
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in straight_rgba.chunks_exact(4) {
-        let a = px[3] as u16;
-        let inv = 255 - a;
-        let r = ((px[0] as u16 * a + 255 * inv + 127) / 255) as u8;
-        let g = ((px[1] as u16 * a + 255 * inv + 127) / 255) as u8;
-        let b = ((px[2] as u16 * a + 255 * inv + 127) / 255) as u8;
-        rgb.push(r);
-        rgb.push(g);
-        rgb.push(b);
-    }
-    RgbImage::from_raw(width, height, rgb)
-        .ok_or_else(|| "Rasterize failed: invalid RGB buffer".to_string())
 }
 
 /// Encoded panel image bytes plus optional decode cache for Comic Grid rasterization.
@@ -275,6 +224,14 @@ struct PreparedItem {
     bounds: Aabb,
 }
 
+/// Composite output overrides for headless export (`--scale`, `--padding`, `--bg`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RasterCompositeOptions {
+    pub scale: Option<f32>,
+    pub padding: f32,
+    pub background: Option<Rgba>,
+}
+
 /// Rasterizes `items` back-to-front into a single bitmap encoded as `format`.
 ///
 /// `extra_fonts` supplies bundled application font files (TTF/OTF bytes) so
@@ -284,15 +241,35 @@ pub fn rasterize_items(
     format: RasterFormat,
     extra_fonts: &[RasterTextFont],
 ) -> Result<RasterOutput, String> {
+    rasterize_items_with_options(items, format, extra_fonts, &RasterCompositeOptions::default())
+}
+
+/// Rasterizes `items` back-to-front with explicit scale, world padding, and background fill.
+pub fn rasterize_items_with_options(
+    items: &[RasterItem],
+    format: RasterFormat,
+    extra_fonts: &[RasterTextFont],
+    options: &RasterCompositeOptions,
+) -> Result<RasterOutput, String> {
     let prepared = prepare_items(items)?;
-    let world_bounds = union_prepared_bounds(&prepared)?;
-    let (pixel_width, pixel_height) = automatic_pixel_size(&prepared, world_bounds);
-    let straight_rgba = draw_prepared_rgba(
+    let raw_bounds = union_prepared_bounds(&prepared)?;
+    let pad = if options.padding.is_finite() && options.padding > 0.0 {
+        options.padding
+    } else {
+        0.0
+    };
+    let world_bounds = ensure_min_bounds(expand_aabb(raw_bounds, pad), 1.0);
+    let (pixel_width, pixel_height) = match options.scale {
+        Some(s) if s.is_finite() && s > 0.0 => duckx_core::raster_pixel_size(world_bounds, s),
+        _ => automatic_pixel_size(&prepared, world_bounds),
+    };
+    let straight_rgba = draw_prepared_rgba_with_bg(
         &prepared,
         world_bounds,
         pixel_width,
         pixel_height,
         extra_fonts,
+        options.background,
     )?;
     let encoded_bytes = format.encode_rgba(pixel_width, pixel_height, &straight_rgba)?;
     Ok(RasterOutput {
@@ -423,6 +400,7 @@ fn automatic_pixel_size(prepared: &[PreparedItem], world_bounds: Aabb) -> (u32, 
     (pixel_width, pixel_height)
 }
 
+#[allow(dead_code)]
 fn draw_prepared_rgba(
     prepared: &[PreparedItem],
     world_bounds: Aabb,
@@ -430,11 +408,34 @@ fn draw_prepared_rgba(
     pixel_height: u32,
     extra_fonts: &[RasterTextFont],
 ) -> Result<Vec<u8>, String> {
+    draw_prepared_rgba_with_bg(
+        prepared,
+        world_bounds,
+        pixel_width,
+        pixel_height,
+        extra_fonts,
+        None,
+    )
+}
+
+fn draw_prepared_rgba_with_bg(
+    prepared: &[PreparedItem],
+    world_bounds: Aabb,
+    pixel_width: u32,
+    pixel_height: u32,
+    extra_fonts: &[RasterTextFont],
+    background: Option<Rgba>,
+) -> Result<Vec<u8>, String> {
     let sx = pixel_width as f32 / world_bounds.width().max(1e-3);
     let sy = pixel_height as f32 / world_bounds.height().max(1e-3);
     let stroke_scale = 0.5 * (sx + sy);
     let mut pixmap = Pixmap::new(pixel_width, pixel_height)
         .ok_or_else(|| "Rasterize failed: could not allocate output image".to_string())?;
+    if let Some(bg) = background
+        && bg.a > 0.0
+    {
+        pixmap.fill(skia_color(bg));
+    }
     let ctx = RasterSpace {
         world_bounds,
         sx,

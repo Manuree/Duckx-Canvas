@@ -816,6 +816,9 @@ impl Render for Editor {
                     (EditTarget::FrameName(_), Payload::Frame(_)) => {
                         frame::frame_name_edit_spec(bounds, &theme, density, zoom)
                     }
+                    (EditTarget::NodeName(_), Payload::Node(node)) => {
+                        nodes_ui::node_name_edit_spec(bounds, &node, &theme, density, zoom)
+                    }
                     _ => None,
                 }
             });
@@ -1271,6 +1274,10 @@ impl Render for Editor {
             self.group_layers_overlay(window.viewport_size(), &theme, density, cx)
         {
             workspace = workspace.overlay(group_layers_modal);
+        } else if let Some(group_interface_modal) =
+            self.node_group_editor_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            workspace = workspace.overlay(group_interface_modal);
         }
         div()
             .size_full()

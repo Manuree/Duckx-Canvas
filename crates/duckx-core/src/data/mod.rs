@@ -10,6 +10,7 @@ mod document_block;
 mod frame;
 mod graph;
 mod group;
+mod node_group;
 mod node_payload;
 mod nodes;
 mod object;
@@ -49,16 +50,23 @@ pub use group::{
     Group, can_clip_members, clip_content_ids, clip_mask_id, collect_group_tree,
     expand_group_members, expand_to_path_ids, group_ancestors, group_chain, group_members,
     group_tight_aabb, is_clip_group, is_descendant_of_group, is_group, is_in_group_subtree,
-    outermost_group, promote_in_scope, promote_to_outer_groups, resolve_in_scope, union_tight_aabb,
+    outermost_group, promote_in_scope, promote_to_outer_groups, resolve_in_scope, select_in_scope,
+    union_tight_aabb,
+};
+pub use node_group::{
+    edit_scope_chain, in_edit_scope, is_node_group, nearest_node_group_parent, node_group_members,
+    outermost_node_group, shown_on_canvas,
 };
 pub use node_payload::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
     BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef, CustomParamKind,
-    FilterMode, ImageInputSource, LensEffects, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN,
-    MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams, NodePayload, OutputSettings,
-    PreviewResolution, RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter,
-    ResizeFit, VectorXyMode, default_custom_channel_name, next_custom_channel_name,
-    resolved_custom_channel_name, sanitize_raster_scale,
+    FilterMode, GroupPort, GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects,
+    LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeGroupData,
+    NodeKind, NodeParams, NodePayload, OutputImageFormat, OutputSettings, PreviewResolution,
+    RASTER_SCALE_DEFAULT,
+    RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, VectorXyMode,
+    default_custom_channel_name, next_custom_channel_name, resolved_custom_channel_name,
+    sanitize_raster_scale,
 };
 pub use nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,

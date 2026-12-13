@@ -1,23 +1,174 @@
-//! JSON-serializable command API for CLI, Python scripting, and future Command Palette.
+//! JSON-serializable command API for CLI, Python scripting, AI agents, and Command Palette.
 //!
 //! Commands target objects by their persistent [`crate::Object::key`] rather than
 //! ephemeral arena [`crate::ObjectId`]s so scripts stay valid across save/load.
+//! Inside [`Session::dispatch_batch`], commands that create objects may bind an
+//! alias via `"as": "alias"` and later commands may reference `"$alias"` (or
+//! `"$alias[0]"` for multi-object results).
 
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::path::{Component, Path, PathBuf};
+
+use duckx_geom::FillRule;
 use serde::{Deserialize, Serialize};
 
-use crate::ObjectId;
-use crate::data::{CustomNodeData, NodeParams, NodePayload, SocketKey, Text, VectorPath};
-use crate::math::{Transform2D, Vec2};
-use crate::ops::{
-    AddObject, ConnectSockets, DeleteObjectIds, DisconnectSockets, NewObject, OpResult,
-    RenameObject, SetDocumentMeta, SetObjectMeta,
+use crate::data::{
+    CustomNodeData, Document, Frame, Line, NodeParams, NodePayload, Payload, Rgba, SocketKey,
+    Text, TextAlign, VectorPath, expand_frame_members, group_tight_aabb, is_frame,
 };
+use crate::math::{Aabb, Transform2D, Vec2};
+use crate::ops::{
+    AddObject, AlignKind, AlignObjectIds, AlignTarget, ApplyPayloads, ApplyTransforms,
+    ConnectSockets, DeleteObjectIds, DisconnectSockets, DistributeKind, DistributeObjectIds,
+    DuplicateObjectIds, GroupNodes, GroupObjects, MakeClippingMask, MakeCompoundPath, NewObject,
+    NudgeObjectIds, OpResult, OutlineStroke, PathfinderApply, PathfinderOp, PlaceNodeOnWire,
+    ReleaseClippingMask, ReleaseCompoundPath, RenameObject, ReorderObjectIds, ReplaceImageBytes,
+    ReplaceImageItem, RewireSocket, SetDocumentMeta, SetNode, SetObjectMeta, SetObjectSize,
+    SetObjectUrl, SetParents, SetPathFillRule, StackMove, UngroupObjects,
+};
+use crate::schema::{decode_base64, node_from_json, patch_existing_payload, payload_from_kind_and_json};
 use crate::session::Session;
+use crate::{ConnectionId, ObjectId};
+
+/// Alignment axis parameter for [`Command::AlignByKeys`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignKindParam {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    CenterV,
+    Bottom,
+}
+
+impl From<AlignKindParam> for AlignKind {
+    fn from(value: AlignKindParam) -> Self {
+        match value {
+            AlignKindParam::Left => Self::Left,
+            AlignKindParam::CenterH => Self::CenterH,
+            AlignKindParam::Right => Self::Right,
+            AlignKindParam::Top => Self::Top,
+            AlignKindParam::CenterV => Self::CenterV,
+            AlignKindParam::Bottom => Self::Bottom,
+        }
+    }
+}
+
+/// Alignment target mode for [`Command::AlignByKeys`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignTargetParam {
+    #[default]
+    Auto,
+    Selection,
+    KeyObject,
+    ParentFrame,
+}
+
+/// Distribution axis parameter for [`Command::DistributeByKeys`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistributeKindParam {
+    Horizontal,
+    Vertical,
+}
+
+impl From<DistributeKindParam> for DistributeKind {
+    fn from(value: DistributeKindParam) -> Self {
+        match value {
+            DistributeKindParam::Horizontal => Self::Horizontal,
+            DistributeKindParam::Vertical => Self::Vertical,
+        }
+    }
+}
+
+/// Z-order movement parameter for [`Command::ReorderByKeys`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackMoveParam {
+    Front,
+    Forward,
+    Backward,
+    Back,
+}
+
+impl From<StackMoveParam> for StackMove {
+    fn from(value: StackMoveParam) -> Self {
+        match value {
+            StackMoveParam::Front => Self::Front,
+            StackMoveParam::Forward => Self::Forward,
+            StackMoveParam::Backward => Self::Backward,
+            StackMoveParam::Back => Self::Back,
+        }
+    }
+}
+
+/// Vector boolean / pathfinder operation for [`Command::Pathfinder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathfinderOpParam {
+    Unite,
+    Subtract,
+    Intersect,
+    Exclude,
+    Divide,
+    Trim,
+    Merge,
+    Crop,
+}
+
+impl From<PathfinderOpParam> for PathfinderOp {
+    fn from(value: PathfinderOpParam) -> Self {
+        match value {
+            PathfinderOpParam::Unite => Self::Unite,
+            PathfinderOpParam::Subtract => Self::Subtract,
+            PathfinderOpParam::Intersect => Self::Intersect,
+            PathfinderOpParam::Exclude => Self::Exclude,
+            PathfinderOpParam::Divide => Self::Divide,
+            PathfinderOpParam::Trim => Self::Trim,
+            PathfinderOpParam::Merge => Self::Merge,
+            PathfinderOpParam::Crop => Self::Crop,
+        }
+    }
+}
+
+/// Parent assignment entry for [`Command::SetParents`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentChange {
+    pub key: String,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+}
 
 /// Serializable high-level edit command executable against a [`Session`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
+    /// Generic creation for any payload kind (`"path"`, `"text"`, `"frame"`, `"markdown"`,
+    /// `"code_block"`, `"bookmark"`, `"todo_list"`, `"scheduled_tasks"`, `"copy_files"`,
+    /// `"ascii_artboard"`, `"comic_grid"`, `"line"`, `"draw"`, `"group"`, `"node"`, `"node:<kind>"`).
+    AddObject {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        data: serde_json::Value,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        rotation: f32,
+        #[serde(default = "default_one")]
+        scale_x: f32,
+        #[serde(default = "default_one")]
+        scale_y: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
     AddRect {
         name: String,
         #[serde(default)]
@@ -29,7 +180,73 @@ pub enum Command {
         #[serde(default)]
         corner_radius: f32,
         #[serde(default)]
+        fill: Option<Rgba>,
+        #[serde(default)]
+        stroke: Option<Rgba>,
+        #[serde(default)]
+        stroke_width: f32,
+        #[serde(default)]
         parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddEllipse {
+        name: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        fill: Option<Rgba>,
+        #[serde(default)]
+        stroke: Option<Rgba>,
+        #[serde(default)]
+        stroke_width: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddPolygon {
+        name: String,
+        sides: u32,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        fill: Option<Rgba>,
+        #[serde(default)]
+        stroke: Option<Rgba>,
+        #[serde(default)]
+        stroke_width: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddLine {
+        name: String,
+        from: [f32; 2],
+        to: [f32; 2],
+        #[serde(default)]
+        stroke: Option<Rgba>,
+        #[serde(default = "default_line_stroke_width")]
+        stroke_width: f32,
+        #[serde(default)]
+        arrow_start: bool,
+        #[serde(default)]
+        arrow_end: bool,
+        #[serde(default)]
+        stroke_dashed: bool,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
     },
     AddText {
         name: String,
@@ -43,7 +260,54 @@ pub enum Command {
         #[serde(default = "default_font_size")]
         font_size: f32,
         #[serde(default)]
+        color: Option<Rgba>,
+        #[serde(default)]
+        fill: Option<Rgba>,
+        #[serde(default)]
+        align: Option<TextAlign>,
+        #[serde(default)]
         parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddFrame {
+        name: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default = "default_frame_width")]
+        width: f32,
+        #[serde(default = "default_frame_height")]
+        height: f32,
+        #[serde(default)]
+        fill: Option<Rgba>,
+        #[serde(default)]
+        stroke: Option<Rgba>,
+        #[serde(default)]
+        stroke_width: Option<f32>,
+        #[serde(default)]
+        corner_radius: Option<f32>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddNode {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        params: serde_json::Value,
+        #[serde(default)]
+        output: Option<serde_json::Value>,
+        #[serde(default)]
+        collapsed: bool,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
     },
     AddCustomNode {
         name: String,
@@ -54,9 +318,169 @@ pub enum Command {
         y: f32,
         #[serde(default)]
         parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddImage {
+        name: String,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        bytes_base64: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        height: Option<f32>,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    AddSvg {
+        name: String,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        svg: Option<String>,
+        #[serde(default)]
+        bytes_base64: Option<String>,
+        #[serde(default = "default_svg_extent")]
+        width: f32,
+        #[serde(default = "default_svg_extent")]
+        height: f32,
+        #[serde(default)]
+        color: Option<Rgba>,
+        #[serde(default = "default_true")]
+        preserve_colors: bool,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    PatchObject {
+        key: String,
+        patch: serde_json::Value,
+    },
+    SetTransform {
+        key: String,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        rotation: Option<f32>,
+        #[serde(default)]
+        scale_x: Option<f32>,
+        #[serde(default)]
+        scale_y: Option<f32>,
+    },
+    SetSize {
+        key: String,
+        width: f32,
+        height: f32,
+    },
+    SetUrl {
+        key: String,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    SetParents {
+        changes: Vec<ParentChange>,
+    },
+    ReplaceImage {
+        key: String,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        bytes_base64: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        height: Option<f32>,
     },
     DeleteByKeys {
         keys: Vec<String>,
+    },
+    DuplicateByKeys {
+        keys: Vec<String>,
+        #[serde(default)]
+        offset_x: Option<f32>,
+        #[serde(default)]
+        offset_y: Option<f32>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    GroupByKeys {
+        keys: Vec<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    UngroupByKey {
+        key: String,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    MakeClippingMask {
+        keys: Vec<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    ReleaseClippingMask {
+        key: String,
+    },
+    ReorderByKeys {
+        keys: Vec<String>,
+        movement: StackMoveParam,
+    },
+    AlignByKeys {
+        keys: Vec<String>,
+        kind: AlignKindParam,
+        #[serde(default)]
+        target: AlignTargetParam,
+        #[serde(default)]
+        key_object: Option<String>,
+    },
+    DistributeByKeys {
+        keys: Vec<String>,
+        kind: DistributeKindParam,
+    },
+    NudgeByKeys {
+        keys: Vec<String>,
+        dx: f32,
+        dy: f32,
+    },
+    Pathfinder {
+        op: PathfinderOpParam,
+        keys: Vec<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    MakeCompoundPath {
+        keys: Vec<String>,
+        #[serde(default)]
+        fill_rule: FillRule,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    ReleaseCompoundPath {
+        key: String,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    OutlineStroke {
+        keys: Vec<String>,
+    },
+    SetPathFillRule {
+        key: String,
+        fill_rule: FillRule,
     },
     MoveByKey {
         key: String,
@@ -84,9 +508,42 @@ pub enum Command {
         to_key: String,
         to_socket: String,
     },
+    RewireByKeys {
+        from_key: String,
+        from_socket: String,
+        to_key: String,
+        to_socket: String,
+    },
     DisconnectByKeys {
         to_key: String,
         to_socket: String,
+        #[serde(default)]
+        from_key: Option<String>,
+        #[serde(default)]
+        from_socket: Option<String>,
+    },
+    GroupNodesByKeys {
+        keys: Vec<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    PlaceNodeOnWire {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        params: serde_json::Value,
+        to_key: String,
+        to_socket: String,
+        #[serde(default)]
+        from_key: Option<String>,
+        #[serde(default)]
+        from_socket: Option<String>,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
     },
     SelectByKeys {
         keys: Vec<String>,
@@ -99,6 +556,188 @@ pub enum Command {
     },
     CommitTransaction,
     AbortTransaction,
+    PlaceRelative {
+        key: String,
+        anchor_key: String,
+        relation: RelativePlacement,
+        #[serde(default)]
+        gap: f32,
+        #[serde(default)]
+        align: CrossAlign,
+    },
+    StackLayout {
+        keys: Vec<String>,
+        direction: StackDirection,
+        #[serde(default)]
+        gap: f32,
+        #[serde(default)]
+        align: CrossAlign,
+        #[serde(default)]
+        padding: f32,
+        #[serde(default)]
+        frame_key: Option<String>,
+        #[serde(default)]
+        fit_frame: bool,
+    },
+}
+
+/// Relational placement mode for [`Command::PlaceRelative`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelativePlacement {
+    RightOf,
+    LeftOf,
+    Below,
+    Above,
+    InsideCenter,
+    InsideTopLeft,
+    InsideTopRight,
+    InsideBottomLeft,
+    InsideBottomRight,
+}
+
+/// Cross-axis alignment for [`Command::PlaceRelative`] and [`Command::StackLayout`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// Primary flow direction for [`Command::StackLayout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackDirection {
+    Row,
+    Column,
+}
+
+/// Host filesystem guard policy for headless CLI and MCP command execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FsPolicy {
+    #[default]
+    Unrestricted,
+    Disabled,
+    AllowDir(PathBuf),
+}
+
+impl FsPolicy {
+    /// Checks whether reading `path` is permitted under this policy.
+    pub fn check_read(&self, path: &Path) -> Result<PathBuf, String> {
+        match self {
+            Self::Unrestricted => Ok(path.to_path_buf()),
+            Self::Disabled => Err("filesystem access disabled (`--no-fs`)".to_string()),
+            Self::AllowDir(root) => {
+                let canon_root = std::fs::canonicalize(root).map_err(|e| {
+                    format!(
+                        "allowed directory `{}` could not be resolved: {e}",
+                        root.display()
+                    )
+                })?;
+                let canon_path = std::fs::canonicalize(path).map_err(|e| {
+                    format!("path `{}` could not be resolved: {e}", path.display())
+                })?;
+                if !canon_path.starts_with(&canon_root) {
+                    return Err(format!(
+                        "path `{}` escapes allowed directory `{}`",
+                        path.display(),
+                        root.display()
+                    ));
+                }
+                Ok(canon_path)
+            }
+        }
+    }
+
+    /// Checks whether writing `path` (which may not exist yet) is permitted under this policy.
+    pub fn check_write(&self, path: &Path) -> Result<PathBuf, String> {
+        match self {
+            Self::Unrestricted => Ok(path.to_path_buf()),
+            Self::Disabled => Err("filesystem access disabled (`--no-fs`)".to_string()),
+            Self::AllowDir(root) => {
+                let canon_root = std::fs::canonicalize(root).map_err(|e| {
+                    format!(
+                        "allowed directory `{}` could not be resolved: {e}",
+                        root.display()
+                    )
+                })?;
+                let abs = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| format!("failed to read current directory: {e}"))?
+                        .join(path)
+                };
+                if abs.exists() {
+                    let canon_path = std::fs::canonicalize(&abs).map_err(|e| {
+                        format!("path `{}` could not be resolved: {e}", path.display())
+                    })?;
+                    if !canon_path.starts_with(&canon_root) {
+                        return Err(format!(
+                            "path `{}` escapes allowed directory `{}`",
+                            path.display(),
+                            root.display()
+                        ));
+                    }
+                    return Ok(canon_path);
+                }
+
+                let mut remainder = Vec::new();
+                let mut cursor: &Path = abs.as_path();
+                while !cursor.exists() {
+                    let Some(name) = cursor.file_name() else {
+                        break;
+                    };
+                    remainder.push(name.to_os_string());
+                    let Some(parent) = cursor.parent() else {
+                        return Err(format!(
+                            "path `{}` has no existing ancestor",
+                            path.display()
+                        ));
+                    };
+                    cursor = parent;
+                }
+                let mut resolved = std::fs::canonicalize(cursor).map_err(|e| {
+                    format!(
+                        "ancestor `{}` could not be resolved: {e}",
+                        cursor.display()
+                    )
+                })?;
+                for comp in remainder.into_iter().rev() {
+                    for part in Path::new(&comp).components() {
+                        match part {
+                            Component::Normal(seg) => resolved.push(seg),
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                if !resolved.pop() {
+                                    return Err(format!(
+                                        "path `{}` escapes allowed directory `{}`",
+                                        path.display(),
+                                        root.display()
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !resolved.starts_with(&canon_root) {
+                    return Err(format!(
+                        "path `{}` escapes allowed directory `{}`",
+                        path.display(),
+                        root.display()
+                    ));
+                }
+                Ok(resolved)
+            }
+        }
+    }
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 fn default_text_width() -> f32 {
@@ -109,38 +748,456 @@ fn default_font_size() -> f32 {
     16.0
 }
 
-/// Serializable result returned by [`Session::dispatch_command`].
+fn default_frame_width() -> f32 {
+    Frame::DEFAULT_WIDTH
+}
+
+fn default_frame_height() -> f32 {
+    Frame::DEFAULT_HEIGHT
+}
+
+fn default_line_stroke_width() -> f32 {
+    2.0
+}
+
+fn default_svg_extent() -> f32 {
+    120.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Serializable result returned by [`Session::dispatch_command`] and [`Session::dispatch_batch`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CommandResult {
     ObjectCreated { key: String },
+    ObjectsCreated { keys: Vec<String> },
     Affected { count: usize },
     Changed { changed: bool },
     Ok,
 }
 
-fn resolve_parent(session: &Session, parent_key: Option<&str>) -> Result<Option<ObjectId>, String> {
+fn resolve_key(raw: &str, aliases: &HashMap<String, Vec<String>>) -> Result<String, String> {
+    let Some(expr) = raw.strip_prefix('$') else {
+        return Ok(raw.to_string());
+    };
+    if let Some((base, rest)) = expr.split_once('[') {
+        let Some(idx_str) = rest.strip_suffix(']') else {
+            return Err(format!("invalid alias reference `{raw}`"));
+        };
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| format!("invalid alias index in `{raw}`"))?;
+        let bound = aliases
+            .get(base)
+            .ok_or_else(|| format!("unknown batch alias `${base}`"))?;
+        bound
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!("alias index `{idx}` out of bounds for `${base}`"))
+    } else {
+        let bound = aliases
+            .get(expr)
+            .ok_or_else(|| format!("unknown batch alias `${expr}`"))?;
+        bound
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("batch alias `${expr}` bound zero objects"))
+    }
+}
+
+fn bind_alias(
+    aliases: &mut HashMap<String, Vec<String>>,
+    as_ref: Option<String>,
+    result: &CommandResult,
+) {
+    let Some(alias) = as_ref else {
+        return;
+    };
+    let clean = alias.strip_prefix('$').unwrap_or(&alias).trim();
+    if clean.is_empty() {
+        return;
+    }
+    match result {
+        CommandResult::ObjectCreated { key } => {
+            aliases.insert(clean.to_string(), vec![key.clone()]);
+        }
+        CommandResult::ObjectsCreated { keys } => {
+            aliases.insert(clean.to_string(), keys.clone());
+        }
+        _ => {}
+    }
+}
+
+fn resolve_parent(
+    session: &Session,
+    parent_key: Option<&str>,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Result<Option<ObjectId>, String> {
     match parent_key {
-        Some(pk) => session
-            .document()
-            .object_by_key(pk)
-            .ok_or_else(|| format!("missing parent key `{pk}`"))
-            .map(Some),
+        Some(pk) => {
+            let resolved = resolve_key(pk, aliases)?;
+            session
+                .document()
+                .object_by_key(&resolved)
+                .ok_or_else(|| format!("missing parent key `{resolved}`"))
+                .map(Some)
+        }
         None => Ok(None),
     }
 }
 
-fn require_object(session: &Session, key: &str) -> Result<ObjectId, String> {
+fn require_object(
+    session: &Session,
+    raw_key: &str,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Result<ObjectId, String> {
+    let key = resolve_key(raw_key, aliases)?;
     session
         .document()
-        .object_by_key(key)
+        .object_by_key(&key)
         .ok_or_else(|| format!("missing object key `{key}`"))
+}
+
+fn require_objects(
+    session: &Session,
+    raw_keys: &[String],
+    aliases: &HashMap<String, Vec<String>>,
+) -> Result<Vec<ObjectId>, String> {
+    let mut ids = Vec::with_capacity(raw_keys.len());
+    for raw in raw_keys {
+        ids.push(require_object(session, raw, aliases)?);
+    }
+    Ok(ids)
+}
+
+fn key_for_id(session: &Session, id: ObjectId) -> String {
+    session
+        .document()
+        .object(id)
+        .map(|o| o.key().to_string())
+        .unwrap_or_default()
+}
+
+fn keys_for_ids(session: &Session, ids: &[ObjectId]) -> Vec<String> {
+    ids.iter().map(|&id| key_for_id(session, id)).collect()
+}
+
+fn load_binary_input(
+    file_path: Option<&str>,
+    bytes_base64: Option<&str>,
+    label: &str,
+    fs_policy: &FsPolicy,
+) -> Result<Vec<u8>, String> {
+    match (file_path, bytes_base64) {
+        (Some(_), Some(_)) => Err(format!("specify either `file_path` or `bytes_base64` for {label}, not both")),
+        (Some(path), None) => {
+            let safe_path = fs_policy.check_read(Path::new(path))?;
+            let bytes = std::fs::read(&safe_path)
+                .map_err(|e| format!("failed to read {label} `{path}`: {e}"))?;
+            if bytes.is_empty() {
+                return Err(format!("{label} file `{path}` is empty"));
+            }
+            Ok(bytes)
+        }
+        (None, Some(b64)) => {
+            let bytes = decode_base64(b64)?;
+            if bytes.is_empty() {
+                return Err(format!("{label} `bytes_base64` decoded to empty bytes"));
+            }
+            Ok(bytes)
+        }
+        (None, None) => Err(format!("{label} requires `file_path` or `bytes_base64`")),
+    }
+}
+
+fn resolve_image_dimensions(
+    bytes: &[u8],
+    width: Option<f32>,
+    height: Option<f32>,
+) -> Result<(f32, f32), String> {
+    let validate = |v: f32, axis: &str| -> Result<f32, String> {
+        if v.is_finite() && v > 0.0 {
+            Ok(v)
+        } else {
+            Err(format!("image {axis} must be positive and finite"))
+        }
+    };
+    match (width, height) {
+        (Some(w), Some(h)) => Ok((validate(w, "width")?, validate(h, "height")?)),
+        _ => {
+            let reader = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|e| format!("failed to read image format: {e}"))?;
+            let (iw, ih) = reader
+                .into_dimensions()
+                .map_err(|e| format!("failed to decode image dimensions: {e}"))?;
+            if iw == 0 || ih == 0 {
+                return Err("image has zero dimensions".to_string());
+            }
+            let aspect = iw as f32 / ih as f32;
+            match (width, height) {
+                (Some(w), None) => {
+                    let w = validate(w, "width")?;
+                    Ok((w, (w / aspect).max(1.0)))
+                }
+                (None, Some(h)) => {
+                    let h = validate(h, "height")?;
+                    Ok(((h * aspect).max(1.0), h))
+                }
+                (None, None) => Ok((iw as f32, ih as f32)),
+                (Some(_), Some(_)) => unreachable!(),
+            }
+        }
+    }
+}
+
+fn apply_path_style(
+    path: &mut VectorPath,
+    fill: Option<Rgba>,
+    stroke: Option<Rgba>,
+    stroke_width: f32,
+) {
+    if let Some(fill) = fill {
+        path.fill = Some(fill);
+    }
+    if let Some(stroke) = stroke {
+        path.stroke = stroke;
+        path.stroke_width = if stroke_width.is_finite() && stroke_width > 0.0 {
+            stroke_width
+        } else {
+            2.0
+        };
+    } else if stroke_width.is_finite() && stroke_width > 0.0 {
+        path.stroke_width = stroke_width;
+    }
+}
+
+fn insert_payload_object(
+    session: &mut Session,
+    name: String,
+    payload: Payload,
+    transform: Transform2D,
+    parent: Option<ObjectId>,
+) -> Result<ObjectId, String> {
+    let mut post_patch: Option<Payload> = None;
+    let new_obj = match payload {
+        Payload::Path(v) => NewObject::Path(v),
+        Payload::Image(img) => {
+            let bytes = session
+                .document()
+                .asset_bytes(img.asset)
+                .ok_or_else(|| format!("missing image asset `{}`", img.asset))?
+                .to_vec();
+            let preserve = Payload::Image(img.clone());
+            if img.pip_state.is_some() || img.url.is_some() || (img.opacity - 1.0).abs() > 1e-6 {
+                post_patch = Some(preserve);
+            }
+            NewObject::Image {
+                width: img.width,
+                height: img.height,
+                bytes,
+            }
+        }
+        Payload::Svg(svg) => {
+            let bytes = session
+                .document()
+                .asset_bytes(svg.asset)
+                .ok_or_else(|| format!("missing svg asset `{}`", svg.asset))?
+                .to_vec();
+            if svg.url.is_some() {
+                post_patch = Some(Payload::Svg(svg.clone()));
+            }
+            NewObject::Svg {
+                width: svg.width,
+                height: svg.height,
+                color: svg.color,
+                preserve_colors: svg.preserve_colors,
+                bytes,
+            }
+        }
+        Payload::Text(v) => NewObject::Text(v),
+        Payload::CodeBlock(v) => NewObject::CodeBlock(v),
+        Payload::Markdown(v) => NewObject::Markdown(v),
+        Payload::Bookmark(v) => NewObject::Bookmark(v),
+        Payload::TodoList(v) => NewObject::TodoList(v),
+        Payload::ScheduledTasks(v) => NewObject::ScheduledTasks(v),
+        Payload::CopyFiles(v) => NewObject::CopyFiles(v),
+        Payload::AsciiArtboard(v) => NewObject::AsciiArtboard(v),
+        Payload::ComicGrid(v) => NewObject::ComicGrid(v),
+        Payload::Frame(v) => NewObject::Frame(v),
+        Payload::Group(v) => NewObject::Group(v),
+        Payload::Draw(v) => NewObject::Draw(v),
+        Payload::Line(v) => NewObject::Line(v),
+        Payload::Node(v) => NewObject::Node(v),
+    };
+    let id = match session.exec(AddObject {
+        name,
+        object: new_obj,
+        transform,
+        parent,
+    }) {
+        OpResult::Done(id) => id,
+        OpResult::Rejected(r) => return Err(format!("add_object rejected: {r:?}")),
+    };
+    if let Some(target_payload) = post_patch {
+        let _ = session.exec(ApplyPayloads {
+            updates: vec![(id, target_payload)],
+            transforms: Vec::new(),
+            coalesce: false,
+        });
+    }
+    Ok(id)
+}
+
+fn resolve_connection_id(
+    session: &Session,
+    to_object: ObjectId,
+    to_socket: SocketKey,
+    from_key: Option<&str>,
+    from_socket: Option<&str>,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Result<Option<ConnectionId>, String> {
+    if from_key.is_none() && from_socket.is_none() {
+        return Ok(session
+            .document()
+            .connection_to_input(to_object, to_socket)
+            .map(|(cid, _)| cid));
+    }
+    let from_obj = match from_key {
+        Some(fk) => Some(require_object(session, fk, aliases)?),
+        None => None,
+    };
+    let from_sock = match from_socket {
+        Some(fs) => Some(
+            SocketKey::intern(fs).ok_or_else(|| format!("invalid socket `{fs}`"))?,
+        ),
+        None => None,
+    };
+    let found = session
+        .document()
+        .connections_to(to_object)
+        .into_iter()
+        .find(|(_, conn)| {
+            conn.to_socket == to_socket
+                && from_obj.is_none_or(|id| conn.from_object == id)
+                && from_sock.is_none_or(|sk| conn.from_socket == sk)
+        })
+        .map(|(cid, _)| cid);
+    Ok(found)
 }
 
 impl Session {
     /// Executes one serializable [`Command`] against this session.
     pub fn dispatch_command(&mut self, command: Command) -> Result<CommandResult, String> {
+        self.dispatch_command_with_policy(command, &FsPolicy::Unrestricted)
+    }
+
+    /// Executes one serializable [`Command`] under an explicit [`FsPolicy`].
+    pub fn dispatch_command_with_policy(
+        &mut self,
+        command: Command,
+        fs_policy: &FsPolicy,
+    ) -> Result<CommandResult, String> {
+        let mut aliases = HashMap::new();
+        self.dispatch_command_with_aliases(command, &mut aliases, fs_policy)
+    }
+
+    /// Executes a batch of [`Command`]s in sequence, allowing `"as"` / `"$alias"` bindings.
+    pub fn dispatch_batch(&mut self, commands: Vec<Command>) -> Result<Vec<CommandResult>, String> {
+        self.dispatch_batch_with_policy(commands, &FsPolicy::Unrestricted)
+    }
+
+    /// Executes a batch of [`Command`]s under an explicit [`FsPolicy`].
+    pub fn dispatch_batch_with_policy(
+        &mut self,
+        commands: Vec<Command>,
+        fs_policy: &FsPolicy,
+    ) -> Result<Vec<CommandResult>, String> {
+        let mut aliases = HashMap::new();
+        let mut results = Vec::with_capacity(commands.len());
+        for cmd in commands {
+            results.push(self.dispatch_command_with_aliases(cmd, &mut aliases, fs_policy)?);
+        }
+        Ok(results)
+    }
+
+    /// Executes a batch inside a single undo transaction; rolls back cleanly on any error.
+    pub fn dispatch_batch_atomic(
+        &mut self,
+        commands: Vec<Command>,
+        label: Option<String>,
+    ) -> Result<Vec<CommandResult>, String> {
+        self.dispatch_batch_atomic_with_policy(commands, label, &FsPolicy::Unrestricted)
+    }
+
+    /// Executes an atomic batch under an explicit [`FsPolicy`].
+    pub fn dispatch_batch_atomic_with_policy(
+        &mut self,
+        commands: Vec<Command>,
+        label: Option<String>,
+        fs_policy: &FsPolicy,
+    ) -> Result<Vec<CommandResult>, String> {
+        let started_tx = self.begin_transaction(label);
+        match self.dispatch_batch_with_policy(commands, fs_policy) {
+            Ok(results) => {
+                if started_tx {
+                    let _ = self.commit_transaction();
+                }
+                Ok(results)
+            }
+            Err(err) => {
+                if started_tx {
+                    let _ = self.abort_transaction();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn dispatch_command_with_aliases(
+        &mut self,
+        command: Command,
+        aliases: &mut HashMap<String, Vec<String>>,
+        fs_policy: &FsPolicy,
+    ) -> Result<CommandResult, String> {
         match command {
+            Command::AddObject {
+                name,
+                kind,
+                data,
+                x,
+                y,
+                rotation,
+                scale_x,
+                scale_y,
+                parent_key,
+                as_ref,
+            } => {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !rotation.is_finite()
+                    || !scale_x.is_finite()
+                    || !scale_y.is_finite()
+                {
+                    return Err("object transform values must be finite".to_string());
+                }
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let payload = payload_from_kind_and_json(&kind, data, self.document())?;
+                let transform = Transform2D {
+                    translation: Vec2::new(x, y),
+                    rotation,
+                    scale: Vec2::new(scale_x, scale_y),
+                };
+                let id = insert_payload_object(self, name, payload, transform, parent)?;
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
             Command::AddRect {
                 name,
                 x,
@@ -148,15 +1205,21 @@ impl Session {
                 width,
                 height,
                 corner_radius,
+                fill,
+                stroke,
+                stroke_width,
                 parent_key,
+                as_ref,
             } => {
                 if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
                     return Err("rectangle width and height must be positive".to_string());
                 }
-                let parent = resolve_parent(self, parent_key.as_deref())?;
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let mut path = VectorPath::rectangle(width, height, corner_radius);
+                apply_path_style(&mut path, fill, stroke, stroke_width);
                 let id = match self.exec(AddObject {
                     name,
-                    object: NewObject::Path(VectorPath::rectangle(width, height, corner_radius)),
+                    object: NewObject::Path(path),
                     transform: Transform2D {
                         translation: Vec2::new(x, y),
                         ..Transform2D::IDENTITY
@@ -166,12 +1229,131 @@ impl Session {
                     OpResult::Done(id) => id,
                     OpResult::Rejected(r) => return Err(format!("add_rect rejected: {r:?}")),
                 };
-                let key = self
-                    .document()
-                    .object(id)
-                    .map(|o| o.key().to_string())
-                    .unwrap_or_default();
-                Ok(CommandResult::ObjectCreated { key })
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddEllipse {
+                name,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                stroke,
+                stroke_width,
+                parent_key,
+                as_ref,
+            } => {
+                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                    return Err("ellipse width and height must be positive".to_string());
+                }
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let mut path = VectorPath::ellipse(width, height);
+                apply_path_style(&mut path, fill, stroke, stroke_width);
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Path(path),
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_ellipse rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddPolygon {
+                name,
+                sides,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                stroke,
+                stroke_width,
+                parent_key,
+                as_ref,
+            } => {
+                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                    return Err("polygon width and height must be positive".to_string());
+                }
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let mut path = VectorPath::polygon(sides, width, height);
+                apply_path_style(&mut path, fill, stroke, stroke_width);
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Path(path),
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_polygon rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddLine {
+                name,
+                from,
+                to,
+                stroke,
+                stroke_width,
+                arrow_start,
+                arrow_end,
+                stroke_dashed,
+                parent_key,
+                as_ref,
+            } => {
+                if !from[0].is_finite()
+                    || !from[1].is_finite()
+                    || !to[0].is_finite()
+                    || !to[1].is_finite()
+                {
+                    return Err("line endpoints must be finite".to_string());
+                }
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let (mut line, translation) = Line::from_endpoints(
+                    Vec2::new(from[0], from[1]),
+                    Vec2::new(to[0], to[1]),
+                    stroke.unwrap_or(Rgba::BLACK),
+                    stroke_width,
+                );
+                line.arrow_start = arrow_start;
+                line.arrow_end = arrow_end;
+                line.stroke_dashed = stroke_dashed;
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Line(line),
+                    transform: Transform2D {
+                        translation,
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_line rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
             }
             Command::AddText {
                 name,
@@ -180,12 +1362,25 @@ impl Session {
                 y,
                 width,
                 font_size,
+                color,
+                fill,
+                align,
                 parent_key,
+                as_ref,
             } => {
-                let parent = resolve_parent(self, parent_key.as_deref())?;
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
                 let mut payload = Text::new(text);
                 payload.width = width.max(24.0);
                 payload.font_size = font_size.clamp(6.0, 512.0);
+                if let Some(color) = color {
+                    payload.color = color;
+                }
+                if let Some(fill) = fill {
+                    payload.fill = fill;
+                }
+                if let Some(align) = align {
+                    payload.align = align;
+                }
                 let id = match self.exec(AddObject {
                     name,
                     object: NewObject::Text(payload),
@@ -198,12 +1393,101 @@ impl Session {
                     OpResult::Done(id) => id,
                     OpResult::Rejected(r) => return Err(format!("add_text rejected: {r:?}")),
                 };
-                let key = self
-                    .document()
-                    .object(id)
-                    .map(|o| o.key().to_string())
-                    .unwrap_or_default();
-                Ok(CommandResult::ObjectCreated { key })
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddFrame {
+                name,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                stroke,
+                stroke_width,
+                corner_radius,
+                as_ref,
+            } => {
+                let mut frame = Frame::new(width, height);
+                if let Some(fill) = fill {
+                    frame.fill = fill;
+                }
+                if let Some(stroke) = stroke {
+                    frame.stroke = stroke;
+                }
+                if let Some(sw) = stroke_width
+                    && sw.is_finite()
+                {
+                    frame.stroke_width = sw.clamp(0.0, 255.0);
+                }
+                if let Some(cr) = corner_radius
+                    && cr.is_finite()
+                {
+                    frame.corner_radius = cr.clamp(0.0, 512.0);
+                }
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Frame(frame),
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent: None,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_frame rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddNode {
+                name,
+                kind,
+                params,
+                output,
+                collapsed,
+                x,
+                y,
+                parent_key,
+                as_ref,
+            } => {
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let mut spec = serde_json::Map::new();
+                spec.insert("kind".to_string(), serde_json::Value::String(kind));
+                spec.insert(
+                    "collapsed".to_string(),
+                    serde_json::Value::Bool(collapsed),
+                );
+                if !params.is_null() {
+                    spec.insert("params".to_string(), params);
+                }
+                if let Some(out) = output {
+                    spec.insert("output".to_string(), out);
+                }
+                let node = node_from_json(serde_json::Value::Object(spec))?;
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Node(node),
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_node rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
             }
             Command::AddCustomNode {
                 name,
@@ -211,8 +1495,9 @@ impl Session {
                 x,
                 y,
                 parent_key,
+                as_ref,
             } => {
-                let parent = resolve_parent(self, parent_key.as_deref())?;
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
                 let id = match self.exec(AddObject {
                     name,
                     object: NewObject::Node(NodePayload::from_params(
@@ -230,31 +1515,463 @@ impl Session {
                         return Err(format!("add_custom_node rejected: {r:?}"));
                     }
                 };
-                let key = self
-                    .document()
-                    .object(id)
-                    .map(|o| o.key().to_string())
-                    .unwrap_or_default();
-                Ok(CommandResult::ObjectCreated { key })
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddImage {
+                name,
+                file_path,
+                bytes_base64,
+                width,
+                height,
+                x,
+                y,
+                parent_key,
+                as_ref,
+            } => {
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let bytes = load_binary_input(
+                    file_path.as_deref(),
+                    bytes_base64.as_deref(),
+                    "image",
+                    fs_policy,
+                )?;
+                let (width, height) = resolve_image_dimensions(&bytes, width, height)?;
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Image {
+                        width,
+                        height,
+                        bytes,
+                    },
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_image rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddSvg {
+                name,
+                file_path,
+                svg,
+                bytes_base64,
+                width,
+                height,
+                color,
+                preserve_colors,
+                x,
+                y,
+                parent_key,
+                as_ref,
+            } => {
+                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                    return Err("svg width and height must be positive".to_string());
+                }
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let bytes = match (svg, file_path, bytes_base64) {
+                    (Some(text), None, None) => {
+                        if text.trim().is_empty() {
+                            return Err("svg text cannot be empty".to_string());
+                        }
+                        text.into_bytes()
+                    }
+                    (None, fp, b64) => {
+                        load_binary_input(fp.as_deref(), b64.as_deref(), "svg", fs_policy)?
+                    }
+                    _ => {
+                        return Err(
+                            "add_svg requires exactly one of `svg`, `file_path`, or `bytes_base64`"
+                                .to_string(),
+                        );
+                    }
+                };
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Svg {
+                        width,
+                        height,
+                        color: color.unwrap_or(Rgba::BLACK),
+                        preserve_colors,
+                        bytes,
+                    },
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_svg rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::PatchObject { key, patch } => {
+                let id = require_object(self, &key, aliases)?;
+                let Some(before) = self.document().object_payload(id) else {
+                    return Err(format!("missing payload for `{key}`"));
+                };
+                let after = patch_existing_payload(&before, patch, self.document())?;
+                if after == before {
+                    return Ok(CommandResult::Changed { changed: false });
+                }
+                match after {
+                    Payload::Node(node) => match self.exec(SetNode {
+                        id,
+                        node,
+                        coalesce: false,
+                    }) {
+                        OpResult::Done(()) => Ok(CommandResult::Changed { changed: true }),
+                        OpResult::Rejected(r) => Err(format!("patch_object rejected: {r:?}")),
+                    },
+                    other => match self.exec(ApplyPayloads {
+                        updates: vec![(id, other)],
+                        transforms: Vec::new(),
+                        coalesce: false,
+                    }) {
+                        OpResult::Done(n) => Ok(CommandResult::Changed { changed: n > 0 }),
+                        OpResult::Rejected(r) => Err(format!("patch_object rejected: {r:?}")),
+                    },
+                }
+            }
+            Command::SetTransform {
+                key,
+                x,
+                y,
+                rotation,
+                scale_x,
+                scale_y,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                let Some(before) = self.document().object(id).map(|o| o.transform()) else {
+                    return Err(format!("missing object key `{key}`"));
+                };
+                let mut after = before;
+                if let Some(vx) = x {
+                    if !vx.is_finite() {
+                        return Err("x must be finite".to_string());
+                    }
+                    after.translation.x = vx;
+                }
+                if let Some(vy) = y {
+                    if !vy.is_finite() {
+                        return Err("y must be finite".to_string());
+                    }
+                    after.translation.y = vy;
+                }
+                if let Some(rot) = rotation {
+                    if !rot.is_finite() {
+                        return Err("rotation must be finite".to_string());
+                    }
+                    after.rotation = rot;
+                }
+                if let Some(sx) = scale_x {
+                    if !sx.is_finite() || sx == 0.0 {
+                        return Err("scale_x must be finite and non-zero".to_string());
+                    }
+                    after.scale.x = sx;
+                }
+                if let Some(sy) = scale_y {
+                    if !sy.is_finite() || sy == 0.0 {
+                        return Err("scale_y must be finite and non-zero".to_string());
+                    }
+                    after.scale.y = sy;
+                }
+                if after == before {
+                    return Ok(CommandResult::Changed { changed: false });
+                }
+                match self.exec(ApplyTransforms {
+                    updates: vec![(id, after)],
+                    coalesce: false,
+                }) {
+                    OpResult::Done(n) => Ok(CommandResult::Changed { changed: n > 0 }),
+                    OpResult::Rejected(r) => Err(format!("set_transform rejected: {r:?}")),
+                }
+            }
+            Command::SetSize { key, width, height } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(SetObjectSize {
+                    id,
+                    width,
+                    height,
+                    coalesce: false,
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("set_size rejected: {r:?}")),
+                }
+            }
+            Command::SetUrl { key, url } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(SetObjectUrl { id, url }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("set_url rejected: {r:?}")),
+                }
+            }
+            Command::SetParents { changes } => {
+                let mut resolved = Vec::with_capacity(changes.len());
+                for change in changes {
+                    let id = require_object(self, &change.key, aliases)?;
+                    let parent = resolve_parent(self, change.parent_key.as_deref(), aliases)?;
+                    resolved.push((id, parent));
+                }
+                match self.exec(SetParents { changes: resolved }) {
+                    OpResult::Done(count) => Ok(CommandResult::Affected { count }),
+                    OpResult::Rejected(r) => Err(format!("set_parents rejected: {r:?}")),
+                }
+            }
+            Command::ReplaceImage {
+                key,
+                file_path,
+                bytes_base64,
+                width,
+                height,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                let bytes = load_binary_input(
+                    file_path.as_deref(),
+                    bytes_base64.as_deref(),
+                    "image",
+                    fs_policy,
+                )?;
+                let size = if width.is_some() || height.is_some() {
+                    Some(resolve_image_dimensions(&bytes, width, height)?)
+                } else {
+                    None
+                };
+                match self.exec(ReplaceImageBytes {
+                    items: vec![ReplaceImageItem {
+                        id,
+                        bytes,
+                        size,
+                        transform: None,
+                    }],
+                }) {
+                    OpResult::Done(count) => Ok(CommandResult::Affected { count }),
+                    OpResult::Rejected(r) => Err(format!("replace_image rejected: {r:?}")),
+                }
             }
             Command::DeleteByKeys { keys } => {
-                let mut ids = Vec::with_capacity(keys.len());
-                for key in &keys {
-                    ids.push(require_object(self, key)?);
-                }
+                let ids = require_objects(self, &keys, aliases)?;
                 let count = match self.exec(DeleteObjectIds { ids }) {
                     OpResult::Done(count) => count,
                     OpResult::Rejected(r) => return Err(format!("delete rejected: {r:?}")),
                 };
                 Ok(CommandResult::Affected { count })
             }
+            Command::DuplicateByKeys {
+                keys,
+                offset_x,
+                offset_y,
+                as_ref,
+            } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let op = match (offset_x, offset_y) {
+                    (None, None) => DuplicateObjectIds::with_default_offset(ids),
+                    (ox, oy) => DuplicateObjectIds {
+                        ids,
+                        offset: Vec2::new(ox.unwrap_or(0.0), oy.unwrap_or(0.0)),
+                    },
+                };
+                let clones = match self.exec(op) {
+                    OpResult::Done(clones) => clones,
+                    OpResult::Rejected(r) => return Err(format!("duplicate rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectsCreated {
+                    keys: keys_for_ids(self, &clones),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::GroupByKeys { keys, as_ref } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let group_id = match self.exec(GroupObjects { ids }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("group rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, group_id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::UngroupByKey { key, as_ref } => {
+                let id = require_object(self, &key, aliases)?;
+                let members = match self.exec(UngroupObjects { id }) {
+                    OpResult::Done(members) => members,
+                    OpResult::Rejected(r) => return Err(format!("ungroup rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectsCreated {
+                    keys: keys_for_ids(self, &members),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::MakeClippingMask { keys, as_ref } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let group_id = match self.exec(MakeClippingMask { ids }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("make_clipping_mask rejected: {r:?}"));
+                    }
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, group_id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::ReleaseClippingMask { key } => {
+                let id = require_object(self, &key, aliases)?;
+                let group_id = match self.exec(ReleaseClippingMask { id }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("release_clipping_mask rejected: {r:?}"));
+                    }
+                };
+                Ok(CommandResult::ObjectCreated {
+                    key: key_for_id(self, group_id),
+                })
+            }
+            Command::ReorderByKeys { keys, movement } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                match self.exec(ReorderObjectIds {
+                    ids,
+                    movement: movement.into(),
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("reorder rejected: {r:?}")),
+                }
+            }
+            Command::AlignByKeys {
+                keys,
+                kind,
+                target,
+                key_object,
+            } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let resolved_target = match target {
+                    AlignTargetParam::Auto => AlignTarget::Auto,
+                    AlignTargetParam::Selection => AlignTarget::Selection,
+                    AlignTargetParam::ParentFrame => AlignTarget::ParentFrame,
+                    AlignTargetParam::KeyObject => {
+                        let ko_raw = key_object.as_deref().ok_or_else(|| {
+                            "align target `key_object` requires `key_object` field".to_string()
+                        })?;
+                        AlignTarget::KeyObject(require_object(self, ko_raw, aliases)?)
+                    }
+                };
+                match self.exec(AlignObjectIds {
+                    ids,
+                    kind: kind.into(),
+                    target: resolved_target,
+                }) {
+                    OpResult::Done(count) => Ok(CommandResult::Affected { count }),
+                    OpResult::Rejected(r) => Err(format!("align rejected: {r:?}")),
+                }
+            }
+            Command::DistributeByKeys { keys, kind } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                match self.exec(DistributeObjectIds {
+                    ids,
+                    kind: kind.into(),
+                }) {
+                    OpResult::Done(count) => Ok(CommandResult::Affected { count }),
+                    OpResult::Rejected(r) => Err(format!("distribute rejected: {r:?}")),
+                }
+            }
+            Command::NudgeByKeys { keys, dx, dy } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                match self.exec(NudgeObjectIds {
+                    ids,
+                    delta: Vec2::new(dx, dy),
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("nudge rejected: {r:?}")),
+                }
+            }
+            Command::Pathfinder { op, keys, as_ref } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let created = match self.exec(PathfinderApply {
+                    op: op.into(),
+                    ids,
+                }) {
+                    OpResult::Done(created) => created,
+                    OpResult::Rejected(r) => return Err(format!("pathfinder rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectsCreated {
+                    keys: keys_for_ids(self, &created),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::MakeCompoundPath {
+                keys,
+                fill_rule,
+                as_ref,
+            } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let id = match self.exec(MakeCompoundPath { ids, fill_rule }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("make_compound_path rejected: {r:?}"));
+                    }
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::ReleaseCompoundPath { key, as_ref } => {
+                let id = require_object(self, &key, aliases)?;
+                let created = match self.exec(ReleaseCompoundPath { id }) {
+                    OpResult::Done(created) => created,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("release_compound_path rejected: {r:?}"));
+                    }
+                };
+                let res = CommandResult::ObjectsCreated {
+                    keys: keys_for_ids(self, &created),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::OutlineStroke { keys } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                match self.exec(OutlineStroke { ids }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("outline_stroke rejected: {r:?}")),
+                }
+            }
+            Command::SetPathFillRule { key, fill_rule } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(SetPathFillRule { id, fill_rule }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("set_path_fill_rule rejected: {r:?}")),
+                }
+            }
             Command::MoveByKey { key, x, y } => {
-                let id = require_object(self, &key)?;
+                let id = require_object(self, &key, aliases)?;
                 let Some(mut transform) = self.document().object(id).map(|o| o.transform()) else {
                     return Err(format!("missing object key `{key}`"));
                 };
                 transform.translation = Vec2::new(x, y);
-                let count = match self.exec(crate::ApplyTransforms {
+                let count = match self.exec(ApplyTransforms {
                     updates: vec![(id, transform)],
                     coalesce: false,
                 }) {
@@ -264,7 +1981,7 @@ impl Session {
                 Ok(CommandResult::Affected { count })
             }
             Command::RenameByKey { key, name } => {
-                let id = require_object(self, &key)?;
+                let id = require_object(self, &key, aliases)?;
                 match self.exec(RenameObject { id, name }) {
                     OpResult::Done(changed) => Ok(CommandResult::Changed { changed }),
                     OpResult::Rejected(r) => Err(format!("rename rejected: {r:?}")),
@@ -275,7 +1992,7 @@ impl Session {
                 meta_key,
                 value,
             } => {
-                let id = require_object(self, &key)?;
+                let id = require_object(self, &key, aliases)?;
                 match self.exec(SetObjectMeta {
                     id,
                     key: meta_key,
@@ -300,8 +2017,8 @@ impl Session {
                 to_key,
                 to_socket,
             } => {
-                let from_object = require_object(self, &from_key)?;
-                let to_object = require_object(self, &to_key)?;
+                let from_object = require_object(self, &from_key, aliases)?;
+                let to_object = require_object(self, &to_key, aliases)?;
                 let from_socket = SocketKey::intern(&from_socket)
                     .ok_or_else(|| format!("invalid socket `{from_socket}`"))?;
                 let to_socket = SocketKey::intern(&to_socket)
@@ -316,12 +2033,45 @@ impl Session {
                     OpResult::Rejected(r) => Err(format!("connect rejected: {r:?}")),
                 }
             }
-            Command::DisconnectByKeys { to_key, to_socket } => {
-                let to_object = require_object(self, &to_key)?;
+            Command::RewireByKeys {
+                from_key,
+                from_socket,
+                to_key,
+                to_socket,
+            } => {
+                let from_object = require_object(self, &from_key, aliases)?;
+                let to_object = require_object(self, &to_key, aliases)?;
+                let from_socket = SocketKey::intern(&from_socket)
+                    .ok_or_else(|| format!("invalid socket `{from_socket}`"))?;
                 let to_socket = SocketKey::intern(&to_socket)
                     .ok_or_else(|| format!("invalid socket `{to_socket}`"))?;
-                let Some((connection, _)) =
-                    self.document().connection_to_input(to_object, to_socket)
+                match self.exec(RewireSocket {
+                    from_object,
+                    from_socket,
+                    to_object,
+                    to_socket,
+                }) {
+                    OpResult::Done(_) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("rewire rejected: {r:?}")),
+                }
+            }
+            Command::DisconnectByKeys {
+                to_key,
+                to_socket,
+                from_key,
+                from_socket,
+            } => {
+                let to_object = require_object(self, &to_key, aliases)?;
+                let to_socket = SocketKey::intern(&to_socket)
+                    .ok_or_else(|| format!("invalid socket `{to_socket}`"))?;
+                let Some(connection) = resolve_connection_id(
+                    self,
+                    to_object,
+                    to_socket,
+                    from_key.as_deref(),
+                    from_socket.as_deref(),
+                    aliases,
+                )?
                 else {
                     return Ok(CommandResult::Changed { changed: false });
                 };
@@ -330,11 +2080,70 @@ impl Session {
                     OpResult::Rejected(r) => Err(format!("disconnect rejected: {r:?}")),
                 }
             }
-            Command::SelectByKeys { keys } => {
-                let mut ids = Vec::with_capacity(keys.len());
-                for key in &keys {
-                    ids.push(require_object(self, key)?);
+            Command::GroupNodesByKeys { keys, as_ref } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let group_id = match self.exec(GroupNodes { ids }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("group_nodes rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, group_id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::PlaceNodeOnWire {
+                name,
+                kind,
+                params,
+                to_key,
+                to_socket,
+                from_key,
+                from_socket,
+                x,
+                y,
+                as_ref,
+            } => {
+                let to_object = require_object(self, &to_key, aliases)?;
+                let to_socket_key = SocketKey::intern(&to_socket)
+                    .ok_or_else(|| format!("invalid socket `{to_socket}`"))?;
+                let connection = resolve_connection_id(
+                    self,
+                    to_object,
+                    to_socket_key,
+                    from_key.as_deref(),
+                    from_socket.as_deref(),
+                    aliases,
+                )?
+                .ok_or_else(|| format!("no matching wire into `{to_key}.{to_socket}`"))?;
+                let mut spec = serde_json::Map::new();
+                spec.insert("kind".to_string(), serde_json::Value::String(kind));
+                if !params.is_null() {
+                    spec.insert("params".to_string(), params);
                 }
+                let node = node_from_json(serde_json::Value::Object(spec))?;
+                let id = match self.exec(PlaceNodeOnWire {
+                    name,
+                    node,
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    connection,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("place_node_on_wire rejected: {r:?}"));
+                    }
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::SelectByKeys { keys } => {
+                let ids = require_objects(self, &keys, aliases)?;
                 let count = ids.len();
                 self.select_set(ids);
                 Ok(CommandResult::Affected { count })
@@ -354,7 +2163,277 @@ impl Session {
             Command::AbortTransaction => Ok(CommandResult::Changed {
                 changed: self.abort_transaction(),
             }),
+            Command::PlaceRelative {
+                key,
+                anchor_key,
+                relation,
+                gap,
+                align,
+            } => {
+                if !gap.is_finite() {
+                    return Err("place_relative gap must be finite".to_string());
+                }
+                let target_id = require_object(self, &key, aliases)?;
+                let anchor_id = require_object(self, &anchor_key, aliases)?;
+                if target_id == anchor_id {
+                    return Err("place_relative target and anchor must be different objects".to_string());
+                }
+                let target_aabb = group_tight_aabb(self.document(), target_id)
+                    .ok_or_else(|| format!("target `{key}` has no bounds"))?;
+                let anchor_aabb = group_tight_aabb(self.document(), anchor_id)
+                    .ok_or_else(|| format!("anchor `{anchor_key}` has no bounds"))?;
+                let (new_min_x, new_min_y) = compute_relative_origin(anchor_aabb, target_aabb, relation, gap, align);
+                let delta = Vec2::new(new_min_x - target_aabb.min.x, new_min_y - target_aabb.min.y);
+                let mut seen = HashSet::new();
+                let mut updates = Vec::new();
+                collect_unit_moves(self.document(), target_id, delta, &mut seen, &mut updates);
+                if updates.is_empty() {
+                    return Ok(CommandResult::Affected { count: 0 });
+                }
+                match self.exec(ApplyTransforms {
+                    updates,
+                    coalesce: false,
+                }) {
+                    OpResult::Done(count) => Ok(CommandResult::Affected { count }),
+                    OpResult::Rejected(r) => Err(format!("place_relative rejected: {r:?}")),
+                }
+            }
+            Command::StackLayout {
+                keys,
+                direction,
+                gap,
+                align,
+                padding,
+                frame_key,
+                fit_frame,
+            } => {
+                if keys.is_empty() {
+                    return Err("stack_layout requires at least one key".to_string());
+                }
+                if !gap.is_finite() || !padding.is_finite() || padding < 0.0 {
+                    return Err("stack_layout gap must be finite and padding >= 0".to_string());
+                }
+                let ids = require_objects(self, &keys, aliases)?;
+                let mut item_aabbs: Vec<(ObjectId, Aabb)> = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let aabb = group_tight_aabb(self.document(), id)
+                        .ok_or_else(|| "stack_layout item has no bounds".to_string())?;
+                    item_aabbs.push((id, aabb));
+                }
+                let frame_info = if let Some(fk) = frame_key.as_deref() {
+                    let fid = require_object(self, fk, aliases)?;
+                    if !is_frame(self.document(), fid) {
+                        return Err(format!("stack_layout frame_key `{fk}` is not a Frame"));
+                    }
+                    let fa = self
+                        .document()
+                        .world_aabb(fid)
+                        .ok_or_else(|| format!("frame `{fk}` has no bounds"))?;
+                    Some((fid, fa))
+                } else {
+                    None
+                };
+
+                let (origin_x, origin_y) = match frame_info {
+                    Some((_, fa)) => (fa.min.x + padding, fa.min.y + padding),
+                    None => (item_aabbs[0].1.min.x, item_aabbs[0].1.min.y),
+                };
+
+                let mut total_w = 0.0f32;
+                let mut total_h = 0.0f32;
+                let mut max_w = 0.0f32;
+                let mut max_h = 0.0f32;
+                for (idx, (_, aabb)) in item_aabbs.iter().enumerate() {
+                    let w = aabb.width();
+                    let h = aabb.height();
+                    max_w = max_w.max(w);
+                    max_h = max_h.max(h);
+                    total_w += w + if idx > 0 { gap } else { 0.0 };
+                    total_h += h + if idx > 0 { gap } else { 0.0 };
+                }
+
+                let (content_w, content_h) = match direction {
+                    StackDirection::Row => (total_w, max_h),
+                    StackDirection::Column => (max_w, total_h),
+                };
+
+                let cross_span = match (direction, frame_info, fit_frame) {
+                    (StackDirection::Row, Some((_, fa)), false) => {
+                        (fa.height() - padding * 2.0).max(max_h)
+                    }
+                    (StackDirection::Row, _, _) => max_h,
+                    (StackDirection::Column, Some((_, fa)), false) => {
+                        (fa.width() - padding * 2.0).max(max_w)
+                    }
+                    (StackDirection::Column, _, _) => max_w,
+                };
+
+                let mut seen = HashSet::new();
+                let mut updates = Vec::new();
+                let mut cursor_x = origin_x;
+                let mut cursor_y = origin_y;
+                for (id, aabb) in &item_aabbs {
+                    let w = aabb.width();
+                    let h = aabb.height();
+                    let (nx, ny) = match direction {
+                        StackDirection::Row => {
+                            let y = cross_align_pos(origin_y, cross_span, h, align);
+                            let pos = (cursor_x, y);
+                            cursor_x += w + gap;
+                            pos
+                        }
+                        StackDirection::Column => {
+                            let x = cross_align_pos(origin_x, cross_span, w, align);
+                            let pos = (x, cursor_y);
+                            cursor_y += h + gap;
+                            pos
+                        }
+                    };
+                    let delta = Vec2::new(nx - aabb.min.x, ny - aabb.min.y);
+                    collect_unit_moves(self.document(), *id, delta, &mut seen, &mut updates);
+                }
+
+                let started_tx = self.begin_transaction(Some("stack_layout".to_string()));
+                let exec_res = (|| -> Result<usize, String> {
+                    let mut affected = 0usize;
+                    if !updates.is_empty() {
+                        match self.exec(ApplyTransforms {
+                            updates,
+                            coalesce: false,
+                        }) {
+                            OpResult::Done(count) => affected = count,
+                            OpResult::Rejected(r) => {
+                                return Err(format!("stack_layout rejected: {r:?}"));
+                            }
+                        }
+                    }
+                    if let Some((frame_id, orig_fa)) = frame_info
+                        && fit_frame
+                    {
+                        let new_w = (content_w + padding * 2.0).max(8.0);
+                        let new_h = (content_h + padding * 2.0).max(8.0);
+                        if (new_w - orig_fa.width()).abs() >= 0.5
+                            || (new_h - orig_fa.height()).abs() >= 0.5
+                        {
+                            match self.exec(SetObjectSize {
+                                id: frame_id,
+                                width: new_w,
+                                height: new_h,
+                                coalesce: false,
+                            }) {
+                                OpResult::Done(()) => {}
+                                OpResult::Rejected(crate::ops::OpReject::PollFailed) => {}
+                                OpResult::Rejected(r) => {
+                                    return Err(format!("stack_layout frame resize rejected: {r:?}"));
+                                }
+                            }
+                        }
+                        if let Some(after_fa) = self.document().world_aabb(frame_id) {
+                            let dx = orig_fa.min.x - after_fa.min.x;
+                            let dy = orig_fa.min.y - after_fa.min.y;
+                            if (dx.abs() > 1e-4 || dy.abs() > 1e-4)
+                                && let Some(mut tf) =
+                                    self.document().object(frame_id).map(|o| o.transform())
+                            {
+                                tf.translation.x += dx;
+                                tf.translation.y += dy;
+                                match self.exec(ApplyTransforms {
+                                    updates: vec![(frame_id, tf)],
+                                    coalesce: false,
+                                }) {
+                                    OpResult::Done(_) | OpResult::Rejected(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    Ok(affected)
+                })();
+                match exec_res {
+                    Ok(count) => {
+                        if started_tx {
+                            let _ = self.commit_transaction();
+                        }
+                        Ok(CommandResult::Affected { count })
+                    }
+                    Err(e) => {
+                        if started_tx {
+                            let _ = self.abort_transaction();
+                        }
+                        Err(e)
+                    }
+                }
+            }
         }
+    }
+}
+
+fn cross_align_pos(start: f32, anchor_span: f32, target_span: f32, align: CrossAlign) -> f32 {
+    match align {
+        CrossAlign::Start => start,
+        CrossAlign::Center => start + (anchor_span - target_span) * 0.5,
+        CrossAlign::End => start + (anchor_span - target_span),
+    }
+}
+
+fn compute_relative_origin(
+    anchor: Aabb,
+    target: Aabb,
+    relation: RelativePlacement,
+    gap: f32,
+    align: CrossAlign,
+) -> (f32, f32) {
+    let aw = anchor.width();
+    let ah = anchor.height();
+    let tw = target.width();
+    let th = target.height();
+    match relation {
+        RelativePlacement::RightOf => (
+            anchor.max.x + gap,
+            cross_align_pos(anchor.min.y, ah, th, align),
+        ),
+        RelativePlacement::LeftOf => (
+            anchor.min.x - gap - tw,
+            cross_align_pos(anchor.min.y, ah, th, align),
+        ),
+        RelativePlacement::Below => (
+            cross_align_pos(anchor.min.x, aw, tw, align),
+            anchor.max.y + gap,
+        ),
+        RelativePlacement::Above => (
+            cross_align_pos(anchor.min.x, aw, tw, align),
+            anchor.min.y - gap - th,
+        ),
+        RelativePlacement::InsideCenter => (
+            anchor.min.x + (aw - tw) * 0.5,
+            anchor.min.y + (ah - th) * 0.5,
+        ),
+        RelativePlacement::InsideTopLeft => (anchor.min.x + gap, anchor.min.y + gap),
+        RelativePlacement::InsideTopRight => (anchor.max.x - gap - tw, anchor.min.y + gap),
+        RelativePlacement::InsideBottomLeft => (anchor.min.x + gap, anchor.max.y - gap - th),
+        RelativePlacement::InsideBottomRight => (anchor.max.x - gap - tw, anchor.max.y - gap - th),
+    }
+}
+
+fn collect_unit_moves(
+    document: &Document,
+    unit_id: ObjectId,
+    delta: Vec2,
+    seen: &mut HashSet<ObjectId>,
+    updates: &mut Vec<(ObjectId, Transform2D)>,
+) {
+    if delta.x.abs() <= 1e-4 && delta.y.abs() <= 1e-4 {
+        return;
+    }
+    for id in expand_frame_members(document, &[unit_id]) {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(mut tf) = document.object(id).map(|o| o.transform()) else {
+            continue;
+        };
+        tf.translation.x += delta.x;
+        tf.translation.y += delta.y;
+        updates.push((id, tf));
     }
 }
 
@@ -395,7 +2474,6 @@ mod tests {
             Some(CommittedEdit::Transaction)
         );
 
-        // One undo rolls back the entire transaction including document meta and key_index.
         assert!(session.undo());
         assert_eq!(session.document().object_count(), 0);
         assert!(session.document().object_by_key(&keys[0]).is_none());
@@ -409,7 +2487,6 @@ mod tests {
             Some(&serde_json::json!({ "runs": 1 }))
         );
 
-        // Abort rolls back uncommitted edits cleanly.
         assert!(session.begin_transaction(Some("aborted".to_string())));
         session
             .dispatch_command(Command::RenameByKey {
@@ -458,5 +2535,222 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn batch_aliases_create_every_payload_kind_and_patch() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        // 1x1 transparent PNG
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let svg_str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#;
+
+        let batch_json = serde_json::json!([
+            { "cmd": "add_frame", "name": "Board", "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0, "as": "board" },
+            { "cmd": "add_rect", "name": "R1", "x": 20.0, "y": 20.0, "width": 100.0, "height": 80.0, "parent_key": "$board", "as": "r1" },
+            { "cmd": "add_ellipse", "name": "E1", "x": 60.0, "y": 40.0, "width": 100.0, "height": 80.0, "parent_key": "$board", "as": "e1" },
+            { "cmd": "add_polygon", "name": "Poly", "sides": 6, "x": 200.0, "y": 20.0, "width": 60.0, "height": 60.0, "as": "poly" },
+            { "cmd": "add_line", "name": "Arrow", "from": [10.0, 10.0], "to": [110.0, 50.0], "arrow_end": true, "as": "arrow" },
+            { "cmd": "add_image", "name": "Img", "bytes_base64": png_b64, "x": 300.0, "y": 20.0, "as": "img" },
+            { "cmd": "add_svg", "name": "Icon", "svg": svg_str, "width": 32.0, "height": 32.0, "x": 340.0, "y": 20.0, "as": "svg" },
+            { "cmd": "add_object", "name": "MD", "kind": "markdown", "data": { "markdown": "# Title", "filename": "readme.md" }, "x": 20.0, "y": 200.0, "as": "md" },
+            { "cmd": "add_object", "name": "Code", "kind": "code_block", "data": { "code": "let x = 1;", "language": "rust" }, "x": 20.0, "y": 320.0, "as": "code" },
+            { "cmd": "add_object", "name": "BM", "kind": "bookmark", "data": { "label": "Milestone" }, "x": 20.0, "y": 420.0, "as": "bm" },
+            { "cmd": "add_object", "name": "Todo", "kind": "todo_list", "data": { "title": "Tasks" }, "x": 200.0, "y": 200.0, "as": "todo" },
+            { "cmd": "add_object", "name": "Sched", "kind": "scheduled_tasks", "data": { "title": "Timeline" }, "x": 200.0, "y": 320.0, "as": "sched" },
+            { "cmd": "add_object", "name": "Copy", "kind": "copy_files", "data": { "label": "Sync" }, "x": 200.0, "y": 440.0, "as": "cf" },
+            { "cmd": "add_object", "name": "Ascii", "kind": "ascii_artboard", "data": { "title": "Diagram" }, "x": 420.0, "y": 200.0, "as": "ascii" },
+            { "cmd": "add_object", "name": "Comic", "kind": "comic_grid", "x": 420.0, "y": 360.0, "as": "comic" },
+            { "cmd": "patch_object", "key": "$md", "patch": { "markdown": "# Updated" } },
+            { "cmd": "set_transform", "key": "$poly", "x": 220.0, "y": 30.0, "rotation": 0.5 },
+            { "cmd": "set_size", "key": "$r1", "width": 140.0, "height": 90.0 },
+            { "cmd": "set_url", "key": "$r1", "url": "https://duckx.dev" },
+            { "cmd": "align_by_keys", "keys": ["$r1", "$e1"], "kind": "top", "target": "selection" },
+            { "cmd": "nudge_by_keys", "keys": ["$poly"], "dx": 5.0, "dy": -5.0 },
+            { "cmd": "reorder_by_keys", "keys": ["$r1"], "movement": "front" },
+            { "cmd": "duplicate_by_keys", "keys": ["$poly"], "offset_x": 40.0, "offset_y": 0.0, "as": "poly_dup" },
+            { "cmd": "group_by_keys", "keys": ["$poly", "$poly_dup[0]"], "as": "grp" },
+            { "cmd": "ungroup_by_key", "key": "$grp", "as": "ungrouped" },
+            { "cmd": "pathfinder", "op": "unite", "keys": ["$r1", "$e1"], "as": "united" },
+            { "cmd": "make_clipping_mask", "keys": ["$united[0]", "$img"], "as": "clip" },
+            { "cmd": "release_clipping_mask", "key": "$clip" }
+        ]);
+
+        let cmds: Vec<Command> = serde_json::from_value(batch_json).unwrap();
+        let results = session.dispatch_batch(cmds).unwrap();
+        assert!(results.len() >= 27);
+
+        let report = crate::inspect_document(session.document(), true);
+        assert!(report.items.iter().any(|i| i.kind == "markdown"));
+        assert!(report.items.iter().any(|i| i.kind == "code_block"));
+        assert!(report.items.iter().any(|i| i.kind == "bookmark"));
+        assert!(report.items.iter().any(|i| i.kind == "todo_list"));
+        assert!(report.items.iter().any(|i| i.kind == "scheduled_tasks"));
+        assert!(report.items.iter().any(|i| i.kind == "copy_files"));
+        assert!(report.items.iter().any(|i| i.kind == "ascii_artboard"));
+        assert!(report.items.iter().any(|i| i.kind == "comic_grid"));
+        assert!(report.items.iter().any(|i| i.kind == "image"));
+        assert!(report.items.iter().any(|i| i.kind == "svg"));
+    }
+
+    #[test]
+    fn batch_node_graph_multi_input_and_atomic_rollback() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let graph_cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_node", "name": "V1", "kind": "value", "params": { "value": 2.0 }, "as": "v1" },
+            { "cmd": "add_node", "name": "V2", "kind": "value", "params": { "value": 3.0 }, "as": "v2" },
+            { "cmd": "add_node", "name": "Sum", "kind": "sum", "as": "sum" },
+            { "cmd": "add_node", "name": "Out", "kind": "output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$v1", "from_socket": "value", "to_key": "$sum", "to_socket": "values" },
+            { "cmd": "connect_by_keys", "from_key": "$v2", "from_socket": "value", "to_key": "$sum", "to_socket": "values" },
+            { "cmd": "connect_by_keys", "from_key": "$sum", "from_socket": "sum", "to_key": "$out", "to_socket": "input" },
+            { "cmd": "disconnect_by_keys", "to_key": "$sum", "to_socket": "values", "from_key": "$v1", "from_socket": "value" },
+            { "cmd": "add_node", "name": "RGB", "kind": "rgb_color", "params": { "r": 100.0, "g": 150.0, "b": 200.0 }, "as": "rgb" },
+            { "cmd": "add_node", "name": "Sink", "kind": "image_output", "as": "sink" },
+            { "cmd": "connect_by_keys", "from_key": "$rgb", "from_socket": "image", "to_key": "$sink", "to_socket": "image" },
+            { "cmd": "place_node_on_wire", "name": "Inv", "kind": "invert", "params": { "amount": 0.5 }, "to_key": "$sink", "to_socket": "image", "as": "inv" },
+            { "cmd": "patch_object", "key": "$inv", "patch": { "params": { "amount": 0.8 } } },
+            { "cmd": "group_nodes_by_keys", "keys": ["$rgb", "$inv"], "as": "ng" }
+        ]))
+        .unwrap();
+
+        let results = session.dispatch_batch(graph_cmds).unwrap();
+        // Sum still has wire from V2 after targeted disconnect of V1,
+        // and GroupNodes adds GroupOutput boundary wiring (total 5 live wires).
+        assert_eq!(session.document().connection_count(), 5);
+        let CommandResult::ObjectCreated { key: sum_key } = &results[2] else {
+            panic!("expected Sum key");
+        };
+        let sum_id = session.document().object_by_key(sum_key).unwrap();
+        assert_eq!(session.document().connections_to(sum_id).len(), 1);
+
+        let before_count = session.document().object_count();
+        let failing: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "Temp", "width": 10.0, "height": 10.0 },
+            { "cmd": "delete_by_keys", "keys": ["missing_key"] }
+        ]))
+        .unwrap();
+        assert!(
+            session
+                .dispatch_batch_atomic(failing, Some("fail".to_string()))
+                .is_err()
+        );
+        assert_eq!(session.document().object_count(), before_count);
+    }
+
+    #[test]
+    fn fs_policy_blocks_disabled_and_directory_escapes() {
+        let dir = std::env::temp_dir().join(format!("duckx_fs_policy_{}", std::process::id()));
+        let inside = dir.join("inside");
+        let outside = dir.join("outside");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let png_bytes = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let in_file = inside.join("ok.png");
+        let out_file = outside.join("nope.png");
+        std::fs::write(&in_file, png_bytes).unwrap();
+        std::fs::write(&out_file, png_bytes).unwrap();
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let cmd_in = Command::AddImage {
+            name: "In".to_string(),
+            file_path: Some(in_file.display().to_string()),
+            bytes_base64: None,
+            width: None,
+            height: None,
+            x: 0.0,
+            y: 0.0,
+            parent_key: None,
+            as_ref: None,
+        };
+        assert!(
+            session
+                .dispatch_command_with_policy(cmd_in.clone(), &FsPolicy::Disabled)
+                .unwrap_err()
+                .contains("filesystem access disabled")
+        );
+
+        let allow = FsPolicy::AllowDir(inside.clone());
+        assert!(session.dispatch_command_with_policy(cmd_in, &allow).is_ok());
+        assert!(
+            allow
+                .check_write(&inside.join("sub").join("out.duckx"))
+                .is_ok()
+        );
+        assert!(
+            allow
+                .check_write(&inside.join("..").join("outside").join("evil.duckx"))
+                .is_err()
+        );
+
+        let cmd_out = Command::AddImage {
+            name: "Out".to_string(),
+            file_path: Some(out_file.display().to_string()),
+            bytes_base64: None,
+            width: None,
+            height: None,
+            x: 0.0,
+            y: 0.0,
+            parent_key: None,
+            as_ref: None,
+        };
+        assert!(
+            session
+                .dispatch_command_with_policy(cmd_out, &allow)
+                .unwrap_err()
+                .contains("escapes allowed directory")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn place_relative_and_stack_layout_position_cleanly() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_frame", "name": "Card", "x": 50.0, "y": 40.0, "width": 120.0, "height": 80.0, "as": "card" },
+            { "cmd": "add_rect", "name": "A", "x": 200.0, "y": 200.0, "width": 100.0, "height": 40.0, "stroke_width": 0.0, "parent_key": "$card", "as": "a" },
+            { "cmd": "add_rect", "name": "B", "x": 300.0, "y": 300.0, "width": 160.0, "height": 30.0, "stroke_width": 0.0, "parent_key": "$card", "as": "b" },
+            { "cmd": "stack_layout", "keys": ["$a", "$b"], "direction": "column", "gap": 12.0, "padding": 16.0, "align": "start", "frame_key": "$card", "fit_frame": true },
+            { "cmd": "add_rect", "name": "Badge", "x": 0.0, "y": 0.0, "width": 40.0, "height": 20.0, "stroke_width": 0.0, "as": "badge" },
+            { "cmd": "place_relative", "key": "$badge", "anchor_key": "$card", "relation": "right_of", "gap": 24.0, "align": "center" }
+        ]))
+        .unwrap();
+
+        let results = session.dispatch_batch(batch).unwrap();
+        let CommandResult::ObjectCreated { key: card_key } = &results[0] else {
+            panic!("card");
+        };
+        let CommandResult::ObjectCreated { key: a_key } = &results[1] else {
+            panic!("a");
+        };
+        let CommandResult::ObjectCreated { key: b_key } = &results[2] else {
+            panic!("b");
+        };
+        let CommandResult::ObjectCreated { key: badge_key } = &results[4] else {
+            panic!("badge");
+        };
+
+        let doc = session.document();
+        let card_bb = doc.world_aabb(doc.object_by_key(card_key).unwrap()).unwrap();
+        let a_bb = doc.world_aabb(doc.object_by_key(a_key).unwrap()).unwrap();
+        let b_bb = doc.world_aabb(doc.object_by_key(b_key).unwrap()).unwrap();
+        let badge_bb = doc.world_aabb(doc.object_by_key(badge_key).unwrap()).unwrap();
+
+        // Card top-left stays pinned around (50, 40) ignoring default frame stroke_width=2.0 (+-1px)
+        assert!((a_bb.min.x - (card_bb.min.x + 16.0)).abs() < 1.5);
+        assert!((a_bb.min.y - (card_bb.min.y + 16.0)).abs() < 1.5);
+        assert!((b_bb.min.y - (a_bb.max.y + 12.0)).abs() < 0.5);
+        assert!((badge_bb.min.x - (card_bb.max.x + 24.0)).abs() < 1.5);
+
+        let lint = crate::lint_document(doc, &crate::LintOptions::default());
+        assert!(lint.findings.is_empty(), "{:?}", lint.findings);
     }
 }

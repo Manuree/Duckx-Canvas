@@ -1,18 +1,27 @@
-# Installs Duckx Canvas for the current user.
+# Installs Duckx Canvas (GUI + CLI) or Duckx CLI only for the current user.
 #
-# Downloads duckx-canvas-windows-x64.zip plus its .sha256 from the latest GitHub
-# release, checks the hash, and copies duckx-canvas.exe and assets/ into
-# %USERPROFILE%\.duckx-canvas\bin. That folder stays writable so the in-app
-# updater can replace the executable.
+# By default, downloads duckx-canvas-windows-x64.zip plus its .sha256 from
+# the latest GitHub release, checks the hash, and copies duckx-canvas.exe,
+# duckx-cli.exe, and assets/ into %USERPROFILE%\.duckx-canvas\bin. That folder
+# stays writable so the in-app updater can replace the executable.
+#
+# With -CliOnly, downloads duckx-cli-windows-x64.zip (or extracts duckx-cli.exe
+# from -ZipPath) and installs only duckx-cli.exe plus the User PATH entry.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File install.ps1
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -CliOnly
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.4
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -ZipPath dist\duckx-canvas-windows-x64.zip
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -InstallDir D:\Tools\DuckxCanvas
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -SelfTest
 
 param(
     [string]$ZipPath,
     [string]$ChecksumPath,
     [string]$InstallDir,
+    [string]$Version,
+    [switch]$CliOnly,
     [switch]$SelfTest
 )
 
@@ -20,11 +29,30 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $Repo = "Manuree/Duckx-Canvas"
-$AssetName = "duckx-canvas-windows-x64.zip"
+$AssetName = if ($CliOnly) { "duckx-cli-windows-x64.zip" } else { "duckx-canvas-windows-x64.zip" }
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $HOME ".duckx-canvas\bin"
 }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+
+function Resolve-DownloadBaseUrl {
+    param(
+        [string]$RepoName,
+        [AllowNull()][string]$ReleaseVersion
+    )
+    if ([string]::IsNullOrWhiteSpace($ReleaseVersion)) {
+        return "https://github.com/$RepoName/releases/latest/download"
+    }
+    $trimmed = $ReleaseVersion.Trim()
+    if ($trimmed -match '[/\\\s]') {
+        throw "Invalid version tag: $ReleaseVersion"
+    }
+    $tag = if ($trimmed -match '^[vV]') { "v" + $trimmed.Substring(1) } else { "v$trimmed" }
+    if ($tag.Length -lt 2) {
+        throw "Invalid version tag: $ReleaseVersion"
+    }
+    return "https://github.com/$RepoName/releases/download/$tag"
+}
 
 function Merge-UserPath {
     param([AllowNull()][string]$Existing, [string]$Dir)
@@ -72,20 +100,36 @@ function Test-ZipMagic {
     }
 }
 
-function Find-ReleasePayload {
+function Get-SearchRoots {
     param([string]$Root)
-    $names = @('duckx-canvas.exe', 'duckx-app-desktop.exe')
     $roots = @($Root)
     $roots += @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -ne '__MACOSX' } |
         Sort-Object Name |
         ForEach-Object { $_.FullName })
-    foreach ($dir in $roots) {
+    return $roots
+}
+
+function Find-ReleasePayload {
+    param([string]$Root)
+    $names = @('duckx-canvas.exe', 'duckx-app-desktop.exe')
+    foreach ($dir in (Get-SearchRoots -Root $Root)) {
         foreach ($name in $names) {
             $candidate = Join-Path $dir $name
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                 return @{ Root = $dir; Exe = $candidate }
             }
+        }
+    }
+    return $null
+}
+
+function Find-CliPayload {
+    param([string]$Root)
+    foreach ($dir in (Get-SearchRoots -Root $Root)) {
+        $candidate = Join-Path $dir 'duckx-cli.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return @{ Root = $dir; Exe = $candidate }
         }
     }
     return $null
@@ -106,10 +150,13 @@ function Test-FileLocked {
 }
 
 function Get-RunningInstallProcesses {
-    param([string]$Dir)
+    param(
+        [string]$Dir,
+        [string[]]$ProcessNames = @('duckx-canvas', 'duckx-app-desktop', 'duckx-cli')
+    )
     $prefix = $Dir.TrimEnd('\') + '\'
     $found = @()
-    foreach ($name in @('duckx-canvas', 'duckx-app-desktop')) {
+    foreach ($name in $ProcessNames) {
         $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
         foreach ($proc in $procs) {
             $path = $null
@@ -120,6 +167,19 @@ function Get-RunningInstallProcesses {
         }
     }
     return $found
+}
+
+function Install-StagedBinary {
+    param([string]$SourceExe, [string]$DestExe)
+    $incoming = "$DestExe.incoming"
+    if (Test-Path -LiteralPath $incoming) {
+        Remove-Item -LiteralPath $incoming -Force
+    }
+    Copy-Item -LiteralPath $SourceExe -Destination $incoming -Force
+    if (Test-Path -LiteralPath $DestExe) {
+        Remove-Item -LiteralPath $DestExe -Force
+    }
+    Move-Item -LiteralPath $incoming -Destination $DestExe
 }
 
 function Sync-AssetsDirectory {
@@ -167,9 +227,23 @@ function Invoke-SelfTest {
             throw "PATH append kept an empty entry: $($added.Path)"
         }
 
+        $latestUrl = Resolve-DownloadBaseUrl -RepoName "Manuree/Duckx-Canvas" -ReleaseVersion $null
+        if ($latestUrl -ne "https://github.com/Manuree/Duckx-Canvas/releases/latest/download") {
+            throw "unexpected latest URL: $latestUrl"
+        }
+        $bareTagUrl = Resolve-DownloadBaseUrl -RepoName "Manuree/Duckx-Canvas" -ReleaseVersion "0.5.4"
+        if ($bareTagUrl -ne "https://github.com/Manuree/Duckx-Canvas/releases/download/v0.5.4") {
+            throw "unexpected bare tag URL: $bareTagUrl"
+        }
+        $vTagUrl = Resolve-DownloadBaseUrl -RepoName "Manuree/Duckx-Canvas" -ReleaseVersion "V0.5.4"
+        if ($vTagUrl -ne "https://github.com/Manuree/Duckx-Canvas/releases/download/v0.5.4") {
+            throw "unexpected v-prefixed tag URL: $vTagUrl"
+        }
+
         $payload = Join-Path $root "payload"
         New-Item -ItemType Directory -Force -Path (Join-Path $payload "assets\themes") | Out-Null
         Set-Content -LiteralPath (Join-Path $payload "duckx-canvas.exe") -Value "exe" -NoNewline
+        Set-Content -LiteralPath (Join-Path $payload "duckx-cli.exe") -Value "cli" -NoNewline
         Set-Content -LiteralPath (Join-Path $payload "assets\themes\duckx-dark.json") -Value "{}" -NoNewline
         $zip = Join-Path $root "duckx-canvas-windows-x64.zip"
         & tar.exe -a -cf $zip -C $payload .
@@ -188,6 +262,29 @@ function Invoke-SelfTest {
         $found = Find-ReleasePayload -Root $extract
         if (-not $found -or -not $found.Exe.EndsWith("duckx-canvas.exe")) {
             throw "payload was not found at the archive root"
+        }
+        $foundCliFromFull = Find-CliPayload -Root $extract
+        if (-not $foundCliFromFull -or -not $foundCliFromFull.Exe.EndsWith("duckx-cli.exe")) {
+            throw "cli payload was not found inside full archive"
+        }
+
+        $cliPayloadDir = Join-Path $root "cli-payload"
+        New-Item -ItemType Directory -Force -Path $cliPayloadDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $cliPayloadDir "duckx-cli.exe") -Value "cli-only" -NoNewline
+        $cliZip = Join-Path $root "duckx-cli-windows-x64.zip"
+        & tar.exe -a -cf $cliZip -C $cliPayloadDir .
+        if ($LASTEXITCODE -ne 0) { throw "self-test cli tar failed" }
+        $cliHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cliZip).Hash.ToLowerInvariant()
+        $cliSum = "$cliZip.sha256"
+        [System.IO.File]::WriteAllText($cliSum, "$cliHash  duckx-cli-windows-x64.zip`n", $utf8)
+        Assert-Checksum -File $cliZip -ChecksumFile $cliSum
+        $cliExtract = Join-Path $root "cli-extract"
+        New-Item -ItemType Directory -Force -Path $cliExtract | Out-Null
+        & tar.exe -xf $cliZip -C $cliExtract
+        if ($LASTEXITCODE -ne 0) { throw "self-test cli extract failed" }
+        $foundCli = Find-CliPayload -Root $cliExtract
+        if (-not $foundCli -or -not $foundCli.Exe.EndsWith("duckx-cli.exe")) {
+            throw "cli payload was not found at cli archive root"
         }
 
         $nestedRoot = Join-Path $root "nested-src"
@@ -210,12 +307,14 @@ function Invoke-SelfTest {
 
         $install = Join-Path $root "install"
         New-Item -ItemType Directory -Force -Path $install | Out-Null
-        $incoming = Join-Path $install "duckx-canvas.exe.incoming"
-        Copy-Item -LiteralPath $found.Exe -Destination $incoming -Force
         Sync-AssetsDirectory -Source (Join-Path $found.Root "assets") -Dest (Join-Path $install "assets")
-        Move-Item -LiteralPath $incoming -Destination (Join-Path $install "duckx-canvas.exe")
+        Install-StagedBinary -SourceExe $found.Exe -DestExe (Join-Path $install "duckx-canvas.exe")
+        Install-StagedBinary -SourceExe $foundCliFromFull.Exe -DestExe (Join-Path $install "duckx-cli.exe")
         if (-not (Test-Path -LiteralPath (Join-Path $install "assets\themes\duckx-dark.json"))) {
             throw "assets were not installed beside the executable"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $install "duckx-cli.exe"))) {
+            throw "duckx-cli.exe was not installed beside duckx-canvas.exe"
         }
         $replacement = Join-Path $root "replacement-assets"
         New-Item -ItemType Directory -Force -Path (Join-Path $replacement "themes") | Out-Null
@@ -244,7 +343,11 @@ if ($SelfTest) {
     exit 0
 }
 
-Write-Host "Installing Duckx Canvas..."
+if ($CliOnly) {
+    Write-Host "Installing Duckx CLI..."
+} else {
+    Write-Host "Installing Duckx Canvas..."
+}
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("duckx-canvas-installer-" + [guid]::NewGuid().ToString("n"))
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
@@ -253,7 +356,7 @@ try {
         $ZipPath = Join-Path $TempDir $AssetName
         $ChecksumPath = "$ZipPath.sha256"
         $headers = @{ "User-Agent" = "Duckx-Canvas-Installer" }
-        $base = "https://github.com/$Repo/releases/latest/download"
+        $base = Resolve-DownloadBaseUrl -RepoName $Repo -ReleaseVersion $Version
         Write-Host "Downloading $AssetName..."
         Invoke-WebRequest -Uri "$base/$AssetName" -OutFile $ZipPath -UseBasicParsing -Headers $headers
         Invoke-WebRequest -Uri "$base/$AssetName.sha256" -OutFile $ChecksumPath -UseBasicParsing -Headers $headers
@@ -279,40 +382,69 @@ try {
         throw "Could not extract the archive (tar exit code $LASTEXITCODE)."
     }
 
-    $payload = Find-ReleasePayload -Root $extractDir
-    if (-not $payload) {
-        throw "The archive has no duckx-canvas.exe."
-    }
-
-    $running = @(Get-RunningInstallProcesses -Dir $InstallDir | Where-Object { $_ })
-    if ($running.Count -gt 0) {
-        throw "Duckx Canvas is running from $InstallDir. Close it, then run the installer again."
-    }
     $targetExe = Join-Path $InstallDir "duckx-canvas.exe"
-    if (Test-FileLocked -Path $targetExe) {
-        throw "duckx-canvas.exe is in use. Close Duckx Canvas, then run the installer again."
-    }
+    $targetCliExe = Join-Path $InstallDir "duckx-cli.exe"
+    $installedCli = $false
 
-    if (-not (Test-Path -LiteralPath $InstallDir)) {
-        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    }
+    if ($CliOnly) {
+        $cliPayload = Find-CliPayload -Root $extractDir
+        if (-not $cliPayload) {
+            throw "The archive has no duckx-cli.exe."
+        }
 
-    $incoming = Join-Path $InstallDir "duckx-canvas.exe.incoming"
-    Copy-Item -LiteralPath $payload.Exe -Destination $incoming -Force
-    $assetsSource = Join-Path $payload.Root "assets"
-    if (Test-Path -LiteralPath $assetsSource -PathType Container) {
-        Write-Host "Installing files to $InstallDir..."
-        Sync-AssetsDirectory -Source $assetsSource -Dest (Join-Path $InstallDir "assets")
+        $running = @(Get-RunningInstallProcesses -Dir $InstallDir -ProcessNames @('duckx-cli') | Where-Object { $_ })
+        if ($running.Count -gt 0) {
+            throw "duckx-cli is running from $InstallDir (such as an MCP server). Close it, then run the installer again."
+        }
+        if (Test-FileLocked -Path $targetCliExe) {
+            throw "duckx-cli.exe is in use. Close any running duckx-cli or MCP server processes, then run the installer again."
+        }
+
+        if (-not (Test-Path -LiteralPath $InstallDir)) {
+            New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+        }
+
+        Write-Host "Installing duckx-cli.exe to $InstallDir..."
+        Install-StagedBinary -SourceExe $cliPayload.Exe -DestExe $targetCliExe
+        $installedCli = $true
     } else {
-        Write-Host "Archive has no assets folder. Icons and themes beside the app will be missing."
-    }
-    if (Test-Path -LiteralPath $targetExe) {
-        Remove-Item -LiteralPath $targetExe -Force
-    }
-    Move-Item -LiteralPath $incoming -Destination $targetExe
-    $legacyExe = Join-Path $InstallDir "duckx-app-desktop.exe"
-    if (Test-Path -LiteralPath $legacyExe) {
-        Remove-Item -LiteralPath $legacyExe -Force
+        $payload = Find-ReleasePayload -Root $extractDir
+        if (-not $payload) {
+            throw "The archive has no duckx-canvas.exe."
+        }
+
+        $running = @(Get-RunningInstallProcesses -Dir $InstallDir -ProcessNames @('duckx-canvas', 'duckx-app-desktop', 'duckx-cli') | Where-Object { $_ })
+        if ($running.Count -gt 0) {
+            throw "Duckx Canvas or duckx-cli is running from $InstallDir. Close Duckx Canvas and any running duckx-cli / MCP server processes, then run the installer again."
+        }
+        if (Test-FileLocked -Path $targetExe) {
+            throw "duckx-canvas.exe is in use. Close Duckx Canvas, then run the installer again."
+        }
+        if (Test-FileLocked -Path $targetCliExe) {
+            throw "duckx-cli.exe is in use. Close any running duckx-cli or MCP server processes, then run the installer again."
+        }
+
+        if (-not (Test-Path -LiteralPath $InstallDir)) {
+            New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+        }
+
+        $assetsSource = Join-Path $payload.Root "assets"
+        if (Test-Path -LiteralPath $assetsSource -PathType Container) {
+            Write-Host "Installing files to $InstallDir..."
+            Sync-AssetsDirectory -Source $assetsSource -Dest (Join-Path $InstallDir "assets")
+        } else {
+            Write-Host "Archive has no assets folder. Icons and themes beside the app will be missing."
+        }
+        Install-StagedBinary -SourceExe $payload.Exe -DestExe $targetExe
+        $cliSource = Join-Path $payload.Root "duckx-cli.exe"
+        if (Test-Path -LiteralPath $cliSource -PathType Leaf) {
+            Install-StagedBinary -SourceExe $cliSource -DestExe $targetCliExe
+            $installedCli = $true
+        }
+        $legacyExe = Join-Path $InstallDir "duckx-app-desktop.exe"
+        if (Test-Path -LiteralPath $legacyExe) {
+            Remove-Item -LiteralPath $legacyExe -Force
+        }
     }
 
     $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
@@ -327,27 +459,39 @@ try {
         $env:Path = "$env:Path;$InstallDir"
     }
 
-    $shortcutPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Duckx Canvas.lnk"
-    $shortcutDir = Split-Path -Parent $shortcutPath
-    if (-not (Test-Path -LiteralPath $shortcutDir)) {
-        New-Item -ItemType Directory -Force -Path $shortcutDir | Out-Null
+    if (-not $CliOnly) {
+        $shortcutPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Duckx Canvas.lnk"
+        $shortcutDir = Split-Path -Parent $shortcutPath
+        if (-not (Test-Path -LiteralPath $shortcutDir)) {
+            New-Item -ItemType Directory -Force -Path $shortcutDir | Out-Null
+        }
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $targetExe
+        $shortcut.WorkingDirectory = $InstallDir
+        $shortcut.Description = "Duckx Canvas"
+        $shortcut.IconLocation = "$targetExe,0"
+        $shortcut.Save()
+        Write-Host "Created Start Menu shortcut."
     }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = $targetExe
-    $shortcut.WorkingDirectory = $InstallDir
-    $shortcut.Description = "Duckx Canvas"
-    $shortcut.IconLocation = "$targetExe,0"
-    $shortcut.Save()
-    Write-Host "Created Start Menu shortcut."
 
     Write-Host ""
-    Write-Host "Duckx Canvas is installed."
-    Write-Host "Open a new terminal, then run: duckx-canvas"
+    if ($CliOnly) {
+        Write-Host "Duckx CLI is installed."
+        Write-Host "Open a new terminal, then run: duckx-cli --help"
+    } else {
+        Write-Host "Duckx Canvas is installed."
+        Write-Host "Open a new terminal, then run: duckx-canvas"
+        if ($installedCli) {
+            Write-Host "CLI / MCP server is also available: duckx-cli --help"
+        }
+    }
 } finally {
-    $incoming = Join-Path $InstallDir "duckx-canvas.exe.incoming"
-    if (Test-Path -LiteralPath $incoming) {
-        Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
+    foreach ($stale in @("duckx-canvas.exe.incoming", "duckx-cli.exe.incoming")) {
+        $incoming = Join-Path $InstallDir $stale
+        if (Test-Path -LiteralPath $incoming) {
+            Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
+        }
     }
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue

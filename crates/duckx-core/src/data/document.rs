@@ -439,7 +439,8 @@ impl Document {
             .hits_at(point)
             .into_iter()
             .filter(|id| {
-                crate::data::resolve_in_scope(self, *id, scope).is_some()
+                crate::data::shown_on_canvas(self, *id, scope)
+                    && crate::data::resolve_in_scope(self, *id, scope).is_some()
                     && self.object_hits_point(*id, point)
             })
             .collect();
@@ -928,6 +929,7 @@ impl Document {
             };
             (object.parent(), object.payload(), object.key().to_string())
         };
+        self.prune_group_ports_targeting(id);
         self.detach_connections(id);
         self.reparent_children(id, parent);
         self.objects.remove(id);

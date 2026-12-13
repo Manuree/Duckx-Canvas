@@ -9,8 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use duckx_core::{
-    AssetId, Document, ObjectId, Payload, Rgba, Transform2D, Vec2, clip_content_ids, clip_mask_id,
-    group_ancestors, group_members, is_clip_group, is_group,
+    AssetId, Document, ObjectId, Payload, Rgba, Text, TextAlign, Transform2D, Vec2, VectorPath,
+    clip_content_ids, clip_mask_id, frame_members, group_ancestors, group_members, is_clip_group,
+    is_frame, is_group,
 };
 
 use crate::decode::DecodedImage;
@@ -19,8 +20,8 @@ use crate::masked_image::{
 };
 use crate::multichannel::decode_image_bytes;
 use crate::rasterize::{
-    ComicRasterSource, RasterFormat, RasterItem, RasterItemKind, RasterOutput, RasterTextFont,
-    rasterize_items,
+    ComicRasterSource, RasterCompositeOptions, RasterFormat, RasterItem, RasterItemKind,
+    RasterOutput, RasterTextFont, rasterize_items_with_options,
 };
 
 /// Returns `true` when `payload` can be rendered into a bitmap by the Rasterize tool.
@@ -38,9 +39,27 @@ pub fn is_rasterizable(payload: &Payload) -> bool {
     )
 }
 
-fn group_has_rasterizable_content(
+/// Returns `true` when `payload` can be exported to an image (optionally including Frames & cards).
+pub fn is_exportable(payload: &Payload, include_cards_and_frames: bool) -> bool {
+    if is_rasterizable(payload) {
+        return true;
+    }
+    include_cards_and_frames
+        && matches!(
+            payload,
+            Payload::Frame(_)
+                | Payload::Bookmark(_)
+                | Payload::CodeBlock(_)
+                | Payload::Markdown(_)
+                | Payload::TodoList(_)
+                | Payload::AsciiArtboard(_)
+        )
+}
+
+fn group_has_exportable_content(
     document: &Document,
     group_id: ObjectId,
+    include_cards_and_frames: bool,
     visited: &mut HashSet<ObjectId>,
 ) -> bool {
     if !visited.insert(group_id) || !is_group(document, group_id) {
@@ -52,8 +71,10 @@ fn group_has_rasterizable_content(
         }
         return clip_content_ids(document, group_id).into_iter().any(|id| {
             match document.object_payload(id) {
-                Some(Payload::Group(_)) => group_has_rasterizable_content(document, id, visited),
-                Some(payload) => is_rasterizable(&payload),
+                Some(Payload::Group(_)) => {
+                    group_has_exportable_content(document, id, include_cards_and_frames, visited)
+                }
+                Some(payload) => is_exportable(&payload, include_cards_and_frames),
                 None => false,
             }
         });
@@ -61,8 +82,10 @@ fn group_has_rasterizable_content(
     group_members(document, group_id)
         .into_iter()
         .any(|id| match document.object_payload(id) {
-            Some(Payload::Group(_)) => group_has_rasterizable_content(document, id, visited),
-            Some(payload) => is_rasterizable(&payload),
+            Some(Payload::Group(_)) => {
+                group_has_exportable_content(document, id, include_cards_and_frames, visited)
+            }
+            Some(payload) => is_exportable(&payload, include_cards_and_frames),
             None => false,
         })
 }
@@ -111,9 +134,34 @@ pub fn resolve_rasterize_ids(
     document: &Document,
     selected: impl IntoIterator<Item = ObjectId>,
 ) -> Vec<ObjectId> {
+    resolve_export_ids(document, selected, false)
+}
+
+/// Like [`resolve_rasterize_ids`], optionally expanding `Frame` members and accepting
+/// Frames and card widgets (`Bookmark`, `CodeBlock`, `Markdown`, `TodoList`, `AsciiArtboard`).
+pub fn resolve_export_ids(
+    document: &Document,
+    selected: impl IntoIterator<Item = ObjectId>,
+    include_cards_and_frames: bool,
+) -> Vec<ObjectId> {
+    let mut expanded_input: Vec<ObjectId> = Vec::new();
+    let mut seen_input = HashSet::new();
+    for id in selected {
+        if seen_input.insert(id) {
+            expanded_input.push(id);
+        }
+        if include_cards_and_frames && is_frame(document, id) {
+            for member in frame_members(document, id) {
+                if seen_input.insert(member) {
+                    expanded_input.push(member);
+                }
+            }
+        }
+    }
+
     let mut candidates: Vec<ObjectId> = Vec::new();
     let mut candidate_set = HashSet::new();
-    for id in selected {
+    for id in expanded_input {
         let resolved = if is_clip_group(document, id) {
             id
         } else if let Some(parent) = document.object(id).and_then(|o| o.parent())
@@ -145,11 +193,16 @@ pub fn resolve_rasterize_ids(
         let Some(payload) = document.object_payload(resolved) else {
             continue;
         };
-        if !is_rasterizable(&payload) {
+        if !is_exportable(&payload, include_cards_and_frames) {
             continue;
         }
         if matches!(payload, Payload::Group(_))
-            && !group_has_rasterizable_content(document, resolved, &mut HashSet::new())
+            && !group_has_exportable_content(
+                document,
+                resolved,
+                include_cards_and_frames,
+                &mut HashSet::new(),
+            )
         {
             continue;
         }
@@ -261,6 +314,149 @@ fn resolve_decoded_image(
     Some(decoded)
 }
 
+fn card_or_frame_raster_item(
+    payload: &Payload,
+    default_font_family: &str,
+    has_text: &mut bool,
+) -> Option<RasterItemKind> {
+    match payload {
+        Payload::Frame(frame) => {
+            let mut rect = VectorPath::rectangle(frame.width, frame.height, frame.corner_radius);
+            rect.fill = Some(frame.fill);
+            rect.stroke = frame.stroke;
+            rect.stroke_width = frame.stroke_width;
+            rect.border_dashed = frame.border_dashed;
+            rect.border_dash_length = frame.border_dash_length;
+            rect.border_dash_gap = frame.border_dash_gap;
+            Some(RasterItemKind::Path {
+                path: rect,
+                fallback_fill: frame.fill,
+            })
+        }
+        Payload::Bookmark(bm) => {
+            *has_text = true;
+            let mut text = Text::new(bm.label.as_ref());
+            text.width = bm.width;
+            text.height = bm.height;
+            text.font_size = bm.font_size;
+            text.line_height = bm.line_height;
+            text.padding = bm.padding;
+            text.fill = bm.fill;
+            text.stroke = bm.stroke;
+            text.stroke_width = 1.0;
+            text.corner_radius = bm.corner_radius;
+            text.color = bm.text_color;
+            text.weight = 600.0;
+            text.align = TextAlign::Center;
+            Some(RasterItemKind::Text {
+                text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        Payload::CodeBlock(code) => {
+            *has_text = true;
+            let content = format!("{}\n\n{}", code.filename, code.code);
+            let mut text = Text::new(content);
+            text.width = code.width;
+            text.height = code.height;
+            text.font_family = Some(
+                code.font_family
+                    .clone()
+                    .unwrap_or_else(|| Arc::from("monospace")),
+            );
+            text.font_size = code.font_size;
+            text.line_height = code.line_height;
+            text.padding = code.padding;
+            text.fill = code.fill;
+            text.stroke = code.stroke;
+            text.stroke_width = 1.0;
+            text.corner_radius = code.corner_radius;
+            text.color = code.theme.text_color();
+            Some(RasterItemKind::Text {
+                text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        Payload::Markdown(md) => {
+            *has_text = true;
+            let mut text = Text::new(md.markdown.as_ref());
+            text.width = md.width;
+            text.height = md.height;
+            text.font_family = md.font_family.clone();
+            text.font_size = md.font_size;
+            text.line_height = md.line_height;
+            text.padding = md.padding;
+            text.fill = md.fill;
+            text.stroke = md.stroke;
+            text.stroke_width = 1.0;
+            text.corner_radius = md.corner_radius;
+            text.color = md.text_color;
+            Some(RasterItemKind::Text {
+                text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        Payload::TodoList(todo) => {
+            *has_text = true;
+            let mut lines = vec![todo.title.to_string()];
+            for task in &todo.tasks {
+                let box_mark = if task.completed { "[x]" } else { "[ ]" };
+                lines.push(format!("{box_mark} {}", task.label));
+            }
+            let mut text = Text::new(lines.join("\n"));
+            text.width = todo.width;
+            text.height = todo.height;
+            text.font_size = todo.font_size;
+            text.line_height = todo.line_height;
+            text.padding = todo.padding;
+            text.corner_radius = todo.corner_radius;
+            text.fill = Rgba::new(0.14, 0.15, 0.18, 0.96);
+            text.stroke = Rgba::new(1.0, 1.0, 1.0, 0.14);
+            text.stroke_width = 1.0;
+            text.color = Rgba::new(0.94, 0.95, 0.97, 1.0);
+            Some(RasterItemKind::Text {
+                text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        Payload::AsciiArtboard(ascii) => {
+            *has_text = true;
+            let flat = ascii.content_string();
+            let chars: Vec<char> = flat.chars().collect();
+            let w = ascii.grid_width.max(1);
+            let mut rows = Vec::with_capacity(ascii.grid_height + 1);
+            rows.push(ascii.title.to_string());
+            for row_idx in 0..ascii.grid_height {
+                let start = row_idx * w;
+                let end = (start + w).min(chars.len());
+                if start < chars.len() {
+                    let line: String = chars[start..end].iter().collect();
+                    rows.push(line.trim_end().to_string());
+                }
+            }
+            let size = ascii.size();
+            let mut text = Text::new(rows.join("\n"));
+            text.width = size.x;
+            text.height = size.y;
+            text.font_family = Some(Arc::from("monospace"));
+            text.font_size = ascii.font_size;
+            text.line_height = ascii.cell_height.max(ascii.font_size);
+            text.padding = 8.0;
+            text.fill = ascii.theme.fill();
+            text.stroke = ascii.theme.stroke();
+            text.stroke_width = ascii.border_width;
+            text.corner_radius = ascii.corner_radius;
+            text.color = ascii.theme.text_color();
+            Some(RasterItemKind::Text {
+                text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn raster_item_kind_for_payload(
     document: &Document,
     payload: &Payload,
@@ -269,6 +465,7 @@ fn raster_item_kind_for_payload(
     decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
     local_cache: &mut HashMap<AssetId, DecodedImage>,
     has_text: &mut bool,
+    include_cards_and_frames: bool,
 ) -> Result<Option<RasterItemKind>, String> {
     Ok(Some(match payload {
         Payload::Image(image) => {
@@ -337,7 +534,16 @@ fn raster_item_kind_for_payload(
                 sources,
             }
         }
-        _ => return Ok(None),
+        _ => {
+            if include_cards_and_frames {
+                return Ok(card_or_frame_raster_item(
+                    payload,
+                    default_font_family,
+                    has_text,
+                ));
+            }
+            return Ok(None);
+        }
     }))
 }
 
@@ -437,6 +643,7 @@ fn push_clip_content_member(
         decoded_lookup,
         local_cache,
         has_text,
+        false,
     )? {
         items.push(RasterItem {
             transform: content_obj.transform(),
@@ -492,6 +699,7 @@ fn push_clip_group_raster_items(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn push_group_raster_items(
     document: &Document,
     group_id: ObjectId,
@@ -502,6 +710,7 @@ fn push_group_raster_items(
     items: &mut Vec<RasterItem>,
     has_text: &mut bool,
     visited: &mut HashSet<ObjectId>,
+    include_cards_and_frames: bool,
 ) -> Result<(), String> {
     if !visited.insert(group_id) || !is_group(document, group_id) {
         return Ok(());
@@ -537,6 +746,7 @@ fn push_group_raster_items(
                 items,
                 has_text,
                 visited,
+                include_cards_and_frames,
             )?;
             continue;
         }
@@ -548,6 +758,7 @@ fn push_group_raster_items(
             decoded_lookup,
             local_cache,
             has_text,
+            include_cards_and_frames,
         )? {
             items.push(RasterItem {
                 transform: member_obj.transform(),
@@ -572,6 +783,24 @@ pub fn collect_document_raster_items(
     ids: &[ObjectId],
     fallback_fill: Rgba,
     default_font_family: &str,
+    decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+) -> Result<CollectedRasterItems, String> {
+    collect_document_raster_items_with_mode(
+        document,
+        ids,
+        fallback_fill,
+        default_font_family,
+        false,
+        decoded_lookup,
+    )
+}
+
+fn collect_document_raster_items_with_mode(
+    document: &Document,
+    ids: &[ObjectId],
+    fallback_fill: Rgba,
+    default_font_family: &str,
+    include_cards_and_frames: bool,
     decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
 ) -> Result<CollectedRasterItems, String> {
     let mut items = Vec::with_capacity(ids.len());
@@ -619,6 +848,7 @@ pub fn collect_document_raster_items(
                 &mut items,
                 &mut has_text,
                 &mut HashSet::new(),
+                include_cards_and_frames,
             )?;
             continue;
         }
@@ -631,6 +861,7 @@ pub fn collect_document_raster_items(
             &decoded_lookup,
             &mut local_cache,
             &mut has_text,
+            include_cards_and_frames,
         )? {
             items.push(RasterItem {
                 transform: object.transform(),
@@ -653,6 +884,10 @@ pub struct DocumentRasterOptions<'a> {
     pub fallback_fill: Rgba,
     pub default_font_family: &'a str,
     pub extra_fonts: &'a [RasterTextFont],
+    pub scale: Option<f32>,
+    pub padding: f32,
+    pub background: Option<Rgba>,
+    pub include_cards_and_frames: bool,
 }
 
 impl Default for DocumentRasterOptions<'static> {
@@ -662,11 +897,15 @@ impl Default for DocumentRasterOptions<'static> {
             fallback_fill: Rgba::new(0.25, 0.26, 0.30, 1.0),
             default_font_family: "Google Sans",
             extra_fonts: &[],
+            scale: None,
+            padding: 0.0,
+            background: None,
+            include_cards_and_frames: true,
         }
     }
 }
 
-/// Resolves `ids` (or all top-level rasterizable objects when `ids` is empty) and
+/// Resolves `ids` (or all top-level exportable objects when `ids` is empty) and
 /// composites them synchronously into encoded image bytes.
 pub fn rasterize_document_objects(
     document: &Document,
@@ -678,15 +917,16 @@ pub fn rasterize_document_objects(
     } else {
         target_ids.to_vec()
     };
-    let resolved = resolve_rasterize_ids(document, raw_ids);
+    let resolved = resolve_export_ids(document, raw_ids, options.include_cards_and_frames);
     if resolved.is_empty() {
         return Err("No rasterizable objects found".to_string());
     }
-    let collected = collect_document_raster_items(
+    let collected = collect_document_raster_items_with_mode(
         document,
         &resolved,
         options.fallback_fill,
         options.default_font_family,
+        options.include_cards_and_frames,
         |_| None,
     )?;
     if collected.items.is_empty() {
@@ -697,7 +937,12 @@ pub fn rasterize_document_objects(
     } else {
         &[]
     };
-    rasterize_items(&collected.items, options.format, fonts)
+    let composite = RasterCompositeOptions {
+        scale: options.scale,
+        padding: options.padding,
+        background: options.background,
+    };
+    rasterize_items_with_options(&collected.items, options.format, fonts, &composite)
 }
 
 #[cfg(test)]
@@ -886,5 +1131,104 @@ mod tests {
             rasterize_document_objects(session.document(), &[], &DocumentRasterOptions::default())
                 .expect("rasterize all");
         assert!(out_all.pixel_width >= 150);
+    }
+
+    #[test]
+    fn export_renders_frames_cards_and_composite_options() {
+        use duckx_core::{AsciiArtboard, Bookmark, CodeBlock, Frame, Markdown, TodoList};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut frame_cfg = Frame::new(200.0, 120.0);
+        frame_cfg.stroke_width = 0.0;
+        let OpResult::Done(frame) = session.exec(AddObject {
+            name: "Board".into(),
+            object: NewObject::Frame(frame_cfg),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("frame");
+        };
+        let _ = session.exec(AddObject {
+            name: "Child".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: Some(frame),
+        });
+        let _ = session.exec(AddObject {
+            name: "BM".into(),
+            object: NewObject::Bookmark(Bookmark::new(
+                "Note",
+                Rgba::new(0.2, 0.4, 0.8, 1.0),
+                Rgba::new(1.0, 1.0, 1.0, 1.0),
+            )),
+            transform: Transform2D {
+                translation: Vec2::new(240.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+        let _ = session.exec(AddObject {
+            name: "Code".into(),
+            object: NewObject::CodeBlock(CodeBlock::new("fn main() {}", "rust", "main.rs")),
+            transform: Transform2D {
+                translation: Vec2::new(240.0, 80.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+        let _ = session.exec(AddObject {
+            name: "MD".into(),
+            object: NewObject::Markdown(Markdown::new("# Hi", "hi.md")),
+            transform: Transform2D {
+                translation: Vec2::new(0.0, 160.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+        let _ = session.exec(AddObject {
+            name: "Todo".into(),
+            object: NewObject::TodoList(TodoList::new()),
+            transform: Transform2D {
+                translation: Vec2::new(300.0, 160.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+        let _ = session.exec(AddObject {
+            name: "Ascii".into(),
+            object: NewObject::AsciiArtboard(AsciiArtboard::new()),
+            transform: Transform2D {
+                translation: Vec2::new(0.0, 400.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        });
+
+        let opts = DocumentRasterOptions {
+            scale: Some(1.0),
+            padding: 10.0,
+            background: Some(Rgba::new(1.0, 0.0, 0.0, 1.0)),
+            ..DocumentRasterOptions::default()
+        };
+        let frame_out = rasterize_document_objects(session.document(), &[frame], &opts).unwrap();
+        assert_eq!(frame_out.pixel_width, 220);
+        assert_eq!(frame_out.pixel_height, 140);
+        let decoded = decode_image_bytes(&frame_out.encoded_bytes).unwrap();
+        // Top-left padding corner is filled with background red.
+        assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
+
+        let all_out = rasterize_document_objects(
+            session.document(),
+            &[],
+            &DocumentRasterOptions {
+                scale: Some(0.5),
+                ..DocumentRasterOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(all_out.encoded_bytes.starts_with(b"\x89PNG"));
     }
 }

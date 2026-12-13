@@ -1,0 +1,95 @@
+---
+name: duckx-headless
+description: Create, edit, lay out, lint, render, and export Duckx Canvas (.duckx v2) documents and image-processing node graphs headlessly via the `duckx-cli` CLI and stdio MCP server. Use whenever automating diagrams, UI cards/frames, image pipelines, or `.duckx` packages without opening the desktop GUI.
+---
+
+# Duckx Headless — CLI & MCP Workflow
+
+`duckx-cli` manipulates `.duckx` v2 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency.
+
+## 1. Interfaces
+
+### Option A — MCP Server (preferred for iterative AI editing)
+
+Start the stdio JSON-RPC 2.0 server bounded to your workspace with optional session logging:
+
+```json
+{
+  "mcpServers": {
+    "duckx": {
+      "command": "duckx-cli",
+      "args": ["mcp", "--allow-dir", "/path/to/workspace", "--log", "/path/to/workspace/mcp.jsonl"]
+    }
+  }
+}
+```
+
+Use `--no-fs` instead of `--allow-dir` to run strictly in-memory without host filesystem reads or writes.
+
+Exposed tools (6 tools total):
+
+- `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v2 package.
+- `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
+- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets", keys?, kind?, name?, parent?, in_rect?, full? }`: inspect document state, run the deterministic 2D/graph linter, or fetch command/node schemas.
+- `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
+- `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP files and/or an inline MCP image block.
+- `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`).
+
+### Option B — CLI
+
+```bash
+duckx-cli init board.duckx --json
+duckx-cli exec board.duckx --commands batch.json --atomic --strict --render preview.png --allow-dir .
+duckx-cli lint board.duckx --strict --json
+duckx-cli inspect board.duckx --full --json
+duckx-cli query board.duckx --kind frame --json
+duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp
+duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff] [--json]
+duckx-cli schema [--kind node:levels] --json
+duckx-cli sockets --kind image --json
+```
+
+#### Semantic Exit Codes
+- `0`: success
+- `1`: I/O, runtime exec, render, OCR, not-found, or exists error
+- `2`: CLI usage or JSON parse error
+- `3`: `--strict` lint check failed (`OVERFLOW_FRAME`, `SIBLING_OVERLAP`, `DEGENERATE_BOUNDS`, `ZERO_SIZE`, `MISSING_ASSET`, `UNCONNECTED_SINK`)
+- `4`: filesystem sandbox violation (`--no-fs` or path escaped `--allow-dir`)
+
+---
+
+## 2. Token-Efficient Modeling Workflow
+
+1. **Use 1-turn fused `exec` calls.** Combine `exec` with `lint: true`, `save: true`, and `preview: { "frame": "Card", "padding": 16 }` so edits, validation, saving, and visual feedback finish in one round-trip.
+2. **Bind aliases with `"as"` and reference `"$alias"`.** You never need to pre-allocate object keys when wiring objects, parents, or node graphs.
+3. **Avoid manual coordinate math.** Create frames and elements first, then run `stack_layout` (`direction: "row" | "column"`, `gap`, `padding`, `fit_frame: true`) and `place_relative` (`right_of`, `left_of`, `below`, `above`, `inside_center`, `inside_top_left`, etc.) so siblings never overlap or overflow their parent frame.
+4. **Gate risky changes with `tx` checkpoints.** Before large layout refactors, call `tx({ action: "checkpoint", tag: "before_hero" })`; roll back with `tx({ action: "rollback", tag: "before_hero" })` if the rendered preview looks off.
+
+---
+
+## 3. Verified Recipes
+
+### UI Card Frame (`stack_layout` + `fit_frame` + `place_relative`)
+
+```json
+[
+  { "cmd": "add_frame", "name": "Card", "x": 40, "y": 40, "width": 200, "height": 100, "corner_radius": 12, "fill": { "r": 0.98, "g": 0.98, "b": 0.99, "a": 1.0 }, "as": "card" },
+  { "cmd": "add_text", "name": "Title", "text": "Release Checklist", "width": 260, "font_size": 22, "parent_key": "$card", "as": "title" },
+  { "cmd": "add_rect", "name": "Banner", "width": 260, "height": 80, "corner_radius": 8, "fill": { "r": 0.16, "g": 0.45, "b": 0.92, "a": 1.0 }, "parent_key": "$card", "as": "banner" },
+  { "cmd": "add_text", "name": "CtaText", "text": "Ship v2", "width": 120, "font_size": 16, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 }, "parent_key": "$card", "as": "cta" },
+  { "cmd": "stack_layout", "keys": ["$title", "$banner"], "direction": "column", "gap": 12, "padding": 20, "frame_key": "$card", "fit_frame": true },
+  { "cmd": "place_relative", "key": "$cta", "anchor_key": "$banner", "relation": "inside_center" }
+]
+```
+
+### Image Processing Node Graph (`$alias` + `connect_by_keys`)
+
+```json
+[
+  { "cmd": "add_node", "name": "Color", "kind": "rgb_color", "params": { "r": 64.0, "g": 140.0, "b": 230.0 }, "x": 0, "y": 0, "as": "src" },
+  { "cmd": "add_node", "name": "Levels", "kind": "levels", "params": { "gamma": 1.4 }, "x": 280, "y": 0, "as": "lvl" },
+  { "cmd": "add_node", "name": "FinalOut", "kind": "image_output", "x": 560, "y": 0, "as": "sink" },
+  { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "image", "to_key": "$lvl", "to_socket": "image" },
+  { "cmd": "connect_by_keys", "from_key": "$lvl", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+]
+```

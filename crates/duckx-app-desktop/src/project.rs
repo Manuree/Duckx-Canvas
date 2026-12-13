@@ -193,9 +193,8 @@ pub fn project_with_documents(
             session.document().object_payload_ref(*id),
             Some(Payload::Frame(_))
         );
-        let in_scope = isolated_group.is_none_or(|group_id| {
-            duckx_core::is_in_group_subtree(session.document(), *id, group_id)
-        });
+        let in_scope = isolated_group
+            .is_none_or(|group_id| duckx_core::in_edit_scope(session.document(), *id, group_id));
         (u8::from(in_scope), u8::from(!frame))
     });
     for id in visible {
@@ -207,6 +206,9 @@ pub fn project_with_documents(
         };
         // Groups are selection containers only (same as Document::object_hits_point).
         if matches!(payload, Payload::Group(_)) {
+            continue;
+        }
+        if !duckx_core::shown_on_canvas(session.document(), id, isolated_group) {
             continue;
         }
         if is_clip_mask_object(session.document(), id) {
@@ -1125,7 +1127,7 @@ pub fn backdrop_split_index(session: &Session, shapes: &[CanvasShape]) -> Option
             .iter()
             .position(|shape| {
                 parse_object_key_str(shape.id.as_ref())
-                    .is_some_and(|id| duckx_core::is_in_group_subtree(document, id, active_group))
+                    .is_some_and(|id| duckx_core::in_edit_scope(document, id, active_group))
             })
             .unwrap_or(shapes.len()),
     )

@@ -51,9 +51,24 @@ pub struct AlignObjects {
     pub target: AlignTarget,
 }
 
+/// Aligns the specified objects (or single object inside a Frame) without reading or disturbing selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlignObjectIds {
+    pub ids: Vec<ObjectId>,
+    pub kind: AlignKind,
+    pub target: AlignTarget,
+}
+
 /// Distributes 3 or more selected top-level units with equal spacing between their bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DistributeObjects {
+    pub kind: DistributeKind,
+}
+
+/// Distributes 3 or more specified top-level units without reading or disturbing selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistributeObjectIds {
+    pub ids: Vec<ObjectId>,
     pub kind: DistributeKind,
 }
 
@@ -76,11 +91,11 @@ fn has_selected_ancestor(
     false
 }
 
-/// Selected live objects excluding descendants whose ancestor is also selected.
-fn top_level_units(document: &Document, selection: &Selection) -> Vec<ObjectId> {
-    let mut ordered = Vec::with_capacity(selection.len());
-    let mut selected_set = HashSet::with_capacity(selection.len());
-    for id in selection.iter() {
+/// Live objects from `ids` excluding descendants whose ancestor is also listed.
+fn top_level_units_from_ids(document: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut ordered = Vec::with_capacity(ids.len());
+    let mut selected_set = HashSet::with_capacity(ids.len());
+    for &id in ids {
         if document.object(id).is_some() && selected_set.insert(id) {
             ordered.push(id);
         }
@@ -95,11 +110,16 @@ fn unit_aabb(document: &Document, id: ObjectId) -> Option<Aabb> {
     group_tight_aabb(document, id)
 }
 
-fn collect_unit_aabbs(document: &Document, selection: &Selection) -> Vec<(ObjectId, Aabb)> {
-    top_level_units(document, selection)
+fn collect_unit_aabbs_from_ids(document: &Document, ids: &[ObjectId]) -> Vec<(ObjectId, Aabb)> {
+    top_level_units_from_ids(document, ids)
         .into_iter()
         .filter_map(|id| unit_aabb(document, id).map(|aabb| (id, aabb)))
         .collect()
+}
+
+fn collect_unit_aabbs(document: &Document, selection: &Selection) -> Vec<(ObjectId, Aabb)> {
+    let ids: Vec<ObjectId> = selection.iter().collect();
+    collect_unit_aabbs_from_ids(document, &ids)
 }
 
 fn ancestor_frame(document: &Document, id: ObjectId) -> Option<ObjectId> {
@@ -142,16 +162,16 @@ fn union_aabbs(units: &[(ObjectId, Aabb)]) -> Option<Aabb> {
     }))
 }
 
-fn resolve_target_aabb(
+fn resolve_target_aabb_with_key(
     document: &Document,
-    selection: &Selection,
+    key_object: Option<ObjectId>,
     units: &[(ObjectId, Aabb)],
     target: AlignTarget,
 ) -> Option<(Aabb, Option<ObjectId>)> {
     match target {
         AlignTarget::Auto => {
             if units.len() >= 2 {
-                if let Some(key) = selection.key()
+                if let Some(key) = key_object
                     && let Some((_, key_aabb)) = units.iter().find(|(id, _)| *id == key)
                 {
                     return Some((*key_aabb, Some(key)));
@@ -191,6 +211,15 @@ fn resolve_target_aabb(
             Some((document.world_aabb(frame)?, None))
         }
     }
+}
+
+fn resolve_target_aabb(
+    document: &Document,
+    selection: &Selection,
+    units: &[(ObjectId, Aabb)],
+    target: AlignTarget,
+) -> Option<(Aabb, Option<ObjectId>)> {
+    resolve_target_aabb_with_key(document, selection.key(), units, target)
 }
 
 /// Whether [`AlignObjects`] has a valid target for the current selection.
@@ -236,13 +265,16 @@ fn append_unit_shift(
     }
 }
 
-fn plan_align(
+fn plan_align_ids(
     document: &Document,
-    selection: &Selection,
-    op: AlignObjects,
+    ids: &[ObjectId],
+    key_object: Option<ObjectId>,
+    kind: AlignKind,
+    target_mode: AlignTarget,
 ) -> Vec<(ObjectId, Transform2D, Transform2D)> {
-    let units = collect_unit_aabbs(document, selection);
-    let Some((target, fixed_unit)) = resolve_target_aabb(document, selection, &units, op.target)
+    let units = collect_unit_aabbs_from_ids(document, ids);
+    let Some((target, fixed_unit)) =
+        resolve_target_aabb_with_key(document, key_object, &units, target_mode)
     else {
         return Vec::new();
     };
@@ -255,7 +287,7 @@ fn plan_align(
         if Some(unit_id) == fixed_unit {
             continue;
         }
-        let delta = match op.kind {
+        let delta = match kind {
             AlignKind::Left => Vec2::new(target.min.x - aabb.min.x, 0.0),
             AlignKind::CenterH => Vec2::new(target_cx - (aabb.min.x + aabb.max.x) * 0.5, 0.0),
             AlignKind::Right => Vec2::new(target.max.x - aabb.max.x, 0.0),
@@ -268,12 +300,21 @@ fn plan_align(
     moves
 }
 
-fn plan_distribute(
+fn plan_align(
     document: &Document,
     selection: &Selection,
+    op: AlignObjects,
+) -> Vec<(ObjectId, Transform2D, Transform2D)> {
+    let ids: Vec<ObjectId> = selection.iter().collect();
+    plan_align_ids(document, &ids, selection.key(), op.kind, op.target)
+}
+
+fn plan_distribute_ids(
+    document: &Document,
+    ids: &[ObjectId],
     kind: DistributeKind,
 ) -> Vec<(ObjectId, Transform2D, Transform2D)> {
-    let units = collect_unit_aabbs(document, selection);
+    let units = collect_unit_aabbs_from_ids(document, ids);
     if units.len() < 3 {
         return Vec::new();
     }
@@ -345,6 +386,15 @@ fn plan_distribute(
     moves
 }
 
+fn plan_distribute(
+    document: &Document,
+    selection: &Selection,
+    kind: DistributeKind,
+) -> Vec<(ObjectId, Transform2D, Transform2D)> {
+    let ids: Vec<ObjectId> = selection.iter().collect();
+    plan_distribute_ids(document, &ids, kind)
+}
+
 fn commit_moves(
     session: &mut Session,
     edit_kind: CommittedEdit,
@@ -380,6 +430,22 @@ impl OneShot for AlignObjects {
     }
 }
 
+impl OneShot for AlignObjectIds {
+    type Output = usize;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        !plan_align_ids(document, &self.ids, None, self.kind, self.target).is_empty()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<usize> {
+        let moves = plan_align_ids(&session.document, &self.ids, None, self.kind, self.target);
+        if moves.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        commit_moves(session, CommittedEdit::Align, moves)
+    }
+}
+
 impl OneShot for DistributeObjects {
     type Output = usize;
 
@@ -389,6 +455,22 @@ impl OneShot for DistributeObjects {
 
     fn execute(self, session: &mut Session) -> OpResult<usize> {
         let moves = plan_distribute(&session.document, session.context.selection(), self.kind);
+        if moves.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        commit_moves(session, CommittedEdit::Distribute, moves)
+    }
+}
+
+impl OneShot for DistributeObjectIds {
+    type Output = usize;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        !plan_distribute_ids(document, &self.ids, self.kind).is_empty()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<usize> {
+        let moves = plan_distribute_ids(&session.document, &self.ids, self.kind);
         if moves.is_empty() {
             return OpResult::Rejected(OpReject::PollFailed);
         }
@@ -756,5 +838,40 @@ mod tests {
         assert_close(aabb(&session, b).min.y - aabb(&session, a).max.y, 80.0);
         assert_close(aabb(&session, c).min.y - aabb(&session, b).max.y, 80.0);
         assert_close(aabb(&session, d).min.y - aabb(&session, c).max.y, 80.0);
+    }
+
+    #[test]
+    fn explicit_id_align_and_distribute_leave_selection_untouched() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let a = add_rect(&mut session, "a", 0.0, 0.0, 20.0, 20.0);
+        let b = add_rect(&mut session, "b", 60.0, 40.0, 20.0, 20.0);
+        let c = add_rect(&mut session, "c", 200.0, 10.0, 20.0, 20.0);
+        session.clear_selection();
+
+        assert_eq!(
+            session.exec(AlignObjectIds {
+                ids: vec![a, b],
+                kind: AlignKind::Top,
+                target: AlignTarget::Selection,
+            }),
+            OpResult::Done(1)
+        );
+        assert!(session.selection().is_empty());
+        assert_close(aabb(&session, b).min.y, 0.0);
+
+        assert!(session.undo());
+        assert_close(aabb(&session, b).min.y, 40.0);
+
+        assert_eq!(
+            session.exec(DistributeObjectIds {
+                ids: vec![a, b, c],
+                kind: DistributeKind::Horizontal,
+            }),
+            OpResult::Done(1)
+        );
+        assert!(session.selection().is_empty());
+        assert_close(aabb(&session, b).min.x, 100.0);
+        assert!(session.undo());
+        assert_close(aabb(&session, b).min.x, 60.0);
     }
 }

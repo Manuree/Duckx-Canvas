@@ -1,11 +1,13 @@
 //! `node.set` — replace a `NodePayload` with burst coalescing.
 
+use std::collections::HashSet;
+
 use crate::ConnectionId;
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
     ChannelMode, Connection, Document, NodeParams, NodePayload, Payload, SocketDir, SocketKey,
-    socket_defs,
+    input_accepts, socket_defs,
 };
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
@@ -38,6 +40,19 @@ impl OneShot for SetNode {
         };
         let mut next = self.node;
         next.sync_after_edit(prev);
+        let prev_group_keys: HashSet<SocketKey> = match &prev.params {
+            NodeParams::NodeGroup(data) => data.ports.iter().map(|p| p.key).collect(),
+            _ => HashSet::new(),
+        };
+        let added_group_keys: HashSet<SocketKey> = match &next.params {
+            NodeParams::NodeGroup(data) => data
+                .ports
+                .iter()
+                .map(|p| p.key)
+                .filter(|k| !prev_group_keys.contains(k))
+                .collect(),
+            _ => HashSet::new(),
+        };
         let after = Payload::Node(next);
         if before == after {
             return OpResult::Done(());
@@ -45,18 +60,30 @@ impl OneShot for SetNode {
         let after_sockets = socket_defs(&after);
         let mut pruned: Vec<(ConnectionId, Connection)> = Vec::new();
         for (cid, conn) in session.document.connections_to(self.id) {
-            if !after_sockets
+            let compatible = after_sockets
                 .iter()
-                .any(|s| s.dir == SocketDir::In && s.key == conn.to_socket)
-            {
+                .find(|s| s.dir == SocketDir::In && s.key == conn.to_socket)
+                .is_some_and(|to_def| {
+                    session
+                        .document
+                        .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                        .is_some_and(|from_def| input_accepts(from_def.ty, to_def))
+                });
+            if !compatible {
                 pruned.push((cid, conn));
             }
         }
         for (cid, conn) in session.document.connections_from(self.id) {
-            if !after_sockets
+            let compatible = after_sockets
                 .iter()
-                .any(|s| s.dir == SocketDir::Out && s.key == conn.from_socket)
-            {
+                .find(|s| s.dir == SocketDir::Out && s.key == conn.from_socket)
+                .is_some_and(|from_def| {
+                    session
+                        .document
+                        .get_socket(conn.to_object, conn.to_socket, SocketDir::In)
+                        .is_some_and(|to_def| input_accepts(from_def.ty, &to_def))
+                });
+            if !compatible {
                 pruned.push((cid, conn));
             }
         }
@@ -88,6 +115,13 @@ impl OneShot for SetNode {
             before,
             after,
         });
+        if crate::data::is_node_group(&session.document, self.id) {
+            deltas.extend(crate::ops::group::install_group_interface_for_edit(
+                &mut session.document,
+                self.id,
+                Some(&added_group_keys),
+            ));
+        }
         session.commit(CommittedEdit::Node, deltas);
         session.set_single_burst(
             CommittedEdit::Node,

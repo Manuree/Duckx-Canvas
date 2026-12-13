@@ -28,14 +28,23 @@ pub struct ReorderSelection {
     pub movement: StackMove,
 }
 
+/// Moves the specified objects as one block in the z stack without reading or disturbing selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReorderObjectIds {
+    pub ids: Vec<ObjectId>,
+    pub movement: StackMove,
+}
+
+fn restack_ids(document: &Document, ids: &[ObjectId], movement: StackMove) -> Option<Vec<ObjectId>> {
+    let expanded: HashSet<ObjectId> = expand_frame_members(document, ids).into_iter().collect();
+    restack(&document.stack_order(), &expanded, movement)
+}
+
 impl ReorderSelection {
     /// The new back-to-front order, or `None` when the stack would not change.
     fn restack(self, document: &Document, context: &Context) -> Option<Vec<ObjectId>> {
         let selected: Vec<ObjectId> = context.selection().iter().collect();
-        let expanded: HashSet<ObjectId> = expand_frame_members(document, &selected)
-            .into_iter()
-            .collect();
-        restack(&document.stack_order(), &expanded, self.movement)
+        restack_ids(document, &selected, self.movement)
     }
 }
 
@@ -67,6 +76,28 @@ fn restack(
     (rest != order).then_some(rest)
 }
 
+fn commit_restack(session: &mut Session, order: Vec<ObjectId>) -> OpResult<()> {
+    let mut deltas = Vec::new();
+    for (rank, id) in order.iter().enumerate() {
+        let after = rank as i32;
+        let Some(before) = session.document.object(*id).map(|object| object.z_index()) else {
+            continue;
+        };
+        if before != after {
+            session.document.set_z_index(*id, after);
+            deltas.push(ObjectDelta::ZIndex {
+                id: *id,
+                before,
+                after,
+            });
+        }
+    }
+    // Leave `next_z` where it is. Compacting ranks and then lowering it
+    // makes the next insert reuse a z that undo just restored.
+    session.commit(CommittedEdit::ZOrder, deltas);
+    OpResult::Done(())
+}
+
 impl OneShot for ReorderSelection {
     type Output = ();
 
@@ -78,25 +109,22 @@ impl OneShot for ReorderSelection {
         let Some(order) = self.restack(&session.document, &session.context) else {
             return OpResult::Rejected(crate::OpReject::PollFailed);
         };
-        let mut deltas = Vec::new();
-        for (rank, id) in order.iter().enumerate() {
-            let after = rank as i32;
-            let Some(before) = session.document.object(*id).map(|object| object.z_index()) else {
-                continue;
-            };
-            if before != after {
-                session.document.set_z_index(*id, after);
-                deltas.push(ObjectDelta::ZIndex {
-                    id: *id,
-                    before,
-                    after,
-                });
-            }
-        }
-        // Leave `next_z` where it is. Compacting ranks and then lowering it
-        // makes the next insert reuse a z that undo just restored.
-        session.commit(CommittedEdit::ZOrder, deltas);
-        OpResult::Done(())
+        commit_restack(session, order)
+    }
+}
+
+impl OneShot for ReorderObjectIds {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        restack_ids(document, &self.ids, self.movement).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(order) = restack_ids(&session.document, &self.ids, self.movement) else {
+            return OpResult::Rejected(crate::OpReject::PollFailed);
+        };
+        commit_restack(session, order)
     }
 }
 
@@ -245,5 +273,42 @@ mod tests {
             session.document().object(photo).unwrap().parent(),
             Some(group)
         );
+    }
+
+    #[test]
+    fn explicit_id_reorder_leaves_selection_untouched() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let a = match session.exec(AddObject {
+            name: "a".into(),
+            object: NewObject::Path(VectorPath::rectangle(10.0, 10.0, 0.0)),
+            transform: place(0.0, 0.0),
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            _ => panic!("a"),
+        };
+        let b = match session.exec(AddObject {
+            name: "b".into(),
+            object: NewObject::Path(VectorPath::rectangle(10.0, 10.0, 0.0)),
+            transform: place(0.0, 0.0),
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            _ => panic!("b"),
+        };
+        session.clear_selection();
+
+        assert!(
+            session
+                .exec(ReorderObjectIds {
+                    ids: vec![a],
+                    movement: StackMove::Front,
+                })
+                .is_done()
+        );
+        assert!(session.selection().is_empty());
+        assert_eq!(session.document().stack_order(), vec![b, a]);
+        assert!(session.undo());
+        assert_eq!(session.document().stack_order(), vec![a, b]);
     }
 }

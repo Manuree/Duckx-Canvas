@@ -261,6 +261,9 @@ impl Editor {
             self.toggle_place_search(window, cx);
             return true;
         }
+        if self.handle_rename_shortcut(ev, window, cx) {
+            return true;
+        }
         if self.handle_group_shortcut(ev, cx) {
             return true;
         }
@@ -274,6 +277,47 @@ impl Editor {
             return true;
         }
         self.handle_focus_key(ev, window, cx)
+    }
+
+    fn handle_rename_shortcut(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = ev.keystroke.key.as_str();
+        let mods = ev.keystroke.modifiers;
+        if mods.control
+            || mods.platform
+            || mods.alt
+            || mods.shift
+            || !key.eq_ignore_ascii_case("f2")
+            || self.focus_keys_blocked()
+        {
+            return false;
+        }
+        if self.session.selection().len() != 1 {
+            return false;
+        }
+        let Some(target) = self.session.selection().iter().next() else {
+            return false;
+        };
+        match self.session.document().object_payload(target) {
+            Some(duckx_core::Payload::Frame(_)) => {
+                self.begin_frame_name_edit(target, window, cx);
+                true
+            }
+            Some(duckx_core::Payload::Node(node))
+                if !matches!(
+                    node.params,
+                    duckx_core::NodeParams::GroupInput | duckx_core::NodeParams::GroupOutput
+                ) =>
+            {
+                self.begin_node_name_edit(target, window, cx);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn handle_group_shortcut(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {

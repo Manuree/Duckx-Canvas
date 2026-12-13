@@ -3,14 +3,11 @@
 //! Decode, mirror, and re-encode run on a background thread. One selection
 //! shares a single undo step, applied when every image in that batch finishes.
 
-use std::sync::Arc;
 use std::thread;
 
 use duckx_render::DecodedImage;
 use gpui_duckx::ProgressBar;
-use image::imageops;
 
-use super::output_place::encode_rgba_png;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,52 +53,12 @@ pub(super) fn flip_encoded(
     decoded: Option<&DecodedImage>,
     axis: FlipAxis,
 ) -> Result<Vec<u8>, &'static str> {
-    let owned_decoded;
-    let decoded_ref = match decoded {
-        Some(d) => d,
-        None => {
-            owned_decoded = duckx_render::decode_image_bytes(bytes)
-                .map_err(|_| "Flip failed: image could not be opened")?;
-            &owned_decoded
-        }
+    let render_axis = match axis {
+        FlipAxis::Horizontal => duckx_render::FlipAxis::Horizontal,
+        FlipAxis::Vertical => duckx_render::FlipAxis::Vertical,
     };
-    let mut image = image::RgbaImage::from_raw(
-        decoded_ref.width,
-        decoded_ref.height,
-        decoded_ref.rgba.as_ref().to_vec(),
-    )
-    .ok_or("Flip failed: image could not be opened")?;
-    match axis {
-        FlipAxis::Horizontal => imageops::flip_horizontal_in_place(&mut image),
-        FlipAxis::Vertical => imageops::flip_vertical_in_place(&mut image),
-    }
-    if decoded_ref.extra_channels.is_empty() {
-        return encode_rgba_png(image.width(), image.height(), image.as_raw())
-            .ok_or("Flip failed: output could not be saved");
-    }
-    let w = image.width();
-    let h = image.height();
-    let mut extra_channels = Vec::with_capacity(decoded_ref.extra_channels.len());
-    for ch in &decoded_ref.extra_channels {
-        let Some(mut gray) = image::GrayImage::from_raw(w, h, ch.data.to_vec()) else {
-            return Err("Flip failed: invalid extra channel");
-        };
-        match axis {
-            FlipAxis::Horizontal => imageops::flip_horizontal_in_place(&mut gray),
-            FlipAxis::Vertical => imageops::flip_vertical_in_place(&mut gray),
-        }
-        extra_channels.push(duckx_render::ExtraChannel {
-            name: ch.name.clone(),
-            data: Arc::<[u8]>::from(gray.into_raw()),
-        });
-    }
-    let out = DecodedImage {
-        width: w,
-        height: h,
-        rgba: Arc::<[u8]>::from(image.into_raw()),
-        extra_channels,
-    };
-    duckx_render::encode_tiff(&out).map_err(|_| "Flip failed: output could not be saved")
+    duckx_render::flip_image_bytes(bytes, decoded, render_axis)
+        .map_err(|_| "Flip failed: image could not be processed")
 }
 
 impl Editor {
@@ -399,6 +356,7 @@ impl Editor {
 mod tests {
     use super::FlipAxis;
     use super::flip_encoded;
+    use super::super::output_place::encode_rgba_png;
 
     #[test]
     fn flip_horizontal_swaps_columns() {
@@ -406,7 +364,7 @@ mod tests {
             255, 0, 0, 255, // red
             0, 255, 0, 255, // green
         ];
-        let png = super::encode_rgba_png(2, 1, &rgba).expect("png");
+        let png = encode_rgba_png(2, 1, &rgba).expect("png");
         let flipped = flip_encoded(&png, None, FlipAxis::Horizontal).expect("flip");
         let image = image::load_from_memory(&flipped)
             .expect("decode")
@@ -421,7 +379,7 @@ mod tests {
             255, 0, 0, 255, // red
             0, 0, 255, 255, // blue
         ];
-        let png = super::encode_rgba_png(1, 2, &rgba).expect("png");
+        let png = encode_rgba_png(1, 2, &rgba).expect("png");
         let flipped = flip_encoded(&png, None, FlipAxis::Vertical).expect("flip");
         let image = image::load_from_memory(&flipped)
             .expect("decode")

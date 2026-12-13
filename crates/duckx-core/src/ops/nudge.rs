@@ -58,6 +58,13 @@ pub struct NudgeSelection {
     pub shift: bool,
 }
 
+/// Nudges the specified objects by `delta` in world units without reading or disturbing selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NudgeObjectIds {
+    pub ids: Vec<crate::ObjectId>,
+    pub delta: Vec2,
+}
+
 impl NudgeSelection {
     fn world_delta(&self, zoom: f32) -> Vec2 {
         let step = NudgeDistance::from_modifiers(self.control, self.shift).screen_px() / zoom;
@@ -71,6 +78,43 @@ fn nudge_targets(document: &Document, context: &Context) -> Vec<crate::ObjectId>
     selection_move_ids(document, &selected)
 }
 
+fn nudge_ids(session: &mut Session, target_ids: &[crate::ObjectId], delta: Vec2) -> OpResult<()> {
+    let ids = selection_move_ids(&session.document, target_ids);
+    if ids.is_empty() {
+        return OpResult::Rejected(OpReject::PollFailed);
+    }
+    let mut applied = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(before) = session.document.object(id).map(|object| object.transform()) else {
+            continue;
+        };
+        let mut after = before;
+        after.translation.x += delta.x;
+        after.translation.y += delta.y;
+        if session.document.set_transform(id, after) {
+            applied.push((id, before, after));
+        }
+    }
+    if applied.is_empty() {
+        return OpResult::Rejected(OpReject::PollFailed);
+    }
+
+    let next_epoch = session.next_epoch + 1;
+    if session.history.amend_nudge(&applied, next_epoch) {
+        session.discard_redo();
+        session.next_epoch = next_epoch;
+        session.epoch = next_epoch;
+        return OpResult::Done(());
+    }
+
+    let deltas = applied
+        .into_iter()
+        .map(|(id, before, after)| ObjectDelta::Transform { id, before, after })
+        .collect();
+    session.commit(CommittedEdit::Nudge, deltas);
+    OpResult::Done(())
+}
+
 impl OneShot for NudgeSelection {
     type Output = ();
 
@@ -79,41 +123,24 @@ impl OneShot for NudgeSelection {
     }
 
     fn execute(self, session: &mut Session) -> OpResult<()> {
-        let ids = nudge_targets(&session.document, &session.context);
-        if ids.is_empty() {
-            return OpResult::Rejected(OpReject::PollFailed);
-        }
+        let selected: Vec<_> = session.context.selection().iter().collect();
         let delta = self.world_delta(session.context.viewport().zoom());
-        let mut applied = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(before) = session.document.object(id).map(|object| object.transform()) else {
-                continue;
-            };
-            let mut after = before;
-            after.translation.x += delta.x;
-            after.translation.y += delta.y;
-            if session.document.set_transform(id, after) {
-                applied.push((id, before, after));
-            }
-        }
-        if applied.is_empty() {
-            return OpResult::Rejected(OpReject::PollFailed);
-        }
+        nudge_ids(session, &selected, delta)
+    }
+}
 
-        let next_epoch = session.next_epoch + 1;
-        if session.history.amend_nudge(&applied, next_epoch) {
-            session.discard_redo();
-            session.next_epoch = next_epoch;
-            session.epoch = next_epoch;
-            return OpResult::Done(());
-        }
+impl OneShot for NudgeObjectIds {
+    type Output = ();
 
-        let deltas = applied
-            .into_iter()
-            .map(|(id, before, after)| ObjectDelta::Transform { id, before, after })
-            .collect();
-        session.commit(CommittedEdit::Nudge, deltas);
-        OpResult::Done(())
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        self.delta.x.is_finite()
+            && self.delta.y.is_finite()
+            && (self.delta.x != 0.0 || self.delta.y != 0.0)
+            && !selection_move_ids(document, &self.ids).is_empty()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        nudge_ids(session, &self.ids, self.delta)
     }
 }
 
@@ -370,6 +397,26 @@ mod tests {
             OpResult::Rejected(OpReject::PollFailed)
         );
         assert_eq!(session.history().len(), len);
+        assert_eq!(translation(&session, id), Vec2::ZERO);
+    }
+
+    #[test]
+    fn nudge_object_ids_works_with_empty_selection_and_undoes() {
+        let mut session = session();
+        let id = add_rect(&mut session, "box", Vec2::ZERO);
+        session.clear_selection();
+
+        assert!(
+            session
+                .exec(NudgeObjectIds {
+                    ids: vec![id],
+                    delta: Vec2::new(15.0, -5.0),
+                })
+                .is_done()
+        );
+        assert!(session.selection().is_empty());
+        assert_eq!(translation(&session, id), Vec2::new(15.0, -5.0));
+        assert!(session.undo());
         assert_eq!(translation(&session, id), Vec2::ZERO);
     }
 }

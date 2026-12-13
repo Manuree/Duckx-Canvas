@@ -317,7 +317,7 @@ impl Editor {
                     self.nodes.output_popover == Some((obj_id, OutputPopoverKind::Delay));
                 let auto_save_open =
                     self.nodes.output_popover == Some((obj_id, OutputPopoverKind::AutoSave));
-                let has_image_input = doc.connection_to_input(obj_id, SocketKey::IMAGE).is_some();
+                let has_image_input = doc.effective_input(obj_id, SocketKey::IMAGE).is_some();
                 let external_image_preview =
                     !doc.connected_image_preview_targets(obj_id).is_empty();
                 let save_path_invalid = !has_path || path_missing;
@@ -663,6 +663,43 @@ impl Editor {
 
                 card = card.child(NodeField::custom("output-actions", actions_row));
 
+                let format_options: Vec<DropdownOption> = OutputImageFormat::ALL
+                    .into_iter()
+                    .map(|fmt| {
+                        let mut opt = DropdownOption::new(fmt.as_str(), fmt.label())
+                            .icon(fmt.icon())
+                            .trailing(format!(".{}", fmt.extension()));
+                        if fmt == OutputImageFormat::Tiff {
+                            opt = opt.description("Multi-channel · Custom alpha");
+                        } else if fmt == OutputImageFormat::Exr {
+                            opt = opt.description("HDR · Custom channels");
+                        }
+                        opt
+                    })
+                    .collect();
+                card = card.child(
+                    NodeField::dropdown_options(
+                        "format",
+                        format_options,
+                        Some(SharedString::from(settings.format.as_str())),
+                    )
+                    .label("Format")
+                    .icon(settings.format.icon())
+                    .menu_width(px(210.0 * ui_scale))
+                    .tooltip("Output file format (switching updates the save extension)")
+                    .on_select({
+                        let view = view.clone();
+                        move |val, _, cx| {
+                            let Some(next_fmt) = OutputImageFormat::parse(val.as_ref()) else {
+                                return;
+                            };
+                            view.update(cx, |this, cx| {
+                                this.set_output_format(obj_id, next_fmt, cx);
+                            });
+                        }
+                    }),
+                );
+
                 // Status / progress line.
                 let mut showed_idle_dims = false;
                 if let Some(sink) = sink {
@@ -697,56 +734,57 @@ impl Editor {
                             ));
                         }
                         SinkEvalUiState::Idle => {
-                            if let Some((pw, ph)) = sink.preview_dims {
+                            if let Some(pw_ph) = sink.preview_dims {
                                 showed_idle_dims = true;
-                                let mut label = if let Some((fw, fh)) = sink.full_dims {
-                                    if (pw, ph) != (fw, fh) {
-                                        format!(
-                                            "{}{}x{} (full {fw}x{fh})",
-                                            if sink.dirty { "Stale • " } else { "" },
-                                            pw,
-                                            ph
-                                        )
-                                    } else {
-                                        format!(
-                                            "{}{fw}x{fh}{}",
-                                            if sink.dirty { "Stale • " } else { "" },
-                                            sink.last_elapsed_ms
-                                                .map(|ms| format!(" • {ms}ms"))
-                                                .unwrap_or_default()
-                                        )
-                                    }
-                                } else {
-                                    format!("{pw}x{ph}")
-                                };
-                                if sink.extra_channel_names.len() == 1 {
-                                    label.push_str(&format!(
-                                        " • +1 ch ({})",
-                                        sink.extra_channel_names[0]
-                                    ));
-                                } else if sink.extra_channel_names.len() > 1 {
-                                    label.push_str(&format!(
-                                        " • +{} ch",
-                                        sink.extra_channel_names.len()
-                                    ));
+                                let info = format_output_image_info(
+                                    pw_ph,
+                                    sink.full_dims,
+                                    sink.dirty,
+                                    sink.last_elapsed_ms,
+                                    sink.has_transparency,
+                                    &sink.extra_channel_names,
+                                );
+                                card = card.child(
+                                    NodeField::display("info", info.summary)
+                                        .show_label(false)
+                                        .tooltip(info.tooltip),
+                                );
+                                if let Some(ch_detail) = info.channels_detail {
+                                    let sizes = action_theme.control_sizes(density);
+                                    let detail_box = gpui::div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(sizes.inset_x_compact))
+                                        .py(px(3.0 * ui_scale))
+                                        .rounded(px(action_theme
+                                            .frame
+                                            .radius(gpui_duckx::FrameTier::Small)))
+                                        .bg(gpui_duckx::to_hsla(action_theme.field.bg))
+                                        .border_1()
+                                        .border_color(gpui_duckx::to_hsla(
+                                            action_theme.field.border,
+                                        ))
+                                        .child(
+                                            UiText::new(ch_detail)
+                                                .xs()
+                                                .mono()
+                                                .secondary()
+                                                .theme(action_theme.clone()),
+                                        );
+                                    card = card.child(NodeField::custom("channels-info", detail_box));
                                 }
-                                card =
-                                    card.child(NodeField::display("info", label).show_label(false));
                             }
                             if !sink.extra_channel_names.is_empty()
-                                && let Some(ref save_path) = settings.auto_save_path
+                                && !settings.format.supports_custom_channels()
                             {
-                                let ext = std::path::Path::new(save_path)
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(|s| s.to_ascii_lowercase());
-                                if !matches!(ext.as_deref(), Some("tif" | "tiff" | "exr")) {
-                                    card = card.child(NodeField::status(
-                                        "ch-fmt-warn",
-                                        NodeStatusKind::Warning,
-                                        "Use .tif or .exr to keep custom channels",
-                                    ));
-                                }
+                                card = card.child(NodeField::status(
+                                    "ch-fmt-warn",
+                                    NodeStatusKind::Warning,
+                                    format!(
+                                        "{} drops custom channels (use TIFF or EXR)",
+                                        settings.format.label()
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -1147,5 +1185,106 @@ impl Editor {
             _ => {}
         }
         card
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutputImageInfoDisplay {
+    summary: String,
+    channels_detail: Option<String>,
+    tooltip: String,
+}
+
+fn format_output_image_info(
+    (pw, ph): (u32, u32),
+    full_dims: Option<(u32, u32)>,
+    dirty: bool,
+    elapsed_ms: Option<u64>,
+    has_transparency: bool,
+    extra_channel_names: &[String],
+) -> OutputImageInfoDisplay {
+    let base_label = if has_transparency { "RGBA" } else { "RGB" };
+    let total_channels = 3 + usize::from(has_transparency) + extra_channel_names.len();
+    let stale_prefix = if dirty { "Stale • " } else { "" };
+
+    let (dims_part, elapsed_part) = if let Some((fw, fh)) = full_dims {
+        if (pw, ph) != (fw, fh) {
+            (format!("{stale_prefix}{pw}x{ph} (full {fw}x{fh})"), String::new())
+        } else {
+            (
+                format!("{stale_prefix}{fw}x{fh}"),
+                elapsed_ms
+                    .map(|ms| format!(" • {ms}ms"))
+                    .unwrap_or_default(),
+            )
+        }
+    } else {
+        (format!("{stale_prefix}{pw}x{ph}"), String::new())
+    };
+
+    if extra_channel_names.is_empty() {
+        let summary = format!("{dims_part} • {total_channels} ch ({base_label}){elapsed_part}");
+        OutputImageInfoDisplay {
+            tooltip: summary.clone(),
+            summary,
+            channels_detail: None,
+        }
+    } else {
+        let summary = format!("{dims_part} • {total_channels} ch{elapsed_part}");
+        let joined = extra_channel_names.join(", ");
+        let channels_detail = format!("{base_label} + {joined}");
+        let tooltip = format!("{dims_part} • {total_channels} ch ({channels_detail}){elapsed_part}");
+        OutputImageInfoDisplay {
+            summary,
+            channels_detail: Some(channels_detail),
+            tooltip,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_output_image_info;
+
+    #[test]
+    fn output_image_info_shows_channel_count_and_custom_names() {
+        let opaque = format_output_image_info((1024, 1024), Some((1024, 1024)), false, Some(12), false, &[]);
+        assert_eq!(opaque.summary, "1024x1024 • 3 ch (RGB) • 12ms");
+        assert_eq!(opaque.channels_detail, None);
+
+        let transparent = format_output_image_info((512, 512), Some((1024, 1024)), true, Some(8), true, &[]);
+        assert_eq!(
+            transparent.summary,
+            "Stale • 512x512 (full 1024x1024) • 4 ch (RGBA)"
+        );
+        assert_eq!(transparent.channels_detail, None);
+
+        let one_custom = format_output_image_info(
+            (1024, 1024),
+            Some((1024, 1024)),
+            false,
+            Some(15),
+            false,
+            &["Alpha 1".to_string()],
+        );
+        assert_eq!(one_custom.summary, "1024x1024 • 4 ch • 15ms");
+        assert_eq!(one_custom.channels_detail.as_deref(), Some("RGB + Alpha 1"));
+
+        let multi_custom = format_output_image_info(
+            (512, 512),
+            Some((1024, 1024)),
+            false,
+            None,
+            true,
+            &["Roughness".to_string(), "Metallic".to_string()],
+        );
+        assert_eq!(
+            multi_custom.summary,
+            "512x512 (full 1024x1024) • 6 ch"
+        );
+        assert_eq!(
+            multi_custom.channels_detail.as_deref(),
+            Some("RGBA + Roughness, Metallic")
+        );
     }
 }

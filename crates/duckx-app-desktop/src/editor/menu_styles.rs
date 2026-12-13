@@ -147,6 +147,23 @@ impl Editor {
 
     pub(crate) fn group_selection(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<ObjectId> = self.session.selection().iter().collect();
+        let node_count = ids
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    self.session.document().object_payload(id),
+                    Some(Payload::Node(_))
+                )
+            })
+            .count();
+        if node_count >= 2 {
+            if self.session.exec(GroupNodes { ids }).is_done() {
+                cx.notify();
+            } else {
+                self.show_toast(SnackbarKind::Info, "Couldn't group nodes", cx);
+            }
+            return;
+        }
         if self.session.exec(GroupObjects { ids }).is_done() {
             cx.notify();
         } else {
@@ -156,7 +173,9 @@ impl Editor {
 
     pub(crate) fn ungroup_selection(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.session.selection().active().filter(|&id| {
-            is_group(self.session.document(), id) && self.session.selection().len() == 1
+            self.session.selection().len() == 1
+                && (is_group(self.session.document(), id)
+                    || is_node_group(self.session.document(), id))
         }) else {
             self.show_toast(SnackbarKind::Info, "Select one group to ungroup", cx);
             return;
@@ -197,31 +216,38 @@ impl Editor {
 
     fn group_menu_item(&self) -> Option<ContextMenuItem> {
         let ids: Vec<ObjectId> = self.session.selection().iter().collect();
-        let can_group = ids.len() >= 2
-            && ids.iter().all(|&id| {
-                self.session.document().object(id).is_some()
-                    && !matches!(
-                        self.session.document().object_payload(id),
-                        Some(Payload::Frame(_))
-                    )
-            });
-        let can_ungroup = ids.len() == 1 && is_group(self.session.document(), ids[0]);
-        if !can_group && !can_ungroup {
-            return None;
-        }
-        if can_ungroup {
-            Some(
+        let document = self.session.document();
+        if ids.len() == 1 && (is_group(document, ids[0]) || is_node_group(document, ids[0])) {
+            return Some(
                 ContextMenuItem::action("ungroup", "Ungroup")
                     .with_icon("layers-linked")
                     .with_shortcut("Ctrl+Shift+G"),
-            )
-        } else {
-            Some(
-                ContextMenuItem::action("group", "Group")
-                    .with_icon("layers-intersect")
-                    .with_shortcut("Ctrl+G"),
-            )
+            );
         }
+        let node_count = ids
+            .iter()
+            .filter(|&&id| matches!(document.object_payload(id), Some(Payload::Node(_))))
+            .count();
+        if node_count >= 2 {
+            return Some(
+                ContextMenuItem::action("group", "Node Group")
+                    .with_icon("box")
+                    .with_shortcut("Ctrl+G"),
+            );
+        }
+        let can_group = ids.len() >= 2
+            && ids.iter().all(|&id| {
+                document.object(id).is_some()
+                    && !matches!(document.object_payload(id), Some(Payload::Frame(_)))
+            });
+        if !can_group {
+            return None;
+        }
+        Some(
+            ContextMenuItem::action("group", "Group")
+                .with_icon("layers-intersect")
+                .with_shortcut("Ctrl+G"),
+        )
     }
 
     fn clipping_mask_menu_item(&self) -> Option<ContextMenuItem> {
@@ -720,7 +746,8 @@ impl Editor {
                     .and_then(|m| m.target)
                     .or_else(|| self.session.selection().active());
                 if let Some(group_id) = target
-                    && is_group(self.session.document(), group_id)
+                    && (is_group(self.session.document(), group_id)
+                        || is_node_group(self.session.document(), group_id))
                 {
                     self.enter_group_level(group_id, None, cx);
                 }
@@ -754,6 +781,18 @@ impl Editor {
             "rename_frame" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.begin_frame_name_edit(target, window, cx);
+                }
+                return;
+            }
+            "rename_node" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.begin_node_name_edit(target, window, cx);
+                }
+                return;
+            }
+            "configure_node_group" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.open_node_group_editor(target, cx);
                 }
                 return;
             }
@@ -1016,7 +1055,36 @@ impl Editor {
 
         let mut items = Vec::new();
         if !multi && matches!(payload, Some(Payload::Frame(_))) {
-            items.push(ContextMenuItem::action("rename_frame", "Rename Frame").with_icon("pencil"));
+            items.push(
+                ContextMenuItem::action("rename_frame", "Rename Frame")
+                    .with_icon("pencil")
+                    .with_shortcut("F2"),
+            );
+            items.push(ContextMenuItem::Separator);
+        }
+        if !multi
+            && let Some(Payload::Node(node)) = &payload
+            && !matches!(
+                node.params,
+                duckx_core::NodeParams::GroupInput | duckx_core::NodeParams::GroupOutput
+            )
+        {
+            let rename_label = if node.kind() == duckx_core::NodeKind::NodeGroup {
+                "Rename Group"
+            } else {
+                "Rename Node"
+            };
+            items.push(
+                ContextMenuItem::action("rename_node", rename_label)
+                    .with_icon("pencil")
+                    .with_shortcut("F2"),
+            );
+            if node.kind() == duckx_core::NodeKind::NodeGroup {
+                items.push(
+                    ContextMenuItem::action("configure_node_group", "Group Interface…")
+                        .with_icon("adjustments"),
+                );
+            }
             items.push(ContextMenuItem::Separator);
         }
         if !multi && let Some(Payload::CopyFiles(cf)) = &payload {
@@ -1091,12 +1159,14 @@ impl Editor {
         items.push(ContextMenuItem::Separator);
 
         if let Some(item) = self.group_menu_item() {
-            if !multi && is_group(document, target) {
+            if !multi && (is_group(document, target) || is_node_group(document, target)) {
                 items.push(
                     ContextMenuItem::action("group_enter", "Edit Group")
                         .with_icon("layers-intersect")
                         .with_shortcut("Double-click"),
                 );
+            }
+            if !multi && is_group(document, target) {
                 items.push(ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"));
             }
             items.push(item);

@@ -21,6 +21,13 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ---
 
+## 📚 Documentation
+
+- **[Desktop (GUI) User Guide](docs/GUI.md)** — Installation, canvas navigation, tools, vector editing, image workflows, Node Graph & Object Sockets, AI Translate, themes, and shortcuts.
+- **[CLI & MCP Server Guide (`duckx-cli`)](docs/CLI.md)** — Headless `.duckx` v2 automation, JSON command batches (`exec`), layout linting, multi-format export, node rendering, and stdio MCP server recipes.
+
+---
+
 ## ✨ Key Features
 
 ### 🚀 1. GPU-Accelerated Infinite Canvas
@@ -36,7 +43,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Live Markdown (`MarkdownObject`):** Write and render formatted Markdown documents side-by-side directly on the infinite canvas.
 *   **Bookmark Cards (`BookmarkObject`):** Create visual links and bookmark boxes that resize dynamically to fit their labels, with a jump list for quick navigation.
 *   **Grouping Frames & Persistent Groups (`FrameObject` / `Group`):** Create visual Frame boundaries to organize and sync objects (**Append** / **Update from** / **Update to**), group multi-object selections (`Ctrl/Cmd+G` / `Ctrl/Cmd+Shift+G`) with double-click isolation editing, and apply vector **Clipping Masks** (`Make` / `Release Clipping Mask`).
-*   **Object Links:** Connect two objects with a link tool, and embed hyperlinks on objects for external references.
+*   **Embedded Hyperlinks:** Attach URLs to supported canvas objects via the ObjectBar Link popover, with a clickable `Go to link` badge on hover.
 *   **Shapes & Vector Art:**
     *   *Rectangle:* Corner rounding (radius) and dashed border adjustments.
     *   *Circle/Ellipse:* Customizable circle bounds and properties.
@@ -64,7 +71,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Vector Path Editor & Pathfinder:** Toggle edit mode to modify Bezier paths directly (`Add/delete` anchors, control handles, curve-aware Round Corner), convert **Text to Vector Outline**, and run **Pathfinder / Boolean** operations (`Unite`, `Subtract`, `Intersect`, `Exclude`, `Divide`, `Trim`, `Merge`, `Crop`, `Outline Stroke`).
 *   **Interactive Transform & Smart Guides:** Select, scale, and rotate objects with tight-bounds **Snapping & Smart Guides** (edge, center, anchor, and grid snapping; hold `Alt` to expand drafts from center or bypass snap, hold `Shift` to constrain aspect ratio).
 *   **Z-Order Controls:** Bring to Front / Forward / Send Backward / Back from the context menu.
-*   **Find:** Search text objects on the canvas with `Ctrl/Cmd+F`.
+*   **Align, Distribute & Nudge:** Align to Selection, Parent Frame, or a designated **Key Object**, distribute objects evenly, and nudge by `10px` (`Arrow`), `1px` (`Ctrl+Arrow`), or `100px` (`Shift+Arrow`).
 *   **Style Clipboard:** Copy and paste styles between objects (`Ctrl/Cmd+Alt+C` / `V`), with Style Presets, recent styles per tool, and “Select Same Style” selection.
 *   **Global Screen Eyedropper:** Sample any color pixel from your screen globally and apply it instantly to canvas fills, strokes, or theme presets.
 *   **Undo / Redo:** Full history stack (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` / `Y`).
@@ -89,13 +96,18 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ### 🧩 9. Node-Based Compositing Editor
 *   **Visual Node Graph:** Place and wire up processing nodes directly on the infinite canvas. Drag connections between input/output sockets, with wired values always overriding a node's own body fields, and multi-input sockets (rendered as squares) that accept more than one incoming connection.
-*   **Image Processing Nodes:** `Image Input`, `Image Output` (with live preview and optional auto-save), `Blank`, `RgbColor`, `Channels` (split/combine RGBA), `Resize Image`, `HSL`, `Levels`, `Threshold`, `ChromaKey`, `Filters` (Emboss, Box/Gaussian Blur, Sharpen, Sobel, Laplace, Prewitt, Noise Reduction, Edge One/Detection), `Invert`, `Transform`, `Blending Effect` (Normal, Multiply, Screen, Overlay, Darken, Lighten), and `Mix` (uniform factor blend or per-pixel image-mask blend).
-*   **Math & Utility Nodes:** `Value`, `Output`, `Math` (add/subtract/multiply/divide), `Vector XY`, `Sum` (totals any number of connected values), `Logic Node`, and `Node Group`.
+*   **Image Processing Nodes:** `Image Input`, `Image Output` (with live preview and optional auto-save), `Blank`, `RgbColor`, `Channels` (split/combine RGBA + custom alpha channels), `Resize Image`, `HSL`, `Levels`, `Threshold`, `ChromaKey`, `Filters` (Emboss, Box/Gaussian Blur, Sharpen, Sobel, Laplace, Edge Detect), `Invert`, `Transform`, `Blending Effect` (Normal, Multiply, Screen, Overlay, Darken, Lighten), `Mix` (uniform factor or per-pixel image-mask blend), `Depth of Field`, and `Rasterize`.
+*   **Path, Math & Utility Nodes:** `Create Outline`, `Fill & Stroke`, `Value`, `Output`, `Math` (add/subtract/multiply/divide), `Vector XY`, `Sum` (totals any number of connected values), `Logic Node`, and `Node Group`.
 *   **Incremental Graph Evaluation:** A topologically scheduled, cache-invalidated engine recomputes only the affected subgraph on each change, with background-threaded preview baking for `Image Output` sinks.
 *   Node graphs are saved and restored as part of the native `.duckx` format.
-*   **Planned — Object Sockets:** Every object (Text, Image, Shapes, …) will expose typed inputs/outputs. Sockets stay hidden for a minimal canvas: run *Connect Output*, drag onto a target, and pick a compatible input from a popup.
+*   **Object Sockets:** Canvas objects (`Path`, `Draw`, `Line`, `ComicGrid`, `Image`, `Text`, `SVG`, `Group`) expose `Object` sockets via **Pull Socket** in the ObjectBar or Node toolbar so you can wire canvas items straight into `Rasterize` or `Node Group`, and wire `Image Output` `RGBA` back into `Image` objects for live updates.
 
-### ⌨️ 10. Keyboard Shortcuts
+### 💻 10. Headless CLI & MCP Server (`duckx-cli`)
+*   **Zero-GUI Automation:** Create, inspect, query, edit, lint (`--strict`), rasterize, and export `.duckx` v2 packages and image-processing node graphs headlessly from scripts or CI.
+*   **JSON Command Batches (`exec`):** Execute atomic multi-step edits with `"as"` / `"$alias"` object wiring, `stack_layout` / `place_relative`, multi-format `export` (`png`, `jpg`, `webp`, `bmp`), `render-node` (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`), and local `ocr`.
+*   **Built-in MCP Server (`duckx-cli mcp`):** Stdio JSON-RPC 2.0 server with workspace sandboxing (`--allow-dir` / `--no-fs`), checkpoints/rollback, and inline preview rendering. See the **[CLI & MCP Guide](docs/CLI.md)**.
+
+### ⌨️ 11. Keyboard Shortcuts
 
 | Shortcut | Action |
 |----------|--------|
@@ -103,19 +115,20 @@ The application follows the **Floating Island UI** design concept, providing a p
 | `A` | Select Points (path edit mode) |
 | `Tab` | Toggle Object / Edit mode |
 | `Shift+A` | Search canvas objects and nodes to place |
+| `F2` | Rename selected Frame or Node |
 | `Ctrl/Cmd+Z` / `Shift+Z` / `Y` | Undo / Redo |
-| `Ctrl/Cmd+N` / `O` / `S` | New / Open / Save |
+| `Ctrl/Cmd+N` / `O` / `S` / `Shift+S` | New / Open / Save / Save As |
 | `Ctrl/Cmd+C` / `X` / `V` | Copy / Cut / Paste objects |
 | `Ctrl/Cmd+Shift+V` | Paste objects at original position |
-| `Ctrl/Cmd+D` | Duplicate selection |
-| `Ctrl/Cmd+G` / `Ctrl/Cmd+Shift+G` | Group / Ungroup |
+| `Ctrl/Cmd+D` / `Ctrl/Cmd+Shift+D` | Duplicate selection / Duplicate node keeping incoming wires |
+| `Ctrl/Cmd+G` / `Ctrl/Cmd+Shift+G` | Group (or create Node Group) / Ungroup |
 | `Ctrl/Cmd+Alt+C` / `V` | Copy / Paste style |
-| `Ctrl/Cmd+F` | Find |
 | `Ctrl/Cmd+0` | Reset zoom to 100% |
 | `F` | Focus viewport on selection |
 | `Space` | Quick Look (images) |
 | `Delete` / `Backspace` / `X` | Delete |
-| `Shift` / `Alt` (gestures) | Constrain aspect/axis (`Shift`); expand from center or bypass snap (`Alt`) |
+| `Arrow` / `Ctrl+Arrow` / `Shift+Arrow` | Nudge `10px` / `1px` / `100px` |
+| `Shift` / `Ctrl` / `Alt` (gestures) | Constrain square/axis or unlock aspect (`Shift`); scale content & styles on resize (`Ctrl`); draw from center or bypass snap (`Alt`) |
 | `Esc` | Cancel drafts / close modals |
 
 ---
@@ -139,9 +152,9 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ## 📥 Installation
 
-You can install Duckx Canvas for the current user with the one-line installer. It downloads `duckx-canvas-windows-x64.zip` and the matching SHA-256 file from the latest GitHub release, then copies `duckx-canvas.exe` and `assets/` to `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can replace the app. Close Duckx Canvas before installing over an existing copy.
+You can install Duckx Canvas for the current user with the one-line installer. By default, it downloads `duckx-canvas-windows-x64.zip` and its matching `.sha256` from the latest GitHub release, then installs **`duckx-canvas.exe`**, **`duckx-cli.exe`**, and **`assets/`** into `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can update both the app and `duckx-cli.exe`. Close Duckx Canvas and any running `duckx-cli` / MCP server processes before installing over an existing copy.
 
-### 🪟 Windows (via PowerShell or curl)
+### 🪟 Windows (GUI + CLI, via PowerShell or curl)
 Open PowerShell and run:
 ```powershell
 irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 | iex
@@ -151,8 +164,18 @@ irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 | ie
 curl.exe -sSfL https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 -o install.ps1 && powershell -ExecutionPolicy Bypass -File install.ps1 && del install.ps1
 ```
 
+#### CLI-Only or Pinned-Version Install (PowerShell)
+If you only need `duckx-cli.exe` (downloads the lightweight `duckx-cli-windows-x64.zip` archive) or want a specific release tag:
+```powershell
+# CLI + MCP server only
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -CliOnly
+
+# Pin a specific release version
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -Version v0.5.3
+```
+
 ---
-### 🔨 Build from Source
+### 🔨 Build from Source & Package a Release
 
 **Prerequisites:** [Rust](https://rustup.rs) (1.100+), [Git for Windows](https://git-scm.com), PowerShell 5.1+.
 
@@ -171,9 +194,14 @@ cargo run -p gpui-duckx-story
 cargo run -p duckx-app-desktop --release
 cargo run -p duckx-cli -- --help
 
-# Optional: zip a Windows release (duckx-canvas.exe + assets/ + .sha256)
+# 4. Build & package Windows release archives into dist/
+#    Produces:
+#      dist/duckx-canvas-windows-x64.zip (+ .sha256)  [GUI + CLI + assets]
+#      dist/duckx-cli-windows-x64.zip    (+ .sha256)  [CLI only]
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
+
+Useful packaging flags: `-SkipBuild` (re-pack existing `target/release` binaries) and `-CliOnly` (build & pack only `duckx-cli-windows-x64.zip`). Pushing a `v*.*.*` git tag also triggers [`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml) to build and upload all four release assets to GitHub Releases automatically.
 
 > **Reusable UI Kit (`gpui-duckx`):** Duckx Canvas's Canvas & Floating Island component library lives in [`crates/gpui-duckx`](crates/gpui-duckx/README.md) so you can reuse the same UI kit in other GPUI applications.
 
@@ -186,7 +214,7 @@ Third-party components keep their own licenses; they are listed in [`THIRD_PARTY
 ---
 ### 🗑️ Uninstallation
 
-If you wish to remove Duckx Canvas, close the app first. The script removes `%USERPROFILE%\.duckx-canvas\bin`, the Start Menu shortcut, and the User PATH entry. Settings in `%APPDATA%\Duckx\DuckxCanvas` stay on disk.
+Close Duckx Canvas and any running `duckx-cli` / MCP server processes first. The script removes `%USERPROFILE%\.duckx-canvas\bin` (including `duckx-canvas.exe`, `duckx-cli.exe`, and `assets/`), the Start Menu shortcut, and the User PATH entry. Settings in `%APPDATA%\Duckx\DuckxCanvas` stay on disk.
 
 #### Windows (PowerShell):
 ```powershell

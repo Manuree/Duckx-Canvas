@@ -106,18 +106,17 @@ fn hash_chain(
     };
     match payload {
         Payload::Node(node) if matches!(node.params, NodeParams::FillStroke { .. }) => {
-            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::PATH) {
-                hash_chain(doc, conn.from_object, seen, hasher);
+            for key in [
+                SocketKey::PATH,
+                SocketKey::FILL,
+                SocketKey::STROKE,
+                SocketKey::WIDTH,
+            ] {
+                if let Some((from_object, _)) = doc.effective_input(id, key) {
+                    hash_chain(doc, from_object, seen, hasher);
+                }
             }
-            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::FILL) {
-                hash_chain(doc, conn.from_object, seen, hasher);
-            }
-            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::STROKE) {
-                hash_chain(doc, conn.from_object, seen, hasher);
-            }
-            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::WIDTH) {
-                hash_chain(doc, conn.from_object, seen, hasher);
-            }
+            let _ = node;
         }
         Payload::Node(node) if matches!(node.params, NodeParams::CreateOutline { .. }) => {
             if let Some((text_id, _)) = doc.connected_text_source(id) {
@@ -186,13 +185,13 @@ fn resolve_geometry(
             outline_path(doc, id, default_font_family, extra_fonts)
         }
         Payload::Node(node) if matches!(node.params, NodeParams::FillStroke { .. }) => {
-            let Some((_, conn)) = doc.connection_to_input(id, SocketKey::PATH) else {
+            let Some((from_object, _)) = doc.effective_input(id, SocketKey::PATH) else {
                 return Err("Connect a Path".to_string());
             };
             let params = node.params.clone();
             let mut path = resolve_geometry(
                 doc,
-                conn.from_object,
+                from_object,
                 seen,
                 default_font_family,
                 extra_fonts,
@@ -244,17 +243,14 @@ fn apply_paint(doc: &Document, node_id: ObjectId, params: &NodeParams, path: &mu
 }
 
 fn wired_color(doc: &Document, node_id: ObjectId, key: SocketKey) -> Option<Rgba> {
-    let (_, conn) = doc.connection_to_input(node_id, key)?;
-    match doc.object_payload(conn.from_object)? {
-        Payload::Text(text) if conn.from_socket == SocketKey::COLOR => Some(text.color),
-        _ => None,
-    }
+    let (from_object, from_socket) = doc.effective_input(node_id, key)?;
+    doc.eval_color_output(from_object, from_socket)
 }
 
 fn wired_number(doc: &Document, node_id: ObjectId, key: SocketKey) -> Option<f32> {
-    let (_, conn) = doc.connection_to_input(node_id, key)?;
+    let (from_object, from_socket) = doc.effective_input(node_id, key)?;
     let value = doc
-        .eval_lightweight_output(conn.from_object, conn.from_socket)?
+        .eval_lightweight_output(from_object, from_socket)?
         .as_number()?;
     value.is_finite().then_some(value)
 }
@@ -363,5 +359,151 @@ mod tests {
             .unwrap();
         let err = styled_path_from_fill_stroke(&doc, node_id, "Google Sans", &[]).unwrap_err();
         assert_eq!(err, "Connect a Path");
+    }
+
+    #[test]
+    fn fill_stroke_via_node_group_matches_direct_text_and_color_input() {
+        use duckx_core::{NodeGroupData, SocketDir, SocketType};
+
+        let mut direct_doc = Document::new();
+        let mut text = duckx_core::Text::new("Hi");
+        text.color = Rgba::new(0.8, 0.15, 0.25, 1.0);
+        text.font_size = 36.0;
+        let t_direct = direct_doc
+            .add_text("T", text.clone(), Transform2D::IDENTITY, None)
+            .unwrap();
+        let out_direct = direct_doc
+            .add_node(
+                "Outline",
+                NodePayload::new(NodeKind::CreateOutline),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let fill_direct = direct_doc
+            .add_node(
+                "Fill",
+                NodePayload::new(NodeKind::FillStroke),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        direct_doc
+            .connect(t_direct, SocketKey::TEXT, out_direct, SocketKey::TEXT)
+            .unwrap();
+        direct_doc
+            .connect(out_direct, SocketKey::PATH, fill_direct, SocketKey::PATH)
+            .unwrap();
+        direct_doc
+            .connect(t_direct, SocketKey::COLOR, fill_direct, SocketKey::FILL)
+            .unwrap();
+        let direct_path =
+            styled_path_from_fill_stroke(&direct_doc, fill_direct, "Google Sans", &[]).unwrap();
+
+        let mut group_doc = Document::new();
+        let t_group = group_doc
+            .add_text("T", text, Transform2D::IDENTITY, None)
+            .unwrap();
+        let group = group_doc
+            .add_node(
+                "Group",
+                NodePayload::new(NodeKind::NodeGroup),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let gin = group_doc
+            .add_node(
+                "Group Input",
+                NodePayload::new(NodeKind::GroupInput),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let gout = group_doc
+            .add_node(
+                "Group Output",
+                NodePayload::new(NodeKind::GroupOutput),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let out_in = group_doc
+            .add_node(
+                "Outline",
+                NodePayload::new(NodeKind::CreateOutline),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let fill_in = group_doc
+            .add_node(
+                "Fill",
+                NodePayload::new(NodeKind::FillStroke),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let mut data = NodeGroupData::default();
+        let k_text = data
+            .add_custom_port(SocketDir::In, SocketType::Text, "Text")
+            .unwrap();
+        let k_col = data
+            .add_custom_port(SocketDir::In, SocketType::Color, "Color")
+            .unwrap();
+        let k_path = data
+            .add_custom_port(SocketDir::Out, SocketType::Path, "Path")
+            .unwrap();
+        let duckx_core::Payload::Node(mut gp) = group_doc.object_payload(group).unwrap() else {
+            panic!();
+        };
+        gp.params = NodeParams::NodeGroup(data);
+        group_doc.replace_payload(group, duckx_core::Payload::Node(gp));
+
+        group_doc
+            .connect(t_group, SocketKey::TEXT, group, k_text)
+            .unwrap();
+        group_doc
+            .connect(t_group, SocketKey::COLOR, group, k_col)
+            .unwrap();
+        group_doc
+            .connect(gin, k_text, out_in, SocketKey::TEXT)
+            .unwrap();
+        group_doc
+            .connect(out_in, SocketKey::PATH, fill_in, SocketKey::PATH)
+            .unwrap();
+        group_doc
+            .connect(gin, k_col, fill_in, SocketKey::FILL)
+            .unwrap();
+        group_doc
+            .connect(fill_in, SocketKey::PATH, gout, k_path)
+            .unwrap();
+        let outer_fill = group_doc
+            .add_node(
+                "OuterFill",
+                NodePayload::new(NodeKind::FillStroke),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        group_doc
+            .connect(group, k_path, outer_fill, SocketKey::PATH)
+            .unwrap();
+        group_doc
+            .connect(t_group, SocketKey::COLOR, outer_fill, SocketKey::FILL)
+            .unwrap();
+
+        let grouped_inner =
+            styled_path_from_fill_stroke(&group_doc, fill_in, "Google Sans", &[]).unwrap();
+        assert_eq!(grouped_inner.fill, direct_path.fill);
+        assert_eq!(grouped_inner.stroke, direct_path.stroke);
+        assert_eq!(grouped_inner.contour_count(), direct_path.contour_count());
+        assert_eq!(grouped_inner.tight_bounds(), direct_path.tight_bounds());
+
+        let grouped_outer =
+            styled_path_from_fill_stroke(&group_doc, outer_fill, "Google Sans", &[]).unwrap();
+        assert_eq!(grouped_outer.fill, direct_path.fill);
+        assert_eq!(grouped_outer.contour_count(), direct_path.contour_count());
+        assert_eq!(grouped_outer.tight_bounds(), direct_path.tight_bounds());
     }
 }

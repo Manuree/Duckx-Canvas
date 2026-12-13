@@ -36,8 +36,8 @@ mod view_state;
 
 pub use add::{AddObject, AddObjectsBatch, NewObject};
 pub use align::{
-    AlignKind, AlignObjects, AlignTarget, DistributeKind, DistributeObjects, can_align_selection,
-    can_distribute_selection, common_parent_frame,
+    AlignKind, AlignObjectIds, AlignObjects, AlignTarget, DistributeKind, DistributeObjectIds,
+    DistributeObjects, can_align_selection, can_distribute_selection, common_parent_frame,
 };
 pub use ascii_artboard::SetAsciiArtboard;
 pub use bento::ApplyTransforms;
@@ -51,19 +51,22 @@ pub use copy_files::SetCopyFiles;
 pub use delete::{DeleteObjectIds, DeleteObjects};
 pub use document_block::{SetCodeBlock, SetMarkdown};
 pub use draw::SetDraw;
-pub use duplicate::{DuplicateNodeWithWires, DuplicateObjects};
+pub use duplicate::{DuplicateNodeWithWires, DuplicateObjectIds, DuplicateObjects};
 pub use frame::{
     FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, ImportFrames,
     MergeFrameFrom, SetFrameSource, SetParents, append_frame_snapshot, merge_frame_into_document,
 };
-pub use group::{GroupObjects, MakeClippingMask, ReleaseClippingMask, UngroupObjects};
+pub use group::{
+    EnsureGroupInterface, GroupNodes, GroupObjects, MakeClippingMask, ReleaseClippingMask,
+    UngroupObjects,
+};
 pub(crate) use history::ObjectDelta;
 pub use history::{CommittedEdit, History};
 pub use image::{ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage};
 pub use line::SetLine;
 pub use meta::{SetDocumentMeta, SetObjectMeta};
 pub use node::{RemoveCustomChannel, SetNode};
-pub use nudge::{Cardinal, NudgeDistance, NudgeSelection};
+pub use nudge::{Cardinal, NudgeDistance, NudgeObjectIds, NudgeSelection};
 pub use paste::PasteObjects;
 pub use path::{
     ConvertSvgToPaths, ConvertTextToPaths, MakeCompoundPath, OutlineStroke, PathfinderApply,
@@ -71,7 +74,7 @@ pub use path::{
     TextPathReplacement,
 };
 pub use rename::RenameObject;
-pub use reorder::{ReorderSelection, StackMove};
+pub use reorder::{ReorderObjectIds, ReorderSelection, StackMove};
 pub use result::{OpReject, OpResult};
 pub use scheduled_tasks::SetScheduledTasks;
 pub use size::SetObjectSize;

@@ -3,18 +3,129 @@
 //! Operates strictly on `.duckx` v2 packages via [`duckx_core`], [`duckx_render`],
 //! and [`duckx_services`] without any GUI/GPUI runtime dependency.
 
+#[cfg(feature = "render")]
+mod image_cmd;
+pub mod mcp;
+mod schema_cmd;
+
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use duckx_core::{
-    Command, Document, NodeKind, ObjectId, Payload, SaveOptions, Session, Vec2, load_duckx_package,
-    save_duckx_to_path,
+    Aabb, Command, Document, FsPolicy, LintOptions, LoadedPackage, ObjectId, ObjectInspect,
+    Payload, SaveOptions, Session, Vec2, canonical_kind_name, inspect_document, inspect_object,
+    lint_document, load_duckx_package, save_duckx_to_path,
 };
+#[cfg(feature = "render")]
+use duckx_core::{NodeKind, NodeParams, OutputImageFormat, Rgba, is_frame};
+#[cfg(feature = "render")]
 use duckx_render::{
-    DocumentRasterOptions, EvalResolution, NodeEvalSnapshot, RasterFormat,
+    CosmicTextMeasurer, DocumentRasterOptions, EvalResolution, NodeEvalSnapshot, RasterFormat,
     discover_bundled_fonts_in, eval_snapshot_blocking, rasterize_document_objects,
 };
 use serde::Serialize;
+
+/// Machine-readable CLI error emitted when `--json` is used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CliError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CliError {
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: "usage",
+            message: message.into(),
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self {
+            code: "io",
+            message: message.into(),
+        }
+    }
+
+    pub fn parse(message: impl Into<String>) -> Self {
+        Self {
+            code: "parse",
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: "not_found",
+            message: message.into(),
+        }
+    }
+
+    pub fn exists(message: impl Into<String>) -> Self {
+        Self {
+            code: "exists",
+            message: message.into(),
+        }
+    }
+
+    pub fn exec(message: impl Into<String>) -> Self {
+        Self {
+            code: "exec",
+            message: message.into(),
+        }
+    }
+
+    pub fn render(message: impl Into<String>) -> Self {
+        Self {
+            code: "render",
+            message: message.into(),
+        }
+    }
+
+    pub fn ocr(message: impl Into<String>) -> Self {
+        Self {
+            code: "ocr",
+            message: message.into(),
+        }
+    }
+
+    pub fn unsupported_feature(message: impl Into<String>) -> Self {
+        Self {
+            code: "unsupported_feature",
+            message: message.into(),
+        }
+    }
+
+    pub fn lint(message: impl Into<String>) -> Self {
+        Self {
+            code: "lint",
+            message: message.into(),
+        }
+    }
+
+    pub fn sandbox(message: impl Into<String>) -> Self {
+        Self {
+            code: "sandbox",
+            message: message.into(),
+        }
+    }
+
+    /// Semantic process exit code:
+    /// - `0`: success
+    /// - `1`: runtime/io/exec/render/ocr/not_found/exists error
+    /// - `2`: CLI usage or parse error
+    /// - `3`: strict lint check failed
+    /// - `4`: filesystem sandbox violation (`--no-fs` / `--allow-dir`)
+    pub fn exit_code(&self) -> i32 {
+        match self.code {
+            "usage" | "parse" => 2,
+            "lint" => 3,
+            "sandbox" => 4,
+            _ => 1,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InspectObject {
@@ -40,31 +151,91 @@ pub fn usage() -> &'static str {
     "duckx-cli — headless Duckx Canvas tool (.duckx v2)
 
 USAGE:
-  duckx-cli inspect <file.duckx> [--json]
-  duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp> [--keys k1,k2]
-  duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|webp|bmp>
-  duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>]
-  duckx-cli ocr <image-path>
+  duckx-cli init <file.duckx> [--force] [--json]
+  duckx-cli inspect <file.duckx> [--json] [--full]
+  duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--json]
+  duckx-cli get <file.duckx> (--keys k1,k2 | --names n1,n2 | <key>...) [--json]
+  duckx-cli query <file.duckx> [--kind <k>] [--name <substr>] [--parent <key|root>] [--in-rect x,y,w,h] [--full] [--json]
+  duckx-cli sockets [<file.duckx> (--key <key> | --name <name>) | --kind <kind>] [--json]
+  duckx-cli schema [--kind <kind>] [--json]
+  duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--render <path.png>] [--no-fs | --allow-dir <dir>] [--json]
+  duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
+  duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
+  duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp> [--format <png|jpeg|tiff|exr|webp|bmp>] [--json]
+  duckx-cli ocr <image-path> [--json]
+  duckx-cli mcp [--file <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
   duckx-cli --help
 "
 }
 
 /// Runs CLI arguments (excluding argv[0]) and returns stdout text on success.
 pub fn run_args(args: &[String]) -> Result<String, String> {
+    run_args_structured(args).map_err(|e| e.message)
+}
+
+/// Runs CLI arguments (excluding argv[0]) and returns structured [`CliError`] on failure.
+pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         return Ok(usage().to_string());
     }
     match args[0].as_str() {
+        "init" => cmd_init(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "lint" => cmd_lint(&args[1..]),
+        "get" => cmd_get(&args[1..]),
+        "query" => cmd_query(&args[1..]),
+        "sockets" => schema_cmd::cmd_sockets(&args[1..]),
+        "schema" => schema_cmd::cmd_schema(&args[1..]),
+        "exec" => cmd_exec(&args[1..]),
+        "image" => cmd_image_dispatch(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "render-node" => cmd_render_node(&args[1..]),
-        "exec" => cmd_exec(&args[1..]),
         "ocr" => cmd_ocr(&args[1..]),
-        other => Err(format!("Unknown subcommand `{other}`\n\n{}", usage())),
+        "mcp" => {
+            let _ = mcp::parse_mcp_args(&args[1..])?;
+            Err(CliError::usage(
+                "`mcp` runs on interactive stdio; invoke the `duckx-cli mcp` binary command",
+            ))
+        }
+        other => Err(CliError::usage(format!(
+            "Unknown subcommand `{other}`\n\n{}",
+            usage()
+        ))),
     }
 }
 
-fn format_from_path(path: &Path) -> Result<RasterFormat, String> {
+#[cfg(feature = "render")]
+fn cmd_image_dispatch(args: &[String]) -> Result<String, CliError> {
+    image_cmd::cmd_image(args)
+}
+
+#[cfg(not(feature = "render"))]
+fn cmd_image_dispatch(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`image` requires the `render` feature on `duckx-cli`",
+    ))
+}
+
+pub(crate) fn load_package_from_path(path: &Path) -> Result<LoadedPackage, CliError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| CliError::io(format!("Failed to read `{}`: {e}", path.display())))?;
+    load_duckx_package(&bytes)
+        .map_err(|e| CliError::parse(format!("Failed to parse `{}`: {e}", path.display())))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn output_format_from_path(path: &Path) -> Result<OutputImageFormat, CliError> {
+    if let Some(fmt) = OutputImageFormat::from_path(path) {
+        return Ok(fmt);
+    }
+    Err(CliError::usage(format!(
+        "Unsupported output image format `{}` (expected png, jpg, tif/tiff, exr, webp, or bmp)",
+        path.display()
+    )))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn format_from_path(path: &Path) -> Result<RasterFormat, CliError> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -75,32 +246,17 @@ fn format_from_path(path: &Path) -> Result<RasterFormat, String> {
         "jpg" | "jpeg" => Ok(RasterFormat::Jpeg),
         "webp" => Ok(RasterFormat::WebP),
         "bmp" => Ok(RasterFormat::Bmp),
-        _ => Err(format!(
+        _ => Err(CliError::usage(format!(
             "Unsupported output image format `{}` (expected png, jpg, webp, or bmp)",
             path.display()
-        )),
+        ))),
     }
 }
 
 fn payload_kind_label(payload: &Payload) -> String {
     match payload {
-        Payload::Path(_) => "path".to_string(),
-        Payload::Image(_) => "image".to_string(),
-        Payload::Svg(_) => "svg".to_string(),
-        Payload::Text(_) => "text".to_string(),
-        Payload::CodeBlock(_) => "code".to_string(),
-        Payload::Markdown(_) => "markdown".to_string(),
-        Payload::Bookmark(_) => "bookmark".to_string(),
-        Payload::TodoList(_) => "todo".to_string(),
-        Payload::ScheduledTasks(_) => "scheduled_tasks".to_string(),
-        Payload::CopyFiles(_) => "copy_files".to_string(),
-        Payload::AsciiArtboard(_) => "ascii_artboard".to_string(),
-        Payload::ComicGrid(_) => "comic_grid".to_string(),
-        Payload::Frame(_) => "frame".to_string(),
-        Payload::Group(_) => "group".to_string(),
-        Payload::Draw(_) => "draw".to_string(),
-        Payload::Line(_) => "line".to_string(),
         Payload::Node(n) => format!("node:{}", n.kind().as_str()),
+        other => duckx_core::payload_kind(other).to_string(),
     }
 }
 
@@ -136,44 +292,437 @@ pub fn build_inspect_report(doc: &Document) -> InspectReport {
     }
 }
 
-fn cmd_inspect(args: &[String]) -> Result<String, String> {
+fn cmd_init(args: &[String]) -> Result<String, CliError> {
     let mut path: Option<PathBuf> = None;
+    let mut force = false;
     let mut as_json = false;
     for arg in args {
-        if arg == "--json" {
-            as_json = true;
-        } else if arg.starts_with('-') {
-            return Err(format!("Unknown flag `{arg}` for `inspect`"));
-        } else if path.is_none() {
-            path = Some(PathBuf::from(arg));
-        } else {
-            return Err("Unexpected extra positional argument for `inspect`".to_string());
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            "--json" => as_json = true,
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{a}` for `init`")));
+            }
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `init`",
+                    ));
+                }
+            }
         }
     }
-    let path = path.ok_or_else(|| "Missing <file.duckx> for `inspect`".to_string())?;
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
-    let loaded = load_duckx_package(&bytes)
-        .map_err(|e| format!("Failed to parse `{}`: {e}", path.display()))?;
-    let report = build_inspect_report(&loaded.document);
+    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `init`"))?;
+    if path.exists() && !force {
+        return Err(CliError::exists(format!(
+            "File `{}` already exists (pass `--force` to overwrite)",
+            path.display()
+        )));
+    }
+    let doc = Document::new();
+    let options = SaveOptions {
+        view: None,
+        selection: Vec::new(),
+        app_name: Some("duckx-cli".to_string()),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    save_duckx_to_path(&path, &doc, options)
+        .map_err(|e| CliError::io(format!("Failed to write `{}`: {e}", path.display())))?;
     if as_json {
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "path": path.display().to_string(),
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(format!("Initialized {}", path.display()))
+    }
+}
+
+fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut full = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--full" => full = true,
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{a}` for `inspect`"
+                )));
+            }
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `inspect`",
+                    ));
+                }
+            }
+        }
+    }
+    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `inspect`"))?;
+    let loaded = load_package_from_path(&path)?;
+    let report = inspect_document(&loaded.document, full);
+    if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| CliError::parse(e.to_string()))
     } else {
         let mut out = format!(
             "objects: {}, nodes: {}, wires: {}, assets: {}\n",
             report.objects, report.nodes, report.connections, report.assets
         );
         for item in &report.items {
+            let dims = match item.bounds {
+                Some([x0, y0, x1, y1]) => format!(" [{:.0}x{:.0}]", x1 - x0, y1 - y0),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "  [{}] {} ({}) @ ({}, {})\n",
-                item.key, item.name, item.kind, item.x, item.y
+                "  [{}] {} ({}) @ ({:.0}, {:.0}){dims}\n",
+                item.key, item.name, item.kind, item.transform.position[0], item.transform.position[1]
             ));
         }
         Ok(out)
     }
 }
 
-fn discover_fonts_near_cwd() -> Vec<Vec<u8>> {
+fn cmd_lint(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut strict = false;
+    let mut as_json = false;
+    let mut opts = LintOptions::default();
+
+    for arg in args {
+        match arg.as_str() {
+            "--strict" => strict = true,
+            "--no-overlap" => opts.check_sibling_overlap = false,
+            "--no-overflow" => opts.check_frame_overflow = false,
+            "--json" => as_json = true,
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{a}` for `lint`")));
+            }
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `lint`",
+                    ));
+                }
+            }
+        }
+    }
+
+    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `lint`"))?;
+    let loaded = load_package_from_path(&path)?;
+    let report = lint_document(&loaded.document, &opts);
+    let formatted = if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| CliError::parse(e.to_string()))?
+    } else {
+        report.summary_text()
+    };
+
+    if strict && !report.findings.is_empty() {
+        return Err(CliError::lint(formatted));
+    }
+    Ok(formatted)
+}
+
+fn cmd_get(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut keys: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut positional_selectors: Vec<String> = Vec::new();
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--keys" | "--key" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--keys`"))?;
+                keys.extend(
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--names" | "--name" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--names`"))?;
+                names.extend(
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--json" => as_json = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{arg}` for `get`")));
+            }
+            arg => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(arg));
+                } else {
+                    positional_selectors.push(arg.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `get`"))?;
+    if keys.is_empty() && names.is_empty() && positional_selectors.is_empty() {
+        return Err(CliError::usage(
+            "Provide `--keys`, `--names`, or positional object keys for `get`",
+        ));
+    }
+    let loaded = load_package_from_path(&path)?;
+    let doc = &loaded.document;
+
+    let mut seen = HashSet::new();
+    let mut target_ids = Vec::new();
+    let mut push_id = |id: ObjectId| {
+        if seen.insert(id) {
+            target_ids.push(id);
+        }
+    };
+
+    for k in &keys {
+        let id = doc
+            .object_by_key(k)
+            .ok_or_else(|| CliError::not_found(format!("Object key `{k}` not found")))?;
+        push_id(id);
+    }
+    for n in &names {
+        let matched = doc.objects_by_name(n);
+        if matched.is_empty() {
+            return Err(CliError::not_found(format!("No object named `{n}`")));
+        }
+        for id in matched {
+            push_id(id);
+        }
+    }
+    for sel in &positional_selectors {
+        if let Some(id) = doc.object_by_key(sel) {
+            push_id(id);
+        } else {
+            let matched = doc.objects_by_name(sel);
+            if matched.is_empty() {
+                return Err(CliError::not_found(format!(
+                    "No object matching key or name `{sel}`"
+                )));
+            }
+            for id in matched {
+                push_id(id);
+            }
+        }
+    }
+
+    let items: Vec<ObjectInspect> = target_ids
+        .into_iter()
+        .filter_map(|id| inspect_object(doc, id, true))
+        .collect();
+
+    if as_json {
+        serde_json::to_string_pretty(&items).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        let mut out = String::new();
+        for item in items {
+            let data_json = item
+                .data
+                .as_ref()
+                .and_then(|d| serde_json::to_string_pretty(d).ok())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "[{}] {} ({}) @ ({:.1}, {:.1})\n{}\n",
+                item.key,
+                item.name,
+                item.kind,
+                item.transform.position[0],
+                item.transform.position[1],
+                data_json
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn parse_world_rect(raw: &str) -> Result<Aabb, CliError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(CliError::usage(
+            "`--in-rect` requires 4 comma-separated numbers: x,y,w,h",
+        ));
+    }
+    let parse = |s: &str| -> Result<f32, CliError> {
+        let v: f32 = s
+            .parse()
+            .map_err(|_| CliError::usage(format!("Invalid number `{s}` in `--in-rect`")))?;
+        if !v.is_finite() {
+            return Err(CliError::usage("`--in-rect` values must be finite"));
+        }
+        Ok(v)
+    };
+    let x = parse(parts[0])?;
+    let y = parse(parts[1])?;
+    let w = parse(parts[2])?;
+    let h = parse(parts[3])?;
+    if w < 0.0 || h < 0.0 {
+        return Err(CliError::usage("`--in-rect` width and height must be >= 0"));
+    }
+    Ok(Aabb {
+        min: Vec2::new(x, y),
+        max: Vec2::new(x + w, y + h),
+    })
+}
+
+pub(crate) fn matches_kind_filter(item_kind: &str, filter: &str) -> bool {
+    let f = filter.trim();
+    if item_kind == f {
+        return true;
+    }
+    if f == "node" && item_kind.starts_with("node:") {
+        return true;
+    }
+    let canon = canonical_kind_name(f);
+    if item_kind == canon {
+        return true;
+    }
+    if let Some(rest) = item_kind.strip_prefix("node:")
+        && rest == f
+    {
+        return true;
+    }
+    false
+}
+
+fn cmd_query(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut kind_filter: Option<String> = None;
+    let mut name_filter: Option<String> = None;
+    let mut parent_filter: Option<String> = None;
+    let mut in_rect: Option<Aabb> = None;
+    let mut full = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kind" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--kind`"))?;
+                kind_filter = Some(v.clone());
+            }
+            "--name" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--name`"))?;
+                name_filter = Some(v.to_ascii_lowercase());
+            }
+            "--parent" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--parent`"))?;
+                parent_filter = Some(v.clone());
+            }
+            "--in-rect" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--in-rect`"))?;
+                in_rect = Some(parse_world_rect(v)?);
+            }
+            "--full" => full = true,
+            "--json" => as_json = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{arg}` for `query`")));
+            }
+            arg => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(arg));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `query`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `query`"))?;
+    let loaded = load_package_from_path(&path)?;
+    let doc = &loaded.document;
+
+    let candidates = match in_rect {
+        Some(rect) => doc.query_viewport(rect),
+        None => doc.stack_order(),
+    };
+
+    let mut matched = Vec::new();
+    for id in candidates {
+        let Some(item) = inspect_object(doc, id, full) else {
+            continue;
+        };
+        if let Some(kf) = &kind_filter
+            && !matches_kind_filter(&item.kind, kf)
+        {
+            continue;
+        }
+        if let Some(nf) = &name_filter
+            && !item.name.to_ascii_lowercase().contains(nf)
+        {
+            continue;
+        }
+        if let Some(pf) = &parent_filter {
+            let ok = if matches!(pf.as_str(), "root" | "none") {
+                item.parent_key.is_none()
+            } else {
+                item.parent_key.as_deref() == Some(pf.as_str())
+            };
+            if !ok {
+                continue;
+            }
+        }
+        matched.push(item);
+    }
+
+    if as_json {
+        serde_json::to_string_pretty(&matched).map_err(|e| CliError::parse(e.to_string()))
+    } else if matched.is_empty() {
+        Ok("No matching objects\n".to_string())
+    } else {
+        let mut out = String::new();
+        for item in matched {
+            out.push_str(&format!(
+                "  [{}] {} ({}) @ ({:.0}, {:.0})\n",
+                item.key,
+                item.name,
+                item.kind,
+                item.transform.position[0],
+                item.transform.position[1]
+            ));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn discover_fonts_near_cwd() -> Vec<Vec<u8>> {
     let mut dirs = vec![PathBuf::from("assets/fonts")];
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -191,21 +740,95 @@ fn discover_fonts_near_cwd() -> Vec<Vec<u8>> {
     Vec::new()
 }
 
-fn cmd_export(args: &[String]) -> Result<String, String> {
+#[cfg(feature = "render")]
+pub(crate) fn parse_hex_color(raw: &str) -> Result<Option<Rgba>, CliError> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("transparent") || s.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    let byte = |pair: &str| -> Result<f32, CliError> {
+        u8::from_str_radix(pair, 16)
+            .map(|b| b as f32 / 255.0)
+            .map_err(|_| CliError::usage(format!("Invalid hex color `{raw}`")))
+    };
+    let nibble = |ch: &str| -> Result<f32, CliError> {
+        u8::from_str_radix(ch, 16)
+            .map(|n| (n * 17) as f32 / 255.0)
+            .map_err(|_| CliError::usage(format!("Invalid hex color `{raw}`")))
+    };
+    let rgba = match hex.len() {
+        3 => Rgba::new(nibble(&hex[0..1])?, nibble(&hex[1..2])?, nibble(&hex[2..3])?, 1.0),
+        6 => Rgba::new(byte(&hex[0..2])?, byte(&hex[2..4])?, byte(&hex[4..6])?, 1.0),
+        8 => Rgba::new(
+            byte(&hex[0..2])?,
+            byte(&hex[2..4])?,
+            byte(&hex[4..6])?,
+            byte(&hex[6..8])?,
+        ),
+        _ => return Err(CliError::usage(format!("Invalid color `{raw}` (expected #RGB, #RRGGBB, #RRGGBBAA, or transparent)"))),
+    };
+    Ok(Some(rgba))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn resolve_frame_selector(doc: &Document, selector: &str) -> Result<ObjectId, CliError> {
+    if let Some(id) = doc.object_by_key(selector) {
+        if is_frame(doc, id) {
+            return Ok(id);
+        }
+        return Err(CliError::usage(format!("Object `{selector}` is not a Frame")));
+    }
+    for id in doc.objects_by_name(selector) {
+        if is_frame(doc, id) {
+            return Ok(id);
+        }
+    }
+    Err(CliError::not_found(format!(
+        "No Frame matching `{selector}`"
+    )))
+}
+
+#[cfg(not(feature = "render"))]
+fn cmd_export(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`export` requires the `render` feature on `duckx-cli`",
+    ))
+}
+
+#[cfg(feature = "render")]
+fn cmd_export(args: &[String]) -> Result<String, CliError> {
     let mut input: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
+    let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
+    let mut frame_selector: Option<String> = None;
+    let mut scale: Option<f32> = None;
+    let mut padding: f32 = 0.0;
+    let mut background: Option<Rgba> = None;
+    let mut allow_dir: Option<PathBuf> = None;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out" | "-o" => {
                 i += 1;
-                let v = args.get(i).ok_or("Missing value after `--out`")?;
-                out_path = Some(PathBuf::from(v));
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
+                out_paths.push(PathBuf::from(v));
+            }
+            "--allow-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--allow-dir`"))?;
+                allow_dir = Some(PathBuf::from(v));
             }
             "--keys" => {
                 i += 1;
-                let v = args.get(i).ok_or("Missing value after `--keys`")?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--keys`"))?;
                 keys.extend(
                     v.split(',')
                         .map(str::trim)
@@ -213,62 +836,188 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
                         .map(str::to_string),
                 );
             }
+            "--frame" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--frame`"))?;
+                frame_selector = Some(v.clone());
+            }
+            "--scale" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--scale`"))?;
+                let parsed: f32 = v
+                    .parse()
+                    .map_err(|_| CliError::usage(format!("Invalid `--scale` value `{v}`")))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(CliError::usage("`--scale` must be positive and finite"));
+                }
+                scale = Some(parsed);
+            }
+            "--padding" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--padding`"))?;
+                let parsed: f32 = v
+                    .parse()
+                    .map_err(|_| CliError::usage(format!("Invalid `--padding` value `{v}`")))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(CliError::usage("`--padding` must be >= 0 and finite"));
+                }
+                padding = parsed;
+            }
+            "--bg" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--bg`"))?;
+                background = parse_hex_color(v)?;
+            }
+            "--json" => as_json = true,
             arg if arg.starts_with('-') => {
-                return Err(format!("Unknown flag `{arg}` for `export`"));
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `export`"
+                )));
             }
             arg => {
                 if input.is_none() {
                     input = Some(PathBuf::from(arg));
                 } else {
-                    return Err("Unexpected extra positional argument for `export`".to_string());
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `export`",
+                    ));
                 }
             }
         }
         i += 1;
     }
 
-    let input = input.ok_or("Missing <file.duckx> for `export`")?;
-    let out_path = out_path.ok_or("Missing `--out <path>` for `export`")?;
-    let format = format_from_path(&out_path)?;
-    let bytes =
-        std::fs::read(&input).map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
-    let loaded = load_duckx_package(&bytes)
-        .map_err(|e| format!("Failed to parse `{}`: {e}", input.display()))?;
+    let input = input.ok_or_else(|| CliError::usage("Missing <file.duckx> for `export`"))?;
+    if out_paths.is_empty() {
+        return Err(CliError::usage("Missing `--out <path>` for `export`"));
+    }
+    if frame_selector.is_some() && !keys.is_empty() {
+        return Err(CliError::usage("`--frame` and `--keys` are mutually exclusive"));
+    }
+
+    let fs_policy = match allow_dir {
+        Some(dir) => FsPolicy::AllowDir(dir),
+        None => FsPolicy::Unrestricted,
+    };
+    if matches!(fs_policy, FsPolicy::AllowDir(_)) {
+        fs_policy.check_read(&input).map_err(CliError::sandbox)?;
+    }
+
+    let mut validated = Vec::with_capacity(out_paths.len());
+    for out_path in &out_paths {
+        let format = format_from_path(out_path)?;
+        if matches!(fs_policy, FsPolicy::AllowDir(_)) {
+            fs_policy.check_write(out_path).map_err(CliError::sandbox)?;
+        }
+        validated.push((out_path.clone(), format));
+    }
+
+    let loaded = load_package_from_path(&input)?;
 
     let mut target_ids: Vec<ObjectId> = Vec::with_capacity(keys.len());
-    for key in &keys {
-        let id = loaded
-            .document
-            .object_by_key(key)
-            .ok_or_else(|| format!("Object key `{key}` not found"))?;
-        target_ids.push(id);
+    if let Some(sel) = &frame_selector {
+        target_ids.push(resolve_frame_selector(&loaded.document, sel)?);
+    } else {
+        for key in &keys {
+            let id = loaded
+                .document
+                .object_by_key(key)
+                .ok_or_else(|| CliError::not_found(format!("Object key `{key}` not found")))?;
+            target_ids.push(id);
+        }
     }
 
     let extra_fonts = discover_fonts_near_cwd();
-    let opts = DocumentRasterOptions {
-        format,
-        extra_fonts: &extra_fonts,
-        ..DocumentRasterOptions::default()
-    };
-    let output = rasterize_document_objects(&loaded.document, &target_ids, &opts)?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create `{}`: {e}", parent.display()))?;
+    let mut written = Vec::with_capacity(validated.len());
+    for (out_path, format) in validated {
+        let opts = DocumentRasterOptions {
+            format,
+            extra_fonts: &extra_fonts,
+            scale,
+            padding,
+            background,
+            include_cards_and_frames: true,
+            ..DocumentRasterOptions::default()
+        };
+        let output = rasterize_document_objects(&loaded.document, &target_ids, &opts)
+            .map_err(CliError::render)?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CliError::io(format!("Failed to create `{}`: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(&out_path, &output.encoded_bytes).map_err(|e| {
+            CliError::io(format!("Failed to write `{}`: {e}", out_path.display()))
+        })?;
+        written.push((out_path, output));
     }
-    std::fs::write(&out_path, &output.encoded_bytes)
-        .map_err(|e| format!("Failed to write `{}`: {e}", out_path.display()))?;
-    Ok(format!(
-        "Exported {}x{} ({} bytes) to {}",
-        output.pixel_width,
-        output.pixel_height,
-        output.encoded_bytes.len(),
-        out_path.display()
-    ))
+
+    if written.len() == 1 {
+        let (out_path, output) = written.into_iter().next().expect("one output");
+        if as_json {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "width": output.pixel_width,
+                "height": output.pixel_height,
+                "bytes": output.encoded_bytes.len(),
+                "out": out_path.display().to_string(),
+            }))
+            .map_err(|e| CliError::parse(e.to_string()))
+        } else {
+            Ok(format!(
+                "Exported {}x{} ({} bytes) to {}",
+                output.pixel_width,
+                output.pixel_height,
+                output.encoded_bytes.len(),
+                out_path.display()
+            ))
+        }
+    } else if as_json {
+        let outputs: Vec<serde_json::Value> = written
+            .iter()
+            .map(|(p, out)| {
+                serde_json::json!({
+                    "width": out.pixel_width,
+                    "height": out.pixel_height,
+                    "bytes": out.encoded_bytes.len(),
+                    "out": p.display().to_string(),
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "outputs": outputs,
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        let lines: Vec<String> = written
+            .iter()
+            .map(|(p, out)| {
+                format!(
+                    "Exported {}x{} ({} bytes) to {}",
+                    out.pixel_width,
+                    out.pixel_height,
+                    out.encoded_bytes.len(),
+                    p.display()
+                )
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
 }
 
-fn find_sink(doc: &Document, selector: Option<&str>) -> Result<ObjectId, String> {
+#[cfg(feature = "render")]
+pub(crate) fn find_sink(doc: &Document, selector: Option<&str>) -> Result<ObjectId, CliError> {
     if let Some(sel) = selector {
         if let Some(id) = doc.object_by_key(sel) {
             return Ok(id);
@@ -277,7 +1026,9 @@ fn find_sink(doc: &Document, selector: Option<&str>) -> Result<ObjectId, String>
         if let Some(&id) = by_name.first() {
             return Ok(id);
         }
-        return Err(format!("No sink node matching `{sel}`"));
+        return Err(CliError::not_found(format!(
+            "No sink node matching `{sel}`"
+        )));
     }
     for id in doc.stack_order() {
         if let Some(Payload::Node(node)) = doc.object_payload(id)
@@ -286,50 +1037,94 @@ fn find_sink(doc: &Document, selector: Option<&str>) -> Result<ObjectId, String>
             return Ok(id);
         }
     }
-    Err("No ImageOutput sink node found in document".to_string())
+    Err(CliError::not_found(
+        "No ImageOutput sink node found in document",
+    ))
 }
 
-fn cmd_render_node(args: &[String]) -> Result<String, String> {
+#[cfg(not(feature = "render"))]
+fn cmd_render_node(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`render-node` requires the `render` feature on `duckx-cli`",
+    ))
+}
+
+#[cfg(feature = "render")]
+fn cmd_render_node(args: &[String]) -> Result<String, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut sink: Option<String> = None;
+    let mut format_override: Option<OutputImageFormat> = None;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out" | "-o" => {
                 i += 1;
-                let v = args.get(i).ok_or("Missing value after `--out`")?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
                 out_path = Some(PathBuf::from(v));
             }
             "--sink" => {
                 i += 1;
-                let v = args.get(i).ok_or("Missing value after `--sink`")?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--sink`"))?;
                 sink = Some(v.clone());
             }
+            "--format" | "-f" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--format`"))?;
+                format_override = Some(OutputImageFormat::parse(v).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "Unsupported `--format` `{v}` (expected png, jpeg, tiff, exr, webp, or bmp)"
+                    ))
+                })?);
+            }
+            "--json" => as_json = true,
             arg if arg.starts_with('-') => {
-                return Err(format!("Unknown flag `{arg}` for `render-node`"));
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `render-node`"
+                )));
             }
             arg => {
                 if input.is_none() {
                     input = Some(PathBuf::from(arg));
                 } else {
-                    return Err(
-                        "Unexpected extra positional argument for `render-node`".to_string()
-                    );
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `render-node`",
+                    ));
                 }
             }
         }
         i += 1;
     }
 
-    let input = input.ok_or("Missing <file.duckx> for `render-node`")?;
-    let out_path = out_path.ok_or("Missing `--out <path>` for `render-node`")?;
-    let format = format_from_path(&out_path)?;
-    let bytes =
-        std::fs::read(&input).map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
-    let loaded = load_duckx_package(&bytes)
-        .map_err(|e| format!("Failed to parse `{}`: {e}", input.display()))?;
+    let input = input.ok_or_else(|| CliError::usage("Missing <file.duckx> for `render-node`"))?;
+    let out_path =
+        out_path.ok_or_else(|| CliError::usage("Missing `--out <path>` for `render-node`"))?;
+    let loaded = load_package_from_path(&input)?;
     let sink_id = find_sink(&loaded.document, sink.as_deref())?;
+    let sink_format = match loaded.document.object_payload(sink_id) {
+        Some(Payload::Node(node)) => match &node.params {
+            NodeParams::ImageOutput(settings) => settings.format,
+            _ => OutputImageFormat::Png,
+        },
+        _ => OutputImageFormat::Png,
+    };
+    let format = match format_override {
+        Some(fmt) => fmt,
+        None if out_path.extension().is_some() => output_format_from_path(&out_path)?,
+        None => sink_format,
+    };
+    let sink_key = loaded
+        .document
+        .object(sink_id)
+        .map(|o| o.key().to_string())
+        .unwrap_or_default();
     let fonts = discover_fonts_near_cwd();
     let snapshot = NodeEvalSnapshot::capture_with_fonts(
         &loaded.document,
@@ -339,117 +1134,357 @@ fn cmd_render_node(args: &[String]) -> Result<String, String> {
         |_| None,
         &fonts,
     )
-    .ok_or_else(|| "Selected node is not a valid ImageOutput sink".to_string())?;
-    let decoded = eval_snapshot_blocking(&snapshot, None)?;
-    let encoded = format.encode_rgba(decoded.width, decoded.height, &decoded.rgba)?;
+    .ok_or_else(|| CliError::render("Selected node is not a valid ImageOutput sink"))?;
+    let decoded = eval_snapshot_blocking(&snapshot, None).map_err(CliError::render)?;
+    let encoded = duckx_render::encode_image(
+        &decoded,
+        format,
+        &duckx_render::ImageEncodeOptions::default(),
+    )
+    .map_err(CliError::render)?;
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create `{}`: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CliError::io(format!("Failed to create `{}`: {e}", parent.display()))
+        })?;
     }
-    std::fs::write(&out_path, &encoded)
-        .map_err(|e| format!("Failed to write `{}`: {e}", out_path.display()))?;
-    Ok(format!(
-        "Rendered sink {}x{} ({} bytes) to {}",
-        decoded.width,
-        decoded.height,
-        encoded.len(),
-        out_path.display()
-    ))
+    std::fs::write(&out_path, &encoded).map_err(|e| {
+        CliError::io(format!("Failed to write `{}`: {e}", out_path.display()))
+    })?;
+    let channels = decoded.channel_count();
+    let has_alpha = decoded.has_transparency();
+    let custom_channels = decoded.extra_channel_names();
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "sink": sink_key,
+            "format": format.as_str(),
+            "width": decoded.width,
+            "height": decoded.height,
+            "channels": channels,
+            "has_alpha": has_alpha,
+            "custom_channels": custom_channels,
+            "bytes": encoded.len(),
+            "out": out_path.display().to_string(),
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(format!(
+            "Rendered sink {}x{} {} ({} ch, {} bytes) to {}",
+            decoded.width,
+            decoded.height,
+            format.label(),
+            channels,
+            encoded.len(),
+            out_path.display()
+        ))
+    }
 }
 
-fn cmd_exec(args: &[String]) -> Result<String, String> {
+fn cmd_exec(args: &[String]) -> Result<String, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut commands_arg: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut create = false;
+    let mut dry_run = false;
+    let mut atomic = false;
+    let mut sync_metrics = false;
+    let mut critique = false;
+    let mut strict = false;
+    let mut no_fs = false;
+    let mut allow_dir: Option<PathBuf> = None;
+    let mut render_out: Option<PathBuf> = None;
+
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--commands" | "-c" => {
                 i += 1;
-                let v = args.get(i).ok_or("Missing value after `--commands`")?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--commands`"))?;
                 commands_arg = Some(v.clone());
             }
             "--out" | "-o" => {
                 i += 1;
-                let v = args.get(i).ok_or("Missing value after `--out`")?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
                 out_path = Some(PathBuf::from(v));
             }
+            "--allow-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--allow-dir`"))?;
+                allow_dir = Some(PathBuf::from(v));
+            }
+            "--render" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--render`"))?;
+                render_out = Some(PathBuf::from(v));
+            }
+            "--create" => create = true,
+            "--dry-run" => dry_run = true,
+            "--atomic" => atomic = true,
+            "--sync-metrics" => sync_metrics = true,
+            "--critique" => critique = true,
+            "--strict" => strict = true,
+            "--no-fs" => no_fs = true,
+            "--json" => {}
             arg if arg.starts_with('-') => {
-                return Err(format!("Unknown flag `{arg}` for `exec`"));
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `exec`"
+                )));
             }
             arg => {
                 if input.is_none() {
                     input = Some(PathBuf::from(arg));
                 } else {
-                    return Err("Unexpected extra positional argument for `exec`".to_string());
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `exec`",
+                    ));
                 }
             }
         }
         i += 1;
     }
 
-    let input = input.ok_or("Missing <file.duckx> for `exec`")?;
-    let commands_arg = commands_arg.ok_or("Missing `--commands <path|->` for `exec`")?;
+    if no_fs && allow_dir.is_some() {
+        return Err(CliError::usage(
+            "`--no-fs` and `--allow-dir` are mutually exclusive",
+        ));
+    }
+
+    #[cfg(not(feature = "render"))]
+    if render_out.is_some() {
+        return Err(CliError::unsupported_feature(
+            "`--render` requires the `render` feature on `duckx-cli`",
+        ));
+    }
+
+    let input = input.ok_or_else(|| CliError::usage("Missing <file.duckx> for `exec`"))?;
+    let commands_arg =
+        commands_arg.ok_or_else(|| CliError::usage("Missing `--commands <path|->` for `exec`"))?;
     let out_path = out_path.unwrap_or_else(|| input.clone());
+
+    let fs_policy = if no_fs {
+        FsPolicy::Disabled
+    } else if let Some(dir) = allow_dir {
+        FsPolicy::AllowDir(dir)
+    } else {
+        FsPolicy::Unrestricted
+    };
+
+    if matches!(fs_policy, FsPolicy::AllowDir(_)) {
+        if commands_arg != "-" {
+            fs_policy
+                .check_read(Path::new(&commands_arg))
+                .map_err(CliError::sandbox)?;
+        }
+        if !dry_run {
+            fs_policy
+                .check_write(&out_path)
+                .map_err(CliError::sandbox)?;
+        }
+        if let Some(rp) = &render_out {
+            fs_policy.check_write(rp).map_err(CliError::sandbox)?;
+        }
+    }
 
     let raw_json = if commands_arg == "-" {
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
-            .map_err(|e| format!("Failed to read stdin: {e}"))?;
+            .map_err(|e| CliError::io(format!("Failed to read stdin: {e}")))?;
         buf
     } else {
         std::fs::read_to_string(&commands_arg)
-            .map_err(|e| format!("Failed to read `{commands_arg}`: {e}"))?
+            .map_err(|e| CliError::io(format!("Failed to read `{commands_arg}`: {e}")))?
     };
 
     let commands: Vec<Command> = if raw_json.trim_start().starts_with('[') {
-        serde_json::from_str(&raw_json).map_err(|e| format!("Invalid commands JSON array: {e}"))?
+        serde_json::from_str(&raw_json)
+            .map_err(|e| CliError::parse(format!("Invalid commands JSON array: {e}")))?
     } else {
-        vec![serde_json::from_str(&raw_json).map_err(|e| format!("Invalid command JSON: {e}"))?]
+        vec![
+            serde_json::from_str(&raw_json)
+                .map_err(|e| CliError::parse(format!("Invalid command JSON: {e}")))?,
+        ]
     };
-
-    let bytes =
-        std::fs::read(&input).map_err(|e| format!("Failed to read `{}`: {e}", input.display()))?;
-    let loaded = load_duckx_package(&bytes)
-        .map_err(|e| format!("Failed to parse `{}`: {e}", input.display()))?;
 
     let mut session = Session::new(Vec2::new(1280.0, 720.0));
-    session.replace_document(loaded.document);
-
-    let mut results = Vec::with_capacity(commands.len());
-    for cmd in commands {
-        results.push(session.dispatch_command(cmd)?);
-    }
-
-    let options = SaveOptions {
-        view: loaded.view.and_then(|v| match v {
+    let saved_view = if create && !input.exists() {
+        None
+    } else {
+        if matches!(fs_policy, FsPolicy::AllowDir(_)) {
+            fs_policy.check_read(&input).map_err(CliError::sandbox)?;
+        }
+        let loaded = load_package_from_path(&input)?;
+        session.replace_document(loaded.document);
+        session.select_set(loaded.selection);
+        loaded.view.and_then(|v| match v {
             duckx_core::LoadedView::WorldCenter(sv) => Some(sv),
             _ => None,
-        }),
-        selection: loaded.selection,
-        app_name: Some("duckx-cli".to_string()),
-        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        })
     };
-    save_duckx_to_path(&out_path, session.document(), options)
-        .map_err(|e| format!("Failed to save `{}`: {e}", out_path.display()))?;
-    serde_json::to_string_pretty(&results).map_err(|e| e.to_string())
+
+    let map_exec_err = |err: String| {
+        if err.contains("filesystem access disabled") || err.contains("escapes allowed directory") {
+            CliError::sandbox(err)
+        } else {
+            CliError::exec(err)
+        }
+    };
+
+    let results = if atomic {
+        session
+            .dispatch_batch_atomic_with_policy(commands, Some("cli".to_string()), &fs_policy)
+            .map_err(map_exec_err)?
+    } else {
+        session
+            .dispatch_batch_with_policy(commands, &fs_policy)
+            .map_err(map_exec_err)?
+    };
+
+    if sync_metrics {
+        #[cfg(feature = "render")]
+        {
+            let mut measurer = CosmicTextMeasurer::new("Google Sans", discover_fonts_near_cwd());
+            let _ = session.sync_all_ascii_metrics(&mut measurer);
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            return Err(CliError::unsupported_feature(
+                "`--sync-metrics` requires the `render` feature on `duckx-cli`",
+            ));
+        }
+    }
+
+    let lint_report = if critique || strict {
+        Some(lint_document(session.document(), &LintOptions::default()))
+    } else {
+        None
+    };
+
+    if strict
+        && let Some(rep) = &lint_report
+        && !rep.findings.is_empty()
+    {
+        return Err(CliError::lint(rep.summary_text()));
+    }
+
+    if !dry_run {
+        let options = SaveOptions {
+            view: saved_view,
+            selection: session.selection().iter().collect(),
+            app_name: Some("duckx-cli".to_string()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        save_duckx_to_path(&out_path, session.document(), options).map_err(|e| {
+            CliError::io(format!("Failed to save `{}`: {e}", out_path.display()))
+        })?;
+    }
+
+    #[allow(unused_mut)]
+    let mut render_info: Option<serde_json::Value> = None;
+    #[cfg(feature = "render")]
+    if let Some(rp) = render_out {
+        let format = format_from_path(&rp)?;
+        let extra_fonts = discover_fonts_near_cwd();
+        let opts = DocumentRasterOptions {
+            format,
+            extra_fonts: &extra_fonts,
+            include_cards_and_frames: true,
+            ..DocumentRasterOptions::default()
+        };
+        let output = rasterize_document_objects(session.document(), &[], &opts)
+            .map_err(CliError::render)?;
+        if let Some(parent) = rp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CliError::io(format!("Failed to create `{}`: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(&rp, &output.encoded_bytes)
+            .map_err(|e| CliError::io(format!("Failed to write `{}`: {e}", rp.display())))?;
+        render_info = Some(serde_json::json!({
+            "width": output.pixel_width,
+            "height": output.pixel_height,
+            "bytes": output.encoded_bytes.len(),
+            "out": rp.display().to_string(),
+        }));
+    }
+
+    if lint_report.is_none() && render_info.is_none() {
+        serde_json::to_string_pretty(&results).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "results": results,
+        });
+        if let Some(rep) = lint_report {
+            payload["lint"] = serde_json::to_value(rep).map_err(|e| CliError::parse(e.to_string()))?;
+        }
+        if let Some(ri) = render_info {
+            payload["render"] = ri;
+        }
+        serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+    }
 }
 
-fn cmd_ocr(args: &[String]) -> Result<String, String> {
-    let image_path = args
-        .first()
-        .ok_or_else(|| "Missing <image-path> for `ocr`".to_string())?;
-    let bytes =
-        std::fs::read(image_path).map_err(|e| format!("Failed to read `{image_path}`: {e}"))?;
-    duckx_services::ocr::run_ocr_blocking(&bytes)
+#[cfg(not(feature = "ocr"))]
+fn cmd_ocr(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`ocr` requires the `ocr` feature on `duckx-cli`",
+    ))
+}
+
+#[cfg(feature = "ocr")]
+fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
+    let mut image_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{a}` for `ocr`")));
+            }
+            a => {
+                if image_path.is_none() {
+                    image_path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `ocr`",
+                    ));
+                }
+            }
+        }
+    }
+    let image_path =
+        image_path.ok_or_else(|| CliError::usage("Missing <image-path> for `ocr`"))?;
+    let bytes = std::fs::read(&image_path)
+        .map_err(|e| CliError::io(format!("Failed to read `{}`: {e}", image_path.display())))?;
+    let text = duckx_services::ocr::run_ocr_blocking(&bytes).map_err(CliError::ocr)?;
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "text": text,
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(text)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "render")]
     use duckx_core::{NodeParams, NodePayload, SocketKey, Transform2D, save_duckx};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -459,6 +1494,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "render")]
     #[test]
     fn cli_inspect_exec_export_and_render_node_end_to_end() {
         let dir = temp_dir("e2e");
@@ -506,6 +1542,7 @@ mod tests {
         assert_eq!(parsed["objects"], 2);
         assert_eq!(parsed["nodes"], 2);
         assert_eq!(parsed["connections"], 1);
+        assert_eq!(parsed["wires"].as_array().unwrap().len(), 1);
 
         std::fs::write(
             &cmd_path,
@@ -522,13 +1559,16 @@ mod tests {
         ])
         .expect("exec");
 
-        run_args(&[
+        let export_json = run_args(&[
             "export".into(),
             out_doc.display().to_string(),
             "--out".into(),
             out_png.display().to_string(),
+            "--json".into(),
         ])
         .expect("export");
+        let export_val: serde_json::Value = serde_json::from_str(&export_json).unwrap();
+        assert_eq!(export_val["ok"], true);
         assert!(std::fs::read(&out_png).unwrap().starts_with(b"\x89PNG"));
 
         run_args(&[
@@ -541,6 +1581,537 @@ mod tests {
         ])
         .expect("render-node");
         assert!(std::fs::read(&node_png).unwrap().starts_with(b"\x89PNG"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_exec_supports_batch_ref_aliases_and_node_wiring() {
+        let dir = temp_dir("batch_refs");
+        let doc_path = dir.join("blank.duckx");
+        let cmd_path = dir.join("batch.json");
+        let out_doc = dir.join("wired.duckx");
+        let out_png = dir.join("wired.png");
+
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_node", "name": "Color", "kind": "rgb_color", "params": { "r": 200.0, "g": 80.0, "b": 40.0 }, "as": "rgb" },
+                { "cmd": "add_node", "name": "Sink", "kind": "image_output", "as": "sink" },
+                { "cmd": "connect_by_keys", "from_key": "$rgb", "from_socket": "image", "to_key": "$sink", "to_socket": "image" },
+                { "cmd": "add_frame", "name": "Card", "x": 10.0, "y": 10.0, "width": 300.0, "height": 200.0, "as": "frame" },
+                { "cmd": "add_rect", "name": "Box", "x": 30.0, "y": 30.0, "width": 80.0, "height": 50.0, "parent_key": "$frame", "as": "box" },
+                { "cmd": "select_by_keys", "keys": ["$box"] }
+            ]"#,
+        )
+        .unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            out_doc.display().to_string(),
+        ])
+        .expect("exec batch refs");
+
+        let loaded = load_duckx_package(&std::fs::read(&out_doc).unwrap()).unwrap();
+        assert_eq!(loaded.document.object_count(), 4);
+        assert_eq!(loaded.document.connection_count(), 1);
+        assert_eq!(loaded.selection.len(), 1);
+
+        run_args(&[
+            "render-node".into(),
+            out_doc.display().to_string(),
+            "--sink".into(),
+            "Sink".into(),
+            "--out".into(),
+            out_png.display().to_string(),
+        ])
+        .expect("render-node after cli exec");
+        assert!(std::fs::read(&out_png).unwrap().starts_with(b"\x89PNG"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_render_node_supports_tiff_exr_jpeg_and_reports_channels() {
+        let dir = temp_dir("render_node_formats");
+        let doc_path = dir.join("channels.duckx");
+        let cmd_path = dir.join("graph.json");
+        let out_tif = dir.join("packed.tif");
+        let out_exr = dir.join("packed.exr");
+        let out_jpg = dir.join("packed.jpg");
+
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_node", "name": "Color", "kind": "rgb_color", "params": { "r": 210.0, "g": 120.0, "b": 40.0 }, "as": "rgb" },
+                { "cmd": "add_node", "name": "Mask", "kind": "rgb_color", "params": { "r": 96.0, "g": 96.0, "b": 96.0 }, "as": "mask" },
+                {
+                    "cmd": "add_node",
+                    "name": "Pack",
+                    "kind": "channels",
+                    "params": { "mode": "combine", "custom_channels": ["Roughness"] },
+                    "as": "pack"
+                },
+                {
+                    "cmd": "add_node",
+                    "name": "Out",
+                    "kind": "image_output",
+                    "output": { "format": "tiff" },
+                    "as": "sink"
+                },
+                { "cmd": "connect_by_keys", "from_key": "$rgb", "from_socket": "image", "to_key": "$pack", "to_socket": "rgb" },
+                { "cmd": "connect_by_keys", "from_key": "$mask", "from_socket": "image", "to_key": "$pack", "to_socket": "custom_0" },
+                { "cmd": "connect_by_keys", "from_key": "$pack", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+            ]"#,
+        )
+        .unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let tif_json = run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_tif.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let tif_val: serde_json::Value = serde_json::from_str(&tif_json).unwrap();
+        assert_eq!(tif_val["format"], "tiff");
+        assert_eq!(tif_val["channels"], 4);
+        assert_eq!(tif_val["has_alpha"], false);
+        assert_eq!(tif_val["custom_channels"], serde_json::json!(["Roughness"]));
+        let decoded_tif = duckx_render::decode_image_bytes(&std::fs::read(&out_tif).unwrap()).unwrap();
+        assert_eq!(decoded_tif.extra_channels.len(), 1);
+        assert_eq!(decoded_tif.extra_channels[0].name, "Roughness");
+
+        let exr_json = run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_exr.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let exr_val: serde_json::Value = serde_json::from_str(&exr_json).unwrap();
+        assert_eq!(exr_val["format"], "exr");
+        let decoded_exr = duckx_render::decode_image_bytes(&std::fs::read(&out_exr).unwrap()).unwrap();
+        assert_eq!(decoded_exr.extra_channels.len(), 1);
+        assert_eq!(decoded_exr.extra_channels[0].name, "Roughness");
+
+        let jpg_json = run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--format".into(),
+            "jpeg".into(),
+            "--out".into(),
+            out_jpg.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let jpg_val: serde_json::Value = serde_json::from_str(&jpg_json).unwrap();
+        assert_eq!(jpg_val["format"], "jpeg");
+        assert!(std::fs::read(&out_jpg).unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_init_get_query_sockets_schema_dry_run_and_sync_metrics() {
+        let dir = temp_dir("ai_cmds");
+        let doc_path = dir.join("fresh.duckx");
+        let cmd_path = dir.join("setup.json");
+        let bad_cmd_path = dir.join("bad.json");
+
+        // init + --force guard
+        let init_out = run_args(&[
+            "init".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&init_out).unwrap()["ok"],
+            true
+        );
+        let err = run_args_structured(&["init".into(), doc_path.display().to_string()]).unwrap_err();
+        assert_eq!(err.code, "exists");
+
+        // exec --create --dry-run does not create missing file
+        let ghost_path = dir.join("ghost.duckx");
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_frame", "name": "F", "x": 0.0, "y": 0.0, "width": 500.0, "height": 400.0, "as": "f" },
+                { "cmd": "add_text", "name": "Title", "text": "Hello", "x": 20.0, "y": 20.0, "parent_key": "$f", "as": "t" },
+                { "cmd": "add_object", "name": "Board", "kind": "ascii_artboard", "x": 400.0, "y": 20.0, "as": "a" }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            ghost_path.display().to_string(),
+            "--create".into(),
+            "--dry-run".into(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+        ])
+        .unwrap();
+        assert!(!ghost_path.exists());
+
+        // exec --atomic onto doc_path (plus --sync-metrics when render feature is enabled)
+        #[allow(unused_mut)]
+        let mut exec_args = vec![
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--atomic".into(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+        ];
+        #[cfg(feature = "render")]
+        exec_args.push("--sync-metrics".into());
+        let exec_res = run_args(&exec_args).unwrap();
+        let results: Vec<serde_json::Value> = serde_json::from_str(&exec_res).unwrap();
+        let title_key = results[1]["key"].as_str().unwrap().to_string();
+        let frame_key = results[0]["key"].as_str().unwrap().to_string();
+
+        // get
+        let got = run_args(&[
+            "get".into(),
+            doc_path.display().to_string(),
+            "--keys".into(),
+            title_key.clone(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let got_arr: Vec<serde_json::Value> = serde_json::from_str(&got).unwrap();
+        assert_eq!(got_arr.len(), 1);
+        assert_eq!(got_arr[0]["data"]["content"], "Hello");
+
+        // query by parent & in-rect
+        let q_parent = run_args(&[
+            "query".into(),
+            doc_path.display().to_string(),
+            "--parent".into(),
+            frame_key,
+            "--json".into(),
+        ])
+        .unwrap();
+        let q_arr: Vec<serde_json::Value> = serde_json::from_str(&q_parent).unwrap();
+        assert_eq!(q_arr.len(), 1);
+        assert_eq!(q_arr[0]["key"], title_key);
+
+        let q_rect = run_args(&[
+            "query".into(),
+            doc_path.display().to_string(),
+            "--in-rect".into(),
+            "380,0,400,400".into(),
+            "--kind".into(),
+            "ascii_artboard".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<serde_json::Value>>(&q_rect)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // sockets & schema
+        let socks = run_args(&[
+            "sockets".into(),
+            "--kind".into(),
+            "image".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(
+            serde_json::from_str::<Vec<serde_json::Value>>(&socks)
+                .unwrap()
+                .iter()
+                .any(|s| s["key"] == "image")
+        );
+
+        let full_schema = run_args(&["schema".into()]).unwrap();
+        let schema_val: serde_json::Value = serde_json::from_str(&full_schema).unwrap();
+        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 17);
+        assert!(schema_val["commands"].as_array().unwrap().len() >= 45);
+
+        let kind_schema = run_args(&["schema".into(), "--kind".into(), "node:levels".into()]).unwrap();
+        let ks_val: serde_json::Value = serde_json::from_str(&kind_schema).unwrap();
+        assert_eq!(ks_val["default_data"]["kind"], "levels");
+
+        // atomic failure returns structured exec error and leaves doc intact
+        std::fs::write(
+            &bad_cmd_path,
+            r#"[{"cmd":"delete_by_keys","keys":["missing"]}]"#,
+        )
+        .unwrap();
+        let exec_err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--atomic".into(),
+            "--commands".into(),
+            bad_cmd_path.display().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(exec_err.code, "exec");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_image_flip_and_crop_work_end_to_end() {
+        let dir = temp_dir("image_ops");
+        let doc_path = dir.join("imgs.duckx");
+
+        let mut doc = Document::new();
+        let rgba = [
+            255, 0, 0, 255, // (0,0) red
+            0, 255, 0, 255, // (1,0) green
+            0, 0, 255, 255, // (0,1) blue
+            255, 255, 0, 255, // (1,1) yellow
+        ];
+        let png = RasterFormat::Png.encode_rgba(2, 2, &rgba).unwrap();
+        let id = doc
+            .add_image("Pic", 20.0, 20.0, &png, Transform2D::IDENTITY, None)
+            .unwrap();
+        let key = doc.object(id).unwrap().key().to_string();
+        std::fs::write(&doc_path, save_duckx(&doc).unwrap()).unwrap();
+
+        let flip_out = run_args(&[
+            "image".into(),
+            "flip".into(),
+            doc_path.display().to_string(),
+            "--key".into(),
+            key.clone(),
+            "--axis".into(),
+            "h".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&flip_out).unwrap()["ok"],
+            true
+        );
+
+        let crop_out = run_args(&[
+            "image".into(),
+            "crop".into(),
+            doc_path.display().to_string(),
+            "--key".into(),
+            key,
+            "--rect".into(),
+            "0,0,1,1".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let crop_val: serde_json::Value = serde_json::from_str(&crop_out).unwrap();
+        let crop_key = crop_val["key"].as_str().unwrap().to_string();
+
+        let loaded = load_duckx_package(&std::fs::read(&doc_path).unwrap()).unwrap();
+        assert_eq!(loaded.document.object_count(), 2);
+        let crop_id = loaded.document.object_by_key(&crop_key).unwrap();
+        let Payload::Image(cropped_img) = loaded.document.object_payload(crop_id).unwrap() else {
+            panic!("expected image");
+        };
+        let bytes = loaded.document.asset_bytes(cropped_img.asset).unwrap();
+        let decoded = duckx_render::decode_image_bytes(&bytes).unwrap();
+        // After horizontal flip, (0,0) is green.
+        assert_eq!(&decoded.rgba[0..4], &[0, 255, 0, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_export_frame_scale_padding_and_bg() {
+        let dir = temp_dir("export_frame");
+        let doc_path = dir.join("board.duckx");
+        let cmd_path = dir.join("cmds.json");
+        let out_png = dir.join("frame.png");
+
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_frame", "name": "Hero", "x": 0.0, "y": 0.0, "width": 160.0, "height": 100.0, "stroke_width": 0.0, "as": "f" },
+                { "cmd": "add_rect", "name": "Pill", "x": 20.0, "y": 20.0, "width": 60.0, "height": 30.0, "parent_key": "$f" },
+                { "cmd": "add_object", "name": "BM", "kind": "bookmark", "data": { "label": "Tag" }, "x": 300.0, "y": 0.0 }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let exp_json = run_args(&[
+            "export".into(),
+            doc_path.display().to_string(),
+            "--frame".into(),
+            "Hero".into(),
+            "--scale".into(),
+            "1.0".into(),
+            "--padding".into(),
+            "10".into(),
+            "--bg".into(),
+            "#102030".into(),
+            "--out".into(),
+            out_png.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&exp_json).unwrap();
+        assert_eq!(val["width"], 180);
+        assert_eq!(val["height"], 120);
+        let decoded = duckx_render::decode_image_bytes(&std::fs::read(&out_png).unwrap()).unwrap();
+        assert_eq!(&decoded.rgba[0..4], &[0x10, 0x20, 0x30, 0xff]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_lint_exit_codes_and_fs_sandbox_work() {
+        let dir = temp_dir("lint_sandbox");
+        let inside = dir.join("work");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let doc_path = inside.join("layout.duckx");
+        let bad_cmds = inside.join("bad_layout.json");
+        let escape_cmds = inside.join("escape.json");
+        let clean_cmds = inside.join("clean.json");
+        let outside_img = outside.join("secret.png");
+        std::fs::write(&outside_img, b"fake").unwrap();
+
+        // Overflowing child inside a small Frame triggers strict lint failure (exit code 3)
+        std::fs::write(
+            &bad_cmds,
+            r#"[
+                { "cmd": "add_frame", "name": "Small", "x": 0.0, "y": 0.0, "width": 100.0, "height": 80.0, "as": "f" },
+                { "cmd": "add_rect", "name": "Wide", "x": 10.0, "y": 10.0, "width": 150.0, "height": 40.0, "parent_key": "$f" }
+            ]"#,
+        )
+        .unwrap();
+        let strict_err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--strict".into(),
+            "--commands".into(),
+            bad_cmds.display().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(strict_err.code, "lint");
+        assert_eq!(strict_err.exit_code(), 3);
+        assert!(!doc_path.exists());
+
+        // Without --strict, save succeeds and `lint --strict` detects it
+        let crit_out = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--critique".into(),
+            "--commands".into(),
+            bad_cmds.display().to_string(),
+        ])
+        .unwrap();
+        let crit_val: serde_json::Value = serde_json::from_str(&crit_out).unwrap();
+        assert!(crit_val["lint"]["warning_count"].as_u64().unwrap() >= 1);
+
+        let lint_err = run_args_structured(&[
+            "lint".into(),
+            doc_path.display().to_string(),
+            "--strict".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(lint_err.exit_code(), 3);
+
+        // --no-fs and --allow-dir return sandbox exit code 4
+        std::fs::write(
+            &escape_cmds,
+            serde_json::json!([
+                { "cmd": "add_image", "name": "X", "file_path": outside_img.display().to_string() }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let no_fs_err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--no-fs".into(),
+            "--commands".into(),
+            escape_cmds.display().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(no_fs_err.exit_code(), 4);
+
+        let allow_err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--allow-dir".into(),
+            inside.display().to_string(),
+            "--commands".into(),
+            escape_cmds.display().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(allow_err.exit_code(), 4);
+
+        // StackLayout + fit_frame creates clean zero-finding layout
+        let clean_doc = inside.join("clean.duckx");
+        std::fs::write(
+            &clean_cmds,
+            r#"[
+                { "cmd": "add_frame", "name": "Card", "x": 20.0, "y": 20.0, "width": 100.0, "height": 100.0, "as": "c" },
+                { "cmd": "add_rect", "name": "R1", "width": 120.0, "height": 40.0, "stroke_width": 0.0, "parent_key": "$c", "as": "r1" },
+                { "cmd": "add_rect", "name": "R2", "width": 120.0, "height": 40.0, "stroke_width": 0.0, "parent_key": "$c", "as": "r2" },
+                { "cmd": "stack_layout", "keys": ["$r1", "$r2"], "direction": "column", "gap": 10.0, "padding": 16.0, "frame_key": "$c", "fit_frame": true }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            clean_doc.display().to_string(),
+            "--create".into(),
+            "--strict".into(),
+            "--allow-dir".into(),
+            inside.display().to_string(),
+            "--commands".into(),
+            clean_cmds.display().to_string(),
+        ])
+        .unwrap();
+
+        let lint_ok = run_args(&["lint".into(), clean_doc.display().to_string()]).unwrap();
+        assert_eq!(lint_ok, "OK lint: 0 findings");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

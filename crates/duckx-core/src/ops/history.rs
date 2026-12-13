@@ -504,12 +504,14 @@ fn apply(session: &mut Session, change: &Change, undo: bool) {
                 session.remove_object(*id);
             }
         }
-        apply_fields(session, &change.deltas, false);
+        // Restore added objects before parent, payload, and wire fields. Those
+        // fields target the new ids, which do not exist again until redo.
         for delta in &change.deltas {
             if let ObjectDelta::Add { id, state } = delta {
                 session.document.restore_object(*id, state);
             }
         }
+        apply_fields(session, &change.deltas, false);
     }
 }
 

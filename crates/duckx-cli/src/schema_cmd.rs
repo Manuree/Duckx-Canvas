@@ -1,0 +1,630 @@
+//! `sockets` and `schema` subcommands for CLI/AI introspection.
+
+use std::path::PathBuf;
+
+use duckx_core::{
+    Image, NodeKind, Payload, Rgba, SocketInfo, Svg, canonical_kind_name, content_digest,
+    default_payload_for_kind, inspect_object, node_catalog, payload_to_json, socket_defs,
+    supported_payload_kinds,
+};
+use serde::Serialize;
+
+use crate::{CliError, load_package_from_path};
+
+#[derive(Serialize)]
+struct CommandDoc {
+    cmd: &'static str,
+    summary: &'static str,
+    required: &'static [&'static str],
+    optional: &'static [&'static str],
+}
+
+fn command_catalog() -> Vec<CommandDoc> {
+    vec![
+        CommandDoc {
+            cmd: "add_object",
+            summary: "Create any non-asset payload or node:<kind> with partial data JSON.",
+            required: &["name", "kind"],
+            optional: &[
+                "data",
+                "x",
+                "y",
+                "rotation",
+                "scale_x",
+                "scale_y",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_rect",
+            summary: "Create a rectangle VectorPath.",
+            required: &["name", "width", "height"],
+            optional: &[
+                "x",
+                "y",
+                "corner_radius",
+                "fill",
+                "stroke",
+                "stroke_width",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_ellipse",
+            summary: "Create an ellipse VectorPath.",
+            required: &["name", "width", "height"],
+            optional: &["x", "y", "fill", "stroke", "stroke_width", "parent_key", "as"],
+        },
+        CommandDoc {
+            cmd: "add_polygon",
+            summary: "Create a regular polygon VectorPath.",
+            required: &["name", "sides", "width", "height"],
+            optional: &["x", "y", "fill", "stroke", "stroke_width", "parent_key", "as"],
+        },
+        CommandDoc {
+            cmd: "add_line",
+            summary: "Create a line/arrow object between two world endpoints.",
+            required: &["name", "from", "to"],
+            optional: &[
+                "stroke",
+                "stroke_width",
+                "arrow_start",
+                "arrow_end",
+                "stroke_dashed",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_text",
+            summary: "Create a text box.",
+            required: &["name", "text"],
+            optional: &[
+                "x",
+                "y",
+                "width",
+                "font_size",
+                "color",
+                "fill",
+                "align",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_frame",
+            summary: "Create a Frame container.",
+            required: &["name"],
+            optional: &[
+                "x",
+                "y",
+                "width",
+                "height",
+                "fill",
+                "stroke",
+                "stroke_width",
+                "corner_radius",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_node",
+            summary: "Create a built-in processing node (or plugin node).",
+            required: &["name", "kind"],
+            optional: &[
+                "params",
+                "output",
+                "collapsed",
+                "x",
+                "y",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_custom_node",
+            summary: "Create a CustomNodeData node.",
+            required: &["name", "custom"],
+            optional: &["x", "y", "parent_key", "as"],
+        },
+        CommandDoc {
+            cmd: "add_image",
+            summary: "Import an image from file_path or bytes_base64 (auto-detects dimensions if omitted).",
+            required: &["name"],
+            optional: &[
+                "file_path",
+                "bytes_base64",
+                "width",
+                "height",
+                "x",
+                "y",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_svg",
+            summary: "Import an SVG from svg string, file_path, or bytes_base64.",
+            required: &["name"],
+            optional: &[
+                "svg",
+                "file_path",
+                "bytes_base64",
+                "width",
+                "height",
+                "color",
+                "preserve_colors",
+                "x",
+                "y",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "patch_object",
+            summary: "Partially merge-patch an existing object's payload or node params/output.",
+            required: &["key", "patch"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "set_transform",
+            summary: "Update translation, rotation (radians), or scale on an object.",
+            required: &["key"],
+            optional: &["x", "y", "rotation", "scale_x", "scale_y"],
+        },
+        CommandDoc {
+            cmd: "set_size",
+            summary: "Resize an object's world frame width and height.",
+            required: &["key", "width", "height"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "set_url",
+            summary: "Attach or clear an embedded hyperlink URL.",
+            required: &["key"],
+            optional: &["url"],
+        },
+        CommandDoc {
+            cmd: "set_parents",
+            summary: "Reparent objects to frames or root.",
+            required: &["changes"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "replace_image",
+            summary: "Replace an image object's bytes from file_path or bytes_base64.",
+            required: &["key"],
+            optional: &["file_path", "bytes_base64", "width", "height"],
+        },
+        CommandDoc {
+            cmd: "delete_by_keys",
+            summary: "Delete objects by persistent key.",
+            required: &["keys"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "duplicate_by_keys",
+            summary: "Clone objects with optional offset without changing selection.",
+            required: &["keys"],
+            optional: &["offset_x", "offset_y", "as"],
+        },
+        CommandDoc {
+            cmd: "group_by_keys",
+            summary: "Group objects into a persistent Group.",
+            required: &["keys"],
+            optional: &["as"],
+        },
+        CommandDoc {
+            cmd: "ungroup_by_key",
+            summary: "Ungroup a Group into its members.",
+            required: &["key"],
+            optional: &["as"],
+        },
+        CommandDoc {
+            cmd: "make_clipping_mask",
+            summary: "Create a Clip Group using the front-most path as mask.",
+            required: &["keys"],
+            optional: &["as"],
+        },
+        CommandDoc {
+            cmd: "release_clipping_mask",
+            summary: "Convert a Clip Group back into a plain Group.",
+            required: &["key"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "reorder_by_keys",
+            summary: "Change z-order (front, forward, backward, back).",
+            required: &["keys", "movement"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "align_by_keys",
+            summary: "Align objects (left, center_h, right, top, center_v, bottom).",
+            required: &["keys", "kind"],
+            optional: &["target", "key_object"],
+        },
+        CommandDoc {
+            cmd: "distribute_by_keys",
+            summary: "Distribute >=3 objects evenly (horizontal, vertical).",
+            required: &["keys", "kind"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "nudge_by_keys",
+            summary: "Nudge objects by (dx, dy) in world units.",
+            required: &["keys", "dx", "dy"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "pathfinder",
+            summary: "Boolean pathfinder operation (unite, subtract, intersect, exclude, divide, trim, merge, crop).",
+            required: &["op", "keys"],
+            optional: &["as"],
+        },
+        CommandDoc {
+            cmd: "make_compound_path",
+            summary: "Combine paths into a compound path with fill_rule (evenodd, nonzero).",
+            required: &["keys"],
+            optional: &["fill_rule", "as"],
+        },
+        CommandDoc {
+            cmd: "release_compound_path",
+            summary: "Split a compound path into separate objects.",
+            required: &["key"],
+            optional: &["as"],
+        },
+        CommandDoc {
+            cmd: "outline_stroke",
+            summary: "Convert path strokes into filled outlines.",
+            required: &["keys"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "set_path_fill_rule",
+            summary: "Set fill_rule (evenodd, nonzero) on a path.",
+            required: &["key", "fill_rule"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "move_by_key",
+            summary: "Set object translation (x, y).",
+            required: &["key", "x", "y"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "rename_by_key",
+            summary: "Rename an object.",
+            required: &["key", "name"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "set_object_meta",
+            summary: "Set or clear an object metadata key (null removes).",
+            required: &["key", "meta_key"],
+            optional: &["value"],
+        },
+        CommandDoc {
+            cmd: "set_document_meta",
+            summary: "Set or clear a document metadata key (null removes).",
+            required: &["meta_key"],
+            optional: &["value"],
+        },
+        CommandDoc {
+            cmd: "connect_by_keys",
+            summary: "Wire an output socket to an input socket.",
+            required: &["from_key", "from_socket", "to_key", "to_socket"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "rewire_by_keys",
+            summary: "Atomically replace an existing input wire and connect a new source.",
+            required: &["from_key", "from_socket", "to_key", "to_socket"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "disconnect_by_keys",
+            summary: "Disconnect a wire (supports optional from_key/from_socket for multi-input sockets).",
+            required: &["to_key", "to_socket"],
+            optional: &["from_key", "from_socket"],
+        },
+        CommandDoc {
+            cmd: "group_nodes_by_keys",
+            summary: "Group nodes into a NodeGroup with auto-exposed interface ports.",
+            required: &["keys"],
+            optional: &["as"],
+        },
+        CommandDoc {
+            cmd: "place_node_on_wire",
+            summary: "Splice a new node onto an existing connection.",
+            required: &["name", "kind", "to_key", "to_socket"],
+            optional: &["params", "from_key", "from_socket", "x", "y", "as"],
+        },
+        CommandDoc {
+            cmd: "select_by_keys",
+            summary: "Set session selection to the given keys.",
+            required: &["keys"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "undo",
+            summary: "Undo the last committed edit.",
+            required: &[],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "redo",
+            summary: "Redo the last undone edit.",
+            required: &[],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "begin_transaction",
+            summary: "Start grouping subsequent commands into one undo step.",
+            required: &[],
+            optional: &["label"],
+        },
+        CommandDoc {
+            cmd: "commit_transaction",
+            summary: "Commit the active transaction as one undo step.",
+            required: &[],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "abort_transaction",
+            summary: "Roll back the active transaction.",
+            required: &[],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "place_relative",
+            summary: "Position an object relative to an anchor object (right_of, left_of, below, above, inside_center, inside_top_left, inside_top_right, inside_bottom_left, inside_bottom_right).",
+            required: &["key", "anchor_key", "relation"],
+            optional: &["gap", "align"],
+        },
+        CommandDoc {
+            cmd: "stack_layout",
+            summary: "Arrange objects in a row or column with uniform gap, cross-axis align, and optional parent Frame fit.",
+            required: &["keys", "direction"],
+            optional: &["gap", "align", "padding", "frame_key", "fit_frame"],
+        },
+    ]
+}
+
+fn resolve_kind_payload(kind: &str) -> Result<Payload, CliError> {
+    let trimmed = kind.trim();
+    let canonical = canonical_kind_name(trimmed);
+    match canonical {
+        "image" => Ok(Payload::Image(Image {
+            asset: content_digest(b""),
+            width: 100.0,
+            height: 100.0,
+            pip_state: None,
+            url: None,
+            opacity: 1.0,
+        })),
+        "svg" => Ok(Payload::Svg(Svg {
+            asset: content_digest(b""),
+            width: 100.0,
+            height: 100.0,
+            color: Rgba::BLACK,
+            preserve_colors: true,
+            url: None,
+        })),
+        _ => {
+            if let Some(nk) = NodeKind::parse(trimmed).filter(|k| *k != NodeKind::Custom) {
+                return Ok(Payload::Node(duckx_core::NodePayload::new(nk)));
+            }
+            default_payload_for_kind(trimmed).map_err(CliError::not_found)
+        }
+    }
+}
+
+fn socket_infos_for_payload(payload: &Payload) -> Vec<SocketInfo> {
+    socket_defs(payload)
+        .iter()
+        .map(|def| SocketInfo {
+            key: def.key.as_str().to_string(),
+            ty: def.ty,
+            dir: def.dir,
+            multi: def.multi,
+            mask: def.mask,
+        })
+        .collect()
+}
+
+pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
+    let mut file: Option<PathBuf> = None;
+    let mut key: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--key`"))?;
+                key = Some(v.clone());
+            }
+            "--name" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--name`"))?;
+                name = Some(v.clone());
+            }
+            "--kind" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--kind`"))?;
+                kind = Some(v.clone());
+            }
+            "--json" => as_json = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `sockets`"
+                )));
+            }
+            arg => {
+                if file.is_none() {
+                    file = Some(PathBuf::from(arg));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `sockets`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let sockets = if let Some(kind_str) = kind {
+        if file.is_some() || key.is_some() || name.is_some() {
+            return Err(CliError::usage(
+                "`sockets --kind` cannot be combined with <file.duckx>, `--key`, or `--name`",
+            ));
+        }
+        let payload = resolve_kind_payload(&kind_str)?;
+        socket_infos_for_payload(&payload)
+    } else {
+        let path = file.ok_or_else(|| {
+            CliError::usage("Provide either `--kind <kind>` or `<file.duckx> --key <key>`")
+        })?;
+        let loaded = load_package_from_path(&path)?;
+        let id = if let Some(k) = &key {
+            loaded
+                .document
+                .object_by_key(k)
+                .ok_or_else(|| CliError::not_found(format!("Object key `{k}` not found")))?
+        } else if let Some(n) = &name {
+            loaded
+                .document
+                .objects_by_name(n)
+                .into_iter()
+                .next()
+                .ok_or_else(|| CliError::not_found(format!("Object named `{n}` not found")))?
+        } else {
+            return Err(CliError::usage(
+                "Missing `--key <key>` or `--name <name>` for `sockets <file.duckx>`",
+            ));
+        };
+        inspect_object(&loaded.document, id, false)
+            .ok_or_else(|| CliError::not_found("Object payload missing"))?
+            .sockets
+    };
+
+    if as_json {
+        serde_json::to_string_pretty(&sockets).map_err(|e| CliError::parse(e.to_string()))
+    } else if sockets.is_empty() {
+        Ok("No sockets\n".to_string())
+    } else {
+        let mut out = String::new();
+        for s in sockets {
+            out.push_str(&format!(
+                "  {} ({:?}, {:?}{}{})\n",
+                s.key,
+                s.dir,
+                s.ty,
+                if s.multi { ", multi" } else { "" },
+                if s.mask { ", mask" } else { "" }
+            ));
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
+    let mut kind: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kind" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--kind`"))?;
+                kind = Some(v.clone());
+            }
+            "--json" => {}
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `schema`"
+                )));
+            }
+            arg => {
+                if kind.is_none() {
+                    kind = Some(arg.to_string());
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `schema`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(kind_str) = kind {
+        let payload = resolve_kind_payload(&kind_str)?;
+        let (canonical, default_data) = match canonical_kind_name(kind_str.trim()) {
+            "image" => (
+                "image".to_string(),
+                serde_json::json!({
+                    "create_via": "add_image",
+                    "fields": {
+                        "file_path": "string (optional, mutually exclusive with bytes_base64)",
+                        "bytes_base64": "string (optional, mutually exclusive with file_path)",
+                        "width": "number (optional, auto-detected)",
+                        "height": "number (optional, auto-detected)"
+                    },
+                    "patchable_fields": {
+                        "opacity": 1.0,
+                        "url": null
+                    }
+                }),
+            ),
+            "svg" => (
+                "svg".to_string(),
+                serde_json::json!({
+                    "create_via": "add_svg",
+                    "fields": {
+                        "svg": "string (UTF-8 SVG XML, optional)",
+                        "file_path": "string (optional)",
+                        "bytes_base64": "string (optional)",
+                        "width": 120.0,
+                        "height": 120.0,
+                        "preserve_colors": true
+                    },
+                    "patchable_fields": {
+                        "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 },
+                        "preserve_colors": true,
+                        "url": null
+                    }
+                }),
+            ),
+            _ => payload_to_json(&payload),
+        };
+        let sockets = socket_infos_for_payload(&payload);
+        let value = serde_json::json!({
+            "kind": canonical,
+            "default_data": default_data,
+            "sockets": sockets,
+        });
+        return serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()));
+    }
+
+    let value = serde_json::json!({
+        "payload_kinds": supported_payload_kinds(),
+        "batch_ref_syntax": "Use `\"as\": \"alias\"` on any creation/group/duplicate/pathfinder command and reference `\"$alias\"` or `\"$alias[0]\"` in subsequent commands.",
+        "commands": command_catalog(),
+        "nodes": node_catalog(),
+    });
+    serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()))
+}

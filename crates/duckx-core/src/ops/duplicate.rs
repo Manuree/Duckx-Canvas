@@ -18,6 +18,71 @@ const OFFSET: Vec2 = Vec2::new(24.0, 24.0);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DuplicateObjects;
 
+/// Clones the specified objects with `offset` without reading or disturbing selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DuplicateObjectIds {
+    pub ids: Vec<ObjectId>,
+    pub offset: Vec2,
+}
+
+impl DuplicateObjectIds {
+    pub fn with_default_offset(ids: Vec<ObjectId>) -> Self {
+        Self {
+            ids,
+            offset: OFFSET,
+        }
+    }
+}
+
+fn duplicate_ids_with_offset(
+    session: &mut Session,
+    ids: &[ObjectId],
+    offset: Vec2,
+    select_clones: bool,
+) -> OpResult<Vec<ObjectId>> {
+    let mut expanded = expand_frame_members(&session.document, ids);
+    let mut cursor = 0;
+    while cursor < expanded.len() {
+        let id = expanded[cursor];
+        if crate::data::is_node_group(&session.document, id) {
+            for child in session.document.children(id) {
+                if !expanded.contains(&child) {
+                    expanded.push(child);
+                }
+            }
+        }
+        cursor += 1;
+    }
+    let expanded_set: HashSet<ObjectId> = expanded.iter().copied().collect();
+    let sources: Vec<ObjectId> = session
+        .document
+        .stack_order()
+        .into_iter()
+        .filter(|id| expanded_set.contains(id))
+        .collect();
+    if sources.is_empty() {
+        return OpResult::Rejected(OpReject::PollFailed);
+    }
+    let (clones, _, internal_conns) = match clone_sources(session, &sources, offset) {
+        Ok(cloned) => cloned,
+        Err(err) => return OpResult::Rejected(OpReject::Document(err)),
+    };
+    let mut deltas = add_deltas(session, &clones);
+    for cid in internal_conns {
+        if let Some(connection) = session.document.connection(cid) {
+            deltas.push(ObjectDelta::Connect {
+                id: cid,
+                connection,
+            });
+        }
+    }
+    if select_clones {
+        session.select_set(clones.iter().copied());
+    }
+    session.commit(CommittedEdit::ObjectDuplicate, deltas);
+    OpResult::Done(clones)
+}
+
 impl OneShot for DuplicateObjects {
     type Output = Vec<ObjectId>;
 
@@ -30,22 +95,21 @@ impl OneShot for DuplicateObjects {
 
     fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
         let selected: Vec<ObjectId> = session.selection().iter().collect();
-        let expanded = expand_frame_members(&session.document, &selected);
-        let expanded_set: HashSet<ObjectId> = expanded.iter().copied().collect();
-        let sources: Vec<ObjectId> = session
-            .document
-            .stack_order()
-            .into_iter()
-            .filter(|id| expanded_set.contains(id))
-            .collect();
-        let (clones, _) = match clone_sources(session, &sources, OFFSET) {
-            Ok(cloned) => cloned,
-            Err(err) => return OpResult::Rejected(OpReject::Document(err)),
-        };
-        let deltas = add_deltas(session, &clones);
-        session.select_set(clones.iter().copied());
-        session.commit(CommittedEdit::ObjectDuplicate, deltas);
-        OpResult::Done(clones)
+        duplicate_ids_with_offset(session, &selected, OFFSET, true)
+    }
+}
+
+impl OneShot for DuplicateObjectIds {
+    type Output = Vec<ObjectId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        self.offset.x.is_finite()
+            && self.offset.y.is_finite()
+            && self.ids.iter().any(|id| document.object(*id).is_some())
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        duplicate_ids_with_offset(session, &self.ids, self.offset, false)
     }
 }
 
@@ -66,28 +130,71 @@ impl OneShot for DuplicateNodeWithWires {
     }
 
     fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
-        let Some(clone) = session.document.clone_object(self.source) else {
-            return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
-                self.source,
-            )));
+        let (clones, clone, internal_conns) = if crate::data::is_node_group(
+            &session.document,
+            self.source,
+        ) {
+            let Some(source_pos) = session
+                .document
+                .object(self.source)
+                .map(|o| o.transform().translation)
+            else {
+                return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
+                    self.source,
+                )));
+            };
+            let delta = Vec2::new(
+                self.translation.x - source_pos.x,
+                self.translation.y - source_pos.y,
+            );
+            let mut sources = vec![self.source];
+            let mut cursor = 0;
+            while cursor < sources.len() {
+                let id = sources[cursor];
+                for child in session.document.children(id) {
+                    if !sources.contains(&child) {
+                        sources.push(child);
+                    }
+                }
+                cursor += 1;
+            }
+            let (clones, map, internal_conns) = match clone_sources(session, &sources, delta) {
+                Ok(res) => res,
+                Err(err) => return OpResult::Rejected(OpReject::Document(err)),
+            };
+            let Some(&clone) = map.get(&self.source) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            (clones, clone, internal_conns)
+        } else {
+            let Some(clone) = session.document.clone_object(self.source) else {
+                return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
+                    self.source,
+                )));
+            };
+            if let Some(mut transform) = session
+                .document
+                .object(clone)
+                .map(|object| object.transform())
+            {
+                transform.translation = self.translation;
+                session.document.set_transform(clone, transform);
+            }
+            let parent = session
+                .document
+                .object(clone)
+                .and_then(|object| object.parent());
+            if let Some(parent) = parent
+                && !crate::data::is_node_group(&session.document, parent)
+                && !frames_fully_containing(&session.document, clone).contains(&parent)
+            {
+                let _ = session.document.set_parent(clone, None);
+            }
+            let mut cloned = std::collections::HashMap::new();
+            cloned.insert(self.source, clone);
+            session.document.retarget_cloned_group_ports(&cloned);
+            (vec![clone], clone, Vec::new())
         };
-        if let Some(mut transform) = session
-            .document
-            .object(clone)
-            .map(|object| object.transform())
-        {
-            transform.translation = self.translation;
-            session.document.set_transform(clone, transform);
-        }
-        let parent = session
-            .document
-            .object(clone)
-            .and_then(|object| object.parent());
-        if let Some(parent) = parent
-            && !frames_fully_containing(&session.document, clone).contains(&parent)
-        {
-            let _ = session.document.set_parent(clone, None);
-        }
         let incoming: Vec<_> = session
             .document
             .connections_to(self.source)
@@ -108,13 +215,15 @@ impl OneShot for DuplicateNodeWithWires {
             {
                 Ok(id) => connected.push(id),
                 Err(_) => {
-                    session.document.remove_object(clone);
+                    for id in clones {
+                        session.document.remove_object(id);
+                    }
                     return OpResult::Rejected(OpReject::PollFailed);
                 }
             }
         }
-        let mut deltas = add_deltas(session, &[clone]);
-        for id in connected {
+        let mut deltas = add_deltas(session, &clones);
+        for id in internal_conns.into_iter().chain(connected) {
             if let Some(connection) = session.document.connection(id) {
                 deltas.push(ObjectDelta::Connect { id, connection });
             }
@@ -129,7 +238,14 @@ fn clone_sources(
     session: &mut Session,
     sources: &[ObjectId],
     offset: Vec2,
-) -> Result<(Vec<ObjectId>, HashMap<ObjectId, ObjectId>), DocumentError> {
+) -> Result<
+    (
+        Vec<ObjectId>,
+        HashMap<ObjectId, ObjectId>,
+        Vec<crate::ConnectionId>,
+    ),
+    DocumentError,
+> {
     let mut clones = Vec::with_capacity(sources.len());
     let mut source_to_clone = HashMap::with_capacity(sources.len());
     for &source in sources {
@@ -166,12 +282,44 @@ fn clone_sources(
             .object(clone)
             .and_then(|object| object.parent());
         if let Some(parent) = parent
+            && !crate::data::is_node_group(&session.document, parent)
             && !frames_fully_containing(&session.document, clone).contains(&parent)
         {
             let _ = session.document.set_parent(clone, None);
         }
     }
-    Ok((clones, source_to_clone))
+    session
+        .document
+        .retarget_cloned_group_ports(&source_to_clone);
+
+    let source_set: HashSet<ObjectId> = source_to_clone.keys().copied().collect();
+    let internal_specs: Vec<_> = session
+        .document
+        .connections_touching(&source_set)
+        .into_iter()
+        .filter(|(_, conn)| {
+            source_to_clone.contains_key(&conn.from_object)
+                && source_to_clone.contains_key(&conn.to_object)
+        })
+        .map(|(_, conn)| {
+            (
+                source_to_clone[&conn.from_object],
+                conn.from_socket,
+                source_to_clone[&conn.to_object],
+                conn.to_socket,
+            )
+        })
+        .collect();
+    let mut internal_conns = Vec::with_capacity(internal_specs.len());
+    for (from_obj, from_sock, to_obj, to_sock) in internal_specs {
+        if let Ok(cid) = session
+            .document
+            .connect(from_obj, from_sock, to_obj, to_sock)
+        {
+            internal_conns.push(cid);
+        }
+    }
+    Ok((clones, source_to_clone, internal_conns))
 }
 
 fn add_deltas(session: &Session, clones: &[ObjectId]) -> Vec<ObjectDelta> {
@@ -433,5 +581,32 @@ mod tests {
         ));
         assert_eq!(session.document().object_count(), objects);
         assert_eq!(session.history().len(), edits);
+    }
+
+    #[test]
+    fn duplicate_object_ids_leaves_selection_untouched_and_undoes() {
+        let mut session = session();
+        let img = add_image(&mut session, "orig", Vec2::new(10.0, 20.0));
+        session.clear_selection();
+
+        let OpResult::Done(clones) = session.exec(DuplicateObjectIds {
+            ids: vec![img],
+            offset: Vec2::new(100.0, 50.0),
+        }) else {
+            panic!("duplicate ids failed");
+        };
+        assert_eq!(clones.len(), 1);
+        assert!(session.selection().is_empty());
+        assert_eq!(
+            session
+                .document()
+                .object(clones[0])
+                .unwrap()
+                .transform()
+                .translation,
+            Vec2::new(110.0, 70.0)
+        );
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 1);
     }
 }

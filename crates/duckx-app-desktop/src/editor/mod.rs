@@ -23,6 +23,7 @@ mod inline_edit;
 mod interaction;
 mod media_import;
 mod menu_styles;
+mod node_group_ui;
 mod nodes;
 mod nodes_ui;
 mod nudge;
@@ -58,24 +59,24 @@ use duckx_core::{
     AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, Cardinal, CodeBlock,
     ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
     DrawStroke, DuplicateNodeWithWires, DuplicateObjects, EditorMode, Frame as CanvasFrame,
-    GroupObjects, HandleKeys, Line, LineEndpoint, MakeClippingMask, Markdown, MarkdownFormat,
-    ModalKind, NewObject, NudgeSelection, ObjectId, OneShot, OpReject, OpResult, PasteObjects,
-    PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReleaseClippingMask, RenameObject,
-    ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle,
-    Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetCopyFiles,
-    SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath, SetPathFromBase,
-    SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard, StylePresetPayload,
-    StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D, UngroupObjects, Vec2,
-    VectorPath, apply_preset_to_payload, apply_style_from_payload, bento_transform_for_box,
-    capture_preset_from_payload, clip_mask_id, code_language_from_extension,
-    compute_bento_layout_with, copy_style_from, default_code_filename, default_markdown_filename,
-    draw_filled_rect,
+    GroupNodes, GroupObjects, HandleKeys, Line, LineEndpoint, MakeClippingMask, Markdown,
+    MarkdownFormat, ModalKind, NewObject, NudgeSelection, ObjectId, OneShot, OpReject, OpResult,
+    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReleaseClippingMask,
+    RenameObject, ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage,
+    ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock,
+    SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath,
+    SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard,
+    StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D,
+    UngroupObjects, Vec2, VectorPath, apply_preset_to_payload, apply_style_from_payload,
+    bento_transform_for_box, capture_preset_from_payload, clip_mask_id,
+    code_language_from_extension, compute_bento_layout_with, copy_style_from,
+    default_code_filename, default_markdown_filename, draw_filled_rect,
     draw_ink::{
         INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
     },
     draw_line_styled, draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke,
     expand_frame_members, flood_fill, frames_fully_containing, is_clip_group, is_group,
-    objects_sharing_style, pen_stamp, pen_stroke, pick, primary_style_fill, promote_in_scope,
+    is_node_group, objects_sharing_style, pen_stamp, pen_stroke, pick, primary_style_fill,
     resolve_in_scope, snap_to_nearest_boundary, style_signature,
 };
 use gpui::{
@@ -361,6 +362,7 @@ pub(crate) enum EditTarget {
     AsciiTitle(ObjectId),
     CopyFilesLabel(ObjectId),
     FrameName(ObjectId),
+    NodeName(ObjectId),
 }
 
 impl EditTarget {
@@ -380,7 +382,8 @@ impl EditTarget {
             | Self::ScheduledBarName(id, _, _)
             | Self::AsciiTitle(id)
             | Self::CopyFilesLabel(id)
-            | Self::FrameName(id) => id,
+            | Self::FrameName(id)
+            | Self::NodeName(id) => id,
         }
     }
 
@@ -399,7 +402,8 @@ impl EditTarget {
             | Self::ScheduledBarName(_, _, _)
             | Self::AsciiTitle(_)
             | Self::CopyFilesLabel(_)
-            | Self::FrameName(_) => None,
+            | Self::FrameName(_)
+            | Self::NodeName(_) => None,
         }
     }
 
@@ -418,7 +422,8 @@ impl EditTarget {
             | Self::ScheduledBarName(_, _, _)
             | Self::AsciiTitle(_)
             | Self::CopyFilesLabel(_)
-            | Self::FrameName(_) => None,
+            | Self::FrameName(_)
+            | Self::NodeName(_) => None,
         }
     }
 
@@ -1049,6 +1054,7 @@ pub struct Editor {
     dimension_linked: bool,
     pub(crate) align: align::AlignUiState,
     pub(crate) group_layers: group_layers::GroupLayersState,
+    pub(crate) node_group_ui: node_group_ui::NodeGroupUiState,
     pub(crate) render_sync: RenderSyncCache,
 }
 
@@ -1115,6 +1121,7 @@ impl Editor {
             dimension_linked: false,
             align: align::AlignUiState::default(),
             group_layers: group_layers::GroupLayersState::default(),
+            node_group_ui: node_group_ui::NodeGroupUiState::default(),
             render_sync: RenderSyncCache::default(),
         };
         editor.register_close_handler(window, cx);
@@ -1314,6 +1321,7 @@ impl Editor {
         self.embed_link.close_popovers();
         self.align.close_popovers();
         self.group_layers.close_popovers();
+        self.node_group_ui.close_popovers();
     }
 
     pub(crate) fn clear_document_transient_state(&mut self) {
@@ -1337,6 +1345,7 @@ impl Editor {
         self.copy_files.reset_document_state();
         self.cancel_output_image_place();
         self.nodes.reset();
+        self.node_group_ui.reset();
         self.place_search.close();
         self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
         self.viewport_focus_restore = false;

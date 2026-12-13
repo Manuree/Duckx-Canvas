@@ -37,6 +37,7 @@ type GradientCallback = Rc<dyn Fn(LinearGradient, &mut Window, &mut App)>;
 type VecFloatCallback = Rc<dyn Fn(Vec<f32>, &mut Window, &mut App)>;
 type RangeCallback = Rc<dyn Fn((f32, f32), &mut Window, &mut App)>;
 pub(crate) type FieldContextMenuCallback = Rc<dyn Fn(NodeFieldContextMenu, &mut Window, &mut App)>;
+pub(crate) type ExposeSocketCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 /// Right-click event payload emitted by editable [`NodeField`] items inside [`NodeCard`](crate::node_card::NodeCard).
 #[derive(Clone, Debug)]
@@ -256,6 +257,7 @@ macro_rules! impl_common_field_builders {
 }
 
 /// Parent context propagated from [`NodeCard`](crate::node_card::NodeCard) into every [`NodeItem`].
+#[derive(Clone, Copy)]
 pub(crate) struct NodeFieldContext<'a> {
     pub node_id: &'a SharedString,
     pub theme: &'a Theme,
@@ -267,6 +269,11 @@ pub(crate) struct NodeFieldContext<'a> {
     pub node_disabled: bool,
     pub pass_through_clicks: bool,
     pub on_field_context_menu: Option<&'a FieldContextMenuCallback>,
+    /// Sockets that may show a Pin / Unpin control.
+    pub expose_sockets: &'a [SharedString],
+    /// Sockets already published on the enclosing group.
+    pub exposed_sockets: &'a [SharedString],
+    pub on_expose_socket: Option<&'a ExposeSocketCallback>,
 }
 
 impl<'a> NodeFieldContext<'a> {
@@ -309,8 +316,51 @@ impl<'a> NodeFieldContext<'a> {
             node_disabled: self.node_disabled,
             pass_through_clicks: self.pass_through_clicks,
             on_field_context_menu: self.on_field_context_menu,
+            expose_sockets: self.expose_sockets,
+            exposed_sockets: self.exposed_sockets,
+            on_expose_socket: self.on_expose_socket,
         }
     }
+}
+
+fn build_expose_button(
+    ctx: &NodeFieldContext<'_>,
+    meta: &FieldMeta,
+    field_id: &SharedString,
+) -> Option<AnyElement> {
+    if ctx.pass_through_clicks || ctx.node_disabled {
+        return None;
+    }
+    let cb = ctx.on_expose_socket?;
+    let key = meta.socket_key.as_ref()?;
+    if !ctx.expose_sockets.iter().any(|candidate| candidate == key) {
+        return None;
+    }
+    let exposed = ctx.exposed_sockets.iter().any(|published| published == key);
+    let label: SharedString = if exposed {
+        "Unpin".into()
+    } else {
+        "Pin".into()
+    };
+    let tip: SharedString = if exposed {
+        "Remove from group".into()
+    } else {
+        "Expose on the group".into()
+    };
+    let key = key.clone();
+    let cb = cb.clone();
+    Some(
+        Button::new(label.clone())
+            .id(SharedString::from(format!("{field_id}-expose")))
+            .small()
+            .ghost()
+            .selected(exposed)
+            .tooltip(tip)
+            .on_click(move |window, cx| cb(key.clone(), window, cx))
+            .theme(ctx.theme.clone())
+            .density(ctx.density)
+            .into_any_element(),
+    )
 }
 
 fn wrap_control_interaction(
@@ -472,7 +522,12 @@ fn render_field_shell(
                 col = col.flex_shrink_0();
             }
 
-            if display_label.is_some() || driven_resolved || reset_el.is_some() {
+            let expose_el = build_expose_button(ctx, meta, &field_id);
+            if display_label.is_some()
+                || driven_resolved
+                || reset_el.is_some()
+                || expose_el.is_some()
+            {
                 let mut hdr = div()
                     .id(SharedString::from(format!("{field_id}-hdr")))
                     .w_full()
@@ -514,6 +569,9 @@ fn render_field_shell(
                             .theme(theme.clone())
                             .density(density),
                     );
+                }
+                if let Some(expose) = expose_el {
+                    trailing = trailing.child(expose);
                 }
                 if let Some(rst) = reset_el {
                     trailing = trailing.child(rst);
@@ -601,6 +659,9 @@ fn render_field_shell(
                 ctx.pass_through_clicks,
                 true,
             ));
+            if let Some(expose) = build_expose_button(ctx, meta, &field_id) {
+                row = row.child(div().flex_shrink_0().child(expose));
+            }
             if let Some(rst) = reset_el {
                 row = row.child(div().flex_shrink_0().child(rst));
             }
@@ -4252,6 +4313,9 @@ mod tests {
             node_disabled: false,
             pass_through_clicks: false,
             on_field_context_menu: None,
+            expose_sockets: &[],
+            exposed_sockets: &[],
+            on_expose_socket: None,
         };
 
         assert_eq!(

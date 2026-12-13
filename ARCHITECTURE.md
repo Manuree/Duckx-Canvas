@@ -269,11 +269,13 @@ duckx-canvas/
 │   │       ├── host.rs            #    PlatformHost, TextMeasurer, ClipboardEffects traits
 │   │       ├── bento.rs           #    Automatic Bento Grid layout solver
 │   │       ├── clipboard.rs       #    OS-agnostic clipboard bundle & connection remap
-│   │       ├── command.rs         #    Serializable headless command batch & dispatch
+│   │       ├── command.rs         #    Serializable headless command batch, FsPolicy, layout ops & dispatch
 │   │       ├── draw_ink.rs        #    Freehand stroke simplification & smoothing
 │   │       ├── events.rs          #    Structured core event log
+│   │       ├── lint.rs            #    Deterministic 2D canvas, layout & graph linter
 │   │       ├── math.rs            #    2D affine transforms, AABB, snapping
 │   │       ├── paths.rs           #    Document path helpers & conversion
+│   │       ├── schema.rs          #    Public JSON payload/node codecs, merge-patch & introspection
 │   │       ├── session.rs         #    Editing session & active modal operator host
 │   │       ├── style.rs           #    Copy/paste style snapshot helpers
 │   │       ├── data/              #    Document, AssetStore, SpatialIndex, payloads,
@@ -298,7 +300,7 @@ duckx-canvas/
 │   │       ├── ocr.rs             #    On-device OCR (ocrs / rten)
 │   │       └── copy_files_scan.rs #    Background file-sync directory scanner
 │   │
-│   ├── duckx-cli/                 # ⌨️ Headless CLI (.duckx v2 inspect, export, node eval, batch commands, OCR)
+│   ├── duckx-cli/                 # ⌨️ Headless CLI & MCP stdio server (.duckx v2 inspect, lint, export, node eval, batch commands, OCR; parity with non-UI core features)
 │   │
 │   └── duckx-app-desktop/         # 🚀 Full Desktop App (wires gpui-duckx + duckx-core + duckx-services)
 │       └── src/
@@ -338,7 +340,7 @@ duckx-canvas/
 | Depth of Field | `duckx-dof` | Thin-lens CoC, layered disc blur, hole fill, linear light; `CpuBackend`, `GpuBackend` (wgpu compute, WGSL in `src/shaders/`, automatic CPU fallback), `AutoBackend` | Pure Rust + `rayon`; `wgpu` behind the default `gpu` feature; no UI deps |
 | Render Prep & Cache | `duckx-render` | Path tessellation, SVG/text outline, image & node baking | Generation-cached |
 | Domain Services | `duckx-services` | AI providers/translate, on-device OCR, file-sync scan | Feature-gated, zero UI deps |
-| Headless CLI | `duckx-cli` | Inspect, export, node-graph eval, batch ops, OCR | Automation & verification |
+| Headless CLI | `duckx-cli` | Inspect, lint, export, node-graph eval, batch ops, OCR, MCP stdio server | Keeps feature parity with non-UI `duckx-core` additions (`AGENTS.md` §2.11) |
 | Full Application | `duckx-app-*` | Connects `gpui-duckx` to `duckx-core` & `duckx-services` | Handles OS integrations (PIP, Eyedropper) |
 
 ## 8. Document & File Format

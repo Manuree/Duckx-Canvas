@@ -57,7 +57,19 @@ impl OneShot for DeleteObjectIds {
     }
 }
 
-fn delete_ids(session: &mut Session, ids: Vec<ObjectId>) -> OpResult<usize> {
+fn delete_ids(session: &mut Session, mut ids: Vec<ObjectId>) -> OpResult<usize> {
+    let mut cursor = 0;
+    while cursor < ids.len() {
+        let id = ids[cursor];
+        if crate::data::is_node_group(&session.document, id) {
+            for child in session.document.children(id) {
+                if !ids.contains(&child) {
+                    ids.push(child);
+                }
+            }
+        }
+        cursor += 1;
+    }
     let selected: HashSet<ObjectId> = ids.iter().copied().collect();
     let mut deltas = Vec::new();
     let mut parent_before = Vec::new();

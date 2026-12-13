@@ -15,7 +15,8 @@ use gpui_duckx_primitives::{
 use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
 
 use crate::node_fields::{
-    FieldContextMenuCallback, NodeFieldContext, NodeFieldContextMenu, NodeItem,
+    ExposeSocketCallback, FieldContextMenuCallback, NodeFieldContext, NodeFieldContextMenu,
+    NodeItem,
 };
 use crate::nodes::{NodeSocketOverlay, SocketDefUi, SocketDirectionUi};
 use crate::selection::ScaleHandle;
@@ -102,9 +103,13 @@ pub struct NodeCard {
     items: Vec<NodeItem>,
     footer: Option<AnyElement>,
     on_click: Option<ActionCallback>,
+    on_double_click: Option<ActionCallback>,
     on_secondary_click: Option<ActionCallback>,
     on_title_context_menu: Option<PointCallback>,
     on_field_context_menu: Option<FieldContextMenuCallback>,
+    expose_sockets: Vec<SharedString>,
+    exposed_sockets: Vec<SharedString>,
+    on_expose_socket: Option<ExposeSocketCallback>,
     on_header_drag_start: Option<PointCallback>,
     on_collapse_toggle: Option<BoolCallback>,
     on_output_rail_click: Option<ActionCallback>,
@@ -159,9 +164,13 @@ impl NodeCard {
             items: Vec::new(),
             footer: None,
             on_click: None,
+            on_double_click: None,
             on_secondary_click: None,
             on_title_context_menu: None,
             on_field_context_menu: None,
+            expose_sockets: Vec::new(),
+            exposed_sockets: Vec::new(),
+            on_expose_socket: None,
             on_header_drag_start: None,
             on_collapse_toggle: None,
             on_output_rail_click: None,
@@ -348,6 +357,12 @@ impl NodeCard {
         self
     }
 
+    /// Second click on the header or the card body. Used to enter a node group.
+    pub fn on_double_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_double_click = Some(Rc::new(cb));
+        self
+    }
+
     /// Right-click while [`Self::clicks_pass_through`] is set. Used to cancel a place preview.
     pub fn on_secondary_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_secondary_click = Some(Rc::new(cb));
@@ -367,6 +382,33 @@ impl NodeCard {
         cb: impl Fn(NodeFieldContextMenu, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_field_context_menu = Some(Rc::new(cb));
+        self
+    }
+
+    /// Sockets that may show Pin / Unpin while this card is edited inside a group.
+    pub fn expose_sockets(
+        mut self,
+        keys: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.expose_sockets = keys.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sockets already published on the enclosing group.
+    pub fn exposed_sockets(
+        mut self,
+        keys: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.exposed_sockets = keys.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Pin or unpin `socket_key` on the enclosing group.
+    pub fn on_expose_socket(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_expose_socket = Some(Rc::new(cb));
         self
     }
 
@@ -566,11 +608,19 @@ impl RenderOnce for NodeCard {
             title_bar = title_bar.cursor(CursorStyle::OpenHand);
         }
 
+        let double_click = self.on_double_click.clone();
         if let Some(drag_cb) = self.on_header_drag_start.clone()
             && !pass_through
         {
+            let double_click = double_click.clone();
             title_bar = title_bar.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                 cx.stop_propagation();
+                if ev.click_count >= 2
+                    && let Some(double_click) = double_click.clone()
+                {
+                    double_click(w, cx);
+                    return;
+                }
                 drag_cb(ev.position, w, cx);
             });
         }
@@ -715,9 +765,23 @@ impl RenderOnce for NodeCard {
         }
 
         if let Some(click_cb) = self.on_click {
-            card = card.on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            let double_click = double_click.clone();
+            card = card.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                 cx.stop_propagation();
+                if ev.click_count >= 2
+                    && let Some(double_click) = double_click.clone()
+                {
+                    double_click(w, cx);
+                    return;
+                }
                 click_cb(w, cx);
+            });
+        } else if let Some(double_click) = double_click {
+            card = card.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                cx.stop_propagation();
+                if ev.click_count >= 2 {
+                    double_click(w, cx);
+                }
             });
         } else {
             card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -735,6 +799,9 @@ impl RenderOnce for NodeCard {
                 node_disabled: self.disabled,
                 pass_through_clicks: pass_through,
                 on_field_context_menu: self.on_field_context_menu.as_ref(),
+                expose_sockets: &self.expose_sockets,
+                exposed_sockets: &self.exposed_sockets,
+                on_expose_socket: self.on_expose_socket.as_ref(),
             };
 
             let mut content_col = div()

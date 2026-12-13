@@ -37,9 +37,10 @@ impl Editor {
         let zoom = viewport.zoom();
         let view = cx.entity();
         let isolated = self.session.isolated_group();
-        let in_isolation_scope = |id: ObjectId| {
-            isolated.is_none_or(|group_id| duckx_core::is_in_group_subtree(doc, id, group_id))
-        };
+        let in_isolation_scope =
+            |id: ObjectId| super::super::nodes::endpoint_visible(doc, id, isolated);
+        let in_front =
+            |id: ObjectId| isolated.is_none_or(|scope| duckx_core::in_edit_scope(doc, id, scope));
 
         let has_connections = doc
             .iter_connections()
@@ -228,45 +229,60 @@ impl Editor {
         let moving_wire = self.wire_move_band();
         let drag_insert_wire = self.drag_splice_wire();
         let mut insert_marker: Option<(Point<Pixels>, Point<Pixels>)> = None;
-        for (cid, conn) in doc.iter_connections() {
-            if !in_isolation_scope(conn.from_object) || !in_isolation_scope(conn.to_object) {
-                continue;
-            }
-            if moving_wire
-                .as_ref()
-                .is_some_and(|band| band.connection == cid)
-            {
-                continue;
-            }
-            let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
-                continue;
-            };
-            let sock_color = doc
-                .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
-                .map(|def| socket_type_to_ui(def.ty).color(theme))
-                .unwrap_or_else(|| theme.wire());
-            let is_cut_hit = self
-                .nodes
-                .wire_cut
-                .as_ref()
-                .is_some_and(|cut| cut.hits_wire(from_pt, to_pt));
-            let is_drag_insert = drag_insert_wire == Some(cid);
-            let is_hover_hit =
-                self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire == Some(cid);
-            let insert_hit = is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
-            layer = layer.child(
-                WirePreview::new(from_pt, to_pt)
-                    .dashed(false)
-                    .color(sock_color)
-                    .cut_hover(is_hover_hit && !insert_hit)
-                    .cut_slash_hit(is_cut_hit)
-                    .zoom(zoom)
-                    .show_endpoints(false)
-                    .theme(theme.clone())
-                    .density(density),
-            );
-            if insert_hit {
-                insert_marker = Some((from_pt, to_pt));
+        for pass_front in [false, true] {
+            for (cid, conn) in doc.iter_connections() {
+                if !in_isolation_scope(conn.from_object) || !in_isolation_scope(conn.to_object) {
+                    continue;
+                }
+                let front = in_front(conn.from_object) && in_front(conn.to_object);
+                if front != pass_front {
+                    continue;
+                }
+                if moving_wire
+                    .as_ref()
+                    .is_some_and(|band| band.connection == cid)
+                {
+                    continue;
+                }
+                let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
+                    continue;
+                };
+                let sock_color = doc
+                    .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                    .map(|def| socket_type_to_ui(def.ty).color(theme))
+                    .unwrap_or_else(|| theme.wire());
+                let sock_color = if front {
+                    sock_color
+                } else {
+                    sock_color.opacity(0.35)
+                };
+                let is_cut_hit = front
+                    && self
+                        .nodes
+                        .wire_cut
+                        .as_ref()
+                        .is_some_and(|cut| cut.hits_wire(from_pt, to_pt));
+                let is_drag_insert = front && drag_insert_wire == Some(cid);
+                let is_hover_hit = front
+                    && self.nodes.flow.is_idle()
+                    && !is_cutting
+                    && self.nodes.hovered_wire == Some(cid);
+                let insert_hit =
+                    is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
+                layer = layer.child(
+                    WirePreview::new(from_pt, to_pt)
+                        .dashed(false)
+                        .color(sock_color)
+                        .cut_hover(is_hover_hit && !insert_hit)
+                        .cut_slash_hit(is_cut_hit)
+                        .zoom(zoom)
+                        .show_endpoints(false)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+                if insert_hit {
+                    insert_marker = Some((from_pt, to_pt));
+                }
             }
         }
         if let Some(band) = moving_wire {
@@ -421,6 +437,29 @@ impl Editor {
             if matches!(payload, Payload::Node(_)) {
                 continue;
             }
+            let front = in_front(obj_id);
+            if !front {
+                let sockets = object_sockets_ui(doc, obj_id);
+                if !sockets.iter().any(|socket| socket.connected) {
+                    continue;
+                }
+                let Some(bounds) = object_screen_bounds(doc, viewport, obj_id) else {
+                    continue;
+                };
+                layer = layer.child(
+                    div().opacity(0.45).child(
+                        NodeSocketOverlay::from_bounds(
+                            SharedString::from(format!("obj-sock-{}", node_key(obj_id))),
+                            bounds,
+                            sockets,
+                        )
+                        .zoom(zoom)
+                        .theme(theme.clone())
+                        .density(density),
+                    ),
+                );
+                continue;
+            }
             let sockets = object_sockets_ui(doc, obj_id);
             let any_connected = sockets.iter().any(|s| s.connected);
             if !any_connected {
@@ -520,9 +559,11 @@ impl Editor {
                     Some(Payload::Node(node)) if in_isolation_scope(obj_id) => Some((obj_id, node)),
                     _ => None,
                 }),
-            |id| selection.contains(id),
+            |id| selection.contains(id) && in_front(id),
         );
-        for (obj_id, node) in node_cards {
+        let (backdrop_cards, member_cards): (Vec<_>, Vec<_>) =
+            node_cards.into_iter().partition(|(id, _)| !in_front(*id));
+        for (obj_id, node) in backdrop_cards.into_iter().chain(member_cards) {
             let Some(bounds) = object_screen_bounds(doc, viewport, obj_id) else {
                 continue;
             };
@@ -539,13 +580,11 @@ impl Editor {
             ) else {
                 continue;
             };
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(bounds.origin.x)
-                    .top(bounds.origin.y)
-                    .child(card),
-            );
+            let mut placed = div().absolute().left(bounds.origin.x).top(bounds.origin.y);
+            if !in_front(obj_id) {
+                placed = placed.opacity(0.45);
+            }
+            layer = layer.child(placed.child(card));
         }
 
         // Pins stay in stage space, including nodes outside the isolation group.

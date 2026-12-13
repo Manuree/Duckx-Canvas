@@ -250,7 +250,13 @@ impl Editor {
         };
         let cursor = point(px(cursor.x), px(cursor.y));
         let mut wires = Vec::new();
+        let isolated = self.session.isolated_group();
         for (cid, conn) in doc.iter_connections() {
+            if !super::nodes::endpoint_editable(doc, conn.from_object, isolated)
+                || !super::nodes::endpoint_editable(doc, conn.to_object, isolated)
+            {
+                continue;
+            }
             if !doc.wire_splice_for_node(node_id, conn).connects() {
                 continue;
             }

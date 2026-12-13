@@ -22,7 +22,12 @@ impl Editor {
     ) -> Option<AnyElement> {
         let doc = self.session.document();
         let obj = doc.object(obj_id)?;
-        let title = if obj.name().trim().is_empty() {
+        let pinned = matches!(surface, NodeCardSurface::Pinned);
+        let is_renaming = !pinned
+            && self.inline_edit.target == Some(super::super::EditTarget::NodeName(obj_id));
+        let title = if is_renaming {
+            String::new()
+        } else if obj.name().trim().is_empty() {
             match &node.params {
                 NodeParams::Custom(custom) if !custom.title.trim().is_empty() => {
                     custom.title.clone()
@@ -35,7 +40,6 @@ impl Editor {
         } else {
             obj.name().to_string()
         };
-        let pinned = matches!(surface, NodeCardSurface::Pinned);
         let pin_layout = pinned.then(|| {
             let screen = self.session.context().viewport().screen_size();
             let stage = pin_stage_rect(stage_bounds.get(), screen);
@@ -90,6 +94,19 @@ impl Editor {
             )
             .sockets(sockets)
             .driven_sources(driven_sources);
+        let editable = pinned
+            || self
+                .session
+                .isolated_group()
+                .is_none_or(|scope| duckx_core::in_edit_scope(doc, obj_id, scope));
+        if node.kind() == NodeKind::NodeGroup && editable {
+            let enter = view.clone();
+            card = card.on_double_click(move |_, cx| {
+                enter.update(cx, |this, cx| {
+                    this.enter_group_level(obj_id, None, cx);
+                });
+            });
+        }
         if pinned {
             card = card.show_socket_overlay(false).show_output_rail(false);
         }
@@ -111,217 +128,306 @@ impl Editor {
                 }
             });
         }
-        let mut card = card
-            .on_secondary_click({
-                let view = view.clone();
-                move |_, cx| {
-                    view.update(cx, |this, cx| {
-                        if this.cancel_output_image_place() || this.cancel_wire_duplicate() {
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .on_title_context_menu({
-                let view = view.clone();
-                let sb = stage_bounds.clone();
-                move |pos, window, cx| {
-                    let local = to_stage_point(pos, &sb);
-                    view.update(cx, |this, cx| {
-                        this.open_node_title_menu(obj_id, local, window, cx);
-                    });
-                }
-            })
-            .on_field_context_menu({
-                let view = view.clone();
-                let sb = stage_bounds.clone();
-                move |ev, window, cx| {
-                    let local = to_stage_point(ev.position, &sb);
-                    view.update(cx, |this, cx| {
-                        this.open_node_param_context_menu(obj_id, ev, local, window, cx);
-                    });
-                }
-            });
-        if pinned {
-            card = card
-                .on_click({
-                    let view = view.clone();
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            if window.modifiers().shift {
-                                this.session.select_toggle(obj_id);
-                            } else {
-                                this.session.select_only(obj_id);
-                            }
-                            cx.notify();
-                        });
-                    }
-                })
-                .on_header_drag_start({
-                    let view = view.clone();
-                    let sb = stage_bounds.clone();
-                    move |pos, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.begin_pin_drag(obj_id, pos, &sb);
-                            cx.notify();
-                        });
-                    }
-                });
-        } else {
-            card = card
-                .on_click({
-                    let view = view.clone();
-                    let sb = stage_bounds.clone();
-                    move |window, cx| {
-                        let screen = to_stage_vec2(window.mouse_position(), &sb);
-                        view.update(cx, |this, cx| {
-                            if this.try_complete_output_image_place(screen, cx) {
-                                return;
-                            }
-                            if this.nodes.wire_duplicate.is_some() {
-                                this.commit_wire_duplicate(screen, window, cx);
-                                return;
-                            }
-                            if this.handle_carrying_wire_click_object(obj_id, cx) {
-                                return;
-                            }
-                            if window.modifiers().shift {
-                                this.session.select_toggle(obj_id);
-                            } else {
-                                this.session.select_only(obj_id);
-                            }
-                            this.nodes.flow.cancel();
-                            this.nodes.hovered_wire = None;
-                            this.nodes.output_popover = None;
-                            this.nodes.param_context_menu = None;
-                            this.menu = None;
-                            cx.notify();
-                        });
-                    }
-                })
-                .on_header_drag_start({
-                    let view = view.clone();
-                    let sb = stage_bounds.clone();
-                    move |pos, window, cx| {
-                        let screen = to_stage_vec2(pos, &sb);
-                        view.update(cx, |this, cx| {
-                            if this.try_complete_output_image_place(screen, cx) {
-                                return;
-                            }
-                            this.start_node_header_drag(obj_id, pos, window, cx);
-                        });
-                    }
-                })
-                .on_collapse_toggle({
-                    let view = view.clone();
-                    move |collapsed, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.toggle_node_collapsed(obj_id, collapsed, cx);
-                        });
-                    }
-                })
-                .on_output_rail_click({
-                    let view = view.clone();
-                    let sb = stage_bounds.clone();
-                    move |window, cx| {
-                        let pos = window.mouse_position();
-                        let local = to_stage_point(pos, &sb);
-                        view.update(cx, |this, cx| {
-                            this.nodes.wire_cut = None;
-                            this.nodes.hovered_wire = None;
-                            match this.nodes.flow.clone() {
-                                NodeConnectFlow::CarryingWire { source, .. }
-                                    if source != obj_id =>
-                                {
-                                    let _ = this.handle_carrying_wire_click_object(obj_id, cx);
-                                }
-                                NodeConnectFlow::PickingOutput { source } if source == obj_id => {
-                                    this.nodes.flow.cancel();
-                                    this.nodes.picker_cursor = None;
-                                    cx.notify();
-                                }
-                                _ => {
-                                    this.open_output_picker(obj_id, Some(local), cx);
-                                }
-                            }
-                        });
-                    }
-                })
-                .on_socket_down({
-                    let view = view.clone();
-                    let sb = stage_bounds.clone();
-                    move |dir, key, pos, window, cx| {
-                        let p = to_stage_vec2(pos, &sb);
-                        view.update(cx, |this, cx| {
-                            if this.try_complete_output_image_place(p, cx) {
-                                return;
-                            }
-                            if this.nodes.wire_duplicate.is_some() {
-                                this.commit_wire_duplicate(p, window, cx);
-                                return;
-                            }
-                            if this.nodes.flow.is_carrying() {
-                                if dir == SocketDirectionUi::Output
-                                    && let Some(sk) = SocketKey::intern(key.as_ref())
-                                {
-                                    this.start_carrying_wire(obj_id, sk, p, cx);
-                                }
-                                return;
-                            }
-                            let Some(sk) = SocketKey::intern(key.as_ref()) else {
-                                return;
-                            };
-                            let socket_dir = match dir {
-                                SocketDirectionUi::Input => SocketDir::In,
-                                SocketDirectionUi::Output => SocketDir::Out,
-                            };
-                            this.begin_socket_wire_drag(
-                                crate::editor::wire_move::SocketWireDragSpec {
-                                    object_id: obj_id,
-                                    dir: socket_dir,
-                                    key: sk,
-                                    window_pos: pos,
-                                    stage: p,
-                                },
-                                window,
-                                cx,
-                            );
-                        });
-                    }
-                })
-                .on_socket_click({
-                    let view = view.clone();
-                    move |dir, key, _, cx| {
-                        let Some(sk) = SocketKey::intern(key.as_ref()) else {
-                            return;
-                        };
-                        if dir == SocketDirectionUi::Input {
-                            view.update(cx, |this, cx| {
-                                if this.nodes.flow.is_carrying() {
-                                    this.connect_carrying_to_input(obj_id, sk, cx);
-                                }
+        if editable {
+            if matches!(
+                node.params,
+                NodeParams::NodeGroup(_) | NodeParams::GroupInput | NodeParams::GroupOutput
+            ) {
+                let header_theme = if pinned {
+                    theme.clone()
+                } else {
+                    theme.scaled(zoom * node.content_scale)
+                };
+                let iface_view = view.clone();
+                card = card.header_action(
+                    Button::icon_square("adjustments")
+                        .id(SharedString::from(format!("{node_id_str}-interface")))
+                        .small()
+                        .ghost()
+                        .tooltip("Group Interface")
+                        .on_click(move |_, cx| {
+                            iface_view.update(cx, |this, cx| {
+                                this.open_node_group_editor(obj_id, cx);
                             });
-                        }
-                    }
-                })
-                .on_socket_right_click({
+                        })
+                        .theme(header_theme)
+                        .density(density),
+                );
+            }
+            card = card
+                .on_secondary_click({
                     let view = view.clone();
-                    move |dir, key, _, cx| {
-                        let Some(sk) = SocketKey::intern(key.as_ref()) else {
-                            return;
-                        };
-                        let d = match dir {
-                            SocketDirectionUi::Input => SocketDir::In,
-                            SocketDirectionUi::Output => SocketDir::Out,
-                        };
+                    move |_, cx| {
                         view.update(cx, |this, cx| {
                             if this.cancel_output_image_place() || this.cancel_wire_duplicate() {
                                 cx.notify();
-                                return;
                             }
-                            this.disconnect_socket_wires(obj_id, d, sk, cx);
                         });
                     }
+                })
+                .on_title_context_menu({
+                    let view = view.clone();
+                    let sb = stage_bounds.clone();
+                    move |pos, window, cx| {
+                        let local = to_stage_point(pos, &sb);
+                        view.update(cx, |this, cx| {
+                            this.open_node_title_menu(obj_id, local, window, cx);
+                        });
+                    }
+                })
+                .on_field_context_menu({
+                    let view = view.clone();
+                    let sb = stage_bounds.clone();
+                    move |ev, window, cx| {
+                        let local = to_stage_point(ev.position, &sb);
+                        view.update(cx, |this, cx| {
+                            this.open_node_param_context_menu(obj_id, ev, local, window, cx);
+                        });
+                    }
+                });
+            if pinned {
+                card = card
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                if window.modifiers().shift {
+                                    this.session.select_toggle(obj_id);
+                                } else {
+                                    this.session.select_only(obj_id);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_header_drag_start({
+                        let view = view.clone();
+                        let sb = stage_bounds.clone();
+                        move |pos, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.begin_pin_drag(obj_id, pos, &sb);
+                                cx.notify();
+                            });
+                        }
+                    });
+            } else {
+                card = card
+                    .on_click({
+                        let view = view.clone();
+                        let sb = stage_bounds.clone();
+                        move |window, cx| {
+                            let screen = to_stage_vec2(window.mouse_position(), &sb);
+                            view.update(cx, |this, cx| {
+                                if this.try_complete_output_image_place(screen, cx) {
+                                    return;
+                                }
+                                if this.nodes.wire_duplicate.is_some() {
+                                    this.commit_wire_duplicate(screen, window, cx);
+                                    return;
+                                }
+                                if this.handle_carrying_wire_click_object(obj_id, cx) {
+                                    return;
+                                }
+                                if window.modifiers().shift {
+                                    this.session.select_toggle(obj_id);
+                                } else {
+                                    this.session.select_only(obj_id);
+                                }
+                                this.nodes.flow.cancel();
+                                this.nodes.hovered_wire = None;
+                                this.nodes.output_popover = None;
+                                this.nodes.param_context_menu = None;
+                                this.menu = None;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_header_drag_start({
+                        let view = view.clone();
+                        let sb = stage_bounds.clone();
+                        move |pos, window, cx| {
+                            let screen = to_stage_vec2(pos, &sb);
+                            view.update(cx, |this, cx| {
+                                if this.try_complete_output_image_place(screen, cx) {
+                                    return;
+                                }
+                                this.start_node_header_drag(obj_id, pos, window, cx);
+                            });
+                        }
+                    })
+                    .on_collapse_toggle({
+                        let view = view.clone();
+                        move |collapsed, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.toggle_node_collapsed(obj_id, collapsed, cx);
+                            });
+                        }
+                    })
+                    .on_output_rail_click({
+                        let view = view.clone();
+                        let sb = stage_bounds.clone();
+                        move |window, cx| {
+                            let pos = window.mouse_position();
+                            let local = to_stage_point(pos, &sb);
+                            view.update(cx, |this, cx| {
+                                this.nodes.wire_cut = None;
+                                this.nodes.hovered_wire = None;
+                                match this.nodes.flow.clone() {
+                                    NodeConnectFlow::CarryingWire { source, .. }
+                                        if source != obj_id =>
+                                    {
+                                        let _ = this.handle_carrying_wire_click_object(obj_id, cx);
+                                    }
+                                    NodeConnectFlow::PickingOutput { source }
+                                        if source == obj_id =>
+                                    {
+                                        this.nodes.flow.cancel();
+                                        this.nodes.picker_cursor = None;
+                                        cx.notify();
+                                    }
+                                    _ => {
+                                        this.open_output_picker(obj_id, Some(local), cx);
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .on_socket_down({
+                        let view = view.clone();
+                        let sb = stage_bounds.clone();
+                        move |dir, key, pos, window, cx| {
+                            let p = to_stage_vec2(pos, &sb);
+                            view.update(cx, |this, cx| {
+                                if this.try_complete_output_image_place(p, cx) {
+                                    return;
+                                }
+                                if this.nodes.wire_duplicate.is_some() {
+                                    this.commit_wire_duplicate(p, window, cx);
+                                    return;
+                                }
+                                if this.nodes.flow.is_carrying() {
+                                    if dir == SocketDirectionUi::Output
+                                        && let Some(sk) = SocketKey::intern(key.as_ref())
+                                    {
+                                        this.start_carrying_wire(obj_id, sk, p, cx);
+                                    }
+                                    return;
+                                }
+                                let Some(sk) = SocketKey::intern(key.as_ref()) else {
+                                    return;
+                                };
+                                let socket_dir = match dir {
+                                    SocketDirectionUi::Input => SocketDir::In,
+                                    SocketDirectionUi::Output => SocketDir::Out,
+                                };
+                                this.begin_socket_wire_drag(
+                                    crate::editor::wire_move::SocketWireDragSpec {
+                                        object_id: obj_id,
+                                        dir: socket_dir,
+                                        key: sk,
+                                        window_pos: pos,
+                                        stage: p,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .on_socket_click({
+                        let view = view.clone();
+                        move |dir, key, _, cx| {
+                            let Some(sk) = SocketKey::intern(key.as_ref()) else {
+                                return;
+                            };
+                            if dir == SocketDirectionUi::Input {
+                                view.update(cx, |this, cx| {
+                                    if this.nodes.flow.is_carrying() {
+                                        this.connect_carrying_to_input(obj_id, sk, cx);
+                                    }
+                                });
+                            }
+                        }
+                    })
+                    .on_socket_right_click({
+                        let view = view.clone();
+                        move |dir, key, _, cx| {
+                            let Some(sk) = SocketKey::intern(key.as_ref()) else {
+                                return;
+                            };
+                            let d = match dir {
+                                SocketDirectionUi::Input => SocketDir::In,
+                                SocketDirectionUi::Output => SocketDir::Out,
+                            };
+                            view.update(cx, |this, cx| {
+                                if this.cancel_output_image_place() || this.cancel_wire_duplicate()
+                                {
+                                    cx.notify();
+                                    return;
+                                }
+                                this.disconnect_socket_wires(obj_id, d, sk, cx);
+                            });
+                        }
+                    });
+            }
+        }
+        let interface_node = matches!(
+            node.params,
+            NodeParams::GroupInput | NodeParams::GroupOutput
+        );
+        if !pinned
+            && !interface_node
+            && let Some(group) = nearest_node_group_parent(doc, obj_id)
+            && self.isolated_node_group() == Some(group)
+        {
+            let expose: Vec<SharedString> = doc
+                .object_sockets(obj_id)
+                .iter()
+                .map(|def| SharedString::from(def.key.as_str()))
+                .collect();
+            let member_key = obj.key().to_string();
+            let mut exposed: Vec<SharedString> = match doc.object_payload(group) {
+                Some(Payload::Node(group_node)) => match &group_node.params {
+                    NodeParams::NodeGroup(data) => data
+                        .ports
+                        .iter()
+                        .filter(|port| port.member_key == member_key)
+                        .map(|port| SharedString::from(port.socket.as_str()))
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let (group_inputs, group_outputs) = doc.group_interface_nodes(group);
+            for in_id in group_inputs {
+                for (_, conn) in doc.connections_from(in_id) {
+                    if conn.to_object == obj_id {
+                        let s = SharedString::from(conn.to_socket.as_str());
+                        if !exposed.contains(&s) {
+                            exposed.push(s);
+                        }
+                    }
+                }
+            }
+            for (_, conn) in doc.connections_from(obj_id) {
+                if group_outputs.contains(&conn.to_object) {
+                    let s = SharedString::from(conn.from_socket.as_str());
+                    if !exposed.contains(&s) {
+                        exposed.push(s);
+                    }
+                }
+            }
+            let expose_view = view.clone();
+            card = card
+                .expose_sockets(expose)
+                .exposed_sockets(exposed)
+                .on_expose_socket(move |key, _, cx| {
+                    let Some(socket) = SocketKey::intern(key.as_ref()) else {
+                        return;
+                    };
+                    expose_view.update(cx, |this, cx| {
+                        this.toggle_group_exposure(obj_id, socket, cx);
+                    });
                 });
         }
         card = card.theme(theme.clone()).density(density);
@@ -449,7 +555,7 @@ impl Editor {
             med_gap,
             small_gap,
             sizes.button_md + 2.0 * pad,
-            sizes.button_sm,
+            sizes.button_sm + small_gap + sizes.field_row,
             theme.typography.xs.max(12.0),
         );
         if kind == NodeKind::ImageOutput
@@ -517,6 +623,74 @@ impl Editor {
     }
 }
 
+pub(crate) fn node_name_edit_spec(
+    bounds: Bounds<Pixels>,
+    node: &NodePayload,
+    theme: &Theme,
+    density: Density,
+    zoom: f32,
+) -> Option<(Bounds<Pixels>, crate::project::TextPaint)> {
+    let theme_scale = (zoom * node.content_scale).max(0.05);
+    let scaled = theme.scaled(theme_scale);
+    let sizes = scaled.control_sizes(density);
+    let med_pad = scaled.frame.padding(gpui_duckx::FrameTier::Medium);
+    let small_gap = scaled.frame.gap(gpui_duckx::FrameTier::Small);
+    let zoom_collapsed = zoom < gpui_duckx::NODE_COLLAPSED_ZOOM_THRESHOLD;
+
+    let outer_inset = med_pad + 1.0;
+    let bar_w = (bounds.size.width.as_f32() - outer_inset * 2.0).max(1.0);
+    let collapse_w = if zoom_collapsed {
+        0.0
+    } else {
+        sizes.button_sm + small_gap
+    };
+    let left_inset = sizes.inset_x_compact
+        + sizes.icon_xs
+        + small_gap
+        + collapse_w
+        + sizes.icon_xs
+        + small_gap;
+    let extra_actions = if node.kind() == NodeKind::NodeGroup {
+        sizes.button_sm + small_gap
+    } else {
+        0.0
+    };
+    let right_inset = if zoom_collapsed {
+        sizes.inset_x_compact
+    } else {
+        sizes.inset_x_compact + sizes.button_sm + small_gap + extra_actions
+    };
+    let edit_w = (bar_w - left_inset - right_inset).max(24.0);
+    let font_size = scaled.typography.size(gpui_duckx::TextSize::Sm);
+    let line_height = (font_size * 1.38).max(1.0);
+    let title_bar_h = (sizes.button_sm + med_pad * 2.0)
+        .max(sizes.button_md)
+        .max(line_height);
+    let padding_y = ((title_bar_h - line_height) * 0.5).max(0.0);
+
+    let inner = Bounds {
+        origin: point(
+            bounds.origin.x + px(outer_inset + left_inset),
+            bounds.origin.y + px(outer_inset),
+        ),
+        size: size(px(edit_w), px(title_bar_h)),
+    };
+    let paint = crate::project::TextPaint {
+        font_family: super::super::UI_FONT_FAMILY.into(),
+        font_size: px(font_size),
+        line_height: px(line_height),
+        color: gpui_duckx::to_hsla(scaled.text.primary),
+        weight: 600.0,
+        italic: false,
+        strikethrough: false,
+        align: gpui::TextAlign::Left,
+        padding_x: px(0.0),
+        padding_y: px(padding_y),
+        spans: Vec::new(),
+    };
+    Some((inner, paint))
+}
+
 /// Same zoom clamp as `NodeCard`. Below the collapse threshold the body is hidden,
 /// and the card still fills the stored frame so the bounding rectangle stays visible.
 pub(crate) fn node_card_keeps_frame_height(
@@ -534,7 +708,40 @@ pub(crate) fn node_card_keeps_frame_height(
 
 #[cfg(test)]
 mod tests {
-    use super::node_card_keeps_frame_height;
+    use super::{node_card_keeps_frame_height, node_name_edit_spec};
+    use duckx_core::{NodeKind, NodePayload};
+    use gpui::{Bounds, point, px, size};
+    use gpui_duckx::{Density, FrameTier, Theme};
+
+    #[test]
+    fn node_name_edit_spec_clears_header_icons_and_stays_in_title_bar() {
+        let theme = Theme::duckx_light();
+        let node = NodePayload::new(NodeKind::NodeGroup);
+        let bounds = Bounds {
+            origin: point(px(100.0), px(80.0)),
+            size: size(px(260.0), px(180.0)),
+        };
+        let (edit_bounds, paint) =
+            node_name_edit_spec(bounds, &node, &theme, Density::Desktop, 1.0)
+                .expect("edit spec");
+        let sizes = theme.control_sizes(Density::Desktop);
+        let med_pad = theme.frame.padding(FrameTier::Medium);
+        let small_gap = theme.frame.gap(FrameTier::Small);
+        let outer_inset = med_pad + 1.0;
+        let expected_left = bounds.origin.x.as_f32()
+            + outer_inset
+            + sizes.inset_x_compact
+            + sizes.icon_xs
+            + small_gap
+            + sizes.button_sm
+            + small_gap
+            + sizes.icon_xs
+            + small_gap;
+        assert!((edit_bounds.origin.x.as_f32() - expected_left).abs() < 1e-3);
+        assert!((edit_bounds.origin.y.as_f32() - (bounds.origin.y.as_f32() + outer_inset)).abs() < 1e-3);
+        assert!(edit_bounds.size.width.as_f32() > 50.0);
+        assert!((paint.weight - 600.0).abs() < 1e-3);
+    }
 
     #[test]
     fn minimized_node_keeps_its_frame_like_a_resized_output_image() {

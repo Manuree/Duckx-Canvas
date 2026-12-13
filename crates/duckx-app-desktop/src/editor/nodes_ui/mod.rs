@@ -10,11 +10,12 @@ use std::rc::Rc;
 
 use duckx_core::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
-    BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode, LensEffects, LogicOp,
-    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
-    NodePayload, ObjectId, Payload, PreviewResolution, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
-    ResizeFilter, ResizeFit, SocketDir, SocketKey, ToolKind, Vec2, VectorXyMode,
-    default_custom_channel_name, next_custom_channel_name,
+    BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode, GroupPortValue,
+    LensEffects, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory,
+    NodeKind, NodeParams, NodePayload, ObjectId, OutputImageFormat, Payload, PreviewResolution,
+    RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType,
+    ToolKind, Vec2, VectorXyMode, default_custom_channel_name, nearest_node_group_parent,
+    next_custom_channel_name,
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, InteractiveElement,
@@ -30,7 +31,7 @@ use gpui_duckx::{
     socket_picker_at_cursor, socket_picker_height, socket_picker_position, wire_bezier_point,
 };
 
-use super::Editor;
+use super::{Editor, core_rgba, ui_color};
 use super::nodes::{
     NodeToolMode, OutputPopoverKind, SinkEvalUiState, driven_sources_ui, effective_scalar_input,
     object_screen_bounds, object_sockets_ui, resolve_auto_save_path, socket_type_to_ui,
@@ -45,6 +46,8 @@ mod card_params_a;
 mod card_params_b;
 mod pin;
 mod popovers;
+
+pub(crate) use card::node_name_edit_spec;
 
 pub(super) struct NodeCardParamCtx<'a> {
     pub obj_id: ObjectId,

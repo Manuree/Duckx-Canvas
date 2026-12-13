@@ -7,10 +7,15 @@ publish.workspace = true
 license.workspace = true
 description = "Headless CLI for Duckx Canvas (.duckx v2 inspect, export, node-graph eval, command batch, OCR)."
 
+[features]
+default = ["render", "ocr"]
+render = ["dep:duckx-render"]
+ocr = ["dep:duckx-services"]
+
 [dependencies]
 duckx-core.workspace = true
-duckx-render.workspace = true
-duckx-services.workspace = true
+duckx-render = { workspace = true, optional = true }
+duckx-services = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 

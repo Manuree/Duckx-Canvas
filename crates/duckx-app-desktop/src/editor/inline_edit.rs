@@ -179,7 +179,7 @@ impl Editor {
                         }
                     }
                 }
-                EditTarget::FrameName(id) => {
+                EditTarget::FrameName(id) | EditTarget::NodeName(id) => {
                     let trimmed = draft.trim();
                     if !trimmed.is_empty() {
                         let _ = self.session.exec(RenameObject {
@@ -491,6 +491,60 @@ impl Editor {
             InlineEditSpec {
                 id,
                 target: EditTarget::FrameName(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
+            |_, _, _, _, cx| cx.notify(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn begin_node_name_edit(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active_modal().is_some() {
+            return;
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        let Some(duckx_core::Payload::Node(node)) = self.session.document().object_payload(id)
+        else {
+            return;
+        };
+        if matches!(
+            node.params,
+            duckx_core::NodeParams::GroupInput | duckx_core::NodeParams::GroupOutput
+        ) {
+            return;
+        }
+        let Some(object) = self.session.document().object(id) else {
+            return;
+        };
+        let content = if object.name().trim().is_empty() {
+            match &node.params {
+                duckx_core::NodeParams::Custom(custom) if !custom.title.trim().is_empty() => {
+                    custom.title.clone()
+                }
+                duckx_core::NodeParams::Custom(custom) if !custom.type_id.trim().is_empty() => {
+                    custom.type_id.clone()
+                }
+                _ => node.kind().default_title().to_string(),
+            }
+        } else {
+            object.name().to_string()
+        };
+        self.start_inline_session(
+            InlineEditSpec {
+                id,
+                target: EditTarget::NodeName(id),
                 content,
                 select_all: true,
                 single_line: true,

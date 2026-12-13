@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use duckx_core::{
     AddObject, ConnectSockets, ConnectionId, DisconnectSockets, Document, MathOp, NewObject,
-    NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId, OpResult, OutputSettings, Payload,
-    RemoveCustomChannel, RewireSocket, ScalarValue, SetNode, SocketDir, SocketKey, SocketType,
-    Transform2D, Vec2, Viewport, resolved_custom_channel_name,
+    NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId, OpResult, OutputImageFormat,
+    OutputSettings, Payload, RemoveCustomChannel, RewireSocket, SetNode, SocketDir, SocketKey,
+    SocketType, Transform2D, Vec2, Viewport, in_edit_scope, is_in_group_subtree, is_node_group,
+    nearest_node_group_parent, resolved_custom_channel_name, shown_on_canvas,
 };
 use duckx_render::{
     DecodedImage, EvalResolution, ExtraChannel, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot,
@@ -97,6 +98,8 @@ pub(crate) struct SinkRuntimeState {
     pub(crate) saved_locked_height: Option<f32>,
     /// Custom extra channels produced by the last preview bake.
     pub(crate) preview_extra_channels: Vec<ExtraChannel>,
+    /// True when the evaluated preview image has alpha `< 255`.
+    pub(crate) has_transparency: bool,
     /// Names of custom channels present on the evaluated sink output.
     pub(crate) extra_channel_names: Vec<String>,
     pub(crate) preview_dims: Option<(u32, u32)>,
@@ -400,34 +403,38 @@ fn cached_upstream_eval_signature(
 }
 
 fn object_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
-    doc.connections_from(id)
-        .into_iter()
-        .any(|(_, conn)| match conn.from_socket {
-            SocketKey::OBJECT => true,
-            SocketKey::PATH => {
-                conn.to_socket == SocketKey::PATH && rasterize_node(doc, conn.to_object)
-            }
-            SocketKey::TEXT => outline_feeds_rasterize(doc, conn.to_object),
-            _ => false,
-        })
-}
-
-fn rasterize_node(doc: &Document, id: ObjectId) -> bool {
-    matches!(
-        doc.object_payload(id),
-        Some(Payload::Node(node)) if matches!(node.params, NodeParams::Rasterize { .. })
-    )
-}
-
-fn outline_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
-    matches!(
-        doc.object_payload(id),
-        Some(Payload::Node(node)) if matches!(node.params, NodeParams::CreateOutline { .. })
-    ) && doc.connections_from(id).into_iter().any(|(_, conn)| {
-        conn.from_socket == SocketKey::PATH
-            && conn.to_socket == SocketKey::PATH
-            && rasterize_node(doc, conn.to_object)
-    })
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    for (_, conn) in doc.connections_from(id) {
+        if matches!(
+            conn.from_socket,
+            SocketKey::OBJECT | SocketKey::PATH | SocketKey::TEXT
+        ) {
+            stack.push(conn.to_object);
+        }
+    }
+    while let Some(curr) = stack.pop() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        match doc.object_payload(curr) {
+            Some(Payload::Node(node)) => match &node.params {
+                NodeParams::Rasterize { .. } => return true,
+                NodeParams::CreateOutline { .. }
+                | NodeParams::FillStroke { .. }
+                | NodeParams::NodeGroup(_)
+                | NodeParams::GroupInput
+                | NodeParams::GroupOutput => {
+                    for (_, conn) in doc.connections_from(curr) {
+                        stack.push(conn.to_object);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
 }
 
 fn upstream_eval_signature_with_fs(
@@ -479,6 +486,22 @@ fn upstream_eval_signature_with_fs(
             conn.from_socket.hash(&mut hasher);
             conn.to_socket.hash(&mut hasher);
         }
+        let mut feeds = doc.input_feeds(obj_id);
+        feeds.sort_by_key(|(to_sock, from_obj, from_sock)| {
+            (
+                to_sock.as_str(),
+                from_obj.index(),
+                from_obj.generation(),
+                from_sock.as_str(),
+            )
+        });
+        feeds.len().hash(&mut hasher);
+        for (to_socket, from_object, from_socket) in feeds {
+            to_socket.hash(&mut hasher);
+            from_object.index().hash(&mut hasher);
+            from_object.generation().hash(&mut hasher);
+            from_socket.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -498,6 +521,9 @@ pub(crate) fn socket_type_to_ui(ty: SocketType) -> SocketTypeUi {
 }
 
 pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey) -> String {
+    if let Some(label) = group_interface_label(doc, id, key) {
+        return label;
+    }
     if let Some(idx) = key.custom_channel_index()
         && let Some(Payload::Node(node)) = doc.object_payload(id)
         && let NodeParams::Channels {
@@ -508,6 +534,27 @@ pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey)
         return resolved_custom_channel_name(raw, idx);
     }
     key.display_label().to_string()
+}
+
+fn group_interface_label(doc: &Document, id: ObjectId, key: SocketKey) -> Option<String> {
+    let Payload::Node(node) = doc.object_payload(id)? else {
+        return None;
+    };
+    match &node.params {
+        NodeParams::NodeGroup(data) => {
+            return data.port(key).map(|port| port.display_label().to_string());
+        }
+        NodeParams::GroupInput | NodeParams::GroupOutput => {}
+        _ => return None,
+    }
+    let group = nearest_node_group_parent(doc, id)?;
+    let Payload::Node(group_node) = doc.object_payload(group)? else {
+        return None;
+    };
+    let NodeParams::NodeGroup(data) = &group_node.params else {
+        return None;
+    };
+    data.port(key).map(|port| port.display_label().to_string())
 }
 
 pub(crate) fn object_sockets_ui(doc: &Document, id: ObjectId) -> Vec<SocketDefUi> {
@@ -553,6 +600,20 @@ pub(crate) fn driven_sources_ui(doc: &Document, id: ObjectId) -> Vec<(SharedStri
         ));
     }
     sources
+}
+
+pub(crate) fn endpoint_visible(doc: &Document, id: ObjectId, isolated: Option<ObjectId>) -> bool {
+    shown_on_canvas(doc, id, isolated)
+        && isolated.is_none_or(|group_id| {
+            is_node_group(doc, group_id) || is_in_group_subtree(doc, id, group_id)
+        })
+}
+
+/// Visible and in the open edit scope. Outside a node group the object still paints,
+/// but it sits behind the backdrop and does not take clicks or wire hits.
+pub(crate) fn endpoint_editable(doc: &Document, id: ObjectId, isolated: Option<ObjectId>) -> bool {
+    endpoint_visible(doc, id, isolated)
+        && isolated.is_none_or(|scope| in_edit_scope(doc, id, scope))
 }
 
 pub(crate) fn object_screen_bounds(
@@ -609,8 +670,8 @@ fn hash_fill_stroke_chain(
                 SocketKey::STROKE,
                 SocketKey::WIDTH,
             ] {
-                if let Some((_, conn)) = doc.connection_to_input(id, key) {
-                    hash_fill_stroke_chain(doc, conn.from_object, hasher, seen);
+                if let Some((from_object, _)) = doc.effective_input(id, key) {
+                    hash_fill_stroke_chain(doc, from_object, hasher, seen);
                 }
             }
             let _ = node;
@@ -637,21 +698,11 @@ pub(crate) fn effective_scalar_input(
     socket: SocketKey,
     fallback: f32,
 ) -> f32 {
-    if let Some((_, conn)) = doc.connection_to_input(node_id, socket)
-        && let Some(val) = doc.eval_lightweight_output(conn.from_object, conn.from_socket)
+    if let Some((from_object, from_socket)) = doc.effective_input(node_id, socket)
+        && let Some(val) = doc.eval_lightweight_output(from_object, from_socket)
+        && let Some(num) = val.as_number()
     {
-        return match val {
-            ScalarValue::Number(v) => v,
-            ScalarValue::Bool(b) => {
-                if b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            ScalarValue::Text(s) => s.len() as f32,
-            ScalarValue::Vec2(x, _) => x,
-        };
+        return num;
     }
     fallback
 }
@@ -747,12 +798,9 @@ impl Editor {
                                 sink.preview_rgba = Some(Arc::clone(&image.rgba));
                                 sink.preview_encoded = encoded_asset.map(Arc::from);
                                 sink.preview_seq = sink.preview_seq.wrapping_add(1).max(1);
+                                sink.has_transparency = image.has_transparency();
                                 sink.preview_extra_channels = image.extra_channels.clone();
-                                sink.extra_channel_names = image
-                                    .extra_channels
-                                    .iter()
-                                    .map(|c| c.name.clone())
-                                    .collect();
+                                sink.extra_channel_names = image.extra_channel_names();
                                 sink.preview_dims = Some((image.width, image.height));
                                 sink.full_dims = Some(full_dims);
                                 sink.last_elapsed_ms = Some(elapsed_ms);
@@ -1083,7 +1131,7 @@ impl Editor {
                 let has_image_input = self
                     .session
                     .document()
-                    .connection_to_input(*sink_id, SocketKey::IMAGE)
+                    .effective_input(*sink_id, SocketKey::IMAGE)
                     .is_some();
                 if has_image_input && settings.auto_enabled {
                     let delay = Duration::from_millis(settings.auto_delay_ms as u64);
@@ -1098,6 +1146,7 @@ impl Editor {
                         sink.preview_seq = 0;
                         sink.applied_targets.clear();
                         sink.preview_extra_channels.clear();
+                        sink.has_transparency = false;
                         sink.extra_channel_names.clear();
                         sink.preview_dims = None;
                         sink.full_dims = None;
@@ -1323,7 +1372,7 @@ impl Editor {
         if self
             .session
             .document()
-            .connection_to_input(sink_id, SocketKey::IMAGE)
+            .effective_input(sink_id, SocketKey::IMAGE)
             .is_none()
         {
             return;
@@ -1356,7 +1405,7 @@ impl Editor {
         if self
             .session
             .document()
-            .connection_to_input(sink_id, SocketKey::IMAGE)
+            .effective_input(sink_id, SocketKey::IMAGE)
             .is_none()
         {
             let sink = self.nodes.sinks.entry(sink_id).or_default();
@@ -1366,6 +1415,7 @@ impl Editor {
             sink.preview_seq = 0;
             sink.applied_targets.clear();
             sink.preview_extra_channels.clear();
+            sink.has_transparency = false;
             sink.extra_channel_names.clear();
             sink.preview_dims = None;
             sink.full_dims = None;
@@ -1429,7 +1479,10 @@ impl Editor {
             |asset| images.decoded(asset).cloned(),
             bundled_fonts,
         )
-        .map(|snap| snap.with_encode_asset(has_image_targets)) else {
+        .map(|snap| {
+            snap.with_save_format(settings.format)
+                .with_encode_asset(has_image_targets)
+        }) else {
             if lane != NodeJobLane::Place {
                 let sink = self.nodes.sinks.entry(sink_id).or_default();
                 sink.eval_state =
@@ -1822,55 +1875,6 @@ impl Editor {
         }
     }
 
-    pub(crate) fn sink_has_custom_channels(&self, sink_id: ObjectId) -> bool {
-        if self
-            .nodes
-            .sinks
-            .get(&sink_id)
-            .is_some_and(|s| !s.extra_channel_names.is_empty())
-        {
-            return true;
-        }
-        let doc = self.session.document();
-        for obj_id in doc.upstream_subgraph(sink_id) {
-            match doc.object_payload(obj_id) {
-                Some(Payload::Node(node)) => {
-                    if let NodeParams::Channels {
-                        mode: duckx_core::ChannelMode::Combine,
-                        custom_channels,
-                    } = &node.params
-                        && !custom_channels.is_empty()
-                    {
-                        return true;
-                    }
-                    if let NodeParams::ImageInput { source } = &node.params
-                        && let duckx_core::ImageInputSource::Canvas { index, generation } =
-                            duckx_core::ImageInputSource::parse(source)
-                        && let Some(cid) = ObjectId::from_parts(index, generation)
-                        && let Some(Payload::Image(img)) = doc.object_payload(cid)
-                        && self
-                            .images
-                            .decoded(img.asset)
-                            .is_some_and(|d| !d.extra_channels.is_empty())
-                    {
-                        return true;
-                    }
-                }
-                Some(Payload::Image(img)) => {
-                    if self
-                        .images
-                        .decoded(img.asset)
-                        .is_some_and(|d| !d.extra_channels.is_empty())
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
     pub(crate) fn set_node_params(
         &mut self,
         id: ObjectId,
@@ -1993,6 +1997,31 @@ impl Editor {
         }
     }
 
+    pub(crate) fn isolated_node_group(&self) -> Option<ObjectId> {
+        self.session
+            .isolated_group()
+            .filter(|id| is_node_group(self.session.document(), *id))
+    }
+
+    pub(crate) fn toggle_group_exposure(
+        &mut self,
+        member: ObjectId,
+        socket: SocketKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = nearest_node_group_parent(self.session.document(), member) else {
+            return;
+        };
+        let Some(params) = self
+            .session
+            .document()
+            .toggled_group_params(group, member, socket)
+        else {
+            return;
+        };
+        self.set_node_params(group, params, false, cx);
+    }
+
     pub(crate) fn place_node_at(
         &mut self,
         kind: NodeKind,
@@ -2013,7 +2042,7 @@ impl Editor {
                 translation,
                 ..Transform2D::IDENTITY
             },
-            parent: None,
+            parent: self.isolated_node_group(),
         }) else {
             return None;
         };
@@ -2338,6 +2367,11 @@ impl Editor {
         let doc = self.session.document();
         let target = point(px(screen.x), px(screen.y));
         for (cid, conn) in doc.iter_connections() {
+            if !endpoint_editable(doc, conn.from_object, self.session.isolated_group())
+                || !endpoint_editable(doc, conn.to_object, self.session.isolated_group())
+            {
+                continue;
+            }
             let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
                 continue;
             };
@@ -2354,6 +2388,11 @@ impl Editor {
         let ce = point(px(end.x), px(end.y));
         let mut hits = Vec::new();
         for (cid, conn) in doc.iter_connections() {
+            if !endpoint_editable(doc, conn.from_object, self.session.isolated_group())
+                || !endpoint_editable(doc, conn.to_object, self.session.isolated_group())
+            {
+                continue;
+            }
             if let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn)
                 && wire_intersects_segment(from_pt, to_pt, cs, ce)
             {
@@ -2483,6 +2522,32 @@ impl Editor {
         .detach();
     }
 
+    pub(crate) fn set_output_format(
+        &mut self,
+        sink_id: ObjectId,
+        format: OutputImageFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Payload::Node(mut node)) = self.session.document().object_payload(sink_id) else {
+            return;
+        };
+        let NodeParams::ImageOutput(ref mut settings) = node.params else {
+            return;
+        };
+        apply_output_format_to_settings(settings, format);
+        if self
+            .session
+            .exec(SetNode {
+                id: sink_id,
+                node,
+                coalesce: false,
+            })
+            .is_done()
+        {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn prompt_output_save_path(
         &mut self,
         sink_id: ObjectId,
@@ -2499,27 +2564,47 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let start_dir = self
-            .doc_io
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let default_ext = if self.sink_has_custom_channels(sink_id) {
-            "tif"
-        } else {
-            "png"
+        let (sink_format, existing_path) = match self.session.document().object_payload(sink_id) {
+            Some(Payload::Node(node)) => match &node.params {
+                NodeParams::ImageOutput(settings) => {
+                    (settings.format, settings.auto_save_path.clone())
+                }
+                _ => (OutputImageFormat::Png, None),
+            },
+            _ => (OutputImageFormat::Png, None),
         };
-        let suggested = format!(
-            "{}.{default_ext}",
-            self.session
-                .document()
-                .object(sink_id)
-                .map(|o| o.name().trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("output")
-        );
+        let start_dir = existing_path
+            .as_deref()
+            .map(|stored| resolve_auto_save_path(stored, self.doc_io.path.as_deref()))
+            .filter(|(_, ok)| *ok)
+            .and_then(|(resolved, _)| resolved.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                self.doc_io
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let default_ext = sink_format.extension();
+        let suggested = {
+            let existing_stem = existing_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let base = existing_stem
+                .or_else(|| {
+                    self.session
+                        .document()
+                        .object(sink_id)
+                        .map(|o| o.name().trim())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("output");
+            format!("{base}.{default_ext}")
+        };
         cx.spawn_in(window, async move |this, cx| {
             let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&start_dir, Some(&suggested)))
             else {
@@ -2545,6 +2630,9 @@ impl Editor {
                 let NodeParams::ImageOutput(ref mut settings) = node.params else {
                     return;
                 };
+                if let Some(picked_fmt) = OutputImageFormat::from_path(&chosen) {
+                    settings.format = picked_fmt;
+                }
                 let normalized = normalize_auto_save_path(&chosen, this.doc_io.path.as_deref());
                 let (_, parent_ok) =
                     resolve_auto_save_path(&normalized, this.doc_io.path.as_deref());
@@ -2569,6 +2657,13 @@ impl Editor {
             });
         })
         .detach();
+    }
+}
+
+fn apply_output_format_to_settings(settings: &mut OutputSettings, format: OutputImageFormat) {
+    settings.format = format;
+    if let Some(existing) = settings.auto_save_path.as_deref() {
+        settings.auto_save_path = Some(format.apply_to_path_str(existing));
     }
 }
 
@@ -2655,8 +2750,9 @@ mod tests {
             auto_enabled: false,
             auto_delay_ms: 900,
             preview: PreviewResolution::Percent(50),
+            format: OutputImageFormat::Tiff,
             auto_save_enabled: false,
-            auto_save_path: Some("out.png".into()),
+            auto_save_path: Some("out.tif".into()),
         });
         assert!(
             session
@@ -2668,6 +2764,21 @@ mod tests {
                 .is_done()
         );
         assert_eq!(upstream_eval_signature(session.document(), sink_id), sig0);
+
+        // Changing output format swaps the saved file extension without invalidating preview signature.
+        let Payload::Node(mut fmt_node) = session.document().object_payload(sink_id).unwrap()
+        else {
+            panic!();
+        };
+        let NodeParams::ImageOutput(ref mut fmt_settings) = fmt_node.params else {
+            panic!();
+        };
+        apply_output_format_to_settings(fmt_settings, OutputImageFormat::Jpeg);
+        assert_eq!(fmt_settings.format, OutputImageFormat::Jpeg);
+        assert_eq!(fmt_settings.auto_save_path.as_deref(), Some("out.jpg"));
+        apply_output_format_to_settings(fmt_settings, OutputImageFormat::Tiff);
+        assert_eq!(fmt_settings.format, OutputImageFormat::Tiff);
+        assert_eq!(fmt_settings.auto_save_path.as_deref(), Some("out.tif"));
 
         // Changing preview resolution DOES change signature.
         if let NodeParams::ImageOutput(ref mut s) = sink_node.params {

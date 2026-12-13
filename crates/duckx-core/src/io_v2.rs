@@ -19,9 +19,11 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
-    BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, LensEffects, LogicOp, MathOp,
-    NodeKind, NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution,
-    RASTER_SCALE_DEFAULT, ResizeFilter, ResizeFit, SocketKey, VectorXyMode, sanitize_raster_scale,
+    BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort, GroupPortNumberConfig,
+    GroupPortValue, LensEffects, LogicOp,
+    MathOp, NodeGroupData, NodeKind, NodeParams, NodePayload, OutputSettings, Payload,
+    PreviewResolution, RASTER_SCALE_DEFAULT, ResizeFilter, ResizeFit, SocketDir, SocketKey,
+    SocketType, VectorXyMode, sanitize_raster_scale,
 };
 use crate::io::{
     DocumentMeta, FileComicNode, FilePayload, IoError, SaveOptions, SavedView,
@@ -138,6 +140,8 @@ pub(crate) struct V2AutoSaveSettings {
 pub(crate) struct V2OutputSettings {
     pub(crate) auto: V2AutoSettings,
     pub(crate) preview: V2PreviewSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) format: Option<String>,
     pub(crate) auto_save: V2AutoSaveSettings,
 }
 
@@ -160,6 +164,161 @@ pub(crate) struct V2LevelsParams {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct V2EmptyParams {}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct V2GroupParams {
+    #[serde(default)]
+    pub(crate) next_index: u32,
+    #[serde(default)]
+    pub(crate) ports: Vec<V2GroupPort>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct V2GroupPort {
+    pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) label: String,
+    pub(crate) ty: String,
+    pub(crate) dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) member: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) socket: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) precision: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) unit: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) slider: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) integer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) mask: bool,
+}
+
+fn group_port_value_to_v2(value: &GroupPortValue) -> Option<serde_json::Value> {
+    match value {
+        GroupPortValue::None => None,
+        GroupPortValue::Number(v) => Some(serde_json::json!(*v)),
+        GroupPortValue::Bool(b) => Some(serde_json::json!(*b)),
+        GroupPortValue::Text(s) => Some(serde_json::json!(s)),
+        GroupPortValue::Color([r, g, b, a]) => Some(serde_json::json!([*r, *g, *b, *a])),
+        GroupPortValue::Vec2([x, y]) => Some(serde_json::json!([*x, *y])),
+    }
+}
+
+fn group_port_value_from_v2(ty: SocketType, value: Option<serde_json::Value>) -> GroupPortValue {
+    let Some(val) = value else {
+        return GroupPortValue::default_for(ty);
+    };
+    match ty {
+        SocketType::Number => val
+            .as_f64()
+            .map(|n| GroupPortValue::Number(n as f32))
+            .unwrap_or_else(|| GroupPortValue::default_for(ty)),
+        SocketType::Bool => val
+            .as_bool()
+            .map(GroupPortValue::Bool)
+            .unwrap_or_else(|| GroupPortValue::default_for(ty)),
+        SocketType::Text => val
+            .as_str()
+            .map(|s| GroupPortValue::Text(s.to_string()))
+            .unwrap_or_else(|| GroupPortValue::default_for(ty)),
+        SocketType::Color => {
+            if let Some(arr) = val.as_array()
+                && arr.len() >= 3
+            {
+                let ch = |idx: usize, fallback: f32| {
+                    arr.get(idx)
+                        .and_then(|v| v.as_f64())
+                        .map(|n| n as f32)
+                        .unwrap_or(fallback)
+                };
+                GroupPortValue::Color([ch(0, 1.0), ch(1, 1.0), ch(2, 1.0), ch(3, 1.0)])
+            } else {
+                GroupPortValue::default_for(ty)
+            }
+        }
+        SocketType::Vec2 => {
+            if let Some(arr) = val.as_array()
+                && arr.len() >= 2
+            {
+                let x = arr[0].as_f64().map(|n| n as f32).unwrap_or(0.0);
+                let y = arr[1].as_f64().map(|n| n as f32).unwrap_or(0.0);
+                GroupPortValue::Vec2([x, y])
+            } else {
+                GroupPortValue::default_for(ty)
+            }
+        }
+        SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+            GroupPortValue::None
+        }
+    }
+}
+
+fn group_from_v2(parsed: V2GroupParams) -> NodeGroupData {
+    let mut ports = Vec::new();
+    for port in parsed.ports {
+        let Some(key) = SocketKey::intern(&port.key) else {
+            continue;
+        };
+        let socket = if port.socket.trim().is_empty() {
+            SocketKey::VALUE
+        } else if let Some(parsed_sock) = SocketKey::intern(&port.socket) {
+            parsed_sock
+        } else {
+            continue;
+        };
+        let Some(ty) = SocketType::parse(&port.ty) else {
+            continue;
+        };
+        let Some(dir) = SocketDir::parse(&port.dir) else {
+            continue;
+        };
+        let defaults = GroupPortNumberConfig::default();
+        let mut gp = GroupPort {
+            key,
+            label: port.label,
+            ty,
+            dir,
+            member_key: port.member,
+            socket,
+            description: port.description,
+            default_value: group_port_value_from_v2(ty, port.default_value),
+            number: GroupPortNumberConfig {
+                min: port.min.unwrap_or(defaults.min),
+                max: port.max.unwrap_or(defaults.max),
+                step: port.step.unwrap_or(defaults.step),
+                precision: port.precision.unwrap_or(defaults.precision),
+                unit: port.unit,
+                slider: port.slider,
+                integer: port.integer,
+                mask: port.mask,
+            },
+        };
+        gp.sanitize_default_value();
+        ports.push(gp);
+    }
+    let next_index = parsed.next_index.max(
+        ports
+            .iter()
+            .filter_map(|port| port.key.as_str().strip_prefix('g')?.parse::<u32>().ok())
+            .max()
+            .map(|n| n.saturating_add(1))
+            .unwrap_or(0),
+    );
+    NodeGroupData { next_index, ports }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -657,6 +816,7 @@ pub(crate) fn node_to_serde_parts(
                         delay_ms: settings.auto_delay_ms,
                     },
                     preview,
+                    format: Some(settings.format.as_str().to_string()),
                     auto_save: V2AutoSaveSettings {
                         enabled: settings.auto_save_enabled,
                         path: settings.auto_save_path.clone(),
@@ -677,8 +837,71 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize math"),
             None,
         ),
-        NodeParams::Output | NodeParams::Sum | NodeParams::NodeGroup => {
+        NodeParams::Output | NodeParams::Sum | NodeParams::GroupInput | NodeParams::GroupOutput => {
             (serde_json::json!({}), None)
+        }
+        NodeParams::NodeGroup(data) => {
+            let num_def = GroupPortNumberConfig::default();
+            (
+                serde_json::to_value(V2GroupParams {
+                    next_index: data.next_index,
+                    ports: data
+                        .ports
+                        .iter()
+                        .map(|port| {
+                            let is_num_or_vec =
+                                matches!(port.ty, SocketType::Number | SocketType::Vec2)
+                                    && port.dir == SocketDir::In;
+                            V2GroupPort {
+                                key: port.key.as_str().to_string(),
+                                label: port.label.clone(),
+                                ty: port.ty.as_str().to_string(),
+                                dir: port.dir.as_str().to_string(),
+                                member: port.member_key.clone(),
+                                socket: if port.member_key.is_empty() {
+                                    String::new()
+                                } else {
+                                    port.socket.as_str().to_string()
+                                },
+                                description: port.description.clone(),
+                                default_value: if port.dir == SocketDir::In {
+                                    group_port_value_to_v2(&port.default_value)
+                                } else {
+                                    None
+                                },
+                                min: (is_num_or_vec && (port.number.min - num_def.min).abs() > 1e-4)
+                                    .then_some(port.number.min),
+                                max: (is_num_or_vec && (port.number.max - num_def.max).abs() > 1e-4)
+                                    .then_some(port.number.max),
+                                step: (is_num_or_vec
+                                    && (port.number.step - num_def.step).abs() > 1e-4)
+                                    .then_some(port.number.step),
+                                precision: (port.ty == SocketType::Number
+                                    && port.dir == SocketDir::In
+                                    && port.number.precision != num_def.precision)
+                                    .then_some(port.number.precision),
+                                unit: if port.ty == SocketType::Number && port.dir == SocketDir::In
+                                {
+                                    port.number.unit.clone()
+                                } else {
+                                    String::new()
+                                },
+                                slider: port.ty == SocketType::Number
+                                    && port.dir == SocketDir::In
+                                    && port.number.slider,
+                                integer: port.ty == SocketType::Number
+                                    && port.dir == SocketDir::In
+                                    && port.number.integer,
+                                mask: port.ty == SocketType::Number
+                                    && port.dir == SocketDir::In
+                                    && port.number.mask,
+                            }
+                        })
+                        .collect(),
+                })
+                .expect("serialize node_group"),
+                None,
+            )
         }
         NodeParams::ImageInput { source } => (
             serde_json::to_value(V2SourceParams {
@@ -981,10 +1204,21 @@ pub(crate) fn node_from_serde_parts(
                 V2PreviewSettings::Percent { value } => PreviewResolution::Percent(value),
                 V2PreviewSettings::LongEdge { px } => PreviewResolution::LongEdge(px),
             };
+            let format = match out.format.as_deref() {
+                Some(raw) => crate::data::OutputImageFormat::parse(raw)
+                    .ok_or(IoError::Invalid("unknown output image format"))?,
+                None => out
+                    .auto_save
+                    .path
+                    .as_deref()
+                    .and_then(|p| crate::data::OutputImageFormat::from_path(std::path::Path::new(p)))
+                    .unwrap_or_default(),
+            };
             NodeParams::ImageOutput(OutputSettings {
                 auto_enabled: out.auto.enabled,
                 auto_delay_ms: out.auto.delay_ms,
                 preview,
+                format,
                 auto_save_enabled: out.auto_save.enabled,
                 auto_save_path: out.auto_save.path,
             })
@@ -1153,14 +1387,22 @@ pub(crate) fn node_from_serde_parts(
             let _: V2EmptyParams = serde_json::from_value(params_val)?;
             NodeParams::Sum
         }
+        NodeKind::GroupInput => {
+            let _: V2EmptyParams = serde_json::from_value(params_val).unwrap_or(V2EmptyParams {});
+            NodeParams::GroupInput
+        }
+        NodeKind::GroupOutput => {
+            let _: V2EmptyParams = serde_json::from_value(params_val).unwrap_or(V2EmptyParams {});
+            NodeParams::GroupOutput
+        }
         NodeKind::Logic => {
             let p: V2LogicParams = serde_json::from_value(params_val)?;
             let op = LogicOp::parse(&p.op).ok_or(IoError::Invalid("unknown logic op"))?;
             NodeParams::Logic { op, a: p.a, b: p.b }
         }
         NodeKind::NodeGroup => {
-            let _: V2EmptyParams = serde_json::from_value(params_val)?;
-            NodeParams::NodeGroup
+            let parsed: V2GroupParams = serde_json::from_value(params_val).unwrap_or_default();
+            NodeParams::NodeGroup(group_from_v2(parsed))
         }
         NodeKind::CreateOutline => {
             let p: V2CreateOutlineParams = serde_json::from_value(params_val)?;
@@ -1218,7 +1460,7 @@ fn parse_custom_node_fallback(kind_str: &str, params_val: serde_json::Value) -> 
     }
 }
 
-fn apply_saved_node_frame(
+pub(crate) fn apply_saved_node_frame(
     node: &mut NodePayload,
     width_locked: bool,
     height_locked: bool,

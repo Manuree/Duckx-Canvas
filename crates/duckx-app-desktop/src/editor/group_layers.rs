@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use duckx_core::{
-    Document, ObjectId, Payload, clip_mask_id, group_ancestors, group_chain, group_members,
-    is_clip_group, is_group,
+    Document, EnsureGroupInterface, ObjectId, Payload, clip_mask_id, edit_scope_chain,
+    group_ancestors, group_members, is_clip_group, is_group, is_node_group,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
@@ -257,6 +257,13 @@ impl Editor {
         select_leaf_hint: Option<ObjectId>,
         cx: &mut Context<Self>,
     ) {
+        if self.session.active_modal().is_some() {
+            let _ = self.session.modal_cancel();
+        }
+        self.drag = None;
+        if is_node_group(self.session.document(), group_id) {
+            let _ = self.session.exec(EnsureGroupInterface { id: group_id });
+        }
         if !self.session.enter_group(group_id) {
             return;
         }
@@ -366,7 +373,7 @@ impl Editor {
             );
 
         if let Some(active_group) = isolated {
-            for gid in group_chain(doc, active_group) {
+            for gid in edit_scope_chain(doc, active_group) {
                 let is_current = gid == active_group;
                 let label = layer_display_label(doc, gid);
                 breadcrumb_row = breadcrumb_row
@@ -555,7 +562,7 @@ impl Editor {
     ) -> Option<AnyElement> {
         let active_group = self.session.isolated_group()?;
         let doc = self.session.document();
-        let chain = group_chain(doc, active_group);
+        let chain = edit_scope_chain(doc, active_group);
         if chain.is_empty() {
             return None;
         }
@@ -614,6 +621,32 @@ impl Editor {
                         .theme(theme.clone())
                         .density(density),
                 );
+        }
+
+        if is_node_group(doc, active_group) {
+            let interface_open = self.node_group_ui.open_group == Some(active_group);
+            island = island.child(
+                Button::icon_square("adjustments")
+                    .id("group-iso-interface")
+                    .small()
+                    .ghost()
+                    .selected(interface_open)
+                    .tooltip("Group Interface")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if this.node_group_ui.open_group == Some(active_group) {
+                                    this.close_node_group_editor(cx);
+                                } else {
+                                    this.open_node_group_editor(active_group, cx);
+                                }
+                            });
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density),
+            );
         }
 
         island = island

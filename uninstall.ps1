@@ -1,7 +1,8 @@
 # Removes the per-user Duckx Canvas install created by install.ps1.
 #
-# Deletes %USERPROFILE%\.duckx-canvas\bin, the Start Menu shortcut, and the
-# User PATH entry. Settings under %APPDATA%\Duckx\DuckxCanvas are left in place.
+# Deletes %USERPROFILE%\.duckx-canvas\bin (including duckx-canvas.exe,
+# duckx-cli.exe, and assets/), the Start Menu shortcut, and the User PATH
+# entry. Settings under %APPDATA%\Duckx\DuckxCanvas are left in place.
 # The parent .duckx-canvas folder is removed only when it is empty afterward.
 #
 # Usage:
@@ -43,7 +44,7 @@ function Get-RunningInstallProcesses {
     param([string]$Dir)
     $prefix = $Dir.TrimEnd('\') + '\'
     $found = @()
-    foreach ($name in @('duckx-canvas', 'duckx-app-desktop')) {
+    foreach ($name in @('duckx-canvas', 'duckx-app-desktop', 'duckx-cli')) {
         $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
         foreach ($proc in $procs) {
             $path = $null
@@ -85,7 +86,7 @@ Write-Host "Uninstalling Duckx Canvas..."
 
 $running = @(Get-RunningInstallProcesses -Dir $InstallDir | Where-Object { $_ })
 if ($running.Count -gt 0) {
-    throw "Duckx Canvas is running from $InstallDir. Close it, then run the uninstaller again."
+    throw "Duckx Canvas or duckx-cli is running from $InstallDir. Close it (including any running MCP server), then run the uninstaller again."
 }
 
 $appRoot = Split-Path -Parent $InstallDir

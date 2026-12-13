@@ -47,6 +47,24 @@ impl DecodedImage {
                 .map(|c| c.data.len())
                 .sum::<usize>()
     }
+
+    /// True if any pixel in `rgba` has alpha `< 255`.
+    pub fn has_transparency(&self) -> bool {
+        self.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255)
+    }
+
+    /// Total channel count: RGB (3) + Alpha (if transparent) + custom extra channels.
+    pub fn channel_count(&self) -> usize {
+        3 + usize::from(self.has_transparency()) + self.extra_channels.len()
+    }
+
+    /// Ordered display names of custom extra channels.
+    pub fn extra_channel_names(&self) -> Vec<String> {
+        self.extra_channels
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    }
 }
 
 /// Current lifecycle stage of an asset inside [`DecodeCache`].

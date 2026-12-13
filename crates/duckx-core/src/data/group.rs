@@ -209,6 +209,16 @@ pub fn resolve_in_scope(
     id: ObjectId,
     scope: Option<ObjectId>,
 ) -> Option<ObjectId> {
+    if let Some(active_group) = scope {
+        if crate::data::is_node_group(document, active_group) {
+            return (crate::data::nearest_node_group_parent(document, id) == Some(active_group))
+                .then_some(id);
+        }
+    } else if let Some(group) = crate::data::outermost_node_group(document, id)
+        && group != id
+    {
+        return Some(group);
+    }
     let Some(active_group) = scope else {
         return Some(outermost_group(document, id).unwrap_or(id));
     };
@@ -229,6 +239,24 @@ pub fn resolve_in_scope(
         }
     }
     None
+}
+
+/// Marquee hits that the user can actually see.
+///
+/// Hidden node-group members stay in the spatial index at their world positions.
+/// Promoting those hits would select the group while the drag is over other objects.
+/// Drop anything [`shown_on_canvas`] rejects, then promote what remains.
+pub fn select_in_scope(
+    document: &Document,
+    ids: impl IntoIterator<Item = ObjectId>,
+    scope: Option<ObjectId>,
+) -> Vec<ObjectId> {
+    promote_in_scope(
+        document,
+        ids.into_iter()
+            .filter(|id| crate::data::shown_on_canvas(document, *id, scope)),
+        scope,
+    )
 }
 
 /// Promotes `ids` to their selectable representatives inside `scope`, preserving first-seen order.

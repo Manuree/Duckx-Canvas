@@ -33,6 +33,8 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Cargo binary). The updater still accepts `duckx-app-desktop[.exe]` for older archives
 /// (see [`ARCHIVE_BINARY_FALLBACKS`]).
 pub const RELEASE_BINARY_NAME: &str = "duckx-canvas";
+/// Companion CLI binary synced alongside the desktop app when present in a release archive.
+pub const CLI_BINARY_NAME: &str = "duckx-cli";
 /// Other executable names accepted inside an archive, in priority order after
 /// [`RELEASE_BINARY_NAME`].
 pub const ARCHIVE_BINARY_FALLBACKS: &[&str] = &["duckx-app-desktop"];
@@ -372,6 +374,15 @@ pub fn apply_update(
         log::warn!("update: could not sync assets: {err}");
     }
 
+    let cli_name = executable_file_name(CLI_BINARY_NAME);
+    let staged_cli = payload_root.join(&cli_name);
+    if staged_cli.is_file()
+        && let Err(err) = sync_companion_binary(&install_dir.join(&cli_name), &staged_cli)
+    {
+        // Companion CLI sync is best-effort (for example if an MCP server holds a lock on it).
+        log::warn!("update: could not sync {cli_name}: {err}");
+    }
+
     drop(temp_dir);
     Ok(Installed {
         version: info.version.clone(),
@@ -430,11 +441,18 @@ pub fn relaunch(exe: &Path) -> io::Result<()> {
     Command::new(exe).spawn().map(|_| ())
 }
 
-/// Best-effort cleanup of `.duckx-update-*` folders left by an interrupted update.
+/// Best-effort cleanup of `.duckx-update-*` folders and companion CLI swap leftovers.
 pub fn cleanup_stale_staging() {
     let Some(dir) = install_dir() else {
         return;
     };
+    let cli_name = executable_file_name(CLI_BINARY_NAME);
+    for suffix in ["old", "new"] {
+        let stale = dir.join(format!("{cli_name}.{suffix}"));
+        if stale.is_file() {
+            let _ = fs::remove_file(stale);
+        }
+    }
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
@@ -454,6 +472,45 @@ pub(crate) fn executable_file_name(stem: &str) -> String {
     } else {
         stem.to_string()
     }
+}
+
+/// Installs or replaces a companion executable beside the main binary.
+fn sync_companion_binary(dest: &Path, src: &Path) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "binary parent missing"))?;
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid binary name"))?;
+    let staging = parent.join(format!("{file_name}.new"));
+    if staging.exists() {
+        fs::remove_file(&staging)?;
+    }
+    fs::copy(src, &staging)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
+    }
+    if dest.exists() {
+        let backup = parent.join(format!("{file_name}.old"));
+        let _ = fs::remove_file(&backup);
+        if let Err(err) = fs::rename(dest, &backup) {
+            let _ = fs::remove_file(&staging);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&staging, dest) {
+            let _ = fs::rename(&backup, dest);
+            let _ = fs::remove_file(&staging);
+            return Err(err);
+        }
+        let _ = fs::remove_file(&backup);
+    } else if let Err(err) = fs::rename(&staging, dest) {
+        let _ = fs::remove_file(&staging);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Replaces `dest` with a copy of `src`, keeping the old folder until the swap succeeds.
@@ -596,6 +653,31 @@ mod tests {
         assert!(!dest.join("old").exists());
         assert_eq!(fs::read_to_string(dest.join("icons/b.txt")).unwrap(), "new");
         assert!(!root.path().join("assets.old").exists());
+    }
+
+    #[test]
+    fn sync_companion_binary_installs_and_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let install_dir = root.path().join("bin");
+        let staged_dir = root.path().join("staged");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+
+        let cli_name = executable_file_name(CLI_BINARY_NAME);
+        let dest = install_dir.join(&cli_name);
+        let src_v1 = staged_dir.join("v1");
+        let src_v2 = staged_dir.join("v2");
+        fs::write(&src_v1, b"cli-v1").unwrap();
+        fs::write(&src_v2, b"cli-v2").unwrap();
+
+        sync_companion_binary(&dest, &src_v1).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"cli-v1");
+        assert!(!install_dir.join(format!("{cli_name}.new")).exists());
+
+        sync_companion_binary(&dest, &src_v2).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"cli-v2");
+        assert!(!install_dir.join(format!("{cli_name}.new")).exists());
+        assert!(!install_dir.join(format!("{cli_name}.old")).exists());
     }
 
     #[test]

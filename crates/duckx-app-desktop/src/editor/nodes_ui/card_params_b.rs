@@ -324,9 +324,9 @@ impl Editor {
                 let eff_choke = effective_scalar_input(doc, obj_id, SocketKey::CHOKE, *choke);
                 let eff_feather = effective_scalar_input(doc, obj_id, SocketKey::FEATHER, *feather);
                 let eff_inv = doc
-                    .connection_to_input(obj_id, SocketKey::INVERT_MATTE)
-                    .and_then(|(_, conn)| {
-                        doc.eval_lightweight_output(conn.from_object, conn.from_socket)
+                    .effective_input(obj_id, SocketKey::INVERT_MATTE)
+                    .and_then(|(from_object, from_socket)| {
+                        doc.eval_lightweight_output(from_object, from_socket)
                     })
                     .and_then(|val| val.as_number())
                     .map(|v| v > 0.5)
@@ -586,8 +586,8 @@ impl Editor {
                     *long_edge,
                     *lock_ratio,
                 );
-                let out_w_driven = doc.connection_to_input(obj_id, SocketKey::OUT_W).is_some();
-                let out_h_driven = doc.connection_to_input(obj_id, SocketKey::OUT_H).is_some();
+                let out_w_driven = doc.effective_input(obj_id, SocketKey::OUT_W).is_some();
+                let out_h_driven = doc.effective_input(obj_id, SocketKey::OUT_H).is_some();
                 let source = doc.wired_image_pixel_size(obj_id, SocketKey::IMAGE);
                 let aspect = if lock_ratio {
                     source.unwrap_or((width, height))
@@ -1175,16 +1175,323 @@ impl Editor {
                             .socket_type(SocketTypeUi::Bool),
                     );
             }
-            NodeParams::NodeGroup => {
-                let name = scalar_display(doc.eval_lightweight_output(obj_id, SocketKey::NAME));
-                let value = scalar_display(doc.eval_lightweight_output(obj_id, SocketKey::VALUE));
-                card = card
-                    .child(NodeField::display("name", name).label("Name"))
-                    .child(
-                        NodeField::display("value", value)
-                            .label("Value")
-                            .socket_type(SocketTypeUi::Number),
-                    );
+            NodeParams::GroupInput | NodeParams::GroupOutput => {
+                let ports = nearest_node_group_parent(doc, obj_id)
+                    .and_then(|group| doc.object_payload(group))
+                    .and_then(|payload| match payload {
+                        Payload::Node(group_node) => match group_node.params {
+                            NodeParams::NodeGroup(data) => Some(data.ports),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                let is_input = matches!(node.params, NodeParams::GroupInput);
+                let want = if is_input {
+                    SocketDir::In
+                } else {
+                    SocketDir::Out
+                };
+                let rows: Vec<_> = ports
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|port| port.dir == want)
+                    .collect();
+                if rows.is_empty() {
+                    card =
+                        card.child(NodeField::display("ports", "No sockets yet").show_label(false));
+                } else {
+                    for port in rows {
+                        card = card.child(
+                            NodeField::display(port.key.as_str(), "")
+                                .label(port.display_label().to_string())
+                                .show_label(true)
+                                .socket_type(socket_type_to_ui(port.ty)),
+                        );
+                    }
+                }
+                let default_ty = if is_input {
+                    SocketType::Number
+                } else {
+                    SocketType::Image
+                };
+                let add_view = view.clone();
+                card = card.child(
+                    NodeField::button(
+                        "add-port",
+                        if is_input {
+                            "Add Input"
+                        } else {
+                            "Add Output"
+                        },
+                    )
+                    .icon("plus")
+                    .on_click(move |_, cx| {
+                        add_view.update(cx, |this, cx| {
+                            this.add_node_group_port(obj_id, want, default_ty, cx);
+                        });
+                    }),
+                );
+            }
+            NodeParams::NodeGroup(data) => {
+                if data.ports.is_empty() {
+                    let cfg_view = view.clone();
+                    card = card
+                        .child(
+                            NodeField::display("ports", "Pin a parameter or add custom sockets")
+                                .show_label(false),
+                        )
+                        .child(
+                            NodeField::button("configure-group", "Configure Interface")
+                                .icon("adjustments")
+                                .on_click(move |_, cx| {
+                                    cfg_view.update(cx, |this, cx| {
+                                        this.open_node_group_editor(obj_id, cx);
+                                    });
+                                }),
+                        );
+                } else {
+                    for port in &data.ports {
+                        let port_key = port.key;
+                        let key_str = port.key.as_str().to_string();
+                        let label = port.display_label().to_string();
+                        let desc = port.description.clone();
+                        if port.dir == SocketDir::Out {
+                            let readout = doc
+                                .eval_lightweight_output(obj_id, port_key)
+                                .map(|val| val.format_compact())
+                                .unwrap_or_else(|| port.ty.label().to_string());
+                            card = card.child(
+                                NodeField::display(format!("out-{key_str}"), readout)
+                                    .label(label)
+                                    .socket_type(socket_type_to_ui(port.ty)),
+                            );
+                            continue;
+                        }
+
+                        match port.ty {
+                            SocketType::Number => {
+                                let fallback = match port.default_value {
+                                    GroupPortValue::Number(v) => v,
+                                    _ => 0.0_f32.clamp(
+                                        port.number.min,
+                                        port.number.max.max(port.number.min),
+                                    ),
+                                };
+                                let eff = effective_scalar_input(doc, obj_id, port_key, fallback);
+                                let cfg = &port.number;
+                                let lo = cfg.min.min(cfg.max);
+                                let hi = cfg.max.max(lo + if cfg.integer { 1.0 } else { 0.001 });
+                                let v_num = view.clone();
+                                if cfg.integer {
+                                    let i_lo = lo.round() as i32;
+                                    let i_hi = (hi.round() as i32).max(i_lo + 1);
+                                    let mut field = NodeField::int(
+                                        key_str,
+                                        eff.round() as i32,
+                                        i_lo..=i_hi,
+                                    )
+                                    .label(label)
+                                    .step((cfg.step.round() as i32).max(1))
+                                    .show_slider(cfg.slider)
+                                    .on_change(move |next, _, cx| {
+                                        v_num.update(cx, |this, cx| {
+                                            this.mutate_node_group(
+                                                obj_id,
+                                                true,
+                                                |data| {
+                                                    if let Some(p) = data.port_mut(port_key) {
+                                                        p.default_value =
+                                                            GroupPortValue::Number(next as f32);
+                                                    }
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                    if !cfg.unit.is_empty() {
+                                        field = field.unit(cfg.unit.clone());
+                                    }
+                                    if !desc.is_empty() {
+                                        field = field.tooltip(desc);
+                                    }
+                                    card = card.child(field);
+                                } else {
+                                    let mut field = NodeField::float(key_str, eff, lo..=hi)
+                                        .label(label)
+                                        .step(cfg.step)
+                                        .precision(cfg.precision as usize)
+                                        .slider(cfg.slider)
+                                        .on_change(move |next, _, cx| {
+                                            v_num.update(cx, |this, cx| {
+                                                this.mutate_node_group(
+                                                    obj_id,
+                                                    true,
+                                                    |data| {
+                                                        if let Some(p) = data.port_mut(port_key) {
+                                                            let lo = p.number.min;
+                                                            let hi = p.number.max.max(lo);
+                                                            p.default_value =
+                                                                GroupPortValue::Number(
+                                                                    next.clamp(lo, hi),
+                                                                );
+                                                        }
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                    if !cfg.unit.is_empty() {
+                                        field = field.unit(cfg.unit.clone());
+                                    }
+                                    if !desc.is_empty() {
+                                        field = field.tooltip(desc);
+                                    }
+                                    card = card.child(field);
+                                }
+                            }
+                            SocketType::Bool => {
+                                let fallback =
+                                    matches!(port.default_value, GroupPortValue::Bool(true));
+                                let eff = effective_scalar_input(
+                                    doc,
+                                    obj_id,
+                                    port_key,
+                                    if fallback { 1.0 } else { 0.0 },
+                                ) > 0.5;
+                                let v_bool = view.clone();
+                                let mut field = NodeField::bool(key_str, eff)
+                                    .label(label)
+                                    .on_change(move |next, _, cx| {
+                                        v_bool.update(cx, |this, cx| {
+                                            this.mutate_node_group(
+                                                obj_id,
+                                                false,
+                                                |data| {
+                                                    if let Some(p) = data.port_mut(port_key) {
+                                                        p.default_value =
+                                                            GroupPortValue::Bool(next);
+                                                    }
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                if !desc.is_empty() {
+                                    field = field.tooltip(desc);
+                                }
+                                card = card.child(field);
+                            }
+                            SocketType::Text => {
+                                let stored = match &port.default_value {
+                                    GroupPortValue::Text(s) => s.clone(),
+                                    _ => String::new(),
+                                };
+                                let eff = doc
+                                    .effective_input(obj_id, port_key)
+                                    .and_then(|(src, sock)| doc.eval_lightweight_output(src, sock))
+                                    .map(|val| val.format_compact())
+                                    .unwrap_or(stored);
+                                let v_str = view.clone();
+                                let mut field = NodeField::string(key_str, eff)
+                                    .label(label)
+                                    .on_change(move |next, _, cx| {
+                                        v_str.update(cx, |this, cx| {
+                                            this.mutate_node_group(
+                                                obj_id,
+                                                true,
+                                                |data| {
+                                                    if let Some(p) = data.port_mut(port_key) {
+                                                        p.default_value =
+                                                            GroupPortValue::Text(next);
+                                                    }
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                if !desc.is_empty() {
+                                    field = field.tooltip(desc);
+                                }
+                                card = card.child(field);
+                            }
+                            SocketType::Color => {
+                                let stored = port
+                                    .default_rgba()
+                                    .unwrap_or(duckx_core::Rgba::new(1.0, 1.0, 1.0, 1.0));
+                                let eff = doc
+                                    .effective_input(obj_id, port_key)
+                                    .and_then(|(src, sock)| doc.eval_color_output(src, sock))
+                                    .unwrap_or(stored);
+                                let v_col = view.clone();
+                                let mut field = NodeField::color(key_str, ui_color(eff))
+                                    .label(label)
+                                    .custom_colors(self.themes.custom_palette_colors())
+                                    .on_change(move |next, _, cx| {
+                                        v_col.update(cx, |this, cx| {
+                                            this.mutate_node_group(
+                                                obj_id,
+                                                true,
+                                                |data| {
+                                                    if let Some(p) = data.port_mut(port_key) {
+                                                        let c = core_rgba(next);
+                                                        p.default_value = GroupPortValue::Color([
+                                                            c.r, c.g, c.b, c.a,
+                                                        ]);
+                                                    }
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                if !desc.is_empty() {
+                                    field = field.tooltip(desc);
+                                }
+                                card = card.child(field);
+                            }
+                            SocketType::Vec2 => {
+                                let stored = match port.default_value {
+                                    GroupPortValue::Vec2(v) => v,
+                                    _ => [0.0, 0.0],
+                                };
+                                let v_vec = view.clone();
+                                let mut field =
+                                    NodeField::vec2(key_str, stored, -100_000.0..=100_000.0)
+                                        .label(label)
+                                        .step(1.0)
+                                        .precision(2)
+                                        .on_change_vec2(move |next, _, cx| {
+                                            v_vec.update(cx, |this, cx| {
+                                                this.mutate_node_group(
+                                                    obj_id,
+                                                    true,
+                                                    |data| {
+                                                        if let Some(p) = data.port_mut(port_key) {
+                                                            p.default_value =
+                                                                GroupPortValue::Vec2(next);
+                                                        }
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                if !desc.is_empty() {
+                                    field = field.tooltip(desc);
+                                }
+                                card = card.child(field);
+                            }
+                            SocketType::Image
+                            | SocketType::Path
+                            | SocketType::Object
+                            | SocketType::Style => {
+                                card = card.child(
+                                    NodeField::display(key_str, port.ty.label())
+                                        .label(label)
+                                        .socket_type(socket_type_to_ui(port.ty)),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             NodeParams::FillStroke { fill_on, .. } => {
                 let fill_on = *fill_on;

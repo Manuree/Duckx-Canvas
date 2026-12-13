@@ -31,10 +31,6 @@ fn format_for_path(path: &Path) -> Result<ImageFormat, String> {
         .and_then(|ext| ext.to_str())
         .unwrap_or("png");
     match ext.to_ascii_lowercase().as_str() {
-        "png" => Ok(ImageFormat::Png),
-        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
-        "webp" => Ok(ImageFormat::WebP),
-        "bmp" => Ok(ImageFormat::Bmp),
         "gif" => Ok(ImageFormat::Gif),
         "ico" => Ok(ImageFormat::Ico),
         _ => Err(format!("Unsupported image format .{ext}")),
@@ -43,9 +39,20 @@ fn format_for_path(path: &Path) -> Result<ImageFormat, String> {
 
 /// Decodes `bytes` and writes them to `path` in the format implied by the extension.
 ///
-/// Supports `.tif`/`.tiff` and `.exr` with custom channels preserved alongside standard formats.
-/// The parent folder must already exist. An existing file at `path` is replaced.
+/// Delegates standard & multi-channel formats (`png`, `jpg`, `tif`/`tiff`, `exr`, `webp`, `bmp`)
+/// to `duckx_render::image_export`. The parent folder must already exist. An existing file at
+/// `path` is replaced.
 pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> {
+    if let Some(output_fmt) = duckx_core::OutputImageFormat::from_path(path) {
+        let decoded = duckx_render::decode_image_bytes(bytes)
+            .map_err(|_| "Image could not be opened".to_string())?;
+        return duckx_render::save_image_to_path(
+            &decoded,
+            path,
+            output_fmt,
+            &duckx_render::ImageEncodeOptions::default(),
+        );
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -56,42 +63,16 @@ pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> 
             parent.display()
         ));
     }
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-    let out_bytes = match ext.as_str() {
-        "tif" | "tiff" => {
-            let decoded = duckx_render::decode_image_bytes(bytes)
-                .map_err(|_| "Image could not be opened".to_string())?;
-            duckx_render::encode_tiff(&decoded)?
-        }
-        "exr" => {
-            let decoded = duckx_render::decode_image_bytes(bytes)
-                .map_err(|_| "Image could not be opened".to_string())?;
-            duckx_render::encode_exr(&decoded)?
-        }
-        _ => {
-            let format = format_for_path(path)?;
-            let decoded = duckx_render::decode_image_bytes(bytes)
-                .map_err(|_| "Image could not be opened".to_string())?;
-            let rgba = RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba.to_vec())
-                .ok_or_else(|| "Image buffer invalid".to_string())?;
-            let dyn_img = DynamicImage::ImageRgba8(rgba);
-            let image = if format == ImageFormat::Jpeg {
-                DynamicImage::ImageRgb8(dyn_img.into_rgb8())
-            } else {
-                dyn_img
-            };
-            let mut encoded = Cursor::new(Vec::new());
-            image
-                .write_to(&mut encoded, format)
-                .map_err(|err| format!("Encode failed: {err}"))?;
-            encoded.into_inner()
-        }
-    };
-    write_replacing(path, &out_bytes)
+    let format = format_for_path(path)?;
+    let decoded = duckx_render::decode_image_bytes(bytes)
+        .map_err(|_| "Image could not be opened".to_string())?;
+    let rgba = RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba.to_vec())
+        .ok_or_else(|| "Image buffer invalid".to_string())?;
+    let mut encoded = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut encoded, format)
+        .map_err(|err| format!("Encode failed: {err}"))?;
+    write_replacing(path, &encoded.into_inner())
 }
 
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {

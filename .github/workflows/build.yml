@@ -27,8 +27,8 @@ jobs:
       - name: cargo check (workspace)
         run: cargo check --workspace --locked
 
-      - name: cargo build (desktop app, debug)
-        run: cargo build -p duckx-app-desktop --locked
+      - name: cargo build (desktop app + CLI, debug)
+        run: cargo build -p duckx-app-desktop -p duckx-cli --locked
 
       - name: Fetch Tabler Icons
         shell: pwsh
@@ -40,6 +40,7 @@ jobs:
           $out = "dist-ci/duckx-canvas-windows-debug"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item target/debug/duckx-app-desktop.exe $out/
+          Copy-Item target/debug/duckx-cli.exe $out/
           Copy-Item -Recurse assets $out/assets
 
       - name: Upload test build

@@ -11,7 +11,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color as CosmicColor, Family, FeatureTag, FontFeatures, FontSystem,
     Hinting, Metrics, Shaping, Style, SwashCache, SwashContent, Weight, Wrap, fontdb,
 };
-use duckx_core::{Rgba, Text, TextAlign};
+use duckx_core::{Rgba, Text, TextAlign, TextMeasurer, TextRunStyle, Vec2};
 
 use crate::rasterize::RasterTextFont;
 
@@ -632,6 +632,98 @@ pub fn measure_rich_text_max_line_width(
     .unwrap_or(0.0)
 }
 
+/// Headless [`duckx_core::TextMeasurer`] backed by `cosmic-text` so CLI/scripts
+/// measure Bookmark, Text, and AsciiArtboard dimensions identically to the text engine.
+#[derive(Clone, Debug)]
+pub struct CosmicTextMeasurer {
+    default_font_family: String,
+    extra_fonts: Vec<RasterTextFont>,
+}
+
+impl Default for CosmicTextMeasurer {
+    fn default() -> Self {
+        Self {
+            default_font_family: "Google Sans".to_string(),
+            extra_fonts: Vec::new(),
+        }
+    }
+}
+
+impl CosmicTextMeasurer {
+    pub fn new(default_font_family: impl Into<String>, extra_fonts: Vec<RasterTextFont>) -> Self {
+        let family = default_font_family.into();
+        Self {
+            default_font_family: if family.trim().is_empty() {
+                "Google Sans".to_string()
+            } else {
+                family
+            },
+            extra_fonts,
+        }
+    }
+}
+
+impl TextMeasurer for CosmicTextMeasurer {
+    fn measure_bookmark_max_line_width(&mut self, font_size: f32, text: &str) -> f32 {
+        measure_text_max_line_width(
+            text,
+            Some(&self.default_font_family),
+            font_size,
+            600.0,
+            false,
+            0.0,
+            true,
+            &self.default_font_family,
+            &self.extra_fonts,
+        )
+    }
+
+    fn measure_text_max_line_width(
+        &mut self,
+        font_size: f32,
+        font_family: Option<&str>,
+        weight: f32,
+        italic: bool,
+        letter_spacing: f32,
+        kerning: bool,
+        text: &str,
+        runs: &[TextRunStyle],
+    ) -> f32 {
+        measure_rich_text_max_line_width(
+            text,
+            font_family,
+            font_size,
+            weight,
+            italic,
+            letter_spacing,
+            kerning,
+            runs,
+            &self.default_font_family,
+            &self.extra_fonts,
+        )
+    }
+
+    fn measure_monospace_cell(&mut self, font_size: f32) -> Vec2 {
+        let font_size = font_size.max(1.0);
+        let line_height = (font_size * 1.35).max(1.0);
+        let width = with_text_engine(&self.extra_fonts, |font_system, _| {
+            let mut buffer = Buffer::new(font_system, Metrics::new(font_size, line_height));
+            buffer.set_hinting(Hinting::Disabled);
+            buffer.set_size(None, None);
+            buffer.set_wrap(Wrap::None);
+            let attrs = Attrs::new().family(Family::Monospace);
+            buffer.set_text("M", &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(font_system, false);
+            buffer
+                .layout_runs()
+                .map(|run| run.line_w)
+                .fold(0.0f32, f32::max)
+        })
+        .unwrap_or(0.0);
+        Vec2::new(width.max(font_size * 0.55), line_height)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +813,36 @@ mod tests {
             spaced > kern_on + 40.0,
             "expected tracking growth: {spaced}"
         );
+    }
+
+    #[test]
+    fn cosmic_text_measurer_measures_bookmark_text_and_ascii_cells() {
+        let fonts = bundled_google_sans();
+        let mut measurer = CosmicTextMeasurer::new("Google Sans", fonts);
+        let bm_w = measurer.measure_bookmark_max_line_width(14.0, "Hello World");
+        assert!(bm_w > 20.0);
+        let text_w = measurer.measure_text_max_line_width(
+            16.0,
+            Some("Google Sans"),
+            400.0,
+            false,
+            0.0,
+            true,
+            "Line 1\nMuch Longer Line 2",
+            &[],
+        );
+        assert!(text_w > bm_w * 0.5);
+        let cell = measurer.measure_monospace_cell(14.0);
+        assert!(cell.x >= 14.0 * 0.55);
+        assert!(cell.y >= 14.0);
+
+        let mut session = duckx_core::Session::new(Vec2::new(800.0, 600.0));
+        let _ = session.exec(duckx_core::AddObject {
+            name: "Ascii".into(),
+            object: duckx_core::NewObject::AsciiArtboard(duckx_core::AsciiArtboard::new()),
+            transform: duckx_core::Transform2D::IDENTITY,
+            parent: None,
+        });
+        assert_eq!(session.sync_all_ascii_metrics(&mut measurer), 1);
     }
 }

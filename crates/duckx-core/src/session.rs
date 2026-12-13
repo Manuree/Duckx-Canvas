@@ -258,9 +258,11 @@ impl Session {
         self.context.isolated_group()
     }
 
-    /// Enters group-isolation editing for `group_id` when it is a live [`Payload::Group`].
+    /// Enters group-isolation editing for a canvas group or a node group.
     pub fn enter_group(&mut self, group_id: ObjectId) -> bool {
-        if !crate::data::is_group(&self.document, group_id) {
+        if !crate::data::is_group(&self.document, group_id)
+            && !crate::data::is_node_group(&self.document, group_id)
+        {
             return false;
         }
         self.context.set_isolated_group(Some(group_id));
@@ -277,7 +279,10 @@ impl Session {
             .document
             .object(gid)
             .and_then(|o| o.parent())
-            .filter(|&p| crate::data::is_group(&self.document, p));
+            .filter(|&p| {
+                crate::data::is_group(&self.document, p)
+                    || crate::data::is_node_group(&self.document, p)
+            });
         self.context.set_isolated_group(parent_group);
         if self.document.object(gid).is_some() {
             self.select_only(gid);
@@ -292,7 +297,10 @@ impl Session {
         let Some(gid) = self.context.isolated_group() else {
             return false;
         };
-        let outer = crate::data::outermost_group(&self.document, gid).unwrap_or(gid);
+        let outer = crate::data::edit_scope_chain(&self.document, gid)
+            .into_iter()
+            .next()
+            .unwrap_or(gid);
         self.context.set_isolated_group(None);
         if self.document.object(outer).is_some() {
             self.select_only(outer);
@@ -419,6 +427,7 @@ impl Session {
         }
         if let Some(gid) = self.context.isolated_group()
             && !crate::data::is_group(&self.document, gid)
+            && !crate::data::is_node_group(&self.document, gid)
         {
             self.context.set_isolated_group(None);
         }

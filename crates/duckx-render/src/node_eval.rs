@@ -6,11 +6,9 @@
 //! and checks `AtomicBool` cancellation flags every 64 rows for responsive scrubbing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -18,22 +16,25 @@ use std::time::Instant;
 
 use duckx_core::{
     Aabb, AssetId, ChannelMode, CustomNodeData, Document, ImageInputSource, MAX_CUSTOM_CHANNELS,
-    NodeKind, NodeParams, ObjectId, Payload, PreviewResolution, ResizeFit, Rgba, SocketDir,
-    SocketKey, SocketType, Transform2D, raster_pixel_size,
+    NodeKind, NodeParams, ObjectId, OutputImageFormat, Payload, PreviewResolution, ResizeFit, Rgba,
+    SocketDir, SocketKey, SocketType, Transform2D, raster_pixel_size,
 };
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage};
+use image::ImageEncoder;
+#[cfg(test)]
+use image::{DynamicImage, ImageFormat, RgbaImage};
+#[cfg(test)]
+use std::io::Cursor;
 
 use crate::decode::{DecodedImage, ExtraChannel};
 use crate::document_raster::{collect_document_raster_items, is_rasterizable};
+use crate::image_export::{ImageEncodeOptions, save_image_atomic_no_mkdir};
 use crate::node_ops::{self, PixelRequest, RGB_NATIVE_SIZE};
 use crate::rasterize::{RasterItem, RasterTextFont, rasterize_items_exact};
 
 const STRIP_ROWS: u32 = 64;
 const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const CACHE_MAX_ENTRIES: usize = 64;
-
-static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeJobLane {
@@ -98,6 +99,7 @@ pub struct NodeEvalSnapshot {
     pub load_errors: HashMap<ObjectId, String>,
     pub resolution: EvalResolution,
     pub save_path: Option<PathBuf>,
+    pub save_format: OutputImageFormat,
     /// When true and lane is `Preview`, worker encodes `final_image` into `encoded_asset`.
     pub encode_asset: bool,
 }
@@ -129,6 +131,14 @@ impl NodeEvalSnapshot {
         if !sink_node.kind().is_sink() {
             return None;
         }
+        let sink_format = match &sink_node.params {
+            NodeParams::ImageOutput(settings) => settings.format,
+            _ => OutputImageFormat::default(),
+        };
+        let save_format = save_path
+            .as_deref()
+            .and_then(OutputImageFormat::from_path)
+            .unwrap_or(sink_format);
         let subgraph = collect_image_upstream(doc, sink_id);
         let mut nodes_topo = Vec::new();
         let mut source_images = HashMap::new();
@@ -176,34 +186,34 @@ impl NodeEvalSnapshot {
                     let sockets = doc.object_sockets(obj_id);
                     let mut image_wires = Vec::new();
                     let mut scalar_inputs = HashMap::new();
-                    for (_, conn) in doc.connections_to(obj_id) {
+                    for (to_socket, from_object, from_socket) in doc.input_feeds(obj_id) {
                         let Some(def) = sockets
                             .iter()
-                            .find(|d| d.key == conn.to_socket && d.dir == SocketDir::In)
+                            .find(|d| d.key == to_socket && d.dir == SocketDir::In)
                         else {
                             continue;
                         };
                         match def.ty {
                             SocketType::Image => image_wires.push(ImageWire {
-                                to_socket: conn.to_socket,
-                                from_object: conn.from_object,
-                                from_socket: conn.from_socket,
+                                to_socket,
+                                from_object,
+                                from_socket,
                             }),
                             SocketType::Number | SocketType::Bool => {
                                 let from_is_image = doc
-                                    .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                                    .get_socket(from_object, from_socket, SocketDir::Out)
                                     .is_some_and(|src| src.ty == SocketType::Image);
                                 if def.mask && from_is_image {
                                     image_wires.push(ImageWire {
-                                        to_socket: conn.to_socket,
-                                        from_object: conn.from_object,
-                                        from_socket: conn.from_socket,
+                                        to_socket,
+                                        from_object,
+                                        from_socket,
                                     });
                                 } else if let Some(val) =
-                                    doc.eval_lightweight_output(conn.from_object, conn.from_socket)
+                                    doc.eval_lightweight_output(from_object, from_socket)
                                     && let Some(num) = val.as_number()
                                 {
-                                    scalar_inputs.insert(conn.to_socket, num);
+                                    scalar_inputs.insert(to_socket, num);
                                 }
                             }
                             _ => {}
@@ -236,8 +246,15 @@ impl NodeEvalSnapshot {
             load_errors,
             resolution,
             save_path,
+            save_format,
             encode_asset: false,
         })
+    }
+
+    /// Overrides the output encoding format used when saving `save_path`.
+    pub fn with_save_format(mut self, save_format: OutputImageFormat) -> Self {
+        self.save_format = save_format;
+        self
     }
 
     /// Configures whether preview evaluation should also encode asset bytes on the worker.
@@ -254,13 +271,14 @@ fn capture_rasterize(
     decoded_lookup: &impl Fn(AssetId) -> Option<DecodedImage>,
     extra_fonts: &[RasterTextFont],
 ) -> Result<RasterBake, String> {
-    if let Some((_, conn)) = doc.connection_to_input(node_id, SocketKey::PATH) {
-        return capture_rasterize_path(doc, conn.from_object, scale, extra_fonts);
+    // A pinned path lands on Group Input. Follow the group's external wire to the real path.
+    if let Some((source, _)) = doc.effective_input(node_id, SocketKey::PATH) {
+        return capture_rasterize_path(doc, source, scale, extra_fonts);
     }
-    let Some((_, conn)) = doc.connection_to_input(node_id, SocketKey::OBJECT) else {
+    let Some((source, _)) = doc.effective_input(node_id, SocketKey::OBJECT) else {
         return Err("No object connected".to_string());
     };
-    capture_rasterize_object(doc, conn.from_object, scale, decoded_lookup, extra_fonts)
+    capture_rasterize_object(doc, source, scale, decoded_lookup, extra_fonts)
 }
 
 fn capture_rasterize_path(
@@ -467,24 +485,28 @@ fn collect_image_upstream(doc: &Document, sink_id: ObjectId) -> Vec<ObjectId> {
         let is_image_leaf = id != sink_id && matches!(payload, Payload::Image(_));
         if !is_image_leaf {
             let sockets = doc.object_sockets(id);
-            let mut incoming = doc.connections_to(id);
-            incoming.sort_by_key(|(_, c)| (c.to_socket.as_str(), c.from_object.index()));
-            for (_, conn) in incoming {
+            // `input_feeds` jumps a node-group port to the member that produces it.
+            // Raw wires stop on the group card, which never stores an image.
+            let mut feeds = doc.input_feeds(id);
+            feeds.sort_by_key(|(to_socket, from_object, _)| {
+                (to_socket.as_str(), from_object.index())
+            });
+            for (to_socket, from_object, from_socket) in feeds {
                 let Some(def) = sockets
                     .iter()
-                    .find(|d| d.key == conn.to_socket && d.dir == SocketDir::In)
+                    .find(|d| d.key == to_socket && d.dir == SocketDir::In)
                 else {
                     continue;
                 };
                 let carries_image = match def.ty {
                     SocketType::Image => true,
                     SocketType::Number if def.mask => doc
-                        .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                        .get_socket(from_object, from_socket, SocketDir::Out)
                         .is_some_and(|src| src.ty == SocketType::Image),
                     _ => false,
                 };
                 if carries_image {
-                    visit(doc, sink_id, conn.from_object, visited, stack, order);
+                    visit(doc, sink_id, from_object, visited, stack, order);
                 }
             }
         }
@@ -1030,7 +1052,7 @@ type JobOutput = (
 /// extra channels exist, otherwise fast PNG).
 pub fn encode_decoded_asset(image: &DecodedImage) -> Result<Vec<u8>, String> {
     if !image.extra_channels.is_empty() {
-        return crate::multichannel::encode_tiff(image);
+        return crate::image_export::encode_tiff(image);
     }
     let expected = (image.width as usize)
         .checked_mul(image.height as usize)
@@ -1446,7 +1468,13 @@ fn execute_snapshot_inner(
                 stage: "Saving file".to_string(),
             });
         }
-        if !save_image_atomic_no_mkdir(&final_image, path, cancel)? {
+        if !save_image_atomic_no_mkdir(
+            &final_image,
+            path,
+            snap.save_format,
+            &ImageEncodeOptions::default(),
+            cancel,
+        )? {
             return Ok(None);
         }
         Some(path.clone())
@@ -2023,102 +2051,6 @@ fn resize_bilinear_cancellable(
         rgba: Arc::<[u8]>::from(out),
         extra_channels,
     })
-}
-
-fn image_format_for_path(path: &Path) -> ImageFormat {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => ImageFormat::Jpeg,
-        Some("webp") => ImageFormat::WebP,
-        Some("bmp") => ImageFormat::Bmp,
-        _ => ImageFormat::Png,
-    }
-}
-
-/// Writes `image` atomically to `path` ONLY if its parent folder already exists.
-/// Never creates missing directories.
-fn save_image_atomic_no_mkdir(
-    image: &DecodedImage,
-    path: &Path,
-    cancel: &AtomicBool,
-) -> Result<bool, String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        return Err(format!(
-            "Output folder does not exist: {}",
-            parent.display()
-        ));
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-
-    let ext_lower = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    let bytes = match ext_lower.as_deref() {
-        Some("tif" | "tiff") => crate::multichannel::encode_tiff(image)?,
-        Some("exr") => crate::multichannel::encode_exr(image)?,
-        _ => {
-            let rgba_buf = RgbaImage::from_raw(image.width, image.height, image.rgba.to_vec())
-                .ok_or_else(|| "Invalid output image buffer".to_string())?;
-            let format = image_format_for_path(path);
-            let dyn_img = match format {
-                ImageFormat::Jpeg => {
-                    DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba_buf).into_rgb8())
-                }
-                _ => DynamicImage::ImageRgba8(rgba_buf),
-            };
-            let mut encoded = Cursor::new(Vec::new());
-            dyn_img
-                .write_to(&mut encoded, format)
-                .map_err(|e| format!("Encode failed: {e}"))?;
-            encoded.into_inner()
-        }
-    };
-
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-
-    let pid = std::process::id();
-    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
-    let tmp_path = parent.join(format!(".duckx_node_tmp_{pid}_{seq}.{ext}"));
-
-    let write_res = (|| -> Result<(), String> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("Create temp file failed: {e}"))?;
-        let mut writer = BufWriter::new(file);
-        writer
-            .write_all(&bytes)
-            .map_err(|e| format!("Write failed: {e}"))?;
-        writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
-        let file: File = writer
-            .into_inner()
-            .map_err(|e| format!("Flush failed: {}", e.into_error()))?;
-        file.sync_all().map_err(|e| format!("Sync failed: {e}"))?;
-        drop(file);
-        std::fs::rename(&tmp_path, path).map_err(|e| format!("Rename failed: {e}"))?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -3883,5 +3815,308 @@ mod tests {
             doc.eval_lightweight_output(raster, duckx_core::SocketKey::WIDTH),
             Some(duckx_core::ScalarValue::Number(120.0))
         );
+    }
+
+    #[test]
+    fn group_image_output_reaches_the_member_that_produces_it() {
+        use duckx_core::{Document, SocketKey};
+
+        let mut doc = Document::new();
+        let group = doc
+            .add_node(
+                "Node Group",
+                NodePayload::new(NodeKind::NodeGroup),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let color = doc
+            .add_node(
+                "RGB",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Output Image",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(color, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        assert!(
+            snap.nodes_topo.iter().any(|node| node.id == color),
+            "the node that produces the group output must be in the image subgraph"
+        );
+        let sink = snap
+            .nodes_topo
+            .iter()
+            .find(|node| node.id == out)
+            .expect("output image");
+        assert_eq!(sink.image_wires.len(), 1);
+        assert_eq!(sink.image_wires[0].from_object, color);
+        assert_eq!(sink.image_wires[0].from_socket, SocketKey::IMAGE);
+    }
+
+    #[test]
+    fn grouped_rasterize_uses_the_path_behind_group_input() {
+        use duckx_core::{Document, Payload, SocketKey};
+
+        let mut doc = Document::new();
+        let path = doc
+            .add_path(
+                "Rect",
+                duckx_core::VectorPath::rectangle(80.0, 40.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let group = doc
+            .add_node(
+                "Node Group",
+                NodePayload::new(NodeKind::NodeGroup),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let raster = doc
+            .add_node(
+                "Rasterize",
+                NodePayload::from_params(NodeParams::Rasterize { scale: 1.0 }, false),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let pinned = doc
+            .toggled_group_params(group, raster, SocketKey::PATH)
+            .expect("pin path");
+        let port = match &pinned {
+            NodeParams::NodeGroup(data) => {
+                data.ports
+                    .iter()
+                    .find(|port| port.socket == SocketKey::PATH)
+                    .unwrap()
+                    .key
+            }
+            _ => panic!("pin"),
+        };
+        let Payload::Node(mut group_node) = doc.object_payload(group).unwrap() else {
+            panic!("group");
+        };
+        group_node.params = pinned;
+        assert!(doc.replace_payload(group, Payload::Node(group_node)));
+        doc.connect(path, SocketKey::PATH, group, port).unwrap();
+        let group_in = doc
+            .add_node(
+                "Group Input",
+                NodePayload::new(NodeKind::GroupInput),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        doc.connect(group_in, port, raster, SocketKey::PATH)
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Output Image",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(raster, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let snap =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        assert!(
+            snap.load_errors.is_empty(),
+            "rasterize should follow the path outside the group, got {:?}",
+            snap.load_errors
+        );
+    }
+
+    #[test]
+    fn nested_node_group_matches_direct_image_evaluation_pixels() {
+        use duckx_core::{Document, GroupPortValue, NodeGroupData, Payload, SocketDir, SocketKey, SocketType};
+
+        let mut img_buf = image::RgbaImage::new(4, 2);
+        for x in 0..4 {
+            for y in 0..2 {
+                img_buf.put_pixel(x, y, image::Rgba([40 + x as u8 * 30, 80, 180, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        img_buf
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Direct pipeline: Image -> Invert(amount=0.75) -> ImageOutput
+        let mut direct = Document::new();
+        let d_img = direct
+            .add_image("Src", 4.0, 2.0, &png, Transform2D::IDENTITY, None)
+            .unwrap();
+        let mut inv_params = NodeParams::default_for(NodeKind::Invert);
+        if let NodeParams::Invert { amount } = &mut inv_params {
+            *amount = 0.75;
+        }
+        let d_inv = direct
+            .add_node(
+                "Inv",
+                NodePayload::from_params(inv_params, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let d_out = direct
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        direct
+            .connect(d_img, SocketKey::IMAGE, d_inv, SocketKey::IMAGE)
+            .unwrap();
+        direct
+            .connect(d_inv, SocketKey::IMAGE, d_out, SocketKey::IMAGE)
+            .unwrap();
+        let direct_snap =
+            NodeEvalSnapshot::capture(&direct, d_out, EvalResolution::Full, None, |_| None)
+                .unwrap();
+        let direct_px = eval_snapshot_blocking(&direct_snap, None).expect("direct eval");
+
+        // Nested 2-level NodeGroup pipeline with custom Image + Number(default=0.75) + Image Out.
+        let mut grouped = Document::new();
+        let g_img = grouped
+            .add_image("Src", 4.0, 2.0, &png, Transform2D::IDENTITY, None)
+            .unwrap();
+        let outer = grouped
+            .add_node(
+                "Outer",
+                NodePayload::new(NodeKind::NodeGroup),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let o_gin = grouped
+            .add_node(
+                "Group Input",
+                NodePayload::new(NodeKind::GroupInput),
+                Transform2D::IDENTITY,
+                Some(outer),
+            )
+            .unwrap();
+        let o_gout = grouped
+            .add_node(
+                "Group Output",
+                NodePayload::new(NodeKind::GroupOutput),
+                Transform2D::IDENTITY,
+                Some(outer),
+            )
+            .unwrap();
+        let inner = grouped
+            .add_node(
+                "Inner",
+                NodePayload::new(NodeKind::NodeGroup),
+                Transform2D::IDENTITY,
+                Some(outer),
+            )
+            .unwrap();
+        let i_gin = grouped
+            .add_node(
+                "Group Input",
+                NodePayload::new(NodeKind::GroupInput),
+                Transform2D::IDENTITY,
+                Some(inner),
+            )
+            .unwrap();
+        let i_gout = grouped
+            .add_node(
+                "Group Output",
+                NodePayload::new(NodeKind::GroupOutput),
+                Transform2D::IDENTITY,
+                Some(inner),
+            )
+            .unwrap();
+        let g_inv = grouped
+            .add_node(
+                "Inv",
+                NodePayload::new(NodeKind::Invert),
+                Transform2D::IDENTITY,
+                Some(inner),
+            )
+            .unwrap();
+
+        let mut o_data = NodeGroupData::default();
+        let o_img_in = o_data
+            .add_custom_port(SocketDir::In, SocketType::Image, "Img")
+            .unwrap();
+        let o_amt_in = o_data
+            .add_custom_port(SocketDir::In, SocketType::Number, "Amt")
+            .unwrap();
+        o_data.port_mut(o_amt_in).unwrap().default_value = GroupPortValue::Number(0.75);
+        let o_img_out = o_data
+            .add_custom_port(SocketDir::Out, SocketType::Image, "Out")
+            .unwrap();
+        let Payload::Node(mut ogn) = grouped.object_payload(outer).unwrap() else {
+            panic!();
+        };
+        ogn.params = NodeParams::NodeGroup(o_data);
+        grouped.replace_payload(outer, Payload::Node(ogn));
+
+        let mut i_data = NodeGroupData::default();
+        let i_img_in = i_data
+            .add_custom_port(SocketDir::In, SocketType::Image, "Img")
+            .unwrap();
+        let i_amt_in = i_data
+            .add_custom_port(SocketDir::In, SocketType::Number, "Amt")
+            .unwrap();
+        let i_img_out = i_data
+            .add_custom_port(SocketDir::Out, SocketType::Image, "Out")
+            .unwrap();
+        let Payload::Node(mut ign) = grouped.object_payload(inner).unwrap() else {
+            panic!();
+        };
+        ign.params = NodeParams::NodeGroup(i_data);
+        grouped.replace_payload(inner, Payload::Node(ign));
+
+        let g_out = grouped
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        for (a, sa, b, sb) in [
+            (g_img, SocketKey::IMAGE, outer, o_img_in),
+            (o_gin, o_img_in, inner, i_img_in),
+            (o_gin, o_amt_in, inner, i_amt_in),
+            (i_gin, i_img_in, g_inv, SocketKey::IMAGE),
+            (i_gin, i_amt_in, g_inv, SocketKey::AMOUNT),
+            (g_inv, SocketKey::IMAGE, i_gout, i_img_out),
+            (inner, i_img_out, o_gout, o_img_out),
+            (outer, o_img_out, g_out, SocketKey::IMAGE),
+        ] {
+            grouped.connect(a, sa, b, sb).unwrap();
+        }
+
+        let grouped_snap =
+            NodeEvalSnapshot::capture(&grouped, g_out, EvalResolution::Full, None, |_| None)
+                .unwrap();
+        let grouped_px = eval_snapshot_blocking(&grouped_snap, None).expect("grouped eval");
+        assert_eq!(grouped_px.width, direct_px.width);
+        assert_eq!(grouped_px.height, direct_px.height);
+        assert_eq!(grouped_px.rgba, direct_px.rgba);
     }
 }

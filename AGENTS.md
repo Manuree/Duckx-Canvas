@@ -80,3 +80,11 @@ Machine folders for this computer live in `PATHS.md` at the repository root. Tha
    - Never reset, overwrite, or auto-tune values in `assets/themes/*.json` (for WCAG adjustments, doc sync, or Rust fallback parity) unless the user explicitly instructs you to edit a specific theme file.
    - `DESIGN.md` (§6–§7) documents only token paths, purpose, and built-in preset names — never hardcode per-theme color/shadow values in docs or contrast-enforcing tests over `assets/themes/*.json`.
    - `Theme::duckx_light()` / `Theme::duckx_dark()` in `crates/gpui-duckx-theme/src/tokens.rs` exist strictly as structural fallback bases (`Theme::base(Appearance)`) when user JSON omits optional keys, not to override `assets/themes/*.json`.
+
+11. **Headless & CLI Feature Parity Lockstep (`duckx-core` + `duckx-cli` + `.agents/skills/duckx-headless/`):**
+   - Whenever you add or modify any feature that does not strictly require interactive GUI or OS windowing (e.g. a new `Payload` variant, `NodeKind`, socket, operator in `duckx_core::ops`, layout/geometry/image operation, export format, or lint rule), **expose it in `duckx-core`'s headless Command API and `duckx-cli` (CLI + MCP) in the same change**.
+   - Keep these surfaces in lockstep in the same task:
+     - `crates/duckx-core/src/{schema.rs,command.rs,lint.rs}`: JSON payload codec/defaults, serializable `Command` variant(s) (supporting `"as"`/`"$alias"` bindings and `FsPolicy`), and deterministic lint rules where applicable.
+     - `crates/duckx-cli/src/{lib.rs,schema_cmd.rs,mcp.rs}`: CLI subcommand/flags, `command_catalog()` entry, MCP tool support (`exec`/`inspect`/`export`/`render_node`), and `#[cfg(feature = "render")]` / `#[cfg(feature = "ocr")]` feature-gating so `--no-default-features` continues to compile cleanly.
+     - `.agents/skills/duckx-headless/SKILL.md`: update when adding/changing CLI subcommands, exit codes, MCP tools, or key batch commands so headless agent docs stay in sync.
+   - Verify parity with `cargo test -p duckx-cli`, `cargo test -p duckx-cli --no-default-features`, and `cargo clippy -p duckx-cli --no-deps --all-targets -- -D warnings` (both default and `--no-default-features`).

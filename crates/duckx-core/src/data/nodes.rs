@@ -334,6 +334,17 @@ pub enum SocketType {
 }
 
 impl SocketType {
+    pub const ALL_USER_TYPES: [SocketType; 8] = [
+        Self::Number,
+        Self::Bool,
+        Self::Text,
+        Self::Color,
+        Self::Vec2,
+        Self::Image,
+        Self::Path,
+        Self::Object,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Number => "number",
@@ -345,6 +356,20 @@ impl SocketType {
             Self::Path => "path",
             Self::Style => "style",
             Self::Object => "object",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Number => "Number",
+            Self::Text => "Text",
+            Self::Color => "Color",
+            Self::Image => "Image",
+            Self::Vec2 => "Vector",
+            Self::Bool => "Boolean",
+            Self::Path => "Path",
+            Self::Style => "Style",
+            Self::Object => "Object",
         }
     }
 
@@ -672,13 +697,6 @@ const NODE_LOGIC: &[SocketDef] = &[
     s_out(SocketKey::RESULT, SocketType::Bool),
 ];
 
-const NODE_GROUP: &[SocketDef] = &[
-    s_in(SocketKey::NAME, SocketType::Text),
-    s_in(SocketKey::VALUE, SocketType::Number),
-    s_out(SocketKey::NAME, SocketType::Text),
-    s_out(SocketKey::VALUE, SocketType::Number),
-];
-
 const NODE_CREATE_OUTLINE: &[SocketDef] = &[
     s_in(SocketKey::TEXT, SocketType::Text),
     s_out(SocketKey::PATH, SocketType::Path),
@@ -759,7 +777,11 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         }),
         NodeParams::Sum => Cow::Borrowed(NODE_SUM),
         NodeParams::Logic { .. } => Cow::Borrowed(NODE_LOGIC),
-        NodeParams::NodeGroup => Cow::Borrowed(NODE_GROUP),
+        NodeParams::GroupInput | NodeParams::GroupOutput => Cow::Borrowed(&[]),
+        NodeParams::NodeGroup(group) => {
+            let defs = group.ports.iter().map(crate::GroupPort::socket_def).collect();
+            Cow::Owned(defs)
+        }
         NodeParams::CreateOutline { .. } => Cow::Borrowed(NODE_CREATE_OUTLINE),
         NodeParams::FillStroke { .. } => Cow::Borrowed(NODE_FILL_STROKE),
         NodeParams::Rasterize { .. } => Cow::Borrowed(NODE_RASTERIZE),

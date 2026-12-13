@@ -14,22 +14,20 @@ use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 use tiff::decoder::Decoder as TiffDecoder;
-use tiff::encoder::colortype::ColorType as TiffColorType;
-use tiff::encoder::{Compression as TiffCompression, DeflateLevel, Predictor, TiffEncoder};
-use tiff::tags::{ByteOrder, PhotometricInterpretation, SampleFormat, Tag};
+use tiff::tags::{ByteOrder, Tag};
 
 use crate::decode::{DecodedImage, ExtraChannel};
 
-const TAG_PHOTOSHOP_IRB: u16 = 34377;
-const IRB_SIGNATURE: &[u8; 4] = b"8BIM";
-const IRB_ALPHA_NAMES_ASCII: u16 = 0x03EE;
-const IRB_ALPHA_NAMES_UNICODE: u16 = 0x0415;
-const IRB_ALPHA_IDENTIFIERS: u16 = 0x041D;
-const IRB_DISPLAY_INFO: u16 = 0x0435;
-const MAX_TIFF_TOTAL_SAMPLES: usize = 20;
+pub(crate) const TAG_PHOTOSHOP_IRB: u16 = 34377;
+pub(crate) const IRB_SIGNATURE: &[u8; 4] = b"8BIM";
+pub(crate) const IRB_ALPHA_NAMES_ASCII: u16 = 0x03EE;
+pub(crate) const IRB_ALPHA_NAMES_UNICODE: u16 = 0x0415;
+pub(crate) const IRB_ALPHA_IDENTIFIERS: u16 = 0x041D;
+pub(crate) const IRB_DISPLAY_INFO: u16 = 0x0435;
+pub(crate) const MAX_TIFF_TOTAL_SAMPLES: usize = 20;
 
-const EXR_ATTR_CHANNEL_MAP: &str = "duckx_extra_channels";
-const EXR_ATTR_CUSTOM_KIND: &str = "duckx_ch_v1";
+pub(crate) const EXR_ATTR_CHANNEL_MAP: &str = "duckx_extra_channels";
+pub(crate) const EXR_ATTR_CUSTOM_KIND: &str = "duckx_ch_v1";
 
 pub fn is_tiff_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(b"II\x2A\x00")
@@ -81,105 +79,9 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     ))
 }
 
-fn validate_image_buffers(image: &DecodedImage) -> Result<(u32, u32, usize), String> {
-    if image.width == 0 || image.height == 0 {
-        return Err("Invalid zero image dimensions".to_string());
-    }
-    let pixels = (image.width as usize)
-        .checked_mul(image.height as usize)
-        .ok_or_else(|| "Image dimensions overflow".to_string())?;
-    let expected_rgba = pixels
-        .checked_mul(4)
-        .ok_or_else(|| "Image buffer size overflow".to_string())?;
-    if image.rgba.len() != expected_rgba {
-        return Err("Invalid RGBA buffer length".to_string());
-    }
-    for ch in &image.extra_channels {
-        if ch.data.len() != pixels {
-            return Err(format!("Invalid extra channel '{}' buffer length", ch.name));
-        }
-    }
-    Ok((image.width, image.height, pixels))
-}
-
 // ============================================================================
-// Photoshop Image Resource Block (TIFF Tag 34377) for custom channel names
+// Photoshop Image Resource Block (TIFF Tag 34377) parsing for custom channel names
 // ============================================================================
-
-fn build_photoshop_channel_irb(names: &[&str], has_transparency: bool) -> Vec<u8> {
-    let mut irb = Vec::new();
-    let listed: Vec<&str> = has_transparency
-        .then_some("Transparency")
-        .into_iter()
-        .chain(names.iter().copied())
-        .collect();
-
-    // 1. Resource 1006 (0x03EE): AlphaChannelsNames (concatenated Pascal strings).
-    let mut pascal_payload = Vec::new();
-    for &name in &listed {
-        let mut bytes: Vec<u8> = name
-            .chars()
-            .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
-            .take(255)
-            .collect();
-        if bytes.is_empty() {
-            bytes.push(b' ');
-        }
-        pascal_payload.push(bytes.len() as u8);
-        pascal_payload.extend_from_slice(&bytes);
-    }
-    write_irb_block(&mut irb, IRB_ALPHA_NAMES_ASCII, &pascal_payload);
-
-    // 2. Resource 1045 (0x0415): UnicodeAlphaNames (4-byte BE UTF-16 code unit count + NUL-terminated UTF-16BE).
-    let mut unicode_payload = Vec::new();
-    for &name in &listed {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let count_with_nul = (units.len() + 1) as u32;
-        unicode_payload.extend_from_slice(&count_with_nul.to_be_bytes());
-        for u in units {
-            unicode_payload.extend_from_slice(&u.to_be_bytes());
-        }
-        unicode_payload.extend_from_slice(&0u16.to_be_bytes());
-    }
-    write_irb_block(&mut irb, IRB_ALPHA_NAMES_UNICODE, &unicode_payload);
-
-    // 3. Resource 1077 (0x0435): DisplayInfo v1 (4-byte version + 13-byte records per extra channel).
-    let mut display_payload = Vec::with_capacity(4 + listed.len() * 13);
-    display_payload.extend_from_slice(&1u32.to_be_bytes());
-    if has_transparency {
-        // Transparency record: RGB (0), red [65535, 0, 0, 0], opacity 100, kind 1 (masked).
-        display_payload.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 100, 1]);
-    }
-    for _ in names {
-        // Default Alpha channel record: RGB (0), red [65535, 0, 0, 0], opacity 50, kind 1 (masked).
-        display_payload.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 1]);
-    }
-    write_irb_block(&mut irb, IRB_DISPLAY_INFO, &display_payload);
-
-    // 4. Resource 1053 (0x041D): AlphaIdentifiers (concatenated big-endian u32s, no count prefix).
-    let mut ids_payload = Vec::with_capacity(listed.len() * 4);
-    if has_transparency {
-        ids_payload.extend_from_slice(&0u32.to_be_bytes());
-    }
-    for idx in 0..names.len() {
-        ids_payload.extend_from_slice(&(3 + idx as u32).to_be_bytes());
-    }
-    write_irb_block(&mut irb, IRB_ALPHA_IDENTIFIERS, &ids_payload);
-
-    irb
-}
-
-fn write_irb_block(out: &mut Vec<u8>, resource_id: u16, data: &[u8]) {
-    out.extend_from_slice(IRB_SIGNATURE);
-    out.extend_from_slice(&resource_id.to_be_bytes());
-    // Empty Pascal name: 2 bytes [0, 0] to stay even-aligned.
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(data);
-    if data.len() % 2 == 1 {
-        out.push(0);
-    }
-}
 
 fn parse_photoshop_channel_irb(data: &[u8]) -> Vec<String> {
     let mut ascii_names: Option<Vec<String>> = None;
@@ -278,150 +180,8 @@ fn parse_unicode_channel_names(payload: &[u8]) -> Vec<String> {
 }
 
 // ============================================================================
-// Multi-channel TIFF Encoder & Decoder
+// Multi-channel TIFF Decoder
 // ============================================================================
-
-struct RgbSamples<const N: usize>;
-
-impl<const N: usize> TiffColorType for RgbSamples<N> {
-    type Inner = u8;
-    const TIFF_VALUE: PhotometricInterpretation = PhotometricInterpretation::RGB;
-    const BITS_PER_SAMPLE: &'static [u16] = &[8; N];
-    const SAMPLE_FORMAT: &'static [SampleFormat] = &[SampleFormat::Uint; N];
-
-    fn horizontal_predict(row: &[Self::Inner], result: &mut Vec<Self::Inner>) {
-        let n = N.min(row.len());
-        result.extend_from_slice(&row[..n]);
-        result.extend(
-            row.iter()
-                .zip(&row[n..])
-                .map(|(prev, current)| current.wrapping_sub(*prev)),
-        );
-    }
-}
-
-fn write_rgb_tiff_samples<const N: usize>(
-    encoder: &mut TiffEncoder<&mut Cursor<Vec<u8>>>,
-    w: u32,
-    h: u32,
-    data: &[u8],
-    extra_samples: &[u16],
-    irb: Option<&[u8]>,
-) -> Result<(), String> {
-    let mut img = encoder
-        .new_image::<RgbSamples<N>>(w, h)
-        .map_err(|e| format!("TIFF image setup failed: {e}"))?;
-    let dir = img.encoder();
-    dir.write_tag(Tag::PlanarConfiguration, 1u16)
-        .map_err(|e| format!("TIFF PlanarConfiguration write failed: {e}"))?;
-    if !extra_samples.is_empty() {
-        dir.write_tag(Tag::ExtraSamples, extra_samples)
-            .map_err(|e| format!("TIFF ExtraSamples write failed: {e}"))?;
-    }
-    if let Some(irb) = irb {
-        dir.write_tag(Tag::Unknown(TAG_PHOTOSHOP_IRB), irb)
-            .map_err(|e| format!("TIFF IRB tag write failed: {e}"))?;
-    }
-    img.write_data(data)
-        .map_err(|e| format!("TIFF write failed: {e}"))
-}
-
-/// Encodes `image` as a multi-channel Deflate-compressed TIFF with horizontal predictor.
-///
-/// Custom channels are tagged with `ExtraSamples::Unspecified (0)` alongside Photoshop Tag
-/// `34377` resources (`1006`, `1045`, `1077`, `1053`) so editors like Photoshop open them as
-/// separate named channels instead of merging them into transparency.
-pub fn encode_tiff(image: &DecodedImage) -> Result<Vec<u8>, String> {
-    let (w, h, pixels) = validate_image_buffers(image)?;
-    let has_transparency = image.rgba.chunks_exact(4).any(|px| px[3] < 255);
-    let extra_count = image.extra_channels.len();
-    let total_samples = 3 + usize::from(has_transparency) + extra_count;
-    if total_samples > MAX_TIFF_TOTAL_SAMPLES {
-        return Err(format!(
-            "TIFF supports at most {MAX_TIFF_TOTAL_SAMPLES} total samples per pixel (got {total_samples})"
-        ));
-    }
-
-    let mut extra_tags = Vec::with_capacity(usize::from(has_transparency) + extra_count);
-    if has_transparency {
-        extra_tags.push(2u16);
-    }
-    extra_tags.resize(extra_tags.len() + extra_count, 0u16);
-
-    let irb = if extra_count > 0 {
-        let names: Vec<&str> = image
-            .extra_channels
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        Some(build_photoshop_channel_irb(&names, has_transparency))
-    } else {
-        None
-    };
-
-    let data: Vec<u8> = if extra_count == 0 {
-        if has_transparency {
-            image.rgba.to_vec()
-        } else {
-            let mut rgb = Vec::with_capacity(pixels * 3);
-            for px in image.rgba.chunks_exact(4) {
-                rgb.extend_from_slice(&px[0..3]);
-            }
-            rgb
-        }
-    } else if !has_transparency {
-        let mut buf = Vec::with_capacity(pixels * total_samples);
-        for i in 0..pixels {
-            let o = i * 4;
-            buf.extend_from_slice(&image.rgba[o..o + 3]);
-            for ch in &image.extra_channels {
-                buf.push(ch.data[i]);
-            }
-        }
-        buf
-    } else {
-        let mut buf = Vec::with_capacity(pixels * total_samples);
-        for i in 0..pixels {
-            let o = i * 4;
-            buf.extend_from_slice(&image.rgba[o..o + 4]);
-            for ch in &image.extra_channels {
-                buf.push(ch.data[i]);
-            }
-        }
-        buf
-    };
-
-    let mut out = Cursor::new(Vec::new());
-    let mut encoder = TiffEncoder::new(&mut out)
-        .map_err(|e| format!("TIFF encoder init failed: {e}"))?
-        .with_compression(TiffCompression::Deflate(DeflateLevel::Balanced))
-        .with_predictor(Predictor::Horizontal);
-
-    let irb_ref = irb.as_deref();
-    match total_samples {
-        3 => write_rgb_tiff_samples::<3>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        4 => write_rgb_tiff_samples::<4>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        5 => write_rgb_tiff_samples::<5>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        6 => write_rgb_tiff_samples::<6>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        7 => write_rgb_tiff_samples::<7>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        8 => write_rgb_tiff_samples::<8>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        9 => write_rgb_tiff_samples::<9>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        10 => write_rgb_tiff_samples::<10>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        11 => write_rgb_tiff_samples::<11>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        12 => write_rgb_tiff_samples::<12>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        13 => write_rgb_tiff_samples::<13>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        14 => write_rgb_tiff_samples::<14>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        15 => write_rgb_tiff_samples::<15>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        16 => write_rgb_tiff_samples::<16>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        17 => write_rgb_tiff_samples::<17>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        18 => write_rgb_tiff_samples::<18>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        19 => write_rgb_tiff_samples::<19>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        20 => write_rgb_tiff_samples::<20>(&mut encoder, w, h, &data, &extra_tags, irb_ref)?,
-        _ => unreachable!(),
-    }
-
-    Ok(out.into_inner())
-}
 
 fn decode_tiff(bytes: &[u8]) -> Result<DecodedImage, String> {
     let mut dec =
@@ -891,51 +651,8 @@ fn split_tiff_samples(
 }
 
 // ============================================================================
-// Multi-channel OpenEXR Encoder & Decoder
+// Multi-channel OpenEXR Decoder
 // ============================================================================
-
-fn sanitize_exr_channel_name(raw: &str, index: usize, used: &[String]) -> String {
-    let mut base: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii() && !c.is_control() && c != '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if base.is_empty() || matches!(base.to_ascii_uppercase().as_str(), "R" | "G" | "B" | "A") {
-        base = format!("Alpha {}", index + 1);
-    }
-    let mut candidate = base.clone();
-    let mut suffix = 2usize;
-    while used.iter().any(|u| u.eq_ignore_ascii_case(&candidate))
-        || matches!(
-            candidate.to_ascii_uppercase().as_str(),
-            "R" | "G" | "B" | "A"
-        )
-    {
-        candidate = format!("{base}_{suffix}");
-        suffix += 1;
-    }
-    candidate
-}
-
-fn encode_exr_channel_map(pairs: &[(String, String)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
-    for (exr_name, display_name) in pairs {
-        let eb = exr_name.as_bytes();
-        let db = display_name.as_bytes();
-        out.extend_from_slice(&(eb.len() as u32).to_le_bytes());
-        out.extend_from_slice(eb);
-        out.extend_from_slice(&(db.len() as u32).to_le_bytes());
-        out.extend_from_slice(db);
-    }
-    out
-}
 
 fn decode_exr_channel_map(bytes: &[u8]) -> Vec<(String, String)> {
     if bytes.len() < 4 {
@@ -967,73 +684,6 @@ fn decode_exr_channel_map(bytes: &[u8]) -> Vec<(String, String)> {
         out.push((exr_name, disp_name));
     }
     out
-}
-
-/// Encodes `image` as a lossless ZIP16 float16 OpenEXR containing RGBA plus all `extra_channels`.
-pub fn encode_exr(image: &DecodedImage) -> Result<Vec<u8>, String> {
-    use exr::prelude::*;
-
-    let (w, h, pixels) = validate_image_buffers(image)?;
-    let size = (w as usize, h as usize);
-
-    let mut r_vals = Vec::with_capacity(pixels);
-    let mut g_vals = Vec::with_capacity(pixels);
-    let mut b_vals = Vec::with_capacity(pixels);
-    let mut a_vals = Vec::with_capacity(pixels);
-    for px in image.rgba.chunks_exact(4) {
-        r_vals.push(f16::from_f32(px[0] as f32 / 255.0));
-        g_vals.push(f16::from_f32(px[1] as f32 / 255.0));
-        b_vals.push(f16::from_f32(px[2] as f32 / 255.0));
-        a_vals.push(f16::from_f32(px[3] as f32 / 255.0));
-    }
-
-    let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
-    channels.push(AnyChannel::new("R", FlatSamples::F16(r_vals)));
-    channels.push(AnyChannel::new("G", FlatSamples::F16(g_vals)));
-    channels.push(AnyChannel::new("B", FlatSamples::F16(b_vals)));
-    channels.push(AnyChannel::new("A", FlatSamples::F16(a_vals)));
-
-    let mut used_exr_names = Vec::with_capacity(image.extra_channels.len());
-    let mut name_map = Vec::with_capacity(image.extra_channels.len());
-    for (idx, ch) in image.extra_channels.iter().enumerate() {
-        let exr_name = sanitize_exr_channel_name(&ch.name, idx, &used_exr_names);
-        used_exr_names.push(exr_name.clone());
-        name_map.push((exr_name.clone(), ch.name.clone()));
-        let samples: Vec<f16> = ch
-            .data
-            .iter()
-            .map(|&v| f16::from_f32(v as f32 / 255.0))
-            .collect();
-        channels.push(AnyChannel::new(
-            Text::new_or_panic(&exr_name),
-            FlatSamples::F16(samples),
-        ));
-    }
-
-    let mut layer_attributes = LayerAttributes::named("rgba");
-    if !name_map.is_empty() {
-        layer_attributes.other.insert(
-            Text::new_or_panic(EXR_ATTR_CHANNEL_MAP),
-            AttributeValue::Custom {
-                kind: Text::new_or_panic(EXR_ATTR_CUSTOM_KIND),
-                bytes: SmallVec::from(encode_exr_channel_map(&name_map)),
-            },
-        );
-    }
-
-    let layer = Layer::new(
-        size,
-        layer_attributes,
-        Encoding::SMALL_FAST_LOSSLESS,
-        AnyChannels::sort(channels),
-    );
-    let exr_image = Image::from_layer(layer);
-    let mut out = Cursor::new(Vec::new());
-    exr_image
-        .write()
-        .to_buffered(&mut out)
-        .map_err(|e| format!("EXR encode failed: {e}"))?;
-    Ok(out.into_inner())
 }
 
 fn exr_samples_to_u8(samples: &exr::prelude::FlatSamples, len: usize) -> Vec<u8> {
@@ -1157,6 +807,8 @@ fn decode_exr(bytes: &[u8]) -> Result<DecodedImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image_export::tiff::build_photoshop_channel_irb;
+    use crate::image_export::{encode_exr, encode_tiff};
 
     fn collect_irb_blocks(data: &[u8]) -> Vec<(u16, Vec<u8>)> {
         let mut out = Vec::new();

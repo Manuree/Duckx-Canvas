@@ -766,11 +766,14 @@ fn comic_node_to_file(node: &ComicNode) -> FileComicNode {
     }
 }
 
-fn comic_node_from_file(
+fn comic_node_from_file_with<F>(
     node: FileComicNode,
-    blobs: &HashMap<AssetId, Vec<u8>>,
+    has_asset: &mut F,
     used_assets: &mut HashSet<AssetId>,
-) -> Result<ComicNode, IoError> {
+) -> Result<ComicNode, IoError>
+where
+    F: FnMut(AssetId) -> bool,
+{
     match node {
         FileComicNode::Leaf {
             id,
@@ -781,7 +784,7 @@ fn comic_node_from_file(
             let asset = match image_asset {
                 Some(hex) => {
                     let parsed = parse_asset_name(&hex)?;
-                    if !blobs.contains_key(&parsed) {
+                    if !has_asset(parsed) {
                         return Err(IoError::Invalid("missing asset"));
                     }
                     used_assets.insert(parsed);
@@ -808,10 +811,20 @@ fn comic_node_from_file(
             vertical,
             angle_deg: angle_deg.clamp(-45.0, 45.0),
             t: t.clamp(0.05, 0.95),
-            left: Box::new(comic_node_from_file(*left, blobs, used_assets)?),
-            right: Box::new(comic_node_from_file(*right, blobs, used_assets)?),
+            left: Box::new(comic_node_from_file_with(*left, has_asset, used_assets)?),
+            right: Box::new(comic_node_from_file_with(*right, has_asset, used_assets)?),
         }),
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn comic_node_from_file(
+    node: FileComicNode,
+    blobs: &HashMap<AssetId, Vec<u8>>,
+    used_assets: &mut HashSet<AssetId>,
+) -> Result<ComicNode, IoError> {
+    comic_node_from_file_with(node, &mut |id| blobs.contains_key(&id), used_assets)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1044,6 +1057,17 @@ pub(crate) fn file_payload_into_payload(
     blobs: &HashMap<AssetId, Vec<u8>>,
     used_assets: &mut HashSet<AssetId>,
 ) -> Result<Payload, IoError> {
+    file_payload_into_payload_with(file_payload, &mut |id| blobs.contains_key(&id), used_assets)
+}
+
+pub(crate) fn file_payload_into_payload_with<F>(
+    file_payload: FilePayload,
+    has_asset: &mut F,
+    used_assets: &mut HashSet<AssetId>,
+) -> Result<Payload, IoError>
+where
+    F: FnMut(AssetId) -> bool,
+{
     let payload = match file_payload {
         FilePayload::Rectangle {
             width,
@@ -1103,7 +1127,7 @@ pub(crate) fn file_payload_into_payload(
             opacity,
         } => {
             let asset = parse_asset_name(&asset)?;
-            if !blobs.contains_key(&asset) {
+            if !has_asset(asset) {
                 return Err(IoError::Invalid("missing asset"));
             }
             used_assets.insert(asset);
@@ -1125,7 +1149,7 @@ pub(crate) fn file_payload_into_payload(
             url,
         } => {
             let asset = parse_asset_name(&asset)?;
-            if !blobs.contains_key(&asset) {
+            if !has_asset(asset) {
                 return Err(IoError::Invalid("missing asset"));
             }
             used_assets.insert(asset);
@@ -1624,7 +1648,7 @@ pub(crate) fn file_payload_into_payload(
             root,
             next_node_id,
         } => {
-            let root = comic_node_from_file(root, blobs, used_assets)?;
+            let root = comic_node_from_file_with(root, has_asset, used_assets)?;
             let max_id = root.max_node_id();
             Payload::ComicGrid(ComicGrid {
                 width: width.max(ComicGrid::MIN_SIZE),
@@ -1681,6 +1705,48 @@ pub(crate) fn file_payload_into_payload(
         } => Payload::Node(node_from_serde_parts(&kind, collapsed, params, output)?),
     };
     Ok(payload)
+}
+
+pub(crate) fn non_node_payload_to_parts(payload: &Payload) -> Option<(String, serde_json::Value)> {
+    if matches!(payload, Payload::Node(_)) {
+        return None;
+    }
+    let fp = FilePayload::from(payload.clone());
+    let mut val = serde_json::to_value(&fp).expect("serialize file payload");
+    let obj_map = val.as_object_mut()?;
+    let kind = obj_map
+        .remove("type")
+        .and_then(|v| v.as_str().map(str::to_owned))?;
+    Some((kind, serde_json::Value::Object(obj_map.clone())))
+}
+
+pub(crate) fn non_node_parts_to_payload(
+    kind: &str,
+    data: serde_json::Value,
+    document: &Document,
+) -> Result<Payload, String> {
+    let mut obj = match data {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => serde_json::Map::new(),
+        other => {
+            return Err(format!(
+                "expected JSON object for payload `{kind}`, got {other}"
+            ));
+        }
+    };
+    obj.insert(
+        "type".to_string(),
+        serde_json::Value::String(kind.to_string()),
+    );
+    let fp: FilePayload = serde_json::from_value(serde_json::Value::Object(obj))
+        .map_err(|e| format!("invalid `{kind}` payload: {e}"))?;
+    let mut used_assets = HashSet::new();
+    file_payload_into_payload_with(
+        fp,
+        &mut |aid| document.asset_bytes(aid).is_some(),
+        &mut used_assets,
+    )
+    .map_err(|e| format!("invalid `{kind}` payload: {e}"))
 }
 
 pub(crate) fn connection_error(err: crate::DocumentError) -> IoError {
@@ -2191,8 +2257,9 @@ mod tests {
                         auto_enabled: true,
                         auto_delay_ms: 150,
                         preview: PreviewResolution::LongEdge(128),
+                        format: crate::data::OutputImageFormat::Tiff,
                         auto_save_enabled: true,
-                        auto_save_path: Some("renders/final.png".to_string()),
+                        auto_save_path: Some("renders/final.tif".to_string()),
                     }),
                     false,
                 ),
@@ -2686,6 +2753,33 @@ mod tests {
                 preview: PreviewResolution::Percent(100),
                 ..OutputSettings::default()
             })
+        );
+
+        // Verify legacy v2 output without explicit `format` field infers format from `auto_save.path`.
+        let legacy_node = crate::io_v2::node_from_serde_parts(
+            "image_output",
+            false,
+            serde_json::json!({}),
+            Some(V2OutputSettings {
+                auto: crate::io_v2::V2AutoSettings {
+                    enabled: true,
+                    delay_ms: 150,
+                },
+                preview: crate::io_v2::V2PreviewSettings::Percent { value: 50 },
+                format: None,
+                auto_save: crate::io_v2::V2AutoSaveSettings {
+                    enabled: false,
+                    path: Some("exports/render.exr".to_string()),
+                },
+            }),
+        )
+        .unwrap();
+        let NodeParams::ImageOutput(legacy_settings) = legacy_node.params else {
+            panic!("expected ImageOutput");
+        };
+        assert_eq!(
+            legacy_settings.format,
+            crate::data::OutputImageFormat::Exr
         );
         let Payload::Node(loaded_width) = loaded
             .object_payload(find_by_name(&loaded, "WidthOnly"))

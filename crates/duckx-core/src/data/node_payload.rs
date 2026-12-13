@@ -5,7 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::data::nodes::SocketKey;
+use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
 
 /// Toolbar category grouping for placeable nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -648,6 +648,10 @@ pub enum NodeKind {
     // Utilities
     Logic,
     NodeGroup,
+    /// Outputs inside a node group. Sockets mirror the group's inputs.
+    GroupInput,
+    /// Inputs inside a node group. Sockets mirror the group's outputs.
+    GroupOutput,
     /// Plugin-defined or forward-compatible custom node.
     Custom,
 }
@@ -710,6 +714,7 @@ impl NodeKind {
             Self::CreateOutline | Self::FillStroke => NodeCategory::Path,
             Self::Math | Self::VectorXy | Self::Sum => NodeCategory::Math,
             Self::Logic | Self::NodeGroup | Self::Custom => NodeCategory::Utilities,
+            Self::GroupInput | Self::GroupOutput => NodeCategory::InputOutput,
         }
     }
 
@@ -739,6 +744,8 @@ impl NodeKind {
             Self::Sum => "sum",
             Self::Logic => "logic",
             Self::NodeGroup => "node_group",
+            Self::GroupInput => "group_input",
+            Self::GroupOutput => "group_output",
             Self::CreateOutline => "create_outline",
             Self::FillStroke => "fill_stroke",
             Self::Custom => "custom",
@@ -771,6 +778,8 @@ impl NodeKind {
             "sum" => Some(Self::Sum),
             "logic" => Some(Self::Logic),
             "node_group" => Some(Self::NodeGroup),
+            "group_input" => Some(Self::GroupInput),
+            "group_output" => Some(Self::GroupOutput),
             "create_outline" => Some(Self::CreateOutline),
             "fill_stroke" => Some(Self::FillStroke),
             "custom" => Some(Self::Custom),
@@ -804,6 +813,8 @@ impl NodeKind {
             Self::Sum => "Sum",
             Self::Logic => "Logic",
             Self::NodeGroup => "Node Group",
+            Self::GroupInput => "Group Input",
+            Self::GroupOutput => "Group Output",
             Self::CreateOutline => "Create Outline",
             Self::FillStroke => "Fill & Stroke",
             Self::Custom => "Plugin Node",
@@ -836,6 +847,8 @@ impl NodeKind {
             Self::Sum => "sum",
             Self::Logic => "git-fork",
             Self::NodeGroup => "box",
+            Self::GroupInput => "login-2",
+            Self::GroupOutput => "logout-2",
             Self::CreateOutline => "vector-bezier",
             Self::FillStroke => "brush",
             Self::Custom => "plug",
@@ -889,7 +902,11 @@ impl NodeKind {
             Self::VectorXy => "Split a vector into X/Y, or combine X/Y into a vector.",
             Self::Sum => "Sum every number wired into Values.",
             Self::Logic => "Boolean logic gate (AND, OR, XOR, NAND).",
-            Self::NodeGroup => "Passes a name and a number through one reusable port pair.",
+            Self::NodeGroup => {
+                "Groups inner nodes. Pin a parameter to expose an input. Publish an output for a socket that leaves the group."
+            }
+            Self::GroupInput => "Outputs of this node are the inputs of the group.",
+            Self::GroupOutput => "Inputs of this node are the outputs of the group.",
             Self::CreateOutline => {
                 "Converts a connected Text object into editable vector glyph outlines."
             }
@@ -916,6 +933,8 @@ impl NodeKind {
                 | Self::Sum
                 | Self::Logic
                 | Self::NodeGroup
+                | Self::GroupInput
+                | Self::GroupOutput
         )
     }
 
@@ -926,7 +945,7 @@ impl NodeKind {
 
     pub const fn default_width(self) -> f32 {
         match self {
-            Self::Value | Self::Output | Self::Sum => 200.0,
+            Self::Value | Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => 200.0,
             Self::ChromaKey => 260.0,
             Self::ImageOutput => 264.0,
             Self::Blank => 280.0,
@@ -1063,12 +1082,151 @@ impl PreviewResolution {
     }
 }
 
+/// Output file format for [`NodeKind::ImageOutput`] and headless export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutputImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Tiff,
+    Exr,
+    WebP,
+    Bmp,
+}
+
+impl OutputImageFormat {
+    pub const ALL: [OutputImageFormat; 6] = [
+        OutputImageFormat::Png,
+        OutputImageFormat::Jpeg,
+        OutputImageFormat::Tiff,
+        OutputImageFormat::Exr,
+        OutputImageFormat::WebP,
+        OutputImageFormat::Bmp,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Tiff => "tiff",
+            Self::Exr => "exr",
+            Self::WebP => "webp",
+            Self::Bmp => "bmp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        match norm.as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "tif" | "tiff" => Some(Self::Tiff),
+            "exr" => Some(Self::Exr),
+            "webp" => Some(Self::WebP),
+            "bmp" => Some(Self::Bmp),
+            _ => None,
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        Self::parse(ext)
+    }
+
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(Self::from_extension)
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Tiff => "tif",
+            Self::Exr => "exr",
+            Self::WebP => "webp",
+            Self::Bmp => "bmp",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Tiff => "TIFF",
+            Self::Exr => "EXR",
+            Self::WebP => "WebP",
+            Self::Bmp => "BMP",
+        }
+    }
+
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Tiff => "image/tiff",
+            Self::Exr => "image/x-exr",
+            Self::WebP => "image/webp",
+            Self::Bmp => "image/bmp",
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Png => "file-type-png",
+            Self::Jpeg => "file-type-jpg",
+            Self::Tiff => "layers-subtract",
+            Self::Exr => "hdr",
+            Self::WebP => "photo",
+            Self::Bmp => "file-type-bmp",
+        }
+    }
+
+    pub const fn supports_alpha(self) -> bool {
+        !matches!(self, Self::Jpeg)
+    }
+
+    pub const fn supports_custom_channels(self) -> bool {
+        matches!(self, Self::Tiff | Self::Exr)
+    }
+
+    pub const fn is_web_previewable(self) -> bool {
+        matches!(self, Self::Png | Self::Jpeg | Self::WebP)
+    }
+
+    /// Updates `raw` so its file extension matches `self.extension()`, preserving path separators
+    /// and dotted non-image stems (e.g. `renders/my.v2` -> `renders/my.v2.jpg`).
+    pub fn apply_to_path_str(self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        let ext = self.extension();
+        if trimmed.is_empty() {
+            return format!("output.{ext}");
+        }
+        let split_at = trimmed.rfind(['/', '\\']).map(|idx| idx + 1).unwrap_or(0);
+        let (dir_prefix, file_name) = trimmed.split_at(split_at);
+        if file_name.is_empty() {
+            return format!("{trimmed}output.{ext}");
+        }
+        if let Some(dot_idx) = file_name.rfind('.')
+            && dot_idx > 0
+        {
+            let existing_ext = &file_name[dot_idx + 1..];
+            if Self::from_extension(existing_ext).is_some() {
+                let stem = &file_name[..dot_idx];
+                return format!("{dir_prefix}{stem}.{ext}");
+            }
+        }
+        format!("{trimmed}.{ext}")
+    }
+}
+
 /// Output Image sink evaluation & auto-save settings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OutputSettings {
     pub auto_enabled: bool,
     pub auto_delay_ms: u32,
     pub preview: PreviewResolution,
+    pub format: OutputImageFormat,
     pub auto_save_enabled: bool,
     pub auto_save_path: Option<String>,
 }
@@ -1079,6 +1237,7 @@ impl Default for OutputSettings {
             auto_enabled: true,
             auto_delay_ms: Self::DEFAULT_DELAY_MS,
             preview: PreviewResolution::Percent(50),
+            format: OutputImageFormat::Png,
             auto_save_enabled: false,
             auto_save_path: None,
         }
@@ -1624,6 +1783,429 @@ impl Default for CustomNodeData {
     }
 }
 
+/// Default or inline parameter value stored on an input [`GroupPort`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GroupPortValue {
+    #[default]
+    None,
+    Number(f32),
+    Bool(bool),
+    Text(String),
+    Color([f32; 4]),
+    Vec2([f32; 2]),
+}
+
+impl GroupPortValue {
+    pub fn default_for(ty: SocketType) -> Self {
+        match ty {
+            SocketType::Number => Self::Number(0.0),
+            SocketType::Bool => Self::Bool(false),
+            SocketType::Text => Self::Text(String::new()),
+            SocketType::Color => Self::Color([1.0, 1.0, 1.0, 1.0]),
+            SocketType::Vec2 => Self::Vec2([0.0, 0.0]),
+            SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+                Self::None
+            }
+        }
+    }
+
+    pub fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::None => {}
+            Self::Number(v) => v.to_bits().hash(state),
+            Self::Bool(b) => b.hash(state),
+            Self::Text(s) => s.hash(state),
+            Self::Color(rgba) => {
+                for c in rgba {
+                    c.to_bits().hash(state);
+                }
+            }
+            Self::Vec2(v) => {
+                v[0].to_bits().hash(state);
+                v[1].to_bits().hash(state);
+            }
+        }
+    }
+}
+
+/// Numeric / slider / mask settings for a [`GroupPort`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupPortNumberConfig {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub precision: u8,
+    pub unit: String,
+    pub slider: bool,
+    pub integer: bool,
+    pub mask: bool,
+}
+
+impl Default for GroupPortNumberConfig {
+    fn default() -> Self {
+        Self {
+            min: -10_000.0,
+            max: 10_000.0,
+            step: 0.1,
+            precision: 2,
+            unit: String::new(),
+            slider: false,
+            integer: false,
+            mask: false,
+        }
+    }
+}
+
+impl GroupPortNumberConfig {
+    pub fn sanitize(&mut self, dir: SocketDir, ty: SocketType) {
+        if !self.min.is_finite() {
+            self.min = -10_000.0;
+        }
+        if !self.max.is_finite() {
+            self.max = 10_000.0;
+        }
+        if self.min > self.max {
+            std::mem::swap(&mut self.min, &mut self.max);
+        }
+        if (self.max - self.min).abs() < 1e-6 {
+            self.max = self.min + 1.0;
+        }
+        if !self.step.is_finite() || self.step <= 0.0 {
+            self.step = if self.integer { 1.0 } else { 0.1 };
+        }
+        self.precision = self.precision.min(6);
+        let cleaned_unit: String = self
+            .unit
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(16)
+            .collect();
+        self.unit = cleaned_unit;
+        if self.integer {
+            self.precision = 0;
+            self.step = self.step.round().max(1.0);
+        }
+        if dir != SocketDir::In || ty != SocketType::Number {
+            self.mask = false;
+        }
+    }
+
+    pub fn hash_bits<H: Hasher>(&self, state: &mut H) {
+        self.min.to_bits().hash(state);
+        self.max.to_bits().hash(state);
+        self.step.to_bits().hash(state);
+        self.precision.hash(state);
+        self.unit.hash(state);
+        self.slider.hash(state);
+        self.integer.hash(state);
+        self.mask.hash(state);
+    }
+}
+
+/// One exposed or custom socket on a [`NodeKind::NodeGroup`].
+///
+/// `member_key` is empty for custom/standalone group interface ports, or the member
+/// object's persistent key when originally pinned/published from a member.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupPort {
+    pub key: SocketKey,
+    pub label: String,
+    pub ty: SocketType,
+    pub dir: SocketDir,
+    pub member_key: String,
+    pub socket: SocketKey,
+    pub description: String,
+    pub default_value: GroupPortValue,
+    pub number: GroupPortNumberConfig,
+}
+
+impl GroupPort {
+    pub fn new_custom(
+        key: SocketKey,
+        label: impl Into<String>,
+        ty: SocketType,
+        dir: SocketDir,
+    ) -> Self {
+        Self {
+            key,
+            label: label.into(),
+            ty,
+            dir,
+            member_key: String::new(),
+            socket: SocketKey::VALUE,
+            description: String::new(),
+            default_value: GroupPortValue::default_for(ty),
+            number: GroupPortNumberConfig::default(),
+        }
+    }
+
+    pub fn display_label(&self) -> &str {
+        let trimmed = self.label.trim();
+        if trimmed.is_empty() {
+            self.key.display_label()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn has_inline_value(&self) -> bool {
+        self.dir == SocketDir::In
+            && matches!(
+                self.ty,
+                SocketType::Number
+                    | SocketType::Bool
+                    | SocketType::Text
+                    | SocketType::Color
+                    | SocketType::Vec2
+            )
+    }
+
+    pub fn set_type(&mut self, next_ty: SocketType) {
+        if self.ty == next_ty {
+            return;
+        }
+        self.ty = next_ty;
+        self.default_value = GroupPortValue::default_for(next_ty);
+        self.number.sanitize(self.dir, self.ty);
+        self.sanitize_default_value();
+    }
+
+    pub fn socket_def(&self) -> SocketDef {
+        SocketDef {
+            key: self.key,
+            ty: self.ty,
+            dir: self.dir,
+            multi: false,
+            mask: self.dir == SocketDir::In && self.ty == SocketType::Number && self.number.mask,
+        }
+    }
+
+    pub fn default_scalar_value(&self) -> Option<crate::ScalarValue> {
+        if !self.has_inline_value() {
+            return None;
+        }
+        match (&self.ty, &self.default_value) {
+            (SocketType::Number, GroupPortValue::Number(v)) => {
+                Some(crate::ScalarValue::Number(*v))
+            }
+            (SocketType::Number, _) => Some(crate::ScalarValue::Number(0.0)),
+            (SocketType::Bool, GroupPortValue::Bool(b)) => Some(crate::ScalarValue::Bool(*b)),
+            (SocketType::Bool, _) => Some(crate::ScalarValue::Bool(false)),
+            (SocketType::Text, GroupPortValue::Text(s)) => {
+                Some(crate::ScalarValue::Text(s.clone()))
+            }
+            (SocketType::Text, _) => Some(crate::ScalarValue::Text(String::new())),
+            (SocketType::Vec2, GroupPortValue::Vec2([x, y])) => {
+                Some(crate::ScalarValue::Vec2(*x, *y))
+            }
+            (SocketType::Vec2, _) => Some(crate::ScalarValue::Vec2(0.0, 0.0)),
+            _ => None,
+        }
+    }
+
+    pub fn default_rgba(&self) -> Option<crate::Rgba> {
+        if self.dir != SocketDir::In || self.ty != SocketType::Color {
+            return None;
+        }
+        match self.default_value {
+            GroupPortValue::Color([r, g, b, a]) => Some(crate::Rgba::new(
+                clamp_finite(r, 0.0, 1.0, 1.0),
+                clamp_finite(g, 0.0, 1.0, 1.0),
+                clamp_finite(b, 0.0, 1.0, 1.0),
+                clamp_finite(a, 0.0, 1.0, 1.0),
+            )),
+            _ => Some(crate::Rgba::new(1.0, 1.0, 1.0, 1.0)),
+        }
+    }
+
+    pub fn sanitize_default_value(&mut self) {
+        self.number.sanitize(self.dir, self.ty);
+        if self.dir != SocketDir::In {
+            self.default_value = GroupPortValue::None;
+            return;
+        }
+        match self.ty {
+            SocketType::Number => {
+                let raw = match self.default_value {
+                    GroupPortValue::Number(v) => v,
+                    _ => 0.0,
+                };
+                let mut v = clamp_finite(
+                    raw,
+                    self.number.min,
+                    self.number.max,
+                    0.0f32.clamp(self.number.min, self.number.max),
+                );
+                if self.number.integer {
+                    v = v.round().clamp(self.number.min, self.number.max);
+                }
+                self.default_value = GroupPortValue::Number(v);
+            }
+            SocketType::Bool => {
+                let b = matches!(self.default_value, GroupPortValue::Bool(true));
+                self.default_value = GroupPortValue::Bool(b);
+            }
+            SocketType::Text => {
+                let s = match &self.default_value {
+                    GroupPortValue::Text(s) => s.chars().filter(|c| !c.is_control()).collect(),
+                    _ => String::new(),
+                };
+                self.default_value = GroupPortValue::Text(s);
+            }
+            SocketType::Color => {
+                let [r, g, b, a] = match self.default_value {
+                    GroupPortValue::Color(rgba) => rgba,
+                    _ => [1.0, 1.0, 1.0, 1.0],
+                };
+                self.default_value = GroupPortValue::Color([
+                    clamp_finite(r, 0.0, 1.0, 1.0),
+                    clamp_finite(g, 0.0, 1.0, 1.0),
+                    clamp_finite(b, 0.0, 1.0, 1.0),
+                    clamp_finite(a, 0.0, 1.0, 1.0),
+                ]);
+            }
+            SocketType::Vec2 => {
+                let [x, y] = match self.default_value {
+                    GroupPortValue::Vec2(v) => v,
+                    _ => [0.0, 0.0],
+                };
+                self.default_value = GroupPortValue::Vec2([
+                    clamp_finite(x, self.number.min, self.number.max, 0.0),
+                    clamp_finite(y, self.number.min, self.number.max, 0.0),
+                ]);
+            }
+            SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+                self.default_value = GroupPortValue::None;
+            }
+        }
+    }
+}
+
+/// Exposed inputs and outputs of a node group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeGroupData {
+    pub next_index: u32,
+    pub ports: Vec<GroupPort>,
+}
+
+impl Default for NodeGroupData {
+    fn default() -> Self {
+        Self {
+            next_index: 0,
+            ports: Vec::new(),
+        }
+    }
+}
+
+impl NodeGroupData {
+    pub fn port(&self, key: SocketKey) -> Option<&GroupPort> {
+        self.ports.iter().find(|port| port.key == key)
+    }
+
+    pub fn port_mut(&mut self, key: SocketKey) -> Option<&mut GroupPort> {
+        self.ports.iter_mut().find(|port| port.key == key)
+    }
+
+    pub fn binding(
+        &self,
+        member_key: &str,
+        socket: SocketKey,
+        dir: SocketDir,
+    ) -> Option<&GroupPort> {
+        if member_key.is_empty() {
+            return None;
+        }
+        self.ports
+            .iter()
+            .find(|port| port.member_key == member_key && port.socket == socket && port.dir == dir)
+    }
+
+    pub fn alloc_key(&mut self) -> Option<SocketKey> {
+        loop {
+            let candidate = format!("g{}", self.next_index);
+            self.next_index = self.next_index.saturating_add(1);
+            let key = SocketKey::intern(&candidate)?;
+            if !self.ports.iter().any(|p| p.key == key) {
+                return Some(key);
+            }
+        }
+    }
+
+    pub fn next_default_label(&self, dir: SocketDir, ty: SocketType) -> String {
+        let base = if dir == SocketDir::Out && ty == SocketType::Number {
+            "Output"
+        } else {
+            ty.label()
+        };
+        let taken = |name: &str| {
+            self.ports
+                .iter()
+                .any(|p| p.dir == dir && p.label.trim().eq_ignore_ascii_case(name))
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("{base} {idx}");
+            if !taken(&candidate) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    pub fn add_custom_port(
+        &mut self,
+        dir: SocketDir,
+        ty: SocketType,
+        label: impl Into<String>,
+    ) -> Option<SocketKey> {
+        let key = self.alloc_key()?;
+        let label_str = label.into();
+        let resolved_label = if label_str.trim().is_empty() {
+            self.next_default_label(dir, ty)
+        } else {
+            label_str
+        };
+        let mut port = GroupPort::new_custom(key, resolved_label, ty, dir);
+        port.sanitize_default_value();
+        self.ports.push(port);
+        Some(key)
+    }
+
+    pub fn remove_port(&mut self, key: SocketKey) -> bool {
+        let before = self.ports.len();
+        self.ports.retain(|p| p.key != key);
+        self.ports.len() != before
+    }
+
+    /// Moves `key` by `delta` (`-1` = up, `+1` = down) within ports of the same direction.
+    pub fn move_port(&mut self, key: SocketKey, delta: isize) -> bool {
+        let Some(pos) = self.ports.iter().position(|p| p.key == key) else {
+            return false;
+        };
+        let dir = self.ports[pos].dir;
+        let same_dir_indices: Vec<usize> = self
+            .ports
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.dir == dir).then_some(i))
+            .collect();
+        let Some(dir_pos) = same_dir_indices.iter().position(|&i| i == pos) else {
+            return false;
+        };
+        let target_dir_pos = dir_pos as isize + delta;
+        if target_dir_pos < 0 || target_dir_pos >= same_dir_indices.len() as isize {
+            return false;
+        }
+        let target_pos = same_dir_indices[target_dir_pos as usize];
+        self.ports.swap(pos, target_pos);
+        true
+    }
+}
+
 /// Kind-specific node parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeParams {
@@ -1749,7 +2331,9 @@ pub enum NodeParams {
         a: bool,
         b: bool,
     },
-    NodeGroup,
+    NodeGroup(NodeGroupData),
+    GroupInput,
+    GroupOutput,
     CreateOutline {
         split_by_color: bool,
     },
@@ -1880,7 +2464,9 @@ impl NodeParams {
                 a: false,
                 b: false,
             },
-            NodeKind::NodeGroup => Self::NodeGroup,
+            NodeKind::NodeGroup => Self::NodeGroup(NodeGroupData::default()),
+            NodeKind::GroupInput => Self::GroupInput,
+            NodeKind::GroupOutput => Self::GroupOutput,
             NodeKind::CreateOutline => Self::CreateOutline {
                 split_by_color: true,
             },
@@ -1962,7 +2548,9 @@ impl NodeParams {
             Self::VectorXy { .. } => NodeKind::VectorXy,
             Self::Sum => NodeKind::Sum,
             Self::Logic { .. } => NodeKind::Logic,
-            Self::NodeGroup => NodeKind::NodeGroup,
+            Self::NodeGroup(_) => NodeKind::NodeGroup,
+            Self::GroupInput => NodeKind::GroupInput,
+            Self::GroupOutput => NodeKind::GroupOutput,
             Self::CreateOutline { .. } => NodeKind::CreateOutline,
             Self::FillStroke { .. } => NodeKind::FillStroke,
             Self::Rasterize { .. } => NodeKind::Rasterize,
@@ -2192,11 +2780,31 @@ impl NodeParams {
                 }
             }
             Self::Output
+            | Self::GroupInput
+            | Self::GroupOutput
             | Self::ImageInput { .. }
             | Self::Sum
             | Self::Logic { .. }
-            | Self::NodeGroup
             | Self::CreateOutline { .. } => {}
+            Self::NodeGroup(data) => {
+                for port in &mut data.ports {
+                    let cleaned: String = port
+                        .label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect();
+                    port.label = cleaned;
+                    let cleaned_desc: String = port
+                        .description
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(256)
+                        .collect();
+                    port.description = cleaned_desc;
+                    port.sanitize_default_value();
+                }
+            }
             Self::FillStroke {
                 fill_r,
                 fill_g,
@@ -2252,7 +2860,21 @@ impl NodeParams {
                 a.to_bits().hash(state);
                 b.to_bits().hash(state);
             }
-            Self::Output | Self::Sum | Self::NodeGroup => {}
+            Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => {}
+            Self::NodeGroup(data) => {
+                data.next_index.hash(state);
+                for port in &data.ports {
+                    port.key.hash(state);
+                    port.label.hash(state);
+                    port.ty.hash(state);
+                    port.dir.hash(state);
+                    port.member_key.hash(state);
+                    port.socket.hash(state);
+                    port.description.hash(state);
+                    port.default_value.hash_bits(state);
+                    port.number.hash_bits(state);
+                }
+            }
             Self::ImageInput { source } => source.hash(state),
             Self::Blank {
                 width,
@@ -2438,7 +3060,12 @@ impl NodeParams {
 
     pub fn has_resettable_params(&self) -> bool {
         match self {
-            Self::Output | Self::Sum | Self::NodeGroup | Self::ImageOutput(_) => false,
+            Self::Output
+            | Self::Sum
+            | Self::NodeGroup(_)
+            | Self::GroupInput
+            | Self::GroupOutput
+            | Self::ImageOutput(_) => false,
             Self::Custom(custom) => !custom.param_defs.is_empty(),
             _ => true,
         }
@@ -2511,7 +3138,12 @@ impl NodeParams {
             Self::FillStroke { .. } => matches!(key, "fill" | "fill_on" | "stroke" | "width"),
             Self::Rasterize { .. } => key == "scale",
             Self::Custom(custom) => custom.param_defs.iter().any(|d| d.key == key),
-            Self::Output | Self::Sum | Self::NodeGroup | Self::ImageOutput(_) => false,
+            Self::Output
+            | Self::Sum
+            | Self::NodeGroup(_)
+            | Self::GroupInput
+            | Self::GroupOutput
+            | Self::ImageOutput(_) => false,
         }
     }
 
@@ -3741,7 +4373,15 @@ impl NodeParams {
                     }
                 }
             }
-            (Self::Output | Self::Sum | Self::NodeGroup | Self::ImageOutput(_), _) => {
+            (
+                Self::Output
+                | Self::Sum
+                | Self::NodeGroup(_)
+                | Self::GroupInput
+                | Self::GroupOutput
+                | Self::ImageOutput(_),
+                _,
+            ) => {
                 return false;
             }
             _ => {}
@@ -3835,12 +4475,16 @@ impl NodePayload {
             return 38.0;
         }
         match params.kind() {
-            NodeKind::Value | NodeKind::Output | NodeKind::Sum => 76.0,
-            NodeKind::Invert
-            | NodeKind::Threshold
-            | NodeKind::Mix
-            | NodeKind::NodeGroup
-            | NodeKind::Rasterize => 104.0,
+            NodeKind::Value
+            | NodeKind::Output
+            | NodeKind::Sum
+            | NodeKind::GroupInput
+            | NodeKind::GroupOutput => 76.0,
+            NodeKind::Invert | NodeKind::Threshold | NodeKind::Mix | NodeKind::Rasterize => 104.0,
+            NodeKind::NodeGroup => match params {
+                NodeParams::NodeGroup(data) => 76.0 + (data.ports.len() as f32) * 28.0,
+                _ => 104.0,
+            },
             NodeKind::Channels => match params {
                 NodeParams::Channels {
                     custom_channels, ..
@@ -4033,6 +4677,7 @@ mod tests {
             auto_enabled: true,
             auto_delay_ms: 99_999,
             preview: PreviewResolution::LongEdge(4),
+            format: OutputImageFormat::Tiff,
             auto_save_enabled: true,
             auto_save_path: Some("   ".to_string()),
         };
@@ -4042,8 +4687,49 @@ mod tests {
             settings.preview,
             PreviewResolution::LongEdge(PreviewResolution::MIN_LONG_EDGE)
         );
+        assert_eq!(settings.format, OutputImageFormat::Tiff);
         assert_eq!(settings.auto_save_path, None);
         assert!(!settings.auto_save_enabled);
+    }
+
+    #[test]
+    fn output_image_format_parsing_and_path_swapping() {
+        assert_eq!(OutputImageFormat::parse("png"), Some(OutputImageFormat::Png));
+        assert_eq!(OutputImageFormat::parse(".JPG"), Some(OutputImageFormat::Jpeg));
+        assert_eq!(OutputImageFormat::parse("jpeg"), Some(OutputImageFormat::Jpeg));
+        assert_eq!(OutputImageFormat::parse("tif"), Some(OutputImageFormat::Tiff));
+        assert_eq!(OutputImageFormat::parse("TIFF"), Some(OutputImageFormat::Tiff));
+        assert_eq!(OutputImageFormat::parse("exr"), Some(OutputImageFormat::Exr));
+        assert_eq!(OutputImageFormat::parse("webp"), Some(OutputImageFormat::WebP));
+        assert_eq!(OutputImageFormat::parse("bmp"), Some(OutputImageFormat::Bmp));
+        assert_eq!(OutputImageFormat::parse("xyz"), None);
+
+        assert_eq!(
+            OutputImageFormat::from_path(std::path::Path::new("exports/render.TIFF")),
+            Some(OutputImageFormat::Tiff)
+        );
+        assert_eq!(
+            OutputImageFormat::Jpeg.apply_to_path_str("renders/hero.tif"),
+            "renders/hero.jpg"
+        );
+        assert_eq!(
+            OutputImageFormat::Jpeg.apply_to_path_str("renders\\my.v2.tiff"),
+            "renders\\my.v2.jpg"
+        );
+        assert_eq!(
+            OutputImageFormat::Tiff.apply_to_path_str("renders/my.v2"),
+            "renders/my.v2.tif"
+        );
+        assert_eq!(
+            OutputImageFormat::Exr.apply_to_path_str("hero"),
+            "hero.exr"
+        );
+        assert!(OutputImageFormat::Tiff.supports_custom_channels());
+        assert!(OutputImageFormat::Exr.supports_custom_channels());
+        assert!(!OutputImageFormat::Jpeg.supports_custom_channels());
+        assert!(!OutputImageFormat::Jpeg.supports_alpha());
+        assert!(OutputImageFormat::Png.is_web_previewable());
+        assert!(!OutputImageFormat::Tiff.is_web_previewable());
     }
 
     #[test]
@@ -4614,7 +5300,7 @@ mod tests {
 
         assert!(!NodeParams::Output.has_resettable_params());
         assert!(!NodeParams::Sum.has_resettable_params());
-        assert!(!NodeParams::NodeGroup.has_resettable_params());
+        assert!(!NodeParams::NodeGroup(NodeGroupData::default()).has_resettable_params());
         assert!(!NodeParams::ImageOutput(OutputSettings::default()).has_resettable_params());
     }
 

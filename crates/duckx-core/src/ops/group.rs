@@ -2,16 +2,17 @@
 
 use std::collections::HashSet;
 
-use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
-    Document, Group, Payload, can_clip_members, group_members, is_clip_group, is_frame, is_group,
-    union_tight_aabb,
+    Connection, Document, Group, NodeKind, NodeParams, NodePayload, Payload, SocketDir, SocketKey,
+    can_clip_members, group_members, is_clip_group, is_frame, is_group, is_node_group,
+    nearest_node_group_parent, union_tight_aabb,
 };
 use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
+use crate::{ConnectionId, ObjectId};
 
 /// Creates a [`Payload::Group`] and reparents the selected objects into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +81,95 @@ impl OneShot for GroupObjects {
     }
 }
 
+/// Wraps selected nodes in a [`NodeKind::NodeGroup`].
+///
+/// Non-node objects in `ids` are left where they are. Wires that cross the new
+/// boundary become ports on the group card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupNodes {
+    pub ids: Vec<ObjectId>,
+}
+
+impl OneShot for GroupNodes {
+    type Output = ObjectId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        node_group_member_ids(document, &self.ids).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
+        let Some(ordered) = node_group_member_ids(&session.document, &self.ids) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(bounds) = union_tight_aabb(&session.document, &ordered) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let node = NodePayload::new(NodeKind::NodeGroup);
+        let transform = Transform2D {
+            translation: Vec2::new(
+                (bounds.min.x + bounds.max.x) * 0.5 - node.width * 0.5,
+                (bounds.min.y + bounds.max.y) * 0.5 - node.height * 0.5,
+            ),
+            ..Transform2D::IDENTITY
+        };
+        let parent = common_parent(&session.document, &ordered);
+        let Ok(group_id) = session
+            .document
+            .add_node("Node Group", node, transform, parent)
+        else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(group_state) = session.document.snapshot(group_id) else {
+            let _ = session.remove_object(group_id);
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+
+        let mut deltas = vec![ObjectDelta::Add {
+            id: group_id,
+            state: group_state,
+        }];
+        for &id in &ordered {
+            let Some(before) = session.document.object(id).map(|object| object.parent()) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            if before == Some(group_id) {
+                continue;
+            }
+            if session.document.set_parent(id, Some(group_id)).is_err() {
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+            deltas.push(ObjectDelta::Parent {
+                id,
+                before,
+                after: Some(group_id),
+            });
+        }
+
+        let payload_before = session.document.object_payload(group_id);
+        let wire_deltas = rewrite_boundary_wires(&mut session.document, group_id, &ordered);
+        if let Some(before) = payload_before
+            && let Some(after) = session.document.object_payload(group_id)
+            && before != after
+        {
+            deltas.push(ObjectDelta::Payload {
+                id: group_id,
+                before,
+                after,
+            });
+        }
+        deltas.extend(wire_deltas);
+        deltas.extend(install_group_interface(&mut session.document, group_id));
+
+        session.select_only(group_id);
+        session.commit_held(CommittedEdit::Group, deltas);
+        OpResult::Done(group_id)
+    }
+}
+
 /// Removes a group and reparents its children to the group's former parent.
+///
+/// A node group is released the same way: members stay, and wires on the card
+/// move back onto those members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UngroupObjects {
     pub id: ObjectId,
@@ -90,11 +179,11 @@ impl OneShot for UngroupObjects {
     type Output = Vec<ObjectId>;
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        is_group(document, self.id)
+        can_ungroup(document, self.id)
     }
 
     fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
-        if !is_group(&session.document, self.id) {
+        if !can_ungroup(&session.document, self.id) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
         let Some(group_obj) = session.document.object(self.id) else {
@@ -124,7 +213,15 @@ impl OneShot for UngroupObjects {
         }
 
         let mut deltas = Vec::new();
+        let mut released = Vec::new();
+        let mut interface_children = Vec::new();
         for &child in &children {
+            if is_node_group(&session.document, self.id)
+                && is_group_interface(&session.document, child)
+            {
+                interface_children.push(child);
+                continue;
+            }
             let Some(before) = session.document.object(child).map(|o| o.parent()) else {
                 return OpResult::Rejected(OpReject::PollFailed);
             };
@@ -136,6 +233,28 @@ impl OneShot for UngroupObjects {
                 before,
                 after: parent,
             });
+            released.push(child);
+        }
+        if is_node_group(&session.document, self.id) {
+            deltas.extend(release_node_group_wires(&mut session.document, self.id));
+        }
+        for child in interface_children {
+            let Some(state) = session.document.snapshot(child) else {
+                return OpResult::Rejected(OpReject::PollFailed);
+            };
+            for (conn_id, connection) in session
+                .document
+                .connections_touching(&HashSet::from([child]))
+            {
+                if session.document.disconnect(conn_id) {
+                    deltas.push(ObjectDelta::Disconnect {
+                        id: conn_id,
+                        connection,
+                    });
+                }
+            }
+            deltas.push(ObjectDelta::Remove { id: child, state });
+            session.remove_object(child);
         }
 
         let Some(state) = session.document.snapshot(self.id) else {
@@ -152,10 +271,635 @@ impl OneShot for UngroupObjects {
         }
         deltas.push(ObjectDelta::Remove { id: self.id, state });
         session.remove_object(self.id);
-        session.select_set(children.iter().copied());
+        session.select_set(released.iter().copied());
         session.commit_held(CommittedEdit::Ungroup, deltas);
-        OpResult::Done(children)
+        OpResult::Done(released)
     }
+}
+
+fn is_group_interface(document: &Document, id: ObjectId) -> bool {
+    matches!(
+        document.object_payload(id),
+        Some(Payload::Node(node))
+            if matches!(node.params, NodeParams::GroupInput | NodeParams::GroupOutput)
+    )
+}
+
+/// Creates Group Input and Group Output when missing, and wires them to the group's ports.
+pub(crate) fn install_group_interface(
+    document: &mut Document,
+    group: ObjectId,
+) -> Vec<ObjectDelta> {
+    install_group_interface_for_edit(document, group, None)
+}
+
+/// Like [`install_group_interface`], but when `only_wire_new` is `Some(keys)`, only auto-wires
+/// bound ports whose key is in `keys` so manual internal disconnects stay intact.
+pub(crate) fn install_group_interface_for_edit(
+    document: &mut Document,
+    group: ObjectId,
+    only_wire_new: Option<&HashSet<SocketKey>>,
+) -> Vec<ObjectDelta> {
+    if !is_node_group(document, group) {
+        return Vec::new();
+    }
+    let mut deltas = Vec::new();
+    let input = ensure_interface_node(document, group, NodeKind::GroupInput, &mut deltas);
+    let output = ensure_interface_node(document, group, NodeKind::GroupOutput, &mut deltas);
+    let Some(data) = document.node_group_data(group) else {
+        return deltas;
+    };
+    let in_keys: HashSet<SocketKey> = data
+        .ports
+        .iter()
+        .filter(|port| port.dir == SocketDir::In)
+        .map(|port| port.key)
+        .collect();
+    let out_keys: HashSet<SocketKey> = data
+        .ports
+        .iter()
+        .filter(|port| port.dir == SocketDir::Out)
+        .map(|port| port.key)
+        .collect();
+    if let Some(input) = input {
+        prune_interface_wires(document, input, &in_keys, SocketDir::Out, &mut deltas);
+    }
+    if let Some(output) = output {
+        prune_interface_wires(document, output, &out_keys, SocketDir::In, &mut deltas);
+    }
+    for port in data.ports {
+        if only_wire_new.is_some_and(|keys| !keys.contains(&port.key)) {
+            continue;
+        }
+        if port.member_key.is_empty() {
+            continue;
+        }
+        let Some(member) = document.object_by_key(&port.member_key) else {
+            continue;
+        };
+        if is_group_interface(document, member) {
+            continue;
+        }
+        if port.dir == SocketDir::In {
+            let Some(input) = input else { continue };
+            if document.connection_to_input(member, port.socket).is_some() {
+                continue;
+            }
+            record_connect(document, input, port.key, member, port.socket, &mut deltas);
+        } else {
+            let Some(output) = output else { continue };
+            if document.connection_to_input(output, port.key).is_some() {
+                continue;
+            }
+            record_connect(document, member, port.socket, output, port.key, &mut deltas);
+        }
+    }
+    deltas
+}
+
+fn ensure_interface_node(
+    document: &mut Document,
+    group: ObjectId,
+    kind: NodeKind,
+    deltas: &mut Vec<ObjectDelta>,
+) -> Option<ObjectId> {
+    if let Some(existing) = document.children(group).into_iter().find(|id| {
+        matches!(
+            document.object_payload(*id),
+            Some(Payload::Node(node)) if node.kind() == kind
+        )
+    }) {
+        return Some(existing);
+    }
+    let spot = interface_translation(document, group, kind);
+    let node = NodePayload::new(kind);
+    let name = kind.default_title();
+    let id = document
+        .add_node(
+            name,
+            node,
+            Transform2D {
+                translation: spot,
+                ..Transform2D::IDENTITY
+            },
+            Some(group),
+        )
+        .ok()?;
+    let state = document.snapshot(id)?;
+    deltas.push(ObjectDelta::Add { id, state });
+    Some(id)
+}
+
+fn interface_translation(document: &Document, group: ObjectId, kind: NodeKind) -> Vec2 {
+    let content: Vec<ObjectId> = document
+        .children(group)
+        .into_iter()
+        .filter(|id| !is_group_interface(document, *id))
+        .collect();
+    if let Some(bounds) = union_tight_aabb(document, &content) {
+        let y = bounds.min.y;
+        return if kind == NodeKind::GroupInput {
+            Vec2::new(bounds.min.x - 248.0, y)
+        } else {
+            Vec2::new(bounds.max.x + 48.0, y)
+        };
+    }
+    let origin = document
+        .object(group)
+        .map(|object| object.transform().translation)
+        .unwrap_or(Vec2::ZERO);
+    if kind == NodeKind::GroupInput {
+        Vec2::new(origin.x - 280.0, origin.y)
+    } else {
+        Vec2::new(origin.x + 280.0, origin.y)
+    }
+}
+
+fn prune_interface_wires(
+    document: &mut Document,
+    node: ObjectId,
+    live: &HashSet<SocketKey>,
+    dir: SocketDir,
+    deltas: &mut Vec<ObjectDelta>,
+) {
+    let touching = document.connections_touching(&HashSet::from([node]));
+    for (id, connection) in touching {
+        let stale = match dir {
+            SocketDir::Out => {
+                connection.from_object == node
+                    && (!live.contains(&connection.from_socket)
+                        || !interface_wire_compatible(document, connection))
+            }
+            SocketDir::In => {
+                connection.to_object == node
+                    && (!live.contains(&connection.to_socket)
+                        || !interface_wire_compatible(document, connection))
+            }
+        };
+        if stale && document.disconnect(id) {
+            deltas.push(ObjectDelta::Disconnect { id, connection });
+        }
+    }
+}
+
+fn interface_wire_compatible(document: &Document, conn: Connection) -> bool {
+    let Some(from_def) = document.get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+    else {
+        return false;
+    };
+    let Some(to_def) = document.get_socket(conn.to_object, conn.to_socket, SocketDir::In) else {
+        return false;
+    };
+    crate::data::input_accepts(from_def.ty, &to_def)
+}
+
+fn record_connect(
+    document: &mut Document,
+    from: ObjectId,
+    from_socket: SocketKey,
+    to: ObjectId,
+    to_socket: SocketKey,
+    deltas: &mut Vec<ObjectDelta>,
+) {
+    let Ok(id) = document.connect(from, from_socket, to, to_socket) else {
+        return;
+    };
+    let Some(connection) = document.connection(id) else {
+        return;
+    };
+    deltas.push(ObjectDelta::Connect { id, connection });
+}
+
+fn interface_missing(document: &Document, group: ObjectId) -> bool {
+    if !is_node_group(document, group) {
+        return false;
+    }
+    let children = document.children(group);
+    let has_input = children.iter().any(|id| {
+        matches!(
+            document.object_payload(*id),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::GroupInput)
+        )
+    });
+    let has_output = children.iter().any(|id| {
+        matches!(
+            document.object_payload(*id),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::GroupOutput)
+        )
+    });
+    if !has_input || !has_output {
+        return true;
+    }
+    let Some(data) = document.node_group_data(group) else {
+        return false;
+    };
+    let input = children.iter().copied().find(|id| {
+        matches!(
+            document.object_payload(*id),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::GroupInput)
+        )
+    });
+    let output = children.iter().copied().find(|id| {
+        matches!(
+            document.object_payload(*id),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::GroupOutput)
+        )
+    });
+    data.ports.iter().any(|port| {
+        let Some(member) = document.object_by_key(&port.member_key) else {
+            return false;
+        };
+        if port.dir == SocketDir::In {
+            input.is_some_and(|input| {
+                document.connection_to_input(member, port.socket).is_none()
+                    && document
+                        .connections_from(input)
+                        .iter()
+                        .all(|(_, conn)| conn.from_socket != port.key)
+            })
+        } else {
+            output.is_some_and(|output| document.connection_to_input(output, port.key).is_none())
+        }
+    })
+}
+
+/// Adds the Group Input and Group Output nodes Blender shows inside a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnsureGroupInterface {
+    pub id: ObjectId,
+}
+
+impl OneShot for EnsureGroupInterface {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        interface_missing(document, self.id)
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        if !interface_missing(&session.document, self.id) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let deltas = install_group_interface(&mut session.document, self.id);
+        if deltas.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        session.commit_held(CommittedEdit::Group, deltas);
+        OpResult::Done(())
+    }
+}
+
+fn can_ungroup(document: &Document, id: ObjectId) -> bool {
+    is_group(document, id) || is_node_group(document, id)
+}
+
+fn node_group_member_ids(document: &Document, ids: &[ObjectId]) -> Option<Vec<ObjectId>> {
+    let mut wanted = HashSet::new();
+    for &id in ids {
+        if !matches!(document.object_payload(id), Some(Payload::Node(_))) {
+            continue;
+        }
+        if is_group_interface(document, id) {
+            continue;
+        }
+        if let Some(outer) = nearest_node_group_parent(document, id)
+            && ids.contains(&outer)
+        {
+            continue;
+        }
+        wanted.insert(id);
+    }
+    if wanted.len() < 2 {
+        return None;
+    }
+    let ordered: Vec<ObjectId> = document
+        .stack_order()
+        .into_iter()
+        .filter(|id| wanted.contains(id))
+        .collect();
+    (ordered.len() == wanted.len()).then_some(ordered)
+}
+
+fn write_group_params(
+    document: &mut Document,
+    group: ObjectId,
+    params: crate::data::NodeParams,
+) -> bool {
+    let Some(Payload::Node(mut node)) = document.object_payload(group) else {
+        return false;
+    };
+    node.params = params;
+    node.sync_height();
+    document.replace_payload(group, Payload::Node(node))
+}
+
+/// Connects a wire and records a payload change on any group other than `skip`.
+fn connect_rewritten(
+    document: &mut Document,
+    from: ObjectId,
+    from_socket: SocketKey,
+    to: ObjectId,
+    to_socket: SocketKey,
+    skip: ObjectId,
+    deltas: &mut Vec<ObjectDelta>,
+) -> Result<ConnectionId, ()> {
+    let own_before = document.object_payload(skip);
+    let foreign = document
+        .crossing_out_of_group(from, to)
+        .filter(|group| *group != skip);
+    let foreign_before = foreign.and_then(|group| {
+        document
+            .object_payload(group)
+            .map(|payload| (group, payload))
+    });
+    match document.connect(from, from_socket, to, to_socket) {
+        Ok(id) => {
+            if let Some((group, before)) = foreign_before
+                && let Some(after) = document.object_payload(group)
+                && before != after
+            {
+                deltas.push(ObjectDelta::Payload {
+                    id: group,
+                    before,
+                    after,
+                });
+            }
+            Ok(id)
+        }
+        Err(_) => {
+            if let Some((group, before)) = foreign_before {
+                let _ = document.replace_payload(group, before);
+            }
+            if let Some(before) = own_before {
+                let _ = document.replace_payload(skip, before);
+            }
+            Err(())
+        }
+    }
+}
+
+fn push_rewritten(
+    document: &Document,
+    old_id: ConnectionId,
+    old: Connection,
+    new_id: ConnectionId,
+    extra: Vec<ObjectDelta>,
+    deltas: &mut Vec<ObjectDelta>,
+) {
+    deltas.push(ObjectDelta::Disconnect {
+        id: old_id,
+        connection: old,
+    });
+    deltas.extend(extra);
+    if let Some(connection) = document.connection(new_id) {
+        deltas.push(ObjectDelta::Connect {
+            id: new_id,
+            connection,
+        });
+    }
+}
+
+fn rewrite_boundary_wires(
+    document: &mut Document,
+    group: ObjectId,
+    members: &[ObjectId],
+) -> Vec<ObjectDelta> {
+    let member_set: HashSet<ObjectId> = members.iter().copied().collect();
+    let touching = document.connections_touching(&member_set);
+    let mut deltas = Vec::new();
+    for (conn_id, conn) in touching {
+        let from_in = nearest_node_group_parent(document, conn.from_object) == Some(group);
+        let to_in = nearest_node_group_parent(document, conn.to_object) == Some(group);
+        if from_in == to_in {
+            continue;
+        }
+        if from_in {
+            republish_output(document, group, conn_id, conn, &mut deltas);
+        } else {
+            republish_input(document, group, conn_id, conn, &mut deltas);
+        }
+    }
+    deltas
+}
+
+fn republish_output(
+    document: &mut Document,
+    group: ObjectId,
+    conn_id: ConnectionId,
+    conn: Connection,
+    deltas: &mut Vec<ObjectDelta>,
+) {
+    if !document.disconnect(conn_id) {
+        return;
+    }
+    let mut extra = Vec::new();
+    match connect_rewritten(
+        document,
+        conn.from_object,
+        conn.from_socket,
+        conn.to_object,
+        conn.to_socket,
+        group,
+        &mut extra,
+    ) {
+        Ok(new_id) => push_rewritten(document, conn_id, conn, new_id, extra, deltas),
+        Err(()) => {
+            document.restore_connection(conn_id, conn);
+        }
+    }
+}
+
+fn republish_input(
+    document: &mut Document,
+    group: ObjectId,
+    conn_id: ConnectionId,
+    conn: Connection,
+    deltas: &mut Vec<ObjectDelta>,
+) {
+    if document
+        .get_socket(conn.to_object, conn.to_socket, SocketDir::In)
+        .is_none()
+    {
+        return;
+    }
+    if !document.disconnect(conn_id) {
+        return;
+    }
+    let Some(params) = document.toggled_group_params(group, conn.to_object, conn.to_socket) else {
+        document.restore_connection(conn_id, conn);
+        return;
+    };
+    if !write_group_params(document, group, params) {
+        document.restore_connection(conn_id, conn);
+        return;
+    }
+    let port = document
+        .object(conn.to_object)
+        .map(|object| object.key().to_string())
+        .and_then(|member_key| {
+            document
+                .node_group_data(group)?
+                .binding(&member_key, conn.to_socket, SocketDir::In)
+                .map(|port| port.key)
+        });
+    let Some(port) = port else {
+        unpin_member(document, group, conn.to_object, conn.to_socket);
+        document.restore_connection(conn_id, conn);
+        return;
+    };
+    let mut extra = Vec::new();
+    match connect_rewritten(
+        document,
+        conn.from_object,
+        conn.from_socket,
+        group,
+        port,
+        group,
+        &mut extra,
+    ) {
+        Ok(new_id) => push_rewritten(document, conn_id, conn, new_id, extra, deltas),
+        Err(()) => {
+            unpin_member(document, group, conn.to_object, conn.to_socket);
+            document.restore_connection(conn_id, conn);
+        }
+    }
+}
+
+fn unpin_member(document: &mut Document, group: ObjectId, member: ObjectId, socket: SocketKey) {
+    if let Some(params) = document.toggled_group_params(group, member, socket) {
+        let _ = write_group_params(document, group, params);
+    }
+}
+
+fn release_node_group_wires(document: &mut Document, group: ObjectId) -> Vec<ObjectDelta> {
+    let Some(data) = document.node_group_data(group) else {
+        return Vec::new();
+    };
+    let ports = data.ports.clone();
+    let (inputs, outputs) = document.group_interface_nodes(group);
+    let mut input_targets: std::collections::HashMap<SocketKey, Vec<(ObjectId, SocketKey)>> =
+        std::collections::HashMap::new();
+    for gi in &inputs {
+        for (_, gi_conn) in document.connections_from(*gi) {
+            if !is_group_interface(document, gi_conn.to_object) {
+                input_targets
+                    .entry(gi_conn.from_socket)
+                    .or_default()
+                    .push((gi_conn.to_object, gi_conn.to_socket));
+            }
+        }
+    }
+    let mut output_sources: std::collections::HashMap<SocketKey, (ObjectId, SocketKey)> =
+        std::collections::HashMap::new();
+    for go in &outputs {
+        for (_, go_conn) in document.connections_to(*go) {
+            if is_group_interface(document, go_conn.from_object) {
+                // Pass-through GroupInput -> GroupOutput: resolve external source feeding GroupInput.
+                if let Some((_, ext_conn)) = document.connection_to_input(group, go_conn.from_socket)
+                {
+                    output_sources.insert(
+                        go_conn.to_socket,
+                        (ext_conn.from_object, ext_conn.from_socket),
+                    );
+                }
+            } else {
+                output_sources.insert(go_conn.to_socket, (go_conn.from_object, go_conn.from_socket));
+            }
+        }
+    }
+
+    let touching = document.connections_touching(&HashSet::from([group]));
+    let mut deltas = Vec::new();
+    let iface_set: HashSet<ObjectId> = inputs.iter().chain(outputs.iter()).copied().collect();
+    if !iface_set.is_empty() {
+        for (conn_id, conn) in document.connections_touching(&iface_set) {
+            if document.disconnect(conn_id) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: conn_id,
+                    connection: conn,
+                });
+            }
+        }
+    }
+    for (conn_id, conn) in touching {
+        if conn.from_object == group {
+            let source = output_sources.get(&conn.from_socket).copied().or_else(|| {
+                let port = ports
+                    .iter()
+                    .find(|port| port.key == conn.from_socket && port.dir == SocketDir::Out)?;
+                if port.member_key.is_empty() {
+                    return None;
+                }
+                Some((document.object_by_key(&port.member_key)?, port.socket))
+            });
+            let Some((src_obj, src_sock)) = source else {
+                continue;
+            };
+            if !document.disconnect(conn_id) {
+                continue;
+            }
+            let mut extra = Vec::new();
+            match connect_rewritten(
+                document,
+                src_obj,
+                src_sock,
+                conn.to_object,
+                conn.to_socket,
+                group,
+                &mut extra,
+            ) {
+                Ok(new_id) => push_rewritten(document, conn_id, conn, new_id, extra, &mut deltas),
+                Err(()) => {
+                    document.restore_connection(conn_id, conn);
+                }
+            }
+        } else if conn.to_object == group {
+            let mut targets = input_targets
+                .get(&conn.to_socket)
+                .cloned()
+                .unwrap_or_default();
+            if targets.is_empty()
+                && let Some(port) = ports
+                    .iter()
+                    .find(|port| port.key == conn.to_socket && port.dir == SocketDir::In)
+                && !port.member_key.is_empty()
+                && let Some(member) = document.object_by_key(&port.member_key)
+            {
+                targets.push((member, port.socket));
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            if !document.disconnect(conn_id) {
+                continue;
+            }
+            deltas.push(ObjectDelta::Disconnect {
+                id: conn_id,
+                connection: conn,
+            });
+            for (dst_obj, dst_sock) in targets {
+                let mut extra = Vec::new();
+                if let Ok(new_id) = connect_rewritten(
+                    document,
+                    conn.from_object,
+                    conn.from_socket,
+                    dst_obj,
+                    dst_sock,
+                    group,
+                    &mut extra,
+                ) {
+                    deltas.extend(extra);
+                    if let Some(connection) = document.connection(new_id) {
+                        deltas.push(ObjectDelta::Connect {
+                            id: new_id,
+                            connection,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    deltas
 }
 
 fn groupable_ids(document: &Document, ids: &[ObjectId]) -> Option<Vec<ObjectId>> {
@@ -367,6 +1111,12 @@ mod tests {
         assert_eq!(session.document().object(b).unwrap().parent(), Some(group));
         assert_eq!(session.selection().active(), Some(group));
 
+        assert!(session.undo());
+        assert!(session.document().object(group).is_none());
+        assert_eq!(session.document().object(a).unwrap().parent(), None);
+        assert!(session.redo());
+        assert_eq!(session.document().object(a).unwrap().parent(), Some(group));
+
         let OpResult::Done(children) = session.exec(UngroupObjects { id: group }) else {
             panic!("ungroup");
         };
@@ -470,5 +1220,156 @@ mod tests {
         };
         let promoted = promote_to_outer_groups(session.document(), [mask, photo, group, loose]);
         assert_eq!(promoted, vec![group, loose]);
+    }
+
+    #[test]
+    fn grouping_nodes_publishes_crossing_wires_and_ungroup_restores_them() {
+        use crate::data::{
+            MathOp, NodeKind, NodeParams, NodePayload, Payload, SocketDir, SocketKey,
+        };
+        use crate::shown_on_canvas;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let value = session
+            .document_mut()
+            .add_node(
+                "Value",
+                NodePayload::from_params(NodeParams::Value { value: 10.0 }, false),
+                place(0.0, 0.0),
+                None,
+            )
+            .unwrap();
+        let math = session
+            .document_mut()
+            .add_node(
+                "Math",
+                NodePayload::from_params(
+                    NodeParams::Math {
+                        op: MathOp::Add,
+                        a: 1.0,
+                        b: 4.0,
+                    },
+                    false,
+                ),
+                place(180.0, 0.0),
+                None,
+            )
+            .unwrap();
+        let other = session
+            .document_mut()
+            .add_node(
+                "Math 2",
+                NodePayload::new(NodeKind::Math),
+                place(180.0, 160.0),
+                None,
+            )
+            .unwrap();
+        let output = session
+            .document_mut()
+            .add_node(
+                "Output",
+                NodePayload::new(NodeKind::Output),
+                place(400.0, 0.0),
+                None,
+            )
+            .unwrap();
+        let rect = add_rect(&mut session, "Label", 20.0, 200.0);
+        session
+            .document_mut()
+            .connect(value, SocketKey::VALUE, math, SocketKey::A)
+            .unwrap();
+        session
+            .document_mut()
+            .connect(math, SocketKey::RESULT, output, SocketKey::INPUT)
+            .unwrap();
+
+        let OpResult::Done(group) = session.exec(GroupNodes {
+            ids: vec![math, other, rect],
+        }) else {
+            panic!("group nodes");
+        };
+        assert!(is_node_group(session.document(), group));
+        assert_eq!(
+            session.document().object(math).unwrap().parent(),
+            Some(group)
+        );
+        assert_eq!(session.document().object(rect).unwrap().parent(), None);
+        assert!(!shown_on_canvas(session.document(), math, None));
+        assert_eq!(
+            session
+                .document()
+                .eval_lightweight_output(math, SocketKey::RESULT),
+            Some(crate::ScalarValue::Number(14.0))
+        );
+        let wires: Vec<_> = session
+            .document()
+            .iter_connections()
+            .map(|(_, connection)| connection)
+            .collect();
+        let interface = session.document().children(group);
+        assert!(interface.iter().any(|id| {
+            matches!(
+                session.document().object_payload(*id),
+                Some(Payload::Node(node)) if matches!(node.params, NodeParams::GroupInput)
+            )
+        }));
+        assert!(interface.iter().any(|id| {
+            matches!(
+                session.document().object_payload(*id),
+                Some(Payload::Node(node)) if matches!(node.params, NodeParams::GroupOutput)
+            )
+        }));
+        assert!(
+            wires
+                .iter()
+                .any(|wire| { wire.from_object == value && wire.to_object == group })
+        );
+        assert!(
+            wires
+                .iter()
+                .any(|wire| { wire.from_object == group && wire.to_object == output })
+        );
+        let ports = &session.document().node_group_data(group).unwrap().ports;
+        assert!(ports.iter().any(|port| port.dir == SocketDir::In));
+        assert!(ports.iter().any(|port| port.dir == SocketDir::Out));
+
+        assert!(session.undo());
+        assert_eq!(session.document().object(math).unwrap().parent(), None);
+        let wires: Vec<_> = session
+            .document()
+            .iter_connections()
+            .map(|(_, connection)| connection)
+            .collect();
+        assert!(wires.iter().any(|wire| {
+            wire.from_object == value && wire.to_object == math && wire.to_socket == SocketKey::A
+        }));
+        assert!(wires.iter().any(|wire| {
+            wire.from_object == math
+                && wire.from_socket == SocketKey::RESULT
+                && wire.to_object == output
+        }));
+
+        assert!(session.redo());
+        let OpResult::Done(children) = session.exec(UngroupObjects { id: group }) else {
+            panic!("ungroup");
+        };
+        assert_eq!(children.len(), 2);
+        assert!(session.document().object(group).is_none());
+        assert_eq!(session.document().object(math).unwrap().parent(), None);
+        let wires: Vec<_> = session
+            .document()
+            .iter_connections()
+            .map(|(_, connection)| connection)
+            .collect();
+        assert!(
+            wires
+                .iter()
+                .any(|wire| { wire.from_object == value && wire.to_object == math })
+        );
+        assert!(
+            wires
+                .iter()
+                .any(|wire| { wire.from_object == math && wire.to_object == output })
+        );
     }
 }

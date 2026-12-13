@@ -27,17 +27,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Package duckx-canvas-windows-x64.zip
+      - name: Package Windows release archives
         shell: pwsh
         run: ./scripts/package-windows.ps1
 
-      - name: Upload package artifact
+      - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
           name: duckx-canvas-windows-x64
           path: |
             dist/duckx-canvas-windows-x64.zip
             dist/duckx-canvas-windows-x64.zip.sha256
+            dist/duckx-cli-windows-x64.zip
+            dist/duckx-cli-windows-x64.zip.sha256
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -47,4 +49,6 @@ jobs:
           files: |
             dist/duckx-canvas-windows-x64.zip
             dist/duckx-canvas-windows-x64.zip.sha256
+            dist/duckx-cli-windows-x64.zip
+            dist/duckx-cli-windows-x64.zip.sha256
           generate_release_notes: true

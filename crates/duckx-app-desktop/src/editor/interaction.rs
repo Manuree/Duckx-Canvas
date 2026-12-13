@@ -231,7 +231,7 @@ impl Editor {
                     let doc = self.session.document();
                     let resolved = resolve_in_scope(doc, raw_id, self.session.isolated_group());
                     if let Some(target_id) = resolved {
-                        if is_group(doc, target_id) {
+                        if is_group(doc, target_id) || is_node_group(doc, target_id) {
                             if pointer.click_count >= 2 && !alt && !pointer.shift {
                                 self.enter_group_level(target_id, Some(raw_id), cx);
                                 return;
@@ -267,6 +267,17 @@ impl Editor {
         let alt = pointer.alt || window.modifiers().alt;
         if let Some(id) = pointer.hit.as_deref().and_then(parse_object_key) {
             self.nodes.hovered_wire = None;
+            let doc = self.session.document();
+            let resolved = resolve_in_scope(doc, id, self.session.isolated_group());
+            if let Some(target_id) = resolved
+                && (is_group(doc, target_id) || is_node_group(doc, target_id))
+                && pointer.click_count >= 2
+                && !pointer.shift
+                && !alt
+            {
+                self.enter_group_level(target_id, Some(id), cx);
+                return;
+            }
             if self.arm_object_drag(id, pointer.shift, alt, screen) {
                 if self.drag.is_some() {
                     self.ensure_drag_poll(window, cx);
@@ -363,7 +374,7 @@ impl Editor {
         ]) else {
             return;
         };
-        let hits = promote_in_scope(
+        let hits = duckx_core::select_in_scope(
             self.session.document(),
             self.session.document().query_viewport(bounds),
             self.session.isolated_group(),
@@ -771,7 +782,7 @@ impl Editor {
                     let doc = self.session.document();
                     let resolved = resolve_in_scope(doc, raw_id, self.session.isolated_group());
                     if let Some(target_id) = resolved {
-                        if is_group(doc, target_id) {
+                        if is_group(doc, target_id) || is_node_group(doc, target_id) {
                             if click_count >= 2 && !alt && !shift {
                                 self.enter_group_level(target_id, Some(raw_id), cx);
                                 return;

@@ -21,9 +21,11 @@ pub mod id;
 pub mod io;
 mod io_v2;
 pub mod legacy;
+pub mod lint;
 pub mod math;
 pub mod ops;
 pub mod paths;
+pub mod schema;
 pub mod session;
 
 #[cfg(test)]
@@ -48,7 +50,10 @@ pub use bento::{
     bento_transform_for_box, compute_bento_layout, compute_bento_layout_with,
 };
 pub use clipboard::{ClipboardBundle, ClipboardConnection, ClipboardObject};
-pub use command::{Command, CommandResult};
+pub use command::{
+    AlignKindParam, AlignTargetParam, Command, CommandResult, CrossAlign, DistributeKindParam,
+    FsPolicy, ParentChange, PathfinderOpParam, RelativePlacement, StackDirection, StackMoveParam,
+};
 pub use context::{Context, EditorMode, Selection, ToolKind, Viewport};
 pub use data::{
     ALL_COMIC_LAYOUT_PRESETS, ALL_TIME_GRANULARITIES, AsciiArtboard, AsciiBoxStyle, AssetStore,
@@ -57,30 +62,35 @@ pub use data::{
     ComicLayoutPreset, ComicNode, ComicPoly, Connection, CopyFiles, CopyFilesMode,
     CopyFilesNodeStatus, CopyFilesSummaryStatus, CustomNodeData, CustomNodeParamDef,
     CustomParamKind, DimensionAxes, Document, DocumentError, DocumentTheme, Draw, DrawStroke,
-    EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, FrameSource, Group, Image,
-    ImageInputSource, LensEffects, Line, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS,
-    MAX_RASTER_EDGE, Markdown, MarkdownFormat, MathOp, NodeCategory, NodeKind, NodeParams,
-    NodePayload, Object, OutputSettings, PathPoint, Payload, PipState, PreviewResolution,
-    RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, ResizeMode,
-    Rgba, ScalarValue, ScheduledBar, ScheduledTask, ScheduledTasks, SocketDef, SocketDir,
-    SocketKey, SocketType, Svg, Text, TextAlign, TextRunStyle, TextSpan, TimeColumn,
-    TimeColumnGroup, TimeGranularity, TodoList, TodoTask, TodoTaskSeed, VectorPath, VectorXyMode,
-    WireSplice, assign_bar_lanes, can_clip_members, clamp_content_offset, clip_content_ids,
-    clip_mask_id, clip_poly_halfplane, code_extension_for_language, code_language_from_extension,
-    code_language_from_filename, column_group_label, column_tick_label, compute_columns,
-    content_digest, current_local_timestamp, default_code_filename, default_custom_channel_name,
+    EvaluatedComicLeaf, EvaluatedComicSeam, FilterMode, Frame, FrameSource, Group, GroupPort,
+    GroupPortNumberConfig, GroupPortValue, Image, ImageInputSource, LensEffects, Line, LogicOp,
+    MAX_CUSTOM_CHANNEL_NAME_LEN,
+    MAX_CUSTOM_CHANNELS, MAX_RASTER_EDGE, Markdown, MarkdownFormat, MathOp, NodeCategory,
+    NodeGroupData, NodeKind, NodeParams, NodePayload, Object, OutputImageFormat, OutputSettings,
+    PathPoint, Payload,
+    PipState, PreviewResolution, RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
+    ResizeFilter, ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask,
+    ScheduledTasks, SocketDef, SocketDir, SocketKey, SocketType, Svg, Text, TextAlign,
+    TextRunStyle, TextSpan, TimeColumn, TimeColumnGroup, TimeGranularity, TodoList, TodoTask,
+    TodoTaskSeed, VectorPath, VectorXyMode, WireSplice, assign_bar_lanes, can_clip_members,
+    clamp_content_offset, clip_content_ids, clip_mask_id, clip_poly_halfplane,
+    code_extension_for_language, code_language_from_extension, code_language_from_filename,
+    column_group_label, column_tick_label, compute_columns, content_digest,
+    current_local_timestamp, default_code_filename, default_custom_channel_name,
     default_markdown_filename, default_view_range, draw_filled_rect, draw_line, draw_line_styled,
-    draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke, expand_frame_members,
-    expand_group_members, expand_to_path_ids, flood_fill, format_now_indicator_label,
-    frame_members, frames_fully_containing, group_ancestors, group_chain, group_members,
-    group_tight_aabb, group_time_columns, input_accepts, inset_from_seam, inset_from_seam_right,
-    inset_poly, is_clip_group, is_descendant_of_group, is_frame, is_group, is_in_group_subtree,
-    line_to_cut_params, next_custom_channel_name, node_socket_defs, normalize_open_url,
-    outermost_group, pen_stamp, pen_stroke, pick, point_in_poly, poly_aabb, poly_area,
-    poly_centroid, promote_in_scope, promote_to_outer_groups, raster_pixel_size, rect_poly,
-    resolve_in_scope, resolved_custom_channel_name, round_convex_poly, row_lane_count,
-    sanitize_code_filename, sanitize_embedded_url, sanitize_markdown_filename, seam_line_for_panel,
-    seam_segment_on_poly, snap_timestamp, snap_to_nearest_boundary, socket_defs, stamp_template,
+    draw_rect, draw_table_template, draw_tree_template, edit_scope_chain, erase, erase_stroke,
+    expand_frame_members, expand_group_members, expand_to_path_ids, flood_fill,
+    format_now_indicator_label, frame_members, frames_fully_containing, group_ancestors,
+    group_chain, group_members, group_tight_aabb, group_time_columns, in_edit_scope, input_accepts,
+    inset_from_seam, inset_from_seam_right, inset_poly, is_clip_group, is_descendant_of_group,
+    is_frame, is_group, is_in_group_subtree, is_node_group, line_to_cut_params,
+    nearest_node_group_parent, next_custom_channel_name, node_group_members, node_socket_defs,
+    normalize_open_url, outermost_group, outermost_node_group, pen_stamp, pen_stroke, pick,
+    point_in_poly, poly_aabb, poly_area, poly_centroid, promote_in_scope, promote_to_outer_groups,
+    raster_pixel_size, rect_poly, resolve_in_scope, resolved_custom_channel_name,
+    round_convex_poly, row_lane_count, sanitize_code_filename, sanitize_embedded_url,
+    sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly, select_in_scope,
+    shown_on_canvas, snap_timestamp, snap_to_nearest_boundary, socket_defs, stamp_template,
     stamp_template_styled, timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible,
     union_tight_aabb,
 };
@@ -93,26 +103,35 @@ pub use io::{
     save_duckx, save_duckx_package, save_duckx_to_path,
 };
 pub use legacy::{LegacyImport, SkipReason, SkippedObject, load_legacy_v4};
+pub use lint::{LintCode, LintFinding, LintOptions, LintReport, LintSeverity, lint_document};
 pub use math::{Aabb, Affine2, Transform2D, Vec2};
 pub use ops::{
-    AddObject, AddObjectsBatch, AlignKind, AlignObjects, AlignTarget, ApplyPayloads,
-    ApplyTransforms, AssignComicPanelImages, Cardinal, CommittedEdit, ConnectSockets,
-    ConvertSvgToPaths, ConvertTextToPaths, CopyFilesRuntimePatch, DeleteObjectIds, DeleteObjects,
-    DisconnectSockets, DistributeKind, DistributeObjects, DuplicateNodeWithWires, DuplicateObjects,
-    FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, GroupObjects, HandleKeys,
-    History, ImportFrames, LineEndpoint, MakeClippingMask, MakeCompoundPath, MergeFrameFrom,
-    ModalKind, MoveConnection, MoveConnectionSource, NewObject, NudgeDistance, NudgeSelection,
-    OneShot, OpReject, OpResult, OutlineStroke, PasteObjects, PathfinderApply, PathfinderOp,
-    PlaceNodeOnWire, ReleaseClippingMask, ReleaseCompoundPath, RemoveCustomChannel, RenameObject,
-    ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle,
-    RewireSocket, SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid,
-    SetCopyFiles, SetDocumentMeta, SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode,
-    SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPath, SetPathFillRule,
-    SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, TextPathReplacement,
-    UngroupObjects, append_frame_snapshot, can_align_selection, can_distribute_selection,
-    common_parent_frame, merge_frame_into_document,
+    AddObject, AddObjectsBatch, AlignKind, AlignObjectIds, AlignObjects, AlignTarget,
+    ApplyPayloads, ApplyTransforms, AssignComicPanelImages, Cardinal, CommittedEdit,
+    ConnectSockets, ConvertSvgToPaths, ConvertTextToPaths, CopyFilesRuntimePatch, DeleteObjectIds,
+    DeleteObjects, DisconnectSockets, DistributeKind, DistributeObjectIds, DistributeObjects,
+    DuplicateNodeWithWires, DuplicateObjectIds, DuplicateObjects, EnsureGroupInterface,
+    FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, GroupNodes, GroupObjects,
+    HandleKeys, History, ImportFrames, LineEndpoint, MakeClippingMask, MakeCompoundPath,
+    MergeFrameFrom, ModalKind, MoveConnection, MoveConnectionSource, NewObject, NudgeDistance,
+    NudgeObjectIds, NudgeSelection, OneShot, OpReject, OpResult, OutlineStroke, PasteObjects,
+    PathfinderApply, PathfinderOp, PlaceNodeOnWire, ReleaseClippingMask, ReleaseCompoundPath,
+    RemoveCustomChannel, RenameObject, ReorderObjectIds, ReorderSelection, ReplaceImageBytes,
+    ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle, RewireSocket, SelectionGroupFrame,
+    SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid, SetCopyFiles, SetDocumentMeta,
+    SetDraw, SetFrameSource, SetLine, SetMarkdown, SetNode, SetObjectMeta, SetObjectSize,
+    SetObjectUrl, SetParents, SetPath, SetPathFillRule, SetPathFromBase, SetScheduledTasks,
+    SetText, SetTodoList, StackMove, TextPathReplacement, UngroupObjects, append_frame_snapshot,
+    can_align_selection, can_distribute_selection, common_parent_frame,
+    merge_frame_into_document,
 };
 pub use paths::AppPaths;
+pub use schema::{
+    DocumentInspect, NodeCatalogEntry, ObjectInspect, SocketInfo, TransformInspect, WireInspect,
+    canonical_kind_name, default_payload_for_kind, inspect_document, inspect_object,
+    json_merge_patch, node_catalog, node_from_json, patch_existing_payload,
+    payload_from_kind_and_json, payload_kind, payload_to_json, supported_payload_kinds,
+};
 pub use session::Session;
 pub use style::{
     PresetSwatchLook, RecentArrowStyle, RecentComicGridStyle, RecentDrawLineStyle,

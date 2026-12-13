@@ -218,6 +218,9 @@ impl Document {
 
     /// Returns the socket schema for `id`, or an empty slice if missing.
     pub fn object_sockets(&self, id: ObjectId) -> Cow<'static, [SocketDef]> {
+        if let Some(defs) = self.interface_sockets(id) {
+            return Cow::Owned(defs);
+        }
         let Some(payload) = self.object_payload(id) else {
             return Cow::Borrowed(&[]);
         };
@@ -226,6 +229,11 @@ impl Document {
 
     /// Looks up one socket definition on `id` by key and direction (`get_socket()`).
     pub fn get_socket(&self, id: ObjectId, key: SocketKey, dir: SocketDir) -> Option<SocketDef> {
+        if let Some(defs) = self.interface_sockets(id) {
+            return defs
+                .into_iter()
+                .find(|def| def.key == key && def.dir == dir);
+        }
         let payload = self.object_payload(id)?;
         find_socket(&payload, key, dir)
     }
@@ -406,6 +414,9 @@ impl Document {
         to_object: ObjectId,
         to_socket: SocketKey,
     ) -> bool {
+        if self.crossing_out_of_group(from_object, to_object).is_some() {
+            return self.can_leave_group(from_object, from_socket, to_object, to_socket);
+        }
         self.prepare_connection(&Connection {
             from_object,
             from_socket,
@@ -426,12 +437,20 @@ impl Document {
         to_object: ObjectId,
         to_socket: SocketKey,
     ) -> Result<ConnectionId, DocumentError> {
-        let connection = Connection {
+        let mut connection = Connection {
             from_object,
             from_socket,
             to_object,
             to_socket,
         };
+        if let Some(group) = self.crossing_out_of_group(from_object, to_object) {
+            if !self.can_leave_group(from_object, from_socket, to_object, to_socket) {
+                return Err(self.leave_rejection(from_object, from_socket, to_object, to_socket));
+            }
+            let key = self.ensure_output_port(group, from_object, from_socket)?;
+            connection.from_object = group;
+            connection.from_socket = key;
+        }
         self.prepare_connection(&connection)?;
         let id = self.connections.insert(connection);
         Ok(id)
@@ -472,51 +491,94 @@ impl Document {
         Ok(())
     }
 
-    /// Returns all canvas [`Payload::Image`] objects connected to `sink_id`'s `RGBA` output.
-    pub fn connected_image_preview_targets(&self, sink_id: ObjectId) -> Vec<ObjectId> {
-        let mut targets: Vec<ObjectId> = self
-            .connections_from(sink_id)
-            .into_iter()
-            .filter(|(_, conn)| {
-                conn.from_socket == SocketKey::IMAGE
-                    && conn.to_socket == SocketKey::IMAGE
-                    && matches!(self.object_payload(conn.to_object), Some(Payload::Image(_)))
-            })
-            .map(|(_, conn)| conn.to_object)
-            .collect();
+    fn collect_connected_targets(
+        &self,
+        start_id: ObjectId,
+        start_socket: SocketKey,
+        wanted_socket: SocketKey,
+        accept: impl Fn(&Payload) -> bool,
+    ) -> Vec<ObjectId> {
+        let mut targets = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((start_id, start_socket));
+        while let Some((obj_id, out_socket)) = queue.pop_front() {
+            if !visited.insert((obj_id, out_socket)) {
+                continue;
+            }
+            for (_, conn) in self.connections_from(obj_id) {
+                if conn.from_socket != out_socket {
+                    continue;
+                }
+                let Some(payload) = self.object_payload(conn.to_object) else {
+                    continue;
+                };
+                if matches!(&payload, Payload::Node(n) if matches!(n.params, NodeParams::NodeGroup(_)))
+                {
+                    let (inputs, _) = self.group_interface_nodes(conn.to_object);
+                    for in_id in inputs {
+                        queue.push_back((in_id, conn.to_socket));
+                    }
+                    continue;
+                }
+                if matches!(&payload, Payload::Node(n) if matches!(n.params, NodeParams::GroupOutput))
+                {
+                    if let Some(group) = crate::data::nearest_node_group_parent(self, conn.to_object)
+                    {
+                        queue.push_back((group, conn.to_socket));
+                    }
+                    continue;
+                }
+                if conn.to_socket == wanted_socket && accept(&payload) {
+                    targets.push(conn.to_object);
+                }
+            }
+        }
         targets.sort_by_key(|id| (id.index(), id.generation()));
         targets.dedup();
         targets
+    }
+
+    /// Returns all canvas [`Payload::Image`] objects connected to `sink_id`'s `RGBA` output.
+    pub fn connected_image_preview_targets(&self, sink_id: ObjectId) -> Vec<ObjectId> {
+        self.collect_connected_targets(sink_id, SocketKey::IMAGE, SocketKey::IMAGE, |payload| {
+            matches!(payload, Payload::Image(_))
+        })
     }
 
     /// Returns all canvas [`Payload::Path`] objects connected to `source_id`'s `Path` output.
     pub fn connected_path_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
-        let mut targets: Vec<ObjectId> = self
-            .connections_from(source_id)
-            .into_iter()
-            .filter(|(_, conn)| {
-                conn.from_socket == SocketKey::PATH
-                    && conn.to_socket == SocketKey::PATH
-                    && matches!(self.object_payload(conn.to_object), Some(Payload::Path(_)))
-            })
-            .map(|(_, conn)| conn.to_object)
-            .collect();
-        targets.sort_by_key(|id| (id.index(), id.generation()));
-        targets.dedup();
-        targets
+        self.collect_connected_targets(source_id, SocketKey::PATH, SocketKey::PATH, |payload| {
+            matches!(payload, Payload::Path(_))
+        })
     }
 
     /// Resolves the incoming `Text` source feeding `node_id`'s `text` input socket.
     ///
-    /// If wired to a canvas `Payload::Text` object, returns its full styled [`Text`] payload;
-    /// otherwise evaluates lightweight text/scalar outputs into a default [`Text`] box.
+    /// If wired to a canvas `Payload::Text` object (directly or through a Node Group),
+    /// returns its full styled [`Text`] payload; otherwise evaluates lightweight
+    /// text/scalar outputs into a default [`Text`] box.
     pub fn connected_text_source(&self, node_id: ObjectId) -> Option<(ObjectId, crate::Text)> {
-        let (_, conn) = self.connection_to_input(node_id, SocketKey::TEXT)?;
-        if let Some(Payload::Text(text)) = self.object_payload(conn.from_object) {
-            return Some((conn.from_object, text));
+        let (from_object, from_socket) = self.effective_input(node_id, SocketKey::TEXT)?;
+        if let Some(Payload::Text(text)) = self.object_payload(from_object) {
+            return Some((from_object, text));
         }
-        let val = self.eval_lightweight_output(conn.from_object, conn.from_socket)?;
-        Some((conn.from_object, crate::Text::new(val.format_compact())))
+        let val = self.eval_lightweight_output(from_object, from_socket)?;
+        Some((from_object, crate::Text::new(val.format_compact())))
+    }
+
+    /// Evaluates a `Color` output socket, resolving through Node Group boundaries and
+    /// falling back to an unwired Group Input color default when applicable.
+    pub fn eval_color_output(&self, id: ObjectId, socket: SocketKey) -> Option<crate::Rgba> {
+        let (obj, sock) = self.resolve_output_portal(id, socket)?;
+        match self.object_payload(obj)? {
+            Payload::Text(text) if sock == SocketKey::COLOR => Some(text.color),
+            Payload::Node(node) => match &node.params {
+                NodeParams::NodeGroup(data) => data.port(sock).and_then(|port| port.default_rgba()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Returns all upstream objects feeding `sink` (including `sink`) in deterministic
@@ -547,10 +609,8 @@ impl Document {
         // A canvas Image object is a stored-asset boundary for upstream evaluation:
         // do not pull its incoming preview wire into downstream subgraphs.
         if !(id != sink && matches!(payload, Payload::Image(_))) {
-            let mut incoming = self.connections_to(id);
-            incoming.sort_by_key(|(_, c)| (c.to_socket.as_str(), c.from_object.index()));
-            for (_, conn) in incoming {
-                self.visit_upstream(sink, conn.from_object, visited, stack, order);
+            for source in self.flow_sources(id) {
+                self.visit_upstream(sink, source, visited, stack, order);
             }
         }
         stack.remove(&id);
@@ -573,8 +633,8 @@ impl Document {
             {
                 sinks.push(id);
             }
-            for (_, conn) in self.connections_from(id) {
-                queue.push_back(conn.to_object);
+            for target in self.flow_targets(id) {
+                queue.push_back(target);
             }
         }
         sinks.sort_by_key(|id| (id.index(), id.generation()));
@@ -618,8 +678,29 @@ impl Document {
                 (Payload::Path(path), s) if s == SocketKey::HEIGHT => Some(ScalarValue::Number(
                     path.size().y * obj.transform().scale.y.abs(),
                 )),
+                (
+                    Payload::Draw(_) | Payload::Line(_) | Payload::ComicGrid(_),
+                    s,
+                ) if s == SocketKey::WIDTH => Some(ScalarValue::Number(
+                    payload.size().x * obj.transform().scale.x.abs(),
+                )),
+                (
+                    Payload::Draw(_) | Payload::Line(_) | Payload::ComicGrid(_),
+                    s,
+                ) if s == SocketKey::HEIGHT => Some(ScalarValue::Number(
+                    payload.size().y * obj.transform().scale.y.abs(),
+                )),
                 (Payload::Text(text), s) if s == SocketKey::TEXT => {
                     Some(ScalarValue::Text(text.content.to_string()))
+                }
+                (Payload::CodeBlock(code), s) if s == SocketKey::TEXT => {
+                    Some(ScalarValue::Text(code.code.to_string()))
+                }
+                (Payload::Markdown(md), s) if s == SocketKey::TEXT => {
+                    Some(ScalarValue::Text(md.markdown.to_string()))
+                }
+                (Payload::Bookmark(bm), s) if s == SocketKey::TEXT => {
+                    Some(ScalarValue::Text(bm.label.to_string()))
                 }
                 (Payload::Node(node), s) => match (&node.params, s) {
                     (NodeParams::Value { value }, key) if key == SocketKey::VALUE => {
@@ -632,11 +713,11 @@ impl Document {
                     }
                     (NodeParams::Sum, key) if key == SocketKey::SUM => {
                         let total: f32 = self
-                            .connections_to(id)
+                            .input_feeds(id)
                             .into_iter()
-                            .filter(|(_, c)| c.to_socket == SocketKey::VALUES)
-                            .filter_map(|(_, c)| {
-                                self.eval_lightweight_inner(c.from_object, c.from_socket, stack)
+                            .filter(|(socket, _, _)| *socket == SocketKey::VALUES)
+                            .filter_map(|(_, object, socket)| {
+                                self.eval_lightweight_inner(object, socket, stack)
                                     .and_then(|v| v.as_number())
                             })
                             .sum();
@@ -668,23 +749,36 @@ impl Document {
                         }
                     }
                     (NodeParams::Output, key) if key == SocketKey::INPUT => {
-                        let (_, conn) = self.connection_to_input(id, SocketKey::INPUT)?;
-                        self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack)
+                        let (from_object, from_socket) =
+                            self.effective_input(id, SocketKey::INPUT)?;
+                        self.eval_lightweight_inner(from_object, from_socket, stack)
                     }
-                    (NodeParams::NodeGroup, key) if key == SocketKey::VALUE => {
-                        Some(ScalarValue::Number(self.eval_number_input(
-                            id,
-                            SocketKey::VALUE,
-                            0.0,
-                            stack,
-                        )))
+                    (NodeParams::NodeGroup(data), key) => {
+                        let port = data.port(key)?;
+                        if port.dir == SocketDir::Out {
+                            let (src, sock) = self.resolve_output_portal(id, key)?;
+                            if src == id && sock == key {
+                                return None;
+                            }
+                            self.eval_lightweight_inner(src, sock, stack)
+                        } else if let Some((_, conn)) = self.connection_to_input(id, key) {
+                            let (src, sock) =
+                                self.resolve_output_portal(conn.from_object, conn.from_socket)?;
+                            if src == id && sock == key {
+                                return port.default_scalar_value();
+                            }
+                            self.eval_lightweight_inner(src, sock, stack)
+                        } else {
+                            port.default_scalar_value()
+                        }
                     }
-                    (NodeParams::NodeGroup, key) if key == SocketKey::NAME => {
-                        let Some((_, conn)) = self.connection_to_input(id, SocketKey::NAME) else {
-                            return Some(ScalarValue::Text(String::new()));
-                        };
-                        self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack)
-                            .or(Some(ScalarValue::Text(String::new())))
+                    (NodeParams::GroupInput, key) => {
+                        let group = crate::data::nearest_node_group_parent(self, id)?;
+                        self.eval_lightweight_inner(group, key, stack)
+                    }
+                    (NodeParams::GroupOutput, key) => {
+                        let (src, sock) = self.effective_input(id, key)?;
+                        self.eval_lightweight_inner(src, sock, stack)
                     }
                     (NodeParams::ImageInput { source }, key) if key == SocketKey::VECTOR => self
                         .image_input_pixel_size(source)
@@ -733,10 +827,10 @@ impl Document {
         fallback: bool,
         stack: &mut HashSet<(ObjectId, SocketKey)>,
     ) -> bool {
-        let Some((_, conn)) = self.connection_to_input(id, socket) else {
+        let Some((from_object, from_socket)) = self.effective_input(id, socket) else {
             return fallback;
         };
-        match self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack) {
+        match self.eval_lightweight_inner(from_object, from_socket, stack) {
             Some(ScalarValue::Bool(v)) => v,
             Some(ScalarValue::Number(n)) => n.abs() > 1e-4,
             _ => fallback,
@@ -750,10 +844,10 @@ impl Document {
         fallback: (f32, f32),
         stack: &mut HashSet<(ObjectId, SocketKey)>,
     ) -> (f32, f32) {
-        let Some((_, conn)) = self.connection_to_input(id, socket) else {
+        let Some((from_object, from_socket)) = self.effective_input(id, socket) else {
             return fallback;
         };
-        self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack)
+        self.eval_lightweight_inner(from_object, from_socket, stack)
             .and_then(|v| v.as_vec2())
             .unwrap_or(fallback)
     }
@@ -925,8 +1019,8 @@ impl Document {
         socket: SocketKey,
         stack: &mut HashSet<(ObjectId, SocketKey)>,
     ) -> Option<f32> {
-        let (_, conn) = self.connection_to_input(id, socket)?;
-        self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack)
+        let (from_object, from_socket) = self.effective_input(id, socket)?;
+        self.eval_lightweight_inner(from_object, from_socket, stack)
             .and_then(|value| value.as_number())
             .filter(|value| value.is_finite())
     }
@@ -937,8 +1031,8 @@ impl Document {
         socket: SocketKey,
         stack: &mut HashSet<(ObjectId, SocketKey)>,
     ) -> Option<String> {
-        let (_, conn) = self.connection_to_input(id, socket)?;
-        match self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack)? {
+        let (from_object, from_socket) = self.effective_input(id, socket)?;
+        match self.eval_lightweight_inner(from_object, from_socket, stack)? {
             ScalarValue::Text(text) => Some(text),
             _ => None,
         }
@@ -1070,11 +1164,11 @@ impl Document {
     /// A connected Path wins over Object. A Create Outline path uses the text
     /// box that feeds it, so width and height match the baked bitmap.
     pub fn rasterize_source_bounds(&self, id: ObjectId) -> Option<crate::Aabb> {
-        if let Some((_, conn)) = self.connection_to_input(id, SocketKey::PATH) {
-            return self.rasterize_path_source_bounds(conn.from_object);
+        if let Some((source, _)) = self.effective_input(id, SocketKey::PATH) {
+            return self.rasterize_path_source_bounds(source);
         }
-        let (_, conn) = self.connection_to_input(id, SocketKey::OBJECT)?;
-        self.object_raster_bounds(conn.from_object)
+        let (source, _) = self.effective_input(id, SocketKey::OBJECT)?;
+        self.object_raster_bounds(source)
     }
 
     pub fn rasterize_path_source_bounds(&self, source_id: ObjectId) -> Option<crate::Aabb> {
@@ -1083,10 +1177,10 @@ impl Document {
                 self.outline_text_bounds(source_id)
             }
             Payload::Node(node) if matches!(node.params, NodeParams::FillStroke { .. }) => {
-                let (_, conn) = self.connection_to_input(source_id, SocketKey::PATH)?;
-                match self.object_payload(conn.from_object)? {
+                let (from_object, _) = self.effective_input(source_id, SocketKey::PATH)?;
+                match self.object_payload(from_object)? {
                     Payload::Path(path) => Some(Self::bounds_at_origin(path.tight_bounds())),
-                    _ => self.rasterize_path_source_bounds(conn.from_object),
+                    _ => self.rasterize_path_source_bounds(from_object),
                 }
             }
             _ => self.object_raster_bounds(source_id),
@@ -1119,8 +1213,8 @@ impl Document {
         socket: SocketKey,
         stack: &mut HashSet<(ObjectId, SocketKey)>,
     ) -> Option<(u32, u32)> {
-        let (_, conn) = self.connection_to_input(id, socket)?;
-        self.eval_image_full_dims(conn.from_object, stack)
+        let (from_object, _) = self.effective_input(id, socket)?;
+        self.eval_image_full_dims(from_object, stack)
     }
 
     fn eval_number_input(
@@ -1130,10 +1224,10 @@ impl Document {
         fallback: f32,
         stack: &mut HashSet<(ObjectId, SocketKey)>,
     ) -> f32 {
-        let Some((_, conn)) = self.connection_to_input(id, socket) else {
+        let Some((from_object, from_socket)) = self.effective_input(id, socket) else {
             return fallback;
         };
-        self.eval_lightweight_inner(conn.from_object, conn.from_socket, stack)
+        self.eval_lightweight_inner(from_object, from_socket, stack)
             .and_then(|v| v.as_number())
             .unwrap_or(fallback)
     }
@@ -1170,16 +1264,47 @@ impl Document {
         }
     }
 
+    fn leave_rejection(
+        &self,
+        from_object: ObjectId,
+        from_socket: SocketKey,
+        to_object: ObjectId,
+        to_socket: SocketKey,
+    ) -> DocumentError {
+        let Some(from_def) = self.get_socket(from_object, from_socket, SocketDir::Out) else {
+            return DocumentError::UnknownSocket;
+        };
+        let Some(to_def) = self.get_socket(to_object, to_socket, SocketDir::In) else {
+            return DocumentError::UnknownSocket;
+        };
+        if !input_accepts(from_def.ty, &to_def) {
+            return DocumentError::IncompatibleSockets;
+        }
+        if !to_def.multi && self.is_driven(to_object, to_socket) {
+            return DocumentError::InputOccupied;
+        }
+        if self.reaches(to_object, from_object) {
+            return DocumentError::ConnectionCycle;
+        }
+        DocumentError::UnknownSocket
+    }
+
     fn prepare_connection(&self, connection: &Connection) -> Result<(), DocumentError> {
-        let from_payload = self
-            .object_payload(connection.from_object)
-            .ok_or(DocumentError::MissingObject(connection.from_object))?;
-        let to_payload = self
-            .object_payload(connection.to_object)
-            .ok_or(DocumentError::MissingObject(connection.to_object))?;
-        let from_def = find_socket(&from_payload, connection.from_socket, SocketDir::Out)
+        if self.object_payload(connection.from_object).is_none() {
+            return Err(DocumentError::MissingObject(connection.from_object));
+        }
+        if self.object_payload(connection.to_object).is_none() {
+            return Err(DocumentError::MissingObject(connection.to_object));
+        }
+        let from_def = self
+            .get_socket(
+                connection.from_object,
+                connection.from_socket,
+                SocketDir::Out,
+            )
             .ok_or(DocumentError::UnknownSocket)?;
-        let to_def = find_socket(&to_payload, connection.to_socket, SocketDir::In)
+        let to_def = self
+            .get_socket(connection.to_object, connection.to_socket, SocketDir::In)
             .ok_or(DocumentError::UnknownSocket)?;
         if !input_accepts(from_def.ty, &to_def) {
             return Err(DocumentError::IncompatibleSockets);
@@ -1194,7 +1319,7 @@ impl Document {
     }
 
     /// True when following wires from `start` reaches `target`, including `start == target`.
-    fn reaches(&self, start: ObjectId, target: ObjectId) -> bool {
+    pub(crate) fn reaches(&self, start: ObjectId, target: ObjectId) -> bool {
         let mut pending = vec![start];
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -1204,10 +1329,8 @@ impl Document {
             if id == target {
                 return true;
             }
-            for (_, connection) in self.connections.iter() {
-                if connection.from_object == id {
-                    pending.push(connection.to_object);
-                }
+            for target in self.flow_targets(id) {
+                pending.push(target);
             }
         }
         false
@@ -1564,7 +1687,6 @@ mod tests {
     #[test]
     fn scalar_nodes_pass_wires_and_image_input_reports_pixels() {
         use crate::data::node_payload::{ImageInputSource, LogicOp, VectorXyMode};
-        use crate::data::payload::Text;
 
         let mut doc = Document::new();
         let vx = doc
@@ -1684,23 +1806,6 @@ mod tests {
         assert_eq!(
             doc.eval_lightweight_output(output, SocketKey::INPUT),
             Some(ScalarValue::Number(2.0))
-        );
-
-        let group = node(&mut doc, NodeKind::NodeGroup);
-        doc.connect(a, SocketKey::VALUE, group, SocketKey::VALUE)
-            .unwrap();
-        let label = doc
-            .add_text("label", Text::new("hello"), Transform2D::IDENTITY, None)
-            .unwrap();
-        doc.connect(label, SocketKey::TEXT, group, SocketKey::NAME)
-            .unwrap();
-        assert_eq!(
-            doc.eval_lightweight_output(group, SocketKey::VALUE),
-            Some(ScalarValue::Number(2.0))
-        );
-        assert_eq!(
-            doc.eval_lightweight_output(group, SocketKey::NAME),
-            Some(ScalarValue::Text("hello".to_string()))
         );
 
         let dir = std::env::temp_dir().join(format!("duckx-node-dim-{}", std::process::id()));

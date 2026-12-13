@@ -3,12 +3,39 @@
 //! History stores the wires themselves. Evaluated image values are not recorded.
 
 use crate::context::Context;
-use crate::data::{Document, NodePayload, SocketDir, SocketKey, WireSplice, input_accepts};
+use crate::data::{
+    Document, NodePayload, Payload, SocketDir, SocketKey, WireSplice, input_accepts,
+};
 use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
 use crate::{ConnectionId, ObjectId};
+
+fn note_group_edit(
+    document: &Document,
+    before: Option<(ObjectId, Payload)>,
+    deltas: &mut Vec<ObjectDelta>,
+) {
+    let Some((id, before)) = before else {
+        return;
+    };
+    let Some(after) = document.object_payload(id) else {
+        return;
+    };
+    if before != after {
+        deltas.push(ObjectDelta::Payload { id, before, after });
+    }
+}
+
+fn group_before_connect(
+    document: &Document,
+    from: ObjectId,
+    to: ObjectId,
+) -> Option<(ObjectId, Payload)> {
+    let group = document.crossing_out_of_group(from, to)?;
+    Some((group, document.object_payload(group)?))
+}
 
 /// Connects one output socket to one input socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +59,7 @@ impl OneShot for ConnectSockets {
     }
 
     fn execute(self, session: &mut Session) -> OpResult<ConnectionId> {
+        let before = group_before_connect(&session.document, self.from_object, self.to_object);
         let id = match session.document.connect(
             self.from_object,
             self.from_socket,
@@ -42,10 +70,17 @@ impl OneShot for ConnectSockets {
             Err(_) => return OpResult::Rejected(crate::ops::OpReject::PollFailed),
         };
         let connection = session.document.connection(id).expect("connection is live");
-        session.commit(
-            CommittedEdit::Connect,
-            vec![ObjectDelta::Connect { id, connection }],
-        );
+        let mut deltas = Vec::new();
+        let group = before.as_ref().map(|(group, _)| *group);
+        note_group_edit(&session.document, before, &mut deltas);
+        deltas.push(ObjectDelta::Connect { id, connection });
+        if let Some(group) = group {
+            deltas.extend(crate::ops::group::install_group_interface(
+                &mut session.document,
+                group,
+            ));
+        }
+        session.commit(CommittedEdit::Connect, deltas);
         OpResult::Done(id)
     }
 }
@@ -108,6 +143,7 @@ impl OneShot for RewireSocket {
                 });
             }
         }
+        let before = group_before_connect(&session.document, self.from_object, self.to_object);
         let id = match session.document.connect(
             self.from_object,
             self.from_socket,
@@ -126,7 +162,15 @@ impl OneShot for RewireSocket {
             }
         };
         let connection = session.document.connection(id).expect("connection is live");
+        let group = before.as_ref().map(|(group, _)| *group);
+        note_group_edit(&session.document, before, &mut deltas);
         deltas.push(ObjectDelta::Connect { id, connection });
+        if let Some(group) = group {
+            deltas.extend(crate::ops::group::install_group_interface(
+                &mut session.document,
+                group,
+            ));
+        }
         session.commit(CommittedEdit::Connect, deltas);
         OpResult::Done(id)
     }
@@ -197,6 +241,7 @@ impl OneShot for MoveConnection {
                 connection: old_conn,
             });
         }
+        let before = group_before_connect(&session.document, grabbed.from_object, self.to_object);
         let id = match session.document.connect(
             grabbed.from_object,
             grabbed.from_socket,
@@ -212,7 +257,15 @@ impl OneShot for MoveConnection {
             }
         };
         let connection = session.document.connection(id).expect("connection is live");
+        let group = before.as_ref().map(|(group, _)| *group);
+        note_group_edit(&session.document, before, &mut deltas);
         deltas.push(ObjectDelta::Connect { id, connection });
+        if let Some(group) = group {
+            deltas.extend(crate::ops::group::install_group_interface(
+                &mut session.document,
+                group,
+            ));
+        }
         session.commit(CommittedEdit::Connect, deltas);
         OpResult::Done(id)
     }
@@ -263,6 +316,7 @@ impl OneShot for MoveConnectionSource {
         if !session.document.disconnect(self.connection) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
+        let before = group_before_connect(&session.document, self.from_object, grabbed.to_object);
         let id = match session.document.connect(
             self.from_object,
             self.from_socket,
@@ -278,16 +332,20 @@ impl OneShot for MoveConnectionSource {
             }
         };
         let connection = session.document.connection(id).expect("connection is live");
-        session.commit(
-            CommittedEdit::Connect,
-            vec![
-                ObjectDelta::Disconnect {
-                    id: self.connection,
-                    connection: grabbed,
-                },
-                ObjectDelta::Connect { id, connection },
-            ],
-        );
+        let mut deltas = vec![ObjectDelta::Disconnect {
+            id: self.connection,
+            connection: grabbed,
+        }];
+        let group = before.as_ref().map(|(group, _)| *group);
+        note_group_edit(&session.document, before, &mut deltas);
+        deltas.push(ObjectDelta::Connect { id, connection });
+        if let Some(group) = group {
+            deltas.extend(crate::ops::group::install_group_interface(
+                &mut session.document,
+                group,
+            ));
+        }
+        session.commit(CommittedEdit::Connect, deltas);
         OpResult::Done(id)
     }
 }
@@ -325,13 +383,17 @@ pub(crate) fn splice_node_into_wire(
     }
     if let Some(out_key) = splice.output
         && document.can_connect(node_id, out_key, old.to_object, old.to_socket)
-        && let Ok(cid) = document.connect(node_id, out_key, old.to_object, old.to_socket)
-        && let Some(connection) = document.connection(cid)
     {
-        deltas.push(ObjectDelta::Connect {
-            id: cid,
-            connection,
-        });
+        let before = group_before_connect(document, node_id, old.to_object);
+        if let Ok(cid) = document.connect(node_id, out_key, old.to_object, old.to_socket)
+            && let Some(connection) = document.connection(cid)
+        {
+            note_group_edit(document, before, deltas);
+            deltas.push(ObjectDelta::Connect {
+                id: cid,
+                connection,
+            });
+        }
     }
     true
 }
