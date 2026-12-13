@@ -2,11 +2,11 @@
 #
 # By default, downloads duckx-canvas-windows-x64.zip plus its .sha256 from
 # the latest GitHub release, checks the hash, and copies duckx-canvas.exe,
-# duckx-cli.exe, and assets/ into %USERPROFILE%\.duckx-canvas\bin. That folder
-# stays writable so the in-app updater can replace the executable.
+# duckx-cli.exe, assets/, and license/notice files into %USERPROFILE%\.duckx-canvas\bin.
+# That folder stays writable so the in-app updater can replace the executable.
 #
 # With -CliOnly, downloads duckx-cli-windows-x64.zip (or extracts duckx-cli.exe
-# from -ZipPath) and installs only duckx-cli.exe plus the User PATH entry.
+# from -ZipPath) and installs duckx-cli.exe, license/notice files, and the User PATH entry.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File install.ps1
@@ -30,6 +30,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Repo = "Manuree/Duckx-Canvas"
 $AssetName = if ($CliOnly) { "duckx-cli-windows-x64.zip" } else { "duckx-canvas-windows-x64.zip" }
+$LicenseFiles = @("LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.md")
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $HOME ".duckx-canvas\bin"
 }
@@ -182,6 +183,16 @@ function Install-StagedBinary {
     Move-Item -LiteralPath $incoming -Destination $DestExe
 }
 
+function Sync-LicenseFiles {
+    param([string]$SourceRoot, [string]$DestDir)
+    foreach ($name in $LicenseFiles) {
+        $src = Join-Path $SourceRoot $name
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            Copy-Item -LiteralPath $src -Destination (Join-Path $DestDir $name) -Force
+        }
+    }
+}
+
 function Sync-AssetsDirectory {
     param([string]$Source, [string]$Dest)
     $parent = Split-Path -Parent $Dest
@@ -245,6 +256,9 @@ function Invoke-SelfTest {
         Set-Content -LiteralPath (Join-Path $payload "duckx-canvas.exe") -Value "exe" -NoNewline
         Set-Content -LiteralPath (Join-Path $payload "duckx-cli.exe") -Value "cli" -NoNewline
         Set-Content -LiteralPath (Join-Path $payload "assets\themes\duckx-dark.json") -Value "{}" -NoNewline
+        foreach ($name in $LicenseFiles) {
+            Set-Content -LiteralPath (Join-Path $payload $name) -Value "license-$name" -NoNewline
+        }
         $zip = Join-Path $root "duckx-canvas-windows-x64.zip"
         & tar.exe -a -cf $zip -C $payload .
         if ($LASTEXITCODE -ne 0) { throw "self-test tar failed" }
@@ -271,6 +285,9 @@ function Invoke-SelfTest {
         $cliPayloadDir = Join-Path $root "cli-payload"
         New-Item -ItemType Directory -Force -Path $cliPayloadDir | Out-Null
         Set-Content -LiteralPath (Join-Path $cliPayloadDir "duckx-cli.exe") -Value "cli-only" -NoNewline
+        foreach ($name in $LicenseFiles) {
+            Set-Content -LiteralPath (Join-Path $cliPayloadDir $name) -Value "cli-license-$name" -NoNewline
+        }
         $cliZip = Join-Path $root "duckx-cli-windows-x64.zip"
         & tar.exe -a -cf $cliZip -C $cliPayloadDir .
         if ($LASTEXITCODE -ne 0) { throw "self-test cli tar failed" }
@@ -310,11 +327,17 @@ function Invoke-SelfTest {
         Sync-AssetsDirectory -Source (Join-Path $found.Root "assets") -Dest (Join-Path $install "assets")
         Install-StagedBinary -SourceExe $found.Exe -DestExe (Join-Path $install "duckx-canvas.exe")
         Install-StagedBinary -SourceExe $foundCliFromFull.Exe -DestExe (Join-Path $install "duckx-cli.exe")
+        Sync-LicenseFiles -SourceRoot $found.Root -DestDir $install
         if (-not (Test-Path -LiteralPath (Join-Path $install "assets\themes\duckx-dark.json"))) {
             throw "assets were not installed beside the executable"
         }
         if (-not (Test-Path -LiteralPath (Join-Path $install "duckx-cli.exe"))) {
             throw "duckx-cli.exe was not installed beside duckx-canvas.exe"
+        }
+        foreach ($name in $LicenseFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $install $name) -PathType Leaf)) {
+                throw "license/notice file was not installed: $name"
+            }
         }
         $replacement = Join-Path $root "replacement-assets"
         New-Item -ItemType Directory -Force -Path (Join-Path $replacement "themes") | Out-Null
@@ -406,6 +429,7 @@ try {
 
         Write-Host "Installing duckx-cli.exe to $InstallDir..."
         Install-StagedBinary -SourceExe $cliPayload.Exe -DestExe $targetCliExe
+        Sync-LicenseFiles -SourceRoot $cliPayload.Root -DestDir $InstallDir
         $installedCli = $true
     } else {
         $payload = Find-ReleasePayload -Root $extractDir
@@ -441,6 +465,7 @@ try {
             Install-StagedBinary -SourceExe $cliSource -DestExe $targetCliExe
             $installedCli = $true
         }
+        Sync-LicenseFiles -SourceRoot $payload.Root -DestDir $InstallDir
         $legacyExe = Join-Path $InstallDir "duckx-app-desktop.exe"
         if (Test-Path -LiteralPath $legacyExe) {
             Remove-Item -LiteralPath $legacyExe -Force

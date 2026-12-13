@@ -30,7 +30,7 @@ Open PowerShell and run the one-line per-user installer:
 irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 | iex
 ```
 
-The installer downloads `duckx-canvas-windows-x64.zip` and its `.sha256` checksum from GitHub Releases, verifies the archive, extracts `duckx-canvas.exe`, `assets/`, and `duckx-cli.exe` into `%USERPROFILE%\.duckx-canvas\bin`, adds that directory to your User `PATH`, and creates a Start Menu shortcut (`Duckx Canvas`). Close Duckx Canvas and any running `duckx-cli` (such as an MCP server) before reinstalling or uninstalling.
+The installer downloads `duckx-canvas-windows-x64.zip` and its `.sha256` checksum from GitHub Releases, verifies the archive, extracts `duckx-canvas.exe`, `assets/`, `duckx-cli.exe`, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) into `%USERPROFILE%\.duckx-canvas\bin`, adds that directory to your User `PATH`, and creates a Start Menu shortcut (`Duckx Canvas`). Close Duckx Canvas and any running `duckx-cli` (such as an MCP server) before reinstalling or uninstalling.
 
 For custom, pinned-version, or offline installs, download `install.ps1` and pass parameters:
 

@@ -152,7 +152,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ## 📥 Installation
 
-You can install Duckx Canvas for the current user with the one-line installer. By default, it downloads `duckx-canvas-windows-x64.zip` and its matching `.sha256` from the latest GitHub release, then installs **`duckx-canvas.exe`**, **`duckx-cli.exe`**, and **`assets/`** into `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can update both the app and `duckx-cli.exe`. Close Duckx Canvas and any running `duckx-cli` / MCP server processes before installing over an existing copy.
+You can install Duckx Canvas for the current user with the one-line installer. By default, it downloads `duckx-canvas-windows-x64.zip` and its matching `.sha256` from the latest GitHub release, then installs **`duckx-canvas.exe`**, **`duckx-cli.exe`**, **`assets/`**, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) into `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can update the app, `duckx-cli.exe`, and the bundled license/notice files. Close Duckx Canvas and any running `duckx-cli` / MCP server processes before installing over an existing copy.
 
 ### 🪟 Windows (GUI + CLI, via PowerShell or curl)
 Open PowerShell and run:
@@ -196,8 +196,8 @@ cargo run -p duckx-cli -- --help
 
 # 4. Build & package Windows release archives into dist/
 #    Produces:
-#      dist/duckx-canvas-windows-x64.zip (+ .sha256)  [GUI + CLI + assets]
-#      dist/duckx-cli-windows-x64.zip    (+ .sha256)  [CLI only]
+#      dist/duckx-canvas-windows-x64.zip (+ .sha256)  [GUI + CLI + assets + license/notices]
+#      dist/duckx-cli-windows-x64.zip    (+ .sha256)  [CLI + license/notices]
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
 

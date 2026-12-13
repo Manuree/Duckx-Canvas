@@ -1,9 +1,9 @@
 # Builds the Windows release archives for GitHub Releases and the in-app updater.
 #
 # Outputs in dist/ (by default):
-#   duckx-canvas-windows-x64.zip        (duckx-canvas.exe, duckx-cli.exe, assets/...)
+#   duckx-canvas-windows-x64.zip        (duckx-canvas.exe, duckx-cli.exe, assets/..., license/notice files)
 #   duckx-canvas-windows-x64.zip.sha256
-#   duckx-cli-windows-x64.zip           (duckx-cli.exe)
+#   duckx-cli-windows-x64.zip           (duckx-cli.exe, license/notice files)
 #   duckx-cli-windows-x64.zip.sha256
 #
 # Cargo builds duckx-app-desktop.exe. This script renames it so updates find
@@ -34,6 +34,7 @@ $CliZipName = "duckx-cli-windows-x64.zip"
 $BuiltExe = Join-Path $RepoRoot "target\release\duckx-app-desktop.exe"
 $BuiltCliExe = Join-Path $RepoRoot "target\release\duckx-cli.exe"
 $AssetsDir = Join-Path $RepoRoot "assets"
+$LicenseFiles = @("LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.md")
 
 function Get-WorkspaceVersion {
     param([string]$CargoTomlPath)
@@ -149,6 +150,12 @@ if (-not $CliOnly) {
 if (-not (Test-Path -LiteralPath $BuiltCliExe -PathType Leaf)) {
     throw "Release CLI binary not found: $BuiltCliExe. Build it or omit -SkipBuild."
 }
+foreach ($licenseFile in $LicenseFiles) {
+    $licensePath = Join-Path $RepoRoot $licenseFile
+    if (-not (Test-Path -LiteralPath $licensePath -PathType Leaf)) {
+        throw "Required license/notice file not found: $licensePath"
+    }
+}
 
 $artifacts = @()
 
@@ -159,12 +166,15 @@ if (-not $CliOnly) {
         Copy-Item -LiteralPath $BuiltExe -Destination (Join-Path $fullStage "duckx-canvas.exe")
         Copy-Item -LiteralPath $BuiltCliExe -Destination (Join-Path $fullStage "duckx-cli.exe")
         Copy-Item -LiteralPath $AssetsDir -Destination (Join-Path $fullStage "assets") -Recurse
+        foreach ($licenseFile in $LicenseFiles) {
+            Copy-Item -LiteralPath (Join-Path $RepoRoot $licenseFile) -Destination (Join-Path $fullStage $licenseFile)
+        }
 
         $artifacts += New-VerifiedZip `
             -StageDir $fullStage `
             -OutDir $OutDir `
             -ZipName $FullZipName `
-            -ExpectedExactFiles @("duckx-canvas.exe", "duckx-cli.exe") `
+            -ExpectedExactFiles (@("duckx-canvas.exe", "duckx-cli.exe") + $LicenseFiles) `
             -RequireThemes
     } finally {
         if (Test-Path -LiteralPath $fullStage) {
@@ -177,12 +187,15 @@ $cliStage = Join-Path ([System.IO.Path]::GetTempPath()) ("duckx-cli-stage-" + [g
 New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
 try {
     Copy-Item -LiteralPath $BuiltCliExe -Destination (Join-Path $cliStage "duckx-cli.exe")
+    foreach ($licenseFile in $LicenseFiles) {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $licenseFile) -Destination (Join-Path $cliStage $licenseFile)
+    }
 
     $artifacts += New-VerifiedZip `
         -StageDir $cliStage `
         -OutDir $OutDir `
         -ZipName $CliZipName `
-        -ExpectedExactFiles @("duckx-cli.exe")
+        -ExpectedExactFiles (@("duckx-cli.exe") + $LicenseFiles)
 } finally {
     if (Test-Path -LiteralPath $cliStage) {
         Remove-Item -LiteralPath $cliStage -Recurse -Force

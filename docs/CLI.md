@@ -22,9 +22,9 @@
 
 ### Windows Release Package
 
-Running the standard Windows installer (`install.ps1`) places `duckx-cli.exe` alongside `duckx-canvas.exe` in `%USERPROFILE%\.duckx-canvas\bin` and adds that folder to your User `PATH`.
+Running the standard Windows installer (`install.ps1`) places `duckx-cli.exe`, `duckx-canvas.exe`, `assets/`, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) in `%USERPROFILE%\.duckx-canvas\bin` and adds that folder to your User `PATH`.
 
-If you only want `duckx-cli.exe` (downloads the lightweight `duckx-cli-windows-x64.zip` package + `.sha256`), pass `-CliOnly` — and optionally `-Version vX.Y.Z`:
+If you only want `duckx-cli.exe` (downloads the lightweight `duckx-cli-windows-x64.zip` package + `.sha256`, including the license/notice files), pass `-CliOnly` — and optionally `-Version vX.Y.Z`:
 
 ```powershell
 # Lightweight CLI-only install

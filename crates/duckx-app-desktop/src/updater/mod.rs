@@ -35,6 +35,11 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASE_BINARY_NAME: &str = "duckx-canvas";
 /// Companion CLI binary synced alongside the desktop app when present in a release archive.
 pub const CLI_BINARY_NAME: &str = "duckx-cli";
+const LICENSE_FILES: &[&str] = &[
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_LICENSES.md",
+];
 /// Other executable names accepted inside an archive, in priority order after
 /// [`RELEASE_BINARY_NAME`].
 pub const ARCHIVE_BINARY_FALLBACKS: &[&str] = &["duckx-app-desktop"];
@@ -383,6 +388,8 @@ pub fn apply_update(
         log::warn!("update: could not sync {cli_name}: {err}");
     }
 
+    sync_license_files(&install_dir, &payload_root);
+
     drop(temp_dir);
     Ok(Installed {
         version: info.version.clone(),
@@ -471,6 +478,18 @@ pub(crate) fn executable_file_name(stem: &str) -> String {
         format!("{stem}.exe")
     } else {
         stem.to_string()
+    }
+}
+
+/// Copies license and third-party notice files from `payload_root` into `install_dir`.
+fn sync_license_files(install_dir: &Path, payload_root: &Path) {
+    for name in LICENSE_FILES {
+        let src = payload_root.join(name);
+        if src.is_file()
+            && let Err(err) = fs::copy(&src, install_dir.join(name))
+        {
+            log::warn!("update: could not sync {name}: {err}");
+        }
     }
 }
 
@@ -678,6 +697,33 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"cli-v2");
         assert!(!install_dir.join(format!("{cli_name}.new")).exists());
         assert!(!install_dir.join(format!("{cli_name}.old")).exists());
+    }
+
+    #[test]
+    fn sync_license_files_copies_and_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let install_dir = root.path().join("bin");
+        let payload_dir = root.path().join("payload");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        for name in LICENSE_FILES {
+            fs::write(payload_dir.join(name), format!("v1-{name}")).unwrap();
+        }
+        sync_license_files(&install_dir, &payload_dir);
+        for name in LICENSE_FILES {
+            assert_eq!(
+                fs::read_to_string(install_dir.join(name)).unwrap(),
+                format!("v1-{name}")
+            );
+        }
+
+        fs::write(payload_dir.join("LICENSE"), "v2-LICENSE").unwrap();
+        sync_license_files(&install_dir, &payload_dir);
+        assert_eq!(
+            fs::read_to_string(install_dir.join("LICENSE")).unwrap(),
+            "v2-LICENSE"
+        );
     }
 
     #[test]

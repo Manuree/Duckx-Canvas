@@ -1,7 +1,7 @@
 # Removes the per-user Duckx Canvas install created by install.ps1.
 #
 # Deletes %USERPROFILE%\.duckx-canvas\bin (including duckx-canvas.exe,
-# duckx-cli.exe, and assets/), the Start Menu shortcut, and the User PATH
+# duckx-cli.exe, assets/, and license/notice files), the Start Menu shortcut, and the User PATH
 # entry. Settings under %APPDATA%\Duckx\DuckxCanvas are left in place.
 # The parent .duckx-canvas folder is removed only when it is empty afterward.
 #
