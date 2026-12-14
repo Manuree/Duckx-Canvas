@@ -546,6 +546,71 @@ impl BlendMode {
     }
 }
 
+/// Maximum number of blend layers supported on a [`NodeKind::BlendingEffect`] ("Layers") node.
+pub const MAX_BLEND_LAYERS: usize = 8;
+
+/// Maximum UTF-8 character count for a blend layer name.
+pub const MAX_BLEND_LAYER_NAME_LEN: usize = 64;
+
+/// Default display name for blend layer slot `index` (`"Layer 1"`, `"Layer 2"`, ...).
+pub fn default_blend_layer_name(index: usize) -> String {
+    format!("Layer {}", index + 1)
+}
+
+/// Picks the smallest `"Layer N"` (`N >= 1`) not already present (case-insensitively) in `existing`.
+pub fn next_blend_layer_name(existing: &[BlendLayer]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("Layer {n}");
+        let taken = existing
+            .iter()
+            .any(|layer| layer.name.trim().eq_ignore_ascii_case(&candidate));
+        if !taken {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Resolves a stored blend layer name to a non-empty label, falling back to [`default_blend_layer_name`].
+pub fn resolved_blend_layer_name(name: &str, index: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        default_blend_layer_name(index)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// One compositing layer inside [`NodeParams::BlendingEffect`] ("Layers").
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendLayer {
+    pub name: String,
+    pub mode: BlendMode,
+    pub opacity: f32,
+    pub visible: bool,
+    pub collapsed: bool,
+}
+
+impl BlendLayer {
+    /// Creates a visible, expanded `Normal` layer at `100%` opacity with the given `name`.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            mode: BlendMode::Normal,
+            opacity: 100.0,
+            visible: true,
+            collapsed: false,
+        }
+    }
+}
+
+impl Default for BlendLayer {
+    fn default() -> Self {
+        Self::new(default_blend_layer_name(0))
+    }
+}
+
 /// Boolean operator for [`NodeKind::Logic`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LogicOp {
@@ -803,7 +868,7 @@ impl NodeKind {
             Self::ChromaKey => "Chroma Key",
             Self::Filters => "Filters",
             Self::ResizeImage => "Resize Image",
-            Self::BlendingEffect => "Blending Effect",
+            Self::BlendingEffect => "Layers",
             Self::Mix => "Mix",
             Self::Transform => "Transform",
             Self::DepthOfField => "Depth of Field",
@@ -863,7 +928,7 @@ impl NodeKind {
             Self::Value => "Constant numeric scalar value.",
             Self::Output => "Displays the incoming number, text, or boolean.",
             Self::ImageInput => {
-                "Loads an image file and outputs its pixels plus native size. Canvas Images already expose sockets directly."
+                "Loads an image file and outputs its pixels, pixel width, pixel height, and name. Canvas Images already expose sockets directly."
             }
             Self::Blank => {
                 "Blank page. Width, height, unit, resolution, and background can be driven and read back. Background is a flat color or a linear gradient. Pixels outputs the bitmap size. Inches and centimeters become pixels through PPI."
@@ -884,7 +949,7 @@ impl NodeKind {
                 "Resize an image. The connected image supplies the size. New W and New H set the Pixels output and can be wired from another image. Scale and Long edge use that image size."
             }
             Self::BlendingEffect => {
-                "Places Image B at its own pixel size on Image A's canvas, then blends with Photoshop-style modes. Output size follows Image A."
+                "Composites dynamic layers bottom-to-top, with per-layer blend mode, opacity/mask, visibility, naming, and ordering. The bottom-most visible layer acts as the base canvas and defines output size."
             }
             Self::Mix => {
                 "Places Image B at its own pixel size on Image A's canvas. Output size follows Image A."
@@ -948,7 +1013,7 @@ impl NodeKind {
             Self::Value | Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => 200.0,
             Self::ChromaKey => 260.0,
             Self::ImageOutput => 264.0,
-            Self::Blank => 280.0,
+            Self::Blank | Self::BlendingEffect => 280.0,
             Self::DepthOfField => 320.0,
             _ => 240.0,
         }
@@ -2292,8 +2357,9 @@ pub enum NodeParams {
         lock_ratio: bool,
     },
     BlendingEffect {
-        mode: BlendMode,
-        opacity: f32,
+        /// Stored bottom-to-top: index `0` sits directly over `Base` (`IMAGE_A`),
+        /// and `layers.len() - 1` is the topmost foreground layer.
+        layers: Vec<BlendLayer>,
     },
     Mix {
         factor: f32,
@@ -2432,8 +2498,10 @@ impl NodeParams {
                 lock_ratio: false,
             },
             NodeKind::BlendingEffect => Self::BlendingEffect {
-                mode: BlendMode::Normal,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::new(default_blend_layer_name(0)),
+                    BlendLayer::new(default_blend_layer_name(1)),
+                ],
             },
             NodeKind::Mix => Self::Mix { factor: 50.0 },
             NodeKind::Transform => Self::Transform {
@@ -2710,8 +2778,19 @@ impl NodeParams {
                 *scale = clamp_finite(*scale, 1.0, 1_000.0, 100.0);
                 *long_edge = (*long_edge).clamp(1, 16384);
             }
-            Self::BlendingEffect { opacity, .. } => {
-                *opacity = clamp_finite(*opacity, 0.0, 100.0, 100.0);
+            Self::BlendingEffect { layers } => {
+                if layers.len() > MAX_BLEND_LAYERS {
+                    layers.truncate(MAX_BLEND_LAYERS);
+                }
+                if layers.is_empty() {
+                    layers.push(BlendLayer::default());
+                }
+                for layer in layers.iter_mut() {
+                    if layer.name.chars().count() > MAX_BLEND_LAYER_NAME_LEN {
+                        layer.name = layer.name.chars().take(MAX_BLEND_LAYER_NAME_LEN).collect();
+                    }
+                    layer.opacity = clamp_finite(layer.opacity, 0.0, 100.0, 100.0);
+                }
             }
             Self::Mix { factor } => {
                 *factor = clamp_finite(*factor, 0.0, 100.0, 50.0);
@@ -2964,9 +3043,13 @@ impl NodeParams {
                 scale.to_bits().hash(state);
                 long_edge.hash(state);
             }
-            Self::BlendingEffect { mode, opacity } => {
-                mode.hash(state);
-                opacity.to_bits().hash(state);
+            Self::BlendingEffect { layers } => {
+                layers.len().hash(state);
+                for layer in layers.iter().take(MAX_BLEND_LAYERS) {
+                    layer.mode.hash(state);
+                    layer.opacity.to_bits().hash(state);
+                    layer.visible.hash(state);
+                }
             }
             Self::Mix { factor } => factor.to_bits().hash(state),
             Self::Transform {
@@ -3112,7 +3195,9 @@ impl NodeParams {
                     "filter" | "fit" | "out-w" | "out-h" | "scale" | "long-edge"
                 )
             }
-            Self::BlendingEffect { .. } => matches!(key, "blend" | "opacity"),
+            Self::BlendingEffect { layers } => {
+                parse_blend_layer_param(key, layers.len()).is_some()
+            }
             Self::Mix { .. } => key == "factor",
             Self::Transform { .. } => matches!(key, "x" | "y" | "rotation" | "scale"),
             Self::DepthOfField { .. } => matches!(
@@ -3372,17 +3457,19 @@ impl NodeParams {
                 "long-edge" => long_edge == d_le,
                 _ => true,
             },
-            (
-                Self::BlendingEffect { mode, opacity },
-                Self::BlendingEffect {
-                    mode: d_m,
-                    opacity: d_op,
-                },
-            ) => match key {
-                "blend" => mode == d_m,
-                "opacity" => f32_eq(*opacity, *d_op),
-                _ => true,
-            },
+            (Self::BlendingEffect { layers }, Self::BlendingEffect { .. }) => {
+                match parse_blend_layer_param(key, layers.len()) {
+                    Some((idx, BlendLayerParam::Mode)) => layers[idx].mode == BlendMode::Normal,
+                    Some((idx, BlendLayerParam::Opacity)) => {
+                        f32_eq(layers[idx].opacity, 100.0)
+                    }
+                    Some((idx, BlendLayerParam::Name)) => {
+                        layers[idx].name == default_blend_layer_name(idx)
+                    }
+                    Some((idx, BlendLayerParam::Visible)) => layers[idx].visible,
+                    None => true,
+                }
+            }
             (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
                 if key == "factor" {
                     f32_eq(*factor, *d_f)
@@ -3778,17 +3865,17 @@ impl NodeParams {
                 "long-edge" => *long_edge = *d_le,
                 _ => {}
             },
-            (
-                Self::BlendingEffect { mode, opacity },
-                Self::BlendingEffect {
-                    mode: d_m,
-                    opacity: d_op,
-                },
-            ) => match key {
-                "blend" => *mode = *d_m,
-                "opacity" => *opacity = *d_op,
-                _ => {}
-            },
+            (Self::BlendingEffect { layers }, Self::BlendingEffect { .. }) => {
+                match parse_blend_layer_param(key, layers.len()) {
+                    Some((idx, BlendLayerParam::Mode)) => layers[idx].mode = BlendMode::Normal,
+                    Some((idx, BlendLayerParam::Opacity)) => layers[idx].opacity = 100.0,
+                    Some((idx, BlendLayerParam::Name)) => {
+                        layers[idx].name = default_blend_layer_name(idx);
+                    }
+                    Some((idx, BlendLayerParam::Visible)) => layers[idx].visible = true,
+                    None => {}
+                }
+            }
             (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
                 if key == "factor" {
                     *factor = *d_f;
@@ -4184,16 +4271,13 @@ impl NodeParams {
             (this @ Self::ResizeImage { .. }, Self::ResizeImage { .. }) => {
                 *this = def;
             }
-            (
-                Self::BlendingEffect { mode, opacity },
-                Self::BlendingEffect {
-                    mode: d_m,
-                    opacity: d_op,
-                },
-            ) => {
-                *mode = *d_m;
-                if !is_driven(SocketKey::OPACITY) {
-                    *opacity = *d_op;
+            (Self::BlendingEffect { layers }, Self::BlendingEffect { .. }) => {
+                for (idx, layer) in layers.iter_mut().take(MAX_BLEND_LAYERS).enumerate() {
+                    layer.mode = BlendMode::Normal;
+                    layer.visible = true;
+                    if !is_driven(SocketKey::BLEND_LAYER_OPACITIES[idx]) {
+                        layer.opacity = 100.0;
+                    }
                 }
             }
             (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
@@ -4406,6 +4490,43 @@ fn parse_custom_channel_index(key: &str, len: usize) -> Option<usize> {
         .filter(|&idx| idx < len)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlendLayerParam {
+    Mode,
+    Opacity,
+    Name,
+    Visible,
+}
+
+fn parse_blend_layer_param(key: &str, len: usize) -> Option<(usize, BlendLayerParam)> {
+    let limit = len.min(MAX_BLEND_LAYERS);
+    if key == "blend" {
+        return (limit > 0).then(|| (usize::from(limit > 1), BlendLayerParam::Mode));
+    }
+    if let Some(sk) = SocketKey::parse(key)
+        && let Some(idx) = sk.blend_layer_opacity_index()
+        && idx < limit
+    {
+        return Some((idx, BlendLayerParam::Opacity));
+    }
+    let parse_idx = |prefix: &str| -> Option<usize> {
+        key.strip_prefix(prefix)?
+            .parse::<usize>()
+            .ok()
+            .filter(|&idx| idx < limit)
+    };
+    if let Some(idx) = parse_idx("layer-mode-") {
+        return Some((idx, BlendLayerParam::Mode));
+    }
+    if let Some(idx) = parse_idx("layer-name-") {
+        return Some((idx, BlendLayerParam::Name));
+    }
+    if let Some(idx) = parse_idx("layer-visible-") {
+        return Some((idx, BlendLayerParam::Visible));
+    }
+    None
+}
+
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -4492,10 +4613,13 @@ impl NodePayload {
                 _ => 136.0,
             },
             NodeKind::Transform => 184.0,
-            NodeKind::ImageInput
-            | NodeKind::Filters
-            | NodeKind::BlendingEffect
-            | NodeKind::CreateOutline => 124.0,
+            NodeKind::BlendingEffect => match params {
+                NodeParams::BlendingEffect { layers } => {
+                    76.0 + (layers.len().clamp(1, MAX_BLEND_LAYERS) as f32) * 68.0
+                }
+                _ => 212.0,
+            },
+            NodeKind::ImageInput | NodeKind::Filters | NodeKind::CreateOutline => 124.0,
             NodeKind::FillStroke => 196.0,
             NodeKind::DepthOfField => match params {
                 NodeParams::DepthOfField {

@@ -14,8 +14,8 @@ use crate::data::payload::{Draw, Image, Line, Payload, Text, VectorPath};
 use crate::data::spatial::SpatialIndex;
 use crate::data::state::ObjectState;
 use crate::data::{
-    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, Frame, Markdown, NodePayload, ScheduledTasks,
-    TodoList,
+    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, Frame, Markdown, NodeKind, NodePayload,
+    ScheduledTasks, TodoList,
 };
 use crate::id::Arena;
 use crate::math::{Aabb, Transform2D, Vec2};
@@ -131,6 +131,8 @@ pub struct Document {
     pub(in crate::data) connections: Arena<ConnectionId, Connection>,
     meta: BTreeMap<String, serde_json::Value>,
     extra_archive_entries: BTreeMap<String, Arc<[u8]>>,
+    output_previews: HashMap<ObjectId, AssetId>,
+    output_preview_generation: u64,
 }
 
 impl Document {
@@ -885,6 +887,14 @@ impl Document {
         };
         let previous = std::mem::replace(slot, payload);
         self.release_payload(&previous);
+        if !matches!(
+            self.payloads.get(payload_id),
+            Some(Payload::Node(n)) if n.kind() == NodeKind::ImageOutput
+        ) && let Some(preview_asset) = self.output_previews.remove(&id)
+        {
+            self.assets.release(preview_asset);
+            self.output_preview_generation = self.output_preview_generation.wrapping_add(1);
+        }
         if let Some(object) = self.objects.get_mut(id) {
             object.bump_generation();
         }
@@ -934,11 +944,83 @@ impl Document {
         self.reparent_children(id, parent);
         self.objects.remove(id);
         self.key_index.remove(&key);
+        if let Some(preview_asset) = self.output_previews.remove(&id) {
+            self.assets.release(preview_asset);
+            self.output_preview_generation = self.output_preview_generation.wrapping_add(1);
+        }
         if let Some(removed) = self.payloads.remove(payload_id) {
             self.release_payload(&removed);
         }
         self.index.remove(id);
         true
+    }
+
+    /// Returns the persisted cached preview [`AssetId`] for an `ImageOutput` node, if any.
+    pub fn output_preview(&self, id: ObjectId) -> Option<AssetId> {
+        let is_output = matches!(
+            self.object_payload_ref(id),
+            Some(Payload::Node(n)) if n.kind() == NodeKind::ImageOutput
+        );
+        if !is_output {
+            return None;
+        }
+        self.output_previews.get(&id).copied()
+    }
+
+    /// Monotonic counter incremented whenever any `output_previews` entry changes or is cleared.
+    pub fn output_preview_generation(&self) -> u64 {
+        self.output_preview_generation
+    }
+
+    /// Stores encoded preview cache bytes for an `ImageOutput` node without altering history.
+    pub fn set_output_preview_bytes(&mut self, id: ObjectId, bytes: &[u8]) -> Option<AssetId> {
+        if bytes.is_empty()
+            || !matches!(
+                self.object_payload_ref(id),
+                Some(Payload::Node(n)) if n.kind() == NodeKind::ImageOutput
+            )
+        {
+            return None;
+        }
+        let asset = self.assets.insert(bytes);
+        if self.output_previews.get(&id) == Some(&asset) {
+            self.assets.release(asset);
+            return Some(asset);
+        }
+        if let Some(old) = self.output_previews.insert(id, asset) {
+            self.assets.release(old);
+        }
+        self.output_preview_generation = self.output_preview_generation.wrapping_add(1);
+        Some(asset)
+    }
+
+    /// Attaches an already-staged archive asset as an `ImageOutput` cached preview.
+    pub(crate) fn set_output_preview_staged(&mut self, id: ObjectId, asset: AssetId) -> bool {
+        if !matches!(
+            self.object_payload_ref(id),
+            Some(Payload::Node(n)) if n.kind() == NodeKind::ImageOutput
+        ) {
+            return false;
+        }
+        if !self.assets.retain(asset) {
+            return false;
+        }
+        if let Some(old) = self.output_previews.insert(id, asset) {
+            self.assets.release(old);
+        }
+        self.output_preview_generation = self.output_preview_generation.wrapping_add(1);
+        true
+    }
+
+    /// Removes and releases the cached preview asset for `id`, if present.
+    pub fn clear_output_preview(&mut self, id: ObjectId) -> bool {
+        if let Some(old) = self.output_previews.remove(&id) {
+            self.assets.release(old);
+            self.output_preview_generation = self.output_preview_generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn snapshot(&self, id: ObjectId) -> Option<ObjectState> {

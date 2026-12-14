@@ -1,7 +1,7 @@
 //! Read-only world-space geometry extraction for future Smart Guides and snapping.
 
 use duckx_geom::snap::SnapSegment;
-use duckx_geom::{ParamCurveExtrema, Point, Rect};
+use duckx_geom::{ParamCurve, ParamCurveExtrema, Point};
 
 use crate::ObjectId;
 use crate::data::{Document, Payload};
@@ -13,6 +13,7 @@ pub struct ObjectSnapGeometry {
     pub id: ObjectId,
     pub tight_aabb: Aabb,
     pub anchors: Vec<Point>,
+    pub edge_centers: Vec<Point>,
     pub segments: Vec<SnapSegment>,
 }
 
@@ -58,9 +59,13 @@ fn extract_object_snap_geometry_inner(
                 max: Vec2::new(r.x1 as f32, r.y1 as f32),
             };
             let mut anchors = Vec::new();
+            let mut edge_centers = Vec::new();
             for sp in &world_geom.subpaths {
                 for pt in &sp.points {
                     anchors.push(pt.anchor);
+                }
+                for i in 0..sp.segment_count() {
+                    edge_centers.push(sp.segment(i).eval(0.5));
                 }
             }
             let segments: Vec<SnapSegment> = if include_segments {
@@ -77,7 +82,27 @@ fn extract_object_snap_geometry_inner(
                 id,
                 tight_aabb,
                 anchors,
+                edge_centers,
                 segments,
+            })
+        }
+        Payload::Line(line) => {
+            let size = line.size();
+            let s = transform.map_point(line.from, size);
+            let e = transform.map_point(line.to, size);
+            let sp = Point::new(f64::from(s.x), f64::from(s.y));
+            let ep = Point::new(f64::from(e.x), f64::from(e.y));
+            let mid = sp.lerp(ep, 0.5);
+            let tight_aabb = Aabb {
+                min: Vec2::new(s.x.min(e.x), s.y.min(e.y)),
+                max: Vec2::new(s.x.max(e.x), s.y.max(e.y)),
+            };
+            Some(ObjectSnapGeometry {
+                id,
+                tight_aabb,
+                anchors: vec![sp, ep],
+                edge_centers: vec![mid],
+                segments: Vec::new(),
             })
         }
         _ => {
@@ -93,23 +118,25 @@ fn extract_object_snap_geometry_inner(
                 size,
                 Vec2::new(0.0, size.y),
             ];
-            let anchors = corners
+            let anchors: Vec<Point> = corners
                 .into_iter()
                 .map(|c| {
                     let w = transform.map_point(c, size);
                     Point::new(f64::from(w.x), f64::from(w.y))
                 })
                 .collect();
-            let _ = Rect::new(
-                f64::from(tight_aabb.min.x),
-                f64::from(tight_aabb.min.y),
-                f64::from(tight_aabb.max.x),
-                f64::from(tight_aabb.max.y),
-            );
+            let edge_centers = vec![
+                anchors[0].lerp(anchors[1], 0.5),
+                anchors[1].lerp(anchors[2], 0.5),
+                anchors[2].lerp(anchors[3], 0.5),
+                anchors[3].lerp(anchors[0], 0.5),
+                anchors[0].lerp(anchors[2], 0.5),
+            ];
             Some(ObjectSnapGeometry {
                 id,
                 tight_aabb,
                 anchors,
+                edge_centers,
                 segments: Vec::new(),
             })
         }

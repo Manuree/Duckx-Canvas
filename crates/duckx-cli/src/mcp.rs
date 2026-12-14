@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use duckx_core::{
     Command, CommandResult, Document, DuckxSaveSnapshot, FsPolicy, LintOptions, ObjectId,
-    SaveOptions, SavedView, Session, Vec2, inspect_document, inspect_object, lint_document,
-    load_duckx_package, save_duckx_to_path,
+    Payload, SaveOptions, SavedView, Session, ShareEncodeOptions, Vec2, decode_node_share_code,
+    encode_nodes_share_code, inspect_document, inspect_object, lint_document, load_duckx_package,
+    save_duckx_to_path,
 };
 use serde_json::{Value, json};
 
@@ -689,8 +690,60 @@ impl McpServer {
                     Err(e) => ToolCallResult::err(e),
                 }
             }
+            "share_encode" => {
+                let doc = self.session.document();
+                let keep_local_paths = args
+                    .get("keep_local_paths")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let selection: Vec<ObjectId> = match args.get("keys") {
+                    Some(v) if !v.is_null() => {
+                        let Some(arr) = v.as_array() else {
+                            return ToolCallResult::err(
+                                "`keys` must be an array of object key strings",
+                            );
+                        };
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(k) = item.as_str() else {
+                                return ToolCallResult::err("`keys` entries must be strings");
+                            };
+                            let Some(id) = doc.object_by_key(k) else {
+                                return ToolCallResult::err(format!("Object key `{k}` not found"));
+                            };
+                            out.push(id);
+                        }
+                        out
+                    }
+                    _ => doc
+                        .stack_order()
+                        .into_iter()
+                        .filter(|&id| matches!(doc.object_payload(id), Some(Payload::Node(_))))
+                        .collect(),
+                };
+                match encode_nodes_share_code(
+                    doc,
+                    &selection,
+                    ShareEncodeOptions { keep_local_paths },
+                ) {
+                    Ok(out) => match serde_json::to_value(out) {
+                        Ok(v) => ToolCallResult::ok_json(v),
+                        Err(e) => ToolCallResult::err(e.to_string()),
+                    },
+                    Err(e) => ToolCallResult::err(e.to_string()),
+                }
+            }
+            "share_decode" => {
+                let Some(code) = args.get("code").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `code` for `inspect.share_decode`");
+                };
+                match decode_node_share_code(code) {
+                    Ok(graph) => ToolCallResult::ok_json(crate::shared_graph_summary_json(&graph)),
+                    Err(e) => ToolCallResult::err(e.to_string()),
+                }
+            }
             other => ToolCallResult::err(format!(
-                "Unknown inspect mode `{other}` (expected summary, full, get, query, lint, schema, sockets)"
+                "Unknown inspect mode `{other}` (expected summary, full, get, query, lint, schema, sockets, share_encode, share_decode)"
             )),
         }
     }
@@ -1108,13 +1161,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "inspect",
-            "description": "Read-only document/object query, deterministic layout linter, or schema/socket catalog.",
+            "description": "Read-only document/object query, deterministic layout linter, schema/socket catalog, or node share encode/decode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["summary", "full", "get", "query", "lint", "schema", "sockets"]
+                        "enum": ["summary", "full", "get", "query", "lint", "schema", "sockets", "share_encode", "share_decode"]
                     },
                     "keys": { "type": "array", "items": { "type": "string" } },
                     "kind": { "type": "string" },
@@ -1123,7 +1176,9 @@ fn tool_definitions() -> Vec<Value> {
                     "in_rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "full": { "type": "boolean" },
                     "check_overlap": { "type": "boolean" },
-                    "check_overflow": { "type": "boolean" }
+                    "check_overflow": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "keep_local_paths": { "type": "boolean" }
                 }
             }
         }),
@@ -1414,5 +1469,57 @@ mod tests {
         assert!(journal.lines().count() >= 7);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_share_encode_decode_and_import_round_trip() {
+        let mut srv = McpServer::new();
+        let add = call(
+            &mut srv,
+            1,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "add_node", "name": "V", "kind": "value", "params": { "value": 9.0 }, "x": 0.0, "y": 0.0, "as": "v" },
+                    { "cmd": "add_node", "name": "M", "kind": "math", "params": { "op": "add", "a": 0.0, "b": 1.0 }, "x": 260.0, "y": 0.0, "as": "m" },
+                    { "cmd": "connect_by_keys", "from_key": "$v", "from_socket": "value", "to_key": "$m", "to_socket": "a" }
+                ]
+            }),
+        );
+        assert_eq!(add["result"]["isError"], false, "{add}");
+
+        let enc = call(&mut srv, 2, "inspect", json!({ "mode": "share_encode" }));
+        assert_eq!(enc["result"]["isError"], false, "{enc}");
+        let enc_body: Value =
+            serde_json::from_str(enc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let code = enc_body["code"].as_str().unwrap().to_string();
+        assert_eq!(enc_body["node_count"], 2);
+        assert_eq!(enc_body["connection_count"], 1);
+
+        let dec = call(
+            &mut srv,
+            3,
+            "inspect",
+            json!({ "mode": "share_decode", "code": format!("https://duckx.app/#{code}") }),
+        );
+        assert_eq!(dec["result"]["isError"], false, "{dec}");
+        let dec_body: Value =
+            serde_json::from_str(dec["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dec_body["node_count"], 2);
+        assert_eq!(dec_body["connection_count"], 1);
+
+        let imp = call(
+            &mut srv,
+            4,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "import_share_code", "code": code, "x": 500.0, "y": 300.0 }
+                ]
+            }),
+        );
+        assert_eq!(imp["result"]["isError"], false, "{imp}");
+        assert_eq!(srv.session.document().object_count(), 4);
+        assert_eq!(srv.session.document().connection_count(), 2);
     }
 }

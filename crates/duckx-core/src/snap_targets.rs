@@ -235,6 +235,20 @@ fn push_geometry(
         });
         *count += 1;
     }
+    for center in &geom.edge_centers {
+        if *count >= budget {
+            return;
+        }
+        if !center.x.is_finite() || !center.y.is_finite() {
+            continue;
+        }
+        anchors.push(SnapAnchor {
+            at: *center,
+            kind: SnapKind::Center,
+            source: geom.id,
+        });
+        *count += 1;
+    }
 }
 
 fn finish(
@@ -274,34 +288,36 @@ impl SnapQuery {
         let min_y = candidate.min_y();
         let max_y = candidate.max_y();
         let x_hit = best_of([
-            best_axis(Axis::X, min_x, (min_y, max_y), targets, &[], cfg),
+            best_axis(Axis::X, min_x, (min_y, max_y), targets, &[], &[], cfg),
             best_axis(
                 Axis::X,
                 (min_x + max_x) * 0.5,
                 (min_y, max_y),
                 targets,
                 &[],
+                &[],
                 cfg,
             ),
-            best_axis(Axis::X, max_x, (min_y, max_y), targets, &[], cfg),
+            best_axis(Axis::X, max_x, (min_y, max_y), targets, &[], &[], cfg),
         ]);
         let y_hit = best_of([
-            best_axis(Axis::Y, min_y, (min_x, max_x), targets, &[], cfg),
+            best_axis(Axis::Y, min_y, (min_x, max_x), targets, &[], &[], cfg),
             best_axis(
                 Axis::Y,
                 (min_y + max_y) * 0.5,
                 (min_x, max_x),
                 targets,
                 &[],
+                &[],
                 cfg,
             ),
-            best_axis(Axis::Y, max_y, (min_x, max_x), targets, &[], cfg),
+            best_axis(Axis::Y, max_y, (min_x, max_x), targets, &[], &[], cfg),
         ]);
         pack(x_hit, y_hit, (min_y, max_y), (min_x, max_x))
     }
 
     pub fn resolve_point(candidate: Point, targets: &SnapTargets, cfg: &SnapConfig) -> SnapResult {
-        Self::resolve_point_with(candidate, targets, &[], cfg, true, true, false)
+        Self::resolve_point_with_centers(candidate, targets, &[], &[], cfg, true, true, false)
     }
 
     /// `extra_anchors` are sibling points that are not in the gesture snapshot.
@@ -310,6 +326,31 @@ impl SnapQuery {
         candidate: Point,
         targets: &SnapTargets,
         extra_anchors: &[Point],
+        cfg: &SnapConfig,
+        allow_x: bool,
+        allow_y: bool,
+        lock_aspect: bool,
+    ) -> SnapResult {
+        Self::resolve_point_with_centers(
+            candidate,
+            targets,
+            extra_anchors,
+            &[],
+            cfg,
+            allow_x,
+            allow_y,
+            lock_aspect,
+        )
+    }
+
+    /// Resolves a single candidate point against `targets`, sibling `extra_anchors`, and sibling
+    /// `extra_centers` (edge midpoints).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_point_with_centers(
+        candidate: Point,
+        targets: &SnapTargets,
+        extra_anchors: &[Point],
+        extra_centers: &[Point],
         cfg: &SnapConfig,
         allow_x: bool,
         allow_y: bool,
@@ -326,6 +367,7 @@ impl SnapQuery {
                     (candidate.y, candidate.y),
                     targets,
                     extra_anchors,
+                    extra_centers,
                     cfg,
                 )
             })
@@ -338,6 +380,7 @@ impl SnapQuery {
                     (candidate.x, candidate.x),
                     targets,
                     extra_anchors,
+                    extra_centers,
                     cfg,
                 )
             })
@@ -434,6 +477,7 @@ fn best_axis(
     other_span: (f64, f64),
     targets: &SnapTargets,
     extra_anchors: &[Point],
+    extra_centers: &[Point],
     cfg: &SnapConfig,
 ) -> Option<AxisHit> {
     if !probe.is_finite() {
@@ -464,7 +508,7 @@ fn best_axis(
             );
         }
     }
-    if cfg.snap_to_point {
+    if cfg.snap_to_point || cfg.smart_guides {
         match axis {
             Axis::X => {
                 let start = targets
@@ -479,10 +523,10 @@ fn best_axis(
                         AxisHit {
                             delta: anchor.at.x - probe,
                             coord: anchor.at.x,
-                            kind: SnapKind::Anchor,
+                            kind: anchor.kind,
                             span_min: anchor.at.y,
                             span_max: anchor.at.y,
-                            marker: Some(anchor.at),
+                            marker: cfg.snap_to_point.then_some(anchor.at),
                         },
                     );
                 }
@@ -501,38 +545,43 @@ fn best_axis(
                         AxisHit {
                             delta: anchor.at.y - probe,
                             coord: anchor.at.y,
-                            kind: SnapKind::Anchor,
+                            kind: anchor.kind,
                             span_min: anchor.at.x,
                             span_max: anchor.at.x,
-                            marker: Some(anchor.at),
+                            marker: cfg.snap_to_point.then_some(anchor.at),
                         },
                     );
                 }
             }
         }
-        for extra in extra_anchors {
-            let coord = match axis {
-                Axis::X => extra.x,
-                Axis::Y => extra.y,
-            };
-            if (coord - probe).abs() > tol {
-                continue;
+        for (extras, kind) in [
+            (extra_anchors, SnapKind::Anchor),
+            (extra_centers, SnapKind::Center),
+        ] {
+            for extra in extras {
+                let coord = match axis {
+                    Axis::X => extra.x,
+                    Axis::Y => extra.y,
+                };
+                if (coord - probe).abs() > tol {
+                    continue;
+                }
+                let (span_min, span_max) = match axis {
+                    Axis::X => (extra.y, extra.y),
+                    Axis::Y => (extra.x, extra.x),
+                };
+                offer(
+                    &mut best,
+                    AxisHit {
+                        delta: coord - probe,
+                        coord,
+                        kind,
+                        span_min,
+                        span_max,
+                        marker: cfg.snap_to_point.then_some(*extra),
+                    },
+                );
             }
-            let (span_min, span_max) = match axis {
-                Axis::X => (extra.y, extra.y),
-                Axis::Y => (extra.x, extra.x),
-            };
-            offer(
-                &mut best,
-                AxisHit {
-                    delta: coord - probe,
-                    coord,
-                    kind: SnapKind::Anchor,
-                    span_min,
-                    span_max,
-                    marker: Some(*extra),
-                },
-            );
         }
     }
     if let Some(spacing) = cfg
@@ -601,6 +650,7 @@ mod tests {
                 max: Vec2::new(x + w, y + h),
             },
             anchors: vec![Point::new(f64::from(x), f64::from(y))],
+            edge_centers: Vec::new(),
             segments: Vec::new(),
         }
     }
@@ -794,5 +844,64 @@ mod tests {
         let result = SnapQuery::resolve_bounds(Rect::new(10.5, 0.0, 20.0, 10.0), &targets, &off);
         assert_eq!(result.snapped_delta, Delta::ZERO);
         assert!(result.guides.is_empty());
+    }
+
+    #[test]
+    fn path_edge_midpoints_and_extra_centers_snap_with_anchor_priority() {
+        let mut doc = Document::new();
+        let path = VectorPath::from_parts(
+            vec![
+                PathPoint::corner(Vec2::new(0.0, 0.0)),
+                PathPoint::corner(Vec2::new(100.0, 40.0)),
+                PathPoint::corner(Vec2::new(0.0, 80.0)),
+            ],
+            false,
+        );
+        doc.add_path("tri", path, Transform2D::IDENTITY, None)
+            .unwrap();
+        let region = Aabb {
+            min: Vec2::new(-10.0, -10.0),
+            max: Vec2::new(120.0, 100.0),
+        };
+        let targets = SnapTargets::collect(&doc, region, Vec2::ZERO, &[], SNAP_TARGET_BUDGET);
+        // Edge 0 midpoint is (50, 20).
+        let mid_hit = SnapQuery::resolve_point(Point::new(50.4, 20.3), &targets, &cfg(1.0, None));
+        assert!((mid_hit.snapped_delta.x - -0.4).abs() < 1e-9);
+        assert!((mid_hit.snapped_delta.y - -0.3).abs() < 1e-9);
+        assert_eq!(x_kind(&mid_hit), Some(SnapKind::Center));
+
+        // Vertex (Anchor) wins tie over Center at the same coordinate.
+        let tie_res = SnapQuery::resolve_point_with_centers(
+            Point::new(50.0, 0.0),
+            &targets,
+            &[Point::new(50.0, 5.0)],
+            &[Point::new(50.0, 20.0)],
+            &cfg(1.0, None),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(x_kind(&tie_res), Some(SnapKind::Anchor));
+
+        // Smart-guides-only aligns to sibling anchors without requiring snap_to_point.
+        let mut guides_only = cfg(2.0, None);
+        guides_only.snap_to_point = false;
+        let align_hit = SnapQuery::resolve_point_with_centers(
+            Point::new(51.0, 150.0),
+            &targets,
+            &[Point::new(50.0, 10.0)],
+            &[],
+            &guides_only,
+            true,
+            true,
+            false,
+        );
+        assert!((align_hit.snapped_delta.x - -1.0).abs() < 1e-9);
+        assert!(
+            !align_hit
+                .guides
+                .iter()
+                .any(|g| matches!(g, SnapGuideOverlay::TargetPoint { .. }))
+        );
     }
 }

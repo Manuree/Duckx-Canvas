@@ -29,6 +29,7 @@ mod nodes_ui;
 mod nudge;
 mod output_place;
 mod path_edit;
+mod path_points;
 mod pip;
 mod place_search;
 pub(crate) mod rasterize;
@@ -511,10 +512,103 @@ const POLYGON_SIDES: u32 = 6;
 pub(crate) enum PathEditTool {
     #[default]
     Select,
-    AddLine,
     AddPoint,
     DeletePoint,
+    MergePoint,
+    CornerPoint,
+    CurvePoint,
     RoundCorner,
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PathPointTool {
+    #[default]
+    AddPoint,
+    DeletePoint,
+    MergePoint,
+}
+
+impl PathPointTool {
+    pub(crate) const fn to_edit_tool(self) -> PathEditTool {
+        match self {
+            Self::AddPoint => PathEditTool::AddPoint,
+            Self::DeletePoint => PathEditTool::DeletePoint,
+            Self::MergePoint => PathEditTool::MergePoint,
+        }
+    }
+
+    pub(crate) const fn icon(self) -> &'static str {
+        match self {
+            Self::AddPoint => "pointer-plus",
+            Self::DeletePoint => "pointer-minus",
+            Self::MergePoint => "arrows-join-2",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::AddPoint => "Add point",
+            Self::DeletePoint => "Delete point",
+            Self::MergePoint => "Merge points",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PathReshapeTool {
+    Corner,
+    Curve,
+    #[default]
+    RoundCorner,
+}
+
+impl PathReshapeTool {
+    pub(crate) const fn to_edit_tool(self) -> PathEditTool {
+        match self {
+            Self::Corner => PathEditTool::CornerPoint,
+            Self::Curve => PathEditTool::CurvePoint,
+            Self::RoundCorner => PathEditTool::RoundCorner,
+        }
+    }
+
+    pub(crate) const fn icon(self) -> &'static str {
+        match self {
+            Self::Corner => "stroke-dynamic",
+            Self::Curve => "stroke-curved",
+            Self::RoundCorner => "border-corner-rounded",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Corner => "Corner point",
+            Self::Curve => "Curved point",
+            Self::RoundCorner => "Round corner",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PenAttachEnd {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PenAttach {
+    pub(crate) id: ObjectId,
+    pub(crate) contour: usize,
+    pub(crate) end: PenAttachEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HoverPathInsert {
+    pub(crate) contour: usize,
+    pub(crate) segment: usize,
+    pub(crate) t: f32,
+    pub(crate) screen: Vec2,
+    pub(crate) snapped_center: bool,
 }
 
 /// Path captured before a radius scrub, so each tick rounds the same corners.
@@ -530,16 +624,18 @@ pub(crate) struct RoundBase {
 /// What the pointer is doing to an in-progress path. Matches the old draft drag.
 #[derive(Clone, Copy)]
 enum PenDrag {
-    /// Pull the handle of the point just placed. `closing` writes the first point's inbound handle.
+    /// Pull the handle of the point just placed. `closing` writes the first/opposite point's inbound handle.
     Place {
         index: usize,
         start_screen: Vec2,
         pulled: bool,
         closing: bool,
     },
+    /// Pull the outgoing handle from the attached open endpoint before placing the next point.
+    AttachHandle { start_screen: Vec2, pulled: bool },
     /// Drag a handle that already belongs to a placed point.
     Handle { index: usize, inbound: bool },
-    /// Alt-drag a placed anchor. Handle offsets stay attached to it.
+    /// Control-drag a placed anchor. Handle offsets stay attached to it.
     Move {
         index: usize,
         start_world: Vec2,
@@ -551,11 +647,15 @@ pub(crate) struct PenDraft {
     points: Vec<PathPoint>,
     cursor: Option<Vec2>,
     drag: Option<PenDrag>,
-    /// Selected open path that new points are appended to.
-    attach: Option<ObjectId>,
+    /// Selected open path contour endpoint that new points continue from.
+    attach: Option<PenAttach>,
+    /// World-space outgoing handle offset pulled on the attached endpoint.
+    attach_handle_out: Option<Vec2>,
+    /// World-space incoming handle offset pulled when closing onto the opposite endpoint.
+    close_handle_in: Option<Vec2>,
     /// Snapshots taken by undoing a placed point, newest last.
     redo: Vec<Vec<PathPoint>>,
-    /// The cursor is sitting on the first anchor, so the preview closes.
+    /// The cursor is sitting on the closing anchor, so the preview closes.
     close_hover: bool,
 }
 
@@ -564,6 +664,10 @@ enum Grab {
     Anchor,
     HandleIn,
     HandleOut,
+    /// Newly inserted point from `AddPoint`: `None` until drag crosses `CLICK_PX`,
+    /// then `Some(inbound)` locking which handle follows the cursor so dragging along
+    /// either direction of a segment never twists the curve.
+    InsertedHandle { pulled: Option<bool> },
 }
 
 pub(crate) struct PointDrag {
@@ -577,6 +681,10 @@ pub(crate) struct PointDrag {
     start_local: Vec2,
     /// Anchors captured when a selection starts to move (any contour).
     originals: Vec<(PathPointRef, Vec2)>,
+    /// Clicking an already-selected anchor without dragging toggles it as Key Point.
+    key_candidate: Option<PathPointRef>,
+    /// Point selection captured before an `AddPoint` insertion so `Esc` restores it.
+    cancel_selection: Option<Vec<PathPointRef>>,
 }
 
 /// The canvas or object context menu. `at` is stage-local.
@@ -818,19 +926,31 @@ pub(crate) enum PointMarqueeMode {
 pub(crate) struct PathEditState {
     pub(crate) pen: Option<PenDraft>,
     /// Selected anchors across every contour of the edited compound path.
-    points: Vec<PathPointRef>,
+    pub(crate) points: Vec<PathPointRef>,
+    /// Active/Key anchor pinned during multi-point alignment.
+    pub(crate) key_point: Option<PathPointRef>,
     pub(crate) active_contour: usize,
     pub(crate) tool: PathEditTool,
+    /// Last-used point tool (Add point / Delete point / Merge points), remembered across switches.
+    pub(crate) last_point_tool: PathPointTool,
+    /// Last-used reshape tool (Corner / Curve / Round corner), remembered across switches.
+    pub(crate) last_reshape_tool: PathReshapeTool,
     pub(crate) round_radius: f32,
     pub(crate) round: Option<RoundBase>,
     /// Radius popup, open after a corner click or drag is released.
     pub(crate) round_open: bool,
-    /// Point-edit tools popover (Add line / Add point / Delete point).
+    /// Point-edit tools popover (Add point / Delete point / Merge points).
     pub(crate) point_tools_open: bool,
     /// Reshape tools popover (Corner / Curve / Round).
     pub(crate) reshape_tools_open: bool,
+    /// Align points popover in Edit Path ObjectBar.
+    pub(crate) align_open: bool,
     /// Pathfinder extras popover (Trim, Merge, Crop, Outline Stroke).
     pub(crate) pathfinder_more_open: bool,
+    /// Live hover preview for inserting a point onto a segment with `AddPoint`.
+    pub(crate) hover_insert: Option<HoverPathInsert>,
+    /// Live snapped cursor preview when continuing from a selected open endpoint with `AddPoint`.
+    pub(crate) hover_continue_cursor: Option<Vec2>,
     /// Floating Path Layers modal (compound contour list).
     pub(crate) layer_open: bool,
     /// Floating geometry remembered for the Path Layers modal.
@@ -845,14 +965,20 @@ impl Default for PathEditState {
         Self {
             pen: None,
             points: Vec::new(),
+            key_point: None,
             active_contour: 0,
             tool: PathEditTool::Select,
+            last_point_tool: PathPointTool::default(),
+            last_reshape_tool: PathReshapeTool::default(),
             round_radius: 0.0,
             round: None,
             round_open: false,
             point_tools_open: false,
             reshape_tools_open: false,
+            align_open: false,
             pathfinder_more_open: false,
+            hover_insert: None,
+            hover_continue_cursor: None,
             layer_open: false,
             layer_geometry: None,
             layer_scroll: ScrollHandle::new(),
@@ -866,17 +992,41 @@ impl PathEditState {
         self.round_open = false;
         self.point_tools_open = false;
         self.reshape_tools_open = false;
+        self.align_open = false;
         self.pathfinder_more_open = false;
         self.layer_open = false;
+    }
+
+    pub(crate) fn sync_key_point(&mut self) {
+        if self.points.len() < 2
+            || self.key_point.is_some_and(|kp| !self.points.contains(&kp))
+        {
+            self.key_point = None;
+        }
+    }
+
+    pub(crate) fn toggle_key_point(&mut self, point: PathPointRef) -> bool {
+        if self.points.len() < 2 || !self.points.contains(&point) {
+            return false;
+        }
+        self.key_point = if self.key_point == Some(point) {
+            None
+        } else {
+            Some(point)
+        };
+        true
     }
 
     fn reset(&mut self) {
         self.pen = None;
         self.points.clear();
+        self.key_point = None;
         self.active_contour = 0;
         self.tool = PathEditTool::Select;
         self.round = None;
         self.round_radius = 0.0;
+        self.hover_insert = None;
+        self.hover_continue_cursor = None;
         self.nudge_burst = None;
         self.close_popovers();
     }
@@ -1210,6 +1360,30 @@ impl Editor {
         .detach();
     }
 
+    fn schedule_theme_override_flush(&mut self, cx: &mut Context<Self>) {
+        if !self.themes.begin_override_flush_schedule() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this
+                    .update(cx, |this, _| this.themes.next_override_flush_delay())
+                    .ok()
+                    .flatten();
+                match wait {
+                    Some(delay) => cx.background_executor().timer(delay).await,
+                    None => {
+                        let _ = this.update(cx, |this, _| {
+                            this.themes.finish_override_flush_schedule();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     fn publish_theme(&mut self, cx: &mut Context<Self>) {
         set_ui_theme(cx, self.themes.theme.clone(), Density::Desktop);
         self.notify_pip_windows_theme(cx);
@@ -1218,7 +1392,10 @@ impl Editor {
 
     fn on_theme_event(&mut self, event: ThemeEditorEvent, cx: &mut Context<Self>) {
         match self.themes.handle(event) {
-            ThemeEffect::Refresh => self.publish_theme(cx),
+            ThemeEffect::Refresh => {
+                self.schedule_theme_override_flush(cx);
+                self.publish_theme(cx);
+            }
             ThemeEffect::Import => self.prompt_theme_import(cx),
             ThemeEffect::Export => self.prompt_theme_export(cx),
             ThemeEffect::OpenFolder => {
@@ -1511,7 +1688,16 @@ impl Editor {
         if tool == ToolKind::Path && self.selected_path().is_some() {
             self.exit_ascii_edit_mode();
             self.exit_comic_edit_mode();
-            self.enter_path_edit(None);
+            if self.session.context().mode() == EditorMode::EditPath {
+                if !self.begin_continue_from_selected_endpoint(window, cx) {
+                    self.path_edit.tool = PathEditTool::AddPoint;
+                    self.path_edit.last_point_tool = PathPointTool::AddPoint;
+                    self.path_edit.hover_insert = None;
+                    self.path_edit.hover_continue_cursor = None;
+                }
+            } else {
+                self.enter_path_edit(None);
+            }
         } else {
             self.exit_path_edit();
             if tool != ToolKind::Select {

@@ -1,10 +1,10 @@
 //! Context-aware object toolbars for [`Editor`], built with [`ObjectBar`] and [`ObjectBarItem`].
 
 use duckx_core::{
-    ALL_BENTO_PATTERNS, ALL_COMIC_LAYOUT_PRESETS, AsciiArtboard, AsciiBoxStyle, Bookmark,
-    CodeBlock, ComicGrid, DocumentTheme, Draw, EditorMode, Line, Markdown, MarkdownFormat,
-    ObjectId, Payload, Rgba, StylePreset, StylePresetFamily, Text, TextAlign, ToolKind,
-    is_clip_group, preset_swatch_look,
+    ALL_BENTO_PATTERNS, ALL_COMIC_LAYOUT_PRESETS, AlignKind, AsciiArtboard, AsciiBoxStyle,
+    Bookmark, CodeBlock, ComicGrid, DistributeKind, DocumentTheme, Draw, EditorMode, Line,
+    Markdown, MarkdownFormat, ObjectId, Payload, Rgba, StylePreset, StylePresetFamily, Text,
+    TextAlign, ToolKind, is_clip_group, preset_swatch_look,
 };
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -23,7 +23,8 @@ use gpui_duckx::{
 use crate::comic::ComicEditTool;
 use crate::editor::{
     AsciiEditTool, COPY_IMAGE_ICON, DEFAULT_STROKE, DrawToolMode, Editor, PathEditTool,
-    StrokeDashTarget, StylePresetContextMenu, TextChrome, core_rgba, reveal_stroke, ui_color,
+    PathPointTool, PathReshapeTool, StrokeDashTarget, StylePresetContextMenu, TextChrome,
+    core_rgba, reveal_stroke, ui_color,
 };
 use crate::font_store::{is_font_favorite, save_font_favorites, toggle_font_favorite};
 use crate::platform_host::GpuiTextMeasurer;
@@ -654,11 +655,15 @@ impl Editor {
                         });
                     }
                 });
-            bar = bar.section([
+            let mut edit_items = vec![
                 ObjectBarItem::from(select_point),
                 ObjectBarItem::from(self.path_point_tools_item(cx)),
                 ObjectBarItem::from(self.path_reshape_tools_item(cx)),
-            ]);
+            ];
+            if self.path_edit.points.len() >= 2 {
+                edit_items.push(ObjectBarItem::from(self.path_align_points_item(cx)));
+            }
+            bar = bar.section(edit_items);
         }
 
         let Some(active_id) = self.session.context().selection().active() else {
@@ -790,6 +795,7 @@ impl Editor {
                             this.path_edit.layer_open = !this.path_edit.layer_open;
                             this.path_edit.point_tools_open = false;
                             this.path_edit.reshape_tools_open = false;
+                            this.path_edit.align_open = false;
                             this.path_edit.round_open = false;
                             this.path_edit.pathfinder_more_open = false;
                             cx.notify();
@@ -1108,48 +1114,130 @@ impl Editor {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn split_tool_trigger(
+        &self,
+        main_id: &'static str,
+        arrow_id: &'static str,
+        icon: &'static str,
+        tip: &'static str,
+        tip_desc: &'static str,
+        active: bool,
+        open: bool,
+        on_main_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+        on_arrow_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> ObjectBarItem {
+        let on_main_click = std::sync::Arc::new(on_main_click);
+        let on_arrow_click = std::sync::Arc::new(on_arrow_click);
+        let on_right_click = on_arrow_click.clone();
+        ObjectBarItem::custom_with(move |theme, density| {
+            let chevron_w = (density.sizes().button_sm * 0.6).round().max(14.0);
+            let on_main = on_main_click.clone();
+            let on_arrow = on_arrow_click.clone();
+            let on_right = on_right_click.clone();
+
+            let mut main_btn = Button::icon_square(icon)
+                .id(main_id)
+                .small()
+                .selected(active)
+                .on_click(move |w, cx| on_main(w, cx))
+                .theme(theme.clone())
+                .density(density);
+            if !open {
+                main_btn = main_btn.tooltip(tip).tooltip_description(tip_desc);
+            }
+            let main_wrap = div()
+                .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                    cx.stop_propagation();
+                    on_right(w, cx);
+                })
+                .child(main_btn);
+
+            let mut arrow_btn = Button::icon_square("chevron-down")
+                .id(arrow_id)
+                .small()
+                .ghost()
+                .width(px(chevron_w))
+                .padding(px(2.0))
+                .selected(open)
+                .on_click(move |w, cx| on_arrow(w, cx))
+                .theme(theme.clone())
+                .density(density);
+            if !open {
+                arrow_btn = arrow_btn.tooltip("More tools");
+            }
+
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(1.0))
+                .child(main_wrap)
+                .child(arrow_btn)
+                .into_any_element()
+        })
+        .into()
+    }
+
     fn path_point_tools_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
         let view = cx.entity();
         let open = self.path_edit.point_tools_open;
         let tool = self.path_edit.tool;
-        let active = matches!(
-            tool,
-            PathEditTool::AddLine | PathEditTool::AddPoint | PathEditTool::DeletePoint
-        );
-        let icon = match tool {
-            PathEditTool::AddLine => "pointer-bolt",
-            PathEditTool::DeletePoint => "pointer-minus",
-            _ => "pointer-plus",
-        };
-        let tip = match tool {
-            PathEditTool::AddLine => "Add line",
-            PathEditTool::DeletePoint => "Delete point",
-            PathEditTool::AddPoint => "Add point",
-            _ => "Point tools",
+        let last = self.path_edit.last_point_tool;
+        let active = tool == last.to_edit_tool();
+
+        let toggle_popup = {
+            let view = view.clone();
+            move |cx: &mut gpui::App| {
+                view.update(cx, |this, cx| {
+                    let opening = !this.path_edit.point_tools_open;
+                    this.close_transient_popovers();
+                    this.path_edit.point_tools_open = opening;
+                    cx.notify();
+                });
+            }
         };
 
-        let mut trigger = ObjectBarItem::icon_button("path-point-tools-btn", icon)
-            .selected(open || active)
-            .on_click({
+        let trigger = self.split_tool_trigger(
+            "path-point-tools-btn",
+            "path-point-tools-arrow",
+            last.icon(),
+            last.label(),
+            "Click to use · Arrow for more",
+            active,
+            open,
+            {
                 let view = view.clone();
                 move |_, cx| {
                     view.update(cx, |this, cx| {
-                        let opening = !this.path_edit.point_tools_open;
-                        this.path_edit.point_tools_open = opening;
-                        this.path_edit.reshape_tools_open = false;
-                        this.path_edit.round_open = false;
-                        this.path_edit.pathfinder_more_open = false;
-                        this.stroke_dash_open = None;
-                        this.text_bar.close_popovers();
-                        this.picker = None;
-                        this.styles.presets_open = false;
-                        cx.notify();
+                        let last = this.path_edit.last_point_tool;
+                        if last == PathPointTool::MergePoint
+                            && this.can_merge_selected_path_points()
+                        {
+                            this.close_transient_popovers();
+                            this.merge_selected_path_points(cx);
+                            return;
+                        }
+                        if this.path_edit.tool != last.to_edit_tool() {
+                            this.close_transient_popovers();
+                            this.path_edit.tool = last.to_edit_tool();
+                            this.path_edit.pen = None;
+                            this.path_edit.round = None;
+                            this.path_edit.hover_insert = None;
+                            this.path_edit.hover_continue_cursor = None;
+                            this.end_snap();
+                            cx.notify();
+                        } else {
+                            let opening = !this.path_edit.point_tools_open;
+                            this.close_transient_popovers();
+                            this.path_edit.point_tools_open = opening;
+                            cx.notify();
+                        }
                     });
                 }
-            });
-        if !open {
-            trigger = trigger.tooltip(tip).tooltip_description("Point tools");
-        }
+            },
+            move |_, cx| toggle_popup(cx),
+        );
 
         ObjectBarItem::popover_for("path-point-tools", trigger)
             .open(open)
@@ -1172,33 +1260,57 @@ impl Editor {
                     let tool_btn = |id: &'static str,
                                     icon: &'static str,
                                     tip: &'static str,
-                                    kind: PathEditTool| {
-                        let selected = tool == kind;
+                                    desc: Option<&'static str>,
+                                    shortcut: Option<&'static str>,
+                                    kind: PathPointTool| {
+                        let selected = tool == kind.to_edit_tool();
                         let view = view.clone();
-                        Button::icon_square(icon)
+                        let mut btn = Button::icon_square(icon)
                             .id(id)
                             .small()
                             .selected(selected)
                             .tooltip(tip)
                             .on_click(move |_, cx| {
                                 view.update(cx, |this, cx| {
-                                    let next = if this.path_edit.tool == kind {
+                                    this.path_edit.last_point_tool = kind;
+                                    this.path_edit.point_tools_open = false;
+                                    if kind == PathPointTool::MergePoint
+                                        && this.can_merge_selected_path_points()
+                                    {
+                                        this.path_edit.tool = PathEditTool::Select;
+                                        this.path_edit.pen = None;
+                                        this.path_edit.round = None;
+                                        this.path_edit.hover_insert = None;
+                                        this.path_edit.hover_continue_cursor = None;
+                                        this.end_snap();
+                                        this.merge_selected_path_points(cx);
+                                        return;
+                                    }
+                                    let target = kind.to_edit_tool();
+                                    let next = if this.path_edit.tool == target {
                                         PathEditTool::Select
                                     } else {
-                                        kind
+                                        target
                                     };
                                     this.path_edit.tool = next;
-                                    this.path_edit.point_tools_open = false;
-                                    if next != PathEditTool::AddLine {
-                                        this.path_edit.pen = None;
-                                    }
+                                    this.path_edit.pen = None;
                                     this.path_edit.round = None;
                                     this.path_edit.round_open = false;
+                                    this.path_edit.hover_insert = None;
+                                    this.path_edit.hover_continue_cursor = None;
+                                    this.end_snap();
                                     cx.notify();
                                 });
                             })
                             .theme(theme.clone())
-                            .density(density)
+                            .density(density);
+                        if let Some(desc) = desc {
+                            btn = btn.tooltip_description(desc);
+                        }
+                        if let Some(sc) = shortcut {
+                            btn = btn.tooltip_shortcut(sc);
+                        }
+                        btn
                     };
                     Row::new()
                         .gap_small()
@@ -1206,22 +1318,28 @@ impl Editor {
                         .theme(theme.clone())
                         .density(density)
                         .child(tool_btn(
-                            "path-add-line",
-                            "pointer-bolt",
-                            "Add line",
-                            PathEditTool::AddLine,
-                        ))
-                        .child(tool_btn(
                             "path-add-point",
                             "pointer-plus",
                             "Add point",
-                            PathEditTool::AddPoint,
+                            Some("Insert on edge or continue open end"),
+                            None,
+                            PathPointTool::AddPoint,
                         ))
                         .child(tool_btn(
                             "path-delete-point",
                             "pointer-minus",
                             "Delete point",
-                            PathEditTool::DeletePoint,
+                            None,
+                            None,
+                            PathPointTool::DeletePoint,
+                        ))
+                        .child(tool_btn(
+                            "path-merge-points",
+                            "arrows-join-2",
+                            "Merge points",
+                            Some("Merge adjacent points or open ends"),
+                            Some("Ctrl+J"),
+                            PathPointTool::MergePoint,
                         ))
                         .into_any_element()
                 }
@@ -1230,44 +1348,91 @@ impl Editor {
 
     fn path_reshape_tools_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
         let view = cx.entity();
-        let round_active = self.path_edit.tool == PathEditTool::RoundCorner;
+        let tool = self.path_edit.tool;
+        let round_active = tool == PathEditTool::RoundCorner;
         let show_radius = self.path_edit.round_open && self.path_edit.round.is_some();
         let open = self.path_edit.reshape_tools_open || show_radius;
         let radius = self.path_edit.round_radius;
-        let icon = if round_active {
-            "border-corner-rounded"
-        } else {
-            "stroke-curved"
-        };
-        let tip = if round_active {
-            "Round corner"
-        } else {
-            "Reshape points"
+        let last = self.path_edit.last_reshape_tool;
+        let active = tool == last.to_edit_tool();
+
+        let toggle_popup = {
+            let view = view.clone();
+            move |cx: &mut gpui::App| {
+                view.update(cx, |this, cx| {
+                    let opening = !(this.path_edit.reshape_tools_open
+                        || (this.path_edit.round_open && this.path_edit.round.is_some()));
+                    this.close_transient_popovers();
+                    this.path_edit.reshape_tools_open = opening;
+                    this.path_edit.round_open = opening && this.path_edit.round.is_some();
+                    cx.notify();
+                });
+            }
         };
 
-        let mut trigger = ObjectBarItem::icon_button("path-reshape-tools-btn", icon)
-            .selected(open || round_active)
-            .on_click({
+        let trigger = self.split_tool_trigger(
+            "path-reshape-tools-btn",
+            "path-reshape-tools-arrow",
+            last.icon(),
+            last.label(),
+            "Click to use · Arrow for more",
+            active,
+            open,
+            {
                 let view = view.clone();
                 move |_, cx| {
                     view.update(cx, |this, cx| {
-                        let opening = !(this.path_edit.reshape_tools_open
-                            || (this.path_edit.round_open && this.path_edit.round.is_some()));
-                        this.path_edit.reshape_tools_open = opening;
-                        this.path_edit.round_open = opening && this.path_edit.round.is_some();
-                        this.path_edit.point_tools_open = false;
-                        this.path_edit.pathfinder_more_open = false;
-                        this.stroke_dash_open = None;
-                        this.text_bar.close_popovers();
-                        this.picker = None;
-                        this.styles.presets_open = false;
-                        cx.notify();
+                        let last = this.path_edit.last_reshape_tool;
+                        match last {
+                            PathReshapeTool::RoundCorner => {
+                                if this.path_edit.tool != PathEditTool::RoundCorner {
+                                    this.close_transient_popovers();
+                                    this.path_edit.tool = PathEditTool::RoundCorner;
+                                    this.path_edit.pen = None;
+                                    this.path_edit.hover_insert = None;
+                                    this.path_edit.hover_continue_cursor = None;
+                                    this.end_snap();
+                                    cx.notify();
+                                } else {
+                                    let opening = !(this.path_edit.reshape_tools_open
+                                        || (this.path_edit.round_open
+                                            && this.path_edit.round.is_some()));
+                                    this.close_transient_popovers();
+                                    this.path_edit.reshape_tools_open = opening;
+                                    this.path_edit.round_open =
+                                        opening && this.path_edit.round.is_some();
+                                    cx.notify();
+                                }
+                            }
+                            PathReshapeTool::Corner | PathReshapeTool::Curve => {
+                                let target = last.to_edit_tool();
+                                if this.path_edit.tool != target {
+                                    this.close_transient_popovers();
+                                    this.path_edit.pen = None;
+                                    this.path_edit.round = None;
+                                    this.path_edit.round_open = false;
+                                    this.path_edit.hover_insert = None;
+                                    this.path_edit.hover_continue_cursor = None;
+                                    this.end_snap();
+                                    if !this.path_edit.points.is_empty() {
+                                        this.reshape_points(cx, last == PathReshapeTool::Curve);
+                                    } else {
+                                        this.path_edit.tool = target;
+                                        cx.notify();
+                                    }
+                                } else {
+                                    let opening = !this.path_edit.reshape_tools_open;
+                                    this.close_transient_popovers();
+                                    this.path_edit.reshape_tools_open = opening;
+                                    cx.notify();
+                                }
+                            }
+                        }
                     });
                 }
-            });
-        if !open {
-            trigger = trigger.tooltip(tip).tooltip_description("Reshape tools");
-        }
+            },
+            move |_, cx| toggle_popup(cx),
+        );
 
         ObjectBarItem::popover_for("path-reshape-tools", trigger)
             .open(open)
@@ -1288,23 +1453,42 @@ impl Editor {
             .content({
                 let view = view.clone();
                 move |theme, density| {
-                    let action_btn =
-                        |id: &'static str, icon: &'static str, tip: &'static str, curve: bool| {
-                            let view = view.clone();
-                            Button::icon_square(icon)
-                                .id(id)
-                                .small()
-                                .tooltip(tip)
-                                .on_click(move |_, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.path_edit.reshape_tools_open = false;
-                                        this.path_edit.round_open = false;
-                                        this.reshape_points(cx, curve);
-                                    });
-                                })
-                                .theme(theme.clone())
-                                .density(density)
-                        };
+                    let action_btn = |id: &'static str, kind: PathReshapeTool| {
+                        let view = view.clone();
+                        let selected = tool == kind.to_edit_tool();
+                        Button::icon_square(kind.icon())
+                            .id(id)
+                            .small()
+                            .selected(selected)
+                            .tooltip(kind.label())
+                            .on_click(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.path_edit.last_reshape_tool = kind;
+                                    this.path_edit.reshape_tools_open = false;
+                                    this.path_edit.round_open = false;
+                                    this.path_edit.pen = None;
+                                    this.path_edit.round = None;
+                                    this.path_edit.hover_insert = None;
+                                    this.path_edit.hover_continue_cursor = None;
+                                    this.end_snap();
+                                    let target = kind.to_edit_tool();
+                                    if !this.path_edit.points.is_empty()
+                                        && this.path_edit.tool != target
+                                    {
+                                        this.reshape_points(cx, kind == PathReshapeTool::Curve);
+                                    } else {
+                                        this.path_edit.tool = if this.path_edit.tool == target {
+                                            PathEditTool::Select
+                                        } else {
+                                            target
+                                        };
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density)
+                    };
                     let round_btn = Button::icon_square("border-corner-rounded")
                         .id("path-round")
                         .small()
@@ -1314,6 +1498,7 @@ impl Editor {
                             let view = view.clone();
                             move |_, cx| {
                                 view.update(cx, |this, cx| {
+                                    this.path_edit.last_reshape_tool = PathReshapeTool::RoundCorner;
                                     let next = if this.path_edit.tool == PathEditTool::RoundCorner {
                                         PathEditTool::Select
                                     } else {
@@ -1322,6 +1507,9 @@ impl Editor {
                                     this.path_edit.tool = next;
                                     this.path_edit.pen = None;
                                     this.path_edit.reshape_tools_open = false;
+                                    this.path_edit.hover_insert = None;
+                                    this.path_edit.hover_continue_cursor = None;
+                                    this.end_snap();
                                     if next != PathEditTool::RoundCorner {
                                         this.path_edit.round = None;
                                         this.path_edit.round_open = false;
@@ -1338,18 +1526,8 @@ impl Editor {
                         .align_center(true)
                         .theme(theme.clone())
                         .density(density)
-                        .child(action_btn(
-                            "path-corner",
-                            "stroke-dynamic",
-                            "Corner point",
-                            false,
-                        ))
-                        .child(action_btn(
-                            "path-curve",
-                            "stroke-curved",
-                            "Curved point",
-                            true,
-                        ))
+                        .child(action_btn("path-corner", PathReshapeTool::Corner))
+                        .child(action_btn("path-curve", PathReshapeTool::Curve))
                         .child(round_btn);
 
                     if show_radius {
@@ -1409,6 +1587,199 @@ impl Editor {
                     }
                     row.into_any_element()
                 }
+            })
+    }
+
+    fn path_align_points_item(&self, cx: &mut Context<Self>) -> ObjectBarPopover {
+        let view = cx.entity();
+        let open = self.path_edit.align_open;
+        let count = self.path_edit.points.len();
+        let can_distribute = count >= 3;
+        let key_point = self
+            .path_edit
+            .key_point
+            .filter(|kp| self.path_edit.points.contains(kp));
+
+        let mut trigger = ObjectBarItem::icon_button("path-align-points-btn", "layout-align-center")
+            .selected(open || key_point.is_some())
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let opening = !this.path_edit.align_open;
+                        this.close_transient_popovers();
+                        this.path_edit.align_open = opening;
+                        cx.notify();
+                    });
+                }
+            });
+        if !open {
+            trigger = trigger
+                .tooltip("Align points")
+                .tooltip_description(if key_point.is_some() {
+                    "Align to Key Point"
+                } else {
+                    "Click a selected point again for key"
+                });
+        }
+
+        ObjectBarItem::popover_for("path-align-points", trigger)
+            .open(open)
+            .placement(PopoverPlacement::BottomLeft)
+            .frame(Frame::medium().col())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.path_edit.align_open {
+                            this.path_edit.align_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content(move |theme, density| {
+                let header = if let Some(kp) = key_point {
+                    let label = format!("Key: Point {}", kp.index + 1);
+                    Row::new()
+                        .gap_small()
+                        .justify_between()
+                        .fill()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Row::new()
+                                .gap_small()
+                                .theme(theme.clone())
+                                .density(density)
+                                .child(Icon::new("key").size(px(12.0)).theme(theme.clone()))
+                                .child(UiText::new(label).xs().primary().theme(theme.clone())),
+                        )
+                        .child(
+                            Button::icon_square("x")
+                                .id("bar-align-pts-clear-key")
+                                .small()
+                                .tooltip("Clear Key Point")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            if this.path_edit.key_point.take().is_some() {
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .into_any_element()
+                } else {
+                    UiText::new(format!("{count} points · click point for key"))
+                        .xs()
+                        .muted()
+                        .theme(theme.clone())
+                        .into_any_element()
+                };
+
+                let align_btn =
+                    |id: &'static str, icon: &'static str, tip: &'static str, kind: AlignKind| {
+                        let view = view.clone();
+                        Button::icon_square(icon)
+                            .id(id)
+                            .small()
+                            .tooltip(tip)
+                            .on_click(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.align_selected_path_points(kind, cx);
+                                });
+                            })
+                            .theme(theme.clone())
+                            .density(density)
+                    };
+                let dist_btn = |id: &'static str,
+                                icon: &'static str,
+                                tip: &'static str,
+                                kind: DistributeKind| {
+                    let view = view.clone();
+                    Button::icon_square(icon)
+                        .id(id)
+                        .small()
+                        .disabled(!can_distribute)
+                        .tooltip(tip)
+                        .on_click(move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.distribute_selected_path_points(kind, cx);
+                            });
+                        })
+                        .theme(theme.clone())
+                        .density(density)
+                };
+
+                let div_h = px(density.sizes().chip);
+                let btn_row = Row::new()
+                    .gap_small()
+                    .align_center(true)
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(align_btn(
+                        "bar-align-pts-left",
+                        "layout-align-left",
+                        "Align Left",
+                        AlignKind::Left,
+                    ))
+                    .child(align_btn(
+                        "bar-align-pts-center-h",
+                        "layout-align-center",
+                        "Align Horizontal Centers",
+                        AlignKind::CenterH,
+                    ))
+                    .child(align_btn(
+                        "bar-align-pts-right",
+                        "layout-align-right",
+                        "Align Right",
+                        AlignKind::Right,
+                    ))
+                    .child(Divider::vertical().length(div_h).theme(theme.clone()))
+                    .child(align_btn(
+                        "bar-align-pts-top",
+                        "layout-align-top",
+                        "Align Top",
+                        AlignKind::Top,
+                    ))
+                    .child(align_btn(
+                        "bar-align-pts-center-v",
+                        "layout-align-middle",
+                        "Align Vertical Centers",
+                        AlignKind::CenterV,
+                    ))
+                    .child(align_btn(
+                        "bar-align-pts-bottom",
+                        "layout-align-bottom",
+                        "Align Bottom",
+                        AlignKind::Bottom,
+                    ))
+                    .child(Divider::vertical().length(div_h).theme(theme.clone()))
+                    .child(dist_btn(
+                        "bar-dist-pts-h",
+                        "layout-distribute-horizontal",
+                        "Distribute Horizontal Spacing",
+                        DistributeKind::Horizontal,
+                    ))
+                    .child(dist_btn(
+                        "bar-dist-pts-v",
+                        "layout-distribute-vertical",
+                        "Distribute Vertical Spacing",
+                        DistributeKind::Vertical,
+                    ));
+
+                Column::new()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(header)
+                    .child(btn_row)
+                    .into_any_element()
             })
     }
 

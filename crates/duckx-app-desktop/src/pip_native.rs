@@ -84,6 +84,22 @@ pub(crate) fn cursor_screen_logical(window: &Window) -> Point<Pixels> {
     }
 }
 
+/// Maximum virtual-screen window size in logical pixels for `scale`.
+///
+/// Bounding PiP windows within this size prevents Windows `ptMaxTrackSize`
+/// from clamping one axis independently and distorting the image aspect ratio.
+pub(crate) fn max_window_size_logical(scale: f32) -> Option<Size<Pixels>> {
+    #[cfg(windows)]
+    {
+        windows::max_window_size_logical(scale)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scale;
+        None
+    }
+}
+
 /// Clamps a PIP window origin so at least `48px` of the window remains visible
 /// on the virtual desktop (e.g. if a previously used monitor was unplugged).
 pub(crate) fn clamp_origin_to_virtual_screen(
@@ -372,6 +388,23 @@ mod windows {
         Some(point(
             px(cursor.x as f32 / scale),
             px(cursor.y as f32 / scale),
+        ))
+    }
+
+    pub(super) fn max_window_size_logical(scale: f32) -> Option<Size<Pixels>> {
+        let scale = scale.max(0.01);
+        let (vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        if vw <= 0 || vh <= 0 {
+            return None;
+        }
+        Some(size(
+            px((vw as f32 / scale).floor().max(1.0)),
+            px((vh as f32 / scale).floor().max(1.0)),
         ))
     }
 

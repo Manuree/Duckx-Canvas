@@ -63,20 +63,44 @@ impl Render for Editor {
         let ascii_edit_id = (self.session.context().mode() == EditorMode::EditAscii)
             .then(|| self.active_ascii_id())
             .flatten();
+        let mut needed_output_previews: HashSet<AssetId> = HashSet::new();
         let mut visible_assets: HashSet<AssetId> = HashSet::new();
         {
+            let doc = self.session.document();
+            for (id, object) in doc.iter_objects() {
+                if let Some(Payload::Node(node)) = doc.payload_ref(object.payload())
+                    && node.kind() == duckx_core::NodeKind::ImageOutput
+                    && self
+                        .nodes
+                        .sinks
+                        .get(&id)
+                        .is_none_or(|s| s.preview_image.is_none())
+                    && let Some(asset) = doc.output_preview(id)
+                {
+                    needed_output_previews.insert(asset);
+                }
+            }
             let viewport = self.session.context().viewport();
-            for id in self
-                .session
-                .document()
-                .query_viewport(viewport.world_bounds())
-            {
-                if let Some(payload) = self.session.document().object_payload_ref(id)
+            for id in doc.query_viewport(viewport.world_bounds()) {
+                if let Some(payload) = doc.object_payload_ref(id)
                     && !matches!(payload, Payload::Svg(_))
                 {
                     payload.for_each_asset(&mut |asset| {
                         visible_assets.insert(asset);
                     });
+                    if matches!(payload, Payload::Node(n) if n.kind() == duckx_core::NodeKind::ImageOutput)
+                        && let Some(asset) = doc.output_preview(id)
+                        && needed_output_previews.contains(&asset)
+                    {
+                        visible_assets.insert(asset);
+                    }
+                }
+            }
+            for pin in &self.nodes.pins {
+                if let Some(asset) = doc.output_preview(pin.id)
+                    && needed_output_previews.contains(&asset)
+                {
+                    visible_assets.insert(asset);
                 }
             }
         }
@@ -109,6 +133,7 @@ impl Render for Editor {
             doc_epoch,
             modal_structure_dirty,
             &visible_assets,
+            &needed_output_previews,
         );
         self.sync_pip_window_textures(window, cx);
         let viewport = self.session.context().viewport();
@@ -292,6 +317,7 @@ impl Render for Editor {
             .subtitle(subtitle)
             .dirty(dirty)
             .settings_open(self.chrome.settings_open)
+            .search_open(self.place_search.is_open())
             .can_undo(can_undo)
             .can_redo(can_redo)
             .focus(focus)
@@ -513,6 +539,20 @@ impl Render for Editor {
                             return;
                         }
                         this.update_hovered_link_object(&pointer, cx);
+                        if this.path_edit.pen.as_ref().is_some_and(|p| p.drag.is_none()) {
+                            let mods = window.modifiers();
+                            let world = this.session.context().viewport().screen_to_world(screen);
+                            let keys = GestureKeys {
+                                shift: mods.shift,
+                                control: mods.control || mods.platform,
+                                alt: mods.alt,
+                            };
+                            if this.update_pen(screen, world, keys) {
+                                cx.notify();
+                            }
+                        } else if this.session.context().mode() == EditorMode::EditPath {
+                            this.update_path_edit_hover(screen, window.modifiers().alt, cx);
+                        }
                         if this.inline_edit.target.is_none()
                             && this.session.context().mode() == EditorMode::Object
                         {
@@ -678,6 +718,16 @@ impl Render for Editor {
                             this.maybe_auto_probe_ai_provider(cx);
                         }
                         cx.notify();
+                    });
+                }
+            })
+            .on_search({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.place_search.is_open() || this.place_search_allowed() {
+                            this.toggle_place_search(window, cx);
+                        }
                     });
                 }
             })
@@ -1149,6 +1199,7 @@ impl Render for Editor {
                         let view = cx.entity();
                         move |_, cx| {
                             view.update(cx, |this, cx| {
+                                this.themes.flush_overrides();
                                 this.chrome.settings_open = false;
                                 cx.notify();
                             });
@@ -1179,7 +1230,7 @@ impl Render for Editor {
                         let view = cx.entity();
                         move |on, _, cx| {
                             view.update(cx, |this, cx| {
-                                this.themes.show_grid = on;
+                                this.themes.set_show_grid(on);
                                 cx.notify();
                             });
                         }
@@ -1188,7 +1239,7 @@ impl Render for Editor {
                         let view = cx.entity();
                         move |on, _, cx| {
                             view.update(cx, |this, cx| {
-                                this.themes.snap_to_grid = on;
+                                this.themes.set_snap_to_grid(on);
                                 cx.notify();
                             });
                         }
@@ -1218,7 +1269,7 @@ impl Render for Editor {
                         let view = cx.entity();
                         move |value, _, cx| {
                             view.update(cx, |this, cx| {
-                                this.themes.bento_gap = value.clamp(0.0, 512.0);
+                                this.themes.set_bento_gap(value);
                                 cx.notify();
                             });
                         }

@@ -45,6 +45,31 @@ impl Editor {
         if !self.prepare_open_menu(window, cx) {
             return;
         }
+        if self.session.context().mode() == EditorMode::EditPath
+            && let Some((id, path, transform)) = self.selected_path()
+        {
+            let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
+            let viewport = self.session.context().viewport();
+            let outline = path_outline(viewport, transform, &path, path.size());
+            let prefer = self.active_contour_for(&path);
+            if let Some((contour, index)) =
+                super::path_edit::hit_any_outline_anchor(&outline, prefer, screen, ANCHOR_HIT)
+            {
+                let hit_ref = PathPointRef { contour, index };
+                if !self.path_edit.points.contains(&hit_ref) {
+                    self.path_edit.active_contour = contour;
+                    self.path_edit.points = vec![hit_ref];
+                    self.path_edit.sync_key_point();
+                }
+            }
+            self.menu = Some(OpenMenu {
+                target: Some(id),
+                at: pointer.position,
+                submenu: None,
+            });
+            cx.notify();
+            return;
+        }
         let hit = pointer
             .hit
             .as_deref()
@@ -692,10 +717,52 @@ impl Editor {
             self.apply_outline_stroke(cx);
             return;
         }
+        match id {
+            "path_continue" => {
+                self.menu = None;
+                let _ = self.begin_continue_from_selected_endpoint(window, cx);
+                return;
+            }
+            "path_merge_points" => {
+                self.menu = None;
+                let _ = self.merge_selected_path_points(cx);
+                return;
+            }
+            "path_corner_points" => {
+                self.menu = None;
+                self.path_edit.last_reshape_tool = PathReshapeTool::Corner;
+                self.reshape_points(cx, false);
+                return;
+            }
+            "path_curve_points" => {
+                self.menu = None;
+                self.path_edit.last_reshape_tool = PathReshapeTool::Curve;
+                self.reshape_points(cx, true);
+                return;
+            }
+            "path_delete_points" => {
+                self.menu = None;
+                let _ = self.delete_path_point();
+                cx.notify();
+                return;
+            }
+            "path_exit_edit" => {
+                self.menu = None;
+                self.exit_path_edit();
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         let movement = match id {
             "copy" => {
                 self.menu = None;
                 self.copy_selection(cx);
+                return;
+            }
+            "copy_share_code" => {
+                self.menu = None;
+                self.copy_share_code(cx);
                 return;
             }
             "cut" => {
@@ -993,6 +1060,36 @@ impl Editor {
     }
 
     pub(super) fn menu_items(&self, menu: &OpenMenu, cx: &gpui::App) -> Vec<ContextMenuItem> {
+        if self.session.context().mode() == EditorMode::EditPath && self.selected_path().is_some() {
+            let can_continue = self.selected_open_endpoint().is_some();
+            let can_merge = self.can_merge_selected_path_points();
+            let has_points = !self.path_edit.points.is_empty();
+            return vec![
+                ContextMenuItem::action("path_continue", "Continue Path")
+                    .with_icon("pencil-plus")
+                    .with_shortcut("P")
+                    .disabled(!can_continue),
+                ContextMenuItem::action("path_merge_points", "Merge Points")
+                    .with_icon("arrows-join-2")
+                    .with_shortcut("Ctrl+J")
+                    .disabled(!can_merge),
+                ContextMenuItem::Separator,
+                ContextMenuItem::action("path_corner_points", "Corner Point")
+                    .with_icon("stroke-dynamic")
+                    .disabled(!has_points),
+                ContextMenuItem::action("path_curve_points", "Curved Point")
+                    .with_icon("stroke-curved")
+                    .disabled(!has_points),
+                ContextMenuItem::Separator,
+                ContextMenuItem::action("path_delete_points", "Delete Point")
+                    .with_icon("pointer-minus")
+                    .with_shortcut("Del")
+                    .disabled(!has_points),
+                ContextMenuItem::action("path_exit_edit", "Done Editing")
+                    .with_icon("check")
+                    .with_shortcut("Tab"),
+            ];
+        }
         let can_paste = clipboard::can_paste_from_clipboard(cx);
         let Some(target) = menu.target else {
             let mut empty_items = Vec::new();
@@ -1149,6 +1246,15 @@ impl Editor {
                 .with_icon("copy-plus")
                 .with_shortcut("Ctrl+D"),
         ]);
+        let selection_has_nodes = self.session.selection().iter().any(|id| {
+            matches!(document.object_payload(id), Some(Payload::Node(_)))
+        });
+        if selection_has_nodes {
+            items.push(
+                ContextMenuItem::action("copy_share_code", "Copy Share Code")
+                    .with_icon("share"),
+            );
+        }
         if matches!(payload, Some(Payload::Node(_))) {
             items.push(
                 ContextMenuItem::action("duplicate_with_wires", "Duplicate with Wire")

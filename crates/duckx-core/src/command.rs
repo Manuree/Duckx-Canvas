@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 
-use duckx_geom::FillRule;
+use duckx_geom::{AnchorRef, FillRule};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{
@@ -19,16 +19,19 @@ use crate::data::{
 };
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::ops::{
-    AddObject, AlignKind, AlignObjectIds, AlignTarget, ApplyPayloads, ApplyTransforms,
-    ConnectSockets, DeleteObjectIds, DisconnectSockets, DistributeKind, DistributeObjectIds,
-    DuplicateObjectIds, GroupNodes, GroupObjects, MakeClippingMask, MakeCompoundPath, NewObject,
+    AddObject, AlignKind, AlignObjectIds, AlignPathPoints, AlignTarget, ApplyPayloads,
+    ApplyTransforms, ConnectSockets, DeleteObjectIds, DisconnectSockets, DistributeKind,
+    DistributeObjectIds, DistributePathPoints, DuplicateObjectIds, GroupNodes, GroupObjects,
+    ImportSharedNodes, MakeClippingMask, MakeCompoundPath, MergePathPoints, NewObject,
     NudgeObjectIds, OpResult, OutlineStroke, PathfinderApply, PathfinderOp, PlaceNodeOnWire,
-    ReleaseClippingMask, ReleaseCompoundPath, RenameObject, ReorderObjectIds, ReplaceImageBytes,
-    ReplaceImageItem, RewireSocket, SetDocumentMeta, SetNode, SetObjectMeta, SetObjectSize,
-    SetObjectUrl, SetParents, SetPathFillRule, StackMove, UngroupObjects,
+    ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer,
+    ReorderObjectIds, ReplaceImageBytes, ReplaceImageItem, RewireSocket, SetDocumentMeta,
+    SetNode, SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPathFillRule, StackMove,
+    UngroupObjects,
 };
 use crate::schema::{decode_base64, node_from_json, patch_existing_payload, payload_from_kind_and_json};
 use crate::session::Session;
+use crate::share::decode_node_share_code;
 use crate::{ConnectionId, ObjectId};
 
 /// Alignment axis parameter for [`Command::AlignByKeys`].
@@ -482,6 +485,22 @@ pub enum Command {
         key: String,
         fill_rule: FillRule,
     },
+    MergePathPoints {
+        key: String,
+        points: Vec<AnchorRef>,
+    },
+    AlignPathPoints {
+        key: String,
+        points: Vec<AnchorRef>,
+        kind: AlignKindParam,
+        #[serde(default)]
+        key_point: Option<AnchorRef>,
+    },
+    DistributePathPoints {
+        key: String,
+        points: Vec<AnchorRef>,
+        kind: DistributeKindParam,
+    },
     MoveByKey {
         key: String,
         x: f32,
@@ -578,6 +597,24 @@ pub enum Command {
         frame_key: Option<String>,
         #[serde(default)]
         fit_frame: bool,
+    },
+    ImportShareCode {
+        code: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    RemoveBlendLayer {
+        key: String,
+        index: usize,
+    },
+    ReorderBlendLayer {
+        key: String,
+        from_index: usize,
+        to_index: usize,
     },
 }
 
@@ -1965,6 +2002,43 @@ impl Session {
                     OpResult::Rejected(r) => Err(format!("set_path_fill_rule rejected: {r:?}")),
                 }
             }
+            Command::MergePathPoints { key, points } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(MergePathPoints { id, points }) {
+                    OpResult::Done(merged) => Ok(CommandResult::Affected {
+                        count: merged.len(),
+                    }),
+                    OpResult::Rejected(r) => Err(format!("merge_path_points rejected: {r:?}")),
+                }
+            }
+            Command::AlignPathPoints {
+                key,
+                points,
+                kind,
+                key_point,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(AlignPathPoints {
+                    id,
+                    points,
+                    kind: kind.into(),
+                    key_point,
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("align_path_points rejected: {r:?}")),
+                }
+            }
+            Command::DistributePathPoints { key, points, kind } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(DistributePathPoints {
+                    id,
+                    points,
+                    kind: kind.into(),
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("distribute_path_points rejected: {r:?}")),
+                }
+            }
             Command::MoveByKey { key, x, y } => {
                 let id = require_object(self, &key, aliases)?;
                 let Some(mut transform) = self.document().object(id).map(|o| o.transform()) else {
@@ -2363,6 +2437,50 @@ impl Session {
                     }
                 }
             }
+            Command::ImportShareCode { code, x, y, as_ref } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("import_share_code coordinates must be finite".to_string());
+                }
+                let graph = decode_node_share_code(&code)
+                    .map_err(|e| format!("import_share_code failed: {e}"))?;
+                match self.exec(ImportSharedNodes {
+                    graph,
+                    anchor_center: Vec2::new(x, y),
+                }) {
+                    OpResult::Done(ids) => {
+                        let keys: Vec<String> = ids
+                            .into_iter()
+                            .filter_map(|id| self.document().object(id).map(|o| o.key().to_string()))
+                            .collect();
+                        let res = CommandResult::ObjectsCreated { keys };
+                        bind_alias(aliases, as_ref, &res);
+                        Ok(res)
+                    }
+                    OpResult::Rejected(r) => Err(format!("import_share_code rejected: {r:?}")),
+                }
+            }
+            Command::RemoveBlendLayer { key, index } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(RemoveBlendLayer { id, index }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("remove_blend_layer rejected: {r:?}")),
+                }
+            }
+            Command::ReorderBlendLayer {
+                key,
+                from_index,
+                to_index,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(ReorderBlendLayer {
+                    id,
+                    from_index,
+                    to_index,
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("reorder_blend_layer rejected: {r:?}")),
+                }
+            }
         }
     }
 }
@@ -2635,6 +2753,69 @@ mod tests {
                 .is_err()
         );
         assert_eq!(session.document().object_count(), before_count);
+
+        let mut blend_session = Session::new(Vec2::new(800.0, 600.0));
+        let blend_cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_node", "name": "Base", "kind": "rgb_color", "params": { "r": 10.0, "g": 20.0, "b": 30.0 }, "as": "base" },
+            { "cmd": "add_node", "name": "L1", "kind": "rgb_color", "params": { "r": 200.0, "g": 0.0, "b": 0.0 }, "as": "l1" },
+            { "cmd": "add_node", "name": "L2", "kind": "rgb_color", "params": { "r": 0.0, "g": 200.0, "b": 0.0 }, "as": "l2" },
+            { "cmd": "add_node", "name": "Mask2", "kind": "value", "params": { "value": 80.0 }, "as": "m2" },
+            {
+                "cmd": "add_node",
+                "name": "Layers",
+                "kind": "blending_effect",
+                "params": {
+                    "layers": [
+                        { "name": "Base", "mode": "normal", "opacity": 100.0 },
+                        { "name": "Red", "mode": "normal", "opacity": 100.0 },
+                        { "name": "Green", "mode": "screen", "opacity": 50.0 }
+                    ]
+                },
+                "as": "layers"
+            },
+            { "cmd": "connect_by_keys", "from_key": "$base", "from_socket": "image", "to_key": "$layers", "to_socket": "image_a" },
+            { "cmd": "connect_by_keys", "from_key": "$l1", "from_socket": "image", "to_key": "$layers", "to_socket": "image_b" },
+            { "cmd": "connect_by_keys", "from_key": "$l2", "from_socket": "image", "to_key": "$layers", "to_socket": "layer_2" },
+            { "cmd": "connect_by_keys", "from_key": "$m2", "from_socket": "value", "to_key": "$layers", "to_socket": "opacity_2" },
+            { "cmd": "reorder_blend_layer", "key": "$layers", "from_index": 2, "to_index": 0 }
+        ]))
+        .unwrap();
+        let blend_res = blend_session.dispatch_batch(blend_cmds).unwrap();
+        let CommandResult::ObjectCreated { key: layers_key } = &blend_res[4] else {
+            panic!("expected Layers key");
+        };
+        let layers_id = blend_session.document().object_by_key(layers_key).unwrap();
+        let l2_id = blend_session
+            .document()
+            .object_by_key(match &blend_res[2] {
+                CommandResult::ObjectCreated { key } => key,
+                _ => panic!(),
+            })
+            .unwrap();
+        assert_eq!(
+            blend_session
+                .document()
+                .connection_to_input(layers_id, SocketKey::IMAGE_A)
+                .unwrap()
+                .1
+                .from_object,
+            l2_id
+        );
+        assert!(
+            blend_session
+                .document()
+                .connection_to_input(layers_id, SocketKey::OPACITY_0)
+                .is_some()
+        );
+        blend_session
+            .dispatch_batch(
+                serde_json::from_value(serde_json::json!([
+                    { "cmd": "remove_blend_layer", "key": layers_key, "index": 0 }
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(blend_session.document().connection_count(), 2);
     }
 
     #[test]
@@ -2752,5 +2933,102 @@ mod tests {
 
         let lint = crate::lint_document(doc, &crate::LintOptions::default());
         assert!(lint.findings.is_empty(), "{:?}", lint.findings);
+    }
+
+    #[test]
+    fn path_point_commands_align_distribute_and_merge() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_object",
+                "name": "OpenPath",
+                "kind": "path",
+                "data": {
+                    "subpaths": [{
+                        "points": [
+                            { "anchor": [0.0, 0.0] },
+                            { "anchor": [40.0, 30.0] },
+                            { "anchor": [100.0, 60.0] },
+                            { "anchor": [12.0, 80.0] }
+                        ],
+                        "closed": false
+                    }]
+                },
+                "as": "p"
+            },
+            {
+                "cmd": "align_path_points",
+                "key": "$p",
+                "points": [
+                    { "contour": 0, "anchor": 0 },
+                    { "contour": 0, "anchor": 1 },
+                    { "contour": 0, "anchor": 2 }
+                ],
+                "kind": "top"
+            },
+            {
+                "cmd": "distribute_path_points",
+                "key": "$p",
+                "points": [
+                    { "contour": 0, "anchor": 0 },
+                    { "contour": 0, "anchor": 1 },
+                    { "contour": 0, "anchor": 2 }
+                ],
+                "kind": "horizontal"
+            },
+            {
+                "cmd": "merge_path_points",
+                "key": "$p",
+                "points": [
+                    { "contour": 0, "anchor": 0 },
+                    { "contour": 0, "anchor": 3 }
+                ]
+            }
+        ]))
+        .unwrap();
+
+        let results = session.dispatch_batch(batch).unwrap();
+        let CommandResult::ObjectCreated { key } = &results[0] else {
+            panic!("expected path");
+        };
+        assert_eq!(results[1], CommandResult::Ok);
+        assert_eq!(results[2], CommandResult::Ok);
+        assert_eq!(results[3], CommandResult::Affected { count: 1 });
+
+        let id = session.document().object_by_key(key).unwrap();
+        let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path payload");
+        };
+        assert!(path.primary_closed());
+        assert_eq!(path.primary_points().len(), 3);
+
+        let key_batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "align_path_points",
+                "key": key,
+                "points": [
+                    { "contour": 0, "anchor": 0 },
+                    { "contour": 0, "anchor": 1 },
+                    { "contour": 0, "anchor": 2 }
+                ],
+                "kind": "center_h",
+                "key_point": { "contour": 0, "anchor": 1 }
+            }
+        ]))
+        .unwrap();
+        let key_res = session.dispatch_batch(key_batch).unwrap();
+        assert_eq!(key_res, vec![CommandResult::Ok]);
+        let obj = session.document().object(id).unwrap();
+        let Payload::Path(aligned) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path payload");
+        };
+        let pts_world: Vec<Vec2> = (0..3)
+            .map(|i| {
+                obj.transform()
+                    .map_point(aligned.primary_points()[i].anchor, aligned.size())
+            })
+            .collect();
+        assert!((pts_world[0].x - pts_world[1].x).abs() < 1e-3);
+        assert!((pts_world[2].x - pts_world[1].x).abs() < 1e-3);
     }
 }

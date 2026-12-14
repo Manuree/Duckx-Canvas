@@ -38,6 +38,7 @@ pub type ComboboxSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)
 pub type ComboboxCancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type ComboboxOpenCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub type ComboboxFavoriteCallback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+pub type ComboboxDynamicItemsCallback = Rc<dyn Fn(&str) -> Vec<DropdownItem>>;
 
 struct ComboboxState {
     open: bool,
@@ -84,6 +85,7 @@ pub struct Combobox {
     on_cancel: Option<ComboboxCancelCallback>,
     on_open_change: Option<ComboboxOpenCallback>,
     on_toggle_favorite: Option<ComboboxFavoriteCallback>,
+    dynamic_items: Option<ComboboxDynamicItemsCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -125,6 +127,7 @@ impl Combobox {
             on_cancel: None,
             on_open_change: None,
             on_toggle_favorite: None,
+            dynamic_items: None,
             theme: None,
             density: None,
         }
@@ -210,6 +213,12 @@ impl Combobox {
         self
     }
 
+    /// Produces query-dependent items prepended before static filtered items.
+    pub fn dynamic_items(mut self, cb: impl Fn(&str) -> Vec<DropdownItem> + 'static) -> Self {
+        self.dynamic_items = Some(Rc::new(cb));
+        self
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -230,6 +239,19 @@ struct ListChrome {
     hover_bg: Hsla,
     active_bg: Hsla,
     active_border: Hsla,
+}
+
+fn resolve_combobox_items(
+    items: &[DropdownItem],
+    dynamic_items: Option<&ComboboxDynamicItemsCallback>,
+    query: &str,
+) -> Vec<DropdownItem> {
+    let mut out = dynamic_items
+        .filter(|_| !query.trim().is_empty())
+        .map(|cb| cb(query))
+        .unwrap_or_default();
+    out.extend(filter_dropdown_items(items, query));
+    out
 }
 
 fn option_label(items: &[DropdownItem], value: &SharedString) -> Option<SharedString> {
@@ -705,7 +727,11 @@ impl RenderOnce for Combobox {
             self.placeholder.clone()
         };
 
-        let filtered = filter_dropdown_items(&self.items, if is_open { &query } else { "" });
+        let filtered = resolve_combobox_items(
+            &self.items,
+            self.dynamic_items.as_ref(),
+            if is_open { &query } else { "" },
+        );
         let flags = enabled_flags(&filtered);
         let values = selectable_values(&filtered);
         let (rows, child_indices, has_descriptions) = flatten_rows(&filtered);
@@ -766,11 +792,16 @@ impl RenderOnce for Combobox {
         }
         if let Some(st) = state.clone() {
             let items = self.items.clone();
+            let dynamic_items = self.dynamic_items.clone();
             let st_change = st.clone();
             let on_open_change_typing = self.on_open_change.clone();
             let expanded_change = self.expanded;
             field = field.on_change(move |next, window, cx| {
-                let next_flags = enabled_flags(&filter_dropdown_items(&items, &next));
+                let next_flags = enabled_flags(&resolve_combobox_items(
+                    &items,
+                    dynamic_items.as_ref(),
+                    &next,
+                ));
                 let next_hl = first_enabled_index(&next_flags);
                 let was_open = st_change.read(cx).open;
                 st_change.update(cx, |s, cx| {
@@ -1078,5 +1109,26 @@ mod tests {
         let combo = Combobox::from_items("fonts", items, Some("Google Sans".into()))
             .on_toggle_favorite(|_, _, _| {});
         assert!(combo.on_toggle_favorite.is_some());
+    }
+
+    #[test]
+    fn resolve_combobox_items_prepends_dynamic_items_only_when_query_non_empty() {
+        let items = vec![DropdownItem::Option(DropdownOption::new("rect", "Rectangle"))];
+        let dyn_cb: ComboboxDynamicItemsCallback = Rc::new(|q| {
+            vec![
+                DropdownItem::group("Share Code"),
+                DropdownItem::Option(DropdownOption::new(format!("share:{q}"), "Import 1 node")),
+            ]
+        });
+
+        let empty = resolve_combobox_items(&items, Some(&dyn_cb), "   ");
+        assert_eq!(empty.len(), 1);
+
+        let non_empty = resolve_combobox_items(&items, Some(&dyn_cb), "abc");
+        assert_eq!(non_empty.len(), 2);
+        match &non_empty[1] {
+            DropdownItem::Option(opt) => assert_eq!(opt.value.as_ref(), "share:abc"),
+            other => panic!("expected Option, got {other:?}"),
+        }
     }
 }

@@ -18,7 +18,7 @@ members = [
 default-members = ["crates/gpui-duckx-story"]
 
 [workspace.package]
-version = "0.5.4"
+version = "0.5.5"
 license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.100"
@@ -43,6 +43,9 @@ smallvec = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+bs58 = "0.5"
+crc32fast = "1"
 lyon_tessellation = "1"
 windows-sys = "0.101"
 rayon = "1"

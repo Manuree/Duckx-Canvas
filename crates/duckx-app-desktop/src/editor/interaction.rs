@@ -528,10 +528,12 @@ impl Editor {
         if self.path_edit.round_open
             || self.path_edit.point_tools_open
             || self.path_edit.reshape_tools_open
+            || self.path_edit.align_open
         {
             self.path_edit.round_open = false;
             self.path_edit.point_tools_open = false;
             self.path_edit.reshape_tools_open = false;
+            self.path_edit.align_open = false;
             cx.notify();
             return;
         }
@@ -678,6 +680,12 @@ impl Editor {
                 | Some(Drag::AsciiPan { .. })
                 | Some(Drag::ComicKnife(_))
         ) {
+            if let Some(Drag::Point(drag)) = &self.drag
+                && let Some(prev) = drag.cancel_selection.clone()
+            {
+                self.path_edit.points = prev;
+                self.path_edit.sync_key_point();
+            }
             self.drag = None;
             self.last_drag_sample = None;
             self.end_snap();
@@ -704,6 +712,10 @@ impl Editor {
             return;
         }
         if self.session.context().mode() == EditorMode::EditPath {
+            if self.path_edit.key_point.take().is_some() {
+                cx.notify();
+                return;
+            }
             self.exit_path_edit();
             cx.notify();
             return;
@@ -1147,7 +1159,7 @@ impl Editor {
         if let Some(transform) = point_transform {
             let (world, keys) = self.prepare_anchor_drag(world, transform, keys);
             if let Some(Drag::Point(drag)) = self.drag.as_mut() {
-                apply_point(drag, world, transform, keys);
+                apply_point(drag, screen, world, transform, keys);
             }
         }
         cx.notify();
@@ -1163,7 +1175,9 @@ impl Editor {
         self.last_drag_sample = None;
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         if self.finish_pen_drag(cx) {
-            self.end_snap();
+            if self.path_edit.pen.is_none() {
+                self.end_snap();
+            }
             cx.notify();
             return;
         }
@@ -1188,9 +1202,11 @@ impl Editor {
                 self.end_snap();
             }
             Some(Drag::Point(drag)) => {
+                let is_inserted = matches!(drag.grab, Grab::InsertedHandle { .. });
+                let was_pulled = matches!(drag.grab, Grab::InsertedHandle { pulled: Some(_) });
                 let moved = (screen.x - drag.start_screen.x).hypot(screen.y - drag.start_screen.y)
                     >= CLICK_PX;
-                if moved {
+                if moved || is_inserted {
                     let world = self.session.context().viewport().screen_to_world(screen);
                     let transform = self
                         .session
@@ -1198,10 +1214,12 @@ impl Editor {
                         .object(drag.id)
                         .map(|object| object.transform());
                     self.drag = Some(Drag::Point(drag));
-                    if let Some(transform) = transform {
+                    if (moved || was_pulled)
+                        && let Some(transform) = transform
+                    {
                         let (world, keys) = self.prepare_anchor_drag(world, transform, keys);
                         if let Some(Drag::Point(drag)) = self.drag.as_mut() {
-                            apply_point(drag, world, transform, keys);
+                            apply_point(drag, screen, world, transform, keys);
                         }
                     }
                     if let Some(Drag::Point(drag)) = self.drag.take() {
@@ -1213,6 +1231,8 @@ impl Editor {
                             coalesce: false,
                         });
                     }
+                } else if let Some(kp) = drag.key_candidate {
+                    self.path_edit.toggle_key_point(kp);
                 }
                 self.end_snap();
             }

@@ -1,8 +1,8 @@
 //! `path.set`, compound path operations, SVG-to-paths conversion, and pathfinder.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use duckx_geom::{FillRule, PathData};
+use duckx_geom::{AnchorRef, FillRule, PathData};
 
 pub use duckx_pathops::PathfinderOp;
 
@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::data::{Document, Payload, VectorPath};
 use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
-use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
+use crate::ops::{AlignKind, CommittedEdit, DistributeKind, OneShot, OpReject, OpResult};
 use crate::session::Session;
 
 /// Writes `path` onto `id` and shifts the local box so its bounds minimum is the origin.
@@ -816,6 +816,240 @@ impl OneShot for SetPathFillRule {
             }],
         );
         OpResult::Done(())
+    }
+}
+
+/// Merges adjacent anchors, closes an open contour from its endpoints, or welds two open contours.
+///
+/// Returns the resulting merged [`AnchorRef`] positions in a single undo step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergePathPoints {
+    pub id: ObjectId,
+    pub points: Vec<AnchorRef>,
+}
+
+impl OneShot for MergePathPoints {
+    type Output = Vec<AnchorRef>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(
+            document.object_payload(self.id),
+            Some(Payload::Path(path)) if path.can_merge_anchors(&self.points)
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<AnchorRef>> {
+        let Some(Payload::Path(mut path)) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(merged) = path.merge_anchors(&self.points) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if !path.is_valid() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        match execute_set_path(session, self.id, path, None, false) {
+            OpResult::Done(()) => OpResult::Done(merged),
+            OpResult::Rejected(r) => OpResult::Rejected(r),
+        }
+    }
+}
+
+fn valid_anchor(path: &VectorPath, anchor: AnchorRef) -> bool {
+    path.geometry
+        .subpath(anchor.contour)
+        .is_some_and(|sp| anchor.anchor < sp.points.len())
+}
+
+fn unique_valid_anchors(path: &VectorPath, points: &[AnchorRef]) -> Vec<AnchorRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &p in points {
+        if valid_anchor(path, p) && seen.insert((p.contour, p.anchor)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Aligns 2 or more anchors of a `Payload::Path` object along a world-space edge or center axis,
+/// or pins `key_point` stationary and aligns all other selected anchors to its world coordinate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlignPathPoints {
+    pub id: ObjectId,
+    pub points: Vec<AnchorRef>,
+    pub kind: AlignKind,
+    pub key_point: Option<AnchorRef>,
+}
+
+impl OneShot for AlignPathPoints {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let Some(Payload::Path(path)) = document.object_payload(self.id) else {
+            return false;
+        };
+        let refs = unique_valid_anchors(&path, &self.points);
+        match self.key_point {
+            Some(kp) => {
+                valid_anchor(&path, kp)
+                    && if refs.contains(&kp) {
+                        refs.len() >= 2
+                    } else {
+                        !refs.is_empty()
+                    }
+            }
+            None => refs.len() >= 2,
+        }
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(transform) = session.document.object(self.id).map(|o| o.transform()) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(Payload::Path(mut path)) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let refs = unique_valid_anchors(&path, &self.points);
+        let pivot = path.size();
+        let horizontal = matches!(
+            self.kind,
+            AlignKind::Left | AlignKind::CenterH | AlignKind::Right
+        );
+        let target = if let Some(kp) = self.key_point {
+            if !valid_anchor(&path, kp) {
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+            let has_other = if refs.contains(&kp) {
+                refs.len() >= 2
+            } else {
+                !refs.is_empty()
+            };
+            if !has_other {
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+            let local = path.geometry.subpaths[kp.contour].points[kp.anchor].anchor;
+            let kw = transform.map_point(Vec2::new(local.x as f32, local.y as f32), pivot);
+            if horizontal { kw.x } else { kw.y }
+        } else {
+            if refs.len() < 2 {
+                return OpResult::Rejected(OpReject::PollFailed);
+            }
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for &a in &refs {
+                let local = path.geometry.subpaths[a.contour].points[a.anchor].anchor;
+                let w = transform.map_point(Vec2::new(local.x as f32, local.y as f32), pivot);
+                min_x = min_x.min(w.x);
+                max_x = max_x.max(w.x);
+                min_y = min_y.min(w.y);
+                max_y = max_y.max(w.y);
+            }
+            match self.kind {
+                AlignKind::Left => min_x,
+                AlignKind::CenterH => (min_x + max_x) * 0.5,
+                AlignKind::Right => max_x,
+                AlignKind::Top => min_y,
+                AlignKind::CenterV => (min_y + max_y) * 0.5,
+                AlignKind::Bottom => max_y,
+            }
+        };
+        for a in refs {
+            if Some(a) == self.key_point {
+                continue;
+            }
+            let sp = &path.geometry.subpaths[a.contour];
+            let local = sp.points[a.anchor].anchor;
+            let mut w = transform.map_point(Vec2::new(local.x as f32, local.y as f32), pivot);
+            if horizontal {
+                w.x = target;
+            } else {
+                w.y = target;
+            }
+            let next_local = transform.unmap_point(w, pivot);
+            let pt = &mut path.geometry.subpaths[a.contour].points[a.anchor];
+            pt.anchor = duckx_geom::Point::new(f64::from(next_local.x), f64::from(next_local.y));
+        }
+        execute_set_path(session, self.id, path, None, false)
+    }
+}
+
+/// Distributes 3 or more anchors of a `Payload::Path` evenly along world X or Y.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistributePathPoints {
+    pub id: ObjectId,
+    pub points: Vec<AnchorRef>,
+    pub kind: DistributeKind,
+}
+
+impl OneShot for DistributePathPoints {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let Some(Payload::Path(path)) = document.object_payload(self.id) else {
+            return false;
+        };
+        unique_valid_anchors(&path, &self.points).len() >= 3
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(transform) = session.document.object(self.id).map(|o| o.transform()) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Some(Payload::Path(mut path)) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let refs = unique_valid_anchors(&path, &self.points);
+        if refs.len() < 3 {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let pivot = path.size();
+        let mut items: Vec<(AnchorRef, Vec2)> = refs
+            .into_iter()
+            .map(|a| {
+                let local = path.geometry.subpaths[a.contour].points[a.anchor].anchor;
+                let w = transform.map_point(Vec2::new(local.x as f32, local.y as f32), pivot);
+                (a, w)
+            })
+            .collect();
+        let horizontal = matches!(self.kind, DistributeKind::Horizontal);
+        items.sort_by(|(ra, wa), (rb, wb)| {
+            let coord_cmp = if horizontal {
+                wa.x.total_cmp(&wb.x)
+            } else {
+                wa.y.total_cmp(&wb.y)
+            };
+            coord_cmp.then_with(|| (ra.contour, ra.anchor).cmp(&(rb.contour, rb.anchor)))
+        });
+        let n = items.len();
+        let first_val = if horizontal {
+            items[0].1.x
+        } else {
+            items[0].1.y
+        };
+        let last_val = if horizontal {
+            items[n - 1].1.x
+        } else {
+            items[n - 1].1.y
+        };
+        let span = last_val - first_val;
+        if span.abs() > 1e-4 {
+            let denom = (n - 1) as f32;
+            for (idx, (a, mut w)) in items.into_iter().enumerate().take(n - 1).skip(1) {
+                let target = first_val + span * (idx as f32 / denom);
+                if horizontal {
+                    w.x = target;
+                } else {
+                    w.y = target;
+                }
+                let local = transform.unmap_point(w, pivot);
+                let pt = &mut path.geometry.subpaths[a.contour].points[a.anchor];
+                pt.anchor = duckx_geom::Point::new(f64::from(local.x), f64::from(local.y));
+            }
+        }
+        execute_set_path(session, self.id, path, None, false)
     }
 }
 
@@ -2078,5 +2312,240 @@ mod tests {
             OpResult::Rejected(OpReject::PollFailed)
         ));
         assert_eq!(session.history().len(), history_before);
+    }
+
+    #[test]
+    fn merge_path_points_closes_open_path_and_undoes_cleanly() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let path = VectorPath::from_parts(
+            vec![
+                crate::data::PathPoint::corner(Vec2::new(0.0, 0.0)),
+                crate::data::PathPoint::corner(Vec2::new(60.0, 0.0)),
+                crate::data::PathPoint::corner(Vec2::new(4.0, 40.0)),
+            ],
+            false,
+        );
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Open".into(),
+            object: NewObject::Path(path),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 30.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+        let OpResult::Done(merged) = session.exec(MergePathPoints {
+            id,
+            points: vec![
+                AnchorRef {
+                    contour: 0,
+                    anchor: 0,
+                },
+                AnchorRef {
+                    contour: 0,
+                    anchor: 2,
+                },
+            ],
+        }) else {
+            panic!("merge points");
+        };
+        assert_eq!(
+            merged,
+            vec![AnchorRef {
+                contour: 0,
+                anchor: 0
+            }]
+        );
+        let Payload::Path(after) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!(after.primary_closed());
+        assert_eq!(after.primary_points().len(), 2);
+        assert!(session.undo());
+        let Payload::Path(restored) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!(!restored.primary_closed());
+        assert_eq!(restored.primary_points().len(), 3);
+    }
+
+    #[test]
+    fn align_and_distribute_path_points_work_in_world_space_and_undo() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let path = VectorPath::from_parts(
+            vec![
+                crate::data::PathPoint::corner(Vec2::new(0.0, 0.0)),
+                crate::data::PathPoint::corner(Vec2::new(20.0, 40.0)),
+                crate::data::PathPoint::corner(Vec2::new(80.0, 10.0)),
+                crate::data::PathPoint::corner(Vec2::new(80.0, 80.0)),
+            ],
+            false,
+        );
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Poly".into(),
+            object: NewObject::Path(path),
+            transform: Transform2D {
+                translation: Vec2::new(10.0, 10.0),
+                rotation: std::f32::consts::FRAC_PI_4,
+                scale: Vec2::new(1.5, 0.75),
+            },
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+        let pts = vec![
+            AnchorRef {
+                contour: 0,
+                anchor: 0,
+            },
+            AnchorRef {
+                contour: 0,
+                anchor: 1,
+            },
+            AnchorRef {
+                contour: 0,
+                anchor: 2,
+            },
+        ];
+        assert!(matches!(
+            session.exec(AlignPathPoints {
+                id,
+                points: pts.clone(),
+                kind: AlignKind::Top,
+                key_point: None,
+            }),
+            OpResult::Done(())
+        ));
+        let obj = session.document().object(id).unwrap();
+        let Payload::Path(aligned) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        let ys: Vec<f32> = [0, 1, 2]
+            .into_iter()
+            .map(|i| {
+                let p = aligned.primary_points()[i].anchor;
+                obj.transform().map_point(p, aligned.size()).y
+            })
+            .collect();
+        assert!((ys[0] - ys[1]).abs() < 1e-3);
+        assert!((ys[1] - ys[2]).abs() < 1e-3);
+
+        assert!(matches!(
+            session.exec(DistributePathPoints {
+                id,
+                points: pts,
+                kind: DistributeKind::Horizontal,
+            }),
+            OpResult::Done(())
+        ));
+        let obj = session.document().object(id).unwrap();
+        let Payload::Path(dist) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        let mut xs: Vec<f32> = [0, 1, 2]
+            .into_iter()
+            .map(|i| {
+                let p = dist.primary_points()[i].anchor;
+                obj.transform().map_point(p, dist.size()).x
+            })
+            .collect();
+        xs.sort_by(f32::total_cmp);
+        assert!(((xs[1] - xs[0]) - (xs[2] - xs[1])).abs() < 1e-3);
+        assert!(session.undo());
+        assert!(session.undo());
+        let Payload::Path(orig) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!((orig.primary_points()[1].anchor.y - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn align_path_points_to_key_point_keeps_key_stationary_and_undoes() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let path = VectorPath::from_parts(
+            vec![
+                crate::data::PathPoint::corner(Vec2::new(0.0, 0.0)),
+                crate::data::PathPoint::corner(Vec2::new(35.0, 25.0)),
+                crate::data::PathPoint::corner(Vec2::new(90.0, 70.0)),
+            ],
+            false,
+        );
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Tri".into(),
+            object: NewObject::Path(path),
+            transform: Transform2D {
+                translation: Vec2::new(15.0, 20.0),
+                rotation: 0.35,
+                scale: Vec2::new(1.2, 0.9),
+            },
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+        let key = AnchorRef {
+            contour: 0,
+            anchor: 1,
+        };
+        let tf_before = session.document().object(id).unwrap().transform();
+        let Payload::Path(path_before) = session.document().object_payload(id).unwrap() else {
+            panic!("path");
+        };
+        let key_world_before =
+            tf_before.map_point(path_before.primary_points()[1].anchor, path_before.size());
+        let orig_p0 =
+            tf_before.map_point(path_before.primary_points()[0].anchor, path_before.size());
+
+        let pts = vec![
+            AnchorRef {
+                contour: 0,
+                anchor: 0,
+            },
+            key,
+            AnchorRef {
+                contour: 0,
+                anchor: 2,
+            },
+        ];
+        assert!(matches!(
+            session.exec(AlignPathPoints {
+                id,
+                points: pts.clone(),
+                kind: AlignKind::Left,
+                key_point: Some(key),
+            }),
+            OpResult::Done(())
+        ));
+        let obj_after = session.document().object(id).unwrap();
+        let Payload::Path(path_after) = session.document().object_payload(id).unwrap() else {
+            panic!("path");
+        };
+        let xs: Vec<f32> = [0, 1, 2]
+            .into_iter()
+            .map(|i| {
+                obj_after
+                    .transform()
+                    .map_point(path_after.primary_points()[i].anchor, path_after.size())
+                    .x
+            })
+            .collect();
+        let key_world_after = obj_after
+            .transform()
+            .map_point(path_after.primary_points()[1].anchor, path_after.size());
+        assert!((key_world_after.x - key_world_before.x).abs() < 1e-3);
+        assert!((key_world_after.y - key_world_before.y).abs() < 1e-3);
+        assert!((xs[0] - key_world_before.x).abs() < 1e-3);
+        assert!((xs[2] - key_world_before.x).abs() < 1e-3);
+
+        assert!(session.undo());
+        let obj_undo = session.document().object(id).unwrap();
+        let Payload::Path(path_undo) = session.document().object_payload(id).unwrap() else {
+            panic!("path");
+        };
+        let p0 = obj_undo
+            .transform()
+            .map_point(path_undo.primary_points()[0].anchor, path_undo.size());
+        assert!((p0.x - orig_p0.x).abs() < 1e-3);
     }
 }

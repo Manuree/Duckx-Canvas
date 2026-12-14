@@ -13,8 +13,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use duckx_core::{
-    Aabb, Command, Document, FsPolicy, LintOptions, LoadedPackage, ObjectId, ObjectInspect,
-    Payload, SaveOptions, Session, Vec2, canonical_kind_name, inspect_document, inspect_object,
+    Aabb, Command, Document, FsPolicy, ImportSharedNodes, LintOptions, LoadedPackage, ObjectId,
+    ObjectInspect, Payload, SaveOptions, Session, ShareEncodeOptions, Vec2, canonical_kind_name,
+    decode_node_share_code, encode_nodes_share_code, inspect_document, inspect_object,
     lint_document, load_duckx_package, save_duckx_to_path,
 };
 #[cfg(feature = "render")]
@@ -162,6 +163,9 @@ USAGE:
   duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
   duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
   duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp> [--format <png|jpeg|tiff|exr|webp|bmp>] [--json]
+  duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
+  duckx-cli share decode <code> [--json]
+  duckx-cli share import <file.duckx> <code> [--x <f32>] [--y <f32>] [--out <out.duckx>] [--create] [--json]
   duckx-cli ocr <image-path> [--json]
   duckx-cli mcp [--file <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
   duckx-cli --help
@@ -190,6 +194,7 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
         "image" => cmd_image_dispatch(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "render-node" => cmd_render_node(&args[1..]),
+        "share" => cmd_share(&args[1..]),
         "ocr" => cmd_ocr(&args[1..]),
         "mcp" => {
             let _ = mcp::parse_mcp_args(&args[1..])?;
@@ -1444,6 +1449,332 @@ fn cmd_ocr(_args: &[String]) -> Result<String, CliError> {
     ))
 }
 
+fn cmd_share(args: &[String]) -> Result<String, CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(CliError::usage(
+            "Missing subcommand for `share` (expected `encode`, `decode`, or `import`)",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "encode" => cmd_share_encode(rest),
+        "decode" => cmd_share_decode(rest),
+        "import" => cmd_share_import(rest),
+        other => Err(CliError::usage(format!(
+            "Unknown `share` subcommand `{other}` (expected `encode`, `decode`, or `import`)"
+        ))),
+    }
+}
+
+fn cmd_share_encode(args: &[String]) -> Result<String, CliError> {
+    let mut file: Option<PathBuf> = None;
+    let mut keys: Vec<String> = Vec::new();
+    let mut all_nodes = false;
+    let mut keep_local_paths = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--keys" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--keys`"))?;
+                for part in v.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        keys.push(trimmed.to_string());
+                    }
+                }
+            }
+            "--all" => all_nodes = true,
+            "--keep-local-paths" => keep_local_paths = true,
+            "--json" => as_json = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `share encode`"
+                )));
+            }
+            arg => {
+                if file.is_none() {
+                    file = Some(PathBuf::from(arg));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `share encode`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if !keys.is_empty() && all_nodes {
+        return Err(CliError::usage(
+            "`--keys` and `--all` are mutually exclusive for `share encode`",
+        ));
+    }
+
+    let file = file.ok_or_else(|| CliError::usage("Missing <file.duckx> for `share encode`"))?;
+    let loaded = load_package_from_path(&file)?;
+
+    let selection: Vec<ObjectId> = if keys.is_empty() {
+        loaded
+            .document
+            .stack_order()
+            .into_iter()
+            .filter(|&id| matches!(loaded.document.object_payload(id), Some(Payload::Node(_))))
+            .collect()
+    } else {
+        let mut out = Vec::with_capacity(keys.len());
+        for k in &keys {
+            let id = loaded
+                .document
+                .object_by_key(k)
+                .ok_or_else(|| CliError::not_found(format!("Object key `{k}` not found")))?;
+            out.push(id);
+        }
+        out
+    };
+
+    let output = encode_nodes_share_code(
+        &loaded.document,
+        &selection,
+        ShareEncodeOptions { keep_local_paths },
+    )
+    .map_err(|e| CliError::exec(e.to_string()))?;
+
+    if as_json {
+        serde_json::to_string_pretty(&output).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(output.code)
+    }
+}
+
+fn cmd_share_decode(args: &[String]) -> Result<String, CliError> {
+    let mut code: Option<String> = None;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{a}` for `share decode`"
+                )));
+            }
+            a => {
+                if code.is_none() {
+                    code = Some(a.to_string());
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `share decode`",
+                    ));
+                }
+            }
+        }
+    }
+
+    let code = code.ok_or_else(|| CliError::usage("Missing <code> for `share decode`"))?;
+    let graph = decode_node_share_code(&code).map_err(|e| CliError::parse(e.to_string()))?;
+    let summary = shared_graph_summary_json(&graph);
+    if as_json {
+        serde_json::to_string_pretty(&summary).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        let mut out = format!(
+            "Share v{}: {} nodes, {} connections ({:.0}x{:.0})\n",
+            graph.version,
+            graph.nodes.len(),
+            graph.connections.len(),
+            graph.bounds_size.x,
+            graph.bounds_size.y
+        );
+        for (idx, n) in graph.nodes.iter().enumerate() {
+            out.push_str(&format!(
+                "  [{idx}] {} (node:{}) at ({:.0}, {:.0})\n",
+                n.name,
+                n.payload.kind().as_str(),
+                n.position.x,
+                n.position.y
+            ));
+        }
+        for c in &graph.connections {
+            out.push_str(&format!(
+                "  wire [{}].{} -> [{}].{}\n",
+                c.from_node,
+                c.from_socket.as_str(),
+                c.to_node,
+                c.to_socket.as_str()
+            ));
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn shared_graph_summary_json(graph: &duckx_core::SharedNodeGraph) -> serde_json::Value {
+    let nodes: Vec<serde_json::Value> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, n)| {
+            serde_json::json!({
+                "index": index,
+                "name": n.name,
+                "kind": n.payload.kind().as_str(),
+                "x": n.position.x,
+                "y": n.position.y,
+                "parent": n.parent,
+                "collapsed": n.payload.collapsed,
+            })
+        })
+        .collect();
+    let connections: Vec<serde_json::Value> = graph
+        .connections
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "from_node": c.from_node,
+                "from_socket": c.from_socket.as_str(),
+                "to_node": c.to_node,
+                "to_socket": c.to_socket.as_str(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "version": graph.version,
+        "node_count": graph.nodes.len(),
+        "connection_count": graph.connections.len(),
+        "bounds_size": { "x": graph.bounds_size.x, "y": graph.bounds_size.y },
+        "nodes": nodes,
+        "connections": connections,
+    })
+}
+
+fn cmd_share_import(args: &[String]) -> Result<String, CliError> {
+    let mut input: Option<PathBuf> = None;
+    let mut code: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut create = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--x" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--x`"))?;
+                x = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| CliError::usage("Invalid finite number for `--x`"))?;
+            }
+            "--y" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--y`"))?;
+                y = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| CliError::usage("Invalid finite number for `--y`"))?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
+                out_path = Some(PathBuf::from(v));
+            }
+            "--create" => create = true,
+            "--json" => as_json = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `share import`"
+                )));
+            }
+            arg => {
+                if input.is_none() {
+                    input = Some(PathBuf::from(arg));
+                } else if code.is_none() {
+                    code = Some(arg.to_string());
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `share import`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or_else(|| CliError::usage("Missing <file.duckx> for `share import`"))?;
+    let code = code.ok_or_else(|| CliError::usage("Missing <code> for `share import`"))?;
+    let out_path = out_path.unwrap_or_else(|| input.clone());
+
+    let graph = decode_node_share_code(&code).map_err(|e| CliError::parse(e.to_string()))?;
+    let conn_count = graph.connections.len();
+
+    let mut session = Session::new(Vec2::new(1280.0, 720.0));
+    let saved_view = if create && !input.exists() {
+        None
+    } else {
+        let loaded = load_package_from_path(&input)?;
+        session.replace_document(loaded.document);
+        session.select_set(loaded.selection);
+        loaded.view.and_then(|v| match v {
+            duckx_core::LoadedView::WorldCenter(sv) => Some(sv),
+            _ => None,
+        })
+    };
+
+    let inserted = match session.exec(ImportSharedNodes {
+        graph,
+        anchor_center: Vec2::new(x, y),
+    }) {
+        duckx_core::OpResult::Done(ids) => ids,
+        duckx_core::OpResult::Rejected(r) => {
+            return Err(CliError::exec(format!("share import rejected: {r:?}")));
+        }
+    };
+
+    let keys: Vec<String> = inserted
+        .iter()
+        .filter_map(|&id| session.document().object(id).map(|o| o.key().to_string()))
+        .collect();
+
+    let options = SaveOptions {
+        view: saved_view,
+        selection: session.selection().iter().collect(),
+        app_name: Some("duckx-cli".to_string()),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    save_duckx_to_path(&out_path, session.document(), options)
+        .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", out_path.display())))?;
+
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "node_count": keys.len(),
+            "connection_count": conn_count,
+            "keys": keys,
+            "out": out_path.display().to_string(),
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(format!(
+            "Imported {} nodes and {} connections into {}",
+            keys.len(),
+            conn_count,
+            out_path.display()
+        ))
+    }
+}
+
 #[cfg(feature = "ocr")]
 fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
     let mut image_path: Option<PathBuf> = None;
@@ -2112,6 +2443,203 @@ mod tests {
 
         let lint_ok = run_args(&["lint".into(), clean_doc.display().to_string()]).unwrap();
         assert_eq!(lint_ok, "OK lint: 0 findings");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_share_encode_decode_import_and_batch_command_works_without_render() {
+        let dir = temp_dir("share");
+        let src_doc = dir.join("src.duckx");
+        let dst_doc = dir.join("dst.duckx");
+        let cmds_path = dir.join("cmds.json");
+
+        std::fs::write(
+            &cmds_path,
+            r#"[
+                { "cmd": "add_node", "name": "SrcVal", "kind": "value", "params": { "value": 7.5 }, "x": 100, "y": 50, "as": "v" },
+                { "cmd": "add_node", "name": "SrcMath", "kind": "math", "params": { "op": "mul", "a": 1.0, "b": 3.0 }, "x": 400, "y": 50, "as": "m" },
+                { "cmd": "connect_by_keys", "from_key": "$v", "from_socket": "value", "to_key": "$m", "to_socket": "a" }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            src_doc.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let encoded_json = run_args(&[
+            "share".into(),
+            "encode".into(),
+            src_doc.display().to_string(),
+            "--all".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let encoded: serde_json::Value = serde_json::from_str(&encoded_json).unwrap();
+        let code = encoded["code"].as_str().unwrap().to_string();
+        assert_eq!(encoded["node_count"].as_u64(), Some(2));
+        assert_eq!(encoded["connection_count"].as_u64(), Some(1));
+
+        let decoded_json = run_args(&[
+            "share".into(),
+            "decode".into(),
+            format!("https://duckx.app/canvas#share={code}"),
+            "--json".into(),
+        ])
+        .unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&decoded_json).unwrap();
+        assert_eq!(decoded["node_count"].as_u64(), Some(2));
+        assert_eq!(decoded["connection_count"].as_u64(), Some(1));
+
+        let imported_json = run_args(&[
+            "share".into(),
+            "import".into(),
+            dst_doc.display().to_string(),
+            code.clone(),
+            "--create".into(),
+            "--x".into(),
+            "250".into(),
+            "--y".into(),
+            "150".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let imported: serde_json::Value = serde_json::from_str(&imported_json).unwrap();
+        assert_eq!(imported["node_count"].as_u64(), Some(2));
+        assert_eq!(imported["connection_count"].as_u64(), Some(1));
+
+        // Batch `import_share_code` with `"as"` alias
+        let batch_doc = dir.join("batch.duckx");
+        let batch_cmds = dir.join("batch_cmds.json");
+        std::fs::write(
+            &batch_cmds,
+            serde_json::json!([
+                { "cmd": "import_share_code", "code": code, "x": 0.0, "y": 0.0, "as": "grp" },
+                { "cmd": "rename_by_key", "key": "$grp[0]", "name": "RenamedVal" }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            batch_doc.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            batch_cmds.display().to_string(),
+        ])
+        .unwrap();
+        let loaded = load_package_from_path(&batch_doc).unwrap();
+        assert_eq!(loaded.document.object_count(), 2);
+        assert_eq!(loaded.document.connection_count(), 1);
+        assert!(
+            loaded
+                .document
+                .objects_by_name("RenamedVal")
+                .len()
+                == 1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_render_node_composites_and_reorders_blending_layers() {
+        let dir = temp_dir("render_node_blend_layers");
+        let doc_path = dir.join("layers.duckx");
+        let cmd_path = dir.join("graph.json");
+        let reorder_path = dir.join("reorder.json");
+        let out_before = dir.join("before.png");
+        let out_after = dir.join("after.png");
+
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_node", "name": "Base", "kind": "rgb_color", "params": { "r": 255.0, "g": 255.0, "b": 255.0 }, "as": "base" },
+                { "cmd": "add_node", "name": "Red", "kind": "rgb_color", "params": { "r": 200.0, "g": 0.0, "b": 0.0 }, "as": "red" },
+                { "cmd": "add_node", "name": "Blue", "kind": "rgb_color", "params": { "r": 0.0, "g": 0.0, "b": 220.0 }, "as": "blue" },
+                {
+                    "cmd": "add_node",
+                    "name": "Layers",
+                    "kind": "blending_effect",
+                    "params": {
+                        "layers": [
+                            { "name": "Base", "mode": "normal", "opacity": 100.0 },
+                            { "name": "Red Bottom", "mode": "normal", "opacity": 100.0 },
+                            { "name": "Blue Top", "mode": "normal", "opacity": 100.0 }
+                        ]
+                    },
+                    "as": "layers"
+                },
+                { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+                { "cmd": "connect_by_keys", "from_key": "$base", "from_socket": "image", "to_key": "$layers", "to_socket": "image_a" },
+                { "cmd": "connect_by_keys", "from_key": "$red", "from_socket": "image", "to_key": "$layers", "to_socket": "image_b" },
+                { "cmd": "connect_by_keys", "from_key": "$blue", "from_socket": "image", "to_key": "$layers", "to_socket": "layer_2" },
+                { "cmd": "connect_by_keys", "from_key": "$layers", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+            ]"#,
+        )
+        .unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+
+        run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_before.display().to_string(),
+        ])
+        .unwrap();
+        let px_before = duckx_render::decode_image_bytes(&std::fs::read(&out_before).unwrap()).unwrap();
+        assert_eq!(&px_before.rgba[..4], &[0, 0, 220, 255]);
+
+        let loaded_doc = load_package_from_path(&doc_path).unwrap().document;
+        let layers_id = loaded_doc.objects_by_name("Layers")[0];
+        let key_str = loaded_doc.object(layers_id).unwrap().key().to_string();
+        std::fs::write(
+            &reorder_path,
+            serde_json::json!([
+                { "cmd": "reorder_blend_layer", "key": key_str, "from_index": 1, "to_index": 2 }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            reorder_path.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+
+        run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_after.display().to_string(),
+        ])
+        .unwrap();
+        let px_after = duckx_render::decode_image_bytes(&std::fs::read(&out_after).unwrap()).unwrap();
+        assert_eq!(&px_after.rgba[..4], &[200, 0, 0, 255]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

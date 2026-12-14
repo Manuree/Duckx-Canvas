@@ -15,11 +15,11 @@ use gpui::{
 };
 use gpui_duckx_primitives::{
     Badge, Button, ButtonSize, ButtonVariant, Checkbox, ColorPicker, Divider, Dropdown,
-    DropdownItem, DropdownOption, Icon, IconVariant, NumberInput, ProgressBar, Row,
-    SegmentedControl, SegmentedOption, SegmentedOrientation, Slider, Switch, Text, TextInput,
-    Tooltip, VectorInput, VectorOrientation, to_hsla,
+    DropdownItem, DropdownOption, Frame, Icon, IconVariant, NumberInput, ProgressBar, Row,
+    SegmentedControl, SegmentedOption, SegmentedOrientation, Slider, SurfaceKind, Switch, Text,
+    TextInput, Tooltip, VectorInput, VectorOrientation, to_hsla,
 };
-use gpui_duckx_theme::{Color, ColorFill, Density, FrameTier, LinearGradient, Theme};
+use gpui_duckx_theme::{Color, ColorFill, Density, Elevation, FrameTier, LinearGradient, Theme};
 
 use crate::nodes::{DrivenBadge, SocketDefUi, SocketDirectionUi, SocketTypeUi};
 
@@ -1273,6 +1273,7 @@ pub struct NodeFloat {
     unit: SharedString,
     presentation: NodeFloatPresentation,
     show_steppers: bool,
+    compact_digits: Option<usize>,
     signed: bool,
     scrub_speed: f32,
     focus_handle: Option<FocusHandle>,
@@ -1291,6 +1292,7 @@ impl NodeFloat {
             unit: "".into(),
             presentation: NodeFloatPresentation::NumberField,
             show_steppers: true,
+            compact_digits: None,
             signed: false,
             scrub_speed: 1.0,
             focus_handle: None,
@@ -1337,6 +1339,12 @@ impl NodeFloat {
         self
     }
 
+    /// Sizes the number field to fit `digits` characters cleanly (like `ObjectBarNumber`).
+    pub fn compact_digits(mut self, digits: usize) -> Self {
+        self.compact_digits = Some(digits.max(1));
+        self
+    }
+
     pub fn signed(mut self, signed: bool) -> Self {
         self.signed = signed;
         self
@@ -1361,13 +1369,13 @@ impl NodeFloat {
         &self,
         id: SharedString,
         embedded_label: Option<SharedString>,
-        disabled: bool,
+        tip_override: Option<(Option<SharedString>, Option<SharedString>)>,
         driven: bool,
-        interactive: bool,
         ctx: &NodeFieldContext<'_>,
     ) -> NumberInput {
+        let disabled = self.meta.disabled || ctx.node_disabled;
+        let interactive = !disabled && !driven && !ctx.pass_through_clicks;
         let mut num = NumberInput::new(id, self.value, self.range.clone())
-            .fill_width()
             .compact()
             .step(self.step)
             .precision(self.precision)
@@ -1379,6 +1387,16 @@ impl NodeFloat {
             .theme(ctx.theme.clone())
             .density(ctx.density);
 
+        if let Some(digits) = self.compact_digits {
+            num = num.width(NumberInput::compact_digits_width(
+                digits,
+                ctx.theme,
+                ctx.density,
+            ));
+        } else {
+            num = num.fill_width();
+        }
+
         if !self.unit.is_empty() {
             num = num.unit(self.unit.clone());
         }
@@ -1387,11 +1405,15 @@ impl NodeFloat {
         } else {
             num = num.show_label(false);
         }
-        if let Some(ref tip) = self.meta.tooltip {
-            num = num.tooltip(tip.clone());
+        let (tip_title, tip_desc) = match tip_override {
+            Some(pair) => pair,
+            None => (self.meta.tooltip.clone(), self.meta.tooltip_description.clone()),
+        };
+        if let Some(tip) = tip_title {
+            num = num.tooltip(tip);
         }
-        if let Some(ref desc) = self.meta.tooltip_description {
-            num = num.tooltip_description(desc.clone());
+        if let Some(desc) = tip_desc {
+            num = num.tooltip_description(desc);
         }
         if let Some(ref handle) = self.focus_handle {
             num = num.focus_handle(handle.clone());
@@ -1456,9 +1478,37 @@ impl NodeFloat {
             None
         };
 
+        let compact_bare = self.compact_digits.is_some()
+            && self.presentation == NodeFloatPresentation::NumberField
+            && self.meta.layout != NodeFieldLayout::Stacked
+            && !self.meta.show_label;
+
+        if compact_bare {
+            let tip_pair = effective_tooltip_pair(&self.meta, driven, driven_source.as_ref());
+            let num = self
+                .build_number_input(field_id.clone(), None, Some(tip_pair), driven, ctx)
+                .into_any_element();
+            let mut row = div()
+                .id(SharedString::from(format!("{field_id}-compact")))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(ctx.theme.frame.gap(FrameTier::Small)))
+                .when(!ctx.pass_through_clicks, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                })
+                .child(num);
+            if let Some(expose) = build_expose_button(ctx, &self.meta, &field_id) {
+                row = row.child(div().flex_shrink_0().child(expose));
+            }
+            row = attach_field_context_menu(row, ctx, &self.meta, driven, true);
+            return Some(row.into_any_element());
+        }
+
         let control = match self.presentation {
             NodeFloatPresentation::NumberField => self
-                .build_number_input(field_id, embedded_label, disabled, driven, interactive, ctx)
+                .build_number_input(field_id, embedded_label, None, driven, ctx)
                 .into_any_element(),
             NodeFloatPresentation::Slider => self
                 .build_slider(field_id, disabled, driven, interactive, ctx)
@@ -1467,9 +1517,8 @@ impl NodeFloat {
                 let num = self.build_number_input(
                     field_id.clone(),
                     embedded_label,
-                    disabled,
+                    None,
                     driven,
-                    interactive,
                     ctx,
                 );
                 let slider = self.build_slider(
@@ -1522,6 +1571,8 @@ pub struct NodeString {
     invalid: bool,
     error_message: Option<SharedString>,
     max_len: Option<usize>,
+    double_click_to_edit: bool,
+    dimmed: bool,
     focus_handle: Option<FocusHandle>,
     on_change: Option<TextCallback>,
     on_submit: Option<TextCallback>,
@@ -1543,6 +1594,8 @@ impl NodeString {
             invalid: false,
             error_message: None,
             max_len: None,
+            double_click_to_edit: false,
+            dimmed: false,
             focus_handle: None,
             on_change: None,
             on_submit: None,
@@ -1596,6 +1649,18 @@ impl NodeString {
         self
     }
 
+    /// Shows static text until double-clicked, then edits inline (`Enter`/blur commits, `Esc` cancels).
+    pub fn double_click_to_edit(mut self, enabled: bool) -> Self {
+        self.double_click_to_edit = enabled;
+        self
+    }
+
+    /// Reduces text opacity (for hidden/inactive items) while preserving interaction.
+    pub fn dimmed(mut self, dimmed: bool) -> Self {
+        self.dimmed = dimmed;
+        self
+    }
+
     pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
         self.focus_handle = Some(handle);
         self
@@ -1644,46 +1709,66 @@ impl NodeString {
         });
 
         let has_error = self.invalid || self.error_message.is_some();
-        let mut input = TextInput::new(field_id, self.value)
-            .compact()
-            .placeholder(self.placeholder)
-            .clearable(self.clearable)
-            .mono(self.mono)
-            .select_all_on_focus(self.select_all_on_focus)
-            .invalid(has_error)
-            .disabled(disabled)
-            .driven(driven)
-            .theme(ctx.theme.clone())
-            .density(ctx.density);
+        let control = if self.double_click_to_edit {
+            InlineEditableString {
+                id: field_id,
+                value: self.value,
+                placeholder: self.placeholder,
+                mono: self.mono,
+                dimmed: self.dimmed,
+                disabled,
+                driven,
+                interactive,
+                max_len: self.max_len,
+                focus_handle: self.focus_handle,
+                on_change: self.on_change,
+                theme: ctx.theme.clone(),
+                density: ctx.density,
+            }
+            .into_any_element()
+        } else {
+            let mut input = TextInput::new(field_id, self.value)
+                .compact()
+                .placeholder(self.placeholder)
+                .clearable(self.clearable)
+                .mono(self.mono)
+                .select_all_on_focus(self.select_all_on_focus)
+                .invalid(has_error)
+                .disabled(disabled)
+                .driven(driven)
+                .theme(ctx.theme.clone())
+                .density(ctx.density);
 
-        if let Some(ic) = self.icon {
-            input = input.icon(ic);
-        }
-        if let Some(handle) = self.focus_handle {
-            input = input.focus_handle(handle);
-        }
-        if interactive {
-            if let Some(cb) = self.on_change {
-                let max_len = self.max_len;
-                input = input.on_change(move |mut next, w, cx| {
-                    if let Some(limit) = max_len
-                        && next.chars().count() > limit
-                    {
-                        next = next.chars().take(limit).collect();
-                    }
-                    cb(next, w, cx);
-                });
+            if let Some(ic) = self.icon {
+                input = input.icon(ic);
             }
-            if let Some(cb) = self.on_submit {
-                input = input.on_submit(move |s, w, cx| cb(s, w, cx));
+            if let Some(handle) = self.focus_handle {
+                input = input.focus_handle(handle);
             }
-            if let Some(cb) = self.on_blur {
-                input = input.on_blur(move |s, w, cx| cb(s, w, cx));
+            if interactive {
+                if let Some(cb) = self.on_change {
+                    let max_len = self.max_len;
+                    input = input.on_change(move |mut next, w, cx| {
+                        if let Some(limit) = max_len
+                            && next.chars().count() > limit
+                        {
+                            next = next.chars().take(limit).collect();
+                        }
+                        cb(next, w, cx);
+                    });
+                }
+                if let Some(cb) = self.on_submit {
+                    input = input.on_submit(move |s, w, cx| cb(s, w, cx));
+                }
+                if let Some(cb) = self.on_blur {
+                    input = input.on_blur(move |s, w, cx| cb(s, w, cx));
+                }
+                if let Some(cb) = self.on_escape {
+                    input = input.on_escape(move |w, cx| cb(w, cx));
+                }
             }
-            if let Some(cb) = self.on_escape {
-                input = input.on_escape(move |w, cx| cb(w, cx));
-            }
-        }
+            input.into_any_element()
+        };
 
         let extra_note = self.error_message.map(|msg| (msg, ctx.theme.status.error));
 
@@ -1698,8 +1783,204 @@ impl NodeString {
             true,
             reset_action,
             extra_note,
-            input.into_any_element(),
+            control,
         )
+    }
+}
+
+struct InlineRenameState {
+    editing: bool,
+    pending_focus: bool,
+    draft: String,
+    focus: FocusHandle,
+}
+
+impl InlineRenameState {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            editing: false,
+            pending_focus: false,
+            draft: String::new(),
+            focus: cx.focus_handle(),
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct InlineEditableString {
+    id: SharedString,
+    value: SharedString,
+    placeholder: SharedString,
+    mono: bool,
+    dimmed: bool,
+    disabled: bool,
+    driven: bool,
+    interactive: bool,
+    max_len: Option<usize>,
+    focus_handle: Option<FocusHandle>,
+    on_change: Option<TextCallback>,
+    theme: Theme,
+    density: Density,
+}
+
+impl RenderOnce for InlineEditableString {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            SharedString::from(format!("{}-inline-rename-state", self.id)),
+            cx,
+            |_, cx| InlineRenameState::new(cx),
+        );
+
+        let (editing, pending_focus, draft, state_focus) = {
+            let st = state.read(cx);
+            (
+                st.editing,
+                st.pending_focus,
+                st.draft.clone(),
+                st.focus.clone(),
+            )
+        };
+        let focus = self.focus_handle.unwrap_or(state_focus);
+
+        if !self.interactive && editing {
+            state.update(cx, |st, _| {
+                st.editing = false;
+                st.pending_focus = false;
+            });
+        }
+
+        if editing && self.interactive {
+            if pending_focus {
+                state.update(cx, |st, _| st.pending_focus = false);
+                window.focus(&focus, cx);
+            }
+            let max_len = self.max_len;
+            let st_change = state.clone();
+            let st_submit = state.clone();
+            let st_blur = state.clone();
+            let st_esc = state.clone();
+            let initial_submit = self.value.to_string();
+            let initial_blur = initial_submit.clone();
+            let cb_submit = self.on_change.clone();
+            let cb_blur = self.on_change.clone();
+
+            return TextInput::new(self.id, draft)
+                .compact()
+                .placeholder(self.placeholder)
+                .mono(self.mono)
+                .select_all_on_focus(true)
+                .focus_handle(focus)
+                .disabled(self.disabled)
+                .driven(self.driven)
+                .theme(self.theme)
+                .density(self.density)
+                .on_change(move |mut next, _, cx| {
+                    if let Some(limit) = max_len
+                        && next.chars().count() > limit
+                    {
+                        next = next.chars().take(limit).collect();
+                    }
+                    st_change.update(cx, |st, cx| {
+                        st.draft = next;
+                        cx.notify();
+                    });
+                })
+                .on_submit(move |committed, w, cx| {
+                    st_submit.update(cx, |st, cx| {
+                        st.editing = false;
+                        st.pending_focus = false;
+                        cx.notify();
+                    });
+                    if committed != initial_submit
+                        && let Some(ref cb) = cb_submit
+                    {
+                        cb(committed, w, cx);
+                    }
+                })
+                .on_blur(move |committed, w, cx| {
+                    st_blur.update(cx, |st, cx| {
+                        st.editing = false;
+                        st.pending_focus = false;
+                        cx.notify();
+                    });
+                    if committed != initial_blur
+                        && let Some(ref cb) = cb_blur
+                    {
+                        cb(committed, w, cx);
+                    }
+                })
+                .on_escape(move |_, cx| {
+                    st_esc.update(cx, |st, cx| {
+                        st.editing = false;
+                        st.pending_focus = false;
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+        }
+
+        let sizes = self.theme.control_sizes(self.density);
+        let small_r = px(self.theme.frame.radius(FrameTier::Small));
+        let hover_bg = to_hsla(self.theme.button_hover_bg());
+        let is_empty = self.value.trim().is_empty();
+        let display_text = if is_empty {
+            self.placeholder
+        } else {
+            self.value.clone()
+        };
+        let text_color = if is_empty {
+            self.theme.text.muted
+        } else {
+            self.theme.text.secondary
+        };
+        let mut label = Text::new(display_text)
+            .xs()
+            .semibold()
+            .color(text_color)
+            .truncate()
+            .theme(self.theme.clone());
+        if self.mono {
+            label = label.mono();
+        }
+
+        let initial_value = self.value.to_string();
+        let tt_theme = self.theme.clone();
+        let density = self.density;
+
+        div()
+            .id(SharedString::from(format!("{}-lbl-edit", self.id)))
+            .w_full()
+            .min_w_0()
+            .h(px(sizes.field_row))
+            .px(px(sizes.inset_x_compact))
+            .rounded(small_r)
+            .flex()
+            .flex_row()
+            .items_center()
+            .when(self.dimmed, |d| d.opacity(0.5))
+            .when(self.interactive, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(move |_, cx| {
+                        Tooltip::new("Double-click to rename")
+                            .theme(tt_theme.clone())
+                            .density(density)
+                            .into_view(cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            state.update(cx, |st, cx| {
+                                st.editing = true;
+                                st.pending_focus = true;
+                                st.draft = initial_value.clone();
+                                cx.notify();
+                            });
+                        }
+                    })
+            })
+            .child(label)
+            .into_any_element()
     }
 }
 
@@ -3888,14 +4169,72 @@ impl_into_node_item!(NodeStatus, Status);
 // Category 4: Layout & Escape Hatch
 // ---------------------------------------------------------------------------
 
+type ReorderCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+struct NodeSectionDrag {
+    group_id: SharedString,
+    from_index: usize,
+    label: SharedString,
+    theme: Theme,
+    density: Density,
+}
+
+impl gpui::Render for NodeSectionDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let sizes = self.theme.control_sizes(self.density);
+        Frame::small()
+            .surface(SurfaceKind::Floating)
+            .elevation(Elevation::Floating)
+            .row()
+            .align_center()
+            .theme(self.theme.clone())
+            .density(self.density)
+            .child(
+                Icon::new("grip-vertical")
+                    .size(px(sizes.icon_xs))
+                    .color(self.theme.text.muted)
+                    .theme(self.theme.clone()),
+            )
+            .child(
+                Text::new(self.label.clone())
+                    .xs()
+                    .semibold()
+                    .primary()
+                    .truncate()
+                    .theme(self.theme.clone()),
+            )
+    }
+}
+
+struct NodeSectionAction {
+    id: SharedString,
+    icon: SharedString,
+    tooltip: SharedString,
+    disabled: bool,
+    on_click: ActionCallback,
+}
+
+struct NodeSectionReorder {
+    group_id: SharedString,
+    index: usize,
+    label: SharedString,
+    on_reorder: ReorderCallback,
+}
+
 /// 17. Collapsible section grouping sub-component inside [`NodeCard`](crate::node_card::NodeCard).
 pub struct NodeSection {
     key: SharedString,
     title: SharedString,
+    subtitle: Option<SharedString>,
+    show_header: bool,
     collapsible: bool,
     collapsed: bool,
+    dimmed: bool,
     visible: bool,
     on_toggle: Option<BoolCallback>,
+    header_actions: Vec<NodeSectionAction>,
+    reorder: Option<NodeSectionReorder>,
     items: Vec<NodeItem>,
 }
 
@@ -3904,12 +4243,29 @@ impl NodeSection {
         Self {
             key: key.into(),
             title: title.into(),
+            subtitle: None,
+            show_header: true,
             collapsible: true,
             collapsed: false,
+            dimmed: false,
             visible: true,
             on_toggle: None,
+            header_actions: Vec::new(),
+            reorder: None,
             items: Vec::new(),
         }
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// Shows or hides the section header. When `false`, the body is always shown and any
+    /// `.reorder(...)` handle renders vertically centered on the leading edge of the box.
+    pub fn show_header(mut self, show: bool) -> Self {
+        self.show_header = show;
+        self
     }
 
     pub fn collapsible(mut self, collapsible: bool) -> Self {
@@ -3922,6 +4278,11 @@ impl NodeSection {
         self
     }
 
+    pub fn dimmed(mut self, dimmed: bool) -> Self {
+        self.dimmed = dimmed;
+        self
+    }
+
     pub fn visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
@@ -3929,6 +4290,42 @@ impl NodeSection {
 
     pub fn on_toggle(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_toggle = Some(Rc::new(cb));
+        self
+    }
+
+    /// Appends a compact icon-only button (`Button::icon_square`) to the section header.
+    pub fn header_action_icon(
+        mut self,
+        id: impl Into<SharedString>,
+        icon: impl Into<SharedString>,
+        tooltip: impl Into<SharedString>,
+        disabled: bool,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.header_actions.push(NodeSectionAction {
+            id: id.into(),
+            icon: icon.into(),
+            tooltip: tooltip.into(),
+            disabled,
+            on_click: Rc::new(on_click),
+        });
+        self
+    }
+
+    /// Enables drag-to-reorder between sibling [`NodeSection`]s sharing `group_id`.
+    pub fn reorder(
+        mut self,
+        group_id: impl Into<SharedString>,
+        index: usize,
+        label: impl Into<SharedString>,
+        on_reorder: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.reorder = Some(NodeSectionReorder {
+            group_id: group_id.into(),
+            index,
+            label: label.into(),
+            on_reorder: Rc::new(on_reorder),
+        });
         self
     }
 
@@ -3965,53 +4362,36 @@ impl NodeSection {
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let hover_bg = to_hsla(theme.button_hover_bg());
 
-        let can_toggle = self.collapsible && !ctx.pass_through_clicks;
-        let next_collapsed = !self.collapsed;
-
-        let mut header = div()
-            .id(SharedString::from(format!("{field_id}-sec-hdr")))
-            .w_full()
-            .min_h(px(sizes.chip))
-            .px(px(pad))
-            .rounded(small_r)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(gap))
-            .when(can_toggle, |d| {
-                d.cursor_pointer().hover(move |s| s.bg(hover_bg)).when_some(
-                    self.on_toggle,
-                    |el, cb| {
-                        el.on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            cb(next_collapsed, w, cx);
-                        })
-                    },
-                )
+        let accent_border = to_hsla(theme.accent);
+        let accent_bg = to_hsla(theme.accent.opacity(0.1));
+        let drag_handle = self
+            .reorder
+            .as_ref()
+            .filter(|_| !ctx.pass_through_clicks)
+            .map(|reorder| {
+                let drag_payload = NodeSectionDrag {
+                    group_id: reorder.group_id.clone(),
+                    from_index: reorder.index,
+                    label: reorder.label.clone(),
+                    theme: theme.clone(),
+                    density: ctx.density,
+                };
+                div()
+                    .id(SharedString::from(format!("{field_id}-drag")))
+                    .flex_shrink_0()
+                    .cursor_grab()
+                    .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new("grip-vertical")
+                            .size(px(sizes.icon_xs))
+                            .color(theme.text.muted)
+                            .theme(theme.clone()),
+                    )
             });
 
-        if self.collapsible {
-            header = header.child(
-                Icon::new(if self.collapsed {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                })
-                .size(px(sizes.icon_xs))
-                .color(theme.text.muted)
-                .theme(theme.clone()),
-            );
-        }
-        header = header.child(
-            Text::new(self.title)
-                .xs()
-                .semibold()
-                .secondary()
-                .truncate()
-                .theme(theme.clone()),
-        );
-
         let mut section_shell = div()
+            .id(SharedString::from(format!("{field_id}-sec-shell")))
             .w_full()
             .flex_shrink_0()
             .p(px(pad))
@@ -4020,12 +4400,140 @@ impl NodeSection {
             .border_1()
             .border_color(to_hsla(theme.border))
             .flex()
-            .flex_col()
-            .gap(px(gap))
-            .child(header);
+            .when(self.show_header, |d| d.flex_col().gap(px(gap)))
+            .when(!self.show_header, |d| {
+                d.flex_row().items_center().gap(px(gap))
+            })
+            .when_some(
+                self.reorder.filter(|_| !ctx.pass_through_clicks),
+                |shell, reorder| {
+                    let over_group = reorder.group_id.clone();
+                    let over_idx = reorder.index;
+                    let drop_group = reorder.group_id;
+                    let drop_idx = reorder.index;
+                    let on_reorder = reorder.on_reorder;
+                    shell
+                        .drag_over::<NodeSectionDrag>(move |style, drag, _, _| {
+                            if drag.group_id == over_group && drag.from_index != over_idx {
+                                style.border_color(accent_border).bg(accent_bg)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop::<NodeSectionDrag>(move |drag, window, cx| {
+                            if drag.group_id == drop_group && drag.from_index != drop_idx {
+                                on_reorder(drag.from_index, drop_idx, window, cx);
+                            }
+                        })
+                },
+            );
 
-        if !self.collapsed {
-            let mut body = div().w_full().min_w_0().flex().flex_col().gap(px(gap));
+        if self.show_header {
+            let can_toggle = self.collapsible && !ctx.pass_through_clicks;
+            let next_collapsed = !self.collapsed;
+
+            let mut header = div()
+                .id(SharedString::from(format!("{field_id}-sec-hdr")))
+                .w_full()
+                .min_h(px(sizes.chip))
+                .px(px(pad))
+                .rounded(small_r)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(gap))
+                .when(can_toggle, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(hover_bg)).when_some(
+                        self.on_toggle,
+                        |el, cb| {
+                            el.on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                cb(next_collapsed, w, cx);
+                            })
+                        },
+                    )
+                });
+
+            if let Some(handle) = drag_handle {
+                header = header.child(handle);
+            }
+
+            if self.collapsible {
+                header = header.child(
+                    Icon::new(if self.collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    })
+                    .size(px(sizes.icon_xs))
+                    .color(theme.text.muted)
+                    .theme(theme.clone()),
+                );
+            }
+
+            let mut title_row = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(gap))
+                .when(self.dimmed, |d| d.opacity(0.5))
+                .child(
+                    Text::new(self.title)
+                        .xs()
+                        .semibold()
+                        .secondary()
+                        .truncate()
+                        .theme(theme.clone()),
+                );
+            if let Some(subtitle) = self.subtitle {
+                title_row = title_row.child(
+                    Text::new(subtitle)
+                        .xs()
+                        .muted()
+                        .truncate()
+                        .theme(theme.clone()),
+                );
+            }
+            header = header.child(title_row);
+
+            for action in self.header_actions {
+                let cb = action.on_click;
+                let disabled = action.disabled || ctx.pass_through_clicks;
+                let mut btn = Button::icon_square(action.icon)
+                    .id(SharedString::from(format!("{field_id}-act-{}", action.id)))
+                    .small()
+                    .ghost()
+                    .disabled(disabled)
+                    .tooltip(action.tooltip)
+                    .theme(theme.clone())
+                    .density(ctx.density);
+                if !disabled {
+                    btn = btn.on_click(move |w, cx| cb(w, cx));
+                }
+                header = header.child(
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(btn),
+                );
+            }
+
+            section_shell = section_shell.child(header);
+        } else if let Some(handle) = drag_handle {
+            section_shell = section_shell.child(handle);
+        }
+
+        if !self.show_header || !self.collapsed {
+            let mut body = div()
+                .min_w_0()
+                .when(self.show_header, |d| d.w_full())
+                .when(!self.show_header, |d| d.flex_1())
+                .flex()
+                .flex_col()
+                .gap(px(gap))
+                .when(self.show_header && self.dimmed, |d| d.opacity(0.5));
             for item in self.items {
                 if let Some(el) = item.render_with_ctx(ctx) {
                     body = body.child(el);
@@ -4368,5 +4876,130 @@ mod tests {
         let preview = NodePreview::new("preview", div());
         assert!(!preview.fill_height);
         assert!(preview.fill_height(true).fill_height);
+    }
+
+    #[gpui::test]
+    fn node_dropdown_scrolls_without_zooming_canvas(cx: &mut gpui::TestAppContext) {
+        use std::cell::{Cell, RefCell};
+
+        use gpui::{Bounds, Modifiers, MouseButton, ScrollDelta, ScrollEvent, canvas, point};
+
+        use crate::canvas::CanvasStage;
+        use crate::node_card::NodeCard;
+
+        struct DropdownOverCanvas {
+            canvas_scrolls: Rc<Cell<usize>>,
+            selected: Rc<RefCell<Option<SharedString>>>,
+            card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        }
+
+        impl gpui::Render for DropdownOverCanvas {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let scrolls = self.canvas_scrolls.clone();
+                let selected_cb = self.selected.clone();
+                let card_bounds = self.card_bounds.clone();
+                let options: Vec<DropdownOption> = (0..16)
+                    .map(|i| DropdownOption::new(format!("opt-{i}"), format!("Option {i}")))
+                    .collect();
+
+                let card = NodeCard::new("node-1", "Layers")
+                    .width(px(240.0))
+                    .child(
+                        NodeField::dropdown_options(
+                            "blend",
+                            options,
+                            Some(SharedString::from("opt-0")),
+                        )
+                        .show_label(false)
+                        .open(true)
+                        .max_menu_height(px(120.0))
+                        .on_select(move |val, _, _| {
+                            *selected_cb.borrow_mut() = Some(val);
+                        }),
+                    );
+
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        CanvasStage::new(vec![])
+                            .on_scroll(move |_, _, _, _| {
+                                scrolls.set(scrolls.get() + 1);
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(40.0))
+                            .top(px(40.0))
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                card_bounds.set(Some(bounds));
+                                                bounds
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(card),
+                            ),
+                    )
+            }
+        }
+
+        let canvas_scrolls = Rc::new(Cell::new(0usize));
+        let selected = Rc::new(RefCell::new(None));
+        let card_bounds = Rc::new(Cell::new(None));
+        let scrolls_ref = canvas_scrolls.clone();
+        let selected_ref = selected.clone();
+        let card_bounds_ref = card_bounds.clone();
+
+        let (_view, cx) = cx.add_window_view(move |_, _| DropdownOverCanvas {
+            canvas_scrolls: scrolls_ref,
+            selected: selected_ref,
+            card_bounds: card_bounds_ref,
+        });
+
+        // Two frames: frame 1 measures trigger_bounds; frame 2 paints the deferred dropdown menu.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let cb = card_bounds.get().expect("card bounds should be measured");
+        let in_menu_top = point(cb.left() + px(60.0), cb.bottom() + px(18.0));
+
+        // 1. Scrolling inside the open dropdown menu must not propagate to CanvasStage.
+        cx.simulate_event(ScrollEvent {
+            position: in_menu_top,
+            delta: ScrollDelta::Lines(point(0.0, -5.0)),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(canvas_scrolls.get(), 0);
+
+        // 2. Clicking near the top of the scrolled menu must pick an item past opt-0.
+        cx.simulate_mouse_down(in_menu_top, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let picked = selected
+            .borrow()
+            .clone()
+            .expect("clicking inside the menu should select an option");
+        assert_ne!(
+            picked.as_ref(),
+            "opt-0",
+            "dropdown list should have scrolled past opt-0 before click"
+        );
+
+        // 3. Scrolling on empty canvas outside the node and dropdown still reaches CanvasStage.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(600.0), px(500.0)),
+            delta: ScrollDelta::Lines(point(0.0, 1.0)),
+            ..Default::default()
+        });
+        assert_eq!(canvas_scrolls.get(), 1);
     }
 }

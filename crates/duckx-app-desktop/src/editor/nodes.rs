@@ -10,15 +10,16 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use duckx_core::{
-    AddObject, ConnectSockets, ConnectionId, DisconnectSockets, Document, MathOp, NewObject,
+    Aabb, AddObject, ConnectSockets, ConnectionId, DisconnectSockets, Document, MathOp, NewObject,
     NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId, OpResult, OutputImageFormat,
-    OutputSettings, Payload, RemoveCustomChannel, RewireSocket, SetNode, SocketDir, SocketKey,
-    SocketType, Transform2D, Vec2, Viewport, in_edit_scope, is_in_group_subtree, is_node_group,
-    nearest_node_group_parent, resolved_custom_channel_name, shown_on_canvas,
+    OutputSettings, Payload, RemoveBlendLayer, RemoveCustomChannel, ReorderBlendLayer,
+    RewireSocket, SetNode, SocketDir, SocketKey, SocketType, Transform2D, Vec2, Viewport,
+    in_edit_scope, is_in_group_subtree, is_node_group, nearest_node_group_parent,
+    resolved_blend_layer_name, resolved_custom_channel_name, shown_on_canvas,
 };
 use duckx_render::{
     DecodedImage, EvalResolution, ExtraChannel, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot,
-    NodeJobLane, styled_path_from_fill_stroke, text_to_vector_local_opts,
+    NodeJobLane, NodeJobPriority, styled_path_from_fill_stroke, text_to_vector_local_opts,
 };
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Window, point, px, size};
 use gpui_duckx::{
@@ -36,6 +37,129 @@ use crate::tasks::{TaskId, TaskKind};
 pub(super) const PROCESS_PROMOTION_MS: u64 = 300;
 const PUMP_INTERVAL_MS: u64 = 16;
 const FS_PROBE_TTL: Duration = Duration::from_millis(500);
+const MAX_CONCURRENT_HYDRATION: usize = 1;
+const HYDRATION_VIEWPORT_MARGIN_FRAC: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SinkJobTrigger {
+    Interactive,
+    Hydration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SinkChangeAction {
+    IdleOnOpen,
+    ScheduleHydration,
+    ScheduleEditDebounce,
+    ClearEmpty,
+    StayManual,
+}
+
+fn classify_sink_change(
+    first_seen: bool,
+    suppress_initial_eval: bool,
+    has_image_input: bool,
+    auto_enabled: bool,
+) -> SinkChangeAction {
+    if !has_image_input {
+        SinkChangeAction::ClearEmpty
+    } else if !auto_enabled {
+        SinkChangeAction::StayManual
+    } else if first_seen && suppress_initial_eval {
+        SinkChangeAction::IdleOnOpen
+    } else if first_seen {
+        SinkChangeAction::ScheduleHydration
+    } else {
+        SinkChangeAction::ScheduleEditDebounce
+    }
+}
+
+fn padded_hydration_bounds(vp: Aabb) -> Aabb {
+    let mx = vp.width().max(0.0) * HYDRATION_VIEWPORT_MARGIN_FRAC;
+    let my = vp.height().max(0.0) * HYDRATION_VIEWPORT_MARGIN_FRAC;
+    Aabb {
+        min: Vec2::new(vp.min.x - mx, vp.min.y - my),
+        max: Vec2::new(vp.max.x + mx, vp.max.y + my),
+    }
+}
+
+fn sink_hydration_distance_sq(
+    doc: &Document,
+    sink_id: ObjectId,
+    targets: &[ObjectId],
+    pinned: bool,
+    isolated: Option<ObjectId>,
+    bounds: Aabb,
+    center: Vec2,
+) -> Option<f32> {
+    if pinned {
+        return Some(0.0);
+    }
+    let mut best: Option<f32> = None;
+    for id in std::iter::once(sink_id).chain(targets.iter().copied()) {
+        if !endpoint_visible(doc, id, isolated) {
+            continue;
+        }
+        let Some(aabb) = doc.world_aabb(id) else {
+            continue;
+        };
+        if !aabb.intersects(bounds) {
+            continue;
+        }
+        let c = Vec2::new(
+            (aabb.min.x + aabb.max.x) * 0.5,
+            (aabb.min.y + aabb.max.y) * 0.5,
+        );
+        let dist_sq = (c.x - center.x).powi(2) + (c.y - center.y).powi(2);
+        best = Some(best.map_or(dist_sq, |cur| cur.min(dist_sq)));
+    }
+    best
+}
+
+fn select_next_hydration_sink(
+    doc: &Document,
+    live_sinks: &[(ObjectId, OutputSettings)],
+    sinks: &HashMap<ObjectId, SinkRuntimeState>,
+    pins: &[PinnedNode],
+    isolated: Option<ObjectId>,
+    viewport_bounds: Aabb,
+) -> Option<ObjectId> {
+    let bounds = padded_hydration_bounds(viewport_bounds);
+    let center = Vec2::new(
+        (viewport_bounds.min.x + viewport_bounds.max.x) * 0.5,
+        (viewport_bounds.min.y + viewport_bounds.max.y) * 0.5,
+    );
+    let mut best: Option<(f32, ObjectId)> = None;
+    for (sink_id, settings) in live_sinks {
+        if !settings.auto_enabled {
+            continue;
+        }
+        let Some(state) = sinks.get(sink_id) else {
+            continue;
+        };
+        if !state.needs_hydration || state.active_preview.is_some() {
+            continue;
+        }
+        let pinned = pins.iter().any(|p| p.id == *sink_id);
+        let targets = doc.connected_image_preview_targets(*sink_id);
+        let Some(dist_sq) =
+            sink_hydration_distance_sq(doc, *sink_id, &targets, pinned, isolated, bounds, center)
+        else {
+            continue;
+        };
+        let replace = match best {
+            None => true,
+            Some((best_dist, best_id)) => {
+                (dist_sq.total_cmp(&best_dist), sink_id.index(), sink_id.generation())
+                    < (std::cmp::Ordering::Equal, best_id.index(), best_id.generation())
+            }
+        };
+        if replace {
+            best = Some((dist_sq, *sink_id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum NodeToolMode {
@@ -62,6 +186,8 @@ pub(crate) struct ActiveSinkJob {
     pub(crate) task_id: Option<TaskId>,
     pub(crate) title: String,
     pub(crate) force_task_manager: bool,
+    pub(crate) allow_auto_save: bool,
+    pub(crate) is_hydration: bool,
     pub(crate) cancel_flag: Arc<AtomicBool>,
 }
 
@@ -109,7 +235,7 @@ pub(crate) struct SinkRuntimeState {
     pub(crate) auto_save_error: Option<String>,
     pub(crate) active_preview: Option<ActiveSinkJob>,
     pub(crate) active_save: Option<ActiveSinkJob>,
-    pub(crate) awaiting_initial_eval: bool,
+    pub(crate) needs_hydration: bool,
 }
 
 impl SinkRuntimeState {
@@ -179,6 +305,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) fill_stroke_status: HashMap<ObjectId, String>,
     pub(crate) last_sync_epoch: Option<u64>,
     pub(crate) has_any_node: bool,
+    pub(crate) suppress_initial_eval: bool,
     pub(crate) fs_meta_cache: HashMap<PathBuf, (Instant, Option<(u64, u128)>)>,
     pub(crate) auto_save_dir_cache: HashMap<PathBuf, (Instant, bool)>,
     /// Stage-space parameter cards. Order is paint order. The last entry is in front.
@@ -250,6 +377,7 @@ impl NodeRuntimeState {
             fill_stroke_status: HashMap::new(),
             last_sync_epoch: None,
             has_any_node: false,
+            suppress_initial_eval: true,
             fs_meta_cache: HashMap::new(),
             auto_save_dir_cache: HashMap::new(),
             pins: Vec::new(),
@@ -291,6 +419,7 @@ impl NodeRuntimeState {
         self.fill_stroke_status.clear();
         self.last_sync_epoch = None;
         self.has_any_node = false;
+        self.suppress_initial_eval = true;
         self.fs_meta_cache.clear();
         self.auto_save_dir_cache.clear();
         self.tool_mode = NodeToolMode::default();
@@ -524,14 +653,28 @@ pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey)
     if let Some(label) = group_interface_label(doc, id, key) {
         return label;
     }
-    if let Some(idx) = key.custom_channel_index()
-        && let Some(Payload::Node(node)) = doc.object_payload(id)
-        && let NodeParams::Channels {
-            custom_channels, ..
-        } = &node.params
-    {
-        let raw = custom_channels.get(idx).map(String::as_str).unwrap_or("");
-        return resolved_custom_channel_name(raw, idx);
+    if let Some(Payload::Node(node)) = doc.object_payload(id) {
+        match &node.params {
+            NodeParams::Channels {
+                custom_channels, ..
+            } => {
+                if let Some(idx) = key.custom_channel_index() {
+                    let raw = custom_channels.get(idx).map(String::as_str).unwrap_or("");
+                    return resolved_custom_channel_name(raw, idx);
+                }
+            }
+            NodeParams::BlendingEffect { layers } => {
+                if let Some(idx) = key.blend_layer_image_index() {
+                    let raw = layers.get(idx).map(|l| l.name.as_str()).unwrap_or("");
+                    return resolved_blend_layer_name(raw, idx);
+                }
+                if let Some(idx) = key.blend_layer_opacity_index() {
+                    let raw = layers.get(idx).map(|l| l.name.as_str()).unwrap_or("");
+                    return format!("{} Opacity", resolved_blend_layer_name(raw, idx));
+                }
+            }
+            _ => {}
+        }
     }
     key.display_label().to_string()
 }
@@ -713,6 +856,7 @@ impl Editor {
         // 1. Drain completed/progress worker events first so cancelled jobs never overwrite newer state.
         let events = self.nodes.engine.poll();
         let mut save_followups: Vec<ObjectId> = Vec::new();
+        let mut preview_cache_updates: Vec<(ObjectId, Option<Vec<u8>>)> = Vec::new();
         for ev in events {
             match ev {
                 NodeEvalEvent::Progress {
@@ -764,6 +908,7 @@ impl Editor {
                     full_dims,
                     bgra,
                     encoded_asset,
+                    preview_cache,
                     saved_path,
                     elapsed_ms,
                 } => {
@@ -790,7 +935,10 @@ impl Editor {
                                 if !matches {
                                     continue;
                                 }
-                                if let Some(job) = sink.active_preview.take()
+                                let finished_job = sink.active_preview.take();
+                                let job_allows_auto_save =
+                                    finished_job.as_ref().is_some_and(|j| j.allow_auto_save);
+                                if let Some(job) = finished_job
                                     && let Some(tid) = job.task_id
                                 {
                                     self.tasks.complete(tid, None);
@@ -808,15 +956,20 @@ impl Editor {
                                 sink.eval_state = SinkEvalUiState::Idle;
                                 if targets.is_empty() {
                                     sink.preview_image = rendered;
+                                    if let Some(bytes) = preview_cache {
+                                        preview_cache_updates.push((sink_id, Some(bytes)));
+                                    }
                                 } else {
                                     sink.preview_image = None;
                                     apply_fresh = Some((image, rendered));
+                                    preview_cache_updates.push((sink_id, None));
                                 }
                                 if let Some(path) = saved_path {
                                     sink.last_saved_path = Some(path);
                                     sink.auto_save_error = None;
-                                } else if let Some(Payload::Node(node)) =
-                                    self.session.document().object_payload(sink_id)
+                                } else if job_allows_auto_save
+                                    && let Some(Payload::Node(node)) =
+                                        self.session.document().object_payload(sink_id)
                                     && let NodeParams::ImageOutput(settings) = &node.params
                                     && settings.auto_save_enabled
                                 {
@@ -968,6 +1121,16 @@ impl Editor {
             }
         }
 
+        for (sink_id, maybe_bytes) in preview_cache_updates {
+            match maybe_bytes {
+                Some(bytes) => {
+                    self.session.set_output_preview_bytes(sink_id, &bytes);
+                }
+                None => {
+                    self.session.clear_output_preview(sink_id);
+                }
+            }
+        }
         for sink_id in save_followups {
             self.trigger_sink_full_save(sink_id, window, cx);
         }
@@ -988,6 +1151,7 @@ impl Editor {
             && self.nodes.flow.is_idle()
             && !self.nodes.engine.has_pending()
         {
+            self.nodes.suppress_initial_eval = false;
             return;
         }
         let mut live_sinks: Vec<(ObjectId, OutputSettings)> = Vec::new();
@@ -1054,13 +1218,30 @@ impl Editor {
             self.nodes.output_popover = None;
         }
 
+        // Sync CreateOutline / FillStroke before capturing ImageOutput baselines on frame 1.
+        if has_outline_node
+            || has_fill_stroke_node
+            || !self.nodes.outline_cache.is_empty()
+            || !self.nodes.fill_stroke_cache.is_empty()
+        {
+            let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
+            if has_outline_node || !self.nodes.outline_cache.is_empty() {
+                self.sync_create_outline_nodes(bundled_fonts);
+            }
+            if has_fill_stroke_node || !self.nodes.fill_stroke_cache.is_empty() {
+                self.sync_fill_stroke_nodes(bundled_fonts);
+            }
+        }
+
         // 3. Detect signature changes -> immediate cancel + debounce/auto trigger + full-save check.
         let now = Instant::now();
+        let suppress_initial = self.nodes.suppress_initial_eval;
         let mut due_sinks: Vec<ObjectId> = Vec::new();
         let mut soonest_delay: Option<Duration> = None;
         let mut changed_sinks: Vec<ObjectId> = Vec::new();
         let mut height_overrides: Vec<(ObjectId, bool, f32)> = Vec::new();
         let mut apply_cached_targets: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
+        let mut clear_cached_previews: Vec<ObjectId> = Vec::new();
 
         for (sink_id, settings) in &live_sinks {
             let sig = cached_upstream_eval_signature(
@@ -1087,6 +1268,11 @@ impl Editor {
                     modal_active,
                 )
             });
+            let has_image_input = self
+                .session
+                .document()
+                .effective_input(*sink_id, SocketKey::IMAGE)
+                .is_some();
             let sink = self.nodes.sinks.entry(*sink_id).or_default();
 
             // Clear missing-folder warning if folder appeared or path cleared.
@@ -1107,11 +1293,11 @@ impl Editor {
                 sink.auto_save_error = None;
             }
 
+            let first_seen = sink.last_eval_hash.is_none();
             let changed = sink.last_eval_hash != Some(sig);
             if changed {
                 sink.last_eval_hash = Some(sig);
                 sink.dirty = true;
-                sink.awaiting_initial_eval = false;
                 changed_sinks.push(*sink_id);
 
                 if let Some(job) = sink.active_preview.take() {
@@ -1128,18 +1314,39 @@ impl Editor {
 
                 // Only schedule automatic evaluation when an upstream image source exists
                 // (or on subsequent edits after having an image), avoiding useless noise on empty nodes.
-                let has_image_input = self
-                    .session
-                    .document()
-                    .effective_input(*sink_id, SocketKey::IMAGE)
-                    .is_some();
-                if has_image_input && settings.auto_enabled {
-                    let delay = Duration::from_millis(settings.auto_delay_ms as u64);
-                    sink.debounce_due = Some(now + delay);
-                    sink.debounce_scheduled = false;
-                } else {
-                    sink.debounce_due = None;
-                    if !has_image_input {
+                match classify_sink_change(
+                    first_seen,
+                    suppress_initial,
+                    has_image_input,
+                    settings.auto_enabled,
+                ) {
+                    SinkChangeAction::IdleOnOpen => {
+                        sink.needs_hydration = false;
+                        sink.debounce_due = None;
+                        sink.debounce_scheduled = false;
+                        sink.dirty = false;
+                        sink.eval_state = SinkEvalUiState::Idle;
+                    }
+                    SinkChangeAction::ScheduleHydration => {
+                        sink.needs_hydration = true;
+                        sink.debounce_due = None;
+                        sink.debounce_scheduled = false;
+                    }
+                    SinkChangeAction::ScheduleEditDebounce => {
+                        let delay = Duration::from_millis(settings.auto_delay_ms as u64);
+                        sink.needs_hydration = false;
+                        sink.debounce_due = Some(now + delay);
+                        sink.debounce_scheduled = false;
+                    }
+                    SinkChangeAction::StayManual => {
+                        sink.needs_hydration = false;
+                        sink.debounce_due = None;
+                        sink.debounce_scheduled = false;
+                    }
+                    SinkChangeAction::ClearEmpty => {
+                        sink.needs_hydration = false;
+                        sink.debounce_due = None;
+                        sink.debounce_scheduled = false;
                         sink.preview_image = None;
                         sink.preview_rgba = None;
                         sink.preview_encoded = None;
@@ -1152,8 +1359,11 @@ impl Editor {
                         sink.full_dims = None;
                         sink.dirty = false;
                         sink.eval_state = SinkEvalUiState::Idle;
+                        clear_cached_previews.push(*sink_id);
                     }
                 }
+            } else if sink.needs_hydration && (!settings.auto_enabled || !has_image_input) {
+                sink.needs_hydration = false;
             }
 
             // Reconcile connected canvas Image preview targets.
@@ -1196,24 +1406,15 @@ impl Editor {
             }
         }
 
+        for sink_id in clear_cached_previews {
+            self.session.clear_output_preview(sink_id);
+        }
+        self.nodes.suppress_initial_eval = false;
         for (id, locked, h) in height_overrides {
             self.session.set_node_height_override(id, locked, h);
         }
         for (sink_id, targets) in apply_cached_targets {
             self.apply_sink_preview_to_targets(sink_id, &targets, None);
-        }
-        if has_outline_node
-            || has_fill_stroke_node
-            || !self.nodes.outline_cache.is_empty()
-            || !self.nodes.fill_stroke_cache.is_empty()
-        {
-            let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
-            if has_outline_node || !self.nodes.outline_cache.is_empty() {
-                self.sync_create_outline_nodes(bundled_fonts);
-            }
-            if has_fill_stroke_node || !self.nodes.fill_stroke_cache.is_empty() {
-                self.sync_fill_stroke_nodes(bundled_fonts);
-            }
         }
 
         if let Some(wait) = soonest_delay {
@@ -1230,7 +1431,49 @@ impl Editor {
         }
 
         for sink_id in due_sinks {
-            self.submit_sink_job(sink_id, NodeJobLane::Preview, window, cx);
+            self.submit_sink_job_with_trigger(
+                sink_id,
+                NodeJobLane::Preview,
+                SinkJobTrigger::Interactive,
+                window,
+                cx,
+            );
+        }
+
+        let active_hydration = self
+            .nodes
+            .sinks
+            .values()
+            .filter(|s| s.active_preview.as_ref().is_some_and(|j| j.is_hydration))
+            .count();
+        let interactive_busy = self.nodes.sinks.values().any(|s| {
+            s.active_save.is_some() || s.active_preview.as_ref().is_some_and(|j| !j.is_hydration)
+        }) || self
+            .nodes
+            .output_place
+            .as_ref()
+            .is_some_and(|p| p.job.is_some());
+        if !modal_active && !interactive_busy && active_hydration < MAX_CONCURRENT_HYDRATION {
+            let next_hydration = select_next_hydration_sink(
+                self.session.document(),
+                &live_sinks,
+                &self.nodes.sinks,
+                &self.nodes.pins,
+                self.session.isolated_group(),
+                self.session.context().viewport().world_bounds(),
+            );
+            if let Some(sink_id) = next_hydration {
+                if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                    sink.needs_hydration = false;
+                }
+                self.submit_sink_job_with_trigger(
+                    sink_id,
+                    NodeJobLane::Preview,
+                    SinkJobTrigger::Hydration,
+                    window,
+                    cx,
+                );
+            }
         }
 
         // 4. Promote long-running preview jobs (>= 300ms) or full-res jobs into ProcessManager.
@@ -1343,8 +1586,15 @@ impl Editor {
         if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
             sink.debounce_due = None;
             sink.debounce_scheduled = false;
+            sink.needs_hydration = false;
         }
-        self.submit_sink_job(sink_id, NodeJobLane::Preview, window, cx);
+        self.submit_sink_job_with_trigger(
+            sink_id,
+            NodeJobLane::Preview,
+            SinkJobTrigger::Interactive,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -1396,6 +1646,19 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submit_sink_job_with_trigger(sink_id, lane, SinkJobTrigger::Interactive, window, cx);
+    }
+
+    pub(super) fn submit_sink_job_with_trigger(
+        &mut self,
+        sink_id: ObjectId,
+        lane: NodeJobLane,
+        trigger: SinkJobTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allow_auto_save = trigger == SinkJobTrigger::Interactive;
+        let is_hydration = trigger == SinkJobTrigger::Hydration;
         let Some(Payload::Node(node)) = self.session.document().object_payload(sink_id) else {
             return;
         };
@@ -1427,9 +1690,10 @@ impl Editor {
         let (resolution, save_path, force_task_manager) = match lane {
             NodeJobLane::Preview => {
                 // If preview is 100% AND auto_save is enabled and valid, save directly during this full-res pass
-                // so we don't duplicate a 4K computation twice.
+                // so we don't duplicate a 4K computation twice. Never auto-save during initial hydration.
                 let mut direct_save = None;
-                if settings.preview.is_full_res()
+                if allow_auto_save
+                    && settings.preview.is_full_res()
                     && settings.auto_save_enabled
                     && let Some(ref stored) = settings.auto_save_path
                 {
@@ -1442,7 +1706,7 @@ impl Editor {
                 (
                     EvalResolution::Preview(settings.preview),
                     direct_save,
-                    settings.preview.is_full_res(),
+                    !is_hydration && settings.preview.is_full_res(),
                 )
             }
             NodeJobLane::FullSave => {
@@ -1482,6 +1746,7 @@ impl Editor {
         .map(|snap| {
             snap.with_save_format(settings.format)
                 .with_encode_asset(has_image_targets)
+                .with_encode_preview_cache(lane == NodeJobLane::Preview && !has_image_targets)
         }) else {
             if lane != NodeJobLane::Place {
                 let sink = self.nodes.sinks.entry(sink_id).or_default();
@@ -1507,7 +1772,15 @@ impl Editor {
             }
         };
 
-        let (job_id, cancel_flag) = self.nodes.engine.submit(lane, snapshot);
+        let priority = if is_hydration {
+            NodeJobPriority::Hydration
+        } else {
+            NodeJobPriority::Interactive
+        };
+        let (job_id, cancel_flag) = self
+            .nodes
+            .engine
+            .submit_with_priority(lane, priority, snapshot);
         let task_id = if force_task_manager {
             Some(
                 self.tasks
@@ -1536,6 +1809,8 @@ impl Editor {
             task_id,
             title,
             force_task_manager,
+            allow_auto_save,
+            is_hydration,
             cancel_flag,
         };
         if lane == NodeJobLane::Place {
@@ -1869,6 +2144,37 @@ impl Editor {
         if self
             .session
             .exec(RemoveCustomChannel { id, index })
+            .is_done()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remove_node_blend_layer(
+        &mut self,
+        id: ObjectId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.exec(RemoveBlendLayer { id, index }).is_done() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reorder_node_blend_layer(
+        &mut self,
+        id: ObjectId,
+        from_index: usize,
+        to_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .session
+            .exec(ReorderBlendLayer {
+                id,
+                from_index,
+                to_index,
+            })
             .is_done()
         {
             cx.notify();
@@ -3008,5 +3314,173 @@ mod tests {
                 .is_done()
         );
         assert_ne!(upstream_eval_signature(session.document(), sink_id), sig);
+    }
+
+    #[test]
+    fn classify_sink_change_distinguishes_initial_hydration_from_edits() {
+        assert_eq!(
+            classify_sink_change(true, true, true, true),
+            SinkChangeAction::IdleOnOpen
+        );
+        assert_eq!(
+            classify_sink_change(true, false, true, true),
+            SinkChangeAction::ScheduleHydration
+        );
+        assert_eq!(
+            classify_sink_change(false, true, true, true),
+            SinkChangeAction::ScheduleEditDebounce
+        );
+        assert_eq!(
+            classify_sink_change(false, false, true, true),
+            SinkChangeAction::ScheduleEditDebounce
+        );
+        assert_eq!(
+            classify_sink_change(true, false, true, false),
+            SinkChangeAction::StayManual
+        );
+        assert_eq!(
+            classify_sink_change(false, false, true, false),
+            SinkChangeAction::StayManual
+        );
+        assert_eq!(
+            classify_sink_change(true, true, false, true),
+            SinkChangeAction::ClearEmpty
+        );
+        assert_eq!(
+            classify_sink_change(false, false, false, false),
+            SinkChangeAction::ClearEmpty
+        );
+    }
+
+    #[test]
+    fn select_next_hydration_sink_prefers_closest_visible_and_skips_offscreen() {
+        let mut session = Session::new(Vec2::new(1000.0, 800.0));
+        let add_sink = |session: &mut Session, name: &str, x: f32, y: f32| {
+            let OpResult::Done(id) = session.exec(AddObject {
+                name: name.into(),
+                object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+                transform: Transform2D {
+                    translation: Vec2::new(x, y),
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            }) else {
+                panic!("add sink {name}");
+            };
+            id
+        };
+
+        // Viewport world bounds default to roughly 0..1000 x 0..800 (center ~ 500, 400).
+        let vp_bounds = session.context().viewport().world_bounds();
+        let center = Vec2::new(
+            (vp_bounds.min.x + vp_bounds.max.x) * 0.5,
+            (vp_bounds.min.y + vp_bounds.max.y) * 0.5,
+        );
+
+        let offscreen = add_sink(&mut session, "Offscreen", center.x + 5000.0, center.y + 5000.0);
+        let far_visible = add_sink(&mut session, "Far", center.x + 380.0, center.y);
+        let near_visible = add_sink(&mut session, "Near", center.x - 100.0, center.y - 100.0);
+        let offscreen_with_visible_target = add_sink(
+            &mut session,
+            "OffscreenWithTarget",
+            center.x - 6000.0,
+            center.y - 6000.0,
+        );
+        let OpResult::Done(visible_img) = session.exec(AddObject {
+            name: "TargetImg".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: vec![1, 2, 3],
+            },
+            transform: Transform2D {
+                translation: Vec2::new(center.x + 200.0, center.y),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add target image");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: offscreen_with_visible_target,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: visible_img,
+                    to_socket: SocketKey::IMAGE,
+                })
+                .is_done()
+        );
+
+        let live_sinks = vec![
+            (offscreen, OutputSettings::default()),
+            (far_visible, OutputSettings::default()),
+            (near_visible, OutputSettings::default()),
+            (offscreen_with_visible_target, OutputSettings::default()),
+        ];
+        let mut sinks = HashMap::new();
+        for (id, _) in &live_sinks {
+            sinks.insert(
+                *id,
+                SinkRuntimeState {
+                    needs_hydration: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Closest visible sink is chosen first.
+        let picked1 = select_next_hydration_sink(
+            session.document(),
+            &live_sinks,
+            &sinks,
+            &[],
+            None,
+            vp_bounds,
+        );
+        assert_eq!(picked1, Some(near_visible));
+
+        // Pinned offscreen sink takes priority (distance 0.0).
+        let pins = vec![PinnedNode {
+            id: offscreen,
+            origin: point(px(0.0), px(0.0)),
+        }];
+        let picked_pinned = select_next_hydration_sink(
+            session.document(),
+            &live_sinks,
+            &sinks,
+            &pins,
+            None,
+            vp_bounds,
+        );
+        assert_eq!(picked_pinned, Some(offscreen));
+
+        // Mark near_visible as active/done and offscreen unpinned; next should be offscreen_with_visible_target (dist ~80+50 vs far ~300).
+        sinks.get_mut(&near_visible).unwrap().needs_hydration = false;
+        let picked2 = select_next_hydration_sink(
+            session.document(),
+            &live_sinks,
+            &sinks,
+            &[],
+            None,
+            vp_bounds,
+        );
+        assert_eq!(picked2, Some(offscreen_with_visible_target));
+
+        // Mark remaining visible sinks hydrated; unpinned offscreen sink is skipped.
+        sinks
+            .get_mut(&offscreen_with_visible_target)
+            .unwrap()
+            .needs_hydration = false;
+        sinks.get_mut(&far_visible).unwrap().needs_hydration = false;
+        let picked3 = select_next_hydration_sink(
+            session.document(),
+            &live_sinks,
+            &sinks,
+            &[],
+            None,
+            vp_bounds,
+        );
+        assert_eq!(picked3, None);
     }
 }

@@ -52,8 +52,8 @@ pub use multichannel::{
 };
 pub use node_eval::{
     CustomNodeEvalInput, CustomNodeExecutor, EvalNodeSpec, EvalResolution, NodeEvalEngine,
-    NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, SourceImageInput, encode_decoded_asset,
-    eval_snapshot_blocking,
+    NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SourceImageInput,
+    encode_decoded_asset, eval_snapshot_blocking,
 };
 pub use rasterize::{
     ComicRasterSource, RasterCompositeOptions, RasterFormat, RasterItem, RasterItemKind,

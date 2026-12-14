@@ -289,6 +289,24 @@ fn command_catalog() -> Vec<CommandDoc> {
             optional: &[],
         },
         CommandDoc {
+            cmd: "merge_path_points",
+            summary: "Merge adjacent anchors, close open contour endpoints, or weld two open contours.",
+            required: &["key", "points"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "align_path_points",
+            summary: "Align 2+ anchors of a path (left, center_h, right, top, center_v, bottom).",
+            required: &["key", "points", "kind"],
+            optional: &["key_point"],
+        },
+        CommandDoc {
+            cmd: "distribute_path_points",
+            summary: "Distribute 3+ anchors of a path evenly (horizontal, vertical).",
+            required: &["key", "points", "kind"],
+            optional: &[],
+        },
+        CommandDoc {
             cmd: "move_by_key",
             summary: "Set object translation (x, y).",
             required: &["key", "x", "y"],
@@ -389,6 +407,24 @@ fn command_catalog() -> Vec<CommandDoc> {
             summary: "Arrange objects in a row or column with uniform gap, cross-axis align, and optional parent Frame fit.",
             required: &["keys", "direction"],
             optional: &["gap", "align", "padding", "frame_key", "fit_frame"],
+        },
+        CommandDoc {
+            cmd: "import_share_code",
+            summary: "Decode a node share code (or URL/hash containing one) and import its nodes and wires centered at (x, y).",
+            required: &["code"],
+            optional: &["x", "y", "as"],
+        },
+        CommandDoc {
+            cmd: "remove_blend_layer",
+            summary: "Remove a layer at `index` from a Layers (`blending_effect`) node and shift higher layer wires down.",
+            required: &["key", "index"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "reorder_blend_layer",
+            summary: "Move a layer from `from_index` to `to_index` on a Layers (`blending_effect`) node and remap connected wires.",
+            required: &["key", "from_index", "to_index"],
+            optional: &[],
         },
     ]
 }

@@ -56,7 +56,7 @@ impl Editor {
         self.snap.translate_rect_cache = None;
     }
 
-    pub(super) fn end_snap(&mut self) {
+    pub(crate) fn end_snap(&mut self) {
         self.snap.reset();
     }
 
@@ -244,11 +244,12 @@ impl Editor {
         ))
     }
 
-    /// Snaps `world`, optionally keeping the delta on `axis` (Shift constraint).
-    pub(super) fn snap_world(
+    /// Snaps `world` against targets, sibling anchors, and sibling edge midpoints.
+    pub(super) fn snap_world_with_centers(
         &mut self,
         world: Vec2,
-        siblings: &[Vec2],
+        sibling_anchors: &[Vec2],
+        sibling_centers: &[Vec2],
         axis: Option<Vec2>,
         alt: bool,
     ) -> Vec2 {
@@ -260,7 +261,11 @@ impl Editor {
         if self.snap.targets.is_none() {
             self.begin_snap(&[]);
         }
-        let extras: Vec<SnapPoint> = siblings
+        let extra_anchors: Vec<SnapPoint> = sibling_anchors
+            .iter()
+            .map(|point| SnapPoint::new(f64::from(point.x), f64::from(point.y)))
+            .collect();
+        let extra_centers: Vec<SnapPoint> = sibling_centers
             .iter()
             .map(|point| SnapPoint::new(f64::from(point.x), f64::from(point.y)))
             .collect();
@@ -268,10 +273,11 @@ impl Editor {
             let Some(targets) = self.snap.targets.as_ref() else {
                 return world;
             };
-            SnapQuery::resolve_point_with(
+            SnapQuery::resolve_point_with_centers(
                 SnapPoint::new(f64::from(world.x), f64::from(world.y)),
                 targets,
-                &extras,
+                &extra_anchors,
+                &extra_centers,
                 &self.snap_config(),
                 true,
                 true,
@@ -367,12 +373,22 @@ impl Editor {
         if !matches!(drag.grab, Grab::Anchor) {
             return (world, keys);
         }
-        let siblings = sibling_anchors(drag, transform);
-        let local = transform.unmap_point(world, drag.pivot);
-        let delta = anchor_delta(drag.start_local, local, keys.shift);
-        let constrained_local =
-            Vec2::new(drag.start_local.x + delta.x, drag.start_local.y + delta.y);
-        let constrained = transform.map_point(constrained_local, drag.pivot);
+        let (sibling_anchors, sibling_centers) = sibling_snap_points(drag, transform);
+        let pivot = drag.pivot;
+        let start_local = drag.start_local;
+        let local = transform.unmap_point(world, pivot);
+        let delta = anchor_delta(start_local, local, keys.shift);
+        let grabbed_ref = PathPointRef {
+            contour: drag.contour,
+            index: drag.index,
+        };
+        let grabbed_original = drag
+            .originals
+            .iter()
+            .find_map(|(r, orig)| (*r == grabbed_ref).then_some(*orig))
+            .unwrap_or(start_local);
+        let candidate_local = Vec2::new(grabbed_original.x + delta.x, grabbed_original.y + delta.y);
+        let candidate_world = transform.map_point(candidate_local, pivot);
         let axis = if keys.shift {
             let local_axis = if delta.x.abs() >= delta.y.abs() {
                 Vec2::new(1.0, 0.0)
@@ -383,9 +399,27 @@ impl Editor {
         } else {
             None
         };
-        let snapped = self.snap_world(constrained, &siblings, axis, keys.control);
+        let snapped_anchor_world = self.snap_world_with_centers(
+            candidate_world,
+            &sibling_anchors,
+            &sibling_centers,
+            axis,
+            keys.alt,
+        );
+        let snapped_anchor_local = transform.unmap_point(snapped_anchor_world, pivot);
+        let snapped_delta_local = Vec2::new(
+            snapped_anchor_local.x - grabbed_original.x,
+            snapped_anchor_local.y - grabbed_original.y,
+        );
+        let snapped_cursor_world = transform.map_point(
+            Vec2::new(
+                start_local.x + snapped_delta_local.x,
+                start_local.y + snapped_delta_local.y,
+            ),
+            pivot,
+        );
         (
-            snapped,
+            snapped_cursor_world,
             GestureKeys {
                 shift: false,
                 control: keys.control,
@@ -464,19 +498,19 @@ impl Editor {
                     .theme(theme.clone())
                     .density(density)
                     .child(sw("snap-master", "Snap", enabled, |ed, v| {
-                        ed.themes.snap_enabled = v;
+                        ed.themes.set_snap_enabled(v);
                         if !v {
                             ed.snap.last_guides.clear();
                         }
                     }))
                     .child(sw("snap-smart-guides", "Smart Guides", smart, |ed, v| {
-                        ed.themes.smart_guides = v;
+                        ed.themes.set_smart_guides(v);
                     }))
                     .child(sw("snap-to-point", "Snap to Point", to_point, |ed, v| {
-                        ed.themes.snap_to_point = v;
+                        ed.themes.set_snap_to_point(v);
                     }))
                     .child(sw("snap-to-grid", "Snap to Grid", to_grid, |ed, v| {
-                        ed.themes.snap_to_grid = v;
+                        ed.themes.set_snap_to_grid(v);
                     }))
             })
             .theme(theme.clone())
@@ -565,23 +599,47 @@ fn scale_axis_mask(handle: ResizeHandle, shift: bool) -> (bool, bool, bool) {
     (x, y, x && y && !shift)
 }
 
-fn sibling_anchors(drag: &PointDrag, transform: Transform2D) -> Vec<Vec2> {
+fn sibling_snap_points(drag: &PointDrag, transform: Transform2D) -> (Vec<Vec2>, Vec<Vec2>) {
     let moving: HashSet<PathPointRef> = drag
         .originals
         .iter()
         .map(|(point_ref, _)| *point_ref)
         .collect();
-    let mut siblings = Vec::new();
+    let mut anchors = Vec::new();
+    let mut centers = Vec::new();
     for contour in 0..drag.path.contour_count() {
-        for (index, point) in drag.path.contour_points(contour).into_iter().enumerate() {
+        let points = drag.path.contour_points(contour);
+        let len = points.len();
+        for (index, point) in points.iter().enumerate() {
             let point_ref = PathPointRef { contour, index };
-            if moving.contains(&point_ref) {
+            if !moving.contains(&point_ref) {
+                anchors.push(transform.map_point(point.anchor, drag.pivot));
+            }
+        }
+        let segs = if drag.path.contour_closed(contour) {
+            len
+        } else {
+            len.saturating_sub(1)
+        };
+        for seg_idx in 0..segs {
+            let next_idx = (seg_idx + 1) % len;
+            let a_ref = PathPointRef {
+                contour,
+                index: seg_idx,
+            };
+            let b_ref = PathPointRef {
+                contour,
+                index: next_idx,
+            };
+            if moving.contains(&a_ref) || moving.contains(&b_ref) {
                 continue;
             }
-            siblings.push(transform.map_point(point.anchor, drag.pivot));
+            if let Some(local_mid) = drag.path.segment_midpoint(contour, seg_idx) {
+                centers.push(transform.map_point(local_mid, drag.pivot));
+            }
         }
     }
-    siblings
+    (anchors, centers)
 }
 
 fn project_onto(delta: Vec2, axis: Vec2) -> Vec2 {

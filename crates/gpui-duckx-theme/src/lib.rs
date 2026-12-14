@@ -16,6 +16,7 @@ pub mod config;
 pub mod frame;
 pub mod gradient;
 pub mod io;
+pub mod overrides;
 pub mod palette;
 pub mod presets;
 pub mod scale;
@@ -32,6 +33,7 @@ pub use gradient::{
 pub use io::{
     LoadWarning, ThemeLoad, load_theme_file, parse_theme, save_theme_file, to_json_string,
 };
+pub use overrides::{ThemeOverride, ThemeOverrides};
 pub use palette::{
     UserColorPalette, is_builtin_gradient, is_builtin_palette_color, normalize_palette_color,
     same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,

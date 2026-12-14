@@ -33,8 +33,8 @@ pub use color_picker::{
     paint_color_fill, paint_linear_gradient,
 };
 pub use combobox::{
-    Combobox, ComboboxCancelCallback, ComboboxFavoriteCallback, ComboboxOpenCallback,
-    ComboboxSelectCallback,
+    Combobox, ComboboxCancelCallback, ComboboxDynamicItemsCallback, ComboboxFavoriteCallback,
+    ComboboxOpenCallback, ComboboxSelectCallback,
 };
 pub use dialog::{
     Dialog, DialogButton, DialogButtonRole, DialogFooterLayout, DialogIndexCallback,

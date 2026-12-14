@@ -740,6 +740,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bs58"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -970,6 +979,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1433,7 +1451,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "duckx-app-desktop"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "chrono",
  "duckx-core",
@@ -1465,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-cli"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "duckx-core",
  "duckx-render",
@@ -1476,14 +1494,18 @@ dependencies = [
 
 [[package]]
 name = "duckx-core"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
+ "bs58",
  "chrono",
+ "crc32fast",
  "criterion",
  "duckx-geom",
  "duckx-pathops",
+ "flate2",
  "image",
  "indexmap",
+ "postcard",
  "rstar",
  "serde",
  "serde_json",
@@ -1493,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-dof"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "bytemuck",
  "log",
@@ -1505,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-geom"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "kurbo",
  "serde",
@@ -1513,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-pathops"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "duckx-geom",
  "i_overlay",
@@ -1523,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-render"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "cosmic-text",
  "duckx-core",
@@ -1543,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "duckx-services"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "duckx-core",
  "image",
@@ -1598,6 +1620,18 @@ dependencies = [
  "vswhom",
  "winreg",
 ]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "emojis"
@@ -2306,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "gpui",
  "gpui-duckx-desktop",
@@ -2317,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-desktop"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "gpui",
  "gpui-duckx-primitives",
@@ -2327,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-primitives"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "gpui",
  "gpui-duckx-theme",
@@ -2339,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-story"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -2351,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-duckx-theme"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -4715,6 +4749,18 @@ dependencies = [
  "pollster 0.2.5",
  "static_assertions",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
 ]
 
 [[package]]

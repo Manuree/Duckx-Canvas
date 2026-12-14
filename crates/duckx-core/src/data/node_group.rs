@@ -744,8 +744,13 @@ fn configure_port_from_member(
             }
             _ => {}
         },
-        NodeParams::BlendingEffect { opacity, .. } if socket == SocketKey::OPACITY => {
-            set_num(port, *opacity, 0.0, 100.0, 1.0, 0, "%", true, false);
+        NodeParams::BlendingEffect { layers } if socket.blend_layer_opacity_index().is_some() => {
+            let opacity = socket
+                .blend_layer_opacity_index()
+                .and_then(|idx| layers.get(idx))
+                .map(|layer| layer.opacity)
+                .unwrap_or(100.0);
+            set_num(port, opacity, 0.0, 100.0, 1.0, 0, "%", true, false);
         }
         NodeParams::Mix { factor } if socket == SocketKey::FACTOR => {
             set_num(port, *factor, 0.0, 100.0, 1.0, 0, "%", true, false);

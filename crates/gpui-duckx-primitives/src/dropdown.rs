@@ -967,8 +967,12 @@ impl RenderOnce for Dropdown {
                     .flex_col()
                     .gap(px(theme.frame.gap(FrameTier::Medium)))
                     .max_h(max_menu_h)
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&scroll_handle);
+                    .track_scroll(&scroll_handle)
+                    // Scroll first (GPUI runs listeners in reverse registration order), then stop propagation so the canvas behind doesn't zoom.
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
 
                 let mut direct_child_ix = 0usize;
                 let mut opt_ix = 0usize;
@@ -1280,6 +1284,7 @@ impl RenderOnce for Dropdown {
 
                 let popover_wrapper = div()
                     .relative()
+                    .occlude()
                     .child(
                         canvas(
                             |bounds, window, cx| {
@@ -1297,6 +1302,9 @@ impl RenderOnce for Dropdown {
                             w.focus(&search_focus_down, cx);
                         }
                     })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(move |ev, w, cx| {
                         if bounds_out
                             .as_ref()

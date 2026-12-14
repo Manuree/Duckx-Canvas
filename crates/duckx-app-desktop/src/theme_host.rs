@@ -1,13 +1,17 @@
-//! Active theme for the desktop app: catalog, working copy, and app config.
+//! Active theme for the desktop app: catalog, working copy, override cache, and app config.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gpui::SharedString;
 use gpui_duckx::{
     AppConfig, Color, FrameTokens, LinearGradient, SettingsModalProps, SettingsTab, Theme,
     ThemeCatalog, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus,
-    ThemeEntry, ThemeListItem, UserColorPalette, save_theme_file, slugify_theme_name,
+    ThemeEntry, ThemeListItem, ThemeOverride, ThemeOverrides, UserColorPalette, save_theme_file,
+    slugify_theme_name,
 };
+
+const OVERRIDE_FLUSH_DELAY: Duration = Duration::from_millis(250);
 
 pub enum ThemeEffect {
     Refresh,
@@ -22,6 +26,13 @@ pub struct ThemeHost {
     pub theme: Theme,
     name_draft: String,
     dirty: bool,
+    overrides: ThemeOverrides,
+    config_path: PathBuf,
+    overrides_path: PathBuf,
+    palette_path: PathBuf,
+    overrides_dirty: bool,
+    last_override_edit_at: Option<Instant>,
+    override_flush_scheduled: bool,
     section: ThemeEditorSection,
     open_color_token: Option<SharedString>,
     status: Option<ThemeEditorStatus>,
@@ -42,30 +53,50 @@ pub struct ThemeHost {
 
 impl ThemeHost {
     pub fn load() -> Self {
-        let dir = ThemeCatalog::default_user_themes_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let catalog = ThemeCatalog::discover(&dir);
-        let config = AppConfig::load(AppConfig::default_path());
-        let color_palette = UserColorPalette::load(UserColorPalette::default_path());
+        Self::load_from(
+            ThemeCatalog::default_user_themes_dir(),
+            AppConfig::default_path(),
+            ThemeOverrides::default_path(),
+            UserColorPalette::default_path(),
+        )
+    }
+
+    pub(crate) fn load_from(
+        themes_dir: PathBuf,
+        config_path: PathBuf,
+        overrides_path: PathBuf,
+        palette_path: PathBuf,
+    ) -> Self {
+        let _ = std::fs::create_dir_all(&themes_dir);
+        let catalog = ThemeCatalog::discover(&themes_dir);
+        let config = AppConfig::load(&config_path);
+        let overrides = ThemeOverrides::load(&overrides_path);
+        let color_palette = UserColorPalette::load(&palette_path);
         let mut host = Self {
             catalog,
             active_theme_id: String::new(),
             theme: Theme::duckx_light(),
             name_draft: String::new(),
             dirty: false,
+            overrides,
+            config_path,
+            overrides_path,
+            palette_path,
+            overrides_dirty: false,
+            last_override_edit_at: None,
+            override_flush_scheduled: false,
             section: ThemeEditorSection::Overview,
             open_color_token: None,
             status: None,
             settings_tab: SettingsTab::Appearance,
-            show_grid: true,
-            // VectorCraft defaults: Smart Guides + Snap to Point on, Snap to Grid off.
-            snap_enabled: true,
-            smart_guides: true,
-            snap_to_point: true,
-            snap_to_grid: false,
+            show_grid: config.show_grid,
+            snap_enabled: config.snap_enabled,
+            smart_guides: config.smart_guides,
+            snap_to_point: config.snap_to_point,
+            snap_to_grid: config.snap_to_grid,
             topbar_recent_enabled: config.topbar_recent_enabled,
             panel_opacity: 0.85,
-            bento_gap: gpui_duckx::chrome_layout::CANVAS_BENTO_GAP,
+            bento_gap: config.bento_gap,
             color_palette,
         };
         if !host.select_theme(&config.active_theme_id) {
@@ -91,6 +122,36 @@ impl ThemeHost {
 
     pub fn set_topbar_recent_enabled(&mut self, enabled: bool) {
         self.topbar_recent_enabled = enabled;
+        self.remember();
+    }
+
+    pub fn set_show_grid(&mut self, enabled: bool) {
+        self.show_grid = enabled;
+        self.remember();
+    }
+
+    pub fn set_snap_enabled(&mut self, enabled: bool) {
+        self.snap_enabled = enabled;
+        self.remember();
+    }
+
+    pub fn set_smart_guides(&mut self, enabled: bool) {
+        self.smart_guides = enabled;
+        self.remember();
+    }
+
+    pub fn set_snap_to_point(&mut self, enabled: bool) {
+        self.snap_to_point = enabled;
+        self.remember();
+    }
+
+    pub fn set_snap_to_grid(&mut self, enabled: bool) {
+        self.snap_to_grid = enabled;
+        self.remember();
+    }
+
+    pub fn set_bento_gap(&mut self, gap: f32) {
+        self.bento_gap = gap.clamp(0.0, 512.0);
         self.remember();
     }
 
@@ -135,14 +196,71 @@ impl ThemeHost {
     }
 
     fn save_color_palette(&self) {
-        if let Err(err) = self.color_palette.save(UserColorPalette::default_path()) {
+        if let Err(err) = self.color_palette.save(&self.palette_path) {
             log::warn!("could not save user color palette: {err:#}");
+        }
+    }
+
+    pub fn begin_override_flush_schedule(&mut self) -> bool {
+        if !self.overrides_dirty || self.override_flush_scheduled {
+            return false;
+        }
+        self.override_flush_scheduled = true;
+        true
+    }
+
+    pub fn next_override_flush_delay(&self) -> Option<Duration> {
+        if !self.overrides_dirty {
+            return None;
+        }
+        self.last_override_edit_at.and_then(|t| {
+            let elapsed = t.elapsed();
+            (elapsed < OVERRIDE_FLUSH_DELAY).then(|| OVERRIDE_FLUSH_DELAY - elapsed)
+        })
+    }
+
+    pub fn finish_override_flush_schedule(&mut self) {
+        self.override_flush_scheduled = false;
+        self.flush_overrides();
+    }
+
+    pub fn flush_overrides(&mut self) {
+        if !self.overrides_dirty {
+            return;
+        }
+        if let Err(err) = self.overrides.save(&self.overrides_path) {
+            log::warn!("could not save theme overrides: {err:#}");
+            return;
+        }
+        self.overrides_dirty = false;
+        self.last_override_edit_at = None;
+    }
+
+    fn clear_override_and_flush(&mut self, theme_id: &str) {
+        let removed = self.overrides.clear(theme_id);
+        if removed || self.overrides_dirty {
+            self.overrides_dirty = true;
+            self.flush_overrides();
+        }
+    }
+
+    fn sync_active_override(&mut self) {
+        let Some(entry) = self.catalog.get(&self.active_theme_id) else {
+            return;
+        };
+        if self
+            .overrides
+            .update_from_diff(&self.active_theme_id, &entry.theme, &self.theme)
+        {
+            self.overrides_dirty = true;
+            self.last_override_edit_at = Some(Instant::now());
         }
     }
 
     pub fn handle(&mut self, event: ThemeEditorEvent) -> ThemeEffect {
         match event {
             ThemeEditorEvent::SelectTheme(id) => {
+                self.flush_overrides();
                 if self.select_theme(id.as_ref()) {
                     self.status = None;
                     self.remember();
@@ -160,6 +278,7 @@ impl ThemeHost {
             }
             ThemeEditorEvent::SetAppearance(appearance) => {
                 self.theme.appearance = appearance;
+                self.sync_active_override();
                 self.refresh_dirty();
                 ThemeEffect::Refresh
             }
@@ -170,11 +289,13 @@ impl ThemeHost {
             }
             ThemeEditorEvent::SetAccent(color) => {
                 self.theme.set_accent(color);
+                self.sync_active_override();
                 self.refresh_dirty();
                 ThemeEffect::Refresh
             }
             ThemeEditorEvent::SetToken { path, value } => {
                 self.theme.set(path.as_ref(), value);
+                self.sync_active_override();
                 self.refresh_dirty();
                 ThemeEffect::Refresh
             }
@@ -184,16 +305,19 @@ impl ThemeHost {
             }
             ThemeEditorEvent::SetFrameRules(rules) => {
                 self.theme.set_frame_rules(rules);
+                self.sync_active_override();
                 self.refresh_dirty();
                 ThemeEffect::Refresh
             }
             ThemeEditorEvent::AutoFixFrame => {
                 self.theme.frame = self.theme.frame.derived_from_small();
+                self.sync_active_override();
                 self.refresh_dirty();
                 ThemeEffect::Refresh
             }
             ThemeEditorEvent::ResetFrame => {
                 self.theme.frame = FrameTokens::default();
+                self.sync_active_override();
                 self.refresh_dirty();
                 ThemeEffect::Refresh
             }
@@ -239,7 +363,6 @@ impl ThemeHost {
             }
             ThemeEditorEvent::ResetTheme => {
                 self.reset_active();
-                self.status = Some(ThemeEditorStatus::info("Reverted unsaved edits"));
                 ThemeEffect::Refresh
             }
             ThemeEditorEvent::OpenUserFolder => ThemeEffect::OpenFolder,
@@ -265,6 +388,7 @@ impl ThemeHost {
         save_theme_file(&theme, path).map_err(|err| err.to_string())?;
         self.catalog.reload();
         if let Some(entry) = self.catalog.find_by_path(path).cloned() {
+            self.clear_override_and_flush(&entry.id);
             self.select_theme(&entry.id);
             self.remember();
         }
@@ -281,6 +405,7 @@ impl ThemeHost {
             .import_file(path)
             .map_err(|err| err.to_string())?;
         let name = entry.name.clone();
+        self.clear_override_and_flush(&entry.id);
         self.select_theme(&entry.id);
         self.remember();
         self.status = Some(ThemeEditorStatus::info(format!(
@@ -324,11 +449,11 @@ impl ThemeHost {
         let Some(entry) = self.catalog.get(id).cloned() else {
             return false;
         };
-        self.active_theme_id = entry.id;
-        self.theme = entry.theme;
-        self.name_draft = self.theme.name.clone();
-        self.dirty = false;
+        self.active_theme_id = entry.id.clone();
+        self.theme = self.overrides.apply_to(&entry.id, &entry.theme);
+        self.name_draft = entry.name;
         self.open_color_token = None;
+        self.refresh_dirty();
         true
     }
 
@@ -336,8 +461,14 @@ impl ThemeHost {
         let config = AppConfig {
             active_theme_id: self.active_theme_id.clone(),
             topbar_recent_enabled: self.topbar_recent_enabled,
+            show_grid: self.show_grid,
+            snap_enabled: self.snap_enabled,
+            smart_guides: self.smart_guides,
+            snap_to_point: self.snap_to_point,
+            snap_to_grid: self.snap_to_grid,
+            bento_gap: self.bento_gap,
         };
-        if let Err(err) = config.save(AppConfig::default_path()) {
+        if let Err(err) = config.save(&self.config_path) {
             log::warn!("could not remember the active theme: {err:#}");
         }
     }
@@ -345,7 +476,7 @@ impl ThemeHost {
     fn refresh_dirty(&mut self) {
         self.dirty = match self.catalog.get(&self.active_theme_id) {
             Some(entry) => {
-                entry.theme != self.theme
+                !ThemeOverride::diff(&entry.theme, &self.theme).is_empty()
                     || (!entry.is_read_only() && self.name_draft.trim() != entry.name)
             }
             None => true,
@@ -354,10 +485,18 @@ impl ThemeHost {
 
     fn reset_active(&mut self) {
         if let Some(entry) = self.catalog.get(&self.active_theme_id).cloned() {
+            let is_read_only = entry.is_read_only();
+            self.clear_override_and_flush(&entry.id);
             self.theme = entry.theme;
             self.name_draft = entry.name;
             self.dirty = false;
             self.open_color_token = None;
+            let msg = if is_read_only {
+                "Reset to built-in defaults"
+            } else {
+                "Reverted unsaved edits"
+            };
+            self.status = Some(ThemeEditorStatus::info(msg));
         }
     }
 
@@ -375,6 +514,7 @@ impl ThemeHost {
         };
         if let Some(value) = target {
             self.theme.set(path, value);
+            self.sync_active_override();
             self.refresh_dirty();
         }
     }
@@ -385,9 +525,11 @@ impl ThemeHost {
             .get(&self.active_theme_id)
             .is_none_or(ThemeEntry::is_read_only)
         {
+            let prev_id = self.active_theme_id.clone();
             match self.catalog.duplicate_theme(&self.theme, None) {
                 Ok(entry) => {
                     let name = entry.name.clone();
+                    self.clear_override_and_flush(&prev_id);
                     self.select_theme(&entry.id);
                     self.remember();
                     self.status = Some(ThemeEditorStatus::info(format!("Saved copy as `{name}`")));
@@ -419,6 +561,7 @@ impl ThemeHost {
                         Err(err) => {
                             self.theme = saved.theme;
                             self.name_draft = saved.name;
+                            self.clear_override_and_flush(&active_id);
                             self.refresh_dirty();
                             self.status = Some(ThemeEditorStatus::error(format!(
                                 "Saved tokens, rename failed: {err:#}"
@@ -437,6 +580,11 @@ impl ThemeHost {
                 self.theme = final_entry.theme;
                 self.name_draft = final_entry.name;
                 self.dirty = false;
+                self.clear_override_and_flush(&active_id);
+                if self.active_theme_id != active_id {
+                    let new_id = self.active_theme_id.clone();
+                    self.clear_override_and_flush(&new_id);
+                }
                 self.remember();
                 self.status = Some(ThemeEditorStatus::info(format!("Saved `{label}`")));
             }
@@ -447,6 +595,7 @@ impl ThemeHost {
     }
 
     fn duplicate(&mut self) {
+        self.flush_overrides();
         match self.catalog.duplicate_theme(&self.theme, None) {
             Ok(entry) => {
                 let name = entry.name.clone();
@@ -476,6 +625,7 @@ impl ThemeHost {
         let active_id = self.active_theme_id.clone();
         match self.catalog.delete(&active_id) {
             Ok(removed) => {
+                self.clear_override_and_flush(&active_id);
                 let fallback = self
                     .catalog
                     .get("builtin:duckx-light")
@@ -536,11 +686,12 @@ impl ThemeHost {
             }
             return;
         }
-        if entry.theme != self.theme
-            && let Err(err) = self.catalog.save(&entry.id, self.theme.clone())
-        {
-            self.status = Some(ThemeEditorStatus::error(format!("Save failed: {err:#}")));
-            return;
+        if entry.theme != self.theme {
+            if let Err(err) = self.catalog.save(&entry.id, self.theme.clone()) {
+                self.status = Some(ThemeEditorStatus::error(format!("Save failed: {err:#}")));
+                return;
+            }
+            self.clear_override_and_flush(&entry.id);
         }
         match self.catalog.rename(&entry.id, &trimmed) {
             Ok(updated) => {
@@ -548,6 +699,11 @@ impl ThemeHost {
                 self.theme = updated.theme;
                 self.name_draft = updated.name.clone();
                 self.dirty = false;
+                self.clear_override_and_flush(&entry.id);
+                if self.active_theme_id != entry.id {
+                    let new_id = self.active_theme_id.clone();
+                    self.clear_override_and_flush(&new_id);
+                }
                 self.remember();
                 self.status = Some(ThemeEditorStatus::info(format!(
                     "Renamed to `{}`",
@@ -558,5 +714,215 @@ impl ThemeHost {
                 self.status = Some(ThemeEditorStatus::error(format!("Rename failed: {err:#}")));
             }
         }
+    }
+}
+
+impl Drop for ThemeHost {
+    fn drop(&mut self) {
+        self.flush_overrides();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use gpui_duckx::{Appearance, TokenValue};
+
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "duckx_theme_host_test_{label}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn load_host(&self) -> ThemeHost {
+            ThemeHost::load_from(
+                self.0.join("themes"),
+                self.0.join("config.json"),
+                self.0.join("theme_overrides.json"),
+                self.0.join("color_palette.json"),
+            )
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn builtin_theme_edits_persist_via_override_cache_without_saving_user_copy() {
+        let dir = TempDirGuard::new("builtin_persist");
+        {
+            let mut host = dir.load_host();
+            host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-dark".into()));
+            host.handle(ThemeEditorEvent::SetAccent(Color::hex(0x56cfe1)));
+            host.handle(ThemeEditorEvent::SetToken {
+                path: "panel.opacity".into(),
+                value: TokenValue::Number(0.68),
+            });
+            host.handle(ThemeEditorEvent::SetAppearance(Appearance::Light));
+            assert!(host.dirty);
+            host.flush_overrides();
+        }
+
+        let host = dir.load_host();
+        assert_eq!(host.active_theme_id, "builtin:duckx-dark");
+        assert!(host.dirty);
+        assert_eq!(host.theme.accent, Color::hex(0x56cfe1));
+        assert_eq!(host.theme.panel.opacity, 0.68);
+        assert_eq!(host.theme.appearance, Appearance::Light);
+        assert_eq!(host.catalog.user_themes().count(), 0);
+    }
+
+    #[test]
+    fn switching_between_builtins_preserves_each_themes_overrides_independently() {
+        let dir = TempDirGuard::new("switch_preserve");
+        {
+            let mut host = dir.load_host();
+            host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-light".into()));
+            host.handle(ThemeEditorEvent::SetAccent(Color::hex(0xff7f6e)));
+
+            host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-dark".into()));
+            host.handle(ThemeEditorEvent::SetAccent(Color::hex(0x5dd39e)));
+            host.flush_overrides();
+        }
+
+        let mut host = dir.load_host();
+        assert_eq!(host.active_theme_id, "builtin:duckx-dark");
+        assert_eq!(host.theme.accent, Color::hex(0x5dd39e));
+
+        host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-light".into()));
+        assert_eq!(host.theme.accent, Color::hex(0xff7f6e));
+        assert!(host.dirty);
+    }
+
+    #[test]
+    fn reset_theme_on_customized_builtin_clears_cached_override() {
+        let dir = TempDirGuard::new("reset_builtin");
+        {
+            let mut host = dir.load_host();
+            host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-dark".into()));
+            host.handle(ThemeEditorEvent::SetAccent(Color::hex(0xc77dff)));
+            host.flush_overrides();
+            assert!(host.dirty);
+
+            host.handle(ThemeEditorEvent::ResetTheme);
+            assert!(!host.dirty);
+        }
+
+        let host = dir.load_host();
+        assert_eq!(host.active_theme_id, "builtin:duckx-dark");
+        assert!(!host.dirty);
+        assert_eq!(
+            host.theme.accent,
+            host.catalog
+                .get("builtin:duckx-dark")
+                .unwrap()
+                .theme
+                .accent
+        );
+    }
+
+    #[test]
+    fn save_copy_on_customized_builtin_promotes_to_user_theme_and_clears_override() {
+        let dir = TempDirGuard::new("save_copy");
+        let saved_id;
+        {
+            let mut host = dir.load_host();
+            host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-dark".into()));
+            host.handle(ThemeEditorEvent::SetAccent(Color::hex(0x56cfe1)));
+            host.flush_overrides();
+
+            host.handle(ThemeEditorEvent::Save);
+            saved_id = host.active_theme_id.clone();
+            assert!(saved_id.starts_with("user:"));
+            assert!(!host.dirty);
+            assert_eq!(host.theme.accent, Color::hex(0x56cfe1));
+        }
+
+        let mut host = dir.load_host();
+        assert_eq!(host.active_theme_id, saved_id);
+        assert_eq!(host.theme.accent, Color::hex(0x56cfe1));
+        assert!(!host.dirty);
+
+        host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-dark".into()));
+        assert!(!host.dirty);
+        assert_eq!(
+            host.theme.accent,
+            host.catalog
+                .get("builtin:duckx-dark")
+                .unwrap()
+                .theme
+                .accent
+        );
+    }
+
+    #[test]
+    fn user_theme_unsaved_edit_persists_until_save_commits_to_disk() {
+        let dir = TempDirGuard::new("user_draft");
+        let user_id;
+        {
+            let mut host = dir.load_host();
+            host.handle(ThemeEditorEvent::SelectTheme("builtin:duckx-dark".into()));
+            host.handle(ThemeEditorEvent::Duplicate);
+            user_id = host.active_theme_id.clone();
+
+            host.handle(ThemeEditorEvent::SetAccent(Color::hex(0xffbf69)));
+            assert!(host.dirty);
+            host.flush_overrides();
+        }
+
+        {
+            let mut host = dir.load_host();
+            assert_eq!(host.active_theme_id, user_id);
+            assert!(host.dirty);
+            assert_eq!(host.theme.accent, Color::hex(0xffbf69));
+
+            host.handle(ThemeEditorEvent::Save);
+            assert!(!host.dirty);
+        }
+
+        let host = dir.load_host();
+        assert_eq!(host.active_theme_id, user_id);
+        assert!(!host.dirty);
+        assert_eq!(host.theme.accent, Color::hex(0xffbf69));
+    }
+
+    #[test]
+    fn canvas_and_snap_preferences_persist_across_reloads() {
+        let dir = TempDirGuard::new("canvas_prefs");
+        {
+            let mut host = dir.load_host();
+            host.set_show_grid(false);
+            host.set_snap_enabled(false);
+            host.set_smart_guides(false);
+            host.set_snap_to_point(false);
+            host.set_snap_to_grid(true);
+            host.set_topbar_recent_enabled(true);
+            host.set_bento_gap(28.0);
+        }
+
+        let host = dir.load_host();
+        assert!(!host.show_grid);
+        assert!(!host.snap_enabled);
+        assert!(!host.smart_guides);
+        assert!(!host.snap_to_point);
+        assert!(host.snap_to_grid);
+        assert!(host.topbar_recent_enabled);
+        assert_eq!(host.bento_gap, 28.0);
     }
 }

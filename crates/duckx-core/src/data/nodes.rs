@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use crate::ObjectId;
-use crate::data::node_payload::{ChannelMode, MAX_CUSTOM_CHANNELS, NodeParams, VectorXyMode};
+use crate::data::node_payload::{
+    ChannelMode, MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNELS, NodeParams, VectorXyMode,
+};
 use crate::data::payload::Payload;
 
 /// One data wire from an output socket to an input socket.
@@ -96,6 +98,21 @@ impl SocketKey {
     pub const CUSTOM_5: Self = Self("custom_5");
     pub const CUSTOM_6: Self = Self("custom_6");
     pub const CUSTOM_7: Self = Self("custom_7");
+    pub const LAYER_1: Self = Self("layer_1");
+    pub const LAYER_2: Self = Self("layer_2");
+    pub const LAYER_3: Self = Self("layer_3");
+    pub const LAYER_4: Self = Self("layer_4");
+    pub const LAYER_5: Self = Self("layer_5");
+    pub const LAYER_6: Self = Self("layer_6");
+    pub const LAYER_7: Self = Self("layer_7");
+    pub const OPACITY_0: Self = Self("opacity_0");
+    pub const OPACITY_1: Self = Self("opacity_1");
+    pub const OPACITY_2: Self = Self("opacity_2");
+    pub const OPACITY_3: Self = Self("opacity_3");
+    pub const OPACITY_4: Self = Self("opacity_4");
+    pub const OPACITY_5: Self = Self("opacity_5");
+    pub const OPACITY_6: Self = Self("opacity_6");
+    pub const OPACITY_7: Self = Self("opacity_7");
 
     pub const CUSTOM_CHANNELS: [SocketKey; MAX_CUSTOM_CHANNELS] = [
         Self::CUSTOM_0,
@@ -107,6 +124,56 @@ impl SocketKey {
         Self::CUSTOM_6,
         Self::CUSTOM_7,
     ];
+
+    pub const BLEND_LAYER_IMAGES: [SocketKey; MAX_BLEND_LAYERS] = [
+        Self::IMAGE_A,
+        Self::IMAGE_B,
+        Self::LAYER_2,
+        Self::LAYER_3,
+        Self::LAYER_4,
+        Self::LAYER_5,
+        Self::LAYER_6,
+        Self::LAYER_7,
+    ];
+
+    pub const BLEND_LAYER_OPACITIES: [SocketKey; MAX_BLEND_LAYERS] = [
+        Self::OPACITY_0,
+        Self::OPACITY,
+        Self::OPACITY_2,
+        Self::OPACITY_3,
+        Self::OPACITY_4,
+        Self::OPACITY_5,
+        Self::OPACITY_6,
+        Self::OPACITY_7,
+    ];
+
+    pub fn blend_layer_image_index(self) -> Option<usize> {
+        match self.0 {
+            "image_a" => Some(0),
+            "image_b" => Some(1),
+            "layer_2" => Some(2),
+            "layer_3" => Some(3),
+            "layer_4" => Some(4),
+            "layer_5" => Some(5),
+            "layer_6" => Some(6),
+            "layer_7" => Some(7),
+            _ => None,
+        }
+    }
+
+    pub fn blend_layer_opacity_index(self) -> Option<usize> {
+        match self.0 {
+            "opacity_0" => Some(0),
+            "opacity" => Some(1),
+            "opacity_2" => Some(2),
+            "opacity_3" => Some(3),
+            "opacity_4" => Some(4),
+            "opacity_5" => Some(5),
+            "opacity_6" => Some(6),
+            "opacity_7" => Some(7),
+            _ => None,
+        }
+    }
 
     pub fn custom_channel_index(self) -> Option<usize> {
         match self.0 {
@@ -196,6 +263,21 @@ impl SocketKey {
             "custom_5" => "Alpha 6",
             "custom_6" => "Alpha 7",
             "custom_7" => "Alpha 8",
+            "layer_1" => "Layer 2",
+            "layer_2" => "Layer 3",
+            "layer_3" => "Layer 4",
+            "layer_4" => "Layer 5",
+            "layer_5" => "Layer 6",
+            "layer_6" => "Layer 7",
+            "layer_7" => "Layer 8",
+            "opacity_0" => "Layer 1 Opacity",
+            "opacity_1" => "Layer 2 Opacity",
+            "opacity_2" => "Layer 3 Opacity",
+            "opacity_3" => "Layer 4 Opacity",
+            "opacity_4" => "Layer 5 Opacity",
+            "opacity_5" => "Layer 6 Opacity",
+            "opacity_6" => "Layer 7 Opacity",
+            "opacity_7" => "Layer 8 Opacity",
             other => other,
         }
     }
@@ -270,6 +352,21 @@ impl SocketKey {
             "custom_5" => Some(Self::CUSTOM_5),
             "custom_6" => Some(Self::CUSTOM_6),
             "custom_7" => Some(Self::CUSTOM_7),
+            "layer_1" => Some(Self::LAYER_1),
+            "layer_2" => Some(Self::LAYER_2),
+            "layer_3" => Some(Self::LAYER_3),
+            "layer_4" => Some(Self::LAYER_4),
+            "layer_5" => Some(Self::LAYER_5),
+            "layer_6" => Some(Self::LAYER_6),
+            "layer_7" => Some(Self::LAYER_7),
+            "opacity_0" => Some(Self::OPACITY_0),
+            "opacity_1" => Some(Self::OPACITY_1),
+            "opacity_2" => Some(Self::OPACITY_2),
+            "opacity_3" => Some(Self::OPACITY_3),
+            "opacity_4" => Some(Self::OPACITY_4),
+            "opacity_5" => Some(Self::OPACITY_5),
+            "opacity_6" => Some(Self::OPACITY_6),
+            "opacity_7" => Some(Self::OPACITY_7),
             _ => None,
         }
     }
@@ -538,7 +635,9 @@ const NODE_OUTPUT: &[SocketDef] = &[s_in(SocketKey::INPUT, SocketType::Number)];
 
 const NODE_IMAGE_INPUT: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
-    s_out(SocketKey::VECTOR, SocketType::Vec2),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+    s_out(SocketKey::NAME, SocketType::Text),
 ];
 
 const NODE_BLANK: &[SocketDef] = &[
@@ -634,13 +733,6 @@ const NODE_RESIZE: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_in(SocketKey::OUT_W, SocketType::Number),
     s_in(SocketKey::OUT_H, SocketType::Number),
-    s_out(SocketKey::IMAGE, SocketType::Image),
-];
-
-const NODE_BLENDING: &[SocketDef] = &[
-    s_in(SocketKey::IMAGE_A, SocketType::Image),
-    s_in(SocketKey::IMAGE_B, SocketType::Image),
-    s_in_mask(SocketKey::OPACITY),
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
@@ -766,7 +858,16 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::ChromaKey { .. } => Cow::Borrowed(NODE_CHROMA_KEY),
         NodeParams::Filters { .. } => Cow::Borrowed(NODE_FILTERS),
         NodeParams::ResizeImage { .. } => Cow::Borrowed(NODE_RESIZE),
-        NodeParams::BlendingEffect { .. } => Cow::Borrowed(NODE_BLENDING),
+        NodeParams::BlendingEffect { layers } => {
+            let count = layers.len().clamp(1, MAX_BLEND_LAYERS);
+            let mut defs = Vec::with_capacity(count * 2 + 1);
+            for idx in (0..count).rev() {
+                defs.push(s_in(SocketKey::BLEND_LAYER_IMAGES[idx], SocketType::Image));
+                defs.push(s_in_mask(SocketKey::BLEND_LAYER_OPACITIES[idx]));
+            }
+            defs.push(s_out(SocketKey::IMAGE, SocketType::Image));
+            Cow::Owned(defs)
+        }
         NodeParams::Mix { .. } => Cow::Borrowed(NODE_MIX),
         NodeParams::Transform { .. } => Cow::Borrowed(NODE_TRANSFORM),
         NodeParams::DepthOfField { .. } => Cow::Borrowed(NODE_DEPTH_OF_FIELD),

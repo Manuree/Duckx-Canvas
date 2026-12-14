@@ -757,14 +757,37 @@ impl Editor {
         }
         if let Some(pen) = &self.path_edit.pen {
             let mut points = Vec::new();
-            if let Some(id) = pen.attach
-                && let Some(start) = self.path_endpoint_world(id)
+            let mut attach_existing = 0usize;
+            let mut attach_opposite: Option<PathPoint> = None;
+            if let Some(attach) = pen.attach
+                && let Some((mut start_pt, opposite_pt, existing_len)) =
+                    self.attach_endpoints_world(attach)
             {
-                points.push(PathPoint::corner(start));
+                if let Some(h_out) = pen.attach_handle_out {
+                    start_pt.handle_out = Some(h_out);
+                }
+                points.push(start_pt);
+                attach_existing = existing_len;
+                attach_opposite = Some(opposite_pt);
             }
             points.extend(pen.points.iter().cloned());
             let closing =
                 pen.close_hover || matches!(pen.drag, Some(PenDrag::Place { closing: true, .. }));
+            let close_path = if pen.attach.is_some() {
+                if closing
+                    && attach_existing + pen.points.len() >= 3
+                    && let Some(opp) = attach_opposite
+                {
+                    points.push(PathPoint {
+                        anchor: opp.anchor,
+                        handle_in: pen.close_handle_in.or(opp.handle_in),
+                        handle_out: None,
+                    });
+                }
+                false
+            } else {
+                closing && pen.points.len() >= 3
+            };
             if !closing
                 && let Some(cursor) = pen.cursor
                 && points.last().is_none_or(|point| {
@@ -774,7 +797,7 @@ impl Editor {
                 points.push(PathPoint::corner(cursor));
             }
             if points.len() >= 2 {
-                let mut path = VectorPath::from_parts(points, closing && pen.points.len() >= 3);
+                let mut path = VectorPath::from_parts(points, close_path);
                 let shift = path.shift_to_origin();
                 shapes.push(outline_shape(
                     "pen-draft",
@@ -789,6 +812,30 @@ impl Editor {
                     true,
                 ));
             }
+        } else if self.session.context().mode() == EditorMode::EditPath
+            && self.path_edit.tool == PathEditTool::AddPoint
+            && self.path_edit.hover_insert.is_none()
+            && let Some(cursor) = self.path_edit.hover_continue_cursor
+            && let Some((_, start_pt, _)) = self.selected_open_endpoint()
+            && (start_pt.anchor.x - cursor.x).hypot(start_pt.anchor.y - cursor.y) > 0.5
+        {
+            let mut path = VectorPath::from_parts(
+                vec![start_pt, PathPoint::corner(cursor)],
+                false,
+            );
+            let shift = path.shift_to_origin();
+            shapes.push(outline_shape(
+                "pen-continue-preview",
+                Transform2D {
+                    translation: shift,
+                    ..Transform2D::IDENTITY
+                },
+                &path,
+                path.size(),
+                viewport,
+                fill,
+                true,
+            ));
         }
         if self.session.context().tool() == ToolKind::Bookmark
             && self.inline_edit.target.is_none()

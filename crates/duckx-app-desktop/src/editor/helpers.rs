@@ -354,6 +354,7 @@ pub(super) fn cancel_pending_draft(
 
 pub(super) fn apply_point(
     drag: &mut PointDrag,
+    screen: Vec2,
     world: Vec2,
     transform: Transform2D,
     keys: GestureKeys,
@@ -399,6 +400,63 @@ pub(super) fn apply_point(
                         pt.handle_in = None;
                     } else {
                         pt.handle_out = None;
+                    }
+                }
+            }
+            sp.points[drag.index] = duckx_core::PathAnchor::from(pt);
+        }
+        Grab::InsertedHandle { ref mut pulled } => {
+            let dist = (screen.x - drag.start_screen.x).hypot(screen.y - drag.start_screen.y);
+            if pulled.is_none() && dist < CLICK_PX {
+                return;
+            }
+            let Some(sp) = drag.path.geometry.subpath_mut(drag.contour) else {
+                return;
+            };
+            if drag.index >= sp.points.len() {
+                return;
+            }
+            let mut pt = PathPoint::from(sp.points[drag.index]);
+            if pulled.is_none() {
+                let len = sp.points.len();
+                let prev_idx = drag.index.checked_sub(1).unwrap_or(len - 1);
+                let next_idx = (drag.index + 1) % len;
+                let prev = sp.points[prev_idx].anchor;
+                let next = sp.points[next_idx].anchor;
+                let tangent_x = (next.x - prev.x) as f32;
+                let tangent_y = (next.y - prev.y) as f32;
+                let dx = local.x - pt.anchor.x;
+                let dy = local.y - pt.anchor.y;
+                let inbound = (dx * tangent_x + dy * tangent_y) < 0.0;
+                *pulled = Some(inbound);
+            }
+            let inbound = pulled.unwrap_or(false);
+            if dist < CLICK_PX {
+                if !keys.alt {
+                    pt.handle_in = None;
+                    pt.handle_out = None;
+                } else if inbound {
+                    pt.handle_in = None;
+                } else {
+                    pt.handle_out = None;
+                }
+            } else {
+                let tip = if keys.shift {
+                    snap_axis(pt.anchor, local)
+                } else {
+                    local
+                };
+                match handle_offset(pt.anchor, tip) {
+                    Some(handle) => set_draft_handle(&mut pt, handle, inbound, !keys.alt),
+                    None => {
+                        if !keys.alt {
+                            pt.handle_in = None;
+                            pt.handle_out = None;
+                        } else if inbound {
+                            pt.handle_in = None;
+                        } else {
+                            pt.handle_out = None;
+                        }
                     }
                 }
             }
@@ -877,6 +935,35 @@ pub(super) fn handle_knob(
         .items_center()
         .justify_center()
         .child(handle.theme(theme.clone()).density(density))
+}
+
+/// Concentric Nested-Curves anchor marker for the active Key Point in multi-point alignment.
+pub(super) fn key_point_knob(at: Point<Pixels>, theme: &Theme) -> impl IntoElement {
+    let accent = to_hsla(theme.handle.handle_color);
+    let contrast = to_hsla(theme.handle.handle_border);
+    let core_radius = (theme.frame.radius_min - 1.0).max(1.0);
+    let ring = |size: f32, radius: f32, bg| {
+        div()
+            .w(px(size))
+            .h(px(size))
+            .rounded(px(radius))
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+    };
+
+    ring(18.0, core_radius + 5.0, contrast)
+        .absolute()
+        .left(at.x - px(9.0))
+        .top(at.y - px(9.0))
+        .cursor_pointer()
+        .child(
+            ring(16.0, core_radius + 4.0, accent).child(
+                ring(12.0, core_radius + 2.0, contrast)
+                    .child(ring(8.0, core_radius, accent)),
+            ),
+        )
 }
 
 pub(super) fn screen_bounds(anchor: Vec2, current: Vec2) -> Bounds<Pixels> {

@@ -249,6 +249,235 @@ impl OneShot for RemoveCustomChannel {
     }
 }
 
+/// Removes blend layer `index` from a [`crate::data::NodeKind::BlendingEffect`] ("Layers") node,
+/// dropping any wires on that layer and shifting higher layer image/opacity wires down by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoveBlendLayer {
+    pub id: ObjectId,
+    pub index: usize,
+}
+
+impl OneShot for RemoveBlendLayer {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let Some(Payload::Node(node)) = document.object_payload(self.id) else {
+            return false;
+        };
+        matches!(
+            &node.params,
+            NodeParams::BlendingEffect { layers } if layers.len() > 1 && self.index < layers.len()
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(before) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Payload::Node(prev) = &before else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let mut node = prev.clone();
+        let NodeParams::BlendingEffect { ref mut layers } = node.params else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if layers.len() <= 1 || self.index >= layers.len() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        layers.remove(self.index);
+        node.sync_after_edit(prev);
+        let after = Payload::Node(node);
+
+        let mut affected: Vec<(ConnectionId, Connection, Option<SocketKey>)> = Vec::new();
+        for (cid, conn) in session.document.connections_to(self.id) {
+            if let Some(slot) = conn.to_socket.blend_layer_image_index()
+                && slot >= self.index
+            {
+                let next_key = if slot > self.index {
+                    SocketKey::BLEND_LAYER_IMAGES.get(slot - 1).copied()
+                } else {
+                    None
+                };
+                affected.push((cid, conn, next_key));
+            } else if let Some(slot) = conn.to_socket.blend_layer_opacity_index()
+                && slot >= self.index
+            {
+                let next_key = if slot > self.index {
+                    SocketKey::BLEND_LAYER_OPACITIES.get(slot - 1).copied()
+                } else {
+                    None
+                };
+                affected.push((cid, conn, next_key));
+            }
+        }
+
+        let mut deltas = Vec::with_capacity(affected.len() * 2 + 1);
+        for (cid, conn, _) in &affected {
+            if session.document.disconnect(*cid) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: *cid,
+                    connection: *conn,
+                });
+            }
+        }
+        if !session.document.replace_payload(self.id, after.clone()) {
+            for (cid, conn, _) in affected {
+                session.document.restore_connection(cid, conn);
+            }
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        deltas.push(ObjectDelta::Payload {
+            id: self.id,
+            before,
+            after,
+        });
+        for (_, conn, next_socket) in affected {
+            let Some(to_sock) = next_socket else {
+                continue;
+            };
+            if let Ok(new_cid) = session.document.connect(
+                conn.from_object,
+                conn.from_socket,
+                self.id,
+                to_sock,
+            ) && let Some(new_conn) = session.document.connection(new_cid)
+            {
+                deltas.push(ObjectDelta::Connect {
+                    id: new_cid,
+                    connection: new_conn,
+                });
+            }
+        }
+        session.commit(CommittedEdit::Node, deltas);
+        OpResult::Done(())
+    }
+}
+
+/// Moves blend layer `from_index` to `to_index` on a [`crate::data::NodeKind::BlendingEffect`]
+/// ("Layers") node, remapping connected image and opacity wires to follow their layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReorderBlendLayer {
+    pub id: ObjectId,
+    pub from_index: usize,
+    pub to_index: usize,
+}
+
+impl ReorderBlendLayer {
+    fn mapped_slot(&self, slot: usize) -> usize {
+        if slot == self.from_index {
+            self.to_index
+        } else if self.from_index < self.to_index
+            && slot > self.from_index
+            && slot <= self.to_index
+        {
+            slot - 1
+        } else if self.to_index < self.from_index
+            && slot >= self.to_index
+            && slot < self.from_index
+        {
+            slot + 1
+        } else {
+            slot
+        }
+    }
+}
+
+impl OneShot for ReorderBlendLayer {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let Some(Payload::Node(node)) = document.object_payload(self.id) else {
+            return false;
+        };
+        matches!(
+            &node.params,
+            NodeParams::BlendingEffect { layers }
+                if self.from_index < layers.len()
+                    && self.to_index < layers.len()
+                    && self.from_index != self.to_index
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(before) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Payload::Node(prev) = &before else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let mut node = prev.clone();
+        let NodeParams::BlendingEffect { ref mut layers } = node.params else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if self.from_index >= layers.len()
+            || self.to_index >= layers.len()
+            || self.from_index == self.to_index
+        {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let layer = layers.remove(self.from_index);
+        layers.insert(self.to_index, layer);
+        node.sync_after_edit(prev);
+        let after = Payload::Node(node);
+
+        let mut affected: Vec<(ConnectionId, Connection, SocketKey)> = Vec::new();
+        for (cid, conn) in session.document.connections_to(self.id) {
+            if let Some(slot) = conn.to_socket.blend_layer_image_index() {
+                let next_slot = self.mapped_slot(slot);
+                if next_slot != slot
+                    && let Some(&next_key) = SocketKey::BLEND_LAYER_IMAGES.get(next_slot)
+                {
+                    affected.push((cid, conn, next_key));
+                }
+            } else if let Some(slot) = conn.to_socket.blend_layer_opacity_index() {
+                let next_slot = self.mapped_slot(slot);
+                if next_slot != slot
+                    && let Some(&next_key) = SocketKey::BLEND_LAYER_OPACITIES.get(next_slot)
+                {
+                    affected.push((cid, conn, next_key));
+                }
+            }
+        }
+
+        let mut deltas = Vec::with_capacity(affected.len() * 2 + 1);
+        for (cid, conn, _) in &affected {
+            if session.document.disconnect(*cid) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: *cid,
+                    connection: *conn,
+                });
+            }
+        }
+        if !session.document.replace_payload(self.id, after.clone()) {
+            for (cid, conn, _) in affected {
+                session.document.restore_connection(cid, conn);
+            }
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        deltas.push(ObjectDelta::Payload {
+            id: self.id,
+            before,
+            after,
+        });
+        for (_, conn, to_sock) in affected {
+            if let Ok(new_cid) = session.document.connect(
+                conn.from_object,
+                conn.from_socket,
+                self.id,
+                to_sock,
+            ) && let Some(new_conn) = session.document.connection(new_cid)
+            {
+                deltas.push(ObjectDelta::Connect {
+                    id: new_cid,
+                    connection: new_conn,
+                });
+            }
+        }
+        session.commit(CommittedEdit::Node, deltas);
+        OpResult::Done(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +800,232 @@ mod tests {
             panic!("node");
         };
         assert!((redone.height - 540.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn blend_layer_reorder_and_remove_shift_wires_and_undo_cleanly() {
+        use crate::data::{BlendLayer, BlendMode};
+        use crate::ops::ConnectSockets;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut add_rgb = |name: &str| {
+            let OpResult::Done(id) = session.exec(AddObject {
+                name: name.into(),
+                object: NewObject::Node(NodePayload::new(NodeKind::RgbColor)),
+                transform: Transform2D::IDENTITY,
+                parent: None,
+            }) else {
+                panic!("add rgb");
+            };
+            id
+        };
+        let src_0 = add_rgb("S0");
+        let src_1 = add_rgb("S1");
+        let src_2 = add_rgb("S2");
+        let OpResult::Done(mask_1) = session.exec(AddObject {
+            name: "Mask1".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Value)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add val");
+        };
+
+        let mut blend_payload = NodePayload::new(NodeKind::BlendingEffect);
+        blend_payload.params = NodeParams::BlendingEffect {
+            layers: vec![
+                BlendLayer {
+                    name: "L0".into(),
+                    mode: BlendMode::Normal,
+                    opacity: 100.0,
+                    visible: true,
+                    collapsed: false,
+                },
+                BlendLayer {
+                    name: "L1".into(),
+                    mode: BlendMode::Multiply,
+                    opacity: 75.0,
+                    visible: true,
+                    collapsed: false,
+                },
+                BlendLayer {
+                    name: "L2".into(),
+                    mode: BlendMode::Screen,
+                    opacity: 50.0,
+                    visible: true,
+                    collapsed: false,
+                },
+            ],
+        };
+        let OpResult::Done(layers_id) = session.exec(AddObject {
+            name: "Layers".into(),
+            object: NewObject::Node(blend_payload),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add layers");
+        };
+
+        for (from_obj, from_sock, to_sock) in [
+            (src_0, SocketKey::IMAGE, SocketKey::IMAGE_A),
+            (src_1, SocketKey::IMAGE, SocketKey::IMAGE_B),
+            (src_2, SocketKey::IMAGE, SocketKey::LAYER_2),
+            (mask_1, SocketKey::VALUE, SocketKey::OPACITY),
+        ] {
+            assert!(
+                session
+                    .exec(ConnectSockets {
+                        from_object: from_obj,
+                        from_socket: from_sock,
+                        to_object: layers_id,
+                        to_socket: to_sock,
+                    })
+                    .is_done()
+            );
+        }
+
+        // Move slot 0 -> slot 2 (bottom layer moves to top; slot 1 becomes bottom/Base)
+        assert!(
+            session
+                .exec(ReorderBlendLayer {
+                    id: layers_id,
+                    from_index: 0,
+                    to_index: 2,
+                })
+                .is_done()
+        );
+        let Payload::Node(after_up) = session.document().object_payload(layers_id).unwrap() else {
+            panic!();
+        };
+        let NodeParams::BlendingEffect { layers } = &after_up.params else {
+            panic!();
+        };
+        assert_eq!(layers[0].name, "L1");
+        assert_eq!(layers[1].name, "L2");
+        assert_eq!(layers[2].name, "L0");
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::IMAGE_A)
+                .unwrap()
+                .1
+                .from_object,
+            src_1
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::IMAGE_B)
+                .unwrap()
+                .1
+                .from_object,
+            src_2
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::LAYER_2)
+                .unwrap()
+                .1
+                .from_object,
+            src_0
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::OPACITY_0)
+                .unwrap()
+                .1
+                .from_object,
+            mask_1
+        );
+
+        // Move slot 2 -> slot 0 (back down)
+        assert!(
+            session
+                .exec(ReorderBlendLayer {
+                    id: layers_id,
+                    from_index: 2,
+                    to_index: 0,
+                })
+                .is_done()
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::IMAGE_A)
+                .unwrap()
+                .1
+                .from_object,
+            src_0
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::OPACITY)
+                .unwrap()
+                .1
+                .from_object,
+            mask_1
+        );
+
+        // Remove slot 1 (drops src_1 and mask_1, shifts src_2 -> IMAGE_B)
+        assert!(
+            session
+                .exec(RemoveBlendLayer {
+                    id: layers_id,
+                    index: 1,
+                })
+                .is_done()
+        );
+        assert_eq!(session.document().connection_count(), 2);
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::IMAGE_B)
+                .unwrap()
+                .1
+                .from_object,
+            src_2
+        );
+
+        // Single undo restores slot 1 and its wires
+        assert!(session.undo());
+        assert_eq!(session.document().connection_count(), 4);
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(layers_id, SocketKey::OPACITY)
+                .unwrap()
+                .1
+                .from_object,
+            mask_1
+        );
+
+        // Cannot remove the last remaining layer
+        assert!(
+            session
+                .exec(RemoveBlendLayer {
+                    id: layers_id,
+                    index: 0,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(RemoveBlendLayer {
+                    id: layers_id,
+                    index: 0,
+                })
+                .is_done()
+        );
+        assert!(
+            !session
+                .exec(RemoveBlendLayer {
+                    id: layers_id,
+                    index: 0,
+                })
+                .is_done()
+        );
     }
 }

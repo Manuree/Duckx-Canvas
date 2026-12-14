@@ -11,13 +11,15 @@ use gpui_duckx::{Density, Elevation, Frame, FrameTier, Icon, Text as UiText, The
 
 use super::Editor;
 use crate::pip_native::{
-    clamp_origin_to_virtual_screen, make_window_topmost, set_window_clickthrough,
+    clamp_origin_to_virtual_screen, make_window_topmost, max_window_size_logical,
+    set_window_bounds_topmost, set_window_clickthrough,
 };
-use crate::pip_window::{MIN_PIP_SIDE, PipWindow, pip_display_size};
+use crate::pip_window::{
+    PipWindow, clamp_pip_scale, pip_base_size_for_image, pip_display_size_clamped,
+};
 use crate::project::project_visual_bounds;
 
 const CASCADE_STEP_PX: f32 = 24.0;
-const MIN_BASE_SIDE: f32 = 16.0;
 
 pub(crate) struct PipOverlay {
     pub(crate) object_id: ObjectId,
@@ -86,12 +88,20 @@ impl Editor {
             return;
         };
         let transform = object.transform();
-        let base_w = (image.width * transform.scale.x.abs()).max(MIN_BASE_SIDE);
-        let base_h = (image.height * transform.scale.y.abs()).max(MIN_BASE_SIDE);
-        let base_size = size(px(base_w), px(base_h));
+        let texture = self.images.uploaded(image.asset);
+        let has_texture = texture.is_some();
+        let base_size = pip_base_size_for_image(
+            image.width * transform.scale.x.abs(),
+            image.height * transform.scale.y.abs(),
+            texture.as_deref(),
+        );
+        let base_w = base_size.width.as_f32();
+        let base_h = base_size.height.as_f32();
 
+        let max_size = max_window_size_logical(main_window.scale_factor());
         let initial_state = image.pip_state.unwrap_or_default().sanitized();
-        let win_size = pip_display_size(base_size, initial_state.scale);
+        let initial_scale = clamp_pip_scale(initial_state.scale, base_size, max_size);
+        let win_size = pip_display_size_clamped(base_size, initial_scale, max_size);
 
         let raw_origin = if let Some(saved) = image.pip_state {
             let s = saved.sanitized();
@@ -128,44 +138,92 @@ impl Editor {
             candidate
         };
 
-        let origin =
+        let mut origin =
             clamp_origin_to_virtual_screen(raw_origin, win_size, main_window.scale_factor());
-        let texture = self.images.uploaded(image.asset);
-        let has_texture = texture.is_some();
+        if image.pip_state.is_none()
+            && let Some(display) = main_window.display(cx)
+        {
+            let db = display.bounds();
+            let ox = if win_size.width <= db.size.width {
+                origin
+                    .x
+                    .clamp(db.origin.x, db.origin.x + db.size.width - win_size.width)
+            } else {
+                let cx_pt = (origin.x + win_size.width * 0.5)
+                    .clamp(db.origin.x, db.origin.x + db.size.width);
+                cx_pt - win_size.width * 0.5
+            };
+            let oy = if win_size.height <= db.size.height {
+                origin
+                    .y
+                    .clamp(db.origin.y, db.origin.y + db.size.height - win_size.height)
+            } else {
+                let cy_pt = (origin.y + win_size.height * 0.5)
+                    .clamp(db.origin.y, db.origin.y + db.size.height);
+                cy_pt - win_size.height * 0.5
+            };
+            origin = point(ox, oy);
+        }
+
+        let target_bounds = Bounds {
+            origin,
+            size: win_size,
+        };
+        let center = target_bounds.center();
+        let display_id = cx
+            .displays()
+            .into_iter()
+            .find(|d| d.bounds().contains(&center))
+            .or_else(|| main_window.display(cx))
+            .map(|d| d.id());
+
         let editor_weak = cx.entity().downgrade();
         let asset_id = image.asset;
 
         self.pip.pending.insert(id);
         let open_task = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin,
-                    size: win_size,
-                })),
+                window_bounds: Some(WindowBounds::Windowed(target_bounds)),
                 titlebar: None,
                 focus: false,
                 show: true,
                 kind: WindowKind::PopUp,
                 is_movable: false,
+                display_id,
                 window_background: WindowBackgroundAppearance::Transparent,
-                window_min_size: Some(size(px(MIN_PIP_SIDE), px(MIN_PIP_SIDE))),
+                window_min_size: Some(size(px(1.0), px(1.0))),
                 window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             },
             move |window, cx| {
                 make_window_topmost(window);
+                let actual_max_size = max_window_size_logical(window.scale_factor());
+                let actual_scale =
+                    clamp_pip_scale(initial_state.scale, base_size, actual_max_size);
+                let actual_size =
+                    pip_display_size_clamped(base_size, actual_scale, actual_max_size);
+                set_window_bounds_topmost(window, origin, actual_size, cx.foreground_executor());
+                let effective_state = PipState {
+                    scale: actual_scale,
+                    ..initial_state
+                };
+                let initial_bounds = Bounds {
+                    origin,
+                    size: actual_size,
+                };
                 let pip_view = cx.new(|cx| {
                     PipWindow::new(
                         id,
                         asset_id,
                         texture.clone(),
                         base_size,
-                        initial_state,
+                        effective_state,
+                        Some(initial_bounds),
                         editor_weak.clone(),
                         cx,
                     )
                 });
-                if initial_state.locked {
+                if effective_state.locked {
                     set_window_clickthrough(window, true);
                 }
                 pip_view
@@ -370,10 +428,15 @@ impl Editor {
                 continue;
             };
             let t = object.transform();
-            let base_w = (image.width * t.scale.x.abs()).max(MIN_BASE_SIDE);
-            let base_h = (image.height * t.scale.y.abs()).max(MIN_BASE_SIDE);
             let tex = self.images.uploaded(image.asset);
             let has_tex = tex.is_some();
+            let base_size = pip_base_size_for_image(
+                image.width * t.scale.x.abs(),
+                image.height * t.scale.y.abs(),
+                tex.as_deref(),
+            );
+            let base_w = base_size.width.as_f32();
+            let base_h = base_size.height.as_f32();
 
             let overlay = &self.pip.overlays[idx];
             let needs_update = overlay.asset_id != image.asset
@@ -386,13 +449,7 @@ impl Editor {
 
             let window_handle = overlay.window;
             let res = window_handle.update(cx, |pip_window, window, cx| {
-                pip_window.update_source(
-                    image.asset,
-                    tex.clone(),
-                    size(px(base_w), px(base_h)),
-                    window,
-                    cx,
-                );
+                pip_window.update_source(image.asset, tex.clone(), base_size, window, cx);
             });
             if res.is_ok() {
                 self.pip.overlays[idx].asset_id = image.asset;

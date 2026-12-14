@@ -9,13 +9,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use duckx_core::{
-    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
+    BlendMode,
     BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode, GroupPortValue,
-    LensEffects, LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory,
+    LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNEL_NAME_LEN,
+    MAX_CUSTOM_CHANNELS, MathOp, NodeCategory,
     NodeKind, NodeParams, NodePayload, ObjectId, OutputImageFormat, Payload, PreviewResolution,
     RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType,
-    ToolKind, Vec2, VectorXyMode, default_custom_channel_name, nearest_node_group_parent,
-    next_custom_channel_name,
+    ToolKind, Vec2, VectorXyMode, default_blend_layer_name, default_custom_channel_name,
+    nearest_node_group_parent, next_blend_layer_name, next_custom_channel_name,
+    resolved_blend_layer_name,
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, InteractiveElement,

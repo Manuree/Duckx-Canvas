@@ -6,7 +6,7 @@
 //! and registering it in [`encoder_for`].
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -71,10 +71,53 @@ pub fn encode_image(
     encoder_for(format).encode(image, options)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileCompare {
+    Equal,
+    Different,
+    Cancelled,
+}
+
+fn file_bytes_equal(path: &Path, expected: &[u8], cancel: &AtomicBool) -> FileCompare {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return FileCompare::Different;
+    };
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return FileCompare::Different;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return FileCompare::Different;
+    };
+    let mut buf = [0u8; 65536];
+    let mut offset = 0usize;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return FileCompare::Cancelled;
+        }
+        let Ok(read_len) = file.read(&mut buf) else {
+            return FileCompare::Different;
+        };
+        if read_len == 0 {
+            return if offset == expected.len() {
+                FileCompare::Equal
+            } else {
+                FileCompare::Different
+            };
+        }
+        let Some(end) = offset.checked_add(read_len) else {
+            return FileCompare::Different;
+        };
+        if end > expected.len() || expected[offset..end] != buf[..read_len] {
+            return FileCompare::Different;
+        }
+        offset = end;
+    }
+}
+
 /// Writes `image` atomically to `path` using `format` ONLY if its parent folder already exists.
 ///
-/// Never creates missing directories. Returns `Ok(false)` when `cancel` is triggered before
-/// or during encoding.
+/// Never creates missing directories. Skips rewriting if `path` already has identical bytes.
+/// Returns `Ok(false)` when `cancel` is triggered before or during encoding/comparison.
 pub fn save_image_atomic_no_mkdir(
     image: &DecodedImage,
     path: &Path,
@@ -100,6 +143,12 @@ pub fn save_image_atomic_no_mkdir(
 
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
+    }
+
+    match file_bytes_equal(path, &bytes, cancel) {
+        FileCompare::Equal => return Ok(true),
+        FileCompare::Cancelled => return Ok(false),
+        FileCompare::Different => {}
     }
 
     let pid = std::process::id();
@@ -321,6 +370,70 @@ mod tests {
         .unwrap();
         assert!(!wrote);
         assert!(!cancelled_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_image_atomic_skips_write_when_bytes_identical() {
+        let dir = std::env::temp_dir().join(format!(
+            "duckx_image_export_skip_same_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img = sample_multichannel();
+        let opts = ImageEncodeOptions::default();
+        let cancel = AtomicBool::new(false);
+        let path = dir.join("same.png");
+
+        assert!(
+            save_image_atomic_no_mkdir(&img, &path, OutputImageFormat::Png, &opts, &cancel)
+                .unwrap()
+        );
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old_time);
+
+        // Identical image must not touch the file or alter its mtime.
+        assert!(
+            save_image_atomic_no_mkdir(&img, &path, OutputImageFormat::Png, &opts, &cancel)
+                .unwrap()
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old_time);
+
+        // Mutating one pixel must overwrite and update mtime.
+        let mut modified_rgba = img.rgba.to_vec();
+        modified_rgba[0] = 42;
+        let modified_img = DecodedImage {
+            width: img.width,
+            height: img.height,
+            rgba: Arc::from(modified_rgba),
+            extra_channels: img.extra_channels.clone(),
+        };
+        assert!(
+            save_image_atomic_no_mkdir(
+                &modified_img,
+                &path,
+                OutputImageFormat::Png,
+                &opts,
+                &cancel
+            )
+            .unwrap()
+        );
+        assert_ne!(std::fs::metadata(&path).unwrap().modified().unwrap(), old_time);
+        let decoded = decode_image_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(decoded.rgba[0], 42);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

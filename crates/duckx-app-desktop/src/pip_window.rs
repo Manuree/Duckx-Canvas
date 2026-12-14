@@ -16,16 +16,16 @@ use gpui::{
     Window, div, point, prelude::*, px, size,
 };
 use gpui_duckx::{
-    Button, ButtonSize, ClampedImage, Elevation, Frame, SurfaceKind, Text as UiText, to_hsla,
-    ui_theme,
+    Button, ButtonSize, ClampedImage, Elevation, Frame, SurfaceKind, Text as UiText,
+    clamped_content_size, to_hsla, ui_theme,
 };
 
 use crate::editor::Editor;
 use crate::images::{gpu_image_edge_pad, upload_bgra_raw};
 use crate::pip_native::{
     capture_window_mouse, cursor_screen_logical, is_left_mouse_down, make_window_topmost,
-    release_window_mouse, set_window_bounds_topmost, set_window_clickthrough,
-    set_window_origin_topmost, window_bounds_logical,
+    max_window_size_logical, release_window_mouse, set_window_bounds_topmost,
+    set_window_clickthrough, set_window_origin_topmost, window_bounds_logical,
 };
 
 pub(crate) const MIN_PIP_SIDE: f32 = 48.0;
@@ -70,47 +70,155 @@ pub(crate) enum PipInteraction {
     },
 }
 
+/// Normalizes a base PIP size without distorting aspect ratio.
+///
+/// Replaces non-finite or non-positive axes with [`MIN_BASE_SIDE`], and only
+/// scales up proportionally when the longest side is below [`MIN_BASE_SIDE`].
+pub(crate) fn normalize_pip_base_size(width: f32, height: f32) -> Size<Pixels> {
+    let mut w = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        MIN_BASE_SIDE
+    };
+    let mut h = if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        MIN_BASE_SIDE
+    };
+    let max_dim = w.max(h);
+    if max_dim < MIN_BASE_SIDE {
+        let boost = MIN_BASE_SIDE / max_dim;
+        w *= boost;
+        h *= boost;
+    }
+    size(px(w), px(h))
+}
+
+/// Computes the base PIP size for an image object, preserving the uploaded
+/// texture's natural pixel aspect ratio whenever available.
+pub(crate) fn pip_base_size_for_image(
+    canvas_w: f32,
+    canvas_h: f32,
+    texture: Option<&RenderImage>,
+) -> Size<Pixels> {
+    let raw_w = if canvas_w.is_finite() && canvas_w > 0.0 {
+        canvas_w
+    } else {
+        MIN_BASE_SIDE
+    };
+    let raw_h = if canvas_h.is_finite() && canvas_h > 0.0 {
+        canvas_h
+    } else {
+        MIN_BASE_SIDE
+    };
+    if let Some(tex) = texture {
+        let edge_pad = gpu_image_edge_pad(tex);
+        let content = clamped_content_size(tex.size(0), edge_pad);
+        if content.width.0 > 0 && content.height.0 > 0 {
+            let tw = content.width.0 as f32;
+            let th = content.height.0 as f32;
+            let target_max = raw_w.max(raw_h).max(MIN_BASE_SIDE);
+            let s = target_max / tw.max(th);
+            return size(px(tw * s), px(th * s));
+        }
+    }
+    normalize_pip_base_size(raw_w, raw_h)
+}
+
 /// Computes the outer PIP window size for `base_size * scale`, keeping the
-/// largest side at least [`MIN_PIP_SIDE`] (when `base_size` is positive) while
-/// preserving aspect ratio and avoiding tiny 0-sized windows.
-pub(crate) fn pip_display_size(base_size: Size<Pixels>, scale: f32) -> Size<Pixels> {
-    let bw = base_size.width.as_f32().max(MIN_BASE_SIDE);
-    let bh = base_size.height.as_f32().max(MIN_BASE_SIDE);
+/// largest side at least [`MIN_PIP_SIDE`] while preserving aspect ratio, and
+/// optionally capping both axes proportionally inside `max_size`.
+pub(crate) fn pip_display_size_clamped(
+    base_size: Size<Pixels>,
+    scale: f32,
+    max_size: Option<Size<Pixels>>,
+) -> Size<Pixels> {
+    let norm = normalize_pip_base_size(base_size.width.as_f32(), base_size.height.as_f32());
+    let bw = norm.width.as_f32();
+    let bh = norm.height.as_f32();
     let scale = if scale.is_finite() {
         scale.clamp(PipState::MIN_SCALE, PipState::MAX_SCALE)
     } else {
         1.0
     };
-    let mut w = (bw * scale).max(1.0);
-    let mut h = (bh * scale).max(1.0);
+    let mut w = bw * scale;
+    let mut h = bh * scale;
     let max_dim = w.max(h);
     if max_dim < MIN_PIP_SIDE {
         let boost = MIN_PIP_SIDE / max_dim;
         w *= boost;
         h *= boost;
     }
+    if let Some(max_sz) = max_size {
+        let mw = max_sz.width.as_f32().max(1.0);
+        let mh = max_sz.height.as_f32().max(1.0);
+        if w > mw || h > mh {
+            let cap = (mw / w).min(mh / h);
+            w *= cap;
+            h *= cap;
+        }
+    }
     size(px(w.round().max(1.0)), px(h.round().max(1.0)))
+}
+
+/// Computes the outer PIP window size for `base_size * scale`, keeping the
+/// largest side at least [`MIN_PIP_SIDE`] (when `base_size` is positive) while
+/// preserving aspect ratio and avoiding tiny 0-sized windows.
+#[allow(dead_code)]
+pub(crate) fn pip_display_size(base_size: Size<Pixels>, scale: f32) -> Size<Pixels> {
+    pip_display_size_clamped(base_size, scale, None)
 }
 
 /// Effective scale factor matching [`pip_display_size`] so scale math stays consistent
 /// even if a very small image hit the [`MIN_PIP_SIDE`] floor.
 pub(crate) fn effective_min_scale(base_size: Size<Pixels>) -> f32 {
-    let bw = base_size.width.as_f32().max(MIN_BASE_SIDE);
-    let bh = base_size.height.as_f32().max(MIN_BASE_SIDE);
-    let floor_scale = MIN_PIP_SIDE / bw.max(bh);
+    let norm = normalize_pip_base_size(base_size.width.as_f32(), base_size.height.as_f32());
+    let floor_scale = MIN_PIP_SIDE / norm.width.as_f32().max(norm.height.as_f32());
     PipState::MIN_SCALE
         .max(floor_scale)
         .min(PipState::MAX_SCALE)
 }
 
+/// Maximum scale factor keeping `base_size * scale` inside `max_size`.
+pub(crate) fn effective_max_scale(
+    base_size: Size<Pixels>,
+    max_size: Option<Size<Pixels>>,
+) -> f32 {
+    let norm = normalize_pip_base_size(base_size.width.as_f32(), base_size.height.as_f32());
+    let mut max_scale = PipState::MAX_SCALE;
+    if let Some(max_sz) = max_size {
+        let mw = max_sz.width.as_f32().max(1.0);
+        let mh = max_sz.height.as_f32().max(1.0);
+        let cap_scale = (mw / norm.width.as_f32()).min(mh / norm.height.as_f32());
+        max_scale = max_scale.min(cap_scale);
+    }
+    max_scale.clamp(PipState::MIN_SCALE, PipState::MAX_SCALE)
+}
+
+/// Clamps `scale` between [`effective_min_scale`] and [`effective_max_scale`]
+/// without panicking if `max_size` forces the upper bound below the floor.
+pub(crate) fn clamp_pip_scale(
+    scale: f32,
+    base_size: Size<Pixels>,
+    max_size: Option<Size<Pixels>>,
+) -> f32 {
+    let min_s = effective_min_scale(base_size);
+    let max_s = effective_max_scale(base_size, max_size);
+    let low = min_s.min(max_s);
+    let finite = if scale.is_finite() { scale } else { 1.0 };
+    finite.clamp(low, max_s)
+}
+
 /// Computes `(next_origin, next_size, next_scale)` for a 4-corner proportional
-/// resize drag, keeping the corner opposite `corner` fixed in screen space.
-pub(crate) fn compute_corner_resize(
+/// resize drag, keeping the corner opposite `corner` fixed in screen space and
+/// optionally capping the window within `max_size`.
+pub(crate) fn compute_corner_resize_clamped(
     corner: PipCorner,
     start_bounds: Bounds<Pixels>,
     base_size: Size<Pixels>,
     start_scale: f32,
     delta: Point<Pixels>,
+    max_size: Option<Size<Pixels>>,
 ) -> (Point<Pixels>, Size<Pixels>, f32) {
     let sw = start_bounds.size.width.as_f32().max(1.0);
     let sh = start_bounds.size.height.as_f32().max(1.0);
@@ -135,9 +243,8 @@ pub(crate) fn compute_corner_resize(
         (current_diag / start_diag).max(0.01)
     };
 
-    let min_scale = effective_min_scale(base_size);
-    let next_scale = (start_scale * ratio).clamp(min_scale, PipState::MAX_SCALE);
-    let next_size = pip_display_size(base_size, next_scale);
+    let next_scale = clamp_pip_scale(start_scale * ratio, base_size, max_size);
+    let next_size = pip_display_size_clamped(base_size, next_scale, max_size);
 
     // Anchor the opposite corner of `start_bounds`.
     let anchor_right = start_bounds.origin.x + start_bounds.size.width;
@@ -155,13 +262,28 @@ pub(crate) fn compute_corner_resize(
     (next_origin, next_size, next_scale)
 }
 
-/// Computes `(next_origin, next_size)` when zooming around the current window center.
-pub(crate) fn compute_centered_zoom(
+/// Computes `(next_origin, next_size, next_scale)` for a 4-corner proportional
+/// resize drag, keeping the corner opposite `corner` fixed in screen space.
+#[allow(dead_code)]
+pub(crate) fn compute_corner_resize(
+    corner: PipCorner,
+    start_bounds: Bounds<Pixels>,
+    base_size: Size<Pixels>,
+    start_scale: f32,
+    delta: Point<Pixels>,
+) -> (Point<Pixels>, Size<Pixels>, f32) {
+    compute_corner_resize_clamped(corner, start_bounds, base_size, start_scale, delta, None)
+}
+
+/// Computes `(next_origin, next_size)` when zooming around the current window center,
+/// optionally capping the window within `max_size`.
+pub(crate) fn compute_centered_zoom_clamped(
     current_bounds: Bounds<Pixels>,
     base_size: Size<Pixels>,
     next_scale: f32,
+    max_size: Option<Size<Pixels>>,
 ) -> (Point<Pixels>, Size<Pixels>) {
-    let next_size = pip_display_size(base_size, next_scale);
+    let next_size = pip_display_size_clamped(base_size, next_scale, max_size);
     let center_x = current_bounds.origin.x + current_bounds.size.width * 0.5;
     let center_y = current_bounds.origin.y + current_bounds.size.height * 0.5;
     let next_origin = point(
@@ -169,6 +291,16 @@ pub(crate) fn compute_centered_zoom(
         center_y - next_size.height * 0.5,
     );
     (next_origin, next_size)
+}
+
+/// Computes `(next_origin, next_size)` when zooming around the current window center.
+#[allow(dead_code)]
+pub(crate) fn compute_centered_zoom(
+    current_bounds: Bounds<Pixels>,
+    base_size: Size<Pixels>,
+    next_scale: f32,
+) -> (Point<Pixels>, Size<Pixels>) {
+    compute_centered_zoom_clamped(current_bounds, base_size, next_scale, None)
 }
 
 /// Builds a horizontally mirrored copy of a BGRA `RenderImage`.
@@ -224,29 +356,34 @@ pub(crate) struct PipWindow {
 }
 
 impl PipWindow {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         object_id: ObjectId,
         asset_id: AssetId,
         image: Option<Arc<RenderImage>>,
         base_size: Size<Pixels>,
         initial_state: PipState,
+        initial_bounds: Option<Bounds<Pixels>>,
         editor: WeakEntity<Editor>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let clamped_base = size(
-            px(base_size.width.as_f32().max(MIN_BASE_SIDE)),
-            px(base_size.height.as_f32().max(MIN_BASE_SIDE)),
-        );
+        let normalized_base =
+            normalize_pip_base_size(base_size.width.as_f32(), base_size.height.as_f32());
         let state = initial_state.sanitized();
-        let min_scale = effective_min_scale(clamped_base);
+        let min_scale = effective_min_scale(normalized_base);
+        let scale = if initial_bounds.is_some() {
+            state.scale
+        } else {
+            state.scale.max(min_scale)
+        };
         Self {
             object_id,
             asset_id,
             image,
             mirrored_image: None,
-            base_size: clamped_base,
-            desired_bounds: None,
-            scale: state.scale.max(min_scale),
+            base_size: normalized_base,
+            desired_bounds: initial_bounds,
+            scale,
             opacity: state.opacity,
             locked: state.locked,
             flipped_h: state.flipped_h,
@@ -321,15 +458,22 @@ impl PipWindow {
     }
 
     pub(crate) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.scale = 1.0_f32.max(effective_min_scale(self.base_size));
+        let max_size = max_window_size_logical(window.scale_factor());
+        self.scale = clamp_pip_scale(1.0, self.base_size, max_size);
         self.opacity = 1.0;
         self.flipped_h = false;
         self.locked = false;
         set_window_clickthrough(window, false);
         let bounds = self.current_bounds(window);
-        let (next_origin, next_size) = compute_centered_zoom(bounds, self.base_size, self.scale);
+        let (next_origin, next_size) =
+            compute_centered_zoom_clamped(bounds, self.base_size, self.scale, max_size);
         self.apply_bounds(next_origin, next_size, window, cx);
-        self.show_badge("Reset 100%", cx);
+        let pct = (self.scale * 100.0).round() as i32;
+        if pct == 100 {
+            self.show_badge("Reset 100%", cx);
+        } else {
+            self.show_badge(format!("Reset {pct}%"), cx);
+        }
         cx.notify();
     }
 
@@ -341,12 +485,10 @@ impl PipWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clamped_base = size(
-            px(base_size.width.as_f32().max(MIN_BASE_SIDE)),
-            px(base_size.height.as_f32().max(MIN_BASE_SIDE)),
-        );
-        let size_changed = (self.base_size.width - clamped_base.width).abs() > px(0.5)
-            || (self.base_size.height - clamped_base.height).abs() > px(0.5);
+        let normalized_base =
+            normalize_pip_base_size(base_size.width.as_f32(), base_size.height.as_f32());
+        let size_changed = (self.base_size.width - normalized_base.width).abs() > px(0.5)
+            || (self.base_size.height - normalized_base.height).abs() > px(0.5);
         let image_ptr_changed = match (&self.image, &image) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
             (None, None) => false,
@@ -364,13 +506,11 @@ impl PipWindow {
             self.image = image;
         }
         if size_changed {
-            self.base_size = clamped_base;
-            let min_scale = effective_min_scale(self.base_size);
-            if self.scale < min_scale {
-                self.scale = min_scale;
-            }
+            self.base_size = normalized_base;
+            let max_size = max_window_size_logical(window.scale_factor());
+            self.scale = clamp_pip_scale(self.scale, self.base_size, max_size);
             let bounds = self.current_bounds(window);
-            let next_size = pip_display_size(self.base_size, self.scale);
+            let next_size = pip_display_size_clamped(self.base_size, self.scale, max_size);
             self.apply_bounds(bounds.origin, next_size, window, cx);
         }
         cx.notify();
@@ -554,8 +694,15 @@ impl PipWindow {
                     start_scale,
                 });
                 let delta = point(cursor.x - start_cursor.x, cursor.y - start_cursor.y);
-                let (next_origin, next_size, next_scale) =
-                    compute_corner_resize(corner, start_bounds, self.base_size, start_scale, delta);
+                let max_size = max_window_size_logical(window.scale_factor());
+                let (next_origin, next_size, next_scale) = compute_corner_resize_clamped(
+                    corner,
+                    start_bounds,
+                    self.base_size,
+                    start_scale,
+                    delta,
+                    max_size,
+                );
                 self.scale = next_scale;
                 self.apply_bounds(next_origin, next_size, window, cx);
                 self.show_badge(format!("{}%", (self.scale * 100.0).round() as i32), cx);
@@ -587,10 +734,11 @@ impl PipWindow {
     }
 
     fn apply_zoom_factor(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let min_scale = effective_min_scale(self.base_size);
-        let next_scale = (self.scale * factor).clamp(min_scale, PipState::MAX_SCALE);
+        let max_size = max_window_size_logical(window.scale_factor());
+        let next_scale = clamp_pip_scale(self.scale * factor, self.base_size, max_size);
         let bounds = self.current_bounds(window);
-        let (next_origin, next_size) = compute_centered_zoom(bounds, self.base_size, next_scale);
+        let (next_origin, next_size) =
+            compute_centered_zoom_clamped(bounds, self.base_size, next_scale, max_size);
         self.scale = next_scale;
         self.apply_bounds(next_origin, next_size, window, cx);
         self.show_badge(format!("{}%", (self.scale * 100.0).round() as i32), cx);
@@ -814,7 +962,7 @@ impl Render for PipWindow {
                 div().size_full().opacity(self.opacity).child(
                     ClampedImage::new(image)
                         .edge_pad(edge_pad)
-                        .object_fit(ObjectFit::Fill),
+                        .object_fit(ObjectFit::Contain),
                 ),
             );
         } else {
@@ -1136,5 +1284,75 @@ mod tests {
         assert_eq!(&row1[4..8], &[255, 0, 0, 255]);
         assert_eq!(&row1[8..12], &[0, 0, 255, 255]);
         assert_eq!(&row1[12..16], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn normalize_pip_base_size_preserves_aspect_ratio_and_sanitizes_invalid() {
+        assert_eq!(normalize_pip_base_size(200.0, 8.0), size(px(200.0), px(8.0)));
+        assert_eq!(normalize_pip_base_size(20.0, 10.0), size(px(20.0), px(10.0)));
+        assert_eq!(normalize_pip_base_size(10.0, 5.0), size(px(16.0), px(8.0)));
+        assert_eq!(
+            normalize_pip_base_size(0.0, f32::NAN),
+            size(px(MIN_BASE_SIDE), px(MIN_BASE_SIDE))
+        );
+    }
+
+    #[test]
+    fn pip_base_size_for_image_uses_uploaded_texture_aspect_when_available() {
+        // 2x1 padded texture -> interior content is 2x1 (2:1 aspect).
+        let src = vec![0, 0, 255, 255, 255, 0, 0, 255];
+        let uploaded = crate::images::upload_bgra(2, 1, src).expect("upload 2x1");
+        let base = pip_base_size_for_image(300.0, 300.0, Some(&uploaded));
+        assert_eq!(base, size(px(300.0), px(150.0)));
+
+        // Without texture, falls back proportionally to canvas dimensions.
+        assert_eq!(
+            pip_base_size_for_image(200.0, 8.0, None),
+            size(px(200.0), px(8.0))
+        );
+    }
+
+    #[test]
+    fn pip_display_size_clamped_preserves_aspect_under_max_size() {
+        let max_hd = Some(size(px(1920.0), px(1080.0)));
+
+        // Square image capped by height.
+        assert_eq!(
+            pip_display_size_clamped(size(px(1500.0), px(1500.0)), 1.0, max_hd),
+            size(px(1080.0), px(1080.0))
+        );
+        // Tall image capped by height.
+        assert_eq!(
+            pip_display_size_clamped(size(px(600.0), px(2000.0)), 1.0, max_hd),
+            size(px(324.0), px(1080.0))
+        );
+        // Wide image capped by width.
+        assert_eq!(
+            pip_display_size_clamped(size(px(3000.0), px(800.0)), 1.0, max_hd),
+            size(px(1920.0), px(512.0))
+        );
+        // Huge base size still fits proportionally even at MIN_SCALE.
+        assert_eq!(
+            pip_display_size_clamped(
+                size(px(20_000.0), px(10_000.0)),
+                PipState::MIN_SCALE,
+                max_hd
+            ),
+            size(px(1920.0), px(960.0))
+        );
+    }
+
+    #[test]
+    fn clamp_pip_scale_handles_max_scale_below_min_scale_without_panicking() {
+        let small_max = Some(size(px(30.0), px(30.0)));
+        let base = size(px(20.0), px(10.0));
+        let min_s = effective_min_scale(base);
+        let max_s = effective_max_scale(base, small_max);
+        assert!(max_s < min_s);
+
+        let clamped = clamp_pip_scale(1.0, base, small_max);
+        assert_eq!(clamped, max_s);
+        let clamped_nan = clamp_pip_scale(f32::NAN, base, small_max);
+        assert_eq!(clamped_nan, max_s);
     }
 }

@@ -324,35 +324,49 @@ impl Editor {
                 let pair_gap = px(action_theme.frame.radius_min.max(1.0));
 
                 if !external_image_preview {
-                    let preview_content: AnyElement =
-                        if let Some(image) = sink.and_then(|s| s.preview_image.clone()) {
-                            let edge_pad = crate::images::gpu_image_edge_pad(&image);
-                            div()
-                                .relative()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    ClampedImage::new(image)
-                                        .edge_pad(edge_pad)
-                                        .object_fit(gpui::ObjectFit::Contain),
-                                )
-                                .into_any_element()
+                    let cached_preview_asset = doc.output_preview(obj_id);
+                    let display_image = sink
+                        .and_then(|s| s.preview_image.clone())
+                        .or_else(|| cached_preview_asset.and_then(|aid| self.images.uploaded(aid)));
+                    let preview_content: AnyElement = if let Some(image) = display_image {
+                        let edge_pad = crate::images::gpu_image_edge_pad(&image);
+                        div()
+                            .relative()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                ClampedImage::new(image)
+                                    .edge_pad(edge_pad)
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            )
+                            .into_any_element()
+                    } else {
+                        let placeholder_text = if !has_image_input {
+                            "Connect image source"
+                        } else if sink.is_some_and(|s| s.active_preview.is_some()) {
+                            "Rendering preview…"
+                        } else if cached_preview_asset.is_some() {
+                            "Loading cached preview…"
+                        } else if sink.is_some_and(|s| s.needs_hydration) {
+                            "Queued for preview…"
                         } else {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    UiText::new("Connect image source")
-                                        .xs()
-                                        .muted()
-                                        .theme(action_theme.clone()),
-                                )
-                                .into_any_element()
+                            "Click Process to render"
                         };
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                UiText::new(placeholder_text)
+                                    .xs()
+                                    .muted()
+                                    .theme(action_theme.clone()),
+                            )
+                            .into_any_element()
+                    };
 
                     let mut preview = NodeField::preview("preview", preview_content)
                         .show_label(false)
@@ -575,7 +589,7 @@ impl Editor {
                     .tooltip(if save_path_invalid {
                         "Auto-Save: Off (choose a valid output path to enable)"
                     } else if settings.auto_save_enabled {
-                        "Auto-Save: On (saves full resolution on every process)"
+                        "Auto-Save: On (saves full resolution on edits or manual process)"
                     } else {
                         "Auto-Save: Off (click to configure)"
                     })
@@ -807,11 +821,9 @@ impl Editor {
             }
             NodeParams::ImageInput { source } => {
                 let source = source.clone();
-                let size_label = match doc.eval_lightweight_output(obj_id, SocketKey::VECTOR) {
-                    Some(duckx_core::ScalarValue::Vec2(w, h)) => {
-                        format!("{:.0}×{:.0}", w, h)
-                    }
-                    _ => "—".to_string(),
+                let size_label = match doc.image_input_pixel_size(&source) {
+                    Some((w, h)) => format!("{w}×{h}"),
+                    None => "—".to_string(),
                 };
                 let v_path = view.clone();
                 let v_browse = view.clone();

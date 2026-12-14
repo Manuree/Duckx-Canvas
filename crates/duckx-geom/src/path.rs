@@ -1,6 +1,6 @@
 //! Core editable path data structures: compound paths, subpaths, cubic anchors, and SVG path data.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use kurbo::{
@@ -295,6 +295,10 @@ impl SubPath {
         let next = (index + 1) % count;
         let start = self.points[index].anchor;
         let end = self.points[next].anchor;
+        if self.points[index].handle_out.is_none() && self.points[next].handle_in.is_none() {
+            self.points.insert(index + 1, PathAnchor::corner(start.lerp(end, t)));
+            return true;
+        }
         let c1 = self.points[index].handle_out.map_or(start, |o| start + o);
         let c2 = self.points[next].handle_in.map_or(end, |o| end + o);
         let (left_out, point, right_in) = split_cubic(start, c1, c2, end, t);
@@ -745,6 +749,202 @@ impl PathData {
             .collect()
     }
 
+    /// Returns `true` when [`Self::merge_anchors`] would succeed on `anchors`.
+    pub fn can_merge_anchors(&self, anchors: &[AnchorRef]) -> bool {
+        self.clone().merge_anchors(anchors).is_some()
+    }
+
+    /// Merges adjacent anchors, closes an open contour from its endpoints, or welds two open contours.
+    ///
+    /// Returns the resulting merged [`AnchorRef`] positions on success, or `None` if nothing could merge.
+    pub fn merge_anchors(&mut self, anchors: &[AnchorRef]) -> Option<Vec<AnchorRef>> {
+        let mut unique: Vec<AnchorRef> = Vec::new();
+        let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for &a in anchors {
+            let Some(sp) = self.subpaths.get(a.contour) else {
+                continue;
+            };
+            if a.anchor < sp.points.len() && seen.insert((a.contour, a.anchor)) {
+                unique.push(a);
+            }
+        }
+        if unique.len() < 2 {
+            return None;
+        }
+
+        // Case 1: Exactly two endpoints of the same open contour (>= 3 points) -> weld & close.
+        if unique.len() == 2 && unique[0].contour == unique[1].contour {
+            let contour = unique[0].contour;
+            let sp = &mut self.subpaths[contour];
+            let len = sp.points.len();
+            let a = unique[0].anchor;
+            let b = unique[1].anchor;
+            let is_endpoints = (a == 0 && b == len - 1) || (b == 0 && a == len - 1);
+            if !sp.closed && len >= 3 && is_endpoints {
+                let first = sp.points[0];
+                let last = sp.points[len - 1];
+                let mid = Point::new(
+                    (first.anchor.x + last.anchor.x) * 0.5,
+                    (first.anchor.y + last.anchor.y) * 0.5,
+                );
+                sp.points[0] = PathAnchor::with_handles(mid, last.handle_in, first.handle_out);
+                sp.points.pop();
+                sp.closed = true;
+                return Some(vec![AnchorRef { contour, anchor: 0 }]);
+            }
+        }
+
+        // Case 2: Exactly two endpoints on two different open contours -> weld into one open contour.
+        if unique.len() == 2 && unique[0].contour != unique[1].contour {
+            let (lo_ref, hi_ref) = if unique[0].contour < unique[1].contour {
+                (unique[0], unique[1])
+            } else {
+                (unique[1], unique[0])
+            };
+            let sp_lo = &self.subpaths[lo_ref.contour];
+            let sp_hi = &self.subpaths[hi_ref.contour];
+            let lo_is_end = lo_ref.anchor == 0 || lo_ref.anchor + 1 == sp_lo.points.len();
+            let hi_is_end = hi_ref.anchor == 0 || hi_ref.anchor + 1 == sp_hi.points.len();
+            if !sp_lo.closed && !sp_hi.closed && lo_is_end && hi_is_end {
+                let mut sp_hi = self.subpaths.remove(hi_ref.contour);
+                let sp_lo = &mut self.subpaths[lo_ref.contour];
+                if lo_ref.anchor == 0 {
+                    sp_lo.reverse();
+                }
+                if hi_ref.anchor + 1 == sp_hi.points.len() {
+                    sp_hi.reverse();
+                }
+                let end_a = sp_lo.points.pop()?;
+                let start_b = sp_hi.points.remove(0);
+                let mid = Point::new(
+                    (end_a.anchor.x + start_b.anchor.x) * 0.5,
+                    (end_a.anchor.y + start_b.anchor.y) * 0.5,
+                );
+                let merged = PathAnchor::with_handles(mid, end_a.handle_in, start_b.handle_out);
+                let merged_idx = sp_lo.points.len();
+                sp_lo.points.push(merged);
+                sp_lo.points.extend(sp_hi.points);
+                return Some(vec![AnchorRef {
+                    contour: lo_ref.contour,
+                    anchor: merged_idx,
+                }]);
+            }
+        }
+
+        // Case 3: Contiguous runs of adjacent anchors within each contour (including closed wrap-around).
+        let mut by_contour: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for a in unique {
+            by_contour.entry(a.contour).or_default().push(a.anchor);
+        }
+
+        let mut merged_refs = Vec::new();
+        for (contour, mut indexes) in by_contour {
+            indexes.sort_unstable();
+            indexes.dedup();
+            let sp = &mut self.subpaths[contour];
+            let len = sp.points.len();
+            let min_pts = if sp.closed { 3 } else { 2 };
+            if indexes.len() < 2 || len < min_pts {
+                continue;
+            }
+
+            let mut runs: Vec<Vec<usize>> = Vec::new();
+            for idx in indexes {
+                if let Some(last_run) = runs.last_mut()
+                    && *last_run.last().unwrap() + 1 == idx
+                {
+                    last_run.push(idx);
+                } else {
+                    runs.push(vec![idx]);
+                }
+            }
+
+            let mut wrap_run: Option<Vec<usize>> = None;
+            if sp.closed
+                && runs.len() >= 2
+                && runs.first().and_then(|r| r.first()) == Some(&0)
+                && runs.last().and_then(|r| r.last()) == Some(&(len - 1))
+            {
+                let mut tail = runs.pop().unwrap();
+                let head = runs.remove(0);
+                tail.extend(head);
+                wrap_run = Some(tail);
+            }
+
+            let linear_runs: Vec<Vec<usize>> =
+                runs.into_iter().filter(|r| r.len() >= 2).collect();
+            let removed_count: usize = linear_runs
+                .iter()
+                .map(|r| r.len() - 1)
+                .sum::<usize>()
+                + wrap_run.as_ref().map_or(0, |r| r.len() - 1);
+            if removed_count == 0 || len.saturating_sub(removed_count) < min_pts {
+                continue;
+            }
+
+            let collapse_run = |points: &[PathAnchor], run: &[usize]| -> PathAnchor {
+                let mut sum_x = 0.0;
+                let mut sum_y = 0.0;
+                for &idx in run {
+                    sum_x += points[idx].anchor.x;
+                    sum_y += points[idx].anchor.y;
+                }
+                let n = run.len() as f64;
+                let centroid = Point::new(sum_x / n, sum_y / n);
+                let first = points[*run.first().unwrap()];
+                let last = points[*run.last().unwrap()];
+                PathAnchor::with_handles(centroid, first.handle_in, last.handle_out)
+            };
+
+            let mut skip: BTreeSet<usize> = BTreeSet::new();
+            let mut run_starts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            if let Some(ref wr) = wrap_run {
+                for &idx in wr {
+                    skip.insert(idx);
+                }
+            }
+            for run in &linear_runs {
+                run_starts.insert(run[0], run.clone());
+                for &idx in &run[1..] {
+                    skip.insert(idx);
+                }
+            }
+
+            let old_points = std::mem::take(&mut sp.points);
+            let mut next_points = Vec::with_capacity(len - removed_count);
+            if let Some(ref wr) = wrap_run {
+                let out_idx = next_points.len();
+                next_points.push(collapse_run(&old_points, wr));
+                merged_refs.push(AnchorRef {
+                    contour,
+                    anchor: out_idx,
+                });
+            }
+            for (idx, pt) in old_points.iter().enumerate() {
+                if skip.contains(&idx) {
+                    continue;
+                }
+                if let Some(run) = run_starts.get(&idx) {
+                    let out_idx = next_points.len();
+                    next_points.push(collapse_run(&old_points, run));
+                    merged_refs.push(AnchorRef {
+                        contour,
+                        anchor: out_idx,
+                    });
+                } else {
+                    next_points.push(*pt);
+                }
+            }
+            sp.points = next_points;
+        }
+
+        if merged_refs.is_empty() {
+            None
+        } else {
+            Some(merged_refs)
+        }
+    }
+
     /// Formats all contours as an SVG `d` attribute string (`M`, `L`, `C`, `Z`).
     pub fn to_svg_d(&self) -> String {
         let mut out = String::new();
@@ -960,4 +1160,203 @@ fn plan_fillet(
         before_handle_out: before_dir.map(|d| d * handle_len),
         after_handle_in: after_dir.map(|d| d * handle_len),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f64, y: f64) -> PathAnchor {
+        PathAnchor::corner(Point::new(x, y))
+    }
+
+    #[test]
+    fn merge_open_contour_endpoints_closes_contour_and_preserves_handles() {
+        let mut p0 = pt(0.0, 0.0);
+        p0.handle_out = Some(Vec2::new(10.0, 0.0));
+        let p1 = pt(50.0, 40.0);
+        let mut p2 = pt(4.0, 2.0);
+        p2.handle_in = Some(Vec2::new(-5.0, 8.0));
+        let mut data = PathData::single(SubPath::new(vec![p0, p1, p2], false), FillRule::EvenOdd);
+
+        let merged = data
+            .merge_anchors(&[
+                AnchorRef {
+                    contour: 0,
+                    anchor: 0,
+                },
+                AnchorRef {
+                    contour: 0,
+                    anchor: 2,
+                },
+            ])
+            .expect("endpoints of 3-pt open path should merge");
+
+        assert_eq!(
+            merged,
+            vec![AnchorRef {
+                contour: 0,
+                anchor: 0
+            }]
+        );
+        let sp = &data.subpaths[0];
+        assert!(sp.closed);
+        assert_eq!(sp.points.len(), 2);
+        assert_eq!(sp.points[0].anchor, Point::new(2.0, 1.0));
+        assert_eq!(sp.points[0].handle_in, Some(Vec2::new(-5.0, 8.0)));
+        assert_eq!(sp.points[0].handle_out, Some(Vec2::new(10.0, 0.0)));
+    }
+
+    #[test]
+    fn merge_rejects_two_point_open_contour_endpoints() {
+        let data = PathData::single(
+            SubPath::new(vec![pt(0.0, 0.0), pt(20.0, 0.0)], false),
+            FillRule::EvenOdd,
+        );
+        assert!(!data.can_merge_anchors(&[
+            AnchorRef {
+                contour: 0,
+                anchor: 0
+            },
+            AnchorRef {
+                contour: 0,
+                anchor: 1
+            }
+        ]));
+    }
+
+    #[test]
+    fn merge_two_open_contours_welds_all_endpoint_combinations() {
+        for (a_end, b_end) in [(1, 0), (0, 0), (1, 1), (0, 1)] {
+            let mut sp_a = SubPath::new(vec![pt(0.0, 0.0), pt(10.0, 0.0)], false);
+            sp_a.points[0].handle_out = Some(Vec2::new(2.0, 1.0));
+            sp_a.points[1].handle_in = Some(Vec2::new(-2.0, -1.0));
+            let mut sp_b = SubPath::new(vec![pt(12.0, 4.0), pt(30.0, 0.0)], false);
+            sp_b.points[0].handle_out = Some(Vec2::new(3.0, 0.0));
+            sp_b.points[1].handle_in = Some(Vec2::new(-3.0, 0.0));
+
+            let mut data = PathData::new(vec![sp_a, sp_b], FillRule::EvenOdd);
+            let merged = data
+                .merge_anchors(&[
+                    AnchorRef {
+                        contour: 0,
+                        anchor: a_end,
+                    },
+                    AnchorRef {
+                        contour: 1,
+                        anchor: b_end,
+                    },
+                ])
+                .expect("two open contour endpoints should weld");
+
+            assert_eq!(data.subpaths.len(), 1);
+            assert!(!data.subpaths[0].closed);
+            assert_eq!(data.subpaths[0].points.len(), 3);
+            assert_eq!(
+                merged,
+                vec![AnchorRef {
+                    contour: 0,
+                    anchor: 1
+                }]
+            );
+            let expected_mid_x = if a_end == 1 { 10.0 } else { 0.0 } * 0.5
+                + if b_end == 0 { 12.0 } else { 30.0 } * 0.5;
+            assert!((data.subpaths[0].points[1].anchor.x - expected_mid_x).abs() < 1e-9);
+            assert!(data.subpaths[0].points[1].handle_in.is_some());
+            assert!(data.subpaths[0].points[1].handle_out.is_some());
+        }
+    }
+
+    #[test]
+    fn merge_adjacent_and_wrap_around_points_on_closed_contour() {
+        let mut p0 = pt(0.0, 0.0);
+        p0.handle_out = Some(Vec2::new(4.0, 0.0));
+        let p1 = pt(20.0, 0.0);
+        let p2 = pt(20.0, 20.0);
+        let mut p3 = pt(2.0, 20.0);
+        p3.handle_in = Some(Vec2::new(0.0, -4.0));
+        let mut data = PathData::single(
+            SubPath::new(vec![p0, p1, p2, p3], true),
+            FillRule::EvenOdd,
+        );
+
+        let merged = data
+            .merge_anchors(&[
+                AnchorRef {
+                    contour: 0,
+                    anchor: 3,
+                },
+                AnchorRef {
+                    contour: 0,
+                    anchor: 0,
+                },
+            ])
+            .expect("wrap-around pair should merge");
+
+        assert_eq!(
+            merged,
+            vec![AnchorRef {
+                contour: 0,
+                anchor: 0
+            }]
+        );
+        let sp = &data.subpaths[0];
+        assert!(sp.closed);
+        assert_eq!(sp.points.len(), 3);
+        assert_eq!(sp.points[0].anchor, Point::new(1.0, 10.0));
+        assert_eq!(sp.points[0].handle_in, Some(Vec2::new(0.0, -4.0)));
+        assert_eq!(sp.points[0].handle_out, Some(Vec2::new(4.0, 0.0)));
+    }
+
+    #[test]
+    fn merge_rejects_non_adjacent_interior_points() {
+        let mut data = PathData::single(
+            SubPath::new(
+                vec![
+                    pt(0.0, 0.0),
+                    pt(10.0, 0.0),
+                    pt(10.0, 10.0),
+                    pt(0.0, 10.0),
+                ],
+                true,
+            ),
+            FillRule::EvenOdd,
+        );
+        assert!(
+            data.merge_anchors(&[
+                AnchorRef {
+                    contour: 0,
+                    anchor: 0
+                },
+                AnchorRef {
+                    contour: 0,
+                    anchor: 2
+                },
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn split_segment_keeps_straight_line_as_corner_and_preserves_curves() {
+        let mut line = SubPath::new(vec![pt(0.0, 0.0), pt(20.0, 10.0)], false);
+        assert!(line.split_segment(0, 0.5));
+        assert_eq!(line.points.len(), 3);
+        assert_eq!(line.points[1].anchor, Point::new(10.0, 5.0));
+        assert_eq!(line.points[1].kind, AnchorKind::Corner);
+        assert!(line.points[1].handle_in.is_none());
+        assert!(line.points[1].handle_out.is_none());
+        assert!(line.points[0].handle_out.is_none());
+        assert!(line.points[2].handle_in.is_none());
+
+        let mut curved_start = pt(0.0, 0.0);
+        curved_start.handle_out = Some(Vec2::new(0.0, 10.0));
+        let mut curved_end = pt(20.0, 0.0);
+        curved_end.handle_in = Some(Vec2::new(0.0, 10.0));
+        let mut curve = SubPath::new(vec![curved_start, curved_end], false);
+        assert!(curve.split_segment(0, 0.5));
+        assert_eq!(curve.points.len(), 3);
+        assert!(curve.points[1].handle_in.is_some());
+        assert!(curve.points[1].handle_out.is_some());
+    }
 }

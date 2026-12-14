@@ -151,6 +151,7 @@ impl Editor {
 
     fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.doc_io.force_closing {
+            self.themes.flush_overrides();
             return true;
         }
         if self
@@ -171,6 +172,7 @@ impl Editor {
             return false;
         }
         self.close_all_pip_overlays(cx);
+        self.themes.flush_overrides();
         recovery::clear_recovery();
         true
     }

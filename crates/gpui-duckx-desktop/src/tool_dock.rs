@@ -368,6 +368,7 @@ impl ToolDock {
                     ToolItem::new("link", "Link", "link"),
                     ToolItem::new("bookmark", "Bookmark", "bookmark").shortcut("B"),
                     Self::utility_tool_item(),
+                    ToolItem::new("search", "Search Objects", "search").shortcut("Shift+A"),
                 ],
             )])
             .footer_items(vec![ToolItem::new("settings", "Settings", "settings")])
@@ -829,5 +830,16 @@ mod tests {
         assert!(!utility.is_selected("select", &[], None));
         assert!(utility.is_selected("select", &[], Some("utility")));
         assert!(utility.is_selected("todo", &[], None));
+
+        let sidebar = ToolDock::sidebar("select");
+        let items: Vec<&ToolItem> = sidebar.groups.iter().flat_map(|g| &g.items).collect();
+        let utility_idx = items
+            .iter()
+            .position(|item| item.id.as_ref() == "utility")
+            .expect("utility item missing");
+        let search = items.get(utility_idx + 1).expect("search item missing");
+        assert_eq!(search.id.as_ref(), "search");
+        assert_eq!(search.icon.as_ref(), "search");
+        assert_eq!(search.shortcut.as_deref(), Some("Shift+A"));
     }
 }

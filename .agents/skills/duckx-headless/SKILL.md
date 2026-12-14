@@ -29,8 +29,8 @@ Use `--no-fs` instead of `--allow-dir` to run strictly in-memory without host fi
 Exposed tools (6 tools total):
 
 - `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v2 package.
-- `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
-- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets", keys?, kind?, name?, parent?, in_rect?, full? }`: inspect document state, run the deterministic 2D/graph linter, or fetch command/node schemas.
+- `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
+- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
 - `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP files and/or an inline MCP image block.
 - `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`).
@@ -45,6 +45,9 @@ duckx-cli inspect board.duckx --full --json
 duckx-cli query board.duckx --kind frame --json
 duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp
 duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff] [--json]
+duckx-cli share encode board.duckx [--keys k1,k2 | --all] [--keep-local-paths] [--json]
+duckx-cli share decode "https://duckx.app/#<code>" [--json]
+duckx-cli share import board.duckx <code> [--x 200 --y 150] [--out updated.duckx] [--json]
 duckx-cli schema [--kind node:levels] --json
 duckx-cli sockets --kind image --json
 ```
@@ -93,3 +96,15 @@ duckx-cli sockets --kind image --json
   { "cmd": "connect_by_keys", "from_key": "$lvl", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
 ]
 ```
+
+### Multi-Layer Compositing (`blending_effect` / "Layers")
+
+- `kind: "blending_effect"` (UI title `"Layers"`) composites up to 8 bottom-to-top layers (`layers: [{ name, mode, opacity, visible, collapsed }, ...]`). The bottom-most visible layer acts as the base canvas and defines output dimensions.
+- Layer 0 (bottom/Base) binds to `image_a` / `opacity_0`; layer 1 binds to `image_b` / `opacity`; layers `2..7` bind to `layer_2..layer_7` / `opacity_2..opacity_7`.
+- Use `reorder_blend_layer` (`{ key, from_index, to_index }`) and `remove_blend_layer` (`{ key, index }`) to reorder or remove layers while automatically shifting connected image and opacity/mask wires.
+
+### Vector Path Point Operations (`merge_path_points`, `align_path_points`, `distribute_path_points`)
+
+- Address anchors with `{ "contour": 0, "anchor": 0 }`.
+- `merge_path_points` (`{ key, points }`) welds adjacent anchors, closes an open contour from its endpoints, or joins two open contours at their endpoints.
+- `align_path_points` (`{ key, points, kind, key_point? }`) aligns 2+ anchors along `left | center_h | right | top | center_v | bottom` in world space (pinning optional `key_point` stationary); `distribute_path_points` (`{ key, points, kind }`) spaces 3+ anchors evenly (`horizontal | vertical`).

@@ -832,60 +832,207 @@ impl Editor {
                     );
                 }
             }
-            NodeParams::BlendingEffect { mode, opacity } => {
-                let (mode, opacity) = (*mode, *opacity);
-                let eff_op = effective_scalar_input(doc, obj_id, SocketKey::OPACITY, opacity);
-                let vm = view.clone();
-                let vo = view.clone();
-                card = card
-                    .child(
-                        NodeField::dropdown_options(
-                            "blend",
-                            enum_dropdown_options(&BlendMode::ALL, |m| m.as_str(), |m| m.label()),
-                            Some(SharedString::from(mode.as_str())),
-                        )
-                        .label("Mode")
-                        .on_select(move |val, _, cx| {
-                            if let Some(next_m) = BlendMode::parse(val.as_ref()) {
-                                vm.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::BlendingEffect {
-                                            mode: next_m,
-                                            opacity,
-                                        },
-                                        false,
-                                        cx,
-                                    );
-                                });
+            NodeParams::BlendingEffect { layers } => {
+                let layers = layers.clone();
+                let layer_count = layers.len().clamp(1, MAX_BLEND_LAYERS);
+                let at_limit = layer_count >= MAX_BLEND_LAYERS;
+                let va = view.clone();
+                let layers_for_add = layers.clone();
+                card = card.child(
+                    NodeField::button("layer-add", "Add Layer")
+                        .icon("plus")
+                        .disabled(at_limit)
+                        .tooltip("Add blend layer on top")
+                        .on_click(move |_, cx| {
+                            let mut next_layers = layers_for_add.clone();
+                            if next_layers.len() >= MAX_BLEND_LAYERS {
+                                return;
                             }
+                            next_layers.push(BlendLayer::new(next_blend_layer_name(&next_layers)));
+                            va.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::BlendingEffect {
+                                        layers: next_layers,
+                                    },
+                                    false,
+                                    cx,
+                                );
+                            });
                         }),
-                    )
-                    .child(
-                        NodeField::float(SocketKey::OPACITY.as_str(), eff_op, 0.0..=100.0)
-                            .label("Opacity")
-                            .tooltip("Opacity")
-                            .tooltip_description(
-                                "A connected image replaces this percent. White is fully on, black and transparent are off.",
+                );
+
+                let group_id = SharedString::from(format!("blend-layers-{}", node_key(obj_id)));
+                for idx in (0..layer_count).rev() {
+                    let layer = &layers[idx];
+                    let display_name = resolved_blend_layer_name(&layer.name, idx);
+                    let opacity_key = SocketKey::BLEND_LAYER_OPACITIES[idx];
+                    let eff_op = effective_scalar_input(doc, obj_id, opacity_key, layer.opacity);
+
+                    let vv = view.clone();
+                    let vr = view.clone();
+                    let vn = view.clone();
+                    let vm = view.clone();
+                    let vo = view.clone();
+                    let vdrag = view.clone();
+
+                    let layers_for_vis = layers.clone();
+                    let layers_for_name = layers.clone();
+                    let layers_for_mode = layers.clone();
+                    let layers_for_op = layers.clone();
+                    let cur_visible = layer.visible;
+                    let cur_mode = layer.mode;
+
+                    let row_top = NodeField::row(format!("layer-r1-{idx}"))
+                        .child(
+                            NodeField::dropdown_options(
+                                format!("layer-mode-{idx}"),
+                                enum_dropdown_options(
+                                    &BlendMode::ALL,
+                                    |m| m.as_str(),
+                                    |m| m.label(),
+                                ),
+                                Some(SharedString::from(cur_mode.as_str())),
                             )
-                            .unit("%")
-                            .step(1.0)
-                            .precision(0)
-                            .slider(true)
-                            .on_change(move |next, _, cx| {
-                                vo.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::BlendingEffect {
-                                            mode,
-                                            opacity: next,
-                                        },
-                                        true,
-                                        cx,
-                                    );
-                                });
+                            .show_label(false)
+                            .on_select(move |val, _, cx| {
+                                if let Some(next_m) = BlendMode::parse(val.as_ref()) {
+                                    let mut next_layers = layers_for_mode.clone();
+                                    if let Some(slot) = next_layers.get_mut(idx) {
+                                        slot.mode = next_m;
+                                    }
+                                    vm.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            NodeParams::BlendingEffect {
+                                                layers: next_layers,
+                                            },
+                                            false,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
-                    );
+                        )
+                        .fixed_child(
+                            NodeField::float(opacity_key.as_str(), eff_op, 0.0..=100.0)
+                                .show_label(false)
+                                .show_steppers(false)
+                                .slider(false)
+                                .compact_digits(3)
+                                .step(1.0)
+                                .precision(0)
+                                .tooltip("Opacity")
+                                .tooltip_description(
+                                    "Opacity (0–100%). A connected image replaces this percent. White is fully on, black and transparent are off.",
+                                )
+                                .on_change(move |next, _, cx| {
+                                    let mut next_layers = layers_for_op.clone();
+                                    if let Some(slot) = next_layers.get_mut(idx) {
+                                        slot.opacity = next;
+                                    }
+                                    vo.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            NodeParams::BlendingEffect {
+                                                layers: next_layers,
+                                            },
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .fixed_child(
+                            NodeField::button(format!("layer-del-{idx}"), "Remove")
+                                .icon("x")
+                                .icon_only(true)
+                                .ghost()
+                                .fill_width(false)
+                                .disabled(layer_count <= 1)
+                                .tooltip("Remove layer")
+                                .on_click(move |_, cx| {
+                                    vr.update(cx, |this, cx| {
+                                        this.remove_node_blend_layer(obj_id, idx, cx);
+                                    });
+                                }),
+                        );
+
+                    let row_bottom = NodeField::row(format!("layer-r2-{idx}"))
+                        .fixed_child(
+                            NodeField::button(format!("layer-vis-{idx}"), "Visibility")
+                                .icon(if layer.visible { "eye" } else { "eye-off" })
+                                .icon_only(true)
+                                .ghost()
+                                .fill_width(false)
+                                .tooltip(if layer.visible {
+                                    "Hide layer"
+                                } else {
+                                    "Show layer"
+                                })
+                                .on_click(move |_, cx| {
+                                    let mut next_layers = layers_for_vis.clone();
+                                    if let Some(slot) = next_layers.get_mut(idx) {
+                                        slot.visible = !cur_visible;
+                                    }
+                                    vv.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            NodeParams::BlendingEffect {
+                                                layers: next_layers,
+                                            },
+                                            false,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            NodeField::string(format!("layer-name-{idx}"), layer.name.clone())
+                                .show_label(false)
+                                .placeholder(default_blend_layer_name(idx))
+                                .max_len(MAX_BLEND_LAYER_NAME_LEN)
+                                .double_click_to_edit(true)
+                                .dimmed(!layer.visible)
+                                .on_change(move |next_name, _, cx| {
+                                    let mut next_layers = layers_for_name.clone();
+                                    if let Some(slot) = next_layers.get_mut(idx) {
+                                        slot.name = next_name;
+                                    }
+                                    vn.update(cx, |this, cx| {
+                                        this.set_node_params(
+                                            obj_id,
+                                            NodeParams::BlendingEffect {
+                                                layers: next_layers,
+                                            },
+                                            false,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+
+                    let mut section =
+                        NodeField::section(format!("layer-{idx}"), display_name.clone())
+                            .show_header(false)
+                            .child(row_top)
+                            .child(row_bottom);
+
+                    if layer_count > 1 {
+                        section = section.reorder(
+                            group_id.clone(),
+                            idx,
+                            display_name,
+                            move |from_idx, to_idx, _, cx| {
+                                vdrag.update(cx, |this, cx| {
+                                    this.reorder_node_blend_layer(obj_id, from_idx, to_idx, cx);
+                                });
+                            },
+                        );
+                    }
+
+                    card = card.child(section);
+                }
             }
             NodeParams::Mix { factor } => {
                 let factor = *factor;

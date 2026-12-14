@@ -118,6 +118,33 @@ impl Session {
         self.document.replace_payload(id, Payload::Node(node))
     }
 
+    /// Toggles the collapse state of one blend layer on a [`crate::data::NodeKind::BlendingEffect`]
+    /// ("Layers") node without recording an undo entry or advancing `epoch`.
+    pub fn set_blend_layer_collapsed(
+        &mut self,
+        id: ObjectId,
+        index: usize,
+        collapsed: bool,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) {
+            return false;
+        }
+        let Some(Payload::Node(mut node)) = self.document.object_payload(id) else {
+            return false;
+        };
+        let crate::data::NodeParams::BlendingEffect { ref mut layers } = node.params else {
+            return false;
+        };
+        let Some(layer) = layers.get_mut(index) else {
+            return false;
+        };
+        if layer.collapsed == collapsed {
+            return false;
+        }
+        layer.collapsed = collapsed;
+        self.document.replace_payload(id, Payload::Node(node))
+    }
+
     /// Updates a [`NodePayload`]'s `height_locked` and `height` without history or epoch bump.
     pub fn set_node_height_override(
         &mut self,
@@ -170,6 +197,22 @@ impl Session {
             }
             Err(_) => None,
         }
+    }
+
+    /// Stores encoded preview cache bytes for an `ImageOutput` node without recording history or marking dirty.
+    pub fn set_output_preview_bytes(&mut self, id: ObjectId, bytes: &[u8]) -> Option<AssetId> {
+        if self.is_payload_locked_by_modal(id) {
+            return None;
+        }
+        self.document.set_output_preview_bytes(id, bytes)
+    }
+
+    /// Clears any cached preview asset for an `ImageOutput` node without recording history or marking dirty.
+    pub fn clear_output_preview(&mut self, id: ObjectId) -> bool {
+        if self.is_payload_locked_by_modal(id) {
+            return false;
+        }
+        self.document.clear_output_preview(id)
     }
 
     /// Overwrites a canvas [`crate::VectorPath`]'s geometry and fill from a connected node

@@ -106,6 +106,7 @@ pub struct ImageGallery {
     live_clip_objects: HashSet<ObjectId>,
     clip_frame_tick: u64,
     live_assets: HashSet<AssetId>,
+    live_output_previews: HashSet<AssetId>,
     live_assets_epoch: Option<u64>,
     has_any_clip_group: bool,
     clip_topology_epoch: Option<u64>,
@@ -134,6 +135,7 @@ impl ImageGallery {
             live_clip_objects: HashSet::new(),
             clip_frame_tick: 0,
             live_assets: HashSet::new(),
+            live_output_previews: HashSet::new(),
             live_assets_epoch: None,
             has_any_clip_group: false,
             clip_topology_epoch: None,
@@ -143,6 +145,7 @@ impl ImageGallery {
     /// Invalidates cached per-epoch scans (for example when replacing the open document).
     pub fn invalidate_sync_cache(&mut self) {
         self.live_assets_epoch = None;
+        self.live_output_previews.clear();
         self.live_comic_grids.clear();
         self.live_comic_panels.clear();
         self.has_any_comic_grid = false;
@@ -210,9 +213,13 @@ impl ImageGallery {
         doc_epoch: u64,
         modal_active: bool,
         visible_assets: &HashSet<AssetId>,
+        needed_output_previews: &HashSet<AssetId>,
     ) -> bool {
         self.decode.poll();
-        if modal_active || self.live_assets_epoch != Some(doc_epoch) {
+        if modal_active
+            || self.live_assets_epoch != Some(doc_epoch)
+            || self.live_output_previews != *needed_output_previews
+        {
             let mut live: HashSet<AssetId> = HashSet::new();
             for (_, object) in document.iter_objects() {
                 if let Some(payload) = document.payload_ref(object.payload())
@@ -223,8 +230,10 @@ impl ImageGallery {
                     });
                 }
             }
+            live.extend(needed_output_previews.iter().copied());
             self.drop_stale(window, &live);
             self.live_assets = live;
+            self.live_output_previews = needed_output_previews.clone();
             self.live_assets_epoch = (!modal_active).then_some(doc_epoch);
         }
 

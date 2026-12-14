@@ -18,12 +18,12 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
-    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendMode,
-    BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort, GroupPortNumberConfig,
-    GroupPortValue, LensEffects, LogicOp,
-    MathOp, NodeGroupData, NodeKind, NodeParams, NodePayload, OutputSettings, Payload,
-    PreviewResolution, RASTER_SCALE_DEFAULT, ResizeFilter, ResizeFit, SocketDir, SocketKey,
-    SocketType, VectorXyMode, sanitize_raster_scale,
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
+    BlendMode, BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort,
+    GroupPortNumberConfig, GroupPortValue, LensEffects, LogicOp, MathOp, NodeGroupData, NodeKind,
+    NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution, RASTER_SCALE_DEFAULT,
+    ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode,
+    default_blend_layer_name, sanitize_raster_scale,
 };
 use crate::io::{
     DocumentMeta, FileComicNode, FilePayload, IoError, SaveOptions, SavedView,
@@ -488,9 +488,30 @@ pub(crate) struct V2ResizeParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct V2BlendParams {
+pub(crate) struct V2BlendLayer {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) name: String,
+    #[serde(default = "default_blend_mode_str")]
     pub(crate) mode: String,
+    #[serde(default = "default_blend_opacity")]
     pub(crate) opacity: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub(crate) visible: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) collapsed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2BlendParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) layers: Option<Vec<V2BlendLayer>>,
+    /// Legacy single-layer mode field (read for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<String>,
+    /// Legacy single-layer opacity field (read for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opacity: Option<f32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -652,6 +673,14 @@ fn default_axial_colors() -> String {
     AxialFringe::RedBlue.as_str().to_string()
 }
 
+fn default_blend_mode_str() -> String {
+    BlendMode::Normal.as_str().to_string()
+}
+
+fn default_blend_opacity() -> f32 {
+    100.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -699,6 +728,8 @@ pub(crate) struct V2Node {
     pub(crate) params: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output: Option<V2OutputSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_cache: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) meta: BTreeMap<String, serde_json::Value>,
 }
@@ -1033,10 +1064,22 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize resize_image"),
             None,
         ),
-        NodeParams::BlendingEffect { mode, opacity } => (
+        NodeParams::BlendingEffect { layers } => (
             serde_json::to_value(V2BlendParams {
-                mode: mode.as_str().to_string(),
-                opacity: *opacity,
+                layers: Some(
+                    layers
+                        .iter()
+                        .map(|layer| V2BlendLayer {
+                            name: layer.name.clone(),
+                            mode: layer.mode.as_str().to_string(),
+                            opacity: layer.opacity,
+                            visible: layer.visible,
+                            collapsed: layer.collapsed,
+                        })
+                        .collect(),
+                ),
+                mode: None,
+                opacity: None,
             })
             .expect("serialize blending_effect"),
             None,
@@ -1329,11 +1372,57 @@ pub(crate) fn node_from_serde_parts(
         }
         NodeKind::BlendingEffect => {
             let p: V2BlendParams = serde_json::from_value(params_val)?;
-            let mode = BlendMode::parse(&p.mode).ok_or(IoError::Invalid("unknown blend mode"))?;
-            NodeParams::BlendingEffect {
-                mode,
-                opacity: p.opacity,
+            let mut layers = if let Some(raw_layers) = p.layers
+                && !raw_layers.is_empty()
+            {
+                let mut out = Vec::with_capacity(raw_layers.len());
+                for layer in raw_layers {
+                    let mode = BlendMode::parse(&layer.mode)
+                        .ok_or(IoError::Invalid("unknown blend mode"))?;
+                    out.push(BlendLayer {
+                        name: layer.name,
+                        mode,
+                        opacity: layer.opacity,
+                        visible: layer.visible,
+                        collapsed: layer.collapsed,
+                    });
+                }
+                let target_idx = usize::from(out.len() > 1);
+                if let Some(m) = p.mode.as_deref()
+                    && let Some(slot) = out.get_mut(target_idx)
+                {
+                    slot.mode =
+                        BlendMode::parse(m).ok_or(IoError::Invalid("unknown blend mode"))?;
+                }
+                if let Some(op) = p.opacity
+                    && let Some(slot) = out.get_mut(target_idx)
+                {
+                    slot.opacity = op;
+                }
+                out
+            } else {
+                let mode = match p.mode.as_deref() {
+                    Some(m) => {
+                        BlendMode::parse(m).ok_or(IoError::Invalid("unknown blend mode"))?
+                    }
+                    None => BlendMode::Normal,
+                };
+                let opacity = p.opacity.unwrap_or(100.0);
+                vec![
+                    BlendLayer::new(default_blend_layer_name(0)),
+                    BlendLayer {
+                        name: default_blend_layer_name(1),
+                        mode,
+                        opacity,
+                        visible: true,
+                        collapsed: false,
+                    },
+                ]
+            };
+            if layers.is_empty() {
+                layers.push(BlendLayer::default());
             }
+            NodeParams::BlendingEffect { layers }
         }
         NodeKind::Mix => {
             let p: V2MixParams = serde_json::from_value(params_val)?;
@@ -1546,11 +1635,16 @@ fn rewrite_comic_node_assets_from_v2(
 pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2SnapshotData {
     // Collect live assets and assign extensioned filenames.
     let mut live_assets = HashSet::new();
-    for (_, object) in document.iter_objects() {
+    for (obj_id, object) in document.iter_objects() {
         if let Some(payload) = document.payload(object.payload()) {
             payload.for_each_asset(&mut |id| {
                 live_assets.insert(id);
             });
+            if matches!(payload, Payload::Node(node) if node.kind() == NodeKind::ImageOutput)
+                && let Some(preview_asset) = document.output_preview(obj_id)
+            {
+                live_assets.insert(preview_asset);
+            }
         }
     }
     let mut assets_vec: Vec<(AssetId, String, Arc<[u8]>)> = document
@@ -1628,6 +1722,13 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
                     frame_locked: node.height_locked,
                     params,
                     output,
+                    preview_cache: if node.kind() == NodeKind::ImageOutput {
+                        document
+                            .output_preview(id)
+                            .and_then(|aid| asset_filenames.get(&aid).cloned())
+                    } else {
+                        None
+                    },
                     meta: object.meta().clone(),
                 });
             }
@@ -1892,6 +1993,7 @@ pub(crate) fn read_v2_archive(
         parent: Option<String>,
         transform: Transform2D,
         payload: Payload,
+        preview_cache: Option<AssetId>,
         meta: BTreeMap<String, serde_json::Value>,
     }
 
@@ -1935,6 +2037,7 @@ pub(crate) fn read_v2_archive(
                 parent: obj.parent,
                 transform: obj.transform.into(),
                 payload,
+                preview_cache: None,
                 meta: obj.meta,
             },
         );
@@ -1952,6 +2055,19 @@ pub(crate) fn read_v2_archive(
         let content_scale = node.content_scale;
         let mut node_payload =
             node_from_serde_parts(&node.kind, node.collapsed, node.params, node.output)?;
+        let preview_cache = if let Some(asset_name) = node.preview_cache {
+            if node_payload.kind() != NodeKind::ImageOutput {
+                return Err(IoError::Invalid("preview_cache on non-output node"));
+            }
+            let aid = blobs_by_filename
+                .get(asset_name.as_str())
+                .copied()
+                .ok_or(IoError::Invalid("missing preview_cache asset"))?;
+            used_assets.insert(aid);
+            Some(aid)
+        } else {
+            None
+        };
         apply_saved_node_frame(
             &mut node_payload,
             width_locked,
@@ -1986,6 +2102,7 @@ pub(crate) fn read_v2_archive(
                     scale: Vec2::new(1.0, 1.0),
                 },
                 payload,
+                preview_cache,
                 meta: node.meta,
             },
         );
@@ -2052,6 +2169,11 @@ pub(crate) fn read_v2_archive(
         let obj_id = document
             .objects_insert_loaded_v2(rec.name, rec.key, rec.transform, z as i32, rec.payload)
             .ok_or(IoError::Invalid("could not insert v2 object"))?;
+        if let Some(preview_asset) = rec.preview_cache
+            && !document.set_output_preview_staged(obj_id, preview_asset)
+        {
+            return Err(IoError::Invalid("missing preview_cache asset"));
+        }
         for (mk, mv) in rec.meta {
             document.set_object_meta(obj_id, mk, Some(mv));
         }
@@ -2103,6 +2225,16 @@ pub(crate) fn read_v2_archive(
             to_socket,
             SocketKey::VECTOR | SocketKey::WIDTH | SocketKey::HEIGHT
         ) {
+            continue;
+        }
+        // Image Input used to expose a Vec2 named `vector`; it now exposes separate
+        // `width`, `height`, and `name` outputs matching canvas Image objects.
+        if from_socket == SocketKey::VECTOR
+            && matches!(
+                document.object_payload(from_object),
+                Some(Payload::Node(node)) if matches!(node.params, NodeParams::ImageInput { .. })
+            )
+        {
             continue;
         }
         document

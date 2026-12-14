@@ -59,13 +59,14 @@ pub use node_group::{
 };
 pub use node_payload::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
-    BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef, CustomParamKind,
-    FilterMode, GroupPort, GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects,
-    LogicOp, MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeGroupData,
+    BlendLayer, BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef,
+    CustomParamKind, FilterMode, GroupPort, GroupPortNumberConfig, GroupPortValue,
+    ImageInputSource, LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeGroupData,
     NodeKind, NodeParams, NodePayload, OutputImageFormat, OutputSettings, PreviewResolution,
-    RASTER_SCALE_DEFAULT,
-    RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, VectorXyMode,
-    default_custom_channel_name, next_custom_channel_name, resolved_custom_channel_name,
+    RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit,
+    VectorXyMode, default_blend_layer_name, default_custom_channel_name, next_blend_layer_name,
+    next_custom_channel_name, resolved_blend_layer_name, resolved_custom_channel_name,
     sanitize_raster_scale,
 };
 pub use nodes::{

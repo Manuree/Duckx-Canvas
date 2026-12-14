@@ -126,6 +126,7 @@ pub struct CanvasWorkspace {
     dirty: bool,
     interactive_window_controls: bool,
     settings_open: bool,
+    search_open: bool,
     active_tool: SharedString,
     shapes: Vec<CanvasShape>,
     backdrop_split: Option<usize>,
@@ -183,6 +184,7 @@ pub struct CanvasWorkspace {
     on_save: Option<RcAction>,
     on_save_as: Option<RcAction>,
     on_settings: Option<RcAction>,
+    on_search: Option<RcAction>,
     window_controls_leading: Option<AnyElement>,
     assets: Option<AnyElement>,
     on_open_assets: Option<RcAction>,
@@ -370,6 +372,7 @@ impl CanvasWorkspace {
             dirty: false,
             interactive_window_controls: true,
             settings_open: false,
+            search_open: false,
             active_tool: "select".into(),
             shapes: Vec::new(),
             backdrop_split: None,
@@ -425,6 +428,7 @@ impl CanvasWorkspace {
             on_save: None,
             on_save_as: None,
             on_settings: None,
+            on_search: None,
             window_controls_leading: None,
             assets: None,
             on_open_assets: None,
@@ -797,6 +801,18 @@ impl CanvasWorkspace {
         self
     }
 
+    /// Highlights the sidebar search button while the Shift+A search panel is open.
+    pub fn search_open(mut self, open: bool) -> Self {
+        self.search_open = open;
+        self
+    }
+
+    /// Search button in the sidebar tool dock (`Shift+A` object/share-code search).
+    pub fn on_search(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_search = Some(std::rc::Rc::new(cb));
+        self
+    }
+
     /// Title strip slot just left of the minimize button (for example the app's Update button).
     pub fn window_controls_leading(mut self, el: impl IntoElement) -> Self {
         self.window_controls_leading = Some(el.into_any_element());
@@ -1104,10 +1120,18 @@ impl RenderOnce for CanvasWorkspace {
         if self.settings_open {
             dock = dock.also_active("settings");
         }
+        if self.search_open {
+            dock = dock.also_active("search");
+        }
         let on_tool = self.on_tool.clone();
         let on_bookmark_select = self.on_bookmark_select.clone();
         let on_settings = self.on_settings.clone();
-        if on_tool.is_some() || on_bookmark_select.is_some() || on_settings.is_some() {
+        let on_search = self.on_search.clone();
+        if on_tool.is_some()
+            || on_bookmark_select.is_some()
+            || on_settings.is_some()
+            || on_search.is_some()
+        {
             dock = dock.on_select(move |id, window, cx| {
                 if let Some(bookmark_id) = id.as_ref().strip_prefix("__bookmark_jump__:") {
                     if let Some(cb) = &on_bookmark_select {
@@ -1116,6 +1140,12 @@ impl RenderOnce for CanvasWorkspace {
                 } else if id.as_ref() == "settings" {
                     if let Some(cb) = &on_settings {
                         cb(window, cx);
+                    }
+                } else if id.as_ref() == "search" {
+                    if let Some(cb) = &on_search {
+                        cb(window, cx);
+                    } else if let Some(cb) = &on_tool {
+                        cb(id, window, cx);
                     }
                 } else if let Some(cb) = &on_tool {
                     cb(id, window, cx);

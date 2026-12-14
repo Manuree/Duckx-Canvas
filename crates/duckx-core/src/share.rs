@@ -1,0 +1,2972 @@
+//! Compact URL/hash-parameter share-code codec for Duckx Canvas objects.
+//!
+//! Currently supports [`ShareScope::Nodes`] (Step 1: processing nodes, `NodeGroup`
+//! subtrees, internal wires, and pinned group-port bindings). Future scopes can reuse
+//! the same binary envelope (`MAGIC | HEADER | PAYLOAD | CRC32`) encoded in Base58.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::{Read, Write};
+
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use serde::{Deserialize, Serialize};
+
+use crate::data::{
+    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
+    BlendMode, BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort,
+    GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects, LogicOp, MathOp,
+    NodeGroupData, NodeKind, NodeParams, NodePayload, OutputImageFormat, OutputSettings, Payload,
+    PreviewResolution, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode,
+    default_blend_layer_name, is_node_group,
+};
+use crate::math::Vec2;
+use crate::{ObjectId, SocketDef};
+
+const SHARE_MAGIC: u8 = 0xD5;
+const SHARE_VERSION_V1: u8 = 1;
+const FLAG_COMPRESSED: u8 = 0x10;
+const SCOPE_NODES_BITS: u8 = 0x00;
+
+/// Maximum accepted share-code string length (before Base58 decode).
+pub const MAX_SHARE_CODE_LEN: usize = 64 * 1024;
+/// Maximum decompressed postcard payload size (guards against deflate zip bombs).
+pub const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024;
+/// Maximum number of nodes permitted in a single share payload.
+pub const MAX_SHARED_NODES: usize = 1024;
+/// Maximum number of wires permitted in a single share payload.
+pub const MAX_SHARED_CONNECTIONS: usize = 4096;
+/// Maximum serialized JSON byte length for a single [`NodeParams::Custom`] node.
+pub const MAX_CUSTOM_NODE_JSON_BYTES: usize = 32 * 1024;
+
+/// Payload object scope encoded in the share header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareScope {
+    Nodes,
+}
+
+/// Errors produced when capturing, encoding, or decoding a share code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareError {
+    NoNodes,
+    TooManyNodes,
+    TooManyConnections,
+    CodeTooLong,
+    InvalidBase58,
+    InvalidFormat,
+    UnsupportedVersion(u8),
+    UnsupportedScope(u8),
+    ChecksumMismatch,
+    DecompressFailed,
+    PayloadTooLarge,
+    DecodeFailed,
+    InvalidGraph(&'static str),
+}
+
+impl fmt::Display for ShareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoNodes => write!(f, "selection contains no node objects to share"),
+            Self::TooManyNodes => write!(f, "too many nodes to share (max {MAX_SHARED_NODES})"),
+            Self::TooManyConnections => {
+                write!(f, "too many connections to share (max {MAX_SHARED_CONNECTIONS})")
+            }
+            Self::CodeTooLong => {
+                write!(f, "share code exceeds maximum length ({MAX_SHARE_CODE_LEN} chars)")
+            }
+            Self::InvalidBase58 => write!(f, "invalid Base58 share code"),
+            Self::InvalidFormat => write!(f, "invalid share code envelope"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported share code version {v}"),
+            Self::UnsupportedScope(s) => write!(f, "unsupported share code scope {s}"),
+            Self::ChecksumMismatch => write!(f, "share code checksum mismatch"),
+            Self::DecompressFailed => write!(f, "failed to decompress share payload"),
+            Self::PayloadTooLarge => {
+                write!(f, "share payload exceeds limit ({MAX_DECOMPRESSED_BYTES} bytes)")
+            }
+            Self::DecodeFailed => write!(f, "failed to decode share payload"),
+            Self::InvalidGraph(reason) => write!(f, "invalid shared node graph: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ShareError {}
+
+/// Options controlling what gets stripped or preserved during share encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareEncodeOptions {
+    /// Keep local filesystem paths on [`NodeParams::ImageInput`]. Defaults to `false` for privacy.
+    pub keep_local_paths: bool,
+}
+
+/// Encoded share-code output and diagnostic byte/count metrics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShareEncodeOutput {
+    pub code: String,
+    pub version: u8,
+    pub compressed: bool,
+    pub raw_bytes: usize,
+    pub wire_bytes: usize,
+    pub node_count: usize,
+    pub connection_count: usize,
+    pub skipped_non_nodes: usize,
+    pub stripped_local_paths: usize,
+}
+
+/// One portable node inside a [`SharedNodeGraph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedNode {
+    pub name: String,
+    /// Position normalized relative to the graph's top-left capture origin `(0, 0)`.
+    pub position: Vec2,
+    /// Parent node index inside [`SharedNodeGraph::nodes`] (e.g. enclosing `NodeGroup`).
+    pub parent: Option<usize>,
+    pub payload: NodePayload,
+    /// `(port_index, member_node_index)` for `NodeGroup` ports originally bound to a captured node.
+    pub group_port_members: Vec<(usize, usize)>,
+}
+
+/// One internal wire inside a [`SharedNodeGraph`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedConnection {
+    pub from_node: usize,
+    pub from_socket: SocketKey,
+    pub to_node: usize,
+    pub to_socket: SocketKey,
+}
+
+/// Decoded or captured portable node graph ready for encoding or document import.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedNodeGraph {
+    pub version: u8,
+    pub nodes: Vec<SharedNode>,
+    pub connections: Vec<SharedConnection>,
+    pub bounds_size: Vec2,
+}
+
+impl SharedNodeGraph {
+    /// Captures selected node objects (recursively expanding `NodeGroup` children) from `document`.
+    pub fn capture(
+        document: &Document,
+        selection: &[ObjectId],
+        options: ShareEncodeOptions,
+    ) -> Result<(Self, usize, usize), ShareError> {
+        let mut seen_selection = HashSet::new();
+        let mut skipped_non_nodes = 0usize;
+        let mut expanded = Vec::new();
+        let mut expanded_set = HashSet::new();
+
+        for &id in selection {
+            if !seen_selection.insert(id) {
+                continue;
+            }
+            let Some(payload) = document.object_payload(id) else {
+                continue;
+            };
+            if matches!(payload, Payload::Node(_)) {
+                if expanded_set.insert(id) {
+                    expanded.push(id);
+                }
+            } else {
+                skipped_non_nodes += 1;
+            }
+        }
+
+        // Recursively expand NodeGroup children that are themselves nodes.
+        let mut cursor = 0usize;
+        while cursor < expanded.len() {
+            let id = expanded[cursor];
+            if is_node_group(document, id) {
+                for child in document.children(id) {
+                    if matches!(document.object_payload(child), Some(Payload::Node(_)))
+                        && expanded_set.insert(child)
+                    {
+                        expanded.push(child);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+
+        if expanded.is_empty() {
+            return Err(ShareError::NoNodes);
+        }
+        if expanded.len() > MAX_SHARED_NODES {
+            return Err(ShareError::TooManyNodes);
+        }
+
+        // Order deterministically back-to-front by document stack order.
+        let ordered_ids: Vec<ObjectId> = document
+            .stack_order()
+            .into_iter()
+            .filter(|id| expanded_set.contains(id))
+            .collect();
+        if ordered_ids.is_empty() {
+            return Err(ShareError::NoNodes);
+        }
+
+        let mut id_to_idx = HashMap::with_capacity(ordered_ids.len());
+        for (idx, &id) in ordered_ids.iter().enumerate() {
+            id_to_idx.insert(id, idx);
+        }
+
+        // Normalize positions relative to the minimum x/y of captured nodes.
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        for &id in &ordered_ids {
+            if let Some(obj) = document.object(id) {
+                let pos = obj.transform().translation;
+                if pos.x.is_finite() {
+                    min_x = min_x.min(pos.x);
+                }
+                if pos.y.is_finite() {
+                    min_y = min_y.min(pos.y);
+                }
+            }
+        }
+        if !min_x.is_finite() {
+            min_x = 0.0;
+        }
+        if !min_y.is_finite() {
+            min_y = 0.0;
+        }
+
+        let mut stripped_local_paths = 0usize;
+        let mut nodes = Vec::with_capacity(ordered_ids.len());
+
+        for &id in &ordered_ids {
+            let Some(object) = document.object(id) else {
+                continue;
+            };
+            let Some(Payload::Node(mut payload)) = document.object_payload(id) else {
+                continue;
+            };
+            let raw_pos = object.transform().translation;
+            let rel_x = if raw_pos.x.is_finite() {
+                (raw_pos.x - min_x).round()
+            } else {
+                0.0
+            };
+            let rel_y = if raw_pos.y.is_finite() {
+                (raw_pos.y - min_y).round()
+            } else {
+                0.0
+            };
+            let parent = object
+                .parent()
+                .and_then(|parent_id| id_to_idx.get(&parent_id).copied());
+
+            let mut group_port_members = Vec::new();
+            match &mut payload.params {
+                NodeParams::ImageInput { source } => match ImageInputSource::parse(source) {
+                    ImageInputSource::Canvas { .. } => {
+                        source.clear();
+                    }
+                    ImageInputSource::Path(_) if !options.keep_local_paths => {
+                        source.clear();
+                        stripped_local_paths += 1;
+                    }
+                    _ => {}
+                },
+                NodeParams::ImageOutput(settings) => {
+                    settings.auto_save_enabled = false;
+                    settings.auto_save_path = None;
+                }
+                NodeParams::NodeGroup(data) => {
+                    for (port_idx, port) in data.ports.iter_mut().enumerate() {
+                        if !port.member_key.is_empty() {
+                            if let Some(member_id) = document.object_by_key(&port.member_key)
+                                && let Some(&member_idx) = id_to_idx.get(&member_id)
+                            {
+                                group_port_members.push((port_idx, member_idx));
+                            }
+                            port.member_key.clear();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            payload.params.sanitize();
+
+            nodes.push(SharedNode {
+                name: object.name().to_string(),
+                position: Vec2::new(rel_x, rel_y),
+                parent,
+                payload,
+                group_port_members,
+            });
+        }
+
+        let mut connections = Vec::new();
+        for (_, conn) in document.iter_connections() {
+            if let (Some(&from_node), Some(&to_node)) =
+                (id_to_idx.get(&conn.from_object), id_to_idx.get(&conn.to_object))
+            {
+                connections.push(SharedConnection {
+                    from_node,
+                    from_socket: conn.from_socket,
+                    to_node,
+                    to_socket: conn.to_socket,
+                });
+            }
+        }
+        if connections.len() > MAX_SHARED_CONNECTIONS {
+            return Err(ShareError::TooManyConnections);
+        }
+        connections.sort_by(|a, b| {
+            (
+                a.from_node,
+                a.to_node,
+                a.from_socket.as_str(),
+                a.to_socket.as_str(),
+            )
+                .cmp(&(
+                    b.from_node,
+                    b.to_node,
+                    b.from_socket.as_str(),
+                    b.to_socket.as_str(),
+                ))
+        });
+
+        let bounds_size = compute_graph_bounds_size(&nodes);
+        Ok((
+            Self {
+                version: SHARE_VERSION_V1,
+                nodes,
+                connections,
+                bounds_size,
+            },
+            skipped_non_nodes,
+            stripped_local_paths,
+        ))
+    }
+
+    /// Encodes this graph into a Base58 share code with adaptive compression and CRC32.
+    pub fn encode(&self) -> Result<ShareEncodeOutput, ShareError> {
+        self.encode_with_counts(0, 0)
+    }
+
+    fn encode_with_counts(
+        &self,
+        skipped_non_nodes: usize,
+        stripped_local_paths: usize,
+    ) -> Result<ShareEncodeOutput, ShareError> {
+        if self.nodes.is_empty() {
+            return Err(ShareError::NoNodes);
+        }
+        if self.nodes.len() > MAX_SHARED_NODES {
+            return Err(ShareError::TooManyNodes);
+        }
+        if self.connections.len() > MAX_SHARED_CONNECTIONS {
+            return Err(ShareError::TooManyConnections);
+        }
+
+        let wire = self.to_wire_v1()?;
+        let raw = postcard::to_stdvec(&wire).map_err(|_| ShareError::DecodeFailed)?;
+        let raw_bytes = raw.len();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        encoder
+            .write_all(&raw)
+            .map_err(|_| ShareError::DecompressFailed)?;
+        let compressed_bytes = encoder.finish().map_err(|_| ShareError::DecompressFailed)?;
+
+        let (compressed, payload) = if compressed_bytes.len() < raw.len() {
+            (true, compressed_bytes)
+        } else {
+            (false, raw)
+        };
+
+        let header = (SHARE_VERSION_V1 & 0x0F)
+            | SCOPE_NODES_BITS
+            | if compressed { FLAG_COMPRESSED } else { 0 };
+
+        let mut frame = Vec::with_capacity(2 + payload.len() + 4);
+        frame.push(SHARE_MAGIC);
+        frame.push(header);
+        frame.extend_from_slice(&payload);
+        let crc = crc32fast::hash(&frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+
+        let wire_bytes = frame.len();
+        let code = bs58::encode(&frame).into_string();
+        if code.len() > MAX_SHARE_CODE_LEN {
+            return Err(ShareError::CodeTooLong);
+        }
+
+        Ok(ShareEncodeOutput {
+            code,
+            version: SHARE_VERSION_V1,
+            compressed,
+            raw_bytes,
+            wire_bytes,
+            node_count: self.nodes.len(),
+            connection_count: self.connections.len(),
+            skipped_non_nodes,
+            stripped_local_paths,
+        })
+    }
+
+    fn to_wire_v1(&self) -> Result<WireNodeGraphV1, ShareError> {
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let kind = node.payload.kind();
+            let default_title = kind.default_title();
+            let name = if node.name == default_title {
+                None
+            } else {
+                Some(node.name.clone())
+            };
+            let parent = node
+                .parent
+                .map(|p| u32::try_from(p).map_err(|_| ShareError::TooManyNodes))
+                .transpose()?;
+            let is_default_layout = node.payload.width_locked
+                && !node.payload.height_locked
+                && (node.payload.width - kind.default_width()).abs() < 0.5
+                && (node.payload.content_scale - 1.0).abs() < 1e-3;
+            let layout = if is_default_layout {
+                None
+            } else {
+                Some(WireNodeLayoutV1 {
+                    width: if (node.payload.width - kind.default_width()).abs() >= 0.5 {
+                        Some(node.payload.width)
+                    } else {
+                        None
+                    },
+                    height: if kind == NodeKind::ImageOutput && node.payload.height_locked {
+                        Some(node.payload.height)
+                    } else {
+                        None
+                    },
+                    width_locked: node.payload.width_locked,
+                    height_locked: node.payload.height_locked,
+                    content_scale: node.payload.content_scale,
+                })
+            };
+
+            let params = wire_params_from_node(&node.payload.params, &node.group_port_members)?;
+            nodes.push(WireNodeV1 {
+                dx: clamp_coord_i32(node.position.x),
+                dy: clamp_coord_i32(node.position.y),
+                name,
+                parent,
+                collapsed: node.payload.collapsed,
+                layout,
+                params,
+            });
+        }
+
+        let mut connections = Vec::with_capacity(self.connections.len());
+        for conn in &self.connections {
+            connections.push(WireConnectionV1 {
+                from_node: u32::try_from(conn.from_node).map_err(|_| ShareError::TooManyNodes)?,
+                from_socket: WireSocketKeyV1::from_socket(conn.from_socket),
+                to_node: u32::try_from(conn.to_node).map_err(|_| ShareError::TooManyNodes)?,
+                to_socket: WireSocketKeyV1::from_socket(conn.to_socket),
+            });
+        }
+
+        Ok(WireNodeGraphV1 { nodes, connections })
+    }
+}
+
+/// Captures selected nodes from `document` and encodes them into a Base58 share code.
+pub fn encode_nodes_share_code(
+    document: &Document,
+    selection: &[ObjectId],
+    options: ShareEncodeOptions,
+) -> Result<ShareEncodeOutput, ShareError> {
+    let (graph, skipped_non_nodes, stripped_local_paths) =
+        SharedNodeGraph::capture(document, selection, options)?;
+    graph.encode_with_counts(skipped_non_nodes, stripped_local_paths)
+}
+
+/// Extracts a raw share-code token from a URL, hash fragment, query parameter, `duckx:` link, or plain text.
+pub fn extract_share_code_candidate(input: &str) -> Option<&str> {
+    let trimmed = trim_wrapping(input.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. `duckx:` scheme variants (`duckx:<code>`, `duckx://share/<code>`, `duckx://node/<code>`)
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "duckx:") {
+        let rest = rest.trim_start_matches('/');
+        if let Some((_, hash)) = rest.split_once('#')
+            && let Some(token) = extract_from_param_block(hash)
+        {
+            return Some(token);
+        }
+        if let Some((_, query)) = rest.split_once('?')
+            && let Some(token) = extract_from_kv_params(query)
+        {
+            return Some(token);
+        }
+        let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+        let segment = path_part
+            .rsplit('/')
+            .map(trim_wrapping)
+            .find(|s| !s.is_empty())?;
+        return valid_candidate_token(segment);
+    }
+
+    // 2. Named parameter in hash fragment (`#share=<code>` / `#code=<code>` / `#n=<code>`)
+    if let Some((_, hash)) = trimmed.split_once('#')
+        && hash.contains('=')
+        && let Some(token) = extract_from_kv_params(hash)
+    {
+        return Some(token);
+    }
+
+    // 3. Query string (`?share=<code>` / `?code=<code>` / `?n=<code>`)
+    if let Some((_, after_q)) = trimmed.split_once('?') {
+        let query = after_q.split('#').next().unwrap_or(after_q);
+        if let Some(token) = extract_from_kv_params(query) {
+            return Some(token);
+        }
+    }
+
+    // 4. Bare hash fragment (`#<code>` or `#/path/<code>`)
+    if let Some((_, hash)) = trimmed.split_once('#')
+        && let Some(token) = extract_from_param_block(hash)
+    {
+        return Some(token);
+    }
+
+    // 5. Full http(s) URL path tail (e.g. `https://poe.ninja/poe2/passive-skill-tree/4X1Maw...`)
+    if strip_prefix_ignore_ascii_case(trimmed, "http://").is_some()
+        || strip_prefix_ignore_ascii_case(trimmed, "https://").is_some()
+    {
+        let before_frag = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let segment = before_frag
+            .rsplit('/')
+            .map(trim_wrapping)
+            .find(|s| !s.is_empty())?;
+        return valid_candidate_token(segment);
+    }
+
+    // 6. Raw token (single non-whitespace token)
+    valid_candidate_token(trimmed)
+}
+
+/// Decodes a Base58 share code (or URL/hash containing one) into a validated [`SharedNodeGraph`].
+pub fn decode_node_share_code(input: &str) -> Result<SharedNodeGraph, ShareError> {
+    let candidate = extract_share_code_candidate(input).ok_or(ShareError::InvalidFormat)?;
+    if candidate.len() > MAX_SHARE_CODE_LEN {
+        return Err(ShareError::CodeTooLong);
+    }
+    let frame = bs58::decode(candidate)
+        .into_vec()
+        .map_err(|_| ShareError::InvalidBase58)?;
+    if frame.len() < 6 {
+        return Err(ShareError::InvalidFormat);
+    }
+    if frame[0] != SHARE_MAGIC {
+        return Err(ShareError::InvalidFormat);
+    }
+
+    let header = frame[1];
+    let version = header & 0x0F;
+    if version != SHARE_VERSION_V1 {
+        return Err(ShareError::UnsupportedVersion(version));
+    }
+    let scope = (header & 0xE0) >> 5;
+    if scope != 0 {
+        return Err(ShareError::UnsupportedScope(scope));
+    }
+    let compressed = (header & FLAG_COMPRESSED) != 0;
+
+    let split_idx = frame.len() - 4;
+    let expected_crc = u32::from_le_bytes([
+        frame[split_idx],
+        frame[split_idx + 1],
+        frame[split_idx + 2],
+        frame[split_idx + 3],
+    ]);
+    let actual_crc = crc32fast::hash(&frame[..split_idx]);
+    if expected_crc != actual_crc {
+        return Err(ShareError::ChecksumMismatch);
+    }
+
+    let body = &frame[2..split_idx];
+    let raw_bytes: Vec<u8> = if compressed {
+        let decoder = DeflateDecoder::new(body);
+        let mut bounded = decoder.take(MAX_DECOMPRESSED_BYTES as u64 + 1);
+        let mut buf = Vec::new();
+        bounded
+            .read_to_end(&mut buf)
+            .map_err(|_| ShareError::DecompressFailed)?;
+        if buf.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(ShareError::PayloadTooLarge);
+        }
+        buf
+    } else {
+        if body.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(ShareError::PayloadTooLarge);
+        }
+        body.to_vec()
+    };
+
+    let wire: WireNodeGraphV1 =
+        postcard::from_bytes(&raw_bytes).map_err(|_| ShareError::DecodeFailed)?;
+    graph_from_wire_v1(wire)
+}
+
+/// Best-effort share-code decoder for clipboard paste auto-detection. Returns `None` for normal text/URLs.
+pub fn try_decode_node_share_code(input: &str) -> Option<SharedNodeGraph> {
+    decode_node_share_code(input).ok()
+}
+
+fn trim_wrapping(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '`'))
+        .trim_end_matches('/')
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+fn valid_candidate_token(token: &str) -> Option<&str> {
+    let token = trim_wrapping(token.trim());
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(token)
+}
+
+fn extract_from_kv_params(params: &str) -> Option<&str> {
+    for pair in params.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("share")
+                || key.eq_ignore_ascii_case("code")
+                || key.eq_ignore_ascii_case("n")
+            {
+                return valid_candidate_token(v);
+            }
+        }
+    }
+    None
+}
+
+fn extract_from_param_block(block: &str) -> Option<&str> {
+    let block = block.trim();
+    if block.contains('=') {
+        return extract_from_kv_params(block);
+    }
+    let token = block
+        .rsplit('/')
+        .map(trim_wrapping)
+        .find(|s| !s.is_empty())?;
+    valid_candidate_token(token)
+}
+
+fn clamp_coord_i32(v: f32) -> i32 {
+    if !v.is_finite() {
+        0
+    } else {
+        v.round().clamp(-10_000_000.0, 10_000_000.0) as i32
+    }
+}
+
+fn compute_graph_bounds_size(nodes: &[SharedNode]) -> Vec2 {
+    let has_top_level = nodes.iter().any(|n| n.parent.is_none());
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for node in nodes {
+        if has_top_level && node.parent.is_some() {
+            continue;
+        }
+        let x0 = node.position.x;
+        let y0 = node.position.y;
+        let x1 = x0 + node.payload.width.max(1.0);
+        let y1 = y0 + node.payload.height.max(1.0);
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+
+    if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
+        Vec2::new((max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+    } else {
+        Vec2::ZERO
+    }
+}
+
+fn graph_from_wire_v1(wire: WireNodeGraphV1) -> Result<SharedNodeGraph, ShareError> {
+    if wire.nodes.is_empty() {
+        return Err(ShareError::InvalidGraph("empty node list"));
+    }
+    if wire.nodes.len() > MAX_SHARED_NODES {
+        return Err(ShareError::TooManyNodes);
+    }
+    if wire.connections.len() > MAX_SHARED_CONNECTIONS {
+        return Err(ShareError::TooManyConnections);
+    }
+
+    let count = wire.nodes.len();
+    let mut nodes = Vec::with_capacity(count);
+    for wn in wire.nodes {
+        let parent = wn.parent.map(|p| p as usize);
+        if let Some(p) = parent
+            && p >= count
+        {
+            return Err(ShareError::InvalidGraph("parent index out of range"));
+        }
+        let (mut params, group_port_members) = wire_params_into_node(wn.params, count)?;
+        // Never allow imported ImageOutput nodes to auto-save to arbitrary local paths.
+        if let NodeParams::ImageOutput(settings) = &mut params {
+            settings.auto_save_enabled = false;
+            settings.auto_save_path = None;
+        }
+        params.sanitize();
+        let mut payload = NodePayload::from_params(params, wn.collapsed);
+        if let Some(layout) = wn.layout {
+            apply_wire_layout(&mut payload, layout);
+        }
+        let name = wn
+            .name
+            .unwrap_or_else(|| payload.kind().default_title().to_string());
+        nodes.push(SharedNode {
+            name,
+            position: Vec2::new(wn.dx as f32, wn.dy as f32),
+            parent,
+            payload,
+            group_port_members,
+        });
+    }
+
+    // Validate no parent cycles.
+    for i in 0..count {
+        let mut cur = nodes[i].parent;
+        let mut steps = 0usize;
+        while let Some(p) = cur {
+            if p == i || steps > count {
+                return Err(ShareError::InvalidGraph("parent cycle"));
+            }
+            steps += 1;
+            cur = nodes[p].parent;
+        }
+    }
+
+    let mut connections = Vec::with_capacity(wire.connections.len());
+    for wc in wire.connections {
+        let from_node = wc.from_node as usize;
+        let to_node = wc.to_node as usize;
+        if from_node >= count || to_node >= count {
+            return Err(ShareError::InvalidGraph("connection node index out of range"));
+        }
+        if from_node == to_node {
+            return Err(ShareError::InvalidGraph("self-connecting wire"));
+        }
+        let from_socket = wc.from_socket.into_socket()?;
+        let to_socket = wc.to_socket.into_socket()?;
+        connections.push(SharedConnection {
+            from_node,
+            from_socket,
+            to_node,
+            to_socket,
+        });
+    }
+
+    let bounds_size = compute_graph_bounds_size(&nodes);
+    Ok(SharedNodeGraph {
+        version: SHARE_VERSION_V1,
+        nodes,
+        connections,
+        bounds_size,
+    })
+}
+
+fn apply_wire_layout(node: &mut NodePayload, layout: WireNodeLayoutV1) {
+    let min_width = node.kind().default_width();
+    if let Some(width) = layout.width {
+        node.width = if width.is_finite() {
+            width.clamp(min_width, NodePayload::MAX_WIDTH)
+        } else {
+            min_width
+        };
+    }
+    node.width_locked = layout.width_locked;
+    if node.kind() == NodeKind::ImageOutput
+        && layout.height_locked
+        && let Some(height) = layout.height
+    {
+        let min_height = NodePayload::computed_height(&node.params, node.collapsed);
+        node.height = if height.is_finite() {
+            height.clamp(min_height, NodePayload::MAX_HEIGHT)
+        } else {
+            min_height
+        };
+        node.height_locked = true;
+    } else {
+        node.height_locked = false;
+    }
+    if layout.content_scale.is_finite() {
+        node.content_scale = layout.content_scale.clamp(
+            NodePayload::MIN_CONTENT_SCALE,
+            NodePayload::MAX_CONTENT_SCALE,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frozen v1 binary wire schema (postcard)
+// ---------------------------------------------------------------------------
+
+/// Frozen index table of built-in [`SocketKey`] constants for v1 binary serialization.
+/// Append-only across minor revisions; never reorder or remove entries.
+const BUILTIN_SOCKETS_V1: &[SocketKey] = &[
+    SocketKey::IMAGE,
+    SocketKey::IMAGE_A,
+    SocketKey::IMAGE_B,
+    SocketKey::WIDTH,
+    SocketKey::HEIGHT,
+    SocketKey::OUT_W,
+    SocketKey::OUT_H,
+    SocketKey::NAME,
+    SocketKey::TEXT,
+    SocketKey::PATH,
+    SocketKey::COLOR,
+    SocketKey::FILL,
+    SocketKey::STROKE,
+    SocketKey::AMOUNT,
+    SocketKey::IN_BLACK,
+    SocketKey::IN_WHITE,
+    SocketKey::GAMMA,
+    SocketKey::OUT_BLACK,
+    SocketKey::OUT_WHITE,
+    SocketKey::VALUE,
+    SocketKey::A,
+    SocketKey::B,
+    SocketKey::RESULT,
+    SocketKey::R,
+    SocketKey::G,
+    SocketKey::BL,
+    SocketKey::ALPHA,
+    SocketKey::HUE,
+    SocketKey::SATURATION,
+    SocketKey::LIGHTNESS,
+    SocketKey::THRESHOLD,
+    SocketKey::RADIUS,
+    SocketKey::DEPTH,
+    SocketKey::FOCUS,
+    SocketKey::SIZE,
+    SocketKey::VECTOR,
+    SocketKey::X,
+    SocketKey::Y,
+    SocketKey::OPACITY,
+    SocketKey::FACTOR,
+    SocketKey::VALUES,
+    SocketKey::SUM,
+    SocketKey::INPUT,
+    SocketKey::ROTATION,
+    SocketKey::SCALE,
+    SocketKey::UNIT,
+    SocketKey::PPI,
+    SocketKey::BACKGROUND,
+    SocketKey::PIXELS,
+    SocketKey::RGB,
+    SocketKey::BW,
+    SocketKey::SIMILARITY,
+    SocketKey::SMOOTHNESS,
+    SocketKey::SPILL,
+    SocketKey::CLIP_BLACK,
+    SocketKey::CLIP_WHITE,
+    SocketKey::CHOKE,
+    SocketKey::FEATHER,
+    SocketKey::INVERT_MATTE,
+    SocketKey::OBJECT,
+    SocketKey::CUSTOM_0,
+    SocketKey::CUSTOM_1,
+    SocketKey::CUSTOM_2,
+    SocketKey::CUSTOM_3,
+    SocketKey::CUSTOM_4,
+    SocketKey::CUSTOM_5,
+    SocketKey::CUSTOM_6,
+    SocketKey::CUSTOM_7,
+    SocketKey::LAYER_1,
+    SocketKey::LAYER_2,
+    SocketKey::LAYER_3,
+    SocketKey::LAYER_4,
+    SocketKey::LAYER_5,
+    SocketKey::LAYER_6,
+    SocketKey::LAYER_7,
+    SocketKey::OPACITY_1,
+    SocketKey::OPACITY_2,
+    SocketKey::OPACITY_3,
+    SocketKey::OPACITY_4,
+    SocketKey::OPACITY_5,
+    SocketKey::OPACITY_6,
+    SocketKey::OPACITY_7,
+    SocketKey::OPACITY_0,
+];
+
+#[derive(Serialize, Deserialize)]
+struct WireNodeGraphV1 {
+    nodes: Vec<WireNodeV1>,
+    connections: Vec<WireConnectionV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireNodeV1 {
+    dx: i32,
+    dy: i32,
+    name: Option<String>,
+    parent: Option<u32>,
+    collapsed: bool,
+    layout: Option<WireNodeLayoutV1>,
+    params: WireNodeParamsV1,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireNodeLayoutV1 {
+    width: Option<f32>,
+    height: Option<f32>,
+    width_locked: bool,
+    height_locked: bool,
+    content_scale: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireSocketKeyV1 {
+    BuiltIn(u8),
+    Custom(String),
+}
+
+impl WireSocketKeyV1 {
+    fn from_socket(key: SocketKey) -> Self {
+        if let Some(idx) = BUILTIN_SOCKETS_V1.iter().position(|&k| k == key)
+            && let Ok(byte) = u8::try_from(idx)
+        {
+            return Self::BuiltIn(byte);
+        }
+        Self::Custom(key.as_str().to_string())
+    }
+
+    fn into_socket(self) -> Result<SocketKey, ShareError> {
+        match self {
+            Self::BuiltIn(idx) => BUILTIN_SOCKETS_V1
+                .get(idx as usize)
+                .copied()
+                .ok_or(ShareError::InvalidGraph("unknown built-in socket index")),
+            Self::Custom(name) => SocketKey::intern(&name)
+                .ok_or(ShareError::InvalidGraph("invalid custom socket key")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireConnectionV1 {
+    from_node: u32,
+    from_socket: WireSocketKeyV1,
+    to_node: u32,
+    to_socket: WireSocketKeyV1,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireSocketTypeV1 {
+    Number,
+    Text,
+    Color,
+    Image,
+    Vec2,
+    Bool,
+    Path,
+    Style,
+    Object,
+}
+
+impl From<SocketType> for WireSocketTypeV1 {
+    fn from(value: SocketType) -> Self {
+        match value {
+            SocketType::Number => Self::Number,
+            SocketType::Text => Self::Text,
+            SocketType::Color => Self::Color,
+            SocketType::Image => Self::Image,
+            SocketType::Vec2 => Self::Vec2,
+            SocketType::Bool => Self::Bool,
+            SocketType::Path => Self::Path,
+            SocketType::Style => Self::Style,
+            SocketType::Object => Self::Object,
+        }
+    }
+}
+
+impl From<WireSocketTypeV1> for SocketType {
+    fn from(value: WireSocketTypeV1) -> Self {
+        match value {
+            WireSocketTypeV1::Number => Self::Number,
+            WireSocketTypeV1::Text => Self::Text,
+            WireSocketTypeV1::Color => Self::Color,
+            WireSocketTypeV1::Image => Self::Image,
+            WireSocketTypeV1::Vec2 => Self::Vec2,
+            WireSocketTypeV1::Bool => Self::Bool,
+            WireSocketTypeV1::Path => Self::Path,
+            WireSocketTypeV1::Style => Self::Style,
+            WireSocketTypeV1::Object => Self::Object,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireSocketDirV1 {
+    In,
+    Out,
+}
+
+impl From<SocketDir> for WireSocketDirV1 {
+    fn from(value: SocketDir) -> Self {
+        match value {
+            SocketDir::In => Self::In,
+            SocketDir::Out => Self::Out,
+        }
+    }
+}
+
+impl From<WireSocketDirV1> for SocketDir {
+    fn from(value: WireSocketDirV1) -> Self {
+        match value {
+            WireSocketDirV1::In => Self::In,
+            WireSocketDirV1::Out => Self::Out,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireMathOpV1 {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl From<MathOp> for WireMathOpV1 {
+    fn from(value: MathOp) -> Self {
+        match value {
+            MathOp::Add => Self::Add,
+            MathOp::Sub => Self::Sub,
+            MathOp::Mul => Self::Mul,
+            MathOp::Div => Self::Div,
+        }
+    }
+}
+
+impl From<WireMathOpV1> for MathOp {
+    fn from(value: WireMathOpV1) -> Self {
+        match value {
+            WireMathOpV1::Add => Self::Add,
+            WireMathOpV1::Sub => Self::Sub,
+            WireMathOpV1::Mul => Self::Mul,
+            WireMathOpV1::Div => Self::Div,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WirePreviewResolutionV1 {
+    Percent(u8),
+    LongEdge(u32),
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireOutputImageFormatV1 {
+    Png,
+    Jpeg,
+    Tiff,
+    Exr,
+    WebP,
+    Bmp,
+}
+
+impl From<OutputImageFormat> for WireOutputImageFormatV1 {
+    fn from(value: OutputImageFormat) -> Self {
+        match value {
+            OutputImageFormat::Png => Self::Png,
+            OutputImageFormat::Jpeg => Self::Jpeg,
+            OutputImageFormat::Tiff => Self::Tiff,
+            OutputImageFormat::Exr => Self::Exr,
+            OutputImageFormat::WebP => Self::WebP,
+            OutputImageFormat::Bmp => Self::Bmp,
+        }
+    }
+}
+
+impl From<WireOutputImageFormatV1> for OutputImageFormat {
+    fn from(value: WireOutputImageFormatV1) -> Self {
+        match value {
+            WireOutputImageFormatV1::Png => Self::Png,
+            WireOutputImageFormatV1::Jpeg => Self::Jpeg,
+            WireOutputImageFormatV1::Tiff => Self::Tiff,
+            WireOutputImageFormatV1::Exr => Self::Exr,
+            WireOutputImageFormatV1::WebP => Self::WebP,
+            WireOutputImageFormatV1::Bmp => Self::Bmp,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireBlankUnitV1 {
+    Pixels,
+    Inches,
+    Centimeters,
+}
+
+impl From<BlankUnit> for WireBlankUnitV1 {
+    fn from(value: BlankUnit) -> Self {
+        match value {
+            BlankUnit::Pixels => Self::Pixels,
+            BlankUnit::Inches => Self::Inches,
+            BlankUnit::Centimeters => Self::Centimeters,
+        }
+    }
+}
+
+impl From<WireBlankUnitV1> for BlankUnit {
+    fn from(value: WireBlankUnitV1) -> Self {
+        match value {
+            WireBlankUnitV1::Pixels => Self::Pixels,
+            WireBlankUnitV1::Inches => Self::Inches,
+            WireBlankUnitV1::Centimeters => Self::Centimeters,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireBlankBackgroundV1 {
+    White,
+    Black,
+    Custom,
+    Gradient,
+    Transparent,
+}
+
+impl From<BlankBackground> for WireBlankBackgroundV1 {
+    fn from(value: BlankBackground) -> Self {
+        match value {
+            BlankBackground::White => Self::White,
+            BlankBackground::Black => Self::Black,
+            BlankBackground::Custom => Self::Custom,
+            BlankBackground::Gradient => Self::Gradient,
+            BlankBackground::Transparent => Self::Transparent,
+        }
+    }
+}
+
+impl From<WireBlankBackgroundV1> for BlankBackground {
+    fn from(value: WireBlankBackgroundV1) -> Self {
+        match value {
+            WireBlankBackgroundV1::White => Self::White,
+            WireBlankBackgroundV1::Black => Self::Black,
+            WireBlankBackgroundV1::Custom => Self::Custom,
+            WireBlankBackgroundV1::Gradient => Self::Gradient,
+            WireBlankBackgroundV1::Transparent => Self::Transparent,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBlankGradientStopV1 {
+    position: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBlankGradientV1 {
+    angle: f32,
+    stops: Vec<WireBlankGradientStopV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireChannelModeV1 {
+    Separate,
+    Combine,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireFilterModeV1 {
+    GaussianBlur,
+    BoxBlur,
+    Sharpen,
+    Emboss,
+    Sobel,
+    Laplace,
+    EdgeDetect,
+}
+
+impl From<FilterMode> for WireFilterModeV1 {
+    fn from(value: FilterMode) -> Self {
+        match value {
+            FilterMode::GaussianBlur => Self::GaussianBlur,
+            FilterMode::BoxBlur => Self::BoxBlur,
+            FilterMode::Sharpen => Self::Sharpen,
+            FilterMode::Emboss => Self::Emboss,
+            FilterMode::Sobel => Self::Sobel,
+            FilterMode::Laplace => Self::Laplace,
+            FilterMode::EdgeDetect => Self::EdgeDetect,
+        }
+    }
+}
+
+impl From<WireFilterModeV1> for FilterMode {
+    fn from(value: WireFilterModeV1) -> Self {
+        match value {
+            WireFilterModeV1::GaussianBlur => Self::GaussianBlur,
+            WireFilterModeV1::BoxBlur => Self::BoxBlur,
+            WireFilterModeV1::Sharpen => Self::Sharpen,
+            WireFilterModeV1::Emboss => Self::Emboss,
+            WireFilterModeV1::Sobel => Self::Sobel,
+            WireFilterModeV1::Laplace => Self::Laplace,
+            WireFilterModeV1::EdgeDetect => Self::EdgeDetect,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireResizeFilterV1 {
+    Nearest,
+    Triangle,
+    CatmullRom,
+    Gaussian,
+    Lanczos3,
+}
+
+impl From<ResizeFilter> for WireResizeFilterV1 {
+    fn from(value: ResizeFilter) -> Self {
+        match value {
+            ResizeFilter::Nearest => Self::Nearest,
+            ResizeFilter::Triangle => Self::Triangle,
+            ResizeFilter::CatmullRom => Self::CatmullRom,
+            ResizeFilter::Gaussian => Self::Gaussian,
+            ResizeFilter::Lanczos3 => Self::Lanczos3,
+        }
+    }
+}
+
+impl From<WireResizeFilterV1> for ResizeFilter {
+    fn from(value: WireResizeFilterV1) -> Self {
+        match value {
+            WireResizeFilterV1::Nearest => Self::Nearest,
+            WireResizeFilterV1::Triangle => Self::Triangle,
+            WireResizeFilterV1::CatmullRom => Self::CatmullRom,
+            WireResizeFilterV1::Gaussian => Self::Gaussian,
+            WireResizeFilterV1::Lanczos3 => Self::Lanczos3,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireResizeFitV1 {
+    Pixels,
+    Scale,
+    LongEdge,
+}
+
+impl From<ResizeFit> for WireResizeFitV1 {
+    fn from(value: ResizeFit) -> Self {
+        match value {
+            ResizeFit::Pixels => Self::Pixels,
+            ResizeFit::Scale => Self::Scale,
+            ResizeFit::LongEdge => Self::LongEdge,
+        }
+    }
+}
+
+impl From<WireResizeFitV1> for ResizeFit {
+    fn from(value: WireResizeFitV1) -> Self {
+        match value {
+            WireResizeFitV1::Pixels => Self::Pixels,
+            WireResizeFitV1::Scale => Self::Scale,
+            WireResizeFitV1::LongEdge => Self::LongEdge,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireBlendModeV1 {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+}
+
+impl From<BlendMode> for WireBlendModeV1 {
+    fn from(value: BlendMode) -> Self {
+        match value {
+            BlendMode::Normal => Self::Normal,
+            BlendMode::Multiply => Self::Multiply,
+            BlendMode::Screen => Self::Screen,
+            BlendMode::Overlay => Self::Overlay,
+            BlendMode::Darken => Self::Darken,
+            BlendMode::Lighten => Self::Lighten,
+        }
+    }
+}
+
+impl From<WireBlendModeV1> for BlendMode {
+    fn from(value: WireBlendModeV1) -> Self {
+        match value {
+            WireBlendModeV1::Normal => Self::Normal,
+            WireBlendModeV1::Multiply => Self::Multiply,
+            WireBlendModeV1::Screen => Self::Screen,
+            WireBlendModeV1::Overlay => Self::Overlay,
+            WireBlendModeV1::Darken => Self::Darken,
+            WireBlendModeV1::Lighten => Self::Lighten,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireBokehShapeV1 {
+    Circle,
+    Disc,
+    Blades,
+}
+
+impl From<BokehShape> for WireBokehShapeV1 {
+    fn from(value: BokehShape) -> Self {
+        match value {
+            BokehShape::Circle => Self::Circle,
+            BokehShape::Disc => Self::Disc,
+            BokehShape::Blades => Self::Blades,
+        }
+    }
+}
+
+impl From<WireBokehShapeV1> for BokehShape {
+    fn from(value: WireBokehShapeV1) -> Self {
+        match value {
+            WireBokehShapeV1::Circle => Self::Circle,
+            WireBokehShapeV1::Disc => Self::Disc,
+            WireBokehShapeV1::Blades => Self::Blades,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireAxialFringeV1 {
+    RedBlue,
+    BlueYellow,
+    GreenPurple,
+}
+
+impl From<AxialFringe> for WireAxialFringeV1 {
+    fn from(value: AxialFringe) -> Self {
+        match value {
+            AxialFringe::RedBlue => Self::RedBlue,
+            AxialFringe::BlueYellow => Self::BlueYellow,
+            AxialFringe::GreenPurple => Self::GreenPurple,
+        }
+    }
+}
+
+impl From<WireAxialFringeV1> for AxialFringe {
+    fn from(value: WireAxialFringeV1) -> Self {
+        match value {
+            WireAxialFringeV1::RedBlue => Self::RedBlue,
+            WireAxialFringeV1::BlueYellow => Self::BlueYellow,
+            WireAxialFringeV1::GreenPurple => Self::GreenPurple,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireLensEffectsV1 {
+    catseye: f32,
+    astigmatism: f32,
+    barndoors: f32,
+    axial: f32,
+    axial_colors: WireAxialFringeV1,
+    eclipsed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireVectorXyModeV1 {
+    Separate,
+    Combine,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireLogicOpV1 {
+    And,
+    Or,
+    Xor,
+    Nand,
+}
+
+impl From<LogicOp> for WireLogicOpV1 {
+    fn from(value: LogicOp) -> Self {
+        match value {
+            LogicOp::And => Self::And,
+            LogicOp::Or => Self::Or,
+            LogicOp::Xor => Self::Xor,
+            LogicOp::Nand => Self::Nand,
+        }
+    }
+}
+
+impl From<WireLogicOpV1> for LogicOp {
+    fn from(value: WireLogicOpV1) -> Self {
+        match value {
+            WireLogicOpV1::And => Self::And,
+            WireLogicOpV1::Or => Self::Or,
+            WireLogicOpV1::Xor => Self::Xor,
+            WireLogicOpV1::Nand => Self::Nand,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireGroupPortValueV1 {
+    None,
+    Number(f32),
+    Bool(bool),
+    Text(String),
+    Color([f32; 4]),
+    Vec2([f32; 2]),
+}
+
+impl From<&GroupPortValue> for WireGroupPortValueV1 {
+    fn from(value: &GroupPortValue) -> Self {
+        match value {
+            GroupPortValue::None => Self::None,
+            GroupPortValue::Number(v) => Self::Number(*v),
+            GroupPortValue::Bool(b) => Self::Bool(*b),
+            GroupPortValue::Text(s) => Self::Text(s.clone()),
+            GroupPortValue::Color(c) => Self::Color(*c),
+            GroupPortValue::Vec2(v) => Self::Vec2(*v),
+        }
+    }
+}
+
+impl From<WireGroupPortValueV1> for GroupPortValue {
+    fn from(value: WireGroupPortValueV1) -> Self {
+        match value {
+            WireGroupPortValueV1::None => Self::None,
+            WireGroupPortValueV1::Number(v) => Self::Number(v),
+            WireGroupPortValueV1::Bool(b) => Self::Bool(b),
+            WireGroupPortValueV1::Text(s) => Self::Text(s),
+            WireGroupPortValueV1::Color(c) => Self::Color(c),
+            WireGroupPortValueV1::Vec2(v) => Self::Vec2(v),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireGroupPortNumberConfigV1 {
+    min: f32,
+    max: f32,
+    step: f32,
+    precision: u8,
+    unit: String,
+    slider: bool,
+    integer: bool,
+    mask: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireGroupPortV1 {
+    key: WireSocketKeyV1,
+    label: String,
+    ty: WireSocketTypeV1,
+    dir: WireSocketDirV1,
+    member_node: Option<u32>,
+    socket: Option<WireSocketKeyV1>,
+    description: String,
+    default_value: WireGroupPortValueV1,
+    number: Option<WireGroupPortNumberConfigV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireNodeGroupDataV1 {
+    next_index: u32,
+    ports: Vec<WireGroupPortV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBlendLayerV1 {
+    name: String,
+    mode: WireBlendModeV1,
+    opacity: f32,
+    visible: bool,
+    collapsed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireNodeParamsV1 {
+    Invert {
+        amount: f32,
+    },
+    Levels {
+        in_black: f32,
+        in_white: f32,
+        gamma: f32,
+        out_black: f32,
+        out_white: f32,
+    },
+    ImageOutput {
+        auto_enabled: bool,
+        auto_delay_ms: u32,
+        preview: WirePreviewResolutionV1,
+        format: WireOutputImageFormatV1,
+    },
+    Value {
+        value: f32,
+    },
+    Math {
+        op: WireMathOpV1,
+        a: f32,
+        b: f32,
+    },
+    Output,
+    ImageInput {
+        source: String,
+    },
+    Blank {
+        width: f32,
+        height: f32,
+        unit: WireBlankUnitV1,
+        ppi: f32,
+        background: WireBlankBackgroundV1,
+        r: f32,
+        g: f32,
+        b: f32,
+        gradient: Option<WireBlankGradientV1>,
+    },
+    RgbColor {
+        r: f32,
+        g: f32,
+        b: f32,
+    },
+    Channels {
+        mode: WireChannelModeV1,
+        custom_channels: Vec<String>,
+    },
+    Hsl {
+        hue: f32,
+        saturation: f32,
+        lightness: f32,
+    },
+    Threshold {
+        threshold: f32,
+    },
+    ChromaKey {
+        key_r: f32,
+        key_g: f32,
+        key_b: f32,
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+        clip_black: f32,
+        clip_white: f32,
+        choke: f32,
+        feather: f32,
+        invert_matte: bool,
+    },
+    Filters {
+        filter: WireFilterModeV1,
+        radius: f32,
+    },
+    ResizeImage {
+        filter: WireResizeFilterV1,
+        fit: WireResizeFitV1,
+        width: u32,
+        height: u32,
+        scale: f32,
+        long_edge: u32,
+        lock_ratio: bool,
+    },
+    BlendingEffect {
+        mode: WireBlendModeV1,
+        opacity: f32,
+    },
+    Mix {
+        factor: f32,
+    },
+    Transform {
+        x: f32,
+        y: f32,
+        rotation: f32,
+        scale: f32,
+    },
+    DepthOfField {
+        bokeh: WireBokehShapeV1,
+        blades: u8,
+        bokeh_rotation: f32,
+        bokeh_roundness: f32,
+        focus: f32,
+        range: f32,
+        size: f32,
+        max_size: Option<f32>,
+        lens: Option<WireLensEffectsV1>,
+    },
+    VectorXy {
+        mode: WireVectorXyModeV1,
+        x: f32,
+        y: f32,
+    },
+    Sum,
+    Logic {
+        op: WireLogicOpV1,
+        a: bool,
+        b: bool,
+    },
+    NodeGroup(WireNodeGroupDataV1),
+    GroupInput,
+    GroupOutput,
+    CreateOutline {
+        split_by_color: bool,
+    },
+    FillStroke {
+        fill_r: f32,
+        fill_g: f32,
+        fill_b: f32,
+        fill_a: f32,
+        fill_on: bool,
+        stroke_r: f32,
+        stroke_g: f32,
+        stroke_b: f32,
+        stroke_a: f32,
+        stroke_width: f32,
+    },
+    Rasterize {
+        scale: f32,
+    },
+    Custom {
+        json: String,
+    },
+    BlendLayers {
+        layers: Vec<WireBlendLayerV1>,
+    },
+}
+
+fn wire_params_from_node(
+    params: &NodeParams,
+    group_port_members: &[(usize, usize)],
+) -> Result<WireNodeParamsV1, ShareError> {
+    let default_gradient = BlankGradient::default();
+    let default_num_cfg = GroupPortNumberConfig::default();
+
+    let out = match params {
+        NodeParams::Invert { amount } => WireNodeParamsV1::Invert { amount: *amount },
+        NodeParams::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        } => WireNodeParamsV1::Levels {
+            in_black: *in_black,
+            in_white: *in_white,
+            gamma: *gamma,
+            out_black: *out_black,
+            out_white: *out_white,
+        },
+        NodeParams::ImageOutput(s) => WireNodeParamsV1::ImageOutput {
+            auto_enabled: s.auto_enabled,
+            auto_delay_ms: s.auto_delay_ms,
+            preview: match s.preview {
+                PreviewResolution::Percent(p) => WirePreviewResolutionV1::Percent(p),
+                PreviewResolution::LongEdge(px) => WirePreviewResolutionV1::LongEdge(px),
+            },
+            format: s.format.into(),
+        },
+        NodeParams::Value { value } => WireNodeParamsV1::Value { value: *value },
+        NodeParams::Math { op, a, b } => WireNodeParamsV1::Math {
+            op: (*op).into(),
+            a: *a,
+            b: *b,
+        },
+        NodeParams::Output => WireNodeParamsV1::Output,
+        NodeParams::ImageInput { source } => WireNodeParamsV1::ImageInput {
+            source: source.clone(),
+        },
+        NodeParams::Blank {
+            width,
+            height,
+            unit,
+            ppi,
+            background,
+            r,
+            g,
+            b,
+            gradient,
+        } => WireNodeParamsV1::Blank {
+            width: *width,
+            height: *height,
+            unit: (*unit).into(),
+            ppi: *ppi,
+            background: (*background).into(),
+            r: *r,
+            g: *g,
+            b: *b,
+            gradient: if gradient.approx_eq(&default_gradient) {
+                None
+            } else {
+                Some(WireBlankGradientV1 {
+                    angle: gradient.angle,
+                    stops: gradient
+                        .stops
+                        .iter()
+                        .map(|stop| WireBlankGradientStopV1 {
+                            position: stop.position,
+                            r: stop.r,
+                            g: stop.g,
+                            b: stop.b,
+                            a: stop.a,
+                        })
+                        .collect(),
+                })
+            },
+        },
+        NodeParams::RgbColor { r, g, b } => WireNodeParamsV1::RgbColor {
+            r: *r,
+            g: *g,
+            b: *b,
+        },
+        NodeParams::Channels {
+            mode,
+            custom_channels,
+        } => WireNodeParamsV1::Channels {
+            mode: match mode {
+                ChannelMode::Separate => WireChannelModeV1::Separate,
+                ChannelMode::Combine => WireChannelModeV1::Combine,
+            },
+            custom_channels: custom_channels.clone(),
+        },
+        NodeParams::Hsl {
+            hue,
+            saturation,
+            lightness,
+        } => WireNodeParamsV1::Hsl {
+            hue: *hue,
+            saturation: *saturation,
+            lightness: *lightness,
+        },
+        NodeParams::Threshold { threshold } => WireNodeParamsV1::Threshold {
+            threshold: *threshold,
+        },
+        NodeParams::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        } => WireNodeParamsV1::ChromaKey {
+            key_r: *key_r,
+            key_g: *key_g,
+            key_b: *key_b,
+            similarity: *similarity,
+            smoothness: *smoothness,
+            spill: *spill,
+            clip_black: *clip_black,
+            clip_white: *clip_white,
+            choke: *choke,
+            feather: *feather,
+            invert_matte: *invert_matte,
+        },
+        NodeParams::Filters { filter, radius } => WireNodeParamsV1::Filters {
+            filter: (*filter).into(),
+            radius: *radius,
+        },
+        NodeParams::ResizeImage {
+            filter,
+            fit,
+            width,
+            height,
+            scale,
+            long_edge,
+            lock_ratio,
+        } => WireNodeParamsV1::ResizeImage {
+            filter: (*filter).into(),
+            fit: (*fit).into(),
+            width: *width,
+            height: *height,
+            scale: *scale,
+            long_edge: *long_edge,
+            lock_ratio: *lock_ratio,
+        },
+        NodeParams::BlendingEffect { layers } => WireNodeParamsV1::BlendLayers {
+            layers: layers
+                .iter()
+                .map(|layer| WireBlendLayerV1 {
+                    name: layer.name.clone(),
+                    mode: layer.mode.into(),
+                    opacity: layer.opacity,
+                    visible: layer.visible,
+                    collapsed: layer.collapsed,
+                })
+                .collect(),
+        },
+        NodeParams::Mix { factor } => WireNodeParamsV1::Mix { factor: *factor },
+        NodeParams::Transform {
+            x,
+            y,
+            rotation,
+            scale,
+        } => WireNodeParamsV1::Transform {
+            x: *x,
+            y: *y,
+            rotation: *rotation,
+            scale: *scale,
+        },
+        NodeParams::DepthOfField {
+            bokeh,
+            blades,
+            bokeh_rotation,
+            bokeh_roundness,
+            focus,
+            range,
+            size,
+            max_size,
+            lens,
+        } => WireNodeParamsV1::DepthOfField {
+            bokeh: (*bokeh).into(),
+            blades: *blades,
+            bokeh_rotation: *bokeh_rotation,
+            bokeh_roundness: *bokeh_roundness,
+            focus: *focus,
+            range: *range,
+            size: *size,
+            max_size: *max_size,
+            lens: if lens.is_off() {
+                None
+            } else {
+                Some(WireLensEffectsV1 {
+                    catseye: lens.catseye,
+                    astigmatism: lens.astigmatism,
+                    barndoors: lens.barndoors,
+                    axial: lens.axial,
+                    axial_colors: lens.axial_colors.into(),
+                    eclipsed: lens.eclipsed,
+                })
+            },
+        },
+        NodeParams::VectorXy { mode, x, y } => WireNodeParamsV1::VectorXy {
+            mode: match mode {
+                VectorXyMode::Separate => WireVectorXyModeV1::Separate,
+                VectorXyMode::Combine => WireVectorXyModeV1::Combine,
+            },
+            x: *x,
+            y: *y,
+        },
+        NodeParams::Sum => WireNodeParamsV1::Sum,
+        NodeParams::Logic { op, a, b } => WireNodeParamsV1::Logic {
+            op: (*op).into(),
+            a: *a,
+            b: *b,
+        },
+        NodeParams::NodeGroup(data) => {
+            let mut ports = Vec::with_capacity(data.ports.len());
+            for (port_idx, port) in data.ports.iter().enumerate() {
+                let member_node = group_port_members
+                    .iter()
+                    .find_map(|&(pi, mi)| (pi == port_idx).then_some(mi))
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| ShareError::TooManyNodes)?;
+                let socket = if member_node.is_some() {
+                    Some(WireSocketKeyV1::from_socket(port.socket))
+                } else {
+                    None
+                };
+                let number = if port.number == default_num_cfg {
+                    None
+                } else {
+                    Some(WireGroupPortNumberConfigV1 {
+                        min: port.number.min,
+                        max: port.number.max,
+                        step: port.number.step,
+                        precision: port.number.precision,
+                        unit: port.number.unit.clone(),
+                        slider: port.number.slider,
+                        integer: port.number.integer,
+                        mask: port.number.mask,
+                    })
+                };
+                ports.push(WireGroupPortV1 {
+                    key: WireSocketKeyV1::from_socket(port.key),
+                    label: port.label.clone(),
+                    ty: port.ty.into(),
+                    dir: port.dir.into(),
+                    member_node,
+                    socket,
+                    description: port.description.clone(),
+                    default_value: WireGroupPortValueV1::from(&port.default_value),
+                    number,
+                });
+            }
+            WireNodeParamsV1::NodeGroup(WireNodeGroupDataV1 {
+                next_index: data.next_index,
+                ports,
+            })
+        }
+        NodeParams::GroupInput => WireNodeParamsV1::GroupInput,
+        NodeParams::GroupOutput => WireNodeParamsV1::GroupOutput,
+        NodeParams::CreateOutline { split_by_color } => WireNodeParamsV1::CreateOutline {
+            split_by_color: *split_by_color,
+        },
+        NodeParams::FillStroke {
+            fill_r,
+            fill_g,
+            fill_b,
+            fill_a,
+            fill_on,
+            stroke_r,
+            stroke_g,
+            stroke_b,
+            stroke_a,
+            stroke_width,
+        } => WireNodeParamsV1::FillStroke {
+            fill_r: *fill_r,
+            fill_g: *fill_g,
+            fill_b: *fill_b,
+            fill_a: *fill_a,
+            fill_on: *fill_on,
+            stroke_r: *stroke_r,
+            stroke_g: *stroke_g,
+            stroke_b: *stroke_b,
+            stroke_a: *stroke_a,
+            stroke_width: *stroke_width,
+        },
+        NodeParams::Rasterize { scale } => WireNodeParamsV1::Rasterize { scale: *scale },
+        NodeParams::Custom(custom) => {
+            let json = serde_json::to_string(custom).map_err(|_| ShareError::DecodeFailed)?;
+            if json.len() > MAX_CUSTOM_NODE_JSON_BYTES {
+                return Err(ShareError::PayloadTooLarge);
+            }
+            WireNodeParamsV1::Custom { json }
+        }
+    };
+    Ok(out)
+}
+
+fn wire_params_into_node(
+    wire: WireNodeParamsV1,
+    node_count: usize,
+) -> Result<(NodeParams, Vec<(usize, usize)>), ShareError> {
+    let mut group_port_members = Vec::new();
+    let params = match wire {
+        WireNodeParamsV1::Invert { amount } => NodeParams::Invert { amount },
+        WireNodeParamsV1::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        } => NodeParams::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        },
+        WireNodeParamsV1::ImageOutput {
+            auto_enabled,
+            auto_delay_ms,
+            preview,
+            format,
+        } => NodeParams::ImageOutput(OutputSettings {
+            auto_enabled,
+            auto_delay_ms,
+            preview: match preview {
+                WirePreviewResolutionV1::Percent(p) => PreviewResolution::Percent(p),
+                WirePreviewResolutionV1::LongEdge(px) => PreviewResolution::LongEdge(px),
+            },
+            format: format.into(),
+            auto_save_enabled: false,
+            auto_save_path: None,
+        }),
+        WireNodeParamsV1::Value { value } => NodeParams::Value { value },
+        WireNodeParamsV1::Math { op, a, b } => NodeParams::Math {
+            op: op.into(),
+            a,
+            b,
+        },
+        WireNodeParamsV1::Output => NodeParams::Output,
+        WireNodeParamsV1::ImageInput { source } => NodeParams::ImageInput { source },
+        WireNodeParamsV1::Blank {
+            width,
+            height,
+            unit,
+            ppi,
+            background,
+            r,
+            g,
+            b,
+            gradient,
+        } => NodeParams::Blank {
+            width,
+            height,
+            unit: unit.into(),
+            ppi,
+            background: background.into(),
+            r,
+            g,
+            b,
+            gradient: match gradient {
+                Some(grad) => BlankGradient {
+                    angle: grad.angle,
+                    stops: grad
+                        .stops
+                        .into_iter()
+                        .map(|s| BlankGradientStop::new(s.position, s.r, s.g, s.b, s.a))
+                        .collect(),
+                },
+                None => BlankGradient::default(),
+            },
+        },
+        WireNodeParamsV1::RgbColor { r, g, b } => NodeParams::RgbColor { r, g, b },
+        WireNodeParamsV1::Channels {
+            mode,
+            custom_channels,
+        } => NodeParams::Channels {
+            mode: match mode {
+                WireChannelModeV1::Separate => ChannelMode::Separate,
+                WireChannelModeV1::Combine => ChannelMode::Combine,
+            },
+            custom_channels,
+        },
+        WireNodeParamsV1::Hsl {
+            hue,
+            saturation,
+            lightness,
+        } => NodeParams::Hsl {
+            hue,
+            saturation,
+            lightness,
+        },
+        WireNodeParamsV1::Threshold { threshold } => NodeParams::Threshold { threshold },
+        WireNodeParamsV1::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        } => NodeParams::ChromaKey {
+            key_r,
+            key_g,
+            key_b,
+            similarity,
+            smoothness,
+            spill,
+            clip_black,
+            clip_white,
+            choke,
+            feather,
+            invert_matte,
+        },
+        WireNodeParamsV1::Filters { filter, radius } => NodeParams::Filters {
+            filter: filter.into(),
+            radius,
+        },
+        WireNodeParamsV1::ResizeImage {
+            filter,
+            fit,
+            width,
+            height,
+            scale,
+            long_edge,
+            lock_ratio,
+        } => NodeParams::ResizeImage {
+            filter: filter.into(),
+            fit: fit.into(),
+            width,
+            height,
+            scale,
+            long_edge,
+            lock_ratio,
+        },
+        WireNodeParamsV1::BlendingEffect { mode, opacity } => NodeParams::BlendingEffect {
+            layers: vec![
+                BlendLayer::new(default_blend_layer_name(0)),
+                BlendLayer {
+                    name: default_blend_layer_name(1),
+                    mode: mode.into(),
+                    opacity,
+                    visible: true,
+                    collapsed: false,
+                },
+            ],
+        },
+        WireNodeParamsV1::Mix { factor } => NodeParams::Mix { factor },
+        WireNodeParamsV1::Transform {
+            x,
+            y,
+            rotation,
+            scale,
+        } => NodeParams::Transform {
+            x,
+            y,
+            rotation,
+            scale,
+        },
+        WireNodeParamsV1::DepthOfField {
+            bokeh,
+            blades,
+            bokeh_rotation,
+            bokeh_roundness,
+            focus,
+            range,
+            size,
+            max_size,
+            lens,
+        } => NodeParams::DepthOfField {
+            bokeh: bokeh.into(),
+            blades,
+            bokeh_rotation,
+            bokeh_roundness,
+            focus,
+            range,
+            size,
+            max_size,
+            lens: match lens {
+                Some(l) => LensEffects {
+                    catseye: l.catseye,
+                    astigmatism: l.astigmatism,
+                    barndoors: l.barndoors,
+                    axial: l.axial,
+                    axial_colors: l.axial_colors.into(),
+                    eclipsed: l.eclipsed,
+                },
+                None => LensEffects::default(),
+            },
+        },
+        WireNodeParamsV1::VectorXy { mode, x, y } => NodeParams::VectorXy {
+            mode: match mode {
+                WireVectorXyModeV1::Separate => VectorXyMode::Separate,
+                WireVectorXyModeV1::Combine => VectorXyMode::Combine,
+            },
+            x,
+            y,
+        },
+        WireNodeParamsV1::Sum => NodeParams::Sum,
+        WireNodeParamsV1::Logic { op, a, b } => NodeParams::Logic {
+            op: op.into(),
+            a,
+            b,
+        },
+        WireNodeParamsV1::NodeGroup(group) => {
+            let mut ports = Vec::with_capacity(group.ports.len());
+            for (port_idx, wp) in group.ports.into_iter().enumerate() {
+                if let Some(member) = wp.member_node {
+                    let member_idx = member as usize;
+                    if member_idx >= node_count {
+                        return Err(ShareError::InvalidGraph("group port member out of range"));
+                    }
+                    group_port_members.push((port_idx, member_idx));
+                }
+                let key = wp.key.into_socket()?;
+                let socket = match wp.socket {
+                    Some(s) => s.into_socket()?,
+                    None => SocketKey::VALUE,
+                };
+                let ty: SocketType = wp.ty.into();
+                let dir: SocketDir = wp.dir.into();
+                let number = match wp.number {
+                    Some(n) => GroupPortNumberConfig {
+                        min: n.min,
+                        max: n.max,
+                        step: n.step,
+                        precision: n.precision,
+                        unit: n.unit,
+                        slider: n.slider,
+                        integer: n.integer,
+                        mask: n.mask,
+                    },
+                    None => GroupPortNumberConfig::default(),
+                };
+                let mut port = GroupPort {
+                    key,
+                    label: wp.label,
+                    ty,
+                    dir,
+                    member_key: String::new(),
+                    socket,
+                    description: wp.description,
+                    default_value: wp.default_value.into(),
+                    number,
+                };
+                port.sanitize_default_value();
+                ports.push(port);
+            }
+            NodeParams::NodeGroup(NodeGroupData {
+                next_index: group.next_index,
+                ports,
+            })
+        }
+        WireNodeParamsV1::GroupInput => NodeParams::GroupInput,
+        WireNodeParamsV1::GroupOutput => NodeParams::GroupOutput,
+        WireNodeParamsV1::CreateOutline { split_by_color } => {
+            NodeParams::CreateOutline { split_by_color }
+        }
+        WireNodeParamsV1::FillStroke {
+            fill_r,
+            fill_g,
+            fill_b,
+            fill_a,
+            fill_on,
+            stroke_r,
+            stroke_g,
+            stroke_b,
+            stroke_a,
+            stroke_width,
+        } => NodeParams::FillStroke {
+            fill_r,
+            fill_g,
+            fill_b,
+            fill_a,
+            fill_on,
+            stroke_r,
+            stroke_g,
+            stroke_b,
+            stroke_a,
+            stroke_width,
+        },
+        WireNodeParamsV1::Rasterize { scale } => NodeParams::Rasterize { scale },
+        WireNodeParamsV1::Custom { json } => {
+            if json.len() > MAX_CUSTOM_NODE_JSON_BYTES {
+                return Err(ShareError::PayloadTooLarge);
+            }
+            let mut custom: CustomNodeData =
+                serde_json::from_str(&json).map_err(|_| ShareError::DecodeFailed)?;
+            custom.sockets = custom
+                .sockets
+                .into_iter()
+                .map(|s| SocketDef {
+                    key: s.key,
+                    ty: s.ty,
+                    dir: s.dir,
+                    multi: s.multi,
+                    mask: s.mask,
+                })
+                .collect();
+            NodeParams::Custom(custom)
+        }
+        WireNodeParamsV1::BlendLayers { layers } => NodeParams::BlendingEffect {
+            layers: layers
+                .into_iter()
+                .map(|layer| BlendLayer {
+                    name: layer.name,
+                    mode: layer.mode.into(),
+                    opacity: layer.opacity,
+                    visible: layer.visible,
+                    collapsed: layer.collapsed,
+                })
+                .collect(),
+        },
+    };
+    Ok((params, group_port_members))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{CustomNodeParamDef, CustomParamKind, GroupPortValue, Text};
+    use crate::math::Transform2D;
+    use crate::ops::{AddObject, ConnectSockets, GroupNodes, ImportSharedNodes, NewObject, OpResult};
+    use crate::session::Session;
+
+    fn add_node_at(
+        session: &mut Session,
+        name: &str,
+        payload: NodePayload,
+        x: f32,
+        y: f32,
+    ) -> ObjectId {
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: name.to_string(),
+            object: NewObject::Node(payload),
+            transform: Transform2D {
+                translation: Vec2::new(x, y),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add node {name}");
+        };
+        id
+    }
+
+    #[test]
+    fn round_trip_all_29_node_kinds_with_non_default_params_and_layout() {
+        let mut session = Session::new(Vec2::new(1200.0, 900.0));
+        let all_params: Vec<(&str, NodeParams)> = vec![
+            ("Invert", NodeParams::Invert { amount: 42.5 }),
+            (
+                "Levels",
+                NodeParams::Levels {
+                    in_black: 12.0,
+                    in_white: 240.0,
+                    gamma: 1.45,
+                    out_black: 4.0,
+                    out_white: 250.0,
+                },
+            ),
+            (
+                "Output Image",
+                NodeParams::ImageOutput(OutputSettings {
+                    auto_enabled: false,
+                    auto_delay_ms: 250,
+                    preview: PreviewResolution::LongEdge(256),
+                    format: OutputImageFormat::Tiff,
+                    auto_save_enabled: true,
+                    auto_save_path: Some("/tmp/secret/render.tif".into()),
+                }),
+            ),
+            ("Value", NodeParams::Value { value: 3.25 }),
+            (
+                "Math",
+                NodeParams::Math {
+                    op: MathOp::Mul,
+                    a: 2.5,
+                    b: 4.0,
+                },
+            ),
+            ("Output", NodeParams::Output),
+            (
+                "Image Input",
+                NodeParams::ImageInput {
+                    source: "textures/photo.png".into(),
+                },
+            ),
+            (
+                "Blank",
+                NodeParams::Blank {
+                    width: 8.5,
+                    height: 11.0,
+                    unit: BlankUnit::Inches,
+                    ppi: 150.0,
+                    background: BlankBackground::Gradient,
+                    r: 12.0,
+                    g: 34.0,
+                    b: 56.0,
+                    gradient: BlankGradient {
+                        angle: 45.0,
+                        stops: vec![
+                            BlankGradientStop::new(0.0, 255.0, 0.0, 0.0, 1.0),
+                            BlankGradientStop::new(0.5, 0.0, 255.0, 0.0, 0.75),
+                            BlankGradientStop::new(1.0, 0.0, 0.0, 255.0, 1.0),
+                        ],
+                    },
+                },
+            ),
+            (
+                "RGB",
+                NodeParams::RgbColor {
+                    r: 64.0,
+                    g: 128.0,
+                    b: 255.0,
+                },
+            ),
+            (
+                "Channels",
+                NodeParams::Channels {
+                    mode: ChannelMode::Combine,
+                    custom_channels: vec!["Depth".into(), "Mask 1".into()],
+                },
+            ),
+            (
+                "HSL",
+                NodeParams::Hsl {
+                    hue: 25.0,
+                    saturation: 120.0,
+                    lightness: -10.0,
+                },
+            ),
+            ("Threshold", NodeParams::Threshold { threshold: 135.0 }),
+            (
+                "Chroma Key",
+                NodeParams::ChromaKey {
+                    key_r: 10.0,
+                    key_g: 220.0,
+                    key_b: 30.0,
+                    similarity: 0.35,
+                    smoothness: 0.12,
+                    spill: 0.65,
+                    clip_black: 0.05,
+                    clip_white: 0.92,
+                    choke: -1.5,
+                    feather: 2.0,
+                    invert_matte: true,
+                },
+            ),
+            (
+                "Filters",
+                NodeParams::Filters {
+                    filter: FilterMode::Sharpen,
+                    radius: 4.5,
+                },
+            ),
+            (
+                "Resize Image",
+                NodeParams::ResizeImage {
+                    filter: ResizeFilter::CatmullRom,
+                    fit: ResizeFit::LongEdge,
+                    width: 1920,
+                    height: 1080,
+                    scale: 150.0,
+                    long_edge: 1280,
+                    lock_ratio: false,
+                },
+            ),
+            (
+                "Layers",
+                NodeParams::BlendingEffect {
+                    layers: vec![
+                        BlendLayer {
+                            name: "Multiply Pass".to_string(),
+                            mode: BlendMode::Multiply,
+                            opacity: 72.0,
+                            visible: true,
+                            collapsed: false,
+                        },
+                        BlendLayer {
+                            name: "Glow".to_string(),
+                            mode: BlendMode::Screen,
+                            opacity: 45.0,
+                            visible: false,
+                            collapsed: true,
+                        },
+                    ],
+                },
+            ),
+            ("Mix", NodeParams::Mix { factor: 0.38 }),
+            (
+                "Transform",
+                NodeParams::Transform {
+                    x: 15.0,
+                    y: -25.0,
+                    rotation: 33.5,
+                    scale: 1.25,
+                },
+            ),
+            (
+                "Depth of Field",
+                NodeParams::DepthOfField {
+                    bokeh: BokehShape::Blades,
+                    blades: 6,
+                    bokeh_rotation: 15.0,
+                    bokeh_roundness: 0.25,
+                    focus: 0.4,
+                    range: 0.15,
+                    size: 18.0,
+                    max_size: Some(24.0),
+                    lens: LensEffects {
+                        catseye: 0.3,
+                        astigmatism: 0.2,
+                        barndoors: 0.1,
+                        axial: 0.4,
+                        axial_colors: AxialFringe::GreenPurple,
+                        eclipsed: true,
+                    },
+                },
+            ),
+            (
+                "VectorXY",
+                NodeParams::VectorXy {
+                    mode: VectorXyMode::Combine,
+                    x: 10.0,
+                    y: -20.0,
+                },
+            ),
+            ("Sum", NodeParams::Sum),
+            (
+                "Logic",
+                NodeParams::Logic {
+                    op: LogicOp::Xor,
+                    a: true,
+                    b: false,
+                },
+            ),
+            (
+                "Node Group",
+                NodeParams::NodeGroup(NodeGroupData {
+                    next_index: 1,
+                    ports: vec![GroupPort {
+                        key: SocketKey::intern("g0").unwrap(),
+                        label: "Strength".into(),
+                        ty: SocketType::Number,
+                        dir: SocketDir::In,
+                        member_key: String::new(),
+                        socket: SocketKey::VALUE,
+                        description: "Effect amount".into(),
+                        default_value: GroupPortValue::Number(0.5),
+                        number: GroupPortNumberConfig {
+                            min: 0.0,
+                            max: 1.0,
+                            step: 0.05,
+                            precision: 2,
+                            unit: "%".into(),
+                            slider: true,
+                            integer: false,
+                            mask: false,
+                        },
+                    }],
+                }),
+            ),
+            ("Group Input", NodeParams::GroupInput),
+            ("Group Output", NodeParams::GroupOutput),
+            (
+                "Create Outline",
+                NodeParams::CreateOutline {
+                    split_by_color: true,
+                },
+            ),
+            (
+                "Fill & Stroke",
+                NodeParams::FillStroke {
+                    fill_r: 0.2,
+                    fill_g: 0.4,
+                    fill_b: 0.8,
+                    fill_a: 0.9,
+                    fill_on: true,
+                    stroke_r: 1.0,
+                    stroke_g: 0.1,
+                    stroke_b: 0.1,
+                    stroke_a: 1.0,
+                    stroke_width: 3.5,
+                },
+            ),
+            ("Rasterize", NodeParams::Rasterize { scale: 3.0 }),
+            (
+                "Custom Node",
+                NodeParams::Custom(CustomNodeData {
+                    type_id: "acme.halftone".into(),
+                    title: "Halftone".into(),
+                    schema_version: 2,
+                    sockets: vec![SocketDef {
+                        key: SocketKey::IMAGE,
+                        ty: SocketType::Image,
+                        dir: SocketDir::In,
+                        multi: false,
+                        mask: false,
+                    }],
+                    param_defs: vec![CustomNodeParamDef {
+                        key: "dot_size".into(),
+                        label: "Dot Size".into(),
+                        kind: CustomParamKind::Float {
+                            min: 1.0,
+                            max: 32.0,
+                            step: 1.0,
+                        },
+                        default: serde_json::json!(6.0),
+                    }],
+                    params: serde_json::json!({ "dot_size": 8.0, "monochrome": false }),
+                }),
+            ),
+        ];
+        assert_eq!(all_params.len(), 29);
+
+        let mut ids = Vec::new();
+        for (i, (title, params)) in all_params.into_iter().enumerate() {
+            let mut payload = NodePayload::from_params(params, i % 5 == 0);
+            payload.width = payload.kind().default_width() + 40.0;
+            payload.content_scale = 1.25;
+            if payload.kind() == NodeKind::ImageOutput {
+                payload.set_frame_size(340.0, 260.0);
+            }
+            let name = format!("{title} #{i}");
+            let id = add_node_at(
+                &mut session,
+                &name,
+                payload,
+                100.0 + (i as f32) * 30.0,
+                50.0 + (i as f32) * 15.0,
+            );
+            ids.push(id);
+        }
+
+        let encoded = encode_nodes_share_code(
+            session.document(),
+            &ids,
+            ShareEncodeOptions {
+                keep_local_paths: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(encoded.node_count, 29);
+        assert!(
+            encoded
+                .code
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric()),
+            "Base58 output must be strictly alphanumeric"
+        );
+
+        let decoded = decode_node_share_code(&encoded.code).unwrap();
+        assert_eq!(decoded.nodes.len(), 29);
+
+        for (i, &orig_id) in ids.iter().enumerate() {
+            let mut expected = match session.document().object_payload(orig_id).unwrap() {
+                Payload::Node(n) => n,
+                _ => unreachable!(),
+            };
+            if let NodeParams::ImageOutput(ref mut out) = expected.params {
+                out.auto_save_enabled = false;
+                out.auto_save_path = None;
+            }
+            expected.params.sanitize();
+            let got = &decoded.nodes[i];
+            assert_eq!(got.payload.params, expected.params, "params mismatch at {i}");
+            assert_eq!(got.payload.collapsed, expected.collapsed);
+            assert!((got.payload.width - expected.width).abs() < 1e-3);
+            assert!((got.payload.content_scale - expected.content_scale).abs() < 1e-3);
+            if expected.kind() == NodeKind::ImageOutput {
+                assert!(got.payload.height_locked);
+                assert!((got.payload.height - expected.height).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_compression_skips_deflate_when_tiny_and_compresses_larger_graphs() {
+        let mut tiny = Session::new(Vec2::new(800.0, 600.0));
+        let v = add_node_at(
+            &mut tiny,
+            "k7Qm2Xp9",
+            NodePayload::from_params(NodeParams::Value { value: 12.345 }, false),
+            10.0,
+            20.0,
+        );
+        let tiny_out =
+            encode_nodes_share_code(tiny.document(), &[v], ShareEncodeOptions::default()).unwrap();
+        assert!(!tiny_out.compressed, "incompressible tiny node should skip deflate");
+        assert!(tiny_out.code.len() < 48, "got {}", tiny_out.code.len());
+
+        let mut large = Session::new(Vec2::new(2000.0, 1200.0));
+        let mut nodes = Vec::new();
+        for i in 0..14 {
+            let id = add_node_at(
+                &mut large,
+                &format!("Repeated Levels Node {i}"),
+                NodePayload::new(NodeKind::Levels),
+                (i as f32) * 280.0,
+                40.0,
+            );
+            nodes.push(id);
+        }
+        for pair in nodes.windows(2) {
+            assert!(
+                large
+                    .exec(ConnectSockets {
+                        from_object: pair[0],
+                        from_socket: SocketKey::IMAGE,
+                        to_object: pair[1],
+                        to_socket: SocketKey::IMAGE,
+                    })
+                    .is_done()
+            );
+        }
+        let large_out =
+            encode_nodes_share_code(large.document(), &nodes, ShareEncodeOptions::default())
+                .unwrap();
+        assert!(large_out.compressed);
+        assert!(large_out.wire_bytes < large_out.raw_bytes);
+        let decoded = decode_node_share_code(&large_out.code).unwrap();
+        assert_eq!(decoded.nodes.len(), 14);
+        assert_eq!(decoded.connections.len(), 13);
+    }
+
+    #[test]
+    fn non_nodes_skipped_and_node_group_member_keys_remap_with_undo_redo() {
+        let mut src = Session::new(Vec2::new(1000.0, 800.0));
+        let val = add_node_at(
+            &mut src,
+            "Val",
+            NodePayload::from_params(NodeParams::Value { value: 12.0 }, false),
+            100.0,
+            100.0,
+        );
+        let math = add_node_at(
+            &mut src,
+            "Math",
+            NodePayload::from_params(
+                NodeParams::Math {
+                    op: MathOp::Add,
+                    a: 1.0,
+                    b: 2.0,
+                },
+                false,
+            ),
+            400.0,
+            100.0,
+        );
+        assert!(
+            src.exec(ConnectSockets {
+                from_object: val,
+                from_socket: SocketKey::VALUE,
+                to_object: math,
+                to_socket: SocketKey::A,
+            })
+            .is_done()
+        );
+
+        let OpResult::Done(group_id) = src.exec(GroupNodes {
+            ids: vec![val, math],
+        }) else {
+            panic!("group nodes");
+        };
+        let OpResult::Done(note_id) = src.exec(AddObject {
+            name: "Sticky".into(),
+            object: NewObject::Text(Text::new("ignore me")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add text");
+        };
+
+        // Pin `math`'s socket `B` on the group so `member_key` is populated.
+        let math_key = src.document().object(math).unwrap().key().to_string();
+        if let Some(Payload::Node(mut np)) = src.document().object_payload(group_id)
+            && let NodeParams::NodeGroup(ref mut data) = np.params
+        {
+            let key = data.alloc_key().unwrap();
+            data.ports.push(GroupPort {
+                key,
+                label: "B Input".into(),
+                ty: SocketType::Number,
+                dir: SocketDir::In,
+                member_key: math_key,
+                socket: SocketKey::B,
+                description: String::new(),
+                default_value: GroupPortValue::Number(5.0),
+                number: GroupPortNumberConfig::default(),
+            });
+            src.document_mut()
+                .replace_payload(group_id, Payload::Node(np));
+        }
+
+        let out = encode_nodes_share_code(
+            src.document(),
+            &[group_id, note_id],
+            ShareEncodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out.skipped_non_nodes, 1);
+        assert_eq!(out.node_count, 5);
+        assert_eq!(out.connection_count, 1);
+
+        let graph = decode_node_share_code(&out.code).unwrap();
+        let mut dst = Session::new(Vec2::new(1000.0, 800.0));
+        let OpResult::Done(imported) = dst.exec(ImportSharedNodes {
+            graph,
+            anchor_center: Vec2::new(500.0, 400.0),
+        }) else {
+            panic!("import shared nodes");
+        };
+        assert_eq!(imported.len(), 5);
+        assert_eq!(dst.document().iter_connections().count(), 1);
+
+        let dst_group = imported
+            .iter()
+            .copied()
+            .find(|&id| is_node_group(dst.document(), id))
+            .unwrap();
+        let children = dst.document().children(dst_group);
+        assert_eq!(children.len(), 4);
+
+        let dst_math = children
+            .iter()
+            .copied()
+            .find(|&id| {
+                matches!(
+                    dst.document().object_payload(id),
+                    Some(Payload::Node(n)) if n.kind() == NodeKind::Math
+                )
+            })
+            .unwrap();
+        let dst_math_key = dst.document().object(dst_math).unwrap().key().to_string();
+        let Payload::Node(dst_group_np) = dst.document().object_payload(dst_group).unwrap() else {
+            unreachable!();
+        };
+        let NodeParams::NodeGroup(dst_group_data) = dst_group_np.params else {
+            unreachable!();
+        };
+        assert_eq!(dst_group_data.ports.len(), 1);
+        assert_eq!(dst_group_data.ports[0].member_key, dst_math_key);
+
+        assert!(dst.undo());
+        assert_eq!(dst.document().object_count(), 0);
+        assert_eq!(dst.document().iter_connections().count(), 0);
+        assert!(dst.redo());
+        assert_eq!(dst.document().object_count(), 5);
+        assert_eq!(dst.document().iter_connections().count(), 1);
+        let Payload::Node(redone_group) = dst.document().object_payload(dst_group).unwrap() else {
+            unreachable!();
+        };
+        let NodeParams::NodeGroup(redone_data) = redone_group.params else {
+            unreachable!();
+        };
+        assert_eq!(redone_data.ports[0].member_key, dst_math_key);
+    }
+
+    #[test]
+    fn url_hash_query_prefix_and_security_validation() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let n1 = add_node_at(&mut session, "Val", NodePayload::new(NodeKind::Value), 0.0, 0.0);
+        let code =
+            encode_nodes_share_code(session.document(), &[n1], ShareEncodeOptions::default())
+                .unwrap()
+                .code;
+
+        let url_variants = [
+            format!("https://poe.ninja/poe2/passive-skill-tree/{code}"),
+            format!("https://duckx.app/canvas#{code}"),
+            format!("https://duckx.app/canvas#foo=1&share={code}"),
+            format!("https://duckx.app/canvas?code={code}&v=1"),
+            format!("https://duckx.app/canvas?n={code}#ignored"),
+            format!("duckx:{code}"),
+            format!("  duckx://share/{code}  "),
+        ];
+        for variant in url_variants {
+            assert!(
+                decode_node_share_code(&variant).is_ok(),
+                "failed to decode {variant}"
+            );
+        }
+
+        // Ordinary text & URLs should cleanly return None in try_decode.
+        assert!(try_decode_node_share_code("hello world").is_none());
+        assert!(try_decode_node_share_code("https://example.com/docs/intro").is_none());
+
+        // Corruption -> ChecksumMismatch
+        let mut chars: Vec<char> = code.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == '2' { '3' } else { '2' };
+        let corrupted: String = chars.into_iter().collect();
+        assert_eq!(
+            decode_node_share_code(&corrupted),
+            Err(ShareError::ChecksumMismatch)
+        );
+
+        // Wrong magic -> InvalidFormat
+        let bad_magic_frame = vec![0xAA, 0x01, 0, 0, 0, 0];
+        let bad_magic = bs58::encode(bad_magic_frame).into_string();
+        assert_eq!(decode_node_share_code(&bad_magic), Err(ShareError::InvalidFormat));
+
+        // Unsupported version & scope
+        let bad_ver = bs58::encode([SHARE_MAGIC, 0x02, 0, 0, 0, 0]).into_string();
+        assert_eq!(
+            decode_node_share_code(&bad_ver),
+            Err(ShareError::UnsupportedVersion(2))
+        );
+        let bad_scope = bs58::encode([SHARE_MAGIC, 0x21, 0, 0, 0, 0]).into_string();
+        assert_eq!(
+            decode_node_share_code(&bad_scope),
+            Err(ShareError::UnsupportedScope(1))
+        );
+
+        // Crafted deflate zip-bomb -> PayloadTooLarge
+        let big = vec![0u8; MAX_DECOMPRESSED_BYTES + 2048];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&big).unwrap();
+        let z = enc.finish().unwrap();
+        let mut bomb = Vec::with_capacity(2 + z.len() + 4);
+        bomb.push(SHARE_MAGIC);
+        bomb.push(SHARE_VERSION_V1 | FLAG_COMPRESSED);
+        bomb.extend_from_slice(&z);
+        let crc = crc32fast::hash(&bomb);
+        bomb.extend_from_slice(&crc.to_le_bytes());
+        let bomb_code = bs58::encode(&bomb).into_string();
+        assert_eq!(
+            decode_node_share_code(&bomb_code),
+            Err(ShareError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn privacy_sanitization_strips_canvas_and_local_paths() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let canvas_in = add_node_at(
+            &mut session,
+            "InCanvas",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: "canvas:2:1".into(),
+                },
+                false,
+            ),
+            0.0,
+            0.0,
+        );
+        let local_in = add_node_at(
+            &mut session,
+            "InLocal",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: "C:\\Users\\Alice\\secret.png".into(),
+                },
+                false,
+            ),
+            300.0,
+            0.0,
+        );
+        let out_node = add_node_at(
+            &mut session,
+            "Out",
+            NodePayload::from_params(
+                NodeParams::ImageOutput(OutputSettings {
+                    auto_save_enabled: true,
+                    auto_save_path: Some("C:\\Users\\Alice\\out.png".into()),
+                    ..OutputSettings::default()
+                }),
+                false,
+            ),
+            600.0,
+            0.0,
+        );
+
+        let out = encode_nodes_share_code(
+            session.document(),
+            &[canvas_in, local_in, out_node],
+            ShareEncodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out.stripped_local_paths, 1);
+
+        let decoded = decode_node_share_code(&out.code).unwrap();
+        assert_eq!(
+            decoded.nodes[0].payload.params,
+            NodeParams::ImageInput {
+                source: String::new()
+            }
+        );
+        assert_eq!(
+            decoded.nodes[1].payload.params,
+            NodeParams::ImageInput {
+                source: String::new()
+            }
+        );
+        match &decoded.nodes[2].payload.params {
+            NodeParams::ImageOutput(s) => {
+                assert!(!s.auto_save_enabled);
+                assert_eq!(s.auto_save_path, None);
+            }
+            _ => unreachable!(),
+        }
+    }
+}

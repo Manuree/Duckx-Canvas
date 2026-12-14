@@ -98,16 +98,36 @@ impl Editor {
             cursor: None,
             drag: None,
             attach: None,
+            attach_handle_out: None,
+            close_handle_in: None,
             redo: Vec::new(),
             close_hover: false,
         });
-        if pointer.click_count >= 2 && draft.points.len() >= 2 {
+        if pointer.click_count >= 2
+            && (draft.points.len() >= 2 || (draft.attach.is_some() && !draft.points.is_empty()))
+        {
             self.path_edit.pen = Some(draft);
             self.commit_pen(false, cx);
             return;
         }
         let viewport = self.session.context().viewport();
         let to_screen = move |at: Vec2| viewport.world_to_screen(at);
+        let attach_endpoints = draft.attach.and_then(|a| self.attach_endpoints_world(a));
+        if let Some((_, opposite_pt, existing_len)) = attach_endpoints
+            && existing_len + draft.points.len() >= 3
+            && near_screen(to_screen(opposite_pt.anchor), screen, ANCHOR_HIT)
+        {
+            draft.cursor = Some(opposite_pt.anchor);
+            draft.close_hover = true;
+            draft.drag = Some(PenDrag::Place {
+                index: usize::MAX,
+                start_screen: screen,
+                pulled: false,
+                closing: true,
+            });
+            self.arm_pen(draft, window, cx);
+            return;
+        }
         if !draft.points.is_empty() {
             if draft.attach.is_none()
                 && draft.points.len() >= 3
@@ -142,12 +162,16 @@ impl Editor {
                 return;
             }
         }
-        let exclude: Vec<ObjectId> = draft.attach.into_iter().collect();
+        let exclude: Vec<ObjectId> = draft.attach.map(|a| a.id).into_iter().collect();
         self.begin_snap(&exclude);
-        let siblings: Vec<Vec2> = draft.points.iter().map(|point| point.anchor).collect();
+        let (siblings, centers) = self.pen_sibling_snap_points(&draft, None);
         let mut at = world;
         let locked = if pointer.shift {
-            draft.points.last().map(|point| point.anchor)
+            draft
+                .points
+                .last()
+                .map(|point| point.anchor)
+                .or_else(|| attach_endpoints.map(|(start, _, _)| start.anchor))
         } else {
             None
         };
@@ -155,7 +179,7 @@ impl Editor {
             at = snap_axis(origin, world);
         }
         let axis = locked.map(|origin| Vec2::new(at.x - origin.x, at.y - origin.y));
-        at = self.snap_world(at, &siblings, axis, control);
+        at = self.snap_world_with_centers(at, &siblings, &centers, axis, pointer.alt);
         draft.redo.clear();
         draft.close_hover = false;
         draft.points.push(PathPoint::corner(at));
@@ -184,6 +208,17 @@ impl Editor {
         };
         let anchors: Vec<Vec2> = pen.points.iter().map(|point| point.anchor).collect();
         let drag = pen.drag;
+        let attach = pen.attach;
+        let attach_endpoints = attach.and_then(|a| self.attach_endpoints_world(a));
+        let skip_idx = match drag {
+            Some(PenDrag::Move { index, .. }) => Some(index),
+            _ => None,
+        };
+        let (siblings, centers) = self.pen_sibling_snap_points(pen, skip_idx);
+        if self.snap.targets.is_none() {
+            let exclude: Vec<ObjectId> = attach.map(|a| a.id).into_iter().collect();
+            self.begin_snap(&exclude);
+        }
         let snapped_cursor = match drag {
             Some(PenDrag::Move {
                 index,
@@ -194,27 +229,28 @@ impl Editor {
                     anchor.x + world.x - start_world.x,
                     anchor.y + world.y - start_world.y,
                 );
-                let siblings: Vec<Vec2> = anchors
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != index)
-                    .map(|(_, point)| *point)
-                    .collect();
-                Some((index, self.snap_world(next, &siblings, None, keys.control)))
+                Some((
+                    index,
+                    self.snap_world_with_centers(next, &siblings, &centers, None, keys.alt),
+                ))
             }
             None => {
+                let prev_anchor = anchors
+                    .last()
+                    .copied()
+                    .or_else(|| attach_endpoints.map(|(start, _, _)| start.anchor));
                 let mut cursor = if keys.shift
-                    && let Some(last) = anchors.last()
+                    && let Some(last) = prev_anchor
                 {
-                    snap_axis(*last, world)
+                    snap_axis(last, world)
                 } else {
                     world
                 };
-                let axis = anchors
-                    .last()
+                let axis = prev_anchor
                     .filter(|_| keys.shift)
                     .map(|origin| Vec2::new(cursor.x - origin.x, cursor.y - origin.y));
-                cursor = self.snap_world(cursor, &anchors, axis, keys.control);
+                cursor =
+                    self.snap_world_with_centers(cursor, &siblings, &centers, axis, keys.alt);
                 Some((usize::MAX, cursor))
             }
             _ => None,
@@ -230,6 +266,28 @@ impl Editor {
             }
         }
         match pen.drag {
+            Some(PenDrag::AttachHandle {
+                start_screen,
+                pulled,
+            }) => {
+                let pulled = pulled
+                    || (screen.x - start_screen.x)
+                        .abs()
+                        .max((screen.y - start_screen.y).abs())
+                        >= CLICK_PX;
+                if let Some(PenDrag::AttachHandle { pulled: flag, .. }) = pen.drag.as_mut() {
+                    *flag = pulled;
+                }
+                if pulled && let Some((start_pt, _, _)) = attach_endpoints {
+                    let anchor = start_pt.anchor;
+                    let tip = if keys.shift {
+                        snap_axis(anchor, world)
+                    } else {
+                        world
+                    };
+                    pen.attach_handle_out = Some(Vec2::new(tip.x - anchor.x, tip.y - anchor.y));
+                }
+            }
             Some(PenDrag::Place {
                 index,
                 start_screen,
@@ -244,7 +302,17 @@ impl Editor {
                 if let Some(PenDrag::Place { pulled: flag, .. }) = pen.drag.as_mut() {
                     *flag = pulled;
                 }
-                if pulled && index < pen.points.len() {
+                if pulled && closing && index == usize::MAX {
+                    if let Some((_, opposite_pt, _)) = attach_endpoints {
+                        let anchor = opposite_pt.anchor;
+                        let tip = if keys.shift {
+                            snap_axis(anchor, world)
+                        } else {
+                            world
+                        };
+                        pen.close_handle_in = Some(Vec2::new(tip.x - anchor.x, tip.y - anchor.y));
+                    }
+                } else if pulled && index < pen.points.len() {
                     let anchor = pen.points[index].anchor;
                     let tip = if keys.shift {
                         snap_axis(anchor, world)
@@ -255,7 +323,7 @@ impl Editor {
                     let point = &mut pen.points[index];
                     if closing {
                         set_draft_handle(point, handle, true, !keys.alt);
-                    } else if index == 0 {
+                    } else if index == 0 && pen.attach.is_none() {
                         point.handle_out = Some(handle);
                         point.handle_in = None;
                     } else {
@@ -279,12 +347,21 @@ impl Editor {
             None => {
                 let mut cursor = pen.cursor.unwrap_or(world);
                 pen.close_hover = false;
-                if pen.attach.is_none()
+                if let Some((_, opposite_pt, existing_len)) = attach_endpoints {
+                    if existing_len + pen.points.len() >= 3
+                        && near_screen(to_screen(opposite_pt.anchor), screen, ANCHOR_HIT)
+                    {
+                        cursor = opposite_pt.anchor;
+                        pen.close_hover = true;
+                        self.snap.last_guides.clear();
+                    }
+                } else if pen.attach.is_none()
                     && pen.points.len() >= 3
                     && near_screen(to_screen(pen.points[0].anchor), screen, ANCHOR_HIT)
                 {
                     cursor = pen.points[0].anchor;
                     pen.close_hover = true;
+                    self.snap.last_guides.clear();
                 }
                 pen.cursor = Some(cursor);
             }
@@ -293,12 +370,13 @@ impl Editor {
     }
 
     pub(super) fn finish_pen_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        let closing = matches!(
-            self.path_edit.pen.as_mut().and_then(|pen| pen.drag.take()),
-            Some(PenDrag::Place { closing: true, .. })
-        );
+        let drag = self.path_edit.pen.as_mut().and_then(|pen| pen.drag.take());
+        let closing = matches!(drag, Some(PenDrag::Place { closing: true, .. }));
         if closing {
             self.commit_pen(true, cx);
+            return true;
+        }
+        if matches!(drag, Some(PenDrag::AttachHandle { .. })) {
             return true;
         }
         self.path_edit
@@ -341,9 +419,9 @@ impl Editor {
         let Some(draft) = self.path_edit.pen.take() else {
             return;
         };
-        if let Some(id) = draft.attach {
+        if let Some(attach) = draft.attach {
             self.end_snap();
-            self.append_pen(id, draft, closed, cx);
+            self.append_pen(attach, draft, closed, cx);
             return;
         }
         if draft.points.len() < 2 || (closed && draft.points.len() < 3) {
@@ -370,41 +448,90 @@ impl Editor {
 
     pub(super) fn append_pen(
         &mut self,
-        id: ObjectId,
+        attach: PenAttach,
         draft: PenDraft,
         closed: bool,
         cx: &mut Context<Self>,
     ) {
-        if draft.points.is_empty() {
+        if draft.points.is_empty() && !closed {
             return;
         }
         let Some(transform) = self
             .session
             .document()
-            .object(id)
+            .object(attach.id)
             .map(|object| object.transform())
         else {
             return;
         };
-        let Some(Payload::Path(mut path)) = self.session.document().object_payload(id) else {
+        let Some(Payload::Path(mut path)) = self.session.document().object_payload(attach.id)
+        else {
             return;
         };
-        let contour = self.active_contour_for(&path);
+        let contour = attach.contour.min(path.contour_count().saturating_sub(1));
         if path.contour_closed(contour) {
             return;
         }
         let pivot = path.size();
         let mut pts = path.contour_points(contour);
+        if pts.len() + draft.points.len() < if closed { 3 } else { 2 } {
+            return;
+        }
+        let world_offset_to_local = |anchor_local: Vec2, offset_world: Vec2| -> Vec2 {
+            let anchor_world = transform.map_point(anchor_local, pivot);
+            let tip_world = Vec2::new(
+                anchor_world.x + offset_world.x,
+                anchor_world.y + offset_world.y,
+            );
+            let tip_local = transform.unmap_point(tip_world, pivot);
+            Vec2::new(tip_local.x - anchor_local.x, tip_local.y - anchor_local.y)
+        };
+        let reverse_pts = |list: &mut Vec<PathPoint>| {
+            list.reverse();
+            for pt in list.iter_mut() {
+                std::mem::swap(&mut pt.handle_in, &mut pt.handle_out);
+            }
+        };
+        if attach.end == PenAttachEnd::Start {
+            reverse_pts(&mut pts);
+        }
+        if let Some(h_out) = draft.attach_handle_out
+            && let Some(last) = pts.last_mut()
+        {
+            last.handle_out = Some(world_offset_to_local(last.anchor, h_out));
+        }
         for point in draft.points {
             pts.push(world_point_to_local(point, transform, pivot));
         }
+        if closed
+            && let Some(h_in) = draft.close_handle_in
+            && let Some(first) = pts.first_mut()
+        {
+            first.handle_in = Some(world_offset_to_local(first.anchor, h_in));
+        }
+        if attach.end == PenAttachEnd::Start {
+            reverse_pts(&mut pts);
+        }
+        let selected_index = match (attach.end, closed) {
+            (_, true) => 0,
+            (PenAttachEnd::Start, false) => 0,
+            (PenAttachEnd::End, false) => pts.len().saturating_sub(1),
+        };
         path.set_contour_points(contour, pts, closed);
         let _ = self.session.exec(SetPath {
-            id,
+            id: attach.id,
             path,
             coalesce: false,
         });
+        self.path_edit.active_contour = contour;
+        self.path_edit.points = vec![PathPointRef {
+            contour,
+            index: selected_index,
+        }];
+        self.path_edit.sync_key_point();
         self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.hover_insert = None;
+        self.path_edit.hover_continue_cursor = None;
         cx.notify();
     }
 
@@ -419,10 +546,10 @@ impl Editor {
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.pen = None;
         self.path_edit.round = None;
-        self.path_edit.round_open = false;
-        self.path_edit.point_tools_open = false;
-        self.path_edit.reshape_tools_open = false;
-        self.path_edit.pathfinder_more_open = false;
+        self.path_edit.hover_insert = None;
+        self.path_edit.hover_continue_cursor = None;
+        self.end_snap();
+        self.path_edit.close_popovers();
         cx.notify();
     }
 
@@ -485,6 +612,7 @@ impl Editor {
                 index,
             })
             .collect();
+        self.path_edit.sync_key_point();
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
         self.path_edit.round_open = false;
@@ -543,11 +671,13 @@ impl Editor {
         self.session.select_only(id);
         self.session.set_mode(EditorMode::EditPath);
         self.path_edit.points.clear();
+        self.path_edit.key_point = None;
         self.path_edit.active_contour = 0;
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
-        self.path_edit.round_open = false;
-        self.path_edit.layer_open = false;
+        self.path_edit.hover_insert = None;
+        self.path_edit.hover_continue_cursor = None;
+        self.path_edit.close_popovers();
         self.stroke_dash_open = None;
         self.path_edit.pen = None;
     }
@@ -566,11 +696,14 @@ impl Editor {
             self.path_edit.pen = None;
         }
         self.path_edit.points.clear();
+        self.path_edit.key_point = None;
         self.path_edit.active_contour = 0;
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
-        self.path_edit.round_open = false;
-        self.path_edit.layer_open = false;
+        self.path_edit.hover_insert = None;
+        self.path_edit.hover_continue_cursor = None;
+        self.path_edit.close_popovers();
+        self.end_snap();
         self.stroke_dash_open = None;
         if let Some(group) = restore_clip_group {
             self.session.select_only(group);
@@ -611,7 +744,13 @@ impl Editor {
         if let Some(index) = hit_anchor {
             let point_ref = PathPointRef { contour, index };
             let extend = pointer.shift || window.modifiers().control;
+            let key_candidate = (!extend
+                && !pointer.alt
+                && self.path_edit.points.len() >= 2
+                && self.path_edit.points.contains(&point_ref))
+            .then_some(point_ref);
             edit_point_selection(&mut self.path_edit.points, point_ref, extend);
+            self.path_edit.sync_key_point();
             let pivot = path.size();
             let start_local = transform.unmap_point(world, pivot);
             let originals = self
@@ -628,16 +767,20 @@ impl Editor {
                 cx.notify();
                 return;
             }
+            let pivot = path.size();
             self.begin_point_drag(
                 PointDragSpec {
                     id,
                     contour,
                     index,
                     grab: Grab::Anchor,
+                    pivot,
                     start_screen: screen,
                     start_local,
                     originals,
                     path,
+                    key_candidate,
+                    cancel_selection: None,
                 },
                 window,
                 cx,
@@ -650,16 +793,20 @@ impl Editor {
             } else {
                 Grab::HandleOut
             };
+            let pivot = path.size();
             self.begin_point_drag(
                 PointDragSpec {
                     id,
                     contour,
                     index,
                     grab,
+                    pivot,
                     start_screen: screen,
                     start_local: Vec2::ZERO,
                     originals: Vec::new(),
                     path,
+                    key_candidate: None,
+                    cancel_selection: None,
                 },
                 window,
                 cx,
@@ -717,14 +864,15 @@ impl Editor {
                 .filter(|point| !hits.contains(point))
                 .collect(),
         };
-        if let Some(point) = next.last() {
-            if point.contour != self.path_edit.active_contour {
-                self.path_edit.active_contour = point.contour;
-                self.path_edit.round = None;
-                self.path_edit.round_open = false;
-            }
+        if let Some(point) = next.last()
+            && point.contour != self.path_edit.active_contour
+        {
+            self.path_edit.active_contour = point.contour;
+            self.path_edit.round = None;
+            self.path_edit.round_open = false;
         }
         self.path_edit.points = next;
+        self.path_edit.sync_key_point();
     }
 
     pub(super) fn pen_edit_click(
@@ -737,42 +885,109 @@ impl Editor {
     ) {
         let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
         match self.path_edit.tool {
-            PathEditTool::AddLine => {
-                if self
-                    .selected_path()
-                    .is_some_and(|(_, path, _)| path.contour_closed(self.active_contour_for(&path)))
-                {
+            PathEditTool::AddPoint => {
+                if self.path_edit.pen.is_some() {
+                    self.pen_down(pointer, world, control, window, cx);
                     return;
                 }
-                if self.path_edit.pen.is_none() {
-                    let id = self.session.context().selection().active();
+                if let Some(attach) = self.hit_open_endpoint(screen)
+                    && let Some((id, path, _)) = self.selected_path()
+                    && attach.id == id
+                {
+                    let len = path.contour_points(attach.contour).len();
+                    let idx = match attach.end {
+                        PenAttachEnd::Start => 0,
+                        PenAttachEnd::End => len.saturating_sub(1),
+                    };
+                    self.path_edit.active_contour = attach.contour;
+                    self.path_edit.points = vec![PathPointRef {
+                        contour: attach.contour,
+                        index: idx,
+                    }];
+                    self.path_edit.sync_key_point();
+                    self.path_edit.hover_insert = None;
+                    self.path_edit.hover_continue_cursor = None;
+                    self.begin_snap(&[attach.id]);
+                    let start_anchor = self
+                        .attach_endpoints_world(attach)
+                        .map(|(s, _, _)| s.anchor);
+                    let draft = PenDraft {
+                        points: Vec::new(),
+                        cursor: start_anchor,
+                        drag: Some(PenDrag::AttachHandle {
+                            start_screen: screen,
+                            pulled: false,
+                        }),
+                        attach: Some(attach),
+                        attach_handle_out: None,
+                        close_handle_in: None,
+                        redo: Vec::new(),
+                        close_hover: false,
+                    };
+                    self.arm_pen(draft, window, cx);
+                    return;
+                }
+                if let Some(hit) = self.compute_insert_hit(screen, pointer.alt)
+                    && let Some((id, mut path, transform)) = self.selected_path()
+                {
+                    self.path_edit.active_contour = hit.contour;
+                    let pivot = path.size();
+                    if path.split_segment_in(hit.contour, hit.segment, hit.t) {
+                        let inserted = hit.segment + 1;
+                        path.clear_handles_in(hit.contour, &[inserted]);
+                        let previous_points = std::mem::replace(
+                            &mut self.path_edit.points,
+                            vec![PathPointRef {
+                                contour: hit.contour,
+                                index: inserted,
+                            }],
+                        );
+                        self.path_edit.sync_key_point();
+                        self.path_edit.hover_insert = None;
+                        self.path_edit.hover_continue_cursor = None;
+                        self.begin_point_drag(
+                            PointDragSpec {
+                                id,
+                                contour: hit.contour,
+                                index: inserted,
+                                grab: Grab::InsertedHandle { pulled: None },
+                                pivot,
+                                start_screen: screen,
+                                start_local: transform.unmap_point(world, pivot),
+                                originals: Vec::new(),
+                                path,
+                                key_candidate: None,
+                                cancel_selection: Some(previous_points),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                if let Some((attach, start_world, _)) = self.selected_open_endpoint() {
+                    self.path_edit.hover_insert = None;
+                    self.path_edit.hover_continue_cursor = None;
                     self.path_edit.pen = Some(PenDraft {
                         points: Vec::new(),
-                        cursor: None,
+                        cursor: Some(start_world.anchor),
                         drag: None,
-                        attach: id,
+                        attach: Some(attach),
+                        attach_handle_out: None,
+                        close_handle_in: None,
                         redo: Vec::new(),
                         close_hover: false,
                     });
+                    self.pen_down(pointer, world, control, window, cx);
                 }
-                self.pen_down(pointer, world, control, window, cx);
             }
-            PathEditTool::AddPoint => self.insert_point_at(screen, cx),
             PathEditTool::DeletePoint => self.delete_point_at(screen, cx),
+            PathEditTool::MergePoint => self.merge_point_at(screen, cx),
+            PathEditTool::CornerPoint => self.reshape_point_at(screen, false, cx),
+            PathEditTool::CurvePoint => self.reshape_point_at(screen, true, cx),
             PathEditTool::RoundCorner => self.round_point_at(screen, world, window, cx),
             PathEditTool::Select => {}
         }
-    }
-
-    pub(super) fn path_endpoint_world(&self, id: ObjectId) -> Option<Vec2> {
-        let object = self.session.document().object(id)?;
-        let Payload::Path(path) = self.session.document().object_payload(id)? else {
-            return None;
-        };
-        let contour = self.active_contour_for(&path);
-        let pts = path.contour_points(contour);
-        let point = pts.last()?;
-        Some(object.transform().map_point(point.anchor, path.size()))
     }
 
     pub(super) fn selected_path(&self) -> Option<(ObjectId, VectorPath, Transform2D)> {
@@ -782,27 +997,6 @@ impl Editor {
             return None;
         };
         Some((id, path, transform))
-    }
-
-    pub(super) fn insert_point_at(&mut self, screen: Vec2, cx: &mut Context<Self>) {
-        let Some((id, mut path, transform)) = self.selected_path() else {
-            return;
-        };
-        let prefer = self.active_contour_for(&path);
-        let viewport = self.session.context().viewport();
-        let outline = path_outline(viewport, transform, &path, path.size());
-        let Some((contour, index, t)) = hit_any_outline_segment(&outline, prefer, screen) else {
-            return;
-        };
-        self.path_edit.active_contour = contour;
-        if path.split_segment_in(contour, index, t) {
-            let _ = self.session.exec(SetPath {
-                id,
-                path,
-                coalesce: false,
-            });
-            cx.notify();
-        }
     }
 
     pub(super) fn delete_point_at(&mut self, screen: Vec2, cx: &mut Context<Self>) {
@@ -827,6 +1021,7 @@ impl Editor {
             return;
         }
         self.path_edit.points.clear();
+        self.path_edit.sync_key_point();
         let _ = self.session.exec(SetPath {
             id,
             path,
@@ -865,6 +1060,7 @@ impl Editor {
             return true;
         }
         self.path_edit.points.clear();
+        self.path_edit.sync_key_point();
         let _ = self.session.exec(SetPath {
             id,
             path,
@@ -885,11 +1081,13 @@ impl Editor {
             contour: spec.contour,
             index: spec.index,
             grab: spec.grab,
-            pivot: spec.path.size(),
+            pivot: spec.pivot,
             path: spec.path,
             start_screen: spec.start_screen,
             start_local: spec.start_local,
             originals: spec.originals,
+            key_candidate: spec.key_candidate,
+            cancel_selection: spec.cancel_selection,
         }));
         self.ensure_drag_poll(window, cx);
         cx.notify();
@@ -901,10 +1099,13 @@ pub(super) struct PointDragSpec {
     pub(super) contour: usize,
     pub(super) index: usize,
     pub(super) grab: Grab,
+    pub(super) pivot: Vec2,
     pub(super) start_screen: Vec2,
     pub(super) start_local: Vec2,
     pub(super) originals: Vec<(PathPointRef, Vec2)>,
     pub(super) path: VectorPath,
+    pub(super) key_candidate: Option<PathPointRef>,
+    pub(super) cancel_selection: Option<Vec<PathPointRef>>,
 }
 
 /// Deletes selected anchors across every contour that still has enough points left.
@@ -967,6 +1168,10 @@ impl Editor {
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, pivot);
         let selected = self.path_edit.points.clone();
+        let active_key_point = self
+            .path_edit
+            .key_point
+            .filter(|kp| selected.len() >= 2 && selected.contains(kp));
         let accent = to_hsla(theme.handle.handle_color);
         let muted_accent = to_hsla(theme.handle.handle_color.with_alpha(0.45));
 
@@ -974,15 +1179,37 @@ impl Editor {
         let mut stems: Vec<(Point<Pixels>, Point<Pixels>, bool)> = Vec::new();
         let mut handle_positions: Vec<(Point<Pixels>, bool)> = Vec::new();
         let mut anchor_positions: Vec<(Point<Pixels>, bool, bool)> = Vec::new();
+        let mut key_point_screen: Option<Point<Pixels>> = None;
 
         for (contour_idx, contour) in outline.contours.into_iter().enumerate() {
             let is_active = contour_idx == active_contour;
+            let len = contour.points.len();
+            let close_target_index = self.path_edit.pen.as_ref().and_then(|pen| {
+                if !pen.close_hover {
+                    return None;
+                }
+                let attach = pen.attach?;
+                if attach.id == id && attach.contour == contour_idx && len >= 3 {
+                    Some(match attach.end {
+                        PenAttachEnd::Start => len - 1,
+                        PenAttachEnd::End => 0,
+                    })
+                } else {
+                    None
+                }
+            });
             for (index, point) in contour.points.iter().enumerate() {
-                let selected_anchor = selected.contains(&PathPointRef {
+                let point_ref = PathPointRef {
                     contour: contour_idx,
                     index,
-                });
-                anchor_positions.push((point.anchor, selected_anchor, is_active));
+                };
+                let selected_anchor =
+                    selected.contains(&point_ref) || close_target_index == Some(index);
+                if active_key_point == Some(point_ref) {
+                    key_point_screen = Some(point.anchor);
+                } else {
+                    anchor_positions.push((point.anchor, selected_anchor, is_active));
+                }
                 for tip in [point.handle_in, point.handle_out].into_iter().flatten() {
                     stems.push((point.anchor, tip, is_active));
                     handle_positions.push((tip, is_active));
@@ -991,6 +1218,7 @@ impl Editor {
             guide_contours.push((contour, is_active));
         }
 
+        let hover_insert = self.path_edit.hover_insert;
         let guide_layer = canvas(
             |bounds, _, _| bounds,
             move |bounds, _, window, _| {
@@ -1008,6 +1236,25 @@ impl Editor {
                     line.line_to(point(origin.x + to.x, origin.y + to.y));
                     if let Ok(built) = line.build() {
                         window.paint_path(built, if *is_active { accent } else { muted_accent });
+                    }
+                }
+                if let Some(hit) = hover_insert
+                    && hit.snapped_center
+                {
+                    let arm = 5.0;
+                    for (dx, dy) in [(arm, 0.0), (0.0, arm)] {
+                        let mut cross = PathBuilder::stroke(px(1.5));
+                        cross.move_to(point(
+                            origin.x + px(hit.screen.x - dx),
+                            origin.y + px(hit.screen.y - dy),
+                        ));
+                        cross.line_to(point(
+                            origin.x + px(hit.screen.x + dx),
+                            origin.y + px(hit.screen.y + dy),
+                        ));
+                        if let Ok(built) = cross.build() {
+                            window.paint_path(built, accent);
+                        }
                     }
                 }
             },
@@ -1035,6 +1282,18 @@ impl Editor {
             if is_active {
                 layer = layer.child(handle_knob(at, true, is_selected, theme, density));
             }
+        }
+        if let Some(hit) = hover_insert {
+            layer = layer.child(handle_knob(
+                point(px(hit.screen.x), px(hit.screen.y)),
+                true,
+                hit.snapped_center,
+                theme,
+                density,
+            ));
+        }
+        if let Some(at) = key_point_screen {
+            layer = layer.child(key_point_knob(at, theme));
         }
         Some(layer.into_any_element())
     }
@@ -1088,12 +1347,35 @@ impl Editor {
         _cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pen = self.path_edit.pen.as_ref()?;
-        if pen.points.is_empty() {
+        if pen.points.is_empty() && pen.attach_handle_out.is_none() && pen.close_handle_in.is_none()
+        {
             return None;
         }
         let viewport = self.session.context().viewport();
         let mut segments = Vec::new();
         let mut knobs = Vec::new();
+        if let Some(attach) = pen.attach
+            && let Some((start_pt, opposite_pt, _)) = self.attach_endpoints_world(attach)
+        {
+            if let Some(handle) = pen.attach_handle_out {
+                let anchor = screen_point(viewport.world_to_screen(start_pt.anchor));
+                let tip = screen_point(viewport.world_to_screen(Vec2::new(
+                    start_pt.anchor.x + handle.x,
+                    start_pt.anchor.y + handle.y,
+                )));
+                segments.push((anchor, tip));
+                knobs.push((tip, false, false));
+            }
+            if let Some(handle) = pen.close_handle_in {
+                let anchor = screen_point(viewport.world_to_screen(opposite_pt.anchor));
+                let tip = screen_point(viewport.world_to_screen(Vec2::new(
+                    opposite_pt.anchor.x + handle.x,
+                    opposite_pt.anchor.y + handle.y,
+                )));
+                segments.push((anchor, tip));
+                knobs.push((tip, false, false));
+            }
+        }
         for (index, point) in pen.points.iter().enumerate() {
             let anchor = screen_point(viewport.world_to_screen(point.anchor));
             for handle in [point.handle_in, point.handle_out].into_iter().flatten() {
@@ -1220,13 +1502,16 @@ impl Editor {
         cx.notify();
     }
 
-    pub(crate) fn reshape_points(&mut self, cx: &mut Context<Self>, curve: bool) {
-        let Some((id, mut path, _)) = self.selected_path() else {
-            return;
-        };
+    fn apply_reshape_points(
+        &mut self,
+        id: ObjectId,
+        mut path: VectorPath,
+        points: &[PathPointRef],
+        curve: bool,
+    ) {
         let mut by_contour: std::collections::BTreeMap<usize, Vec<usize>> =
             std::collections::BTreeMap::new();
-        for point in &self.path_edit.points {
+        for point in points {
             by_contour
                 .entry(point.contour)
                 .or_default()
@@ -1247,8 +1532,42 @@ impl Editor {
                 coalesce: false,
             });
         }
+    }
+
+    pub(crate) fn reshape_points(&mut self, cx: &mut Context<Self>, curve: bool) {
+        let Some((id, path, _)) = self.selected_path() else {
+            return;
+        };
+        let points = self.path_edit.points.clone();
+        self.apply_reshape_points(id, path, &points, curve);
         self.path_edit.tool = PathEditTool::Select;
         self.path_edit.round = None;
+        cx.notify();
+    }
+
+    pub(super) fn reshape_point_at(&mut self, screen: Vec2, curve: bool, cx: &mut Context<Self>) {
+        let Some((id, path, transform)) = self.selected_path() else {
+            return;
+        };
+        let prefer = self.active_contour_for(&path);
+        let viewport = self.session.context().viewport();
+        let outline = path_outline(viewport, transform, &path, path.size());
+        let Some((contour, index)) = hit_any_outline_anchor(&outline, prefer, screen, ANCHOR_HIT)
+        else {
+            return;
+        };
+        self.path_edit.active_contour = contour;
+        let hit = PathPointRef { contour, index };
+        let targets = if self.path_edit.points.contains(&hit) && self.path_edit.points.len() > 1 {
+            self.path_edit.points.clone()
+        } else {
+            self.path_edit.points = vec![hit];
+            self.path_edit.sync_key_point();
+            vec![hit]
+        };
+        self.apply_reshape_points(id, path, &targets, curve);
+        self.path_edit.round = None;
+        self.path_edit.round_open = false;
         cx.notify();
     }
 
@@ -1294,6 +1613,7 @@ impl Editor {
             .iter()
             .map(|&index| PathPointRef { contour, index })
             .collect();
+        self.path_edit.sync_key_point();
         self.drag = Some(Drag::Round {
             id,
             indexes,
@@ -1369,6 +1689,7 @@ impl Editor {
                 index,
             })
             .collect();
+        self.path_edit.sync_key_point();
         let _ = self.session.exec(SetPathFromBase {
             id,
             path,
@@ -1742,7 +2063,7 @@ fn hit_edit_target(
     )
 }
 
-fn hit_any_outline_anchor(
+pub(super) fn hit_any_outline_anchor(
     outline: &CanvasOutline,
     prefer: usize,
     screen: Vec2,
@@ -1771,7 +2092,7 @@ fn hit_any_outline_anchor(
     best.map(|(c, i, _)| (c, i))
 }
 
-fn hit_any_outline_segment(
+pub(super) fn hit_any_outline_segment(
     outline: &CanvasOutline,
     prefer: usize,
     screen: Vec2,
@@ -1957,5 +2278,101 @@ mod tests {
         for cmd in super::PATHFINDER_EXTRA_COMMANDS {
             assert_eq!(super::pathfinder_op(cmd.id), Some(cmd.op));
         }
+    }
+
+    #[test]
+    fn inserted_handle_drag_stays_corner_on_click_and_pulls_symmetric_handles_on_drag() {
+        use super::super::{CLICK_PX, GestureKeys, Grab, PointDrag, apply_point};
+        use duckx_core::{ObjectId, PathPoint, Transform2D, Vec2, VectorPath};
+
+        let mut path = VectorPath::try_new(
+            vec![
+                PathPoint::corner(Vec2::new(0.0, 0.0)),
+                PathPoint::corner(Vec2::new(100.0, 0.0)),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(path.split_segment_in(0, 0, 0.5));
+        assert!(!path.clear_handles_in(0, &[1]));
+        let inserted_pt = &path.contour_points(0)[1];
+        assert_eq!(inserted_pt.handle_in, None);
+        assert_eq!(inserted_pt.handle_out, None);
+
+        let pivot = path.size();
+        let make_drag = |path: VectorPath| PointDrag {
+            id: ObjectId::from_parts(1, 1).unwrap(),
+            contour: 0,
+            index: 1,
+            grab: Grab::InsertedHandle { pulled: None },
+            pivot,
+            path,
+            start_screen: Vec2::new(50.0, 0.0),
+            start_local: Vec2::new(50.0, 0.0),
+            originals: Vec::new(),
+            key_candidate: None,
+            cancel_selection: None,
+        };
+
+        let idle_keys = GestureKeys::default();
+        let mut drag = make_drag(path.clone());
+        apply_point(
+            &mut drag,
+            Vec2::new(50.0 + CLICK_PX * 0.5, 0.0),
+            Vec2::new(50.0 + CLICK_PX * 0.5, 0.0),
+            Transform2D::default(),
+            idle_keys,
+        );
+        assert!(matches!(drag.grab, Grab::InsertedHandle { pulled: None }));
+        let pt = &drag.path.contour_points(0)[1];
+        assert_eq!(pt.handle_in, None);
+        assert_eq!(pt.handle_out, None);
+
+        // Drag forward along the segment (+x) => HandleOut follows cursor, HandleIn mirrors.
+        apply_point(
+            &mut drag,
+            Vec2::new(50.0 + CLICK_PX + 10.0, 12.0),
+            Vec2::new(65.0, 12.0),
+            Transform2D::default(),
+            idle_keys,
+        );
+        assert!(matches!(
+            drag.grab,
+            Grab::InsertedHandle {
+                pulled: Some(false)
+            }
+        ));
+        let pt = &drag.path.contour_points(0)[1];
+        assert_eq!(pt.handle_out, Some(Vec2::new(15.0, 12.0)));
+        assert_eq!(pt.handle_in, Some(Vec2::new(-15.0, -12.0)));
+
+        // Dragging back inside CLICK_PX retracts both handles back to None.
+        apply_point(
+            &mut drag,
+            Vec2::new(51.0, 0.0),
+            Vec2::new(51.0, 0.0),
+            Transform2D::default(),
+            idle_keys,
+        );
+        let pt = &drag.path.contour_points(0)[1];
+        assert_eq!(pt.handle_in, None);
+        assert_eq!(pt.handle_out, None);
+
+        // Starting backward along the segment (-x) locks HandleIn to the cursor without twisting.
+        let mut reverse_drag = make_drag(path);
+        apply_point(
+            &mut reverse_drag,
+            Vec2::new(50.0 - (CLICK_PX + 10.0), 8.0),
+            Vec2::new(35.0, 8.0),
+            Transform2D::default(),
+            idle_keys,
+        );
+        assert!(matches!(
+            reverse_drag.grab,
+            Grab::InsertedHandle { pulled: Some(true) }
+        ));
+        let pt = &reverse_drag.path.contour_points(0)[1];
+        assert_eq!(pt.handle_in, Some(Vec2::new(-15.0, 8.0)));
+        assert_eq!(pt.handle_out, Some(Vec2::new(15.0, -8.0)));
     }
 }

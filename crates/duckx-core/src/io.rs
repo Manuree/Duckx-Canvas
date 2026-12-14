@@ -2433,6 +2433,24 @@ mod tests {
             if let NodeParams::VectorXy { ref mut mode, .. } = payload.params {
                 *mode = crate::VectorXyMode::Combine;
             }
+            if let NodeParams::BlendingEffect { ref mut layers } = payload.params {
+                *layers = vec![
+                    crate::BlendLayer {
+                        name: "Layer 1".to_string(),
+                        mode: crate::BlendMode::Multiply,
+                        opacity: 80.0,
+                        visible: true,
+                        collapsed: false,
+                    },
+                    crate::BlendLayer {
+                        name: "Highlights".to_string(),
+                        mode: crate::BlendMode::Screen,
+                        opacity: 45.0,
+                        visible: false,
+                        collapsed: true,
+                    },
+                ];
+            }
             let id = doc
                 .add_node(
                     format!("Node_{idx}"),
@@ -3347,6 +3365,109 @@ mod tests {
     }
 
     #[test]
+    fn v2_blending_effect_legacy_compat_and_multilayer_wires_roundtrip() {
+        let legacy = crate::io_v2::node_from_serde_parts(
+            "blending_effect",
+            false,
+            serde_json::json!({ "mode": "multiply", "opacity": 65.0 }),
+            None,
+        )
+        .expect("legacy blending_effect deserialize");
+        assert_eq!(
+            legacy.params,
+            NodeParams::BlendingEffect {
+                layers: vec![
+                    crate::BlendLayer::new("Layer 1"),
+                    crate::BlendLayer {
+                        name: "Layer 2".to_string(),
+                        mode: crate::BlendMode::Multiply,
+                        opacity: 65.0,
+                        visible: true,
+                        collapsed: false,
+                    },
+                ],
+            }
+        );
+
+        let mut doc = Document::new();
+        let l0 = doc
+            .add_node(
+                "L0",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let l1 = doc
+            .add_node(
+                "L1",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let l2 = doc
+            .add_node(
+                "L2",
+                NodePayload::new(NodeKind::RgbColor),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let mask2 = doc
+            .add_node(
+                "Mask2",
+                NodePayload::new(NodeKind::Value),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let blend = doc
+            .add_node(
+                "Layers",
+                NodePayload::from_params(
+                    NodeParams::BlendingEffect {
+                        layers: vec![
+                            crate::BlendLayer::new("Base"),
+                            crate::BlendLayer {
+                                name: "Shadow".to_string(),
+                                mode: crate::BlendMode::Multiply,
+                                opacity: 80.0,
+                                visible: true,
+                                collapsed: false,
+                            },
+                            crate::BlendLayer {
+                                name: "Highlight".to_string(),
+                                mode: crate::BlendMode::Screen,
+                                opacity: 50.0,
+                                visible: false,
+                                collapsed: false,
+                            },
+                        ],
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(l0, SocketKey::IMAGE, blend, SocketKey::IMAGE_A)
+            .unwrap();
+        doc.connect(l1, SocketKey::IMAGE, blend, SocketKey::IMAGE_B)
+            .unwrap();
+        doc.connect(l2, SocketKey::IMAGE, blend, SocketKey::LAYER_2)
+            .unwrap();
+        doc.connect(mask2, SocketKey::VALUE, blend, SocketKey::OPACITY_2)
+            .unwrap();
+
+        let bytes = save_duckx(&doc).expect("save");
+        let loaded = load_duckx(&bytes).expect("load");
+        let loaded_id = find_by_name(&loaded, "Layers");
+        assert_eq!(loaded.object_payload(loaded_id), doc.object_payload(blend));
+        assert_eq!(loaded.connection_count(), 4);
+    }
+
+    #[test]
     fn v2_blank_legacy_params_default_the_gradient() {
         let legacy = node_from_serde_parts(
             "blank",
@@ -3861,5 +3982,281 @@ mod tests {
             }
         );
         assert_eq!(loaded.connection_count(), 1);
+    }
+
+    #[test]
+    fn v2_output_preview_cache_roundtrips_and_prunes_on_delete_or_clear() {
+        use crate::{AddObject, DeleteObjects, NewObject, OpResult, Session, SetNode};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(sink_id) = session.exec(AddObject {
+            name: "Out".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add sink");
+        };
+
+        let png_bytes_1 = b"\x89PNG\r\n\x1a\npreview-one".to_vec();
+        let asset_1 = session
+            .set_output_preview_bytes(sink_id, &png_bytes_1)
+            .expect("attach preview 1");
+        assert_eq!(session.document().output_preview(sink_id), Some(asset_1));
+
+        let saved_1 = DuckxSaveSnapshot::capture(session.document(), SaveOptions::default())
+            .encode_bytes()
+            .expect("encode v2 with preview cache");
+        let archive_1 = ZipArchive::new(Cursor::new(&saved_1)).unwrap();
+        let asset_entries_1: Vec<String> = archive_1
+            .file_names()
+            .filter_map(Result::ok)
+            .filter(|n| n.starts_with("assets/"))
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(asset_entries_1.len(), 1);
+        assert!(asset_entries_1[0].ends_with(".png"));
+
+        let loaded_1 = load_duckx_package(&saved_1).expect("reload v2 with preview cache");
+        let reloaded_sink = find_by_name(&loaded_1.document, "Out");
+        assert_eq!(
+            loaded_1.document.output_preview(reloaded_sink),
+            Some(asset_1)
+        );
+        assert_eq!(
+            loaded_1
+                .document
+                .asset_bytes(asset_1)
+                .as_deref()
+                .map(|b| b.to_vec()),
+            Some(png_bytes_1)
+        );
+
+        // Undo/redo on the ImageOutput node keeps preview management safe and frees superseded bytes.
+        let Payload::Node(mut modified_node) =
+            session.document().object_payload(sink_id).unwrap()
+        else {
+            panic!();
+        };
+        modified_node.width = 300.0;
+        assert!(
+            session
+                .exec(SetNode {
+                    id: sink_id,
+                    node: modified_node,
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        let png_bytes_2 = b"\x89PNG\r\n\x1a\npreview-two".to_vec();
+        let asset_2 = session
+            .set_output_preview_bytes(sink_id, &png_bytes_2)
+            .expect("attach preview 2");
+        assert_ne!(asset_1, asset_2);
+        assert!(session.document().asset_bytes(asset_1).is_none());
+        assert!(session.undo());
+        assert!(session.redo());
+
+        // Deleting the Output Image node must immediately free the preview asset in memory
+        // (even while the deleted node stays in Undo history) and exclude it from saved archives.
+        session.select_only(sink_id);
+        assert!(session.exec(DeleteObjects).is_done());
+        assert!(session.document().output_preview(sink_id).is_none());
+        assert!(session.document().asset_bytes(asset_2).is_none());
+
+        let saved_after_delete =
+            DuckxSaveSnapshot::capture(session.document(), SaveOptions::default())
+                .encode_bytes()
+                .expect("encode v2 after delete");
+        let mut archive_2 = ZipArchive::new(Cursor::new(&saved_after_delete)).unwrap();
+        let asset_entries_2: Vec<String> = archive_2
+            .file_names()
+            .filter_map(Result::ok)
+            .filter(|n| n.starts_with("assets/"))
+            .map(|n| n.to_string())
+            .collect();
+        assert!(asset_entries_2.is_empty());
+        let manifest_2: serde_json::Value =
+            serde_json::from_reader(archive_2.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest_2["counts"]["assets"], 0);
+        assert!(load_duckx_package(&saved_after_delete).is_ok());
+
+        // Clearing preview explicitly also drops all bytes and omits assets on save.
+        let OpResult::Done(sink_2) = session.exec(AddObject {
+            name: "Out2".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add sink 2");
+        };
+        let asset_3 = session
+            .set_output_preview_bytes(sink_2, b"\x89PNG\r\n\x1a\npreview-three")
+            .expect("attach preview 3");
+        assert!(session.clear_output_preview(sink_2));
+        assert!(session.document().output_preview(sink_2).is_none());
+        assert!(session.document().asset_bytes(asset_3).is_none());
+        let saved_after_clear =
+            DuckxSaveSnapshot::capture(session.document(), SaveOptions::default())
+                .encode_bytes()
+                .expect("encode v2 after clear");
+        let archive_3 = ZipArchive::new(Cursor::new(&saved_after_clear)).unwrap();
+        assert!(
+            !archive_3
+                .file_names()
+                .filter_map(Result::ok)
+                .any(|n| n.starts_with("assets/"))
+        );
+    }
+
+    #[test]
+    fn v2_image_input_drops_legacy_vector_wire_and_roundtrips_width_height_name() {
+        let mut doc = Document::new();
+        let img_in = doc
+            .add_node(
+                "ImgIn",
+                NodePayload::from_params(
+                    NodeParams::ImageInput {
+                        source: "hero.png".to_string(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let _vec_xy = doc
+            .add_node(
+                "VecSep",
+                NodePayload::new(NodeKind::VectorXy),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_w = doc
+            .add_node(
+                "OutW",
+                NodePayload::new(NodeKind::Output),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let math_h = doc
+            .add_node(
+                "MathH",
+                NodePayload::new(NodeKind::Math),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let outline_n = doc
+            .add_node(
+                "OutlineN",
+                NodePayload::new(NodeKind::CreateOutline),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        doc.connect(img_in, SocketKey::WIDTH, out_w, SocketKey::INPUT)
+            .unwrap();
+        doc.connect(img_in, SocketKey::HEIGHT, math_h, SocketKey::A)
+            .unwrap();
+        doc.connect(img_in, SocketKey::NAME, outline_n, SocketKey::TEXT)
+            .unwrap();
+
+        let saved = DuckxSaveSnapshot::capture(&doc, SaveOptions::default())
+            .encode_bytes()
+            .expect("encode v2");
+
+        // Inject a legacy `ImgIn.vector -> VecSep.vector` wire and verify loading drops it
+        // cleanly while keeping the new `width`, `height`, and `name` wires intact.
+        let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let nodes_json: serde_json::Value =
+            serde_json::from_reader(archive.by_name(NODES_PATH).unwrap()).unwrap();
+        let nodes = nodes_json.as_array().unwrap();
+        let img_in_str_id = nodes
+            .iter()
+            .find(|n| n["name"] == "ImgIn")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let vec_xy_str_id = nodes
+            .iter()
+            .find(|n| n["name"] == "VecSep")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut wires_json: serde_json::Value =
+            serde_json::from_reader(archive.by_name(WIRES_PATH).unwrap()).unwrap();
+        wires_json.as_array_mut().unwrap().push(serde_json::json!({
+            "id": "w_legacy_image_input_vector",
+            "from": format!("{img_in_str_id}.vector"),
+            "to": format!("{vec_xy_str_id}.vector"),
+        }));
+        let mut manifest_json: serde_json::Value =
+            serde_json::from_reader(archive.by_name(MANIFEST_PATH).unwrap()).unwrap();
+        manifest_json["counts"]["wires"] =
+            serde_json::json!(wires_json.as_array().unwrap().len());
+
+        let mut patched_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut patched_cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().unwrap().to_string();
+                zip.start_file(&name, options).unwrap();
+                if name == WIRES_PATH {
+                    zip.write_all(&serde_json::to_vec(&wires_json).unwrap())
+                        .unwrap();
+                } else if name == MANIFEST_PATH {
+                    zip.write_all(&serde_json::to_vec(&manifest_json).unwrap())
+                        .unwrap();
+                } else {
+                    let mut buf = Vec::new();
+                    entry.read_to_end(&mut buf).unwrap();
+                    zip.write_all(&buf).unwrap();
+                }
+            }
+            zip.finish().unwrap();
+        }
+
+        let loaded = load_duckx_package(&patched_cursor.into_inner()).expect("load legacy v2");
+        let loaded_doc = &loaded.document;
+        let l_img_in = find_by_name(loaded_doc, "ImgIn");
+        let l_vec_xy = find_by_name(loaded_doc, "VecSep");
+        let l_out_w = find_by_name(loaded_doc, "OutW");
+        let l_math_h = find_by_name(loaded_doc, "MathH");
+        let l_outline_n = find_by_name(loaded_doc, "OutlineN");
+
+        assert!(
+            loaded_doc
+                .connection_to_input(l_vec_xy, SocketKey::VECTOR)
+                .is_none(),
+            "obsolete ImageInput.vector wire should be dropped on load"
+        );
+        assert_eq!(
+            loaded_doc
+                .connection_to_input(l_out_w, SocketKey::INPUT)
+                .map(|(_, c)| (c.from_object, c.from_socket)),
+            Some((l_img_in, SocketKey::WIDTH))
+        );
+        assert_eq!(
+            loaded_doc
+                .connection_to_input(l_math_h, SocketKey::A)
+                .map(|(_, c)| (c.from_object, c.from_socket)),
+            Some((l_img_in, SocketKey::HEIGHT))
+        );
+        assert_eq!(
+            loaded_doc
+                .connection_to_input(l_outline_n, SocketKey::TEXT)
+                .map(|(_, c)| (c.from_object, c.from_socket)),
+            Some((l_img_in, SocketKey::NAME))
+        );
     }
 }

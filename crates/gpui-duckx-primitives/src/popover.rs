@@ -584,8 +584,11 @@ impl RenderOnce for Popover {
             .flex()
             .flex_col()
             .max_w(max_vp_w)
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
 
         if let Some(close) = on_close {
             if dismiss_on_outside_click {

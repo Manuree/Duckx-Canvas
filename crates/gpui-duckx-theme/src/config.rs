@@ -13,13 +13,41 @@ use crate::catalog::ThemeCatalog;
 const FILE_NAME: &str = "config.json";
 const DEFAULT_THEME: &str = "builtin:duckx-light";
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_bento_gap() -> f32 {
+    crate::scale::layout::CANVAS_BENTO_GAP
+}
+
+fn sanitize_bento_gap(gap: f32) -> f32 {
+    if gap.is_finite() {
+        gap.clamp(0.0, 512.0)
+    } else {
+        default_bento_gap()
+    }
+}
+
 /// App-level preferences that are not part of a theme file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub active_theme_id: String,
     /// Show the quick-open recent files strip in the canvas top bar.
     #[serde(default)]
     pub topbar_recent_enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_grid: bool,
+    #[serde(default = "default_true")]
+    pub snap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub smart_guides: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_point: bool,
+    #[serde(default)]
+    pub snap_to_grid: bool,
+    #[serde(default = "default_bento_gap")]
+    pub bento_gap: f32,
 }
 
 impl Default for AppConfig {
@@ -27,6 +55,12 @@ impl Default for AppConfig {
         Self {
             active_theme_id: DEFAULT_THEME.to_string(),
             topbar_recent_enabled: false,
+            show_grid: true,
+            snap_enabled: true,
+            smart_guides: true,
+            snap_to_point: true,
+            snap_to_grid: false,
+            bento_gap: default_bento_gap(),
         }
     }
 }
@@ -45,7 +79,9 @@ impl AppConfig {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_str(&text).unwrap_or_default();
+        cfg.bento_gap = sanitize_bento_gap(cfg.bento_gap);
+        cfg
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -74,10 +110,14 @@ mod tests {
             "absent"
         ));
         let _ = std::fs::remove_file(&path);
-        assert_eq!(
-            AppConfig::load(&path).active_theme_id,
-            "builtin:duckx-light"
-        );
+        let cfg = AppConfig::load(&path);
+        assert_eq!(cfg.active_theme_id, "builtin:duckx-light");
+        assert!(cfg.show_grid);
+        assert!(cfg.snap_enabled);
+        assert!(cfg.smart_guides);
+        assert!(cfg.snap_to_point);
+        assert!(!cfg.snap_to_grid);
+        assert_eq!(cfg.bento_gap, crate::scale::layout::CANVAS_BENTO_GAP);
     }
 
     #[test]
@@ -88,17 +128,31 @@ mod tests {
         let config = AppConfig {
             active_theme_id: "builtin:duckx-dark".into(),
             topbar_recent_enabled: true,
+            show_grid: false,
+            snap_enabled: false,
+            smart_guides: false,
+            snap_to_point: false,
+            snap_to_grid: true,
+            bento_gap: 24.0,
         };
         config.save(&path).unwrap();
         let loaded = AppConfig::load(&path);
-        assert_eq!(loaded.active_theme_id, "builtin:duckx-dark");
-        assert!(loaded.topbar_recent_enabled);
+        assert_eq!(loaded, config);
 
         let legacy_path = dir.join("legacy-config.json");
         std::fs::write(&legacy_path, r#"{"active_theme_id":"builtin:duckx-dark"}"#).unwrap();
         let legacy_loaded = AppConfig::load(&legacy_path);
         assert_eq!(legacy_loaded.active_theme_id, "builtin:duckx-dark");
         assert!(!legacy_loaded.topbar_recent_enabled);
+        assert!(legacy_loaded.show_grid);
+        assert!(legacy_loaded.snap_enabled);
+        assert!(legacy_loaded.smart_guides);
+        assert!(legacy_loaded.snap_to_point);
+        assert!(!legacy_loaded.snap_to_grid);
+        assert_eq!(
+            legacy_loaded.bento_gap,
+            crate::scale::layout::CANVAS_BENTO_GAP
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,9 +15,10 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use duckx_core::{
-    Aabb, AssetId, ChannelMode, CustomNodeData, Document, ImageInputSource, MAX_CUSTOM_CHANNELS,
-    NodeKind, NodeParams, ObjectId, OutputImageFormat, Payload, PreviewResolution, ResizeFit, Rgba,
-    SocketDir, SocketKey, SocketType, Transform2D, raster_pixel_size,
+    Aabb, AssetId, ChannelMode, CustomNodeData, Document, ImageInputSource, MAX_BLEND_LAYERS,
+    MAX_CUSTOM_CHANNELS, NodeKind, NodeParams, ObjectId, OutputImageFormat, Payload,
+    PreviewResolution, ResizeFit, Rgba, SocketDir, SocketKey, SocketType, Transform2D,
+    raster_pixel_size,
 };
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::ImageEncoder;
@@ -35,6 +36,7 @@ use crate::rasterize::{RasterItem, RasterTextFont, rasterize_items_exact};
 const STRIP_ROWS: u32 = 64;
 const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const CACHE_MAX_ENTRIES: usize = 64;
+pub const OUTPUT_PREVIEW_CACHE_MAX_EDGE: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeJobLane {
@@ -42,6 +44,13 @@ pub enum NodeJobLane {
     FullSave,
     /// Full-resolution bake used to drop the sink image onto the canvas.
     Place,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeJobPriority {
+    #[default]
+    Interactive,
+    Hydration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,6 +111,8 @@ pub struct NodeEvalSnapshot {
     pub save_format: OutputImageFormat,
     /// When true and lane is `Preview`, worker encodes `final_image` into `encoded_asset`.
     pub encode_asset: bool,
+    /// When true and lane is `Preview`, worker encodes a compact preview PNG for `.duckx` persistence.
+    pub encode_preview_cache: bool,
 }
 
 impl NodeEvalSnapshot {
@@ -248,6 +259,7 @@ impl NodeEvalSnapshot {
             save_path,
             save_format,
             encode_asset: false,
+            encode_preview_cache: false,
         })
     }
 
@@ -260,6 +272,12 @@ impl NodeEvalSnapshot {
     /// Configures whether preview evaluation should also encode asset bytes on the worker.
     pub fn with_encode_asset(mut self, encode_asset: bool) -> Self {
         self.encode_asset = encode_asset;
+        self
+    }
+
+    /// Configures whether preview evaluation should encode a compact PNG cache on the worker.
+    pub fn with_encode_preview_cache(mut self, encode_preview_cache: bool) -> Self {
+        self.encode_preview_cache = encode_preview_cache;
         self
     }
 }
@@ -596,6 +614,7 @@ pub enum NodeEvalEvent {
         full_dims: (u32, u32),
         bgra: Option<Vec<u8>>,
         encoded_asset: Option<Vec<u8>>,
+        preview_cache: Option<Vec<u8>>,
         saved_path: Option<PathBuf>,
         elapsed_ms: u64,
     },
@@ -694,8 +713,25 @@ impl NodeImageCache {
 struct EvalJob {
     job_id: u64,
     lane: NodeJobLane,
+    priority: NodeJobPriority,
     snapshot: NodeEvalSnapshot,
     cancel: Arc<AtomicBool>,
+}
+
+fn enqueue_eval_job(queue: &mut VecDeque<EvalJob>, job: EvalJob) {
+    match job.priority {
+        NodeJobPriority::Hydration => queue.push_back(job),
+        NodeJobPriority::Interactive => {
+            if let Some(pos) = queue
+                .iter()
+                .position(|q| q.priority == NodeJobPriority::Hydration)
+            {
+                queue.insert(pos, job);
+            } else {
+                queue.push_back(job);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -790,6 +826,16 @@ impl NodeEvalEngine {
         lane: NodeJobLane,
         snapshot: NodeEvalSnapshot,
     ) -> (u64, Arc<AtomicBool>) {
+        self.submit_with_priority(lane, NodeJobPriority::Interactive, snapshot)
+    }
+
+    /// Submits an evaluation job with explicit scheduling [`NodeJobPriority`].
+    pub fn submit_with_priority(
+        &mut self,
+        lane: NodeJobLane,
+        priority: NodeJobPriority,
+        snapshot: NodeEvalSnapshot,
+    ) -> (u64, Arc<AtomicBool>) {
         self.ensure_workers();
         let sink_id = snapshot.sink_id;
         if let Some((_, old_cancel)) = self.active_cancels.remove(&(sink_id, lane)) {
@@ -811,12 +857,16 @@ impl NodeEvalEngine {
             state
                 .queue
                 .retain(|q| !(q.snapshot.sink_id == sink_id && q.lane == lane));
-            state.queue.push_back(EvalJob {
-                job_id,
-                lane,
-                snapshot,
-                cancel: Arc::clone(&cancel),
-            });
+            enqueue_eval_job(
+                &mut state.queue,
+                EvalJob {
+                    job_id,
+                    lane,
+                    priority,
+                    snapshot,
+                    cancel: Arc::clone(&cancel),
+                },
+            );
             cvar.notify_one();
         }
         (job_id, cancel)
@@ -985,7 +1035,7 @@ fn worker_loop(
                 Some((tx, job.job_id)),
             ),
         ) {
-            Ok(Some((image, full_dims, bgra, encoded_asset, saved_path))) => {
+            Ok(Some((image, full_dims, bgra, encoded_asset, preview_cache, saved_path))) => {
                 let _ = tx.send(NodeEvalEvent::Finished {
                     sink_id: job.snapshot.sink_id,
                     job_id: job.job_id,
@@ -994,6 +1044,7 @@ fn worker_loop(
                     full_dims,
                     bgra,
                     encoded_asset,
+                    preview_cache,
                     saved_path,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 });
@@ -1026,7 +1077,7 @@ pub fn eval_snapshot_blocking(
 ) -> Result<DecodedImage, String> {
     let cache = Arc::new(Mutex::new(NodeImageCache::default()));
     let cancel = AtomicBool::new(false);
-    let Some((image, _, _, _, _)) = execute_snapshot_inner(
+    let Some((image, _, _, _, _, _)) = execute_snapshot_inner(
         snapshot,
         NodeJobLane::FullSave,
         &cancel,
@@ -1045,8 +1096,56 @@ type JobOutput = (
     (u32, u32),
     Option<Vec<u8>>,
     Option<Vec<u8>>,
+    Option<Vec<u8>>,
     Option<PathBuf>,
 );
+
+fn encode_preview_cache_cancellable(
+    image: &DecodedImage,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let w = image.width.max(1);
+    let h = image.height.max(1);
+    let longest = w.max(h);
+    let scaled;
+    let target = if longest > OUTPUT_PREVIEW_CACHE_MAX_EDGE {
+        let scale = OUTPUT_PREVIEW_CACHE_MAX_EDGE as f64 / longest as f64;
+        let tw = ((w as f64) * scale).round().max(1.0) as u32;
+        let th = ((h as f64) * scale).round().max(1.0) as u32;
+        let Some(resized) = resize_bilinear_cancellable(image, tw, th, cancel) else {
+            return Ok(None);
+        };
+        scaled = resized;
+        &scaled
+    } else {
+        image
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let expected = (target.width as usize)
+        .checked_mul(target.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Preview cache dimensions overflow".to_string())?;
+    if target.rgba.len() != expected {
+        return Err("Invalid preview cache RGBA buffer".to_string());
+    }
+    let mut out = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive);
+    encoder
+        .write_image(
+            &target.rgba,
+            target.width,
+            target.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("Encode preview cache PNG failed: {e}"))?;
+    Ok(Some(out))
+}
 
 /// Deterministically encodes a [`DecodedImage`] into asset bytes (TIFF when custom
 /// extra channels exist, otherwise fast PNG).
@@ -1455,6 +1554,15 @@ fn execute_snapshot_inner(
         None
     };
 
+    let preview_cache = if lane == NodeJobLane::Preview && snap.encode_preview_cache {
+        let Some(encoded) = encode_preview_cache_cancellable(&final_image, cancel)? else {
+            return Ok(None);
+        };
+        Some(encoded)
+    } else {
+        None
+    };
+
     let saved_path = if let Some(path) = &snap.save_path {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
@@ -1487,6 +1595,7 @@ fn execute_snapshot_inner(
         full_dims,
         bgra,
         encoded_asset,
+        preview_cache,
         saved_path,
     )))
 }
@@ -1551,7 +1660,11 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             }
         }
         NodeParams::Filters { radius, .. } => take(radius, SocketKey::RADIUS),
-        NodeParams::BlendingEffect { opacity, .. } => take(opacity, SocketKey::OPACITY),
+        NodeParams::BlendingEffect { layers } => {
+            for (idx, layer) in layers.iter_mut().take(MAX_BLEND_LAYERS).enumerate() {
+                take(&mut layer.opacity, SocketKey::BLEND_LAYER_OPACITIES[idx]);
+            }
+        }
         NodeParams::Mix { factor } => take(factor, SocketKey::FACTOR),
         NodeParams::DepthOfField { focus, size, .. } => {
             take(focus, SocketKey::FOCUS);
@@ -1666,11 +1779,23 @@ fn native_output_size(
                 wired_full_size(wires, SocketKey::IMAGE, full_sizes, images).unwrap_or((1, 1));
             node_ops::transform_canvas_size(src_w, src_h, *x, *y, *rotation, *scale)
         }
-        NodeParams::Mix { .. } | NodeParams::BlendingEffect { .. } => {
-            wired_full_size(wires, SocketKey::IMAGE_A, full_sizes, images)
-                .or_else(|| wired_full_size(wires, SocketKey::IMAGE_B, full_sizes, images))
-                .unwrap_or((1, 1))
-        }
+        NodeParams::Mix { .. } => wired_full_size(wires, SocketKey::IMAGE_A, full_sizes, images)
+            .or_else(|| wired_full_size(wires, SocketKey::IMAGE_B, full_sizes, images))
+            .unwrap_or((1, 1)),
+        NodeParams::BlendingEffect { layers } => layers
+            .iter()
+            .take(MAX_BLEND_LAYERS)
+            .enumerate()
+            .filter(|(_, layer)| layer.visible)
+            .find_map(|(idx, _)| {
+                wired_full_size(
+                    wires,
+                    SocketKey::BLEND_LAYER_IMAGES[idx],
+                    full_sizes,
+                    images,
+                )
+            })
+            .unwrap_or((1, 1)),
         NodeParams::Channels {
             mode: ChannelMode::Combine,
             custom_channels,
@@ -4118,5 +4243,102 @@ mod tests {
         assert_eq!(grouped_px.width, direct_px.width);
         assert_eq!(grouped_px.height, direct_px.height);
         assert_eq!(grouped_px.rgba, direct_px.rgba);
+    }
+
+    #[test]
+    fn enqueue_eval_job_orders_interactive_ahead_of_hydration_fifo() {
+        let mut doc = Document::new();
+        let sink = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let make_job = |job_id: u64, priority: NodeJobPriority| EvalJob {
+            job_id,
+            lane: NodeJobLane::Preview,
+            priority,
+            snapshot: NodeEvalSnapshot::capture(&doc, sink, EvalResolution::Full, None, |_| None)
+                .unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut queue = VecDeque::new();
+        enqueue_eval_job(&mut queue, make_job(1, NodeJobPriority::Hydration));
+        enqueue_eval_job(&mut queue, make_job(2, NodeJobPriority::Hydration));
+        enqueue_eval_job(&mut queue, make_job(3, NodeJobPriority::Interactive));
+        enqueue_eval_job(&mut queue, make_job(4, NodeJobPriority::Interactive));
+        enqueue_eval_job(&mut queue, make_job(5, NodeJobPriority::Hydration));
+
+        let ordered_ids: Vec<u64> = queue.iter().map(|job| job.job_id).collect();
+        assert_eq!(ordered_ids, vec![3, 4, 1, 2, 5]);
+    }
+
+    #[test]
+    fn preview_cache_encodes_downscaled_png_only_when_requested() {
+        let mut doc = Document::new();
+        let src = doc
+            .add_image(
+                "Large",
+                1024.0,
+                512.0,
+                &solid_png(1024, 512, [100, 150, 200, 255]),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::from_params(
+                    NodeParams::ImageOutput(OutputSettings {
+                        preview: PreviewResolution::Percent(100),
+                        ..OutputSettings::default()
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(src, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        let snap_off = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(100)),
+            None,
+            |_| None,
+        )
+        .unwrap()
+        .with_encode_preview_cache(false);
+        let (j_off, _) = engine.submit(NodeJobLane::Preview, snap_off);
+        let NodeEvalEvent::Finished { preview_cache, .. } = drain_until_done(&mut engine, out, j_off)
+        else {
+            panic!("expected Finished");
+        };
+        assert!(preview_cache.is_none());
+
+        let snap_on = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::Percent(100)),
+            None,
+            |_| None,
+        )
+        .unwrap()
+        .with_encode_preview_cache(true);
+        let (j_on, _) = engine.submit(NodeJobLane::Preview, snap_on);
+        let NodeEvalEvent::Finished { preview_cache, .. } = drain_until_done(&mut engine, out, j_on)
+        else {
+            panic!("expected Finished");
+        };
+        let bytes = preview_cache.expect("preview_cache bytes");
+        let decoded = image::load_from_memory(&bytes).expect("decode preview_cache png");
+        assert_eq!((decoded.width(), decoded.height()), (512, 256));
     }
 }

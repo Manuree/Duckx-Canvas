@@ -7,12 +7,17 @@
 //! searchable. Add a [`PlaceAction`] variant when placement is neither a tool
 //! id nor a node kind.
 
-use duckx_core::{EditorMode, NodeCategory, NodeKind};
+use duckx_core::{
+    EditorMode, ImportSharedNodes, NodeCategory, NodeKind, ShareError, ToolKind,
+    decode_node_share_code,
+};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
     Pixels, Point, SharedString, Size, Styled, Window, div, point, px,
 };
-use gpui_duckx::{Combobox, Density, DropdownItem, DropdownOption, Theme, canvas_safe_insets};
+use gpui_duckx::{
+    Combobox, Density, DropdownItem, DropdownOption, SnackbarKind, Theme, canvas_safe_insets,
+};
 
 use super::Editor;
 use super::nodes::NodeToolMode;
@@ -248,6 +253,79 @@ pub(crate) fn resolve_placeable(value: &str) -> Option<PlaceAction> {
     None
 }
 
+pub(crate) fn share_code_items(query: &str) -> Vec<DropdownItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match decode_node_share_code(trimmed) {
+        Ok(graph) => {
+            let n = graph.nodes.len();
+            let wires = graph.connections.len();
+            let node_word = if n == 1 { "node" } else { "nodes" };
+            let title = format!("Import {n} {node_word}");
+
+            let mut preview_names: Vec<String> = graph
+                .nodes
+                .iter()
+                .filter(|node| node.parent.is_none())
+                .take(3)
+                .map(|node| node.name.clone())
+                .collect();
+            if preview_names.is_empty() {
+                preview_names = graph
+                    .nodes
+                    .iter()
+                    .take(3)
+                    .map(|node| node.name.clone())
+                    .collect();
+            }
+            let top_total = graph.nodes.iter().filter(|node| node.parent.is_none()).count();
+            let total_shown = if top_total > 0 { top_total } else { n };
+            let mut preview = preview_names.join(", ");
+            if total_shown > preview_names.len() {
+                preview.push_str(&format!(", +{} more", total_shown - preview_names.len()));
+            }
+            let desc = if wires > 0 {
+                let wire_word = if wires == 1 { "wire" } else { "wires" };
+                format!("{wires} {wire_word} · {preview}")
+            } else {
+                preview
+            };
+
+            vec![
+                DropdownItem::group("Share Code"),
+                DropdownItem::from(
+                    DropdownOption::new(format!("share:{trimmed}"), title)
+                        .icon("share")
+                        .description(desc),
+                ),
+            ]
+        }
+        Err(err)
+            if matches!(
+                err,
+                ShareError::ChecksumMismatch
+                    | ShareError::UnsupportedVersion(_)
+                    | ShareError::UnsupportedScope(_)
+                    | ShareError::PayloadTooLarge
+                    | ShareError::InvalidGraph(_)
+            ) || trimmed.to_ascii_lowercase().starts_with("duckx:") =>
+        {
+            vec![
+                DropdownItem::group("Share Code"),
+                DropdownItem::from(
+                    DropdownOption::new("share_error", "Invalid Share Code")
+                        .icon("share-off")
+                        .description(err.to_string())
+                        .disabled(true),
+                ),
+            ]
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 impl Editor {
     pub(super) fn handle_workspace_key(
         &mut self,
@@ -268,6 +346,9 @@ impl Editor {
             return true;
         }
         if self.handle_path_select_shortcut(ev, cx) {
+            return true;
+        }
+        if self.handle_path_edit_shortcuts(ev, cx) {
             return true;
         }
         if self.handle_ascii_edit_key(ev, cx) {
@@ -347,7 +428,7 @@ impl Editor {
         }
     }
 
-    fn place_search_allowed(&self) -> bool {
+    pub(super) fn place_search_allowed(&self) -> bool {
         self.drag.is_none()
             && self.polygon_pending.is_none()
             && self.session.active_modal().is_none()
@@ -368,7 +449,7 @@ impl Editor {
                 .is_none_or(|modal| modal.headless)
     }
 
-    fn toggle_place_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_place_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.place_search.is_open() {
             self.close_place_search(window, cx);
             return;
@@ -380,6 +461,47 @@ impl Editor {
     }
 
     fn choose_placeable(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(raw_code) = value.strip_prefix("share:") {
+            match decode_node_share_code(raw_code) {
+                Ok(graph) => {
+                    let node_count = graph.nodes.len();
+                    let pan = self.session.context().viewport().pan();
+                    let token = format!("share:{raw_code}");
+                    let anchor_center = self.resolve_paste_anchor(&token, pan);
+                    self.close_place_search(window, cx);
+                    if self
+                        .session
+                        .exec(ImportSharedNodes {
+                            graph,
+                            anchor_center,
+                        })
+                        .is_done()
+                    {
+                        self.bento.popover_open = false;
+                        self.bento.session = None;
+                        self.session.set_tool(ToolKind::Select);
+                        self.sync_copy_files_after_document_mutation();
+                        self.focus.focus(window, cx);
+                        let label = if node_count == 1 { "node" } else { "nodes" };
+                        self.show_toast(
+                            SnackbarKind::Info,
+                            format!("Imported {node_count} shared {label}"),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    self.close_place_search(window, cx);
+                    self.show_toast(
+                        SnackbarKind::Error,
+                        format!("Invalid share code: {err}"),
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
         let Some(action) = resolve_placeable(value) else {
             self.close_place_search(window, cx);
             return;
@@ -413,12 +535,13 @@ impl Editor {
             placeable_items(),
             None,
         )
-        .placeholder("Search objects…")
+        .placeholder("Search objects or share code…")
         .empty_text("No matching objects")
         .width(px(MENU_W))
         .max_menu_height(px(MENU_MAX_H))
         .expanded(true)
         .autofocus(true)
+        .dynamic_items(|query| share_code_items(query))
         .on_select({
             let view = view.clone();
             move |value, window, cx| {
@@ -589,5 +712,65 @@ mod tests {
         assert!(!is_place_search_shortcut("a", plain));
         assert!(!is_place_search_shortcut("b", shift));
         assert!(!is_place_search_shortcut("a", ctrl_shift));
+    }
+
+    #[test]
+    fn share_code_items_detects_valid_url_invalid_checksum_and_plain_search() {
+        use duckx_core::{
+            NodeParams, NodePayload, ShareEncodeOptions, Session, Vec2, encode_nodes_share_code,
+        };
+        use duckx_core::math::Transform2D;
+        use duckx_core::ops::{AddObject, NewObject, OpResult};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(n1) = session.exec(AddObject {
+            name: "TintValue".into(),
+            object: NewObject::Node(NodePayload::from_params(
+                NodeParams::Value { value: 4.0 },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add node");
+        };
+        let code = encode_nodes_share_code(
+            session.document(),
+            &[n1],
+            ShareEncodeOptions::default(),
+        )
+        .unwrap()
+        .code;
+
+        let url = format!("https://duckx.app/canvas#share={code}");
+        let items = share_code_items(&url);
+        assert_eq!(items.len(), 2);
+        match &items[1] {
+            DropdownItem::Option(opt) => {
+                assert_eq!(opt.value.as_ref(), format!("share:{url}"));
+                assert_eq!(opt.label.as_ref(), "Import 1 node");
+                assert!(!opt.disabled);
+            }
+            other => panic!("expected Option, got {other:?}"),
+        }
+
+        // Corrupted checksum should show a disabled Invalid Share Code hint.
+        let mut chars: Vec<char> = code.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == '2' { '3' } else { '2' };
+        let bad: String = chars.into_iter().collect();
+        let bad_items = share_code_items(&bad);
+        assert_eq!(bad_items.len(), 2);
+        match &bad_items[1] {
+            DropdownItem::Option(opt) => {
+                assert_eq!(opt.label.as_ref(), "Invalid Share Code");
+                assert!(opt.disabled);
+            }
+            other => panic!("expected disabled Option, got {other:?}"),
+        }
+
+        // Normal object search query yields no share-code items.
+        assert!(share_code_items("levels").is_empty());
+        assert!(share_code_items("   ").is_empty());
     }
 }

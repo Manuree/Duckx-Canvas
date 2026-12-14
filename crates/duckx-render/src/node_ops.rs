@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duckx_core::{
-    BlankGradient, BlankGradientAxis, BlendMode, ChannelMode, FilterMode, MAX_CUSTOM_CHANNELS,
-    NodeParams, ResizeFilter, SocketKey, resolved_custom_channel_name,
+    BlankGradient, BlankGradientAxis, BlendLayer, BlendMode, ChannelMode, FilterMode,
+    MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNELS, NodeParams, ResizeFilter, SocketKey,
+    resolved_custom_channel_name,
 };
 use image::imageops::FilterType;
 use image::{GrayImage, imageops};
@@ -56,7 +57,7 @@ pub(crate) fn planned_output_size(
         NodeParams::ResizeImage { .. } => resize_to.unwrap_or((1, 1)),
         NodeParams::RgbColor { .. } => rgb_size,
         NodeParams::Blank { .. } => (blank_size.0.max(1), blank_size.1.max(1)),
-        NodeParams::Mix { .. } | NodeParams::BlendingEffect { .. } => {
+        NodeParams::Mix { .. } => {
             if let Some(a) = images.get(&SocketKey::IMAGE_A) {
                 (a.width.max(1), a.height.max(1))
             } else if let Some(b) = images.get(&SocketKey::IMAGE_B) {
@@ -65,6 +66,14 @@ pub(crate) fn planned_output_size(
                 (1, 1)
             }
         }
+        NodeParams::BlendingEffect { layers } => layers
+            .iter()
+            .take(MAX_BLEND_LAYERS)
+            .enumerate()
+            .filter(|(_, layer)| layer.visible)
+            .find_map(|(idx, _)| images.get(&SocketKey::BLEND_LAYER_IMAGES[idx]))
+            .map(|img| (img.width.max(1), img.height.max(1)))
+            .unwrap_or((1, 1)),
         NodeParams::Transform {
             x,
             y,
@@ -219,8 +228,8 @@ pub(crate) fn apply(
             Ok(resize_image(src, w, h, *filter, req.cancel)
                 .map(|img| vec![(SocketKey::IMAGE, img)]))
         }
-        NodeParams::BlendingEffect { mode, opacity } => {
-            Ok(blend_pair(req, *mode, *opacity)?.map(|img| vec![(SocketKey::IMAGE, img)]))
+        NodeParams::BlendingEffect { layers } => {
+            Ok(blend_layers(req, layers)?.map(|img| vec![(SocketKey::IMAGE, img)]))
         }
         NodeParams::Mix { factor } => {
             Ok(mix_pair(req, *factor)?.map(|img| vec![(SocketKey::IMAGE, img)]))
@@ -1326,33 +1335,72 @@ fn filter_type(filter: ResizeFilter) -> FilterType {
     }
 }
 
-fn blend_pair(
+fn blend_layers(
     req: &PixelRequest<'_>,
-    mode: BlendMode,
-    opacity: f32,
+    layers: &[BlendLayer],
 ) -> Result<Option<DecodedImage>, String> {
-    let a = req.images.get(&SocketKey::IMAGE_A);
-    let b = req.images.get(&SocketKey::IMAGE_B);
-    match (a, b) {
-        (None, None) => Err("No image connected".to_string()),
-        (Some(a), None) => Ok(Some(clone_image(a))),
-        (None, Some(b)) => Ok(Some(clone_image(b))),
-        (Some(a), Some(b)) => {
-            if let Some(mask) = req.images.get(&SocketKey::OPACITY) {
-                Ok(paint_masked(
-                    a,
-                    b,
-                    mask,
-                    req.cancel,
-                    |base_px, top_px, t| blend_pixel(mode, base_px, top_px, t),
-                ))
-            } else if a.width == b.width && a.height == b.height {
-                Ok(composite(a, b, mode, opacity, req.cancel))
-            } else {
-                Ok(blend_on_canvas(a, b, mode, opacity, req.cancel))
-            }
+    let mut acc: Option<DecodedImage> = None;
+    for (idx, layer) in layers.iter().take(MAX_BLEND_LAYERS).enumerate() {
+        if req.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
         }
+        if !layer.visible {
+            continue;
+        }
+        let Some(top) = req.images.get(&SocketKey::BLEND_LAYER_IMAGES[idx]) else {
+            continue;
+        };
+        let mask = req.images.get(&SocketKey::BLEND_LAYER_OPACITIES[idx]);
+        acc = match acc {
+            None => {
+                if mask.is_none() && (layer.opacity - 100.0).abs() <= 1e-4 {
+                    Some(clone_image(top))
+                } else {
+                    let w = top.width.max(1);
+                    let h = top.height.max(1);
+                    let transparent = DecodedImage {
+                        width: w,
+                        height: h,
+                        rgba: std::sync::Arc::<[u8]>::from(vec![0u8; (w as usize) * (h as usize) * 4]),
+                        extra_channels: top.extra_channels.clone(),
+                    };
+                    let next = if let Some(mask) = mask {
+                        paint_masked(&transparent, top, mask, req.cancel, |b, t, cov| {
+                            blend_pixel(BlendMode::Normal, b, t, cov)
+                        })
+                    } else {
+                        composite(
+                            &transparent,
+                            top,
+                            BlendMode::Normal,
+                            layer.opacity,
+                            req.cancel,
+                        )
+                    };
+                    match next {
+                        Some(img) => Some(img),
+                        None => return Ok(None),
+                    }
+                }
+            }
+            Some(base) => {
+                let next = if let Some(mask) = mask {
+                    paint_masked(&base, top, mask, req.cancel, |base_px, top_px, t| {
+                        blend_pixel(layer.mode, base_px, top_px, t)
+                    })
+                } else if base.width == top.width && base.height == top.height {
+                    composite(&base, top, layer.mode, layer.opacity, req.cancel)
+                } else {
+                    blend_on_canvas(&base, top, layer.mode, layer.opacity, req.cancel)
+                };
+                match next {
+                    Some(img) => Some(img),
+                    None => return Ok(None),
+                }
+            }
+        };
     }
+    acc.map(Some).ok_or_else(|| "No image connected".to_string())
 }
 
 fn mix_pair(req: &PixelRequest<'_>, factor: f32) -> Result<Option<DecodedImage>, String> {
@@ -2150,8 +2198,14 @@ mod tests {
         blend.insert(SocketKey::IMAGE_B, solid_img(1, 1, [0, 0, 255, 255]));
         let product = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Multiply,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Multiply,
+                        opacity: 100.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             blend,
         );
@@ -2351,8 +2405,14 @@ mod tests {
         );
         let blended = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Normal,
-                opacity: 0.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Normal,
+                        opacity: 0.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             blend,
         );
@@ -2367,8 +2427,14 @@ mod tests {
         images.insert(SocketKey::IMAGE_B, solid_img(2, 1, [200, 0, 0, 255]));
         let blended = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Normal,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Normal,
+                        opacity: 100.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             images,
         );
@@ -2393,8 +2459,14 @@ mod tests {
         multiply.insert(SocketKey::IMAGE_B, solid_img(1, 1, [0, 0, 255, 255]));
         let product = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Multiply,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Multiply,
+                        opacity: 100.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             multiply,
         );
@@ -2407,14 +2479,96 @@ mod tests {
         clipped.insert(SocketKey::IMAGE_B, solid_img(4, 2, [255, 0, 0, 255]));
         let cropped = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Normal,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Normal,
+                        opacity: 100.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             clipped,
         );
         assert_eq!((cropped.width, cropped.height), (2, 1));
         assert_eq!(pixel(&cropped, 0, 0), [255, 0, 0, 255]);
         assert_eq!(pixel(&cropped, 1, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blend_layers_composite_bottom_to_top_respect_visibility_and_masks() {
+        let mut images = HashMap::new();
+        images.insert(SocketKey::IMAGE_A, solid_img(2, 1, [200, 100, 0, 255]));
+        images.insert(SocketKey::IMAGE_B, solid_img(2, 1, [255, 0, 255, 255]));
+        images.insert(SocketKey::LAYER_2, solid_img(1, 1, [0, 255, 0, 255]));
+        images.insert(
+            SocketKey::OPACITY_2,
+            stripe(&[[255, 255, 255, 255], [0, 0, 0, 255]]),
+        );
+        images.insert(SocketKey::LAYER_3, solid_img(2, 1, [0, 0, 255, 255]));
+
+        let out = run(
+            NodeParams::BlendingEffect {
+                layers: vec![
+                    BlendLayer::new("Base"),
+                    BlendLayer {
+                        name: "Multiply".to_string(),
+                        mode: BlendMode::Multiply,
+                        opacity: 100.0,
+                        visible: true,
+                        collapsed: false,
+                    },
+                    BlendLayer {
+                        name: "Top Green".to_string(),
+                        mode: BlendMode::Normal,
+                        opacity: 50.0,
+                        visible: true,
+                        collapsed: false,
+                    },
+                    BlendLayer {
+                        name: "Hidden Blue".to_string(),
+                        mode: BlendMode::Normal,
+                        opacity: 100.0,
+                        visible: false,
+                        collapsed: false,
+                    },
+                ],
+            },
+            images.clone(),
+        );
+        assert_eq!((out.width, out.height), (2, 1));
+        assert_eq!(pixel(&out, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(&out, 1, 0), [200, 0, 0, 255]);
+
+        // Hiding bottom-most layer promotes next visible layer (slot 1) to Base,
+        // and base layer opacity scales alpha over transparent.
+        let mut promote = HashMap::new();
+        promote.insert(SocketKey::IMAGE_A, solid_img(4, 4, [255, 0, 0, 255]));
+        promote.insert(SocketKey::IMAGE_B, solid_img(2, 3, [0, 200, 100, 255]));
+        let promoted = run(
+            NodeParams::BlendingEffect {
+                layers: vec![
+                    BlendLayer {
+                        name: "Hidden Bottom".to_string(),
+                        mode: BlendMode::Normal,
+                        opacity: 100.0,
+                        visible: false,
+                        collapsed: false,
+                    },
+                    BlendLayer {
+                        name: "Promoted Base".to_string(),
+                        mode: BlendMode::Multiply,
+                        opacity: 50.0,
+                        visible: true,
+                        collapsed: false,
+                    },
+                ],
+            },
+            promote,
+        );
+        assert_eq!((promoted.width, promoted.height), (2, 3));
+        assert_eq!(pixel(&promoted, 0, 0)[0..3], [0, 200, 100]);
+        assert!((promoted.rgba[3] as i32 - 128).abs() <= 1);
     }
 
     #[test]
@@ -2824,8 +2978,14 @@ mod tests {
         blend_over_transparent.insert(SocketKey::IMAGE_B, solid_img(1, 1, [255, 220, 0, 255]));
         let out_t = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Multiply,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Multiply,
+                        opacity: 100.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             blend_over_transparent,
         );
@@ -2836,8 +2996,14 @@ mod tests {
         blend_over_semi.insert(SocketKey::IMAGE_B, solid_img(1, 1, [255, 220, 0, 255]));
         let out_s = run(
             NodeParams::BlendingEffect {
-                mode: BlendMode::Multiply,
-                opacity: 100.0,
+                layers: vec![
+                    BlendLayer::default(),
+                    BlendLayer {
+                        mode: BlendMode::Multiply,
+                        opacity: 100.0,
+                        ..BlendLayer::default()
+                    },
+                ],
             },
             blend_over_semi,
         );

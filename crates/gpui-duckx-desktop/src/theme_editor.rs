@@ -1926,11 +1926,20 @@ impl RenderOnce for ThemeEditor {
         }
 
         let status_badge = if props.active_is_read_only {
-            Badge::new("Built-in")
-                .icon("lock")
-                .filled(true)
-                .theme(theme.clone())
-                .density(density)
+            if props.is_dirty {
+                Badge::new("Built-in · Customized")
+                    .icon("edit")
+                    .color(theme.status.warning)
+                    .filled(true)
+                    .theme(theme.clone())
+                    .density(density)
+            } else {
+                Badge::new("Built-in")
+                    .icon("lock")
+                    .filled(true)
+                    .theme(theme.clone())
+                    .density(density)
+            }
         } else if props.is_dirty {
             Badge::new("User · Modified")
                 .icon("edit")
@@ -1973,7 +1982,7 @@ impl RenderOnce for ThemeEditor {
             .icon("device-floppy")
             .theme(theme.clone())
             .density(density);
-        if props.is_dirty || props.active_is_read_only {
+        if props.is_dirty {
             save_btn = save_btn.primary();
         }
         let mut save_as_btn = Button::new("Save As…")

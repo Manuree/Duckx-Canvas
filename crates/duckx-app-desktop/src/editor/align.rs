@@ -97,7 +97,11 @@ impl Editor {
         density: Density,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.session.context().mode() != EditorMode::Object {
+        let mode = self.session.context().mode();
+        if mode == EditorMode::EditPath {
+            return self.path_points_align_control(theme, density, cx);
+        }
+        if mode != EditorMode::Object {
             return None;
         }
         let selection = self.session.selection();
@@ -355,6 +359,214 @@ impl Editor {
         if self.session.exec(DistributeObjects { kind }).is_done() {
             cx.notify();
         }
+    }
+
+    fn path_points_align_control(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.selected_path()?;
+        let count = self.path_edit.points.len();
+        if count < 2 {
+            return None;
+        }
+        let view = cx.entity();
+        let open = self.align.popover_open;
+        let can_distribute = count >= 3;
+        let key_point = self
+            .path_edit
+            .key_point
+            .filter(|kp| self.path_edit.points.contains(kp));
+
+        let tooltip_desc = if key_point.is_some() {
+            "Align to Key Point".to_string()
+        } else {
+            "Click a selected point again to set Key Point".to_string()
+        };
+
+        let trigger = Button::icon_square("layout-align-center")
+            .id("canvas-align")
+            .small()
+            .selected(open || key_point.is_some())
+            .tooltip("Align & Distribute Points")
+            .tooltip_description(tooltip_desc)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.align.popover_open = !this.align.popover_open;
+                        cx.notify();
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+
+        let header = if let Some(kp) = key_point {
+            let label = format!("Key: Point {}", kp.index + 1);
+            Row::new()
+                .gap_small()
+                .justify_between()
+                .fill()
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Row::new()
+                        .gap_small()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(Icon::new("key").size(px(12.0)).theme(theme.clone()))
+                        .child(UiText::new(label).xs().primary().theme(theme.clone())),
+                )
+                .child(
+                    Button::icon_square("x")
+                        .id("align-pts-clear-key")
+                        .small()
+                        .tooltip("Clear Key Point")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.path_edit.key_point.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .into_any_element()
+        } else {
+            UiText::new(format!("{count} points · click point for key"))
+                .xs()
+                .muted()
+                .theme(theme.clone())
+                .into_any_element()
+        };
+
+        let align_btn =
+            |id: &'static str, icon: &'static str, tip: &'static str, kind: AlignKind| {
+                let view = view.clone();
+                Button::icon_square(icon)
+                    .id(id)
+                    .small()
+                    .tooltip(tip)
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| this.align_selected_path_points(kind, cx));
+                    })
+                    .theme(theme.clone())
+                    .density(density)
+            };
+
+        let divider_h = px(density.sizes().button_sm);
+        let align_row = Row::new()
+            .gap_small()
+            .theme(theme.clone())
+            .density(density)
+            .child(align_btn(
+                "align-pts-left",
+                "layout-align-left",
+                "Align Left",
+                AlignKind::Left,
+            ))
+            .child(align_btn(
+                "align-pts-center-h",
+                "layout-align-center",
+                "Align Horizontal Centers",
+                AlignKind::CenterH,
+            ))
+            .child(align_btn(
+                "align-pts-right",
+                "layout-align-right",
+                "Align Right",
+                AlignKind::Right,
+            ))
+            .child(Divider::vertical().length(divider_h).theme(theme.clone()))
+            .child(align_btn(
+                "align-pts-top",
+                "layout-align-top",
+                "Align Top",
+                AlignKind::Top,
+            ))
+            .child(align_btn(
+                "align-pts-center-v",
+                "layout-align-middle",
+                "Align Vertical Centers",
+                AlignKind::CenterV,
+            ))
+            .child(align_btn(
+                "align-pts-bottom",
+                "layout-align-bottom",
+                "Align Bottom",
+                AlignKind::Bottom,
+            ));
+
+        let dist_btn =
+            |id: &'static str, icon: &'static str, tip: &'static str, kind: DistributeKind| {
+                let view = view.clone();
+                Button::icon_square(icon)
+                    .id(id)
+                    .small()
+                    .disabled(!can_distribute)
+                    .tooltip(tip)
+                    .on_click(move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.distribute_selected_path_points(kind, cx)
+                        });
+                    })
+                    .theme(theme.clone())
+                    .density(density)
+            };
+
+        let bottom_row = Row::new()
+            .gap_small()
+            .theme(theme.clone())
+            .density(density)
+            .child(dist_btn(
+                "distribute-pts-h",
+                "layout-distribute-horizontal",
+                "Distribute Horizontal Spacing",
+                DistributeKind::Horizontal,
+            ))
+            .child(dist_btn(
+                "distribute-pts-v",
+                "layout-distribute-vertical",
+                "Distribute Vertical Spacing",
+                DistributeKind::Vertical,
+            ));
+
+        let body = Column::new()
+            .gap_small()
+            .theme(theme.clone())
+            .density(density)
+            .child(header)
+            .child(align_row)
+            .child(bottom_row);
+
+        Some(
+            Popover::new("canvas-align-popover")
+                .open(open)
+                .placement(PopoverPlacement::TopLeft)
+                .trigger(trigger)
+                .on_close({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.align.popover_open {
+                                this.align.popover_open = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .child(body)
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element(),
+        )
     }
 
     /// Bold stage overlay highlighting the active Key Object during multi-selection.

@@ -31,9 +31,9 @@ pub use gpui_duckx_theme::{
     ControlSizes, Density, Elevation, FrameRuleInputs, FrameSpec, FrameTier, FrameTokens,
     FrameViolation, GradientStop, LinearGradient, LoadWarning, MAX_GRADIENT_STOPS,
     MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, NodeTokens, ShadowSpec, SocketColors, SocketStackTokens,
-    TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeSource, ThemeSwatches,
-    TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, UserColorPalette, VectorAxisColors,
-    accent_palette, builtin_presets, builtin_themes_dir, is_builtin_gradient,
+    TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeOverride, ThemeOverrides,
+    ThemeSource, ThemeSwatches, TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, UserColorPalette,
+    VectorAxisColors, accent_palette, builtin_presets, builtin_themes_dir, is_builtin_gradient,
     is_builtin_palette_color, load_theme_file, normalize_palette_color, parse_theme,
     preset_gradients, same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
     save_theme_file, slugify_theme_name, to_json_string, token_info,
@@ -43,8 +43,9 @@ pub use gpui_duckx_theme::{
 pub use gpui_duckx_primitives::begin_activatable_frame;
 pub use gpui_duckx_primitives::{
     Axis, Badge, Button, ButtonLayout, ButtonSize, ButtonVariant, Checkbox, ColorPicker, Column,
-    Combobox, ComboboxCancelCallback, ComboboxFavoriteCallback, ComboboxOpenCallback,
-    ComboboxSelectCallback, Dialog, DialogButton, DialogButtonRole, DialogFooterLayout,
+    Combobox, ComboboxCancelCallback, ComboboxDynamicItemsCallback, ComboboxFavoriteCallback,
+    ComboboxOpenCallback, ComboboxSelectCallback, Dialog, DialogButton, DialogButtonRole,
+    DialogFooterLayout,
     DialogIndexCallback, DialogKeyAction, DialogLevel, Divider, DividerOrientation, Dropdown,
     DropdownItem, DropdownOption, FilesystemAssets, FillPreview, Frame, Icon, IconSize,
     IconVariant, InteractionState, Island, MONO_FONT_DIR, Modal, ModalBackdrop, ModalDrag,
@@ -138,10 +139,11 @@ pub mod prelude {
         ScrollbarVisibility, SegmentedControl, SegmentedOption, SegmentedOrientation, Slider,
         Snackbar, SnackbarKind, SocketColors, SocketStackTokens, Submenu, SubmenuAction,
         SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
-        Text, TextInput, TextSize, TextTone, Theme, ThemeCatalog, ThemeEntry, ThemeSource,
-        ThemeSwatches, ToggleButton, Tooltip, TooltipPlacement, TooltipView, UI_FONT_FAMILY,
-        UiTheme, UserColorPalette, VectorAxisColors, VectorInput, VectorOrientation,
-        builtin_presets, builtin_themes_dir, chrome_layout, compute_popover_origin,
+        Text, TextInput, TextSize, TextTone, Theme, ThemeCatalog, ThemeEntry, ThemeOverride,
+        ThemeOverrides, ThemeSource, ThemeSwatches, ToggleButton, Tooltip, TooltipPlacement,
+        TooltipView, UI_FONT_FAMILY, UiTheme, UserColorPalette, VectorAxisColors, VectorInput,
+        VectorOrientation, builtin_presets, builtin_themes_dir, chrome_layout,
+        compute_popover_origin,
         compute_scrollbar_thumb, elevation_shadows, is_builtin_gradient, is_builtin_palette_color,
         load_ui_fonts, normalize_palette_color, paint_color_fill, paint_linear_gradient,
         preset_gradients, resolve_theme, same_palette_color, sanitize_custom_colors,
@@ -511,5 +513,17 @@ mod tests {
         let custom = prelude::Color::hex(0x1e293b);
         assert!(pal.add_color(custom));
         assert!(pal.remove_color(custom));
+    }
+
+    #[test]
+    fn prelude_exposes_theme_overrides() {
+        let base = prelude::Theme::duckx_dark();
+        let mut edited = base.clone();
+        edited.set_accent(prelude::Color::hex(0x56cfe1));
+        let mut cache = prelude::ThemeOverrides::default();
+        assert!(cache.update_from_diff("builtin:duckx-dark", &base, &edited));
+        let diff = prelude::ThemeOverride::diff(&base, &edited);
+        assert!(!diff.is_empty());
+        assert_eq!(cache.apply_to("builtin:duckx-dark", &base), edited);
     }
 }

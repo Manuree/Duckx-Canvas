@@ -102,6 +102,57 @@ impl Editor {
         }
     }
 
+    pub(crate) fn copy_share_code(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_dispatch_canvas_clipboard() {
+            return false;
+        }
+        let selected: Vec<_> = self.session.selection().iter().collect();
+        match duckx_core::encode_nodes_share_code(
+            self.session.document(),
+            &selected,
+            duckx_core::ShareEncodeOptions::default(),
+        ) {
+            Ok(out) => {
+                let chars = out.code.len();
+                cx.write_to_clipboard(ClipboardItem::new_string(out.code));
+                let node_word = if out.node_count == 1 { "node" } else { "nodes" };
+                let wire_word = if out.connection_count == 1 {
+                    "wire"
+                } else {
+                    "wires"
+                };
+                let mut detail = format!(
+                    "Copied share code ({} {node_word}, {} {wire_word} · {chars} chars)",
+                    out.node_count, out.connection_count
+                );
+                if out.skipped_non_nodes > 0 {
+                    detail.push_str(&format!(
+                        " · skipped {} non-node",
+                        out.skipped_non_nodes
+                    ));
+                }
+                if out.stripped_local_paths > 0 {
+                    detail.push_str(" · stripped local path");
+                }
+                self.show_toast(SnackbarKind::Info, detail, cx);
+                true
+            }
+            Err(duckx_core::ShareError::NoNodes) => {
+                self.show_toast(SnackbarKind::Info, "Select at least one node to share", cx);
+                false
+            }
+            Err(err) => {
+                log::warn!("Share code encode failed: {err}");
+                self.show_toast(
+                    SnackbarKind::Error,
+                    format!("Failed to encode share code: {err}"),
+                    cx,
+                );
+                false
+            }
+        }
+    }
+
     pub(crate) fn cut_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.can_dispatch_canvas_clipboard() {
             return false;
@@ -235,6 +286,36 @@ impl Editor {
                 }
             }
             ClipboardPasteAction::ExternalText { text, hash_token } => {
+                if let Some(graph) = duckx_core::try_decode_node_share_code(&text) {
+                    let node_count = graph.nodes.len();
+                    let base_anchor = match placement {
+                        PastePlacement::At(Some(anchor)) => anchor,
+                        PastePlacement::At(None) | PastePlacement::InPlace => cursor_or_pan,
+                    };
+                    let anchor_center = self.resolve_paste_anchor(&hash_token, base_anchor);
+                    if self
+                        .session
+                        .exec(duckx_core::ImportSharedNodes {
+                            graph,
+                            anchor_center,
+                        })
+                        .is_done()
+                    {
+                        self.bento.popover_open = false;
+                        self.bento.session = None;
+                        self.session.set_tool(ToolKind::Select);
+                        self.sync_copy_files_after_document_mutation();
+                        self.focus.focus(window, cx);
+                        let label = if node_count == 1 { "node" } else { "nodes" };
+                        self.show_toast(
+                            SnackbarKind::Info,
+                            format!("Pasted {node_count} shared {label}"),
+                            cx,
+                        );
+                        cx.notify();
+                        return true;
+                    }
+                }
                 let base_anchor = match placement {
                     PastePlacement::At(Some(anchor)) => anchor,
                     PastePlacement::At(None) | PastePlacement::InPlace => cursor_or_pan,
@@ -456,7 +537,7 @@ impl Editor {
     }
 
     pub(crate) fn set_bento_gap(&mut self, gap: f32, cx: &mut Context<Self>) {
-        self.themes.bento_gap = gap.clamp(0.0, 512.0);
+        self.themes.set_bento_gap(gap);
         if self.bento.popover_open {
             self.apply_bento_arrange(true, cx);
         } else {

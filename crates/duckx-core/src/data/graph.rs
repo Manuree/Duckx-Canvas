@@ -9,8 +9,8 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::data::document::{Document, DocumentError};
 use crate::data::node_payload::{
-    BlankBackground, BlankUnit, ChannelMode, ImageInputSource, MAX_CUSTOM_CHANNELS, NodeKind,
-    NodeParams, ResizeFit, VectorXyMode,
+    BlankBackground, BlankUnit, ChannelMode, ImageInputSource, MAX_BLEND_LAYERS,
+    MAX_CUSTOM_CHANNELS, NodeKind, NodeParams, ResizeFit, VectorXyMode,
 };
 use crate::data::nodes::{
     Connection, SocketDef, SocketDir, SocketKey, find_socket, input_accepts, node_socket_defs,
@@ -780,9 +780,16 @@ impl Document {
                         let (src, sock) = self.effective_input(id, key)?;
                         self.eval_lightweight_inner(src, sock, stack)
                     }
-                    (NodeParams::ImageInput { source }, key) if key == SocketKey::VECTOR => self
-                        .image_input_pixel_size(source)
-                        .map(|(w, h)| ScalarValue::Vec2(w as f32, h as f32)),
+                    (NodeParams::ImageInput { source }, key)
+                        if key == SocketKey::WIDTH || key == SocketKey::HEIGHT =>
+                    {
+                        let (w, h) = self.image_input_pixel_size(source)?;
+                        let axis = if key == SocketKey::WIDTH { w } else { h };
+                        Some(ScalarValue::Number(axis as f32))
+                    }
+                    (NodeParams::ImageInput { source }, key) if key == SocketKey::NAME => {
+                        self.image_input_name(source).map(ScalarValue::Text)
+                    }
                     (NodeParams::Blank { .. }, key) => {
                         let stored = node.params.clone();
                         self.blank_scalar_output(id, &stored, key, stack)
@@ -852,7 +859,7 @@ impl Document {
             .unwrap_or(fallback)
     }
 
-    fn image_input_pixel_size(&self, source: &str) -> Option<(u32, u32)> {
+    pub fn image_input_pixel_size(&self, source: &str) -> Option<(u32, u32)> {
         match ImageInputSource::parse(source) {
             ImageInputSource::Empty => None,
             ImageInputSource::Path(path) => image::image_dimensions(path).ok(),
@@ -864,6 +871,30 @@ impl Document {
                     return None;
                 };
                 self.asset_pixel_size(img.asset)
+            }
+        }
+    }
+
+    fn image_input_name(&self, source: &str) -> Option<String> {
+        match ImageInputSource::parse(source) {
+            ImageInputSource::Empty => None,
+            ImageInputSource::Path(path) => {
+                let p = std::path::Path::new(&path);
+                p.file_stem()
+                    .or_else(|| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }
+            ImageInputSource::Canvas { index, generation } => {
+                let (_, obj) = self
+                    .iter_objects()
+                    .find(|(id, _)| id.index() == index && id.generation() == generation)?;
+                if !matches!(self.payload(obj.payload()), Some(Payload::Image(_))) {
+                    return None;
+                }
+                Some(obj.name().to_string())
             }
         }
     }
@@ -1103,9 +1134,21 @@ impl Document {
                             src_w, src_h, x_val, y_val, rot_val, scale_val,
                         ))
                     }
-                    NodeParams::Mix { .. } | NodeParams::BlendingEffect { .. } => self
+                    NodeParams::Mix { .. } => self
                         .eval_wired_image_full_dims(id, SocketKey::IMAGE_A, stack)
                         .or_else(|| self.eval_wired_image_full_dims(id, SocketKey::IMAGE_B, stack)),
+                    NodeParams::BlendingEffect { layers } => layers
+                        .iter()
+                        .take(MAX_BLEND_LAYERS)
+                        .enumerate()
+                        .filter(|(_, layer)| layer.visible)
+                        .find_map(|(idx, _)| {
+                            self.eval_wired_image_full_dims(
+                                id,
+                                SocketKey::BLEND_LAYER_IMAGES[idx],
+                                stack,
+                            )
+                        }),
                     NodeParams::Channels {
                         mode: ChannelMode::Combine,
                         custom_channels,
@@ -1845,13 +1888,73 @@ mod tests {
                 None,
             )
             .unwrap();
+        let empty_in = node(&mut doc, NodeKind::ImageInput);
+        let defs = doc.object_sockets(empty_in);
+        assert_eq!(defs.iter().filter(|d| d.dir == SocketDir::In).count(), 0);
+        assert_eq!(defs.iter().filter(|d| d.dir == SocketDir::Out).count(), 4);
+        assert_eq!(
+            doc.get_socket(empty_in, SocketKey::IMAGE, SocketDir::Out)
+                .map(|d| d.ty),
+            Some(SocketType::Image)
+        );
+        assert_eq!(
+            doc.get_socket(empty_in, SocketKey::WIDTH, SocketDir::Out)
+                .map(|d| d.ty),
+            Some(SocketType::Number)
+        );
+        assert_eq!(
+            doc.get_socket(empty_in, SocketKey::HEIGHT, SocketDir::Out)
+                .map(|d| d.ty),
+            Some(SocketType::Number)
+        );
+        assert_eq!(
+            doc.get_socket(empty_in, SocketKey::NAME, SocketDir::Out)
+                .map(|d| d.ty),
+            Some(SocketType::Text)
+        );
+        assert!(
+            doc.get_socket(empty_in, SocketKey::VECTOR, SocketDir::Out)
+                .is_none()
+        );
+        assert_eq!(doc.eval_lightweight_output(empty_in, SocketKey::WIDTH), None);
+        assert_eq!(
+            doc.eval_lightweight_output(empty_in, SocketKey::HEIGHT),
+            None
+        );
+        assert_eq!(doc.eval_lightweight_output(empty_in, SocketKey::NAME), None);
+
+        assert_eq!(
+            doc.eval_lightweight_output(from_canvas, SocketKey::WIDTH),
+            Some(ScalarValue::Number(3.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(from_canvas, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(5.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(from_canvas, SocketKey::NAME),
+            Some(ScalarValue::Text("photo".to_string()))
+        );
         assert_eq!(
             doc.eval_lightweight_output(from_canvas, SocketKey::VECTOR),
-            Some(ScalarValue::Vec2(3.0, 5.0))
+            None
+        );
+
+        assert_eq!(
+            doc.eval_lightweight_output(from_file, SocketKey::WIDTH),
+            Some(ScalarValue::Number(3.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(from_file, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(5.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(from_file, SocketKey::NAME),
+            Some(ScalarValue::Text("tiny".to_string()))
         );
         assert_eq!(
             doc.eval_lightweight_output(from_file, SocketKey::VECTOR),
-            Some(ScalarValue::Vec2(3.0, 5.0))
+            None
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -403,6 +403,30 @@ impl VectorPath {
         self.round_corners_in(0, indexes, radius)
     }
 
+    /// Returns `true` when [`Self::merge_anchors`] would succeed on `anchors`.
+    pub fn can_merge_anchors(&self, anchors: &[duckx_geom::AnchorRef]) -> bool {
+        self.geometry.can_merge_anchors(anchors)
+    }
+
+    /// Merges adjacent anchors, closes an open contour from its endpoints, or welds two open contours.
+    pub fn merge_anchors(
+        &mut self,
+        anchors: &[duckx_geom::AnchorRef],
+    ) -> Option<Vec<duckx_geom::AnchorRef>> {
+        self.geometry.merge_anchors(anchors)
+    }
+
+    /// Evaluates the parametric midpoint (`t = 0.5`) of segment `segment` on `contour` in local space.
+    pub fn segment_midpoint(&self, contour: usize, segment: usize) -> Option<Vec2> {
+        use duckx_geom::ParamCurve;
+        let sp = self.geometry.subpath(contour)?;
+        if segment >= sp.segment_count() {
+            return None;
+        }
+        let mid = sp.segment(segment).eval(0.5);
+        Some(Vec2::new(mid.x as f32, mid.y as f32))
+    }
+
     /// Indices of sharp, straight-edge, non-collinear vertices on `contour` eligible for [`Self::corner_radius`].
     pub fn sharp_corners_in(&self, contour: usize) -> Vec<usize> {
         self.geometry
@@ -2129,6 +2153,8 @@ mod tests {
         assert_eq!(pts.len(), 3);
         near(pts[1].anchor.x, 5.0);
         near(pts[1].anchor.y, 0.0);
+        assert!(pts[1].handle_in.is_none());
+        assert!(pts[1].handle_out.is_none());
         for point in &pts {
             near(point.anchor.y, 0.0);
             if let Some(offset) = point.handle_in {

@@ -26,6 +26,7 @@ mod rename;
 mod reorder;
 mod result;
 mod scheduled_tasks;
+mod share;
 mod size;
 mod style;
 mod text;
@@ -65,18 +66,19 @@ pub use history::{CommittedEdit, History};
 pub use image::{ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage};
 pub use line::SetLine;
 pub use meta::{SetDocumentMeta, SetObjectMeta};
-pub use node::{RemoveCustomChannel, SetNode};
+pub use node::{RemoveBlendLayer, RemoveCustomChannel, ReorderBlendLayer, SetNode};
 pub use nudge::{Cardinal, NudgeDistance, NudgeObjectIds, NudgeSelection};
 pub use paste::PasteObjects;
 pub use path::{
-    ConvertSvgToPaths, ConvertTextToPaths, MakeCompoundPath, OutlineStroke, PathfinderApply,
-    PathfinderOp, ReleaseCompoundPath, SetPath, SetPathFillRule, SetPathFromBase,
-    TextPathReplacement,
+    AlignPathPoints, ConvertSvgToPaths, ConvertTextToPaths, DistributePathPoints, MakeCompoundPath,
+    MergePathPoints, OutlineStroke, PathfinderApply, PathfinderOp, ReleaseCompoundPath, SetPath,
+    SetPathFillRule, SetPathFromBase, TextPathReplacement,
 };
 pub use rename::RenameObject;
 pub use reorder::{ReorderObjectIds, ReorderSelection, StackMove};
 pub use result::{OpReject, OpResult};
 pub use scheduled_tasks::SetScheduledTasks;
+pub use share::ImportSharedNodes;
 pub use size::SetObjectSize;
 pub use style::ApplyPayloads;
 pub use text::SetText;
