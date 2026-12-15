@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::ObjectId;
 use crate::context::{Context, Selection};
-use crate::data::{Document, expand_frame_members, group_tight_aabb, is_frame};
+use crate::data::{Document, Payload, expand_frame_members, group_tight_aabb, is_frame};
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
@@ -113,6 +113,7 @@ fn unit_aabb(document: &Document, id: ObjectId) -> Option<Aabb> {
 fn collect_unit_aabbs_from_ids(document: &Document, ids: &[ObjectId]) -> Vec<(ObjectId, Aabb)> {
     top_level_units_from_ids(document, ids)
         .into_iter()
+        .filter(|&id| !matches!(document.object_payload_ref(id), Some(Payload::Flow(_))))
         .filter_map(|id| unit_aabb(document, id).map(|aabb| (id, aabb)))
         .collect()
 }

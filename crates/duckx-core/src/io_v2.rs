@@ -931,9 +931,11 @@ pub(crate) fn node_to_serde_parts(
                                 } else {
                                     None
                                 },
-                                min: (is_num_or_vec && (port.number.min - num_def.min).abs() > 1e-4)
+                                min: (is_num_or_vec
+                                    && (port.number.min - num_def.min).abs() > 1e-4)
                                     .then_some(port.number.min),
-                                max: (is_num_or_vec && (port.number.max - num_def.max).abs() > 1e-4)
+                                max: (is_num_or_vec
+                                    && (port.number.max - num_def.max).abs() > 1e-4)
                                     .then_some(port.number.max),
                                 step: (is_num_or_vec
                                     && (port.number.step - num_def.step).abs() > 1e-4)
@@ -1316,7 +1318,9 @@ pub(crate) fn node_from_serde_parts(
                     .auto_save
                     .path
                     .as_deref()
-                    .and_then(|p| crate::data::OutputImageFormat::from_path(std::path::Path::new(p)))
+                    .and_then(|p| {
+                        crate::data::OutputImageFormat::from_path(std::path::Path::new(p))
+                    })
                     .unwrap_or_default(),
             };
             NodeParams::ImageOutput(OutputSettings {
@@ -1464,9 +1468,7 @@ pub(crate) fn node_from_serde_parts(
                 out
             } else {
                 let mode = match p.mode.as_deref() {
-                    Some(m) => {
-                        BlendMode::parse(m).ok_or(IoError::Invalid("unknown blend mode"))?
-                    }
+                    Some(m) => BlendMode::parse(m).ok_or(IoError::Invalid("unknown blend mode"))?,
                     None => BlendMode::Normal,
                 };
                 let opacity = p.opacity.unwrap_or(100.0);
@@ -1849,6 +1851,16 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
                     FilePayload::ComicGrid { root, .. } => {
                         rewrite_comic_node_assets_for_v2(root, &asset_filenames);
                     }
+                    FilePayload::Flow { start, end, .. } => {
+                        for target in [start.target_mut(), end.target_mut()].into_iter().flatten() {
+                            if let Some(key) = crate::io_flow::parse_flow_target_token(target)
+                                .and_then(|id| document.object(id))
+                                .map(|o| o.key().to_string())
+                            {
+                                *target = key;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 let mut val = serde_json::to_value(&fp).expect("serialize file payload");
@@ -2104,6 +2116,7 @@ pub(crate) fn read_v2_archive(
     let mut records: HashMap<String, PendingRecord> =
         HashMap::with_capacity(objects.len() + nodes.len());
     let mut used_assets: HashSet<AssetId> = HashSet::new();
+    let mut pending_flows = Vec::new();
 
     for obj in objects {
         if obj.id.is_empty() || records.contains_key(&obj.id) {
@@ -2128,6 +2141,13 @@ pub(crate) fn read_v2_archive(
             }
             FilePayload::ComicGrid { root, .. } => {
                 rewrite_comic_node_assets_from_v2(root, &blobs_by_filename)?;
+            }
+            FilePayload::Flow { start, end, .. } => {
+                pending_flows.push((
+                    obj.id.clone(),
+                    crate::io_flow::take_for_placeholder(start),
+                    crate::io_flow::take_for_placeholder(end),
+                ));
             }
             _ => {}
         }
@@ -2294,6 +2314,25 @@ pub(crate) fn read_v2_archive(
         document
             .set_parent(child, Some(parent_id))
             .map_err(|_| IoError::Invalid("bad parent"))?;
+    }
+
+    // Flow targets name objects by key (or by file id), so they resolve once every object exists.
+    for (str_id, start, end) in pending_flows {
+        let id = str_to_obj[&str_id];
+        let Some(Payload::Flow(mut flow)) = document.object_payload(id) else {
+            continue;
+        };
+        let mut resolve = |name: &str| {
+            document
+                .object_by_key(name)
+                .or_else(|| str_to_obj.get(name).copied())
+                .filter(|&target| document.is_flow_target(target))
+        };
+        flow.start = crate::io_flow::end_from_file(start, &mut resolve)
+            .map_err(|_| IoError::Invalid("missing flow target"))?;
+        flow.end = crate::io_flow::end_from_file(end, &mut resolve)
+            .map_err(|_| IoError::Invalid("missing flow target"))?;
+        document.replace_payload(id, Payload::Flow(flow));
     }
 
     let mut wire_ids = HashSet::with_capacity(wires.len());

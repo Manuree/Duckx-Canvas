@@ -57,6 +57,8 @@ pub enum CommittedEdit {
     Draw,
     /// Endpoint or style edit on a line/arrow object.
     Line,
+    /// Endpoint, anchor, pointer, or style edit on a flow connector.
+    Flow,
     /// Processing or output node parameters.
     Node,
     /// Batch style change (paste style or apply preset).

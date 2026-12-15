@@ -3071,6 +3071,7 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
             ascii_artboard: None,
             comic_grid: None,
             shadow: false,
+            flow: None,
             clip_masks: Vec::new(),
         });
         if app.state.canvas_selected.as_ref() == Some(id) {
@@ -3495,6 +3496,7 @@ fn shapes_from_state(app: &StoryApp) -> Vec<CanvasShape> {
             ascii_artboard: None,
             comic_grid: None,
             shadow: false,
+            flow: None,
             clip_masks: Vec::new(),
         })
         .collect()

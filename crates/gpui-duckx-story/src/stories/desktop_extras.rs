@@ -257,6 +257,7 @@ fn blank_shape(id: &'static str, x: f32, y: f32, w: f32, h: f32) -> CanvasShape 
         ascii_artboard: None,
         comic_grid: None,
         shadow: true,
+        flow: None,
         clip_masks: Vec::new(),
     }
 }

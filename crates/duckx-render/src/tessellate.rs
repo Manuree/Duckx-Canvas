@@ -1,9 +1,14 @@
 //! Lyon fill cache keyed by object generation and quantized zoom (ROADMAP 2.10).
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use duckx_core::{Document, FillRule, ObjectId, PathData, Payload, Vec2, VectorPath};
+use duckx_core::{
+    Document, FillRule, FlowEnd, FlowGeometry, ObjectId, PathData, Payload, StrokeAlign, Vec2,
+    VectorPath,
+};
 use lyon_path::Path;
 use lyon_path::math::point;
 use lyon_tessellation::geometry_builder::simple_builder;
@@ -100,6 +105,10 @@ struct PathGeoKey {
 #[derive(Debug, Default)]
 pub struct PathGeometryCache {
     entries: HashMap<PathGeoKey, Arc<PathData>>,
+    stroke_entries: HashMap<PathGeoKey, Option<Arc<PathData>>>,
+    /// Resolved flow curves keyed by the flow id and a hash of its targets and style.
+    /// Target motion does not bump the flow's generation, so the hash is the key.
+    flows: HashMap<ObjectId, (u64, FlowGeometry)>,
     builds: u64,
 }
 
@@ -122,6 +131,8 @@ impl PathGeometryCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.stroke_entries.clear();
+        self.flows.clear();
     }
 
     /// Drops cached entries for deleted objects or superseded generations.
@@ -131,6 +142,12 @@ impl PathGeometryCache {
                 .object(key.id)
                 .is_some_and(|object| object.generation() == key.generation)
         });
+        self.stroke_entries.retain(|key, _| {
+            document
+                .object(key.id)
+                .is_some_and(|object| object.generation() == key.generation)
+        });
+        self.flows.retain(|id, _| document.object(*id).is_some());
     }
 
     /// Returns cached fillet-resolved geometry for `id`, computing it on a cache miss.
@@ -157,6 +174,126 @@ impl PathGeometryCache {
         self.builds += 1;
         self.entries.insert(key, Arc::clone(&geom));
         Some(geom)
+    }
+
+    /// Returns cached local-space stroke band geometry for `Inner` / `Outer` aligned paths.
+    ///
+    /// Returns `None` for `Center` strokes, invisible/zero-width strokes, or paths with no closed
+    /// contours. May return `Some(empty)` when a degenerate closed path has an empty inner band.
+    pub fn resolved_stroke_geometry(
+        &mut self,
+        document: &Document,
+        id: ObjectId,
+    ) -> Option<Arc<PathData>> {
+        let object = document.object(id)?;
+        let Payload::Path(path) = document.payload(object.payload())? else {
+            return None;
+        };
+        if path.stroke_align == StrokeAlign::Center
+            || !path.stroke_width.is_finite()
+            || path.stroke_width <= 0.0
+            || path.stroke.a <= 0.001
+            || !path.has_closed_contours()
+        {
+            return None;
+        }
+        let key = PathGeoKey {
+            id,
+            generation: object.generation(),
+        };
+        if let Some(cached) = self.stroke_entries.get(&key) {
+            return cached.as_ref().map(Arc::clone);
+        }
+        let geom = path
+            .resolved_stroke_geometry(object.transform().scale)
+            .map(Arc::new);
+        self.builds += 1;
+        self.stroke_entries
+            .insert(key, geom.as_ref().map(Arc::clone));
+        geom
+    }
+
+    /// Resolved world curve for flow `id`, reused while its targets and style stay put.
+    pub fn flow_geometry(&mut self, document: &Document, id: ObjectId) -> Option<FlowGeometry> {
+        let key = flow_cache_key(document, id)?;
+        if let Some((cached, geometry)) = self.flows.get(&id)
+            && *cached == key
+        {
+            return Some(*geometry);
+        }
+        let geometry = document.resolve_flow(id)?;
+        self.builds += 1;
+        self.flows.insert(id, (key, geometry));
+        Some(geometry)
+    }
+}
+
+fn hash_f32(hasher: &mut DefaultHasher, value: f32) {
+    value.to_bits().hash(hasher);
+}
+
+fn flow_cache_key(document: &Document, id: ObjectId) -> Option<u64> {
+    let object = document.object(id)?;
+    let Payload::Flow(flow) = document.object_payload_ref(id)? else {
+        return None;
+    };
+    let mut hasher = DefaultHasher::new();
+    let color = flow.stroke;
+    hash_f32(&mut hasher, color.r);
+    hash_f32(&mut hasher, color.g);
+    hash_f32(&mut hasher, color.b);
+    hash_f32(&mut hasher, color.a);
+    hash_f32(&mut hasher, flow.stroke_width);
+    flow.stroke_dashed.hash(&mut hasher);
+    hash_f32(&mut hasher, flow.stroke_dash_length);
+    hash_f32(&mut hasher, flow.stroke_dash_gap);
+    flow.arrow_start.hash(&mut hasher);
+    flow.arrow_end.hash(&mut hasher);
+    hash_f32(&mut hasher, flow.arrow_size_ratio);
+    flow.label.hash(&mut hasher);
+    hash_f32(&mut hasher, object.transform().translation.x);
+    hash_f32(&mut hasher, object.transform().translation.y);
+    hash_flow_end(&mut hasher, document, &flow.start);
+    hash_flow_end(&mut hasher, document, &flow.end);
+    Some(hasher.finish())
+}
+
+fn hash_flow_end(hasher: &mut DefaultHasher, document: &Document, end: &FlowEnd) {
+    match end {
+        FlowEnd::Canvas(point) => {
+            0u8.hash(hasher);
+            hash_f32(hasher, point.x);
+            hash_f32(hasher, point.y);
+        }
+        FlowEnd::Object {
+            target,
+            anchor,
+            pointer,
+        } => {
+            1u8.hash(hasher);
+            target.index().hash(hasher);
+            target.generation().hash(hasher);
+            anchor.spec().hash(hasher);
+            if let Some(pointer) = pointer {
+                hash_f32(hasher, pointer.u);
+                hash_f32(hasher, pointer.v);
+                pointer.note.hash(hasher);
+            }
+            if let Some(object) = document.object(*target) {
+                let transform = object.transform();
+                hash_f32(hasher, transform.translation.x);
+                hash_f32(hasher, transform.translation.y);
+                hash_f32(hasher, transform.rotation);
+                hash_f32(hasher, transform.scale.x);
+                hash_f32(hasher, transform.scale.y);
+                object.generation().hash(hasher);
+            }
+            if let Some(payload) = document.object_payload_ref(*target) {
+                let size = payload.size();
+                hash_f32(hasher, size.x);
+                hash_f32(hasher, size.y);
+            }
+        }
     }
 }
 

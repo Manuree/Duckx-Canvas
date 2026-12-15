@@ -70,11 +70,24 @@ impl Editor {
 
         let mut flow_state = self.nodes.flow.node_flow_state(obj_id, has_inputs, theme);
         if flow_state == NodeFlowState::Idle
+            && let Some(picker) = &self.nodes.wire_move_picker
+            && picker.target == obj_id
+            && let Some(band) = self.wire_move_band()
+        {
+            flow_state = NodeFlowState::PickingInput(socket_type_to_ui(band.ty).color(theme));
+        }
+        if flow_state == NodeFlowState::Idle
             && let Some(sink) = self.nodes.sinks.get(&obj_id)
             && matches!(sink.eval_state, SinkEvalUiState::Error(_))
         {
             flow_state = NodeFlowState::Error;
         }
+
+        let wiring_active = !self.nodes.flow.is_idle()
+            || self.active_wire_drag().is_some()
+            || self.nodes.wire_move_picker.is_some()
+            || (self.session.context().tool() == ToolKind::Node
+                && self.nodes.tool_mode == NodeToolMode::GetSocket);
 
         let mut card = NodeCard::new(node_id_str.clone(), title)
             .icon(node.kind().icon())
@@ -90,7 +103,9 @@ impl Editor {
             .flow_state(flow_state)
             .clicks_pass_through(
                 !pinned
-                    && (self.nodes.output_place.is_some() || self.nodes.wire_duplicate.is_some()),
+                    && (self.nodes.output_place.is_some()
+                        || self.nodes.wire_duplicate.is_some()
+                        || wiring_active),
             )
             .sockets(sockets)
             .driven_sources(driven_sources);
@@ -159,7 +174,26 @@ impl Editor {
                     let view = view.clone();
                     move |_, cx| {
                         view.update(cx, |this, cx| {
-                            if this.cancel_output_image_place() || this.cancel_wire_duplicate() {
+                            let mut cancelled =
+                                this.cancel_output_image_place() || this.cancel_wire_duplicate();
+                            if this.nodes.wire_move_picker.take().is_some() {
+                                cancelled = true;
+                            }
+                            if this.nodes.place_picker.take().is_some() {
+                                cancelled = true;
+                            }
+                            if this.nodes.flow.cancel() {
+                                cancelled = true;
+                            }
+                            if this.session.context().tool() == ToolKind::Node
+                                && this.nodes.tool_mode == NodeToolMode::GetSocket
+                            {
+                                this.nodes.tool_mode = NodeToolMode::Idle;
+                                cancelled = true;
+                            }
+                            if cancelled {
+                                this.nodes.picker_cursor = None;
+                                this.nodes.hover_target = None;
                                 cx.notify();
                             }
                         });
@@ -226,6 +260,26 @@ impl Editor {
                                     return;
                                 }
                                 if this.handle_carrying_wire_click_object(obj_id, cx) {
+                                    return;
+                                }
+                                if this.nodes.wire_move_picker.take().is_some() {
+                                    this.nodes.hover_target = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                if !this.nodes.flow.is_idle() {
+                                    this.nodes.flow.cancel();
+                                    this.nodes.picker_cursor = None;
+                                    this.nodes.place_picker = None;
+                                    this.nodes.hover_target = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                if this.session.context().tool() == ToolKind::Node
+                                    && this.nodes.tool_mode == NodeToolMode::GetSocket
+                                {
+                                    let local = to_stage_point(window.mouse_position(), &sb);
+                                    this.open_output_picker(obj_id, Some(local), cx);
                                     return;
                                 }
                                 if window.modifiers().shift {
@@ -364,6 +418,13 @@ impl Editor {
                                 {
                                     cx.notify();
                                     return;
+                                }
+                                if this.nodes.wire_move_picker.take().is_some()
+                                    || this.nodes.place_picker.take().is_some()
+                                    || this.nodes.flow.cancel()
+                                {
+                                    this.nodes.picker_cursor = None;
+                                    this.nodes.hover_target = None;
                                 }
                                 this.disconnect_socket_wires(obj_id, d, sk, cx);
                             });

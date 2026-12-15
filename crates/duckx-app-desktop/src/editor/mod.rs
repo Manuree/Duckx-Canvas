@@ -13,6 +13,7 @@ mod draw_drafts;
 mod embed_link;
 mod emoji_ui;
 mod flip;
+mod flow;
 mod focus;
 mod frame;
 mod frame_sync;
@@ -62,7 +63,8 @@ use duckx_core::{
     DrawStroke, DuplicateNodeWithWires, DuplicateObjects, EditorMode, Frame as CanvasFrame,
     GroupNodes, GroupObjects, HandleKeys, Line, LineEndpoint, MakeClippingMask, Markdown,
     MarkdownFormat, ModalKind, NewObject, NudgeSelection, ObjectId, OneShot, OpReject, OpResult,
-    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentStyles, ReleaseClippingMask,
+    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentFlowStyle, RecentStyles,
+    ReleaseClippingMask,
     RenameObject, ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage,
     ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock,
     SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath,
@@ -109,12 +111,12 @@ use duckx_render::{PathGeometryCache, TextOutlineCache};
 use crate::images::{ImageGallery, image_label, is_image_path};
 use crate::platform_host::{GpuiClipboardHost, GpuiTextMeasurer};
 use crate::project::{
-    DocumentViewState, ascii_artboard_layout_for, ascii_title_paint, bookmark_paint,
-    code_body_paint, copy_files_label_paint, copy_files_layout_for, document_filename_paint,
-    markdown_body_paint, path_outline, project_bounds, project_with_documents,
-    resolved_path_outline, scheduled_tasks_layout_for, scheduled_tasks_small_paint,
-    scheduled_tasks_title_paint, text_paint, todo_list_layout_for, todo_task_detail_paint,
-    todo_task_label_paint, todo_title_paint,
+    DocumentViewState, ascii_artboard_layout_for, ascii_title_paint, attach_path_stroke_outline,
+    bookmark_paint, code_body_paint, copy_files_label_paint, copy_files_layout_for,
+    document_filename_paint, markdown_body_paint, path_outline, project_bounds,
+    project_with_documents, resolved_path_outline, scheduled_tasks_layout_for,
+    scheduled_tasks_small_paint, scheduled_tasks_title_paint, text_paint, todo_list_layout_for,
+    todo_task_detail_paint, todo_task_label_paint, todo_title_paint,
 };
 use crate::recent_docs;
 use crate::style_store;
@@ -313,6 +315,7 @@ pub(crate) enum DrawToolMode {
 pub(crate) enum StrokeDashTarget {
     Object(ObjectId),
     DrawTool,
+    FlowTool,
 }
 
 const MARQUEE_MIN: f32 = 3.0;
@@ -667,7 +670,9 @@ enum Grab {
     /// Newly inserted point from `AddPoint`: `None` until drag crosses `CLICK_PX`,
     /// then `Some(inbound)` locking which handle follows the cursor so dragging along
     /// either direction of a segment never twists the curve.
-    InsertedHandle { pulled: Option<bool> },
+    InsertedHandle {
+        pulled: Option<bool>,
+    },
 }
 
 pub(crate) struct PointDrag {
@@ -717,10 +722,12 @@ pub(crate) enum TextChrome {
     Ink,
     Fill,
     Stroke,
+    FlowStroke,
     PathFill,
     PathStroke,
     DrawStroke,
     DrawToolStroke,
+    FlowToolStroke,
     LineStroke,
     BookmarkInk,
     BookmarkFill,
@@ -998,9 +1005,7 @@ impl PathEditState {
     }
 
     pub(crate) fn sync_key_point(&mut self) {
-        if self.points.len() < 2
-            || self.key_point.is_some_and(|kp| !self.points.contains(&kp))
-        {
+        if self.points.len() < 2 || self.key_point.is_some_and(|kp| !self.points.contains(&kp)) {
             self.key_point = None;
         }
     }
@@ -1174,6 +1179,7 @@ pub struct Editor {
     pub(crate) comic: ComicEditState,
     pub(crate) copy_files: CopyFilesRuntime,
     pub(crate) nodes: nodes::NodeRuntimeState,
+    pub(crate) flow: flow::FlowEditState,
     pub(crate) place_search: place_search::PlaceSearchUi,
     /// Drag-in confirmation. Overlap alone never parents an object.
     /// Bumped when a frame-join question is superseded, so a late OS answer is ignored.
@@ -1249,6 +1255,7 @@ impl Editor {
             comic: ComicEditState::default(),
             copy_files: CopyFilesRuntime::new(),
             nodes: nodes::NodeRuntimeState::new(),
+            flow: flow::FlowEditState::new(cx.focus_handle(), cx.focus_handle()),
             place_search: place_search::PlaceSearchUi::default(),
             frame_join_epoch: 0,
             viewport_focus_restore: false,
@@ -1492,6 +1499,7 @@ impl Editor {
         self.ascii.close_popovers();
         self.comic.close_popovers();
         self.nodes.close_popovers();
+        self.flow.close_popovers();
         self.place_search.close();
         self.custom_svg.close_popovers();
         self.custom_png.close_popovers();
@@ -1511,6 +1519,7 @@ impl Editor {
         self.menu = None;
         self.polygon_pending = None;
         self.path_edit.reset();
+        self.flow.reset();
         self.text_bar.reset();
         self.chrome.new_doc_modal_open = false;
         self.chrome.open_doc_modal_open = false;
@@ -1578,6 +1587,10 @@ impl Editor {
         self.scheduled.close_popovers();
         self.bento.close();
         self.cancel_rectangle_from_bounds();
+        if self.cancel_flow_gesture() {
+            cx.notify();
+            return;
+        }
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
@@ -1613,7 +1626,8 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
-        if has_pending_gesture(&self.polygon_pending, &self.drag, &self.session) {
+        if self.flow.busy() || has_pending_gesture(&self.polygon_pending, &self.drag, &self.session)
+        {
             return;
         }
         if self.redo_pen_point() || self.session.redo() {
@@ -1647,6 +1661,7 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
+        self.cancel_flow_gesture();
         if self.session.active_modal().is_some() {
             let _ = self.session.modal_cancel();
         }

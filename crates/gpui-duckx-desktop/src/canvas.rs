@@ -81,6 +81,8 @@ pub struct CanvasShape {
     pub strokes: Vec<CanvasStroke>,
     /// Stage-local straight line or arrow segment.
     pub line: Option<CanvasLine>,
+    /// Stage-local smooth connector. Painted behind later shapes.
+    pub flow: Option<CanvasFlow>,
     /// Optional 1-bit alpha hit-mask (row-major, bit-packed LSB-first) in the
     /// shape's image paint bounds. When set (and no `line`/`strokes`/`outline`
     /// applies), hit-testing checks opaque mask texels instead of the quad.
@@ -117,6 +119,25 @@ pub struct CanvasLine {
     pub arrow_start: bool,
     pub arrow_end: bool,
     pub arrow_size_ratio: f32,
+}
+
+/// One smooth connector in stage-local pixels. `p0`/`p3` are the ends and
+/// `p1`/`p2` are the cubic controls, matching a node wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasFlow {
+    pub p0: Point<Pixels>,
+    pub p1: Point<Pixels>,
+    pub p2: Point<Pixels>,
+    pub p3: Point<Pixels>,
+    pub color: Color,
+    pub width: Pixels,
+    pub dashed: bool,
+    pub dash_length: Pixels,
+    pub dash_gap: Pixels,
+    pub arrow_start: bool,
+    pub arrow_end: bool,
+    pub arrow_size_ratio: f32,
+    pub label: Option<SharedString>,
 }
 
 /// One freehand ink stroke in stage-local pixels.
@@ -156,6 +177,15 @@ pub enum CanvasStrokeJoin {
     Bevel,
 }
 
+/// How a [`CanvasOutline`]'s stroke aligns relative to closed contour boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasStrokeAlign {
+    #[default]
+    Center,
+    Inner,
+    Outer,
+}
+
 /// One anchor in stage pixels. Handle fields are screen positions, not offsets.
 /// `None` means the handle sits on the anchor.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +210,9 @@ pub struct CanvasOutline {
     pub stroke_cap: CanvasStrokeCap,
     pub stroke_join: CanvasStrokeJoin,
     pub stroke_miter_limit: f32,
+    pub stroke_align: CanvasStrokeAlign,
+    /// Pre-expanded filled stroke band in stage pixels for `Inner` / `Outer` strokes.
+    pub stroke_geometry: Option<Box<CanvasOutline>>,
 }
 
 impl CanvasOutline {
@@ -191,6 +224,8 @@ impl CanvasOutline {
             stroke_cap: CanvasStrokeCap::Butt,
             stroke_join: CanvasStrokeJoin::Miter,
             stroke_miter_limit: 4.0,
+            stroke_align: CanvasStrokeAlign::Center,
+            stroke_geometry: None,
         }
     }
 
@@ -369,7 +404,9 @@ pub fn hit_test_shapes(x: f32, y: f32, shapes: &[CanvasShape]) -> Option<SharedS
         if !crate::canvas_clip_mask::point_in_all_clip_masks(x, y, &shape.clip_masks) {
             return None;
         }
-        let hit = if let Some(line) = &shape.line {
+        let hit = if let Some(flow) = &shape.flow {
+            hit_test_flow(x, y, flow)
+        } else if let Some(line) = &shape.line {
             hit_test_line(x, y, line)
         } else if !shape.strokes.is_empty() {
             hit_test_strokes(x, y, &shape.strokes)
@@ -659,8 +696,25 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
     if !has_fill && !has_stroke {
         return false;
     }
+    if has_stroke
+        && let Some(stroke_geom) = outline.stroke_geometry.as_deref()
+        && crate::canvas_clip_mask::point_in_outline_fill(x, y, stroke_geom)
+    {
+        return true;
+    }
+    let sw = shape.stroke_width.as_f32();
     let stroke_threshold = if has_stroke {
-        8.0_f32 + shape.stroke_width.as_f32() * 0.5
+        match outline.stroke_align {
+            CanvasStrokeAlign::Center => 8.0_f32 + sw * 0.5,
+            CanvasStrokeAlign::Inner => {
+                if outline.stroke_geometry.is_some() {
+                    8.0_f32
+                } else {
+                    8.0_f32 + sw * 0.5
+                }
+            }
+            CanvasStrokeAlign::Outer => 8.0_f32 + sw,
+        }
     } else {
         0.0
     };
@@ -1736,7 +1790,16 @@ fn paint_canvas_shape(
     cx: &mut App,
 ) {
     let empty_box = shape.size.width <= px(0.0) || shape.size.height <= px(0.0);
-    if empty_box && shape.outline.is_none() && shape.strokes.is_empty() && shape.line.is_none() {
+    if empty_box
+        && shape.outline.is_none()
+        && shape.strokes.is_empty()
+        && shape.line.is_none()
+        && shape.flow.is_none()
+    {
+        return;
+    }
+    if let Some(flow) = &shape.flow {
+        paint_flow(bounds, flow, window, cx);
         return;
     }
     if let Some(line) = &shape.line {
@@ -1975,6 +2038,181 @@ fn paint_strokes(stage: Bounds<Pixels>, strokes: &[CanvasStroke], window: &mut W
     }
 }
 
+fn cubic_at(
+    t: f32,
+    p0: Point<Pixels>,
+    p1: Point<Pixels>,
+    p2: Point<Pixels>,
+    p3: Point<Pixels>,
+) -> (f32, f32) {
+    let u = 1.0 - t;
+    let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    let x = |p: Point<Pixels>| p.x.as_f32();
+    let y = |p: Point<Pixels>| p.y.as_f32();
+    (
+        b0 * x(p0) + b1 * x(p1) + b2 * x(p2) + b3 * x(p3),
+        b0 * y(p0) + b1 * y(p1) + b2 * y(p2) + b3 * y(p3),
+    )
+}
+
+fn hit_test_flow(x: f32, y: f32, flow: &CanvasFlow) -> bool {
+    const STEPS: usize = 64;
+    let mut best = f32::MAX;
+    let mut prev = cubic_at(0.0, flow.p0, flow.p1, flow.p2, flow.p3);
+    for step in 1..=STEPS {
+        let next = cubic_at(step as f32 / STEPS as f32, flow.p0, flow.p1, flow.p2, flow.p3);
+        let (dx, dy) = (next.0 - prev.0, next.1 - prev.1);
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq <= 1e-6 {
+            0.0
+        } else {
+            (((x - prev.0) * dx + (y - prev.1) * dy) / len_sq).clamp(0.0, 1.0)
+        };
+        best = best.min((x - (prev.0 + dx * t)).hypot(y - (prev.1 + dy * t)));
+        prev = next;
+    }
+    best <= flow.width.as_f32() * 0.5 + 4.0
+}
+
+fn paint_flow(stage: Bounds<Pixels>, flow: &CanvasFlow, window: &mut Window, cx: &mut App) {
+    if flow.width <= px(0.0) || flow.color.a <= 0.001 {
+        return;
+    }
+    let color = to_hsla(flow.color);
+    let p0 = stage_px(stage, flow.p0);
+    let p1 = stage_px(stage, flow.p1);
+    let p2 = stage_px(stage, flow.p2);
+    let p3 = stage_px(stage, flow.p3);
+    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: flow.width.as_f32(),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
+    if flow.dashed {
+        let dash = if flow.dash_length > px(0.0) {
+            flow.dash_length
+        } else {
+            px(6.0)
+        };
+        let gap = if flow.dash_gap > px(0.0) {
+            flow.dash_gap
+        } else {
+            px(6.0)
+        };
+        builder = builder.dash_array(&[dash.max(px(1.0)), gap.max(px(1.0))]);
+    }
+    builder.move_to(p0);
+    let (end, c1, c2) = cubic_bezier_args(p3, p1, p2);
+    builder.cubic_bezier_to(end, c1, c2);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+    let mut arrow = |from: Point<Pixels>, to: Point<Pixels>| {
+        let dx = (to.x - from.x).as_f32();
+        let dy = (to.y - from.y).as_f32();
+        let len = dx.hypot(dy);
+        if len <= 0.01 {
+            return;
+        }
+        let half_len = (flow.width.as_f32() * flow.arrow_size_ratio * 0.5).max(0.0);
+        if half_len <= 0.0 {
+            return;
+        }
+        let local = point(to.x - stage.origin.x, to.y - stage.origin.y);
+        let tri = arrow_triangle(
+            local,
+            dx / len,
+            dy / len,
+            half_len,
+            half_len * 2.0 / 3.0_f32.sqrt(),
+        )
+        .map(|p| stage_px(stage, p));
+        let mut path = PathBuilder::fill();
+        path.move_to(tri[0]);
+        path.line_to(tri[1]);
+        path.line_to(tri[2]);
+        path.close();
+        if let Ok(built) = path.build() {
+            window.paint_path(built, color);
+        }
+    };
+    if flow.arrow_start {
+        arrow(p1, p0);
+    }
+    if flow.arrow_end {
+        arrow(p2, p3);
+    }
+    if let Some(label) = &flow.label {
+        paint_flow_label(stage, flow, label, window, cx);
+    }
+}
+
+fn paint_flow_label(
+    stage: Bounds<Pixels>,
+    flow: &CanvasFlow,
+    label: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (theme, _) = resolve_theme(cx, None, None);
+    let (mx, my) = cubic_at(0.5, flow.p0, flow.p1, flow.p2, flow.p3);
+    let font_size = px(11.0);
+    let runs = [TextRun {
+        len: label.len(),
+        font: Font {
+            family: gpui_duckx_theme::UI_FONT_FAMILY.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::MEDIUM,
+            style: FontStyle::Normal,
+        },
+        color: to_hsla(theme.text.primary),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let Ok(lines) = window
+        .text_system()
+        .shape_text(label.clone(), font_size, &runs, None, None)
+    else {
+        return;
+    };
+    let text_w = lines
+        .iter()
+        .map(|line| line.size(px(14.0)).width)
+        .fold(px(0.0), |a, b| a.max(b));
+    let pad = px(6.0);
+    let w = text_w + pad * 2.0;
+    let h = px(18.0);
+    let origin = stage_px(stage, point(px(mx) - w * 0.5, px(my) - h * 0.5));
+    let bounds = Bounds {
+        origin,
+        size: size(w, h),
+    };
+    window.paint_quad(quad(
+        bounds,
+        px(6.0),
+        to_hsla(theme.toolbar_bg),
+        Edges::all(px(1.0)),
+        to_hsla(theme.border),
+        BorderStyle::Solid,
+    ));
+    let _ = cx;
+    let mut y = origin.y + px(3.0);
+    for line in &lines {
+        let _ = line.paint(
+            point(origin.x + pad, y),
+            px(14.0),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+        y += px(14.0);
+    }
+}
+
 fn paint_line(stage: Bounds<Pixels>, line: &CanvasLine, window: &mut Window) {
     if line.width <= px(0.0) || line.color.a <= 0.001 {
         return;
@@ -2034,6 +2272,67 @@ fn paint_line(stage: Bounds<Pixels>, line: &CanvasLine, window: &mut Window) {
     }
 }
 
+fn paint_filled_outline(
+    stage: Bounds<Pixels>,
+    outline: &CanvasOutline,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let fill_rule = match outline.fill_rule {
+        CanvasFillRule::EvenOdd => GpuiFillRule::EvenOdd,
+        CanvasFillRule::NonZero => GpuiFillRule::NonZero,
+    };
+    let mut fill_path =
+        PathBuilder::default().with_style(PathStyle::Fill(FillOptions { fill_rule }));
+    trace_outline(&mut fill_path, stage, outline);
+    if let Ok(path) = fill_path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_stroked_outline(
+    stage: Bounds<Pixels>,
+    shape: &CanvasShape,
+    outline: &CanvasOutline,
+    line_width: Pixels,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let cap = match outline.stroke_cap {
+        CanvasStrokeCap::Butt => LineCap::Butt,
+        CanvasStrokeCap::Round => LineCap::Round,
+        CanvasStrokeCap::Square => LineCap::Square,
+    };
+    let join = match outline.stroke_join {
+        CanvasStrokeJoin::Miter => LineJoin::Miter,
+        CanvasStrokeJoin::Round => LineJoin::Round,
+        CanvasStrokeJoin::Bevel => LineJoin::Bevel,
+    };
+    let mut stroke_path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: line_width.as_f32(),
+        line_cap: cap,
+        line_join: join,
+        miter_limit: outline.stroke_miter_limit.max(1.0),
+    }));
+    if shape.stroke_dashed {
+        let dash = if shape.dash_length > px(0.0) {
+            shape.dash_length
+        } else {
+            px(6.0)
+        };
+        let gap = if shape.dash_gap > px(0.0) {
+            shape.dash_gap
+        } else {
+            px(4.0)
+        };
+        stroke_path = stroke_path.dash_array(&[dash, gap]);
+    }
+    trace_outline(&mut stroke_path, stage, outline);
+    if let Ok(path) = stroke_path.build() {
+        window.paint_path(path, color);
+    }
+}
+
 fn paint_outline(
     stage: Bounds<Pixels>,
     shape: &CanvasShape,
@@ -2047,51 +2346,36 @@ fn paint_outline(
     let stroke_color = to_hsla(shape.stroke);
     let stroke_width = shape.stroke_width.max(px(0.0));
     let draw_stroke = stroke_width > px(0.0) && shape.stroke.a > 0.001;
+
+    // Seamless fast path: opaque closed fill over a 2x centered stroke has zero AA seam.
+    if draw_stroke
+        && outline.stroke_align == CanvasStrokeAlign::Outer
+        && shape.fill.a >= 0.999
+        && !outline.contours.is_empty()
+        && outline.contours.iter().all(|c| c.closed)
+    {
+        paint_stroked_outline(
+            stage,
+            shape,
+            outline,
+            stroke_width * 2.0,
+            stroke_color,
+            window,
+        );
+        paint_filled_outline(stage, outline, fill, window);
+        return;
+    }
+
     if shape.fill.a > 0.001 {
-        let fill_rule = match outline.fill_rule {
-            CanvasFillRule::EvenOdd => GpuiFillRule::EvenOdd,
-            CanvasFillRule::NonZero => GpuiFillRule::NonZero,
-        };
-        let mut fill_path =
-            PathBuilder::default().with_style(PathStyle::Fill(FillOptions { fill_rule }));
-        trace_outline(&mut fill_path, stage, outline);
-        if let Ok(path) = fill_path.build() {
-            window.paint_path(path, fill);
-        }
+        paint_filled_outline(stage, outline, fill, window);
     }
     if draw_stroke {
-        let cap = match outline.stroke_cap {
-            CanvasStrokeCap::Butt => LineCap::Butt,
-            CanvasStrokeCap::Round => LineCap::Round,
-            CanvasStrokeCap::Square => LineCap::Square,
-        };
-        let join = match outline.stroke_join {
-            CanvasStrokeJoin::Miter => LineJoin::Miter,
-            CanvasStrokeJoin::Round => LineJoin::Round,
-            CanvasStrokeJoin::Bevel => LineJoin::Bevel,
-        };
-        let mut stroke_path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-            line_width: stroke_width.as_f32(),
-            line_cap: cap,
-            line_join: join,
-            miter_limit: outline.stroke_miter_limit.max(1.0),
-        }));
-        if shape.stroke_dashed {
-            let dash = if shape.dash_length > px(0.0) {
-                shape.dash_length
-            } else {
-                px(6.0)
-            };
-            let gap = if shape.dash_gap > px(0.0) {
-                shape.dash_gap
-            } else {
-                px(4.0)
-            };
-            stroke_path = stroke_path.dash_array(&[dash, gap]);
-        }
-        trace_outline(&mut stroke_path, stage, outline);
-        if let Ok(path) = stroke_path.build() {
-            window.paint_path(path, stroke_color);
+        if let Some(stroke_geom) = outline.stroke_geometry.as_deref() {
+            if !stroke_geom.is_empty() {
+                paint_filled_outline(stage, stroke_geom, stroke_color, window);
+            }
+        } else {
+            paint_stroked_outline(stage, shape, outline, stroke_width, stroke_color, window);
         }
     }
 }
@@ -2370,6 +2654,7 @@ mod tests {
             ascii_artboard: None,
             comic_grid: None,
             shadow: false,
+            flow: None,
             clip_masks: Vec::new(),
         }
     }
@@ -2869,6 +3154,8 @@ mod tests {
             stroke_cap: CanvasStrokeCap::Butt,
             stroke_join: CanvasStrokeJoin::Miter,
             stroke_miter_limit: 4.0,
+            stroke_align: CanvasStrokeAlign::Center,
+            stroke_geometry: None,
         });
         let eo_stack = vec![back.clone(), eo];
         assert_eq!(
@@ -2887,6 +3174,8 @@ mod tests {
             stroke_cap: CanvasStrokeCap::Butt,
             stroke_join: CanvasStrokeJoin::Miter,
             stroke_miter_limit: 4.0,
+            stroke_align: CanvasStrokeAlign::Center,
+            stroke_geometry: None,
         });
         assert_eq!(
             hit_test_shapes(50.0, 50.0, &[back.clone(), nz_same]).as_deref(),
@@ -2900,6 +3189,8 @@ mod tests {
             stroke_cap: CanvasStrokeCap::Butt,
             stroke_join: CanvasStrokeJoin::Miter,
             stroke_miter_limit: 4.0,
+            stroke_align: CanvasStrokeAlign::Center,
+            stroke_geometry: None,
         });
         assert_eq!(
             hit_test_shapes(50.0, 50.0, &[back, nz_opp]).as_deref(),
@@ -2995,5 +3286,90 @@ mod tests {
         assert_eq!(quantize_canvas_icon_px(px(34.5)), px(36.0));
         assert_eq!(quantize_canvas_icon_px(px(75.0)), px(72.0));
         assert_eq!(quantize_canvas_icon_px(px(77.0)), px(80.0));
+    }
+
+    #[test]
+    fn hit_test_outline_honors_inner_and_outer_stroke_align() {
+        let pt = |x: f32, y: f32| CanvasOutlinePoint {
+            anchor: point(px(x), px(y)),
+            handle_in: None,
+            handle_out: None,
+        };
+        let rect_contour = |x0: f32, y0: f32, x1: f32, y1: f32| CanvasOutlineContour {
+            points: vec![pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)],
+            closed: true,
+        };
+
+        let back = shape("back", 0.0, 0.0, 200.0, 200.0);
+
+        // 100x100 unfilled box at (50, 50)..(150, 150) with 20px inner stroke band (50..150 minus 70..130).
+        let mut inner = shape("inner", 50.0, 50.0, 100.0, 100.0);
+        inner.fill = Color::TRANSPARENT;
+        inner.stroke = Color::rgb8(0, 0, 0);
+        inner.stroke_width = px(20.0);
+        let mut inner_outline =
+            CanvasOutline::single(rect_contour(50.0, 50.0, 150.0, 150.0).points, true);
+        inner_outline.stroke_align = CanvasStrokeAlign::Inner;
+        inner_outline.stroke_geometry = Some(Box::new(CanvasOutline {
+            contours: vec![
+                rect_contour(50.0, 50.0, 150.0, 150.0),
+                rect_contour(70.0, 70.0, 130.0, 130.0),
+            ],
+            fill_rule: CanvasFillRule::EvenOdd,
+            stroke_cap: CanvasStrokeCap::Butt,
+            stroke_join: CanvasStrokeJoin::Miter,
+            stroke_miter_limit: 4.0,
+            stroke_align: CanvasStrokeAlign::Center,
+            stroke_geometry: None,
+        }));
+        inner.outline = Some(inner_outline);
+
+        let stack_inner = vec![back.clone(), inner];
+        // Inside 20px inner band (x=65, y=100) hits; outside beyond 8px grab (x=35) misses; center hole (x=100) misses.
+        assert_eq!(
+            hit_test_shapes(65.0, 100.0, &stack_inner).as_deref(),
+            Some("inner")
+        );
+        assert_eq!(
+            hit_test_shapes(35.0, 100.0, &stack_inner).as_deref(),
+            Some("back")
+        );
+        assert_eq!(
+            hit_test_shapes(100.0, 100.0, &stack_inner).as_deref(),
+            Some("back")
+        );
+
+        // 100x100 unfilled box with 20px outer stroke band (30..170 minus 50..150).
+        let mut outer = shape("outer", 50.0, 50.0, 100.0, 100.0);
+        outer.fill = Color::TRANSPARENT;
+        outer.stroke = Color::rgb8(0, 0, 0);
+        outer.stroke_width = px(20.0);
+        let mut outer_outline =
+            CanvasOutline::single(rect_contour(50.0, 50.0, 150.0, 150.0).points, true);
+        outer_outline.stroke_align = CanvasStrokeAlign::Outer;
+        outer_outline.stroke_geometry = Some(Box::new(CanvasOutline {
+            contours: vec![
+                rect_contour(30.0, 30.0, 170.0, 170.0),
+                rect_contour(50.0, 50.0, 150.0, 150.0),
+            ],
+            fill_rule: CanvasFillRule::EvenOdd,
+            stroke_cap: CanvasStrokeCap::Butt,
+            stroke_join: CanvasStrokeJoin::Miter,
+            stroke_miter_limit: 4.0,
+            stroke_align: CanvasStrokeAlign::Center,
+            stroke_geometry: None,
+        }));
+        outer.outline = Some(outer_outline);
+
+        let stack_outer = vec![back, outer];
+        // Inside 20px outer band (x=35, y=100) hits; center hole (x=100) clicks through to back.
+        assert_eq!(
+            hit_test_shapes(35.0, 100.0, &stack_outer).as_deref(),
+            Some("outer")
+        );
+        assert_eq!(
+            hit_test_shapes(100.0, 100.0, &stack_outer).as_deref(),
+            Some("back")
+        );
     }
 }

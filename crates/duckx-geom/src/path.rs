@@ -41,6 +41,20 @@ pub enum StrokeJoin {
     Bevel,
 }
 
+/// How a path's stroke is aligned relative to closed contour boundaries.
+///
+/// Open contours always stroke centered regardless of alignment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StrokeAlign {
+    #[default]
+    Center,
+    #[serde(alias = "inside")]
+    Inner,
+    #[serde(alias = "outside")]
+    Outer,
+}
+
 /// How an anchor's incoming and outgoing handles relate during editing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -296,7 +310,8 @@ impl SubPath {
         let start = self.points[index].anchor;
         let end = self.points[next].anchor;
         if self.points[index].handle_out.is_none() && self.points[next].handle_in.is_none() {
-            self.points.insert(index + 1, PathAnchor::corner(start.lerp(end, t)));
+            self.points
+                .insert(index + 1, PathAnchor::corner(start.lerp(end, t)));
             return true;
         }
         let c1 = self.points[index].handle_out.map_or(start, |o| start + o);
@@ -871,12 +886,8 @@ impl PathData {
                 wrap_run = Some(tail);
             }
 
-            let linear_runs: Vec<Vec<usize>> =
-                runs.into_iter().filter(|r| r.len() >= 2).collect();
-            let removed_count: usize = linear_runs
-                .iter()
-                .map(|r| r.len() - 1)
-                .sum::<usize>()
+            let linear_runs: Vec<Vec<usize>> = runs.into_iter().filter(|r| r.len() >= 2).collect();
+            let removed_count: usize = linear_runs.iter().map(|r| r.len() - 1).sum::<usize>()
                 + wrap_run.as_ref().map_or(0, |r| r.len() - 1);
             if removed_count == 0 || len.saturating_sub(removed_count) < min_pts {
                 continue;
@@ -1275,10 +1286,8 @@ mod tests {
         let p2 = pt(20.0, 20.0);
         let mut p3 = pt(2.0, 20.0);
         p3.handle_in = Some(Vec2::new(0.0, -4.0));
-        let mut data = PathData::single(
-            SubPath::new(vec![p0, p1, p2, p3], true),
-            FillRule::EvenOdd,
-        );
+        let mut data =
+            PathData::single(SubPath::new(vec![p0, p1, p2, p3], true), FillRule::EvenOdd);
 
         let merged = data
             .merge_anchors(&[
@@ -1312,12 +1321,7 @@ mod tests {
     fn merge_rejects_non_adjacent_interior_points() {
         let mut data = PathData::single(
             SubPath::new(
-                vec![
-                    pt(0.0, 0.0),
-                    pt(10.0, 0.0),
-                    pt(10.0, 10.0),
-                    pt(0.0, 10.0),
-                ],
+                vec![pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0)],
                 true,
             ),
             FillRule::EvenOdd,

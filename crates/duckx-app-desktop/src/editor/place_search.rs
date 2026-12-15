@@ -200,6 +200,13 @@ const CANVAS_PLACEABLES: &[CanvasPlaceable] = &[
         coming_soon: false,
     },
     CanvasPlaceable {
+        id: "flow",
+        label: "Flow",
+        icon: "sitemap",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
         id: "table",
         label: "Table",
         icon: "table",

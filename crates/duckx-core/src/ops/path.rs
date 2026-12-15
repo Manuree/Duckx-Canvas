@@ -232,6 +232,7 @@ impl OneShot for MakeCompoundPath {
         result.stroke_cap = front_path.stroke_cap;
         result.stroke_join = front_path.stroke_join;
         result.stroke_miter_limit = front_path.stroke_miter_limit;
+        result.stroke_align = front_path.stroke_align;
         result.border_dashed = front_path.border_dashed;
         result.border_dash_length = front_path.border_dash_length;
         result.border_dash_gap = front_path.border_dash_gap;
@@ -407,16 +408,8 @@ impl OneShot for OutlineStroke {
                 continue;
             }
             let before_transform = object.transform();
-            let geometry = path.resolved_geometry(before_transform.scale).into_owned();
-            let outlined = match duckx_pathops::outline_stroke(
-                &geometry,
-                f64::from(path.stroke_width),
-                path.stroke_cap,
-                path.stroke_join,
-                0.25,
-            ) {
-                Ok(outlined) if outlined.is_valid() => outlined,
-                _ => return OpResult::Rejected(OpReject::PollFailed),
+            let Some(outlined) = path.outline_stroke_geometry(before_transform.scale) else {
+                return OpResult::Rejected(OpReject::PollFailed);
             };
             let mut next = VectorPath::from_geometry(outlined);
             next.fill = Some(path.stroke);
@@ -696,6 +689,7 @@ fn copy_paint(dest: &mut VectorPath, src: &VectorPath) {
     dest.stroke_cap = src.stroke_cap;
     dest.stroke_join = src.stroke_join;
     dest.stroke_miter_limit = src.stroke_miter_limit;
+    dest.stroke_align = src.stroke_align;
     dest.border_dashed = src.border_dashed;
     dest.border_dash_length = src.border_dash_length;
     dest.border_dash_gap = src.border_dash_gap;
@@ -750,6 +744,7 @@ impl OneShot for ReleaseCompoundPath {
                 part.stroke_cap = path.stroke_cap;
                 part.stroke_join = path.stroke_join;
                 part.stroke_miter_limit = path.stroke_miter_limit;
+                part.stroke_align = path.stroke_align;
                 part.border_dashed = path.border_dashed;
                 part.border_dash_length = path.border_dash_length;
                 part.border_dash_gap = path.border_dash_gap;
@@ -1215,9 +1210,11 @@ fn replace_objects_with_paths(
             session.document.retain_payload(payload);
         }
     }
+    let flows = crate::ops::delete::FlowDetach::capture(&session.document, &remove_set);
     for &id in remove_ids {
         session.remove_object(id);
     }
+    flows.finish(&session.document, &mut deltas);
     for (child, before) in parent_before {
         let after = session.document.object(child).and_then(|o| o.parent());
         if before != after {
@@ -2312,6 +2309,93 @@ mod tests {
             OpResult::Rejected(OpReject::PollFailed)
         ));
         assert_eq!(session.history().len(), history_before);
+    }
+
+    #[test]
+    fn outline_stroke_honors_inner_and_outer_alignment() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
+
+        // Inner stroke stays within 100x40 bounds.
+        let inner_id = add_filled_rect(
+            &mut session,
+            "InnerBox",
+            100.0,
+            40.0,
+            Vec2::new(10.0, 20.0),
+            blue,
+            8.0,
+        );
+        let Payload::Path(mut inner_path) =
+            session.document().object_payload(inner_id).unwrap().clone()
+        else {
+            panic!("expected a path");
+        };
+        inner_path.stroke = red;
+        inner_path.stroke_align = crate::StrokeAlign::Inner;
+        assert!(matches!(
+            session.exec(SetPath {
+                id: inner_id,
+                path: inner_path,
+                coalesce: false,
+            }),
+            OpResult::Done(())
+        ));
+        assert!(matches!(
+            session.exec(OutlineStroke {
+                ids: vec![inner_id],
+            }),
+            OpResult::Done(())
+        ));
+        let Payload::Path(inner_out) = session.document().object_payload(inner_id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((inner_out.size().x - 100.0).abs() < 0.25);
+        assert!((inner_out.size().y - 40.0).abs() < 0.25);
+        assert!(session.undo());
+        let Payload::Path(restored_inner) = session.document().object_payload(inner_id).unwrap()
+        else {
+            panic!("expected a path");
+        };
+        assert_eq!(restored_inner.stroke_align, crate::StrokeAlign::Inner);
+
+        // Outer stroke expands 100x40 by 8px on every side -> 116x56.
+        let outer_id = add_filled_rect(
+            &mut session,
+            "OuterBox",
+            100.0,
+            40.0,
+            Vec2::new(200.0, 20.0),
+            blue,
+            8.0,
+        );
+        let Payload::Path(mut outer_path) =
+            session.document().object_payload(outer_id).unwrap().clone()
+        else {
+            panic!("expected a path");
+        };
+        outer_path.stroke = red;
+        outer_path.stroke_align = crate::StrokeAlign::Outer;
+        assert!(matches!(
+            session.exec(SetPath {
+                id: outer_id,
+                path: outer_path,
+                coalesce: false,
+            }),
+            OpResult::Done(())
+        ));
+        assert!(matches!(
+            session.exec(OutlineStroke {
+                ids: vec![outer_id],
+            }),
+            OpResult::Done(())
+        ));
+        let Payload::Path(outer_out) = session.document().object_payload(outer_id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert!((outer_out.size().x - 116.0).abs() < 0.25);
+        assert!((outer_out.size().y - 56.0).abs() < 0.25);
     }
 
     #[test]

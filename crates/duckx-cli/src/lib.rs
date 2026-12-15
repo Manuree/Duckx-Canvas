@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use duckx_core::{
     Aabb, Command, Document, FsPolicy, ImportSharedNodes, LintOptions, LoadedPackage, ObjectId,
     ObjectInspect, Payload, SaveOptions, Session, ShareEncodeOptions, Vec2, canonical_kind_name,
-    decode_node_share_code, encode_nodes_share_code, inspect_document, inspect_object,
-    lint_document, load_duckx_package, save_duckx_to_path,
+    decode_node_share_code, encode_nodes_share_code, flows_text, inspect_document, inspect_flows,
+    inspect_object, lint_document, load_duckx_package, save_duckx_to_path,
 };
 #[cfg(feature = "render")]
 use duckx_core::{NodeKind, NodeParams, OutputImageFormat, Rgba, is_frame};
@@ -154,6 +154,7 @@ pub fn usage() -> &'static str {
 USAGE:
   duckx-cli init <file.duckx> [--force] [--json]
   duckx-cli inspect <file.duckx> [--json] [--full]
+  duckx-cli flows <file.duckx> [--text]
   duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--json]
   duckx-cli get <file.duckx> (--keys k1,k2 | --names n1,n2 | <key>...) [--json]
   duckx-cli query <file.duckx> [--kind <k>] [--name <substr>] [--parent <key|root>] [--in-rect x,y,w,h] [--full] [--json]
@@ -186,6 +187,7 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
     match args[0].as_str() {
         "init" => cmd_init(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "flows" => cmd_flows(&args[1..]),
         "lint" => cmd_lint(&args[1..]),
         "get" => cmd_get(&args[1..]),
         "query" => cmd_query(&args[1..]),
@@ -392,6 +394,37 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
             ));
         }
         Ok(out)
+    }
+}
+
+fn cmd_flows(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut as_text = false;
+    for arg in args {
+        match arg.as_str() {
+            "--text" => as_text = true,
+            "--json" => as_text = false,
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{a}` for `flows`")));
+            }
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `flows`",
+                    ));
+                }
+            }
+        }
+    }
+    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `flows`"))?;
+    let loaded = load_package_from_path(&path)?;
+    let flows = inspect_flows(&loaded.document);
+    if as_text {
+        Ok(flows_text(&flows))
+    } else {
+        serde_json::to_string_pretty(&flows).map_err(|e| CliError::parse(e.to_string()))
     }
 }
 
@@ -1826,6 +1859,50 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn cli_flows_lists_relationships_as_json_and_text() {
+        let dir = temp_dir("flows");
+        let doc_path = dir.join("flows.duckx");
+        let cmd_path = dir.join("cmds.json");
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                {"cmd":"add_text","name":"Login","text":"Login","as":"a"},
+                {"cmd":"add_rect","name":"Shot","x":300,"width":200,"height":100,"as":"b"},
+                {"cmd":"add_flow","from":{"key":"$a","anchor":"auto8"},"to":{"key":"$b","pointer":{"u":0.25,"v":0.5,"note":"Submit"}},"label":"calls"}
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+        ])
+        .expect("exec flows");
+
+        let json = run_args(&["flows".into(), doc_path.display().to_string()]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let flows = parsed.as_array().unwrap();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0]["label"], "calls");
+        assert_eq!(flows[0]["from"]["name"], "Login");
+        assert_eq!(flows[0]["to"]["pointer"]["note"], "Submit");
+        assert!(flows[0].get("data").is_none());
+
+        let text = run_args(&[
+            "flows".into(),
+            doc_path.display().to_string(),
+            "--text".into(),
+        ])
+        .unwrap();
+        assert!(text.starts_with("flow "), "{text}");
+        assert!(text.contains("\"Login\" (text)"), "{text}");
+        assert!(text.contains("-->"), "{text}");
+        assert!(text.contains("@(0.25,0.50) \"Submit\""), "{text}");
+    }
+
     #[cfg(feature = "render")]
     #[test]
     fn cli_inspect_exec_export_and_render_node_end_to_end() {
@@ -2268,12 +2345,26 @@ mod tests {
 
         let full_schema = run_args(&["schema".into()]).unwrap();
         let schema_val: serde_json::Value = serde_json::from_str(&full_schema).unwrap();
-        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 17);
+        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 18);
         assert!(schema_val["commands"].as_array().unwrap().len() >= 45);
 
         let kind_schema = run_args(&["schema".into(), "--kind".into(), "node:levels".into()]).unwrap();
         let ks_val: serde_json::Value = serde_json::from_str(&kind_schema).unwrap();
         assert_eq!(ks_val["default_data"]["kind"], "levels");
+
+        let blend_schema = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:blending_effect".into(),
+        ])
+        .unwrap();
+        let bs_val: serde_json::Value = serde_json::from_str(&blend_schema).unwrap();
+        let bs_modes = bs_val["blend_modes"].as_array().unwrap();
+        assert_eq!(bs_modes.len(), duckx_core::BlendMode::ALL.len());
+        assert_eq!(
+            schema_val["blend_modes"].as_array().unwrap().len(),
+            duckx_core::BlendMode::ALL.len()
+        );
 
         // atomic failure returns structured exec error and leaves doc intact
         std::fs::write(
@@ -2720,6 +2811,246 @@ mod tests {
         .unwrap();
         let px_after = duckx_render::decode_image_bytes(&std::fs::read(&out_after).unwrap()).unwrap();
         assert_eq!(&px_after.rgba[..4], &[200, 0, 0, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_render_node_extended_blend_modes() {
+        let dir = temp_dir("render_node_extended_blend_modes");
+        let doc_path = dir.join("extended_blend.duckx");
+        let cmd_path = dir.join("graph.json");
+
+        let cases = [
+            ("difference", [180u8, 120, 60], [100u8, 200, 20], [80u8, 80, 40]),
+            ("linear_dodge", [180u8, 120, 60], [100u8, 200, 20], [255u8, 255, 80]),
+            ("soft_light", [128u8, 128, 128], [128u8, 128, 128], [128u8, 128, 128]),
+            ("hue", [128u8, 128, 128], [255u8, 0, 0], [128u8, 128, 128]),
+        ];
+
+        for (idx, (mode, base_rgb, top_rgb, expected_rgb)) in cases.iter().enumerate() {
+            let out_png = dir.join(format!("{mode}.png"));
+            std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+            let cmds = serde_json::json!([
+                {
+                    "cmd": "add_node",
+                    "name": "Base",
+                    "kind": "rgb_color",
+                    "params": { "r": base_rgb[0], "g": base_rgb[1], "b": base_rgb[2] },
+                    "as": "base"
+                },
+                {
+                    "cmd": "add_node",
+                    "name": "Top",
+                    "kind": "rgb_color",
+                    "params": { "r": top_rgb[0], "g": top_rgb[1], "b": top_rgb[2] },
+                    "as": "top"
+                },
+                {
+                    "cmd": "add_node",
+                    "name": "Layers",
+                    "kind": "blending_effect",
+                    "params": {
+                        "layers": [
+                            { "name": "Base", "mode": "normal", "opacity": 100.0 },
+                            { "name": "Top", "mode": mode, "opacity": 100.0 }
+                        ]
+                    },
+                    "as": "layers"
+                },
+                { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+                { "cmd": "connect_by_keys", "from_key": "$base", "from_socket": "image", "to_key": "$layers", "to_socket": "image_a" },
+                { "cmd": "connect_by_keys", "from_key": "$top", "from_socket": "image", "to_key": "$layers", "to_socket": "image_b" },
+                { "cmd": "connect_by_keys", "from_key": "$layers", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+            ]);
+            std::fs::write(&cmd_path, cmds.to_string()).unwrap();
+
+            run_args(&[
+                "exec".into(),
+                doc_path.display().to_string(),
+                "--commands".into(),
+                cmd_path.display().to_string(),
+                "--out".into(),
+                doc_path.display().to_string(),
+            ])
+            .unwrap();
+            run_args(&[
+                "render-node".into(),
+                doc_path.display().to_string(),
+                "--sink".into(),
+                "Out".into(),
+                "--out".into(),
+                out_png.display().to_string(),
+            ])
+            .unwrap();
+
+            let decoded = duckx_render::decode_image_bytes(&std::fs::read(&out_png).unwrap()).unwrap();
+            assert_eq!(
+                &decoded.rgba[..3],
+                expected_rgb,
+                "case {idx} ({mode}) mismatch"
+            );
+            assert_eq!(decoded.rgba[3], 255);
+        }
+
+        // Verify dissolve renders deterministically with binary base/top pixels at 50% opacity.
+        let dissolve_png = dir.join("dissolve.png");
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        let cmds = serde_json::json!([
+            { "cmd": "add_node", "name": "Base", "kind": "rgb_color", "params": { "r": 10.0, "g": 20.0, "b": 30.0 }, "as": "base" },
+            { "cmd": "add_node", "name": "Top", "kind": "rgb_color", "params": { "r": 210.0, "g": 220.0, "b": 230.0 }, "as": "top" },
+            {
+                "cmd": "add_node",
+                "name": "Layers",
+                "kind": "blending_effect",
+                "params": {
+                    "layers": [
+                        { "name": "Base", "mode": "normal", "opacity": 100.0 },
+                        { "name": "Top", "mode": "dissolve", "opacity": 50.0 }
+                    ]
+                },
+                "as": "layers"
+            },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+            { "cmd": "connect_by_keys", "from_key": "$base", "from_socket": "image", "to_key": "$layers", "to_socket": "image_a" },
+            { "cmd": "connect_by_keys", "from_key": "$top", "from_socket": "image", "to_key": "$layers", "to_socket": "image_b" },
+            { "cmd": "connect_by_keys", "from_key": "$layers", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+        ]);
+        std::fs::write(&cmd_path, cmds.to_string()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+        run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            dissolve_png.display().to_string(),
+        ])
+        .unwrap();
+        let decoded = duckx_render::decode_image_bytes(&std::fs::read(&dissolve_png).unwrap()).unwrap();
+        let mut saw_base = false;
+        let mut saw_top = false;
+        for &px in decoded.rgba.as_chunks::<4>().0 {
+            if px == [10, 20, 30, 255] {
+                saw_base = true;
+            } else if px == [210, 220, 230, 255] {
+                saw_top = true;
+            } else {
+                panic!("unexpected dissolve pixel {px:?}");
+            }
+        }
+        assert!(saw_base && saw_top);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_path_stroke_align_create_patch_inspect_and_outline_works() {
+        let dir = temp_dir("stroke_align");
+        let doc_path = dir.join("stroke_align.duckx");
+        let cmds_path = dir.join("cmds.json");
+
+        std::fs::write(
+            &cmds_path,
+            r#"[
+                {
+                    "cmd": "add_rect",
+                    "name": "InnerBox",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 100.0,
+                    "height": 40.0,
+                    "stroke": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 },
+                    "stroke_width": 8.0,
+                    "stroke_align": "inner",
+                    "as": "inner"
+                },
+                {
+                    "cmd": "add_rect",
+                    "name": "OuterBox",
+                    "x": 200.0,
+                    "y": 0.0,
+                    "width": 100.0,
+                    "height": 40.0,
+                    "stroke": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 },
+                    "stroke_width": 8.0,
+                    "stroke_align": "inner",
+                    "as": "outer"
+                },
+                {
+                    "cmd": "patch_object",
+                    "key": "$outer",
+                    "patch": { "stroke_align": "outer" }
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let got_json = run_args(&[
+            "get".into(),
+            doc_path.display().to_string(),
+            "--names".into(),
+            "InnerBox,OuterBox".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let objects: Vec<serde_json::Value> = serde_json::from_str(&got_json).unwrap();
+        let inner_obj = objects
+            .iter()
+            .find(|o| o["name"] == "InnerBox")
+            .expect("InnerBox");
+        let outer_obj = objects
+            .iter()
+            .find(|o| o["name"] == "OuterBox")
+            .expect("OuterBox");
+        assert_eq!(inner_obj["data"]["stroke_align"], "inner");
+        assert_eq!(outer_obj["data"]["stroke_align"], "outer");
+
+        let outer_key = outer_obj["key"].as_str().unwrap().to_string();
+        let outline_cmds = dir.join("outline.json");
+        std::fs::write(
+            &outline_cmds,
+            serde_json::json!([
+                { "cmd": "outline_stroke", "keys": [outer_key] }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            outline_cmds.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let loaded = load_package_from_path(&doc_path).unwrap().document;
+        let outer_id = loaded.objects_by_name("OuterBox")[0];
+        let duckx_core::Payload::Path(outlined) = loaded.object_payload(outer_id).unwrap() else {
+            panic!("expected outlined path");
+        };
+        assert!((outlined.size().x - 116.0).abs() < 0.25);
+        assert!((outlined.size().y - 56.0).abs() < 0.25);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

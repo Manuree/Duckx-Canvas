@@ -7,6 +7,7 @@ mod comic_grid;
 mod copy_files;
 mod document;
 mod document_block;
+mod flow;
 mod frame;
 mod graph;
 mod group;
@@ -41,6 +42,11 @@ pub use document_block::{
     CodeBlock, DocumentTheme, Markdown, MarkdownFormat, code_extension_for_language,
     code_language_from_extension, code_language_from_filename, default_code_filename,
     default_markdown_filename, sanitize_code_filename, sanitize_markdown_filename,
+};
+pub use flow::{
+    Compass4, Compass8, FLOW_HIT_TOLERANCE, Flow, FlowAnchor, FlowAnchorMode, FlowEnd,
+    FlowEndpoint, FlowGeometry, FlowPointer, FlowSide, flow_target_corners, flow_target_edge_point,
+    flow_target_ports, flow_target_uv,
 };
 pub use frame::{
     Frame, FrameSource, expand_frame_members, frame_members, frames_fully_containing, is_frame,

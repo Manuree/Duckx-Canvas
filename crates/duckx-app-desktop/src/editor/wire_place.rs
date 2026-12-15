@@ -151,11 +151,17 @@ impl Editor {
             cx.notify();
             return;
         };
+        let prev_selection: Vec<ObjectId> = self.session.selection().iter().collect();
+        let prev_key = self.session.selection().key();
         let Some(id) = self.place_node_at(kind, picker.world, window, cx) else {
             self.nodes.flow.cancel();
             cx.notify();
             return;
         };
+        self.session.select_set(prev_selection);
+        if let Some(key) = prev_key {
+            let _ = self.session.set_key_object(Some(key));
+        }
         if self
             .session
             .document()

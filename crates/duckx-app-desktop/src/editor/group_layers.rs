@@ -77,6 +77,7 @@ pub(crate) fn layer_display_label(document: &Document, id: ObjectId) -> String {
         Some(Payload::CopyFiles(_)) => "Copy Files".to_string(),
         Some(Payload::Frame(_)) => "Frame".to_string(),
         Some(Payload::Node(n)) => n.kind().default_title().to_string(),
+        Some(Payload::Flow(_)) => "Flow".to_string(),
         None => "Object".to_string(),
     }
 }
@@ -104,6 +105,7 @@ fn layer_icon(document: &Document, id: ObjectId, is_mask: bool) -> &'static str 
         Some(Payload::CopyFiles(_)) => "files",
         Some(Payload::Frame(_)) => "frame",
         Some(Payload::Node(_)) => "topology-star-3",
+        Some(Payload::Flow(_)) => "sitemap",
         None => "box",
     }
 }

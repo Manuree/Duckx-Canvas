@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::data::{
-    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, Draw, DrawStroke, Frame,
-    Group, Line, Markdown, NodeKind, NodePayload, Payload, Rgba, ScheduledTasks, SocketDir,
-    SocketType, Text, TodoList, VectorPath,
+    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, Draw, DrawStroke, Flow,
+    FlowEnd, Frame, Group, Line, Markdown, NodeKind, NodePayload, Payload, Rgba, ScheduledTasks,
+    SocketDir, SocketType, Text, TodoList, VectorPath,
 };
 use crate::io::{non_node_parts_to_payload, non_node_payload_to_parts};
 use crate::io_v2::{
@@ -20,7 +20,7 @@ use crate::io_v2::{
 use crate::math::Vec2;
 use crate::{ObjectId, PayloadId};
 
-const SUPPORTED_PAYLOAD_KINDS: [&str; 17] = [
+const SUPPORTED_PAYLOAD_KINDS: [&str; 18] = [
     "path",
     "image",
     "svg",
@@ -38,6 +38,7 @@ const SUPPORTED_PAYLOAD_KINDS: [&str; 17] = [
     "draw",
     "line",
     "node",
+    "flow",
 ];
 
 /// Returns all canonical `Payload` kind names accepted by [`payload_from_kind_and_json`].
@@ -65,6 +66,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::Draw(_) => "draw",
         Payload::Line(_) => "line",
         Payload::Node(_) => "node",
+        Payload::Flow(_) => "flow",
     }
 }
 
@@ -201,14 +203,8 @@ pub fn node_from_json(value: serde_json::Value) -> Result<NodePayload, String> {
             .map_err(|e| format!("invalid custom node `{kind_str}`: {e}"))?
     };
 
-    let width = obj
-        .get("width")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
-    let height = obj
-        .get("height")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
+    let width = obj.get("width").and_then(|v| v.as_f64()).map(|v| v as f32);
+    let height = obj.get("height").and_then(|v| v.as_f64()).map(|v| v as f32);
     let width_locked = obj
         .get("width_locked")
         .and_then(|v| v.as_bool())
@@ -254,11 +250,7 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
     match canonical {
         "path" => Ok(Payload::Path(VectorPath::rectangle(120.0, 80.0, 0.0))),
         "text" => Ok(Payload::Text(Text::new(""))),
-        "code_block" => Ok(Payload::CodeBlock(CodeBlock::new(
-            "",
-            "rust",
-            "snippet.rs",
-        ))),
+        "code_block" => Ok(Payload::CodeBlock(CodeBlock::new("", "rust", "snippet.rs"))),
         "markdown" => Ok(Payload::Markdown(Markdown::new("", "note.md"))),
         "bookmark" => Ok(Payload::Bookmark(Bookmark::new(
             "Bookmark",
@@ -278,6 +270,10 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
         "line" => Ok(Payload::Line(
             Line::from_endpoints(Vec2::ZERO, Vec2::new(120.0, 0.0), Rgba::BLACK, 2.0).0,
         )),
+        "flow" => Ok(Payload::Flow(Flow::new(
+            FlowEnd::Canvas(Vec2::ZERO),
+            FlowEnd::Canvas(Vec2::new(120.0, 0.0)),
+        ))),
         "draw" => Ok(Payload::Draw(Draw {
             strokes: vec![DrawStroke {
                 points: vec![Vec2::ZERO, Vec2::new(1.0, 0.0)],
@@ -350,6 +346,17 @@ pub fn payload_from_kind_and_json(
         return non_node_parts_to_payload(canonical, base, document);
     }
 
+    if canonical == "flow" {
+        let Payload::Flow(default_flow) = default_payload_for_kind(canonical)? else {
+            unreachable!("flow default");
+        };
+        let mut base = crate::flow_to_json(document, &default_flow);
+        if !data.is_null() {
+            crate::flow_json_merge_patch(&mut base, data);
+        }
+        return crate::flow_from_json(document, base).map(Payload::Flow);
+    }
+
     let default_payload = default_payload_for_kind(canonical)?;
     let (_, mut base) = payload_to_json(&default_payload);
     if !data.is_null() {
@@ -375,6 +382,11 @@ pub fn patch_existing_payload(
             "cannot patch group payload directly; use set_size, make_clipping_mask, or release_clipping_mask"
                 .to_string(),
         );
+    }
+    if let Payload::Flow(flow) = existing {
+        let mut base = crate::flow_to_json(document, flow);
+        crate::flow_json_merge_patch(&mut base, patch);
+        return crate::flow_from_json(document, base).map(Payload::Flow);
     }
     let (kind, mut base) = payload_to_json(existing);
     if let Payload::Node(node) = existing {
@@ -453,6 +465,8 @@ pub struct DocumentInspect {
     pub meta: BTreeMap<String, serde_json::Value>,
     pub items: Vec<ObjectInspect>,
     pub wires: Vec<WireInspect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<FlowInspect>,
 }
 
 /// Catalog description for one built-in [`NodeKind`].
@@ -496,7 +510,10 @@ pub fn inspect_object(doc: &Document, id: ObjectId, include_data: bool) -> Optio
         other => payload_kind(other).to_string(),
     };
     let data = if include_data {
-        Some(payload_to_json(&payload).1)
+        Some(match &payload {
+            Payload::Flow(flow) => crate::flow_to_json(doc, flow),
+            other => payload_to_json(other).1,
+        })
     } else {
         None
     };
@@ -556,7 +573,164 @@ pub fn inspect_document(doc: &Document, include_data: bool) -> DocumentInspect {
         meta: doc.meta().clone(),
         items,
         wires,
+        flows: inspect_flows(doc),
     }
+}
+
+/// Pointer spot of an [`FlowEndInspect`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FlowPointerInspect {
+    pub u: f32,
+    pub v: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One end of a flow as an AI-readable reference (no payload data).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum FlowEndInspect {
+    Object {
+        key: String,
+        name: String,
+        kind: String,
+        /// Stored anchor spec (`"auto4"`, `"auto8"`, `"ne"`, `"free:u,v"`).
+        anchor: String,
+        /// Side the curve attaches to after auto-resolution (`"n"`, `"se"`, or `"free"`).
+        side: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pointer: Option<FlowPointerInspect>,
+    },
+    Point {
+        point: [f32; 2],
+    },
+}
+
+/// Relationship edge drawn by a flow object.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FlowInspect {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// `"forward"`, `"backward"`, `"both"`, or `"none"`, from the arrowheads.
+    pub direction: &'static str,
+    pub from: FlowEndInspect,
+    pub to: FlowEndInspect,
+}
+
+fn flow_side_name(port_uv: Vec2) -> &'static str {
+    crate::data::Compass8::ALL
+        .into_iter()
+        .find(|side| {
+            let uv = side.uv();
+            (uv.x - port_uv.x).abs() < 1e-4 && (uv.y - port_uv.y).abs() < 1e-4
+        })
+        .map_or("free", |side| side.as_str())
+}
+
+/// Every flow in back-to-front order as a relationship graph keyed by object keys.
+pub fn inspect_flows(doc: &Document) -> Vec<FlowInspect> {
+    let mut flows = Vec::new();
+    for id in doc.flow_ids() {
+        let (Some(object), Some(Payload::Flow(flow))) =
+            (doc.object(id), doc.object_payload_ref(id))
+        else {
+            continue;
+        };
+        let Some(geometry) = doc.resolve_flow(id) else {
+            continue;
+        };
+        let end_inspect = |side: crate::data::FlowSide| {
+            let endpoint = geometry.endpoint(side);
+            match flow.end(side) {
+                crate::data::FlowEnd::Object {
+                    target,
+                    anchor,
+                    pointer,
+                } => {
+                    let target_obj = doc.object(*target);
+                    FlowEndInspect::Object {
+                        key: target_obj.map(|o| o.key().to_string()).unwrap_or_default(),
+                        name: target_obj.map(|o| o.name().to_string()).unwrap_or_default(),
+                        kind: doc
+                            .object_payload_ref(*target)
+                            .map_or("", payload_kind)
+                            .to_string(),
+                        anchor: anchor.spec(),
+                        side: flow_side_name(endpoint.port_uv).to_string(),
+                        pointer: pointer.as_ref().map(|p| FlowPointerInspect {
+                            u: p.u,
+                            v: p.v,
+                            note: p.note.as_deref().map(str::to_owned),
+                        }),
+                    }
+                }
+                crate::data::FlowEnd::Canvas(_) => FlowEndInspect::Point {
+                    point: [endpoint.point.x, endpoint.point.y],
+                },
+            }
+        };
+        flows.push(FlowInspect {
+            key: object.key().to_string(),
+            label: flow.label.as_deref().map(str::to_owned),
+            direction: match (flow.arrow_start, flow.arrow_end) {
+                (false, true) => "forward",
+                (true, false) => "backward",
+                (true, true) => "both",
+                (false, false) => "none",
+            },
+            from: end_inspect(crate::data::FlowSide::Start),
+            to: end_inspect(crate::data::FlowSide::End),
+        });
+    }
+    flows
+}
+
+fn flow_end_text(end: &FlowEndInspect) -> String {
+    match end {
+        FlowEndInspect::Object {
+            key,
+            name,
+            kind,
+            side,
+            pointer,
+            ..
+        } => {
+            let mut text = format!("{key} {name:?} ({kind}) .{}", side.to_uppercase());
+            if let Some(p) = pointer {
+                text.push_str(&format!(" @({:.2},{:.2})", p.u, p.v));
+                if let Some(note) = &p.note {
+                    text.push_str(&format!(" {note:?}"));
+                }
+            }
+            text
+        }
+        FlowEndInspect::Point { point } => format!("({:.0},{:.0})", point[0], point[1]),
+    }
+}
+
+/// Token-light text form of [`inspect_flows`], one relationship per line:
+/// `flow k_f1 "calls": k_a "Login" (text) .E --> k_b "Shot" (image) .W @(0.32,0.61) "Submit"`.
+pub fn flows_text(flows: &[FlowInspect]) -> String {
+    let mut out = String::new();
+    for flow in flows {
+        let arrow = match flow.direction {
+            "forward" => "-->",
+            "backward" => "<--",
+            "both" => "<->",
+            _ => "---",
+        };
+        out.push_str(&format!("flow {}", flow.key));
+        if let Some(label) = &flow.label {
+            out.push_str(&format!(" {label:?}"));
+        }
+        out.push_str(&format!(
+            ": {} {arrow} {}\n",
+            flow_end_text(&flow.from),
+            flow_end_text(&flow.to)
+        ));
+    }
+    out
 }
 
 /// Lists every built-in [`NodeKind`] in [`NodeKind::ALL`] with default params, output defaults, and sockets.
@@ -566,7 +740,8 @@ pub fn node_catalog() -> Vec<NodeCatalogEntry> {
         .map(|nk| {
             let node = NodePayload::new(nk);
             let (_, _, default_params, output) = node_to_serde_parts(&node);
-            let output_defaults = output.map(|o| serde_json::to_value(o).expect("serialize output"));
+            let output_defaults =
+                output.map(|o| serde_json::to_value(o).expect("serialize output"));
             let sockets = sockets_for_payload(&Payload::Node(node));
             NodeCatalogEntry {
                 kind: nk.as_str().to_string(),
@@ -819,7 +994,10 @@ mod tests {
 
     #[test]
     fn base64_decoder_handles_standard_urlsafe_and_whitespace() {
-        assert_eq!(decode_base64("SGVsbG8sIER1Y2t4IQ==").unwrap(), b"Hello, Duckx!");
+        assert_eq!(
+            decode_base64("SGVsbG8sIER1Y2t4IQ==").unwrap(),
+            b"Hello, Duckx!"
+        );
         assert_eq!(decode_base64("SGVs\nbG8\t").unwrap(), b"Hello");
         assert_eq!(decode_base64("-_8").unwrap(), vec![0xfb, 0xff]);
         assert!(decode_base64("a").is_err());

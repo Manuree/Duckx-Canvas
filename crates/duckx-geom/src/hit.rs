@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, Point, Rect, Shape};
 
-use crate::path::{FillRule, PathData};
+use crate::path::{FillRule, PathData, StrokeAlign};
 
 /// Nearest point hit on a [`PathData`] contour segment.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +41,48 @@ pub fn stroke_contains(path: &BezPath, width: f64, tol: f64, p: Point) -> bool {
     let margin = width.max(0.0) * 0.5 + tol.max(0.0);
     let quick = path.bounding_box().inflate(margin, margin);
     quick.contains(p) && distance_to_outline(path, p) <= margin
+}
+
+/// Returns `true` when `p` falls within the aligned stroke band of a closed `path`.
+///
+/// For `StrokeAlign::Center`, matches [`stroke_contains`]. For `Inner` and `Outer`,
+/// tests the `width`-wide band inside or outside the `fill_rule`-filled region
+/// (plus `tol` grab margin along the contour).
+pub fn stroke_contains_aligned(
+    path: &BezPath,
+    fill_rule: FillRule,
+    width: f64,
+    align: StrokeAlign,
+    tol: f64,
+    p: Point,
+) -> bool {
+    match align {
+        StrokeAlign::Center => stroke_contains(path, width, tol, p),
+        StrokeAlign::Inner => {
+            let w = width.max(0.0);
+            let t = tol.max(0.0);
+            if !path.bounding_box().inflate(t, t).contains(p) {
+                return false;
+            }
+            let dist = distance_to_outline(path, p);
+            if dist <= t {
+                return true;
+            }
+            dist <= w + t && fill_contains(path, fill_rule, p)
+        }
+        StrokeAlign::Outer => {
+            let w = width.max(0.0);
+            let t = tol.max(0.0);
+            if !path.bounding_box().inflate(w + t, w + t).contains(p) {
+                return false;
+            }
+            let dist = distance_to_outline(path, p);
+            if dist <= t {
+                return true;
+            }
+            dist <= w + t && !fill_contains(path, fill_rule, p)
+        }
+    }
 }
 
 /// Finds the closest point on any segment of `path` to `p`.

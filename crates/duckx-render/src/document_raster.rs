@@ -33,6 +33,7 @@ pub fn is_rasterizable(payload: &Payload) -> bool {
             | Payload::Svg(_)
             | Payload::Text(_)
             | Payload::Line(_)
+            | Payload::Flow(_)
             | Payload::Draw(_)
             | Payload::ComicGrid(_)
             | Payload::Group(_)
@@ -804,6 +805,7 @@ fn collect_document_raster_items_with_mode(
     decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
 ) -> Result<CollectedRasterItems, String> {
     let mut items = Vec::with_capacity(ids.len());
+    let mut pins = Vec::new();
     let mut names = Vec::with_capacity(ids.len());
     let mut common_parent: Option<Option<ObjectId>> = None;
     let mut has_text = false;
@@ -853,6 +855,36 @@ fn collect_document_raster_items_with_mode(
             continue;
         }
 
+        if let Payload::Flow(flow) = &payload {
+            if let Some(geometry) = document.resolve_flow(id) {
+                items.push(RasterItem {
+                    transform: Transform2D::IDENTITY,
+                    kind: RasterItemKind::Flow {
+                        points: geometry.control_points(),
+                        stroke: flow.stroke,
+                        stroke_width: flow.stroke_width,
+                        dashed: flow.stroke_dashed,
+                        dash_length: flow.stroke_dash_length,
+                        dash_gap: flow.stroke_dash_gap,
+                        arrow_start: flow.arrow_visible(duckx_core::FlowSide::Start),
+                        arrow_end: flow.arrow_visible(duckx_core::FlowSide::End),
+                        arrow_size_ratio: flow.arrow_size_ratio,
+                    },
+                });
+                for (index, at) in geometry.pins().enumerate() {
+                    pins.push(RasterItem {
+                        transform: Transform2D::IDENTITY,
+                        kind: RasterItemKind::FlowPin {
+                            at,
+                            index: index as u32 + 1,
+                            color: flow.stroke,
+                        },
+                    });
+                }
+            }
+            continue;
+        }
+
         if let Some(kind) = raster_item_kind_for_payload(
             document,
             &payload,
@@ -869,6 +901,7 @@ fn collect_document_raster_items_with_mode(
             });
         }
     }
+    items.extend(pins);
 
     Ok(CollectedRasterItems {
         items,
@@ -917,7 +950,12 @@ pub fn rasterize_document_objects(
     } else {
         target_ids.to_vec()
     };
-    let resolved = resolve_export_ids(document, raw_ids, options.include_cards_and_frames);
+    let mut resolved = resolve_export_ids(document, raw_ids, options.include_cards_and_frames);
+    resolved.sort_by_key(|id| match document.object_payload_ref(*id) {
+        Some(Payload::Frame(_)) => 0u8,
+        Some(Payload::Flow(_)) => 1,
+        _ => 2,
+    });
     if resolved.is_empty() {
         return Err("No rasterizable objects found".to_string());
     }
@@ -970,6 +1008,104 @@ mod tests {
         assert!(out.pixel_width >= 64);
         assert!(out.pixel_height >= 32);
         assert!(out.encoded_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn flow_curve_hides_behind_a_shape_and_the_pin_sits_on_the_image() {
+        use std::io::Cursor;
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut rgba = image::RgbaImage::new(4, 4);
+        for pixel in rgba.pixels_mut() {
+            *pixel = image::Rgba([0, 180, 0, 255]);
+        }
+        let mut bytes = Vec::new();
+        rgba.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let OpResult::Done(image_id) = session.exec(AddObject {
+            name: "Shot".into(),
+            object: NewObject::Image {
+                width: 80.0,
+                height: 80.0,
+                bytes,
+            },
+            transform: Transform2D {
+                translation: Vec2::new(120.0, 60.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("image");
+        };
+        let mut cover = VectorPath::rectangle(50.0, 50.0, 0.0);
+        cover.fill = Some(Rgba::new(0.9, 0.1, 0.1, 1.0));
+        cover.stroke_width = 0.0;
+        let OpResult::Done(_) = session.exec(AddObject {
+            name: "Cover".into(),
+            object: NewObject::Path(cover),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 75.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("cover");
+        };
+        let mut flow = duckx_core::Flow::new(
+            duckx_core::FlowEnd::Canvas(Vec2::new(0.0, 100.0)),
+            duckx_core::FlowEnd::Object {
+                target: image_id,
+                anchor: duckx_core::FlowAnchor::Four(None),
+                pointer: Some(
+                    duckx_core::FlowPointer::new(0.5, 0.5).with_note(Some("center".into())),
+                ),
+            },
+        );
+        flow.stroke = Rgba::new(0.1, 0.2, 0.9, 1.0);
+        flow.stroke_width = 8.0;
+        flow.arrow_end = false;
+        let OpResult::Done(_) = session.exec(duckx_core::AddFlow {
+            name: "f".into(),
+            flow,
+        }) else {
+            panic!("flow");
+        };
+        let out = rasterize_document_objects(
+            session.document(),
+            &[],
+            &DocumentRasterOptions {
+                background: Some(Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                ..DocumentRasterOptions::default()
+            },
+        )
+        .expect("raster");
+        let png = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let sample = |world: Vec2| {
+            let x = ((world.x - out.world_bounds.min.x) / out.world_bounds.width()
+                * (png.width() as f32 - 1.0))
+                .round() as u32;
+            let y = ((world.y - out.world_bounds.min.y) / out.world_bounds.height()
+                * (png.height() as f32 - 1.0))
+                .round() as u32;
+            png.get_pixel(x.min(png.width() - 1), y.min(png.height() - 1))
+                .0
+        };
+        let covered = sample(Vec2::new(40.0, 100.0));
+        assert!(
+            covered[0] > covered[2] + 40,
+            "shape should cover the curve, got {covered:?}"
+        );
+        let corner = sample(Vec2::new(128.0, 68.0));
+        assert!(
+            corner[1] > corner[0] + 40,
+            "image corner stays green, got {corner:?}"
+        );
+        let pin = sample(Vec2::new(160.0, 100.0));
+        assert!(
+            pin[0] > 200 && pin[1] > 200 && pin[2] > 200,
+            "pin sits on the image, got {pin:?}"
+        );
     }
 
     #[test]

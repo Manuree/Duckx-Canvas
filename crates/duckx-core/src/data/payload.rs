@@ -119,6 +119,7 @@ pub struct VectorPath {
     pub stroke_cap: duckx_geom::StrokeCap,
     pub stroke_join: duckx_geom::StrokeJoin,
     pub stroke_miter_limit: f32,
+    pub stroke_align: duckx_geom::StrokeAlign,
     pub border_dashed: bool,
     pub border_dash_length: f32,
     pub border_dash_gap: f32,
@@ -161,6 +162,7 @@ impl VectorPath {
             stroke_cap: duckx_geom::StrokeCap::default(),
             stroke_join: duckx_geom::StrokeJoin::default(),
             stroke_miter_limit: 4.0,
+            stroke_align: duckx_geom::StrokeAlign::default(),
             border_dashed: false,
             border_dash_length: 6.0,
             border_dash_gap: 6.0,
@@ -468,6 +470,118 @@ impl VectorPath {
             .subpath(0)
             .map(|sp| sp.points.iter().copied().map(PathPoint::from).collect())
             .unwrap_or_default()
+    }
+
+    pub fn has_closed_contours(&self) -> bool {
+        self.geometry.subpaths.iter().any(|sp| sp.closed)
+    }
+
+    pub fn has_open_contours(&self) -> bool {
+        self.geometry.subpaths.iter().any(|sp| !sp.closed)
+    }
+
+    pub fn all_contours_closed(&self) -> bool {
+        !self.geometry.subpaths.is_empty() && self.geometry.subpaths.iter().all(|sp| sp.closed)
+    }
+
+    /// Outward padding beyond tight curve bounds needed for rasterization of the stroke.
+    pub fn stroke_outward_pad(&self) -> f32 {
+        if !self.stroke_width.is_finite() || self.stroke_width <= 0.0 || self.stroke.a <= 0.001 {
+            return 0.0;
+        }
+        match self.stroke_align {
+            duckx_geom::StrokeAlign::Center => self.stroke_width * 0.5,
+            duckx_geom::StrokeAlign::Inner => {
+                if self.has_open_contours() {
+                    self.stroke_width * 0.5
+                } else {
+                    0.0
+                }
+            }
+            duckx_geom::StrokeAlign::Outer => {
+                if self.has_closed_contours() {
+                    self.stroke_width
+                } else {
+                    self.stroke_width * 0.5
+                }
+            }
+        }
+    }
+
+    fn stroke_style(&self) -> duckx_pathops::StrokeStyle {
+        let dash = if self.border_dashed {
+            let len = if self.border_dash_length > 0.0 {
+                f64::from(self.border_dash_length)
+            } else {
+                6.0
+            };
+            let gap = if self.border_dash_gap > 0.0 {
+                f64::from(self.border_dash_gap)
+            } else {
+                4.0
+            };
+            Some((len, gap))
+        } else {
+            None
+        };
+        duckx_pathops::StrokeStyle {
+            width: f64::from(self.stroke_width),
+            cap: self.stroke_cap,
+            join: self.stroke_join,
+            miter_limit: f64::from(self.stroke_miter_limit),
+            align: self.stroke_align,
+            dash,
+        }
+    }
+
+    fn compute_stroke_geometry(
+        &self,
+        scale: Vec2,
+        include_center: bool,
+        require_visible_stroke: bool,
+    ) -> Option<duckx_geom::PathData> {
+        if !self.stroke_width.is_finite() || self.stroke_width <= 0.0 {
+            return None;
+        }
+        if require_visible_stroke && self.stroke.a <= 0.001 {
+            return None;
+        }
+        if !include_center
+            && (self.stroke_align == duckx_geom::StrokeAlign::Center || !self.has_closed_contours())
+        {
+            return None;
+        }
+        let sx = if scale.x.is_finite() && scale.x.abs() > 1e-4 {
+            f64::from(scale.x.abs())
+        } else {
+            1.0
+        };
+        let sy = if scale.y.is_finite() && scale.y.abs() > 1e-4 {
+            f64::from(scale.y.abs())
+        } else {
+            1.0
+        };
+        let resolved = self.resolved_geometry(scale);
+        let to_world = duckx_geom::Affine::scale_non_uniform(sx, sy);
+        let scaled = resolved.transformed(to_world);
+        let outlined =
+            duckx_pathops::outline_stroke_with_style(&scaled, self.stroke_style(), 0.25).ok()?;
+        let to_local = duckx_geom::Affine::scale_non_uniform(1.0 / sx, 1.0 / sy);
+        Some(outlined.transformed(to_local))
+    }
+
+    /// Filled stroke band in local space for `Inner` / `Outer` strokes on paths with closed contours.
+    ///
+    /// Returns `None` for `Center` strokes, invisible/zero-width strokes, or paths with no closed contours.
+    /// May return `Some(empty)` when a degenerate zero-area closed path has `Inner` stroke.
+    pub fn resolved_stroke_geometry(&self, scale: Vec2) -> Option<duckx_geom::PathData> {
+        self.compute_stroke_geometry(scale, false, true)
+    }
+
+    /// Filled stroke outline in local space for the `OutlineStroke` operator (any alignment).
+    pub fn outline_stroke_geometry(&self, scale: Vec2) -> Option<duckx_geom::PathData> {
+        self.compute_stroke_geometry(scale, true, false)
+            .filter(|geom| geom.is_valid())
     }
 
     /// Axis-aligned bounds of anchors and handle endpoints across all contours.
@@ -1593,6 +1707,7 @@ pub enum Payload {
     Draw(Draw),
     Line(Line),
     Node(crate::data::NodePayload),
+    Flow(crate::data::Flow),
 }
 
 impl Payload {
@@ -1615,6 +1730,7 @@ impl Payload {
             Payload::Draw(draw) => Vec2::new(draw.size.x.max(1.0), draw.size.y.max(1.0)),
             Payload::Line(line) => line.size(),
             Payload::Node(node) => Vec2::new(node.width, node.height),
+            Payload::Flow(_) => Vec2::ZERO,
         }
     }
 
@@ -1634,7 +1750,8 @@ impl Payload {
             | Payload::Group(_)
             | Payload::Draw(_)
             | Payload::Line(_)
-            | Payload::Node(_) => None,
+            | Payload::Node(_)
+            | Payload::Flow(_) => None,
             Payload::Image(image) => Some(image.asset),
             Payload::Svg(svg) => Some(svg.asset),
         }
@@ -1659,7 +1776,8 @@ impl Payload {
             | Payload::AsciiArtboard(_)
             | Payload::Draw(_)
             | Payload::Line(_)
-            | Payload::Node(_) => {}
+            | Payload::Node(_)
+            | Payload::Flow(_) => {}
         }
     }
 
@@ -1670,7 +1788,8 @@ impl Payload {
             | Payload::Image(_)
             | Payload::Svg(_)
             | Payload::Draw(_)
-            | Payload::Line(_) => ResizeMode::TransformScale,
+            | Payload::Line(_)
+            | Payload::Flow(_) => ResizeMode::TransformScale,
             Payload::Text(_)
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
@@ -1688,7 +1807,7 @@ impl Payload {
 
     /// Whether this object kind exposes interactive corner/edge resize handles.
     pub fn supports_resize(&self) -> bool {
-        !matches!(self, Payload::Bookmark(_))
+        !matches!(self, Payload::Bookmark(_) | Payload::Flow(_))
     }
 
     /// Axes a `[W] lock [H]` field can change.
@@ -1701,7 +1820,7 @@ impl Payload {
     /// and groups (handle resize scales the members; there is no W/H field).
     pub fn dimension_axes(&self) -> Option<DimensionAxes> {
         match self {
-            Payload::Bookmark(_) | Payload::Line(_) | Payload::Group(_) => None,
+            Payload::Bookmark(_) | Payload::Line(_) | Payload::Group(_) | Payload::Flow(_) => None,
             Payload::Node(node) => Some(DimensionAxes {
                 width: true,
                 height: node.kind() == super::NodeKind::ImageOutput,
@@ -1753,7 +1872,8 @@ impl Payload {
             | Payload::ComicGrid(_)
             | Payload::Frame(_)
             | Payload::Group(_)
-            | Payload::Node(_) => false,
+            | Payload::Node(_)
+            | Payload::Flow(_) => false,
         }
     }
 
@@ -1788,7 +1908,8 @@ impl Payload {
             | Payload::Image(_)
             | Payload::Svg(_)
             | Payload::Draw(_)
-            | Payload::Line(_) => {}
+            | Payload::Line(_)
+            | Payload::Flow(_) => {}
         }
     }
 
@@ -1870,6 +1991,7 @@ impl Payload {
                     factor,
                 );
             }
+            Payload::Flow(flow) => flow.scale_parameters(factor),
             Payload::Image(_) | Payload::Svg(_) | Payload::Group(_) => {}
         }
     }

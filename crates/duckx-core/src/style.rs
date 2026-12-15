@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ObjectId;
-use crate::data::{ComicGrid, Document, Draw, Line, Payload, Rgba, Text, TextAlign, VectorPath};
+use crate::data::{
+    ComicGrid, Document, Draw, Flow, Line, Payload, Rgba, Text, TextAlign, VectorPath,
+};
+use crate::{ObjectId, StrokeAlign};
 
 fn default_dash_value() -> f32 {
     6.0
@@ -24,6 +26,8 @@ pub struct RecentShapesStyle {
     pub stroke: Rgba,
     pub border_width: f32,
     #[serde(default)]
+    pub stroke_align: StrokeAlign,
+    #[serde(default)]
     pub border_dashed: bool,
     #[serde(default = "default_dash_value")]
     pub border_dash_length: f32,
@@ -39,6 +43,7 @@ impl Default for RecentShapesStyle {
             fill: Rgba::new(0.969, 0.6, 0.369, 0.24),
             stroke: Rgba::new(0.251, 0.263, 0.298, 1.0),
             border_width: 2.0,
+            stroke_align: StrokeAlign::Center,
             border_dashed: false,
             border_dash_length: 6.0,
             border_dash_gap: 6.0,
@@ -180,6 +185,37 @@ impl Default for RecentComicGridStyle {
     }
 }
 
+/// Last-used style for Flow connectors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentFlowStyle {
+    pub stroke: Rgba,
+    pub stroke_width: f32,
+    pub arrow_start: bool,
+    pub arrow_end: bool,
+    pub arrow_size_ratio: f32,
+    #[serde(default)]
+    pub stroke_dashed: bool,
+    #[serde(default = "default_dash_value")]
+    pub stroke_dash_length: f32,
+    #[serde(default = "default_dash_value")]
+    pub stroke_dash_gap: f32,
+}
+
+impl Default for RecentFlowStyle {
+    fn default() -> Self {
+        Self {
+            stroke: Flow::DEFAULT_STROKE,
+            stroke_width: Flow::DEFAULT_STROKE_WIDTH,
+            arrow_start: false,
+            arrow_end: true,
+            arrow_size_ratio: Flow::DEFAULT_ARROW_SIZE_RATIO,
+            stroke_dashed: false,
+            stroke_dash_length: 6.0,
+            stroke_dash_gap: 6.0,
+        }
+    }
+}
+
 /// Last-used object styles per tool family, persisted across sessions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecentStyles {
@@ -193,6 +229,8 @@ pub struct RecentStyles {
     pub text: RecentTextStyle,
     #[serde(default)]
     pub comic_grid: RecentComicGridStyle,
+    #[serde(default)]
+    pub flow: RecentFlowStyle,
 }
 
 impl RecentStyles {
@@ -203,6 +241,7 @@ impl RecentStyles {
                 self.shapes.fill = path.fill.unwrap_or(fallback_path_fill);
                 self.shapes.stroke = path.stroke;
                 self.shapes.border_width = path.stroke_width;
+                self.shapes.stroke_align = path.stroke_align;
                 self.shapes.border_dashed = path.border_dashed;
                 self.shapes.border_dash_length = path.border_dash_length;
                 self.shapes.border_dash_gap = path.border_dash_gap;
@@ -262,6 +301,16 @@ impl RecentStyles {
                 self.comic_grid.radius = grid.corner_radius;
                 self.comic_grid.gap = grid.gap;
             }
+            Payload::Flow(flow) => {
+                self.flow.stroke = flow.stroke;
+                self.flow.stroke_width = flow.stroke_width;
+                self.flow.arrow_start = flow.arrow_start;
+                self.flow.arrow_end = flow.arrow_end;
+                self.flow.arrow_size_ratio = flow.arrow_size_ratio;
+                self.flow.stroke_dashed = flow.stroke_dashed;
+                self.flow.stroke_dash_length = flow.stroke_dash_length;
+                self.flow.stroke_dash_gap = flow.stroke_dash_gap;
+            }
             Payload::Image(_)
             | Payload::Svg(_)
             | Payload::CodeBlock(_)
@@ -312,6 +361,19 @@ impl RecentStyles {
         }
     }
 
+    /// Applies the recent flow style to a newly created [`Flow`].
+    pub fn apply_to_flow(&self, flow: &mut Flow) {
+        let f = &self.flow;
+        flow.stroke = f.stroke;
+        flow.set_stroke_width(f.stroke_width);
+        flow.arrow_start = f.arrow_start;
+        flow.arrow_end = f.arrow_end;
+        flow.set_arrow_size_ratio(f.arrow_size_ratio);
+        flow.stroke_dashed = f.stroke_dashed;
+        flow.stroke_dash_length = f.stroke_dash_length.clamp(1.0, 256.0);
+        flow.stroke_dash_gap = f.stroke_dash_gap.clamp(1.0, 256.0);
+    }
+
     /// Applies the recent shape style to a newly created `VectorPath`.
     pub fn apply_to_path(&self, path: &mut VectorPath) {
         let s = &self.shapes;
@@ -319,6 +381,7 @@ impl RecentStyles {
             path.fill = Some(s.fill);
             path.stroke = s.stroke;
             path.stroke_width = s.border_width;
+            path.stroke_align = s.stroke_align;
             path.border_dashed = s.border_dashed;
             path.border_dash_length = s.border_dash_length;
             path.border_dash_gap = s.border_dash_gap;
@@ -337,6 +400,7 @@ impl RecentStyles {
             } else {
                 2.0
             };
+            path.stroke_align = StrokeAlign::Center;
             path.border_dashed = s.border_dashed;
             path.border_dash_length = s.border_dash_length;
             path.border_dash_gap = s.border_dash_gap;
@@ -480,6 +544,7 @@ pub fn capture_preset_from_payload(
             fill: path.fill.unwrap_or(fallback_path_fill),
             stroke: path.stroke,
             border_width: path.stroke_width,
+            stroke_align: path.stroke_align,
             border_dashed: path.border_dashed,
             border_dash_length: path.border_dash_length,
             border_dash_gap: path.border_dash_gap,
@@ -539,6 +604,28 @@ pub fn capture_preset_from_payload(
                 }))
             }
         }
+        Payload::Flow(flow) => {
+            if flow.arrow_start || flow.arrow_end {
+                Some(StylePresetPayload::Arrow(RecentArrowStyle {
+                    stroke: flow.stroke,
+                    stroke_width: flow.stroke_width,
+                    arrow_start: flow.arrow_start,
+                    arrow_end: flow.arrow_end,
+                    arrow_size_ratio: flow.arrow_size_ratio,
+                    stroke_dashed: flow.stroke_dashed,
+                    stroke_dash_length: flow.stroke_dash_length,
+                    stroke_dash_gap: flow.stroke_dash_gap,
+                }))
+            } else {
+                Some(StylePresetPayload::DrawLine(RecentDrawLineStyle {
+                    stroke: flow.stroke,
+                    stroke_width: flow.stroke_width,
+                    stroke_dashed: flow.stroke_dashed,
+                    stroke_dash_length: flow.stroke_dash_length,
+                    stroke_dash_gap: flow.stroke_dash_gap,
+                }))
+            }
+        }
         Payload::Image(_)
         | Payload::Svg(_)
         | Payload::CodeBlock(_)
@@ -559,7 +646,7 @@ pub fn capture_preset_from_payload(
 pub fn preset_family_for_payload(payload: &Payload) -> Option<StylePresetFamily> {
     match payload {
         Payload::Path(_) => Some(StylePresetFamily::Shape),
-        Payload::Draw(_) | Payload::Line(_) => Some(StylePresetFamily::Line),
+        Payload::Draw(_) | Payload::Line(_) | Payload::Flow(_) => Some(StylePresetFamily::Line),
         Payload::Text(_) => Some(StylePresetFamily::Text),
         Payload::Image(_)
         | Payload::Svg(_)
@@ -604,6 +691,7 @@ pub fn apply_preset_to_payload(target: &mut Payload, preset: &StylePresetPayload
             path.fill = Some(s.fill);
             path.stroke = s.stroke;
             path.stroke_width = s.border_width;
+            path.stroke_align = s.stroke_align;
             path.border_dashed = s.border_dashed;
             path.border_dash_length = s.border_dash_length;
             path.border_dash_gap = s.border_dash_gap;
@@ -653,6 +741,27 @@ pub fn apply_preset_to_payload(target: &mut Payload, preset: &StylePresetPayload
             line.arrow_start = a.arrow_start;
             line.arrow_end = a.arrow_end;
             line.set_arrow_size_ratio(a.arrow_size_ratio);
+            true
+        }
+        (Payload::Flow(flow), StylePresetPayload::DrawLine(d)) => {
+            flow.stroke = d.stroke;
+            flow.set_stroke_width(d.stroke_width);
+            flow.stroke_dashed = d.stroke_dashed;
+            flow.stroke_dash_length = d.stroke_dash_length.clamp(1.0, 256.0);
+            flow.stroke_dash_gap = d.stroke_dash_gap.clamp(1.0, 256.0);
+            flow.arrow_start = false;
+            flow.arrow_end = false;
+            true
+        }
+        (Payload::Flow(flow), StylePresetPayload::Arrow(a)) => {
+            flow.stroke = a.stroke;
+            flow.set_stroke_width(a.stroke_width);
+            flow.stroke_dashed = a.stroke_dashed;
+            flow.stroke_dash_length = a.stroke_dash_length.clamp(1.0, 256.0);
+            flow.stroke_dash_gap = a.stroke_dash_gap.clamp(1.0, 256.0);
+            flow.arrow_start = a.arrow_start;
+            flow.arrow_end = a.arrow_end;
+            flow.set_arrow_size_ratio(a.arrow_size_ratio);
             true
         }
         (Payload::Text(text), StylePresetPayload::Text(t)) => {
@@ -805,6 +914,9 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         Payload::Svg(svg) => Some(StyleClipboard {
             source: Payload::Svg(svg.clone()),
         }),
+        Payload::Flow(flow) => Some(StyleClipboard {
+            source: Payload::Flow(flow.clone()),
+        }),
         Payload::Image(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
@@ -825,6 +937,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             }
             dst.stroke = src.stroke;
             dst.stroke_width = src.stroke_width;
+            dst.stroke_align = src.stroke_align;
             dst.border_dashed = src.border_dashed;
             dst.border_dash_length = src.border_dash_length;
             dst.border_dash_gap = src.border_dash_gap;
@@ -926,6 +1039,39 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             dst.border_dash_length = src.border_dash_length;
             dst.border_dash_gap = src.border_dash_gap;
             dst.corner_radius = src.corner_radius.max(0.0);
+            true
+        }
+        (Payload::Flow(src), Payload::Flow(dst)) => {
+            dst.stroke = src.stroke;
+            dst.set_stroke_width(src.stroke_width);
+            dst.stroke_dashed = src.stroke_dashed;
+            dst.stroke_dash_length = src.stroke_dash_length.clamp(1.0, 256.0);
+            dst.stroke_dash_gap = src.stroke_dash_gap.clamp(1.0, 256.0);
+            dst.arrow_start = src.arrow_start;
+            dst.arrow_end = src.arrow_end;
+            dst.set_arrow_size_ratio(src.arrow_size_ratio);
+            true
+        }
+        (Payload::Line(src), Payload::Flow(dst)) => {
+            dst.stroke = src.stroke;
+            dst.set_stroke_width(src.stroke_width);
+            dst.stroke_dashed = src.stroke_dashed;
+            dst.stroke_dash_length = src.stroke_dash_length.clamp(1.0, 256.0);
+            dst.stroke_dash_gap = src.stroke_dash_gap.clamp(1.0, 256.0);
+            dst.arrow_start = src.arrow_start;
+            dst.arrow_end = src.arrow_end;
+            dst.set_arrow_size_ratio(src.arrow_size_ratio);
+            true
+        }
+        (Payload::Flow(src), Payload::Line(dst)) => {
+            dst.stroke = src.stroke;
+            dst.set_stroke_width(src.stroke_width);
+            dst.stroke_dashed = src.stroke_dashed;
+            dst.set_dash_length(src.stroke_dash_length);
+            dst.set_dash_gap(src.stroke_dash_gap);
+            dst.arrow_start = src.arrow_start;
+            dst.arrow_end = src.arrow_end;
+            dst.set_arrow_size_ratio(src.arrow_size_ratio);
             true
         }
         (Payload::Line(src), Payload::Line(dst)) => {
@@ -1136,6 +1282,7 @@ enum StyleValue {
     Rgba([i32; 4]),
     F32(i32),
     Bool(bool),
+    StrokeAlign(StrokeAlign),
     TextAlign(TextAlign),
     DocumentTheme(crate::data::DocumentTheme),
     OptionalFontFamily(Option<String>),
@@ -1177,6 +1324,7 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
                     ("fill", q_rgba(path.fill.unwrap_or(fallback_path_fill))),
                     ("stroke", q_rgba(path.stroke)),
                     ("stroke_width", StyleValue::F32(q_f32(path.stroke_width))),
+                    ("stroke_align", StyleValue::StrokeAlign(path.stroke_align)),
                     ("border_dashed", StyleValue::Bool(path.border_dashed)),
                     (
                         "border_dash_length",
@@ -1346,7 +1494,8 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_)
         | Payload::Group(_)
-        | Payload::Node(_) => None,
+        | Payload::Node(_)
+        | Payload::Flow(_) => None,
     }
 }
 
@@ -1408,6 +1557,7 @@ pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
         }
         Payload::Draw(draw) => draw.default_stroke,
         Payload::Line(line) => line.stroke,
+        Payload::Flow(flow) => flow.stroke,
         Payload::ComicGrid(grid) => {
             if grid.fill.a > 0.001 {
                 grid.fill
@@ -1907,5 +2057,64 @@ mod tests {
             objects_sharing_style(&doc, id_a, FALLBACK_ACCENT),
             vec![id_c]
         );
+    }
+
+    #[test]
+    fn flow_supports_recent_style_and_line_presets() {
+        use crate::data::{Flow, FlowEnd};
+
+        let mut flow_a = Flow::new(
+            FlowEnd::Canvas(Vec2::ZERO),
+            FlowEnd::Canvas(Vec2::new(100.0, 0.0)),
+        );
+        flow_a.stroke = RED;
+        flow_a.set_stroke_width(4.0);
+        flow_a.stroke_dashed = true;
+        flow_a.stroke_dash_length = 9.0;
+        flow_a.stroke_dash_gap = 5.0;
+        flow_a.arrow_start = true;
+        flow_a.arrow_end = false;
+        flow_a.set_arrow_size_ratio(7.5);
+
+        let mut recent = RecentStyles::default();
+        recent.capture_from_payload(&Payload::Flow(flow_a.clone()), FALLBACK_ACCENT);
+        assert_eq!(recent.flow.stroke, RED);
+        assert_eq!(recent.flow.stroke_width, 4.0);
+        assert!(recent.flow.arrow_start);
+        assert!(!recent.flow.arrow_end);
+
+        let mut fresh = Flow::new(
+            FlowEnd::Canvas(Vec2::ZERO),
+            FlowEnd::Canvas(Vec2::new(50.0, 50.0)),
+        );
+        recent.apply_to_flow(&mut fresh);
+        assert_eq!(fresh.stroke, RED);
+        assert_eq!(fresh.stroke_width, 4.0);
+        assert!(fresh.stroke_dashed);
+        assert_eq!(fresh.stroke_dash_length, 9.0);
+        assert_eq!(fresh.stroke_dash_gap, 5.0);
+        assert!(fresh.arrow_start);
+        assert!(!fresh.arrow_end);
+        assert_eq!(fresh.arrow_size_ratio, 7.5);
+
+        assert_eq!(
+            preset_family_for_payload(&Payload::Flow(flow_a.clone())),
+            Some(StylePresetFamily::Line)
+        );
+        let preset =
+            capture_preset_from_payload(&Payload::Flow(flow_a.clone()), FALLBACK_ACCENT).unwrap();
+        let mut target = Payload::Flow(Flow::new(
+            FlowEnd::Canvas(Vec2::ZERO),
+            FlowEnd::Canvas(Vec2::new(20.0, 0.0)),
+        ));
+        assert!(apply_preset_to_payload(&mut target, &preset));
+        let Payload::Flow(applied) = target else {
+            panic!("expected flow");
+        };
+        assert_eq!(applied.stroke, RED);
+        assert_eq!(applied.stroke_width, 4.0);
+        assert!(applied.arrow_start);
+        assert!(!applied.arrow_end);
+        assert_eq!(applied.arrow_size_ratio, 7.5);
     }
 }

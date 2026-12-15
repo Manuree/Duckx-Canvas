@@ -9,7 +9,8 @@ use std::time::Instant;
 use duckx_core::{
     Command, CommandResult, Document, DuckxSaveSnapshot, FsPolicy, LintOptions, ObjectId,
     Payload, SaveOptions, SavedView, Session, ShareEncodeOptions, Vec2, decode_node_share_code,
-    encode_nodes_share_code, inspect_document, inspect_object, lint_document, load_duckx_package,
+    encode_nodes_share_code, flows_text, inspect_document, inspect_flows, inspect_object,
+    lint_document, load_duckx_package,
     save_duckx_to_path,
 };
 use serde_json::{Value, json};
@@ -742,8 +743,18 @@ impl McpServer {
                     Err(e) => ToolCallResult::err(e.to_string()),
                 }
             }
+            "flows" => {
+                let flows = inspect_flows(self.session.document());
+                if args.get("text").and_then(Value::as_bool).unwrap_or(false) {
+                    return ToolCallResult::ok_json(json!({ "text": flows_text(&flows) }));
+                }
+                match serde_json::to_value(flows) {
+                    Ok(v) => ToolCallResult::ok_json(json!({ "flows": v })),
+                    Err(e) => ToolCallResult::err(e.to_string()),
+                }
+            }
             other => ToolCallResult::err(format!(
-                "Unknown inspect mode `{other}` (expected summary, full, get, query, lint, schema, sockets, share_encode, share_decode)"
+                "Unknown inspect mode `{other}` (expected summary, full, get, query, lint, schema, sockets, flows, share_encode, share_decode)"
             )),
         }
     }
@@ -1161,14 +1172,15 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "inspect",
-            "description": "Read-only document/object query, deterministic layout linter, schema/socket catalog (includes kind noise), or node share encode/decode.",
+            "description": "Read-only document/object query, deterministic layout linter, schema/socket catalog (includes kind noise), flow relationship graph (`flows`, add `text: true` for one line per edge), or node share encode/decode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["summary", "full", "get", "query", "lint", "schema", "sockets", "share_encode", "share_decode"]
+                        "enum": ["summary", "full", "get", "query", "lint", "schema", "sockets", "flows", "share_encode", "share_decode"]
                     },
+                    "text": { "type": "boolean" },
                     "keys": { "type": "array", "items": { "type": "string" } },
                     "kind": { "type": "string" },
                     "name": { "type": "string" },

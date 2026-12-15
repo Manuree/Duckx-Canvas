@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use cosmic_text::{CacheKey, CacheKeyFlags};
 use duckx_core::{
-    Aabb, AssetId, ComicGrid, Draw, Line, MAX_RASTER_EDGE, OutputImageFormat, Rgba, Text,
-    Transform2D, Vec2, VectorPath, inset_poly, poly_aabb, round_convex_poly,
+    Aabb, AssetId, ComicGrid, Draw, Line, MAX_RASTER_EDGE, OutputImageFormat, Rgba, StrokeAlign,
+    Text, Transform2D, Vec2, VectorPath, inset_poly, poly_aabb, round_convex_poly,
 };
 #[cfg(test)]
 use image::{DynamicImage, ImageFormat, RgbaImage};
@@ -158,6 +158,24 @@ pub enum RasterItemKind {
         default_font_family: String,
     },
     Line(Line),
+    /// World-space cubic connector. The item transform is ignored.
+    Flow {
+        points: [Vec2; 4],
+        stroke: Rgba,
+        stroke_width: f32,
+        dashed: bool,
+        dash_length: f32,
+        dash_gap: f32,
+        arrow_start: bool,
+        arrow_end: bool,
+        arrow_size_ratio: f32,
+    },
+    /// Numbered ring drawn after every object, on the spot a flow points at.
+    FlowPin {
+        at: Vec2,
+        index: u32,
+        color: Rgba,
+    },
     Draw(Draw),
     ComicGrid {
         grid: ComicGrid,
@@ -211,6 +229,22 @@ enum PreparedKind {
         default_font_family: String,
     },
     Line(Line),
+    Flow {
+        points: [Vec2; 4],
+        stroke: Rgba,
+        stroke_width: f32,
+        dashed: bool,
+        dash_length: f32,
+        dash_gap: f32,
+        arrow_start: bool,
+        arrow_end: bool,
+        arrow_size_ratio: f32,
+    },
+    FlowPin {
+        at: Vec2,
+        index: u32,
+        color: Rgba,
+    },
     Draw(Draw),
     ComicGrid {
         grid: ComicGrid,
@@ -241,7 +275,12 @@ pub fn rasterize_items(
     format: RasterFormat,
     extra_fonts: &[RasterTextFont],
 ) -> Result<RasterOutput, String> {
-    rasterize_items_with_options(items, format, extra_fonts, &RasterCompositeOptions::default())
+    rasterize_items_with_options(
+        items,
+        format,
+        extra_fonts,
+        &RasterCompositeOptions::default(),
+    )
 }
 
 /// Rasterizes `items` back-to-front with explicit scale, world padding, and background fill.
@@ -653,6 +692,34 @@ fn draw_prepared_items(
             PreparedKind::Line(line) => {
                 draw_line(pixmap, ctx, item.transform, line);
             }
+            PreparedKind::Flow {
+                points,
+                stroke,
+                stroke_width,
+                dashed,
+                dash_length,
+                dash_gap,
+                arrow_start,
+                arrow_end,
+                arrow_size_ratio,
+            } => {
+                draw_flow(
+                    pixmap,
+                    ctx,
+                    points,
+                    *stroke,
+                    *stroke_width,
+                    *dashed,
+                    *dash_length,
+                    *dash_gap,
+                    *arrow_start,
+                    *arrow_end,
+                    *arrow_size_ratio,
+                );
+            }
+            PreparedKind::FlowPin { at, index, color } => {
+                draw_flow_pin(pixmap, ctx, *at, *index, *color);
+            }
             PreparedKind::Draw(draw) => {
                 draw_ink(pixmap, ctx, item.transform, draw);
             }
@@ -777,6 +844,55 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
             let bounds = line_visual_bounds(transform, line);
             Ok((PreparedKind::Line(line.clone()), bounds))
         }
+        RasterItemKind::Flow {
+            points,
+            stroke,
+            stroke_width,
+            dashed,
+            dash_length,
+            dash_gap,
+            arrow_start,
+            arrow_end,
+            arrow_size_ratio,
+        } => {
+            let mut min = points[0];
+            let mut max = points[0];
+            for point in points {
+                min.x = min.x.min(point.x);
+                min.y = min.y.min(point.y);
+                max.x = max.x.max(point.x);
+                max.y = max.y.max(point.y);
+            }
+            let pad = stroke_width * (1.0 + arrow_size_ratio);
+            Ok((
+                PreparedKind::Flow {
+                    points: *points,
+                    stroke: *stroke,
+                    stroke_width: *stroke_width,
+                    dashed: *dashed,
+                    dash_length: *dash_length,
+                    dash_gap: *dash_gap,
+                    arrow_start: *arrow_start,
+                    arrow_end: *arrow_end,
+                    arrow_size_ratio: *arrow_size_ratio,
+                },
+                Aabb {
+                    min: Vec2::new(min.x - pad, min.y - pad),
+                    max: Vec2::new(max.x + pad, max.y + pad),
+                },
+            ))
+        }
+        RasterItemKind::FlowPin { at, index, color } => Ok((
+            PreparedKind::FlowPin {
+                at: *at,
+                index: *index,
+                color: *color,
+            },
+            Aabb {
+                min: Vec2::new(at.x - 8.0, at.y - 8.0),
+                max: Vec2::new(at.x + 8.0, at.y + 8.0),
+            },
+        )),
         RasterItemKind::Draw(draw) => {
             let bounds = draw_visual_bounds(transform, draw);
             Ok((PreparedKind::Draw(draw.clone()), bounds))
@@ -841,7 +957,23 @@ fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
     .unwrap_or_else(|| transform.world_aabb(size));
     aabb = union_aabb(aabb, transform.world_aabb(size));
     if path.stroke_width > 0.0 && path.stroke.a > 0.001 {
-        aabb = expand_aabb(aabb, path.stroke_width * 0.5 + 1.0);
+        aabb = expand_aabb(aabb, path.stroke_outward_pad() + 1.0);
+        if path.stroke_align == StrokeAlign::Outer
+            && let Some(stroke_geom) = path.resolved_stroke_geometry(transform.scale)
+            && stroke_geom.is_valid()
+        {
+            use duckx_geom::Shape as _;
+            let mut bez = stroke_geom.to_bezpath();
+            bez.apply_affine(transform.to_affine(size));
+            let r = bez.bounding_box();
+            aabb = union_aabb(
+                aabb,
+                Aabb {
+                    min: Vec2::new(r.x0 as f32 - 1.0, r.y0 as f32 - 1.0),
+                    max: Vec2::new(r.x1 as f32 + 1.0, r.y1 as f32 + 1.0),
+                },
+            );
+        }
     }
     aabb
 }
@@ -1234,6 +1366,49 @@ fn build_skia_geometry(
     pb.finish()
 }
 
+fn stroke_skia_path(
+    pixmap: &mut Pixmap,
+    skia_path: &Path,
+    ctx: RasterSpace,
+    vector_path: &VectorPath,
+    width_multiplier: f32,
+) {
+    let mut paint = Paint::default();
+    paint.set_color(skia_color(vector_path.stroke));
+    paint.anti_alias = true;
+    let line_cap = match vector_path.stroke_cap {
+        duckx_core::StrokeCap::Butt => LineCap::Butt,
+        duckx_core::StrokeCap::Round => LineCap::Round,
+        duckx_core::StrokeCap::Square => LineCap::Square,
+    };
+    let line_join = match vector_path.stroke_join {
+        duckx_core::StrokeJoin::Miter => LineJoin::Miter,
+        duckx_core::StrokeJoin::Round => LineJoin::Round,
+        duckx_core::StrokeJoin::Bevel => LineJoin::Bevel,
+    };
+    let mut stroke = Stroke {
+        width: (vector_path.stroke_width * width_multiplier * ctx.stroke_scale).max(0.5),
+        line_cap,
+        line_join,
+        miter_limit: vector_path.stroke_miter_limit.max(1.0),
+        ..Stroke::default()
+    };
+    if vector_path.border_dashed {
+        let dash = if vector_path.border_dash_length > 0.0 {
+            vector_path.border_dash_length
+        } else {
+            6.0
+        } * ctx.stroke_scale;
+        let gap = if vector_path.border_dash_gap > 0.0 {
+            vector_path.border_dash_gap
+        } else {
+            4.0
+        } * ctx.stroke_scale;
+        stroke.dash = StrokeDash::new(vec![dash.max(0.5), gap.max(0.5)], 0.0);
+    }
+    pixmap.stroke_path(skia_path, &paint, &stroke, SkiaTransform::identity(), None);
+}
+
 fn draw_path(
     pixmap: &mut Pixmap,
     ctx: RasterSpace,
@@ -1247,14 +1422,37 @@ fn draw_path(
     };
 
     let fill = vector_path.fill.unwrap_or(fallback_fill);
-    if fill.a > 0.001 {
+    let has_fill = fill.a > 0.001;
+    let has_stroke = vector_path.stroke_width > 0.0 && vector_path.stroke.a > 0.001;
+    let fill_rule = match resolved.fill_rule {
+        duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
+        duckx_core::FillRule::NonZero => FillRule::Winding,
+    };
+
+    // Seamless fast path: an opaque closed fill painted over a 2x centered stroke leaves zero AA seam.
+    if has_stroke
+        && vector_path.stroke_align == StrokeAlign::Outer
+        && fill.a >= 0.999
+        && vector_path.all_contours_closed()
+    {
+        stroke_skia_path(pixmap, &skia_path, ctx, vector_path, 2.0);
         let mut paint = Paint::default();
         paint.set_color(skia_color(fill));
         paint.anti_alias = true;
-        let fill_rule = match resolved.fill_rule {
-            duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
-            duckx_core::FillRule::NonZero => FillRule::Winding,
-        };
+        pixmap.fill_path(
+            &skia_path,
+            &paint,
+            fill_rule,
+            SkiaTransform::identity(),
+            None,
+        );
+        return;
+    }
+
+    if has_fill {
+        let mut paint = Paint::default();
+        paint.set_color(skia_color(fill));
+        paint.anti_alias = true;
         pixmap.fill_path(
             &skia_path,
             &paint,
@@ -1264,41 +1462,31 @@ fn draw_path(
         );
     }
 
-    if vector_path.stroke_width > 0.0 && vector_path.stroke.a > 0.001 {
-        let mut paint = Paint::default();
-        paint.set_color(skia_color(vector_path.stroke));
-        paint.anti_alias = true;
-        let line_cap = match vector_path.stroke_cap {
-            duckx_core::StrokeCap::Butt => LineCap::Butt,
-            duckx_core::StrokeCap::Round => LineCap::Round,
-            duckx_core::StrokeCap::Square => LineCap::Square,
-        };
-        let line_join = match vector_path.stroke_join {
-            duckx_core::StrokeJoin::Miter => LineJoin::Miter,
-            duckx_core::StrokeJoin::Round => LineJoin::Round,
-            duckx_core::StrokeJoin::Bevel => LineJoin::Bevel,
-        };
-        let mut stroke = Stroke {
-            width: (vector_path.stroke_width * ctx.stroke_scale).max(0.5),
-            line_cap,
-            line_join,
-            miter_limit: vector_path.stroke_miter_limit.max(1.0),
-            ..Stroke::default()
-        };
-        if vector_path.border_dashed {
-            let dash = if vector_path.border_dash_length > 0.0 {
-                vector_path.border_dash_length
-            } else {
-                6.0
-            } * ctx.stroke_scale;
-            let gap = if vector_path.border_dash_gap > 0.0 {
-                vector_path.border_dash_gap
-            } else {
-                4.0
-            } * ctx.stroke_scale;
-            stroke.dash = StrokeDash::new(vec![dash.max(0.5), gap.max(0.5)], 0.0);
+    if has_stroke {
+        if vector_path.stroke_align != StrokeAlign::Center {
+            if let Some(stroke_geom) = vector_path.resolved_stroke_geometry(transform.scale) {
+                if let Some(stroke_skia) =
+                    build_skia_geometry(ctx, transform, &stroke_geom, vector_path.size())
+                {
+                    let mut paint = Paint::default();
+                    paint.set_color(skia_color(vector_path.stroke));
+                    paint.anti_alias = true;
+                    let stroke_fill_rule = match stroke_geom.fill_rule {
+                        duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
+                        duckx_core::FillRule::NonZero => FillRule::Winding,
+                    };
+                    pixmap.fill_path(
+                        &stroke_skia,
+                        &paint,
+                        stroke_fill_rule,
+                        SkiaTransform::identity(),
+                        None,
+                    );
+                }
+                return;
+            }
         }
-        pixmap.stroke_path(&skia_path, &paint, &stroke, SkiaTransform::identity(), None);
+        stroke_skia_path(pixmap, &skia_path, ctx, vector_path, 1.0);
     }
 }
 
@@ -1479,6 +1667,110 @@ fn draw_line(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, line
             fill_tri(arrow_triangle_world(w_end, ux, uy, half_len, half_w));
         }
     }
+}
+
+fn draw_flow(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    points: &[Vec2; 4],
+    stroke_color: Rgba,
+    stroke_width: f32,
+    dashed: bool,
+    dash_length: f32,
+    dash_gap: f32,
+    arrow_start: bool,
+    arrow_end: bool,
+    arrow_size_ratio: f32,
+) {
+    if stroke_width <= 0.0 || stroke_color.a <= 0.001 {
+        return;
+    }
+    let pix = points.map(|p| ctx.world_to_pixel(p));
+    let mut pb = PathBuilder::new();
+    pb.move_to(pix[0].0, pix[0].1);
+    pb.cubic_to(pix[1].0, pix[1].1, pix[2].0, pix[2].1, pix[3].0, pix[3].1);
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(skia_color(stroke_color));
+    paint.anti_alias = true;
+    let mut stroke = Stroke {
+        width: (stroke_width * ctx.stroke_scale).max(0.5),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    if dashed {
+        let scale = ctx.stroke_scale;
+        stroke.dash = StrokeDash::new(
+            vec![(dash_length.max(1.0)) * scale, (dash_gap.max(1.0)) * scale],
+            0.0,
+        );
+    }
+    pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
+    let mut arrow = |from: (f32, f32), to: (f32, f32)| {
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let len = dx.hypot(dy);
+        if len <= 0.01 {
+            return;
+        }
+        let half = stroke.width * arrow_size_ratio * 0.5;
+        if half <= 0.0 {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let tip = (to.0 + half * ux, to.1 + half * uy);
+        let base = (to.0 - half * ux, to.1 - half * uy);
+        let wing = half * 2.0 / 3.0_f32.sqrt();
+        let mut pb = PathBuilder::new();
+        pb.move_to(tip.0, tip.1);
+        pb.line_to(base.0 - uy * wing, base.1 + ux * wing);
+        pb.line_to(base.0 + uy * wing, base.1 - ux * wing);
+        pb.close();
+        if let Some(tri) = pb.finish() {
+            pixmap.fill_path(
+                &tri,
+                &paint,
+                FillRule::Winding,
+                SkiaTransform::identity(),
+                None,
+            );
+        }
+    };
+    if arrow_start {
+        arrow(pix[1], pix[0]);
+    }
+    if arrow_end {
+        arrow(pix[2], pix[3]);
+    }
+}
+
+fn draw_flow_pin(pixmap: &mut Pixmap, ctx: RasterSpace, at: Vec2, index: u32, color: Rgba) {
+    let (x, y) = ctx.world_to_pixel(at);
+    let radius = (6.0 * ctx.stroke_scale).clamp(4.0, 14.0);
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color(skia_color(Rgba::new(1.0, 1.0, 1.0, 1.0)));
+    if let Some(disc) = PathBuilder::from_circle(x, y, radius * 0.72) {
+        pixmap.fill_path(
+            &disc,
+            &paint,
+            FillRule::Winding,
+            SkiaTransform::identity(),
+            None,
+        );
+    }
+    paint.set_color(skia_color(color));
+    if let Some(ring) = PathBuilder::from_circle(x, y, radius) {
+        let stroke = Stroke {
+            width: (2.0 * ctx.stroke_scale).max(1.0),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&ring, &paint, &stroke, SkiaTransform::identity(), None);
+    }
+    let _ = index;
 }
 
 fn draw_ink(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, draw: &Draw) {
@@ -2307,5 +2599,59 @@ mod tests {
         );
         let baked = rasterize_items_masked_rgba(&[item], &[far_mask], 2.0, 1024.0, &[]).unwrap();
         assert!(baked.is_none());
+    }
+
+    #[test]
+    fn rasterizes_inner_and_outer_strokes_at_expected_positions() {
+        let make_rect = |align: StrokeAlign| {
+            let mut rect = VectorPath::rectangle(100.0, 60.0, 0.0);
+            rect.fill = Some(Rgba::TRANSPARENT);
+            rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+            rect.stroke_width = 10.0;
+            rect.stroke_align = align;
+            RasterItem {
+                transform: Transform2D::IDENTITY,
+                kind: RasterItemKind::Path {
+                    path: rect,
+                    fallback_fill: Rgba::BLACK,
+                },
+            }
+        };
+
+        // Inner stroke stays inside 0..100 x 0..60 (minus 1px AA margin on bounds).
+        let inner_out =
+            rasterize_items(&[make_rect(StrokeAlign::Inner)], RasterFormat::Png, &[]).unwrap();
+        let inner_img = image::load_from_memory(&inner_out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let sx = inner_out.pixel_width as f32 / inner_out.world_bounds.width();
+        let sy = inner_out.pixel_height as f32 / inner_out.world_bounds.height();
+        let sample = |img: &RgbaImage, out: &super::RasterOutput, wx: f32, wy: f32| {
+            let sx = out.pixel_width as f32 / out.world_bounds.width();
+            let sy = out.pixel_height as f32 / out.world_bounds.height();
+            let px_x = ((wx - out.world_bounds.min.x) * sx).round() as u32;
+            let px_y = ((wy - out.world_bounds.min.y) * sy).round() as u32;
+            *img.get_pixel(
+                px_x.min(out.pixel_width - 1),
+                px_y.min(out.pixel_height - 1),
+            )
+        };
+        let _ = (sx, sy);
+        // At (50, 7) -> inside the 10px inner band -> strong red.
+        assert!(sample(&inner_img, &inner_out, 50.0, 7.0)[0] > 200);
+        // At (50, 30) -> center hole -> transparent.
+        assert_eq!(sample(&inner_img, &inner_out, 50.0, 30.0)[3], 0);
+
+        // Outer stroke expands bounds out to -10..110 x -10..70.
+        let outer_out =
+            rasterize_items(&[make_rect(StrokeAlign::Outer)], RasterFormat::Png, &[]).unwrap();
+        assert!(outer_out.world_bounds.min.x <= -9.5);
+        assert!(outer_out.world_bounds.max.x >= 109.5);
+        let outer_img = image::load_from_memory(&outer_out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        // Outside band (50, -6) -> strong red; inside band (50, 6) -> transparent.
+        assert!(sample(&outer_img, &outer_out, 50.0, -6.0)[0] > 200);
+        assert_eq!(sample(&outer_img, &outer_out, 50.0, 6.0)[3], 0);
     }
 }

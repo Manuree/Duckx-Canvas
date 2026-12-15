@@ -9,6 +9,7 @@ use crate::data::{
     nearest_node_group_parent, union_tight_aabb,
 };
 use crate::math::{Transform2D, Vec2};
+use crate::ops::delete::FlowDetach;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
@@ -206,7 +207,9 @@ impl OneShot for UngroupObjects {
                     connection,
                 });
             }
+            let flows = FlowDetach::capture(&session.document, &HashSet::from([self.id]));
             session.remove_object(self.id);
+            flows.finish(&session.document, &mut deltas);
             session.clear_selection();
             session.commit_held(CommittedEdit::Ungroup, deltas);
             return OpResult::Done(Vec::new());
@@ -270,7 +273,9 @@ impl OneShot for UngroupObjects {
             });
         }
         deltas.push(ObjectDelta::Remove { id: self.id, state });
+        let flows = FlowDetach::capture(&session.document, &HashSet::from([self.id]));
         session.remove_object(self.id);
+        flows.finish(&session.document, &mut deltas);
         session.select_set(released.iter().copied());
         session.commit_held(CommittedEdit::Ungroup, deltas);
         OpResult::Done(released)
@@ -795,7 +800,8 @@ fn release_node_group_wires(document: &mut Document, group: ObjectId) -> Vec<Obj
         for (_, go_conn) in document.connections_to(*go) {
             if is_group_interface(document, go_conn.from_object) {
                 // Pass-through GroupInput -> GroupOutput: resolve external source feeding GroupInput.
-                if let Some((_, ext_conn)) = document.connection_to_input(group, go_conn.from_socket)
+                if let Some((_, ext_conn)) =
+                    document.connection_to_input(group, go_conn.from_socket)
                 {
                     output_sources.insert(
                         go_conn.to_socket,
@@ -803,7 +809,10 @@ fn release_node_group_wires(document: &mut Document, group: ObjectId) -> Vec<Obj
                     );
                 }
             } else {
-                output_sources.insert(go_conn.to_socket, (go_conn.from_object, go_conn.from_socket));
+                output_sources.insert(
+                    go_conn.to_socket,
+                    (go_conn.from_object, go_conn.from_socket),
+                );
             }
         }
     }
@@ -907,6 +916,9 @@ fn groupable_ids(document: &Document, ids: &[ObjectId]) -> Option<Vec<ObjectId>>
     for &id in ids {
         if document.object(id).is_none() || is_frame(document, id) {
             return None;
+        }
+        if matches!(document.object_payload_ref(id), Some(Payload::Flow(_))) {
+            continue;
         }
         // Skip ids that are already nested under another selected group.
         if let Some(outer) = crate::data::outermost_group(document, id)

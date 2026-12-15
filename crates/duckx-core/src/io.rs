@@ -14,7 +14,9 @@ use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use duckx_geom::{AnchorKind, FillRule, PathAnchor, PathData, StrokeCap, StrokeJoin, SubPath};
+use duckx_geom::{
+    AnchorKind, FillRule, PathAnchor, PathData, StrokeAlign, StrokeCap, StrokeJoin, SubPath,
+};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
@@ -408,6 +410,8 @@ pub(crate) enum FilePayload {
         #[serde(default = "default_miter_limit")]
         stroke_miter_limit: f32,
         #[serde(default)]
+        stroke_align: StrokeAlign,
+        #[serde(default)]
         border_dashed: bool,
         #[serde(default = "default_dash")]
         border_dash_length: f32,
@@ -706,6 +710,13 @@ pub(crate) enum FilePayload {
         params: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<V2OutputSettings>,
+    },
+    /// Targets are `@index:generation` tokens in memory and object keys on disk.
+    Flow {
+        start: crate::io_flow::FileFlowEnd,
+        end: crate::io_flow::FileFlowEnd,
+        #[serde(default)]
+        style: crate::io_flow::FileFlowStyle,
     },
 }
 
@@ -1084,6 +1095,7 @@ where
             stroke_cap,
             stroke_join,
             stroke_miter_limit,
+            stroke_align,
             border_dashed,
             border_dash_length,
             border_dash_gap,
@@ -1112,6 +1124,7 @@ where
             } else {
                 4.0
             };
+            path.stroke_align = stroke_align;
             path.border_dashed = border_dashed;
             path.border_dash_length = border_dash_length;
             path.border_dash_gap = border_dash_gap;
@@ -1703,6 +1716,14 @@ where
             params,
             output,
         } => Payload::Node(node_from_serde_parts(&kind, collapsed, params, output)?),
+        FilePayload::Flow { start, end, style } => {
+            let mut resolve = |raw: &str| crate::io_flow::parse_flow_target_token(raw);
+            let start = crate::io_flow::end_from_file(start, &mut resolve)
+                .map_err(|_| IoError::Invalid("flow target is not an id token"))?;
+            let end = crate::io_flow::end_from_file(end, &mut resolve)
+                .map_err(|_| IoError::Invalid("flow target is not an id token"))?;
+            Payload::Flow(crate::io_flow::flow_from_parts(start, end, style))
+        }
     };
     Ok(payload)
 }
@@ -1799,6 +1820,7 @@ impl From<Payload> for FilePayload {
                 stroke_cap: path.stroke_cap,
                 stroke_join: path.stroke_join,
                 stroke_miter_limit: path.stroke_miter_limit,
+                stroke_align: path.stroke_align,
                 border_dashed: path.border_dashed,
                 border_dash_length: path.border_dash_length,
                 border_dash_gap: path.border_dash_gap,
@@ -1876,6 +1898,14 @@ impl From<Payload> for FilePayload {
                     })
                     .collect(),
             },
+            Payload::Flow(flow) => {
+                let mut name = |id| Some(crate::io_flow::flow_target_token(id));
+                FilePayload::Flow {
+                    start: crate::io_flow::end_to_file(&flow.start, Vec2::ZERO, &mut name),
+                    end: crate::io_flow::end_to_file(&flow.end, Vec2::ZERO, &mut name),
+                    style: crate::io_flow::style_to_file(&flow),
+                }
+            }
             Payload::Line(line) => FilePayload::Line {
                 from: [line.from.x, line.from.y],
                 to: [line.to.x, line.to.y],
@@ -2914,10 +2944,7 @@ mod tests {
         let NodeParams::ImageOutput(legacy_settings) = legacy_node.params else {
             panic!("expected ImageOutput");
         };
-        assert_eq!(
-            legacy_settings.format,
-            crate::data::OutputImageFormat::Exr
-        );
+        assert_eq!(legacy_settings.format, crate::data::OutputImageFormat::Exr);
         let Payload::Node(loaded_width) = loaded
             .object_payload(find_by_name(&loaded, "WidthOnly"))
             .unwrap()
@@ -3587,6 +3614,44 @@ mod tests {
     }
 
     #[test]
+    fn v2_extended_blend_modes_round_trip() {
+        let mut doc = Document::new();
+        let modes = [
+            crate::BlendMode::Dissolve,
+            crate::BlendMode::LinearDodge,
+            crate::BlendMode::SoftLight,
+            crate::BlendMode::HardMix,
+            crate::BlendMode::Luminosity,
+            crate::BlendMode::Reflect,
+            crate::BlendMode::Xor,
+        ];
+        let layers = modes
+            .iter()
+            .enumerate()
+            .map(|(i, &mode)| crate::BlendLayer {
+                name: format!("Mode {i}"),
+                mode,
+                opacity: 75.0,
+                visible: true,
+                collapsed: false,
+            })
+            .collect();
+        let id = doc
+            .add_node(
+                "ExtendedLayers",
+                NodePayload::from_params(NodeParams::BlendingEffect { layers }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        let bytes = save_duckx(&doc).expect("save");
+        let loaded = load_duckx(&bytes).expect("load");
+        let loaded_id = find_by_name(&loaded, "ExtendedLayers");
+        assert_eq!(loaded.object_payload(loaded_id), doc.object_payload(id));
+    }
+
+    #[test]
     fn v2_blank_legacy_params_default_the_gradient() {
         let legacy = node_from_serde_parts(
             "blank",
@@ -3869,6 +3934,7 @@ mod tests {
         compound.stroke_cap = StrokeCap::Round;
         compound.stroke_join = StrokeJoin::Bevel;
         compound.stroke_miter_limit = 8.0;
+        compound.stroke_align = StrokeAlign::Inner;
         let id = doc
             .add_path("Donut", compound.clone(), Transform2D::IDENTITY, None)
             .unwrap();
@@ -3884,6 +3950,7 @@ mod tests {
         assert_eq!(roundtrip.stroke_cap, StrokeCap::Round);
         assert_eq!(roundtrip.stroke_join, StrokeJoin::Bevel);
         assert_eq!(roundtrip.stroke_miter_limit, 8.0);
+        assert_eq!(roundtrip.stroke_align, StrokeAlign::Inner);
         assert_eq!(loaded.hit_test(Vec2::new(40.0, 40.0)), None);
         assert_eq!(
             loaded.hit_test(Vec2::new(10.0, 10.0)),
@@ -4152,8 +4219,7 @@ mod tests {
         );
 
         // Undo/redo on the ImageOutput node keeps preview management safe and frees superseded bytes.
-        let Payload::Node(mut modified_node) =
-            session.document().object_payload(sink_id).unwrap()
+        let Payload::Node(mut modified_node) = session.document().object_payload(sink_id).unwrap()
         else {
             panic!();
         };
@@ -4294,17 +4360,11 @@ mod tests {
         let nodes_json: serde_json::Value =
             serde_json::from_reader(archive.by_name(NODES_PATH).unwrap()).unwrap();
         let nodes = nodes_json.as_array().unwrap();
-        let img_in_str_id = nodes
-            .iter()
-            .find(|n| n["name"] == "ImgIn")
-            .unwrap()["id"]
+        let img_in_str_id = nodes.iter().find(|n| n["name"] == "ImgIn").unwrap()["id"]
             .as_str()
             .unwrap()
             .to_string();
-        let vec_xy_str_id = nodes
-            .iter()
-            .find(|n| n["name"] == "VecSep")
-            .unwrap()["id"]
+        let vec_xy_str_id = nodes.iter().find(|n| n["name"] == "VecSep").unwrap()["id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -4318,8 +4378,7 @@ mod tests {
         }));
         let mut manifest_json: serde_json::Value =
             serde_json::from_reader(archive.by_name(MANIFEST_PATH).unwrap()).unwrap();
-        manifest_json["counts"]["wires"] =
-            serde_json::json!(wires_json.as_array().unwrap().len());
+        manifest_json["counts"]["wires"] = serde_json::json!(wires_json.as_array().unwrap().len());
 
         let mut patched_cursor = Cursor::new(Vec::new());
         {

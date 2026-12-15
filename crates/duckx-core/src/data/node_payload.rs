@@ -493,44 +493,257 @@ fn long_edge_size(base_w: u32, base_h: u32, edge: u32) -> (u32, u32) {
 /// Blend mode for [`NodeKind::BlendingEffect`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
+    // Group 1 — Normal
     #[default]
     Normal,
-    Multiply,
-    Screen,
-    Overlay,
+    Dissolve,
+    // Group 2 — Darken
     Darken,
+    Multiply,
+    ColorBurn,
+    LinearBurn,
+    DarkerColor,
+    // Group 3 — Lighten
     Lighten,
+    Screen,
+    ColorDodge,
+    LinearDodge,
+    LighterColor,
+    // Group 4 — Contrast
+    Overlay,
+    SoftLight,
+    HardLight,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    // Group 5 — Comparative
+    Difference,
+    Exclusion,
+    Subtract,
+    Divide,
+    // Group 6 — Component
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    // Group 7 — Extra
+    Reflect,
+    Glow,
+    Negation,
+    Xor,
 }
 
 impl BlendMode {
-    pub const ALL: [BlendMode; 6] = [
+    pub const ALL: [BlendMode; 31] = [
+        // Normal
         BlendMode::Normal,
-        BlendMode::Multiply,
-        BlendMode::Screen,
-        BlendMode::Overlay,
+        BlendMode::Dissolve,
+        // Darken
         BlendMode::Darken,
+        BlendMode::Multiply,
+        BlendMode::ColorBurn,
+        BlendMode::LinearBurn,
+        BlendMode::DarkerColor,
+        // Lighten
         BlendMode::Lighten,
+        BlendMode::Screen,
+        BlendMode::ColorDodge,
+        BlendMode::LinearDodge,
+        BlendMode::LighterColor,
+        // Contrast
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::VividLight,
+        BlendMode::LinearLight,
+        BlendMode::PinLight,
+        BlendMode::HardMix,
+        // Comparative
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::Subtract,
+        BlendMode::Divide,
+        // Component
+        BlendMode::Hue,
+        BlendMode::Saturation,
+        BlendMode::Color,
+        BlendMode::Luminosity,
+        // Extra
+        BlendMode::Reflect,
+        BlendMode::Glow,
+        BlendMode::Negation,
+        BlendMode::Xor,
     ];
+
+    /// Blend modes grouped by family for separated UI menus and schema listings.
+    pub const GROUPS: &'static [&'static [BlendMode]] = &[
+        &[BlendMode::Normal, BlendMode::Dissolve],
+        &[
+            BlendMode::Darken,
+            BlendMode::Multiply,
+            BlendMode::ColorBurn,
+            BlendMode::LinearBurn,
+            BlendMode::DarkerColor,
+        ],
+        &[
+            BlendMode::Lighten,
+            BlendMode::Screen,
+            BlendMode::ColorDodge,
+            BlendMode::LinearDodge,
+            BlendMode::LighterColor,
+        ],
+        &[
+            BlendMode::Overlay,
+            BlendMode::SoftLight,
+            BlendMode::HardLight,
+            BlendMode::VividLight,
+            BlendMode::LinearLight,
+            BlendMode::PinLight,
+            BlendMode::HardMix,
+        ],
+        &[
+            BlendMode::Difference,
+            BlendMode::Exclusion,
+            BlendMode::Subtract,
+            BlendMode::Divide,
+        ],
+        &[
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+        ],
+        &[
+            BlendMode::Reflect,
+            BlendMode::Glow,
+            BlendMode::Negation,
+            BlendMode::Xor,
+        ],
+    ];
+
+    pub const fn is_separable(self) -> bool {
+        !matches!(
+            self,
+            Self::DarkerColor
+                | Self::LighterColor
+                | Self::Hue
+                | Self::Saturation
+                | Self::Color
+                | Self::Luminosity
+        )
+    }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Normal => "normal",
-            Self::Multiply => "multiply",
-            Self::Screen => "screen",
-            Self::Overlay => "overlay",
+            Self::Dissolve => "dissolve",
             Self::Darken => "darken",
+            Self::Multiply => "multiply",
+            Self::ColorBurn => "color_burn",
+            Self::LinearBurn => "linear_burn",
+            Self::DarkerColor => "darker_color",
             Self::Lighten => "lighten",
+            Self::Screen => "screen",
+            Self::ColorDodge => "color_dodge",
+            Self::LinearDodge => "linear_dodge",
+            Self::LighterColor => "lighter_color",
+            Self::Overlay => "overlay",
+            Self::SoftLight => "soft_light",
+            Self::HardLight => "hard_light",
+            Self::VividLight => "vivid_light",
+            Self::LinearLight => "linear_light",
+            Self::PinLight => "pin_light",
+            Self::HardMix => "hard_mix",
+            Self::Difference => "difference",
+            Self::Exclusion => "exclusion",
+            Self::Subtract => "subtract",
+            Self::Divide => "divide",
+            Self::Hue => "hue",
+            Self::Saturation => "saturation",
+            Self::Color => "color",
+            Self::Luminosity => "luminosity",
+            Self::Reflect => "reflect",
+            Self::Glow => "glow",
+            Self::Negation => "negation",
+            Self::Xor => "xor",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "normal" => return Some(Self::Normal),
+            "dissolve" => return Some(Self::Dissolve),
+            "darken" => return Some(Self::Darken),
+            "multiply" => return Some(Self::Multiply),
+            "color_burn" => return Some(Self::ColorBurn),
+            "linear_burn" => return Some(Self::LinearBurn),
+            "darker_color" => return Some(Self::DarkerColor),
+            "lighten" => return Some(Self::Lighten),
+            "screen" => return Some(Self::Screen),
+            "color_dodge" => return Some(Self::ColorDodge),
+            "linear_dodge" => return Some(Self::LinearDodge),
+            "lighter_color" => return Some(Self::LighterColor),
+            "overlay" => return Some(Self::Overlay),
+            "soft_light" => return Some(Self::SoftLight),
+            "hard_light" => return Some(Self::HardLight),
+            "vivid_light" => return Some(Self::VividLight),
+            "linear_light" => return Some(Self::LinearLight),
+            "pin_light" => return Some(Self::PinLight),
+            "hard_mix" => return Some(Self::HardMix),
+            "difference" => return Some(Self::Difference),
+            "exclusion" => return Some(Self::Exclusion),
+            "subtract" => return Some(Self::Subtract),
+            "divide" => return Some(Self::Divide),
+            "hue" => return Some(Self::Hue),
+            "saturation" => return Some(Self::Saturation),
+            "color" => return Some(Self::Color),
+            "luminosity" => return Some(Self::Luminosity),
+            "reflect" => return Some(Self::Reflect),
+            "glow" => return Some(Self::Glow),
+            "negation" => return Some(Self::Negation),
+            "xor" => return Some(Self::Xor),
+            _ => {}
+        }
+
+        let normalized: String = name
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '_' | '-' | '(' | ')'))
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+
+        match normalized.as_str() {
             "normal" => Some(Self::Normal),
-            "multiply" => Some(Self::Multiply),
-            "screen" => Some(Self::Screen),
-            "overlay" => Some(Self::Overlay),
+            "dissolve" => Some(Self::Dissolve),
             "darken" => Some(Self::Darken),
+            "multiply" => Some(Self::Multiply),
+            "colorburn" => Some(Self::ColorBurn),
+            "linearburn" => Some(Self::LinearBurn),
+            "darkercolor" => Some(Self::DarkerColor),
             "lighten" => Some(Self::Lighten),
+            "screen" => Some(Self::Screen),
+            "colordodge" => Some(Self::ColorDodge),
+            "lineardodge" | "lineardodgeadd" | "add" | "plus" => Some(Self::LinearDodge),
+            "lightercolor" => Some(Self::LighterColor),
+            "overlay" => Some(Self::Overlay),
+            "softlight" => Some(Self::SoftLight),
+            "hardlight" => Some(Self::HardLight),
+            "vividlight" => Some(Self::VividLight),
+            "linearlight" => Some(Self::LinearLight),
+            "pinlight" => Some(Self::PinLight),
+            "hardmix" => Some(Self::HardMix),
+            "difference" => Some(Self::Difference),
+            "exclusion" => Some(Self::Exclusion),
+            "subtract" => Some(Self::Subtract),
+            "divide" => Some(Self::Divide),
+            "hue" => Some(Self::Hue),
+            "saturation" => Some(Self::Saturation),
+            "color" => Some(Self::Color),
+            "luminosity" => Some(Self::Luminosity),
+            "reflect" => Some(Self::Reflect),
+            "glow" => Some(Self::Glow),
+            "negation" => Some(Self::Negation),
+            "xor" => Some(Self::Xor),
             _ => None,
         }
     }
@@ -538,11 +751,36 @@ impl BlendMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
-            Self::Multiply => "Multiply",
-            Self::Screen => "Screen",
-            Self::Overlay => "Overlay",
+            Self::Dissolve => "Dissolve",
             Self::Darken => "Darken",
+            Self::Multiply => "Multiply",
+            Self::ColorBurn => "Color Burn",
+            Self::LinearBurn => "Linear Burn",
+            Self::DarkerColor => "Darker Color",
             Self::Lighten => "Lighten",
+            Self::Screen => "Screen",
+            Self::ColorDodge => "Color Dodge",
+            Self::LinearDodge => "Linear Dodge (Add)",
+            Self::LighterColor => "Lighter Color",
+            Self::Overlay => "Overlay",
+            Self::SoftLight => "Soft Light",
+            Self::HardLight => "Hard Light",
+            Self::VividLight => "Vivid Light",
+            Self::LinearLight => "Linear Light",
+            Self::PinLight => "Pin Light",
+            Self::HardMix => "Hard Mix",
+            Self::Difference => "Difference",
+            Self::Exclusion => "Exclusion",
+            Self::Subtract => "Subtract",
+            Self::Divide => "Divide",
+            Self::Hue => "Hue",
+            Self::Saturation => "Saturation",
+            Self::Color => "Color",
+            Self::Luminosity => "Luminosity",
+            Self::Reflect => "Reflect",
+            Self::Glow => "Glow",
+            Self::Negation => "Negation",
+            Self::Xor => "XOR",
         }
     }
 }
@@ -2062,9 +2300,7 @@ impl GroupPort {
             return None;
         }
         match (&self.ty, &self.default_value) {
-            (SocketType::Number, GroupPortValue::Number(v)) => {
-                Some(crate::ScalarValue::Number(*v))
-            }
+            (SocketType::Number, GroupPortValue::Number(v)) => Some(crate::ScalarValue::Number(*v)),
             (SocketType::Number, _) => Some(crate::ScalarValue::Number(0.0)),
             (SocketType::Bool, GroupPortValue::Bool(b)) => Some(crate::ScalarValue::Bool(*b)),
             (SocketType::Bool, _) => Some(crate::ScalarValue::Bool(false)),
@@ -3213,9 +3449,7 @@ impl NodeParams {
                     "filter" | "fit" | "out-w" | "out-h" | "scale" | "long-edge"
                 )
             }
-            Self::BlendingEffect { layers } => {
-                parse_blend_layer_param(key, layers.len()).is_some()
-            }
+            Self::BlendingEffect { layers } => parse_blend_layer_param(key, layers.len()).is_some(),
             Self::Mix { .. } => key == "factor",
             Self::Transform { .. } => matches!(key, "x" | "y" | "rotation" | "scale"),
             Self::DepthOfField { .. } => matches!(
@@ -3479,9 +3713,7 @@ impl NodeParams {
             (Self::BlendingEffect { layers }, Self::BlendingEffect { .. }) => {
                 match parse_blend_layer_param(key, layers.len()) {
                     Some((idx, BlendLayerParam::Mode)) => layers[idx].mode == BlendMode::Normal,
-                    Some((idx, BlendLayerParam::Opacity)) => {
-                        f32_eq(layers[idx].opacity, 100.0)
-                    }
+                    Some((idx, BlendLayerParam::Opacity)) => f32_eq(layers[idx].opacity, 100.0),
                     Some((idx, BlendLayerParam::Name)) => {
                         layers[idx].name == default_blend_layer_name(idx)
                     }
@@ -4652,32 +4884,28 @@ impl NodePayload {
             },
             NodeKind::Noise => match params {
                 NodeParams::Noise(noise) => {
-                    // Base: 3 sliders (warp, contrast, brightness) + 13 other rows.
-                    let mut sliders = 3usize;
-                    let mut others = 13usize;
+                    let mut rows = 12usize;
                     if noise.dimension == super::noise::NoiseDimension::D3 {
-                        others += 1;
+                        rows += 1;
                     }
                     if matches!(
                         noise.kind,
                         super::noise::NoiseKind::Worley | super::noise::NoiseKind::Grunge
                     ) {
-                        others += 2;
-                        sliders += 1;
+                        rows += 3;
                     }
                     if noise.fractal != super::noise::NoiseFractal::Single {
-                        others += 1;
-                        sliders += 2;
+                        rows += 3;
+                    }
+                    if noise.warp_strength != 0.0 {
+                        rows += 1;
                     }
                     if noise.color_mode == super::noise::NoiseColorMode::ColorRamp {
-                        others += 2;
+                        rows += 1;
                     }
-                    let rows = sliders + others;
-                    58.0 + (sliders as f32) * 50.0
-                        + (others as f32) * 30.0
-                        + (rows.saturating_sub(1) as f32) * 4.0
+                    58.0 + (rows as f32) * 30.0 + (rows.saturating_sub(1) as f32) * 4.0
                 }
-                _ => 800.0,
+                _ => 564.0,
             },
             NodeKind::Blank => match params {
                 NodeParams::Blank {
@@ -4869,14 +5097,38 @@ mod tests {
 
     #[test]
     fn output_image_format_parsing_and_path_swapping() {
-        assert_eq!(OutputImageFormat::parse("png"), Some(OutputImageFormat::Png));
-        assert_eq!(OutputImageFormat::parse(".JPG"), Some(OutputImageFormat::Jpeg));
-        assert_eq!(OutputImageFormat::parse("jpeg"), Some(OutputImageFormat::Jpeg));
-        assert_eq!(OutputImageFormat::parse("tif"), Some(OutputImageFormat::Tiff));
-        assert_eq!(OutputImageFormat::parse("TIFF"), Some(OutputImageFormat::Tiff));
-        assert_eq!(OutputImageFormat::parse("exr"), Some(OutputImageFormat::Exr));
-        assert_eq!(OutputImageFormat::parse("webp"), Some(OutputImageFormat::WebP));
-        assert_eq!(OutputImageFormat::parse("bmp"), Some(OutputImageFormat::Bmp));
+        assert_eq!(
+            OutputImageFormat::parse("png"),
+            Some(OutputImageFormat::Png)
+        );
+        assert_eq!(
+            OutputImageFormat::parse(".JPG"),
+            Some(OutputImageFormat::Jpeg)
+        );
+        assert_eq!(
+            OutputImageFormat::parse("jpeg"),
+            Some(OutputImageFormat::Jpeg)
+        );
+        assert_eq!(
+            OutputImageFormat::parse("tif"),
+            Some(OutputImageFormat::Tiff)
+        );
+        assert_eq!(
+            OutputImageFormat::parse("TIFF"),
+            Some(OutputImageFormat::Tiff)
+        );
+        assert_eq!(
+            OutputImageFormat::parse("exr"),
+            Some(OutputImageFormat::Exr)
+        );
+        assert_eq!(
+            OutputImageFormat::parse("webp"),
+            Some(OutputImageFormat::WebP)
+        );
+        assert_eq!(
+            OutputImageFormat::parse("bmp"),
+            Some(OutputImageFormat::Bmp)
+        );
         assert_eq!(OutputImageFormat::parse("xyz"), None);
 
         assert_eq!(
@@ -4895,10 +5147,7 @@ mod tests {
             OutputImageFormat::Tiff.apply_to_path_str("renders/my.v2"),
             "renders/my.v2.tif"
         );
-        assert_eq!(
-            OutputImageFormat::Exr.apply_to_path_str("hero"),
-            "hero.exr"
-        );
+        assert_eq!(OutputImageFormat::Exr.apply_to_path_str("hero"), "hero.exr");
         assert!(OutputImageFormat::Tiff.supports_custom_channels());
         assert!(OutputImageFormat::Exr.supports_custom_channels());
         assert!(!OutputImageFormat::Jpeg.supports_custom_channels());
@@ -5584,22 +5833,77 @@ mod tests {
         assert_eq!(params.height, 512);
         assert_eq!(
             NodePayload::computed_height(&NodeParams::Noise(params), false),
-            800.0
+            564.0
         );
         let tall = NoiseParams {
             dimension: super::super::noise::NoiseDimension::D3,
             kind: super::super::noise::NoiseKind::Worley,
             fractal: super::super::noise::NoiseFractal::Fbm,
+            warp_strength: 0.5,
             color_mode: super::super::noise::NoiseColorMode::ColorRamp,
             ..params
         };
         assert_eq!(
             NodePayload::computed_height(&NodeParams::Noise(tall), false),
-            1024.0
+            768.0
         );
         assert_eq!(NodeKind::Noise.icon(), "grain");
         assert_eq!(NodeKind::Noise.as_str(), "noise");
         assert_eq!(NodeKind::Noise.default_title(), "Noise");
         assert_eq!(NodeKind::Noise.category(), NodeCategory::ImageProcessing);
+    }
+
+    #[test]
+    fn blend_mode_groups_round_trip_and_aliases() {
+        let grouped: Vec<BlendMode> = BlendMode::GROUPS
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .collect();
+        assert_eq!(grouped.as_slice(), &BlendMode::ALL);
+        assert_eq!(BlendMode::ALL.len(), 31);
+
+        let unique: std::collections::HashSet<BlendMode> = BlendMode::ALL.into_iter().collect();
+        assert_eq!(unique.len(), BlendMode::ALL.len());
+
+        for mode in BlendMode::ALL {
+            assert_eq!(
+                BlendMode::parse(mode.as_str()),
+                Some(mode),
+                "as_str {:?}",
+                mode
+            );
+            assert_eq!(
+                BlendMode::parse(mode.label()),
+                Some(mode),
+                "label {:?}",
+                mode
+            );
+        }
+
+        assert_eq!(BlendMode::parse("add"), Some(BlendMode::LinearDodge));
+        assert_eq!(BlendMode::parse("plus"), Some(BlendMode::LinearDodge));
+        assert_eq!(
+            BlendMode::parse("Linear Dodge (Add)"),
+            Some(BlendMode::LinearDodge)
+        );
+        assert_eq!(
+            BlendMode::parse("lineardodgeadd"),
+            Some(BlendMode::LinearDodge)
+        );
+        assert_eq!(BlendMode::parse("Color Burn"), Some(BlendMode::ColorBurn));
+        assert_eq!(BlendMode::parse("colorburn"), Some(BlendMode::ColorBurn));
+        assert_eq!(BlendMode::parse("XOR"), Some(BlendMode::Xor));
+        assert_eq!(BlendMode::parse(""), None);
+        assert_eq!(BlendMode::parse("unknown_mode"), None);
+
+        assert!(!BlendMode::DarkerColor.is_separable());
+        assert!(!BlendMode::LighterColor.is_separable());
+        assert!(!BlendMode::Hue.is_separable());
+        assert!(!BlendMode::Saturation.is_separable());
+        assert!(!BlendMode::Color.is_separable());
+        assert!(!BlendMode::Luminosity.is_separable());
+        assert!(BlendMode::Normal.is_separable());
+        assert!(BlendMode::HardMix.is_separable());
+        assert!(BlendMode::Xor.is_separable());
     }
 }

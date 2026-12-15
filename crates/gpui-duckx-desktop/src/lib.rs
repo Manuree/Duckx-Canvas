@@ -15,6 +15,7 @@ pub mod canvas_todo;
 pub mod clamped_image;
 pub mod context_menu;
 pub mod dialog_host;
+pub mod flow;
 pub mod modals;
 pub mod node_card;
 pub mod node_fields;
@@ -34,10 +35,10 @@ pub use ai_providers::{
     AiProvidersPanel, AiProvidersProps, AiStatusTone,
 };
 pub use canvas::{
-    CanvasFillRule, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel,
+    CanvasFillRule, CanvasFlow, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel,
     CanvasLabelVectorRun, CanvasLine, CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint,
-    CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasStrokeCap, CanvasStrokeJoin,
-    CanvasTextAlign, CanvasTextSpan, PointerButton, hit_test_shapes,
+    CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasStrokeAlign, CanvasStrokeCap,
+    CanvasStrokeJoin, CanvasTextAlign, CanvasTextSpan, PointerButton, hit_test_shapes,
 };
 pub use canvas_ascii::{AsciiArtboardLayout, AsciiHitZone, CanvasAsciiArtboard};
 pub use canvas_comic::{CanvasComicGrid, CanvasComicPanel, CanvasComicPanelImage};
@@ -67,6 +68,7 @@ pub use context_menu::{ContextMenu, ContextMenuItem};
 pub use dialog_host::{
     DuckxPromptView, dialog_buttons_for_prompt, dialog_level_for_prompt, install_dialog_prompts,
 };
+pub use flow::{FlowLabelChip, FlowPointerPin, FlowPortDots, flow_pin_origin};
 pub use modals::{
     AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, NewDocumentModal,
     OpenDocumentModal, RecentDocumentEntry, SettingsAboutProps, SettingsModal, SettingsModalProps,

@@ -27,7 +27,7 @@ mod overlay;
 mod sweep;
 mod tidy;
 
-use duckx_geom::{FillRule, PathData, StrokeCap, StrokeJoin};
+use duckx_geom::{BezPath, FillRule, PathData, StrokeAlign, StrokeCap, StrokeJoin};
 
 use kurbo::{Cap, Join, Stroke, StrokeOpts};
 
@@ -126,6 +126,18 @@ pub fn pathfinder(
     with_fallback(|engine| engine.pathfinder(op, inputs, tol))
 }
 
+/// Full stroke parameters for [`outline_stroke_with_style`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StrokeStyle {
+    pub width: f64,
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    pub miter_limit: f64,
+    pub align: StrokeAlign,
+    /// Optional `(dash_length, dash_gap)` in path units.
+    pub dash: Option<(f64, f64)>,
+}
+
 /// Expands `path`'s stroke into a filled path.
 ///
 /// `width` is the stroke width in path units. `tol` is the kurbo flatten
@@ -165,6 +177,124 @@ pub fn outline_stroke(
     } else {
         Ok(filled)
     }
+}
+
+/// Expands `path`'s stroke into a filled [`PathData`] honoring alignment, miter limit, and dashes.
+///
+/// Open contours always stroke centered regardless of `style.align`.
+/// For a degenerate zero-area closed path with [`StrokeAlign::Inner`], returns an empty
+/// [`PathData`] (`Ok`) rather than failing.
+pub fn outline_stroke_with_style(
+    path: &PathData,
+    style: StrokeStyle,
+    tol: f64,
+) -> Result<PathData, PathOpError> {
+    if !path.is_valid() {
+        return Err(PathOpError::EmptyInput);
+    }
+    if !style.width.is_finite() || style.width <= 0.0 {
+        return Err(PathOpError::EngineFailed(
+            "stroke width must be positive".to_string(),
+        ));
+    }
+    let tolerance = if tol.is_finite() && tol > 0.0 {
+        tol
+    } else {
+        0.25
+    };
+
+    if style.align == StrokeAlign::Center {
+        let mut filled = tidy::tidy(
+            stroke_bez(&path.to_bezpath(), style.width, style, tolerance),
+            tolerance,
+        );
+        filled.fill_rule = FillRule::NonZero;
+        return if filled.subpaths.is_empty() {
+            Err(PathOpError::EmptyInput)
+        } else {
+            Ok(filled)
+        };
+    }
+
+    let mut closed_subpaths = Vec::new();
+    let mut open_subpaths = Vec::new();
+    for sp in &path.subpaths {
+        if !sp.is_valid() {
+            continue;
+        }
+        if sp.closed {
+            closed_subpaths.push(sp.clone());
+        } else {
+            open_subpaths.push(sp.clone());
+        }
+    }
+
+    if closed_subpaths.is_empty() {
+        let mut filled = tidy::tidy(
+            stroke_bez(&path.to_bezpath(), style.width, style, tolerance),
+            tolerance,
+        );
+        filled.fill_rule = FillRule::NonZero;
+        return if filled.subpaths.is_empty() {
+            Err(PathOpError::EmptyInput)
+        } else {
+            Ok(filled)
+        };
+    }
+
+    let closed_path = PathData::new(closed_subpaths, path.fill_rule);
+    let band = stroke_bez(
+        &closed_path.to_bezpath(),
+        style.width * 2.0,
+        style,
+        tolerance,
+    );
+    let op = match style.align {
+        StrokeAlign::Inner => BooleanOp::Intersect,
+        StrokeAlign::Outer => BooleanOp::Subtract,
+        StrokeAlign::Center => unreachable!(),
+    };
+    let closed_result = boolean(op, &[band, closed_path], tolerance)?;
+
+    if open_subpaths.is_empty() {
+        return Ok(closed_result);
+    }
+
+    let open_path = PathData::new(open_subpaths, FillRule::NonZero);
+    let mut open_band = tidy::tidy(
+        stroke_bez(&open_path.to_bezpath(), style.width, style, tolerance),
+        tolerance,
+    );
+    open_band.fill_rule = FillRule::NonZero;
+    if open_band.subpaths.is_empty() {
+        return Ok(closed_result);
+    }
+    if closed_result.subpaths.is_empty() {
+        return Ok(open_band);
+    }
+    boolean(BooleanOp::Union, &[closed_result, open_band], tolerance)
+}
+
+fn stroke_bez(bez: &BezPath, width: f64, style: StrokeStyle, tolerance: f64) -> PathData {
+    let miter = if style.miter_limit.is_finite() {
+        style.miter_limit.max(1.0)
+    } else {
+        4.0
+    };
+    let mut stroke = Stroke::new(width)
+        .with_caps(kurbo_cap(style.cap))
+        .with_join(kurbo_join(style.join))
+        .with_miter_limit(miter);
+    if let Some((dash_len, dash_gap)) = style.dash
+        && dash_len.is_finite()
+        && dash_gap.is_finite()
+        && dash_len > 0.0
+        && dash_gap > 0.0
+    {
+        stroke = stroke.with_dashes(0.0, [dash_len.max(0.5), dash_gap.max(0.5)]);
+    }
+    let outlined = kurbo::stroke(bez, &stroke, &StrokeOpts::default(), tolerance);
+    PathData::from_bezpath(&outlined, FillRule::NonZero)
 }
 
 fn kurbo_cap(cap: StrokeCap) -> Cap {

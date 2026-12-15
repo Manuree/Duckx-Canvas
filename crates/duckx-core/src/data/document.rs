@@ -310,6 +310,9 @@ impl Document {
     pub fn world_aabb(&self, id: ObjectId) -> Option<Aabb> {
         let object = self.objects.get(id)?;
         let payload = self.payloads.get(object.payload())?;
+        if let Payload::Flow(flow) = payload {
+            return self.flow_world_aabb(flow, object.transform().translation);
+        }
         Some(object.transform().world_aabb(payload.size()))
     }
 
@@ -331,6 +334,7 @@ impl Document {
                 })
             }
             Payload::Group(_) => crate::data::group_tight_aabb(self, id),
+            Payload::Flow(flow) => self.flow_world_aabb(flow, transform.translation),
             _ => Some(transform.world_aabb(payload.size())),
         }
     }
@@ -374,11 +378,33 @@ impl Document {
                 && path.stroke_width > 0.0
                 && path.stroke.a > 0.001
             {
-                let pad = path.stroke_width * 0.5 + 1.0;
+                let pad = path.stroke_outward_pad() + 1.0;
                 aabb = Aabb {
                     min: Vec2::new(aabb.min.x - pad, aabb.min.y - pad),
                     max: Vec2::new(aabb.max.x + pad, aabb.max.y + pad),
                 };
+                if path.stroke_align == duckx_geom::StrokeAlign::Outer
+                    && let Some(object) = self.object(id)
+                    && let Some(stroke_geom) =
+                        path.resolved_stroke_geometry(object.transform().scale)
+                    && stroke_geom.is_valid()
+                {
+                    use duckx_geom::Shape as _;
+                    let transform = object.transform();
+                    let mut bez = stroke_geom.to_bezpath();
+                    bez.apply_affine(transform.to_affine(path.size()));
+                    let r = bez.bounding_box();
+                    aabb = Aabb {
+                        min: Vec2::new(
+                            aabb.min.x.min(r.x0 as f32 - 1.0),
+                            aabb.min.y.min(r.y0 as f32 - 1.0),
+                        ),
+                        max: Vec2::new(
+                            aabb.max.x.max(r.x1 as f32 + 1.0),
+                            aabb.max.y.max(r.y1 as f32 + 1.0),
+                        ),
+                    };
+                }
             }
             aabb
         };
@@ -422,7 +448,27 @@ impl Document {
 
     /// Objects whose world bounds meet `bounds`, ordered back-to-front.
     pub fn query_viewport(&self, bounds: Aabb) -> Vec<ObjectId> {
-        self.index.query(bounds)
+        let mut ids = self.index.query(bounds);
+        let flows: Vec<ObjectId> = self
+            .flow_ids()
+            .into_iter()
+            .filter(|&id| {
+                self.world_aabb(id)
+                    .is_some_and(|aabb| aabb.intersects(bounds))
+            })
+            .collect();
+        if flows.is_empty() {
+            return ids;
+        }
+        ids.extend(flows);
+        ids.sort_by_key(|id| {
+            (
+                self.objects.get(*id).map_or(i32::MIN, |o| o.z_index()),
+                id.index(),
+                id.generation(),
+            )
+        });
+        ids
     }
 
     /// Front-most object whose geometry (or bounds for non-vector objects) contains `point`.
@@ -446,10 +492,18 @@ impl Document {
                     && self.object_hits_point(*id, point)
             })
             .collect();
+        let flow_hit = || {
+            self.flow_ids().into_iter().rev().find(|&id| {
+                crate::data::shown_on_canvas(self, id, scope)
+                    && crate::data::resolve_in_scope(self, id, scope).is_some()
+                    && self.flow_hits_point(id, point)
+            })
+        };
         let leaf = hits
             .iter()
             .copied()
             .find(|id| !crate::data::is_frame(self, *id) && !crate::data::is_group(self, *id))
+            .or_else(flow_hit)
             .or_else(|| {
                 hits.iter()
                     .copied()
@@ -512,10 +566,52 @@ impl Document {
         if has_fill && duckx_geom::hit::fill_contains(&world_bez, path.fill_rule(), pt) {
             return true;
         }
-        if has_stroke
-            && duckx_geom::hit::stroke_contains(&world_bez, f64::from(path.stroke_width), 2.0, pt)
-        {
-            return true;
+        if has_stroke {
+            let stroke_w = f64::from(path.stroke_width);
+            if path.stroke_align == duckx_geom::StrokeAlign::Center || !path.has_closed_contours() {
+                if duckx_geom::hit::stroke_contains(&world_bez, stroke_w, 2.0, pt) {
+                    return true;
+                }
+            } else if path.all_contours_closed() {
+                if duckx_geom::hit::stroke_contains_aligned(
+                    &world_bez,
+                    path.fill_rule(),
+                    stroke_w,
+                    path.stroke_align,
+                    2.0,
+                    pt,
+                ) {
+                    return true;
+                }
+            } else {
+                let resolved = path.resolved_geometry(transform.scale);
+                let affine = transform.to_affine(path.size());
+                let (closed_subs, open_subs): (Vec<_>, Vec<_>) =
+                    resolved.subpaths.iter().cloned().partition(|sp| sp.closed);
+                if !closed_subs.is_empty() {
+                    let mut closed_bez =
+                        duckx_geom::PathData::new(closed_subs, path.fill_rule()).to_bezpath();
+                    closed_bez.apply_affine(affine);
+                    if duckx_geom::hit::stroke_contains_aligned(
+                        &closed_bez,
+                        path.fill_rule(),
+                        stroke_w,
+                        path.stroke_align,
+                        2.0,
+                        pt,
+                    ) {
+                        return true;
+                    }
+                }
+                if !open_subs.is_empty() {
+                    let mut open_bez =
+                        duckx_geom::PathData::new(open_subs, path.fill_rule()).to_bezpath();
+                    open_bez.apply_affine(affine);
+                    if duckx_geom::hit::stroke_contains(&open_bez, stroke_w, 2.0, pt) {
+                        return true;
+                    }
+                }
+            }
         }
         !has_fill && !has_stroke && duckx_geom::hit::stroke_contains(&world_bez, 0.0, 2.0, pt)
     }
@@ -847,6 +943,25 @@ impl Document {
         self.insert_object(name.into(), Payload::Line(line), transform, parent)
     }
 
+    /// Inserts a flow connector at the document root.
+    ///
+    /// Every attached end must target a live, non-flow object.
+    pub fn add_flow(
+        &mut self,
+        name: impl Into<String>,
+        flow: crate::data::Flow,
+    ) -> Result<ObjectId, DocumentError> {
+        if let Some(bad) = flow.targets().find(|&t| !self.is_flow_target(t)) {
+            return Err(DocumentError::MissingObject(bad));
+        }
+        self.insert_object(
+            name.into(),
+            Payload::Flow(flow),
+            Transform2D::IDENTITY,
+            None,
+        )
+    }
+
     /// Inserts a processing or output node object.
     pub fn add_node(
         &mut self,
@@ -941,6 +1056,7 @@ impl Document {
         };
         self.prune_group_ports_targeting(id);
         self.detach_connections(id);
+        self.detach_flows_from(id);
         self.reparent_children(id, parent);
         self.objects.remove(id);
         self.key_index.remove(&key);
@@ -1200,6 +1316,11 @@ impl Document {
     }
 
     fn index_object(&mut self, id: ObjectId) {
+        // Flow bounds follow their targets, so a stored box would go stale.
+        if matches!(self.object_payload_ref(id), Some(Payload::Flow(_))) {
+            self.index.remove(id);
+            return;
+        }
         let Some(aabb) = self.world_aabb(id) else {
             self.index.remove(id);
             return;

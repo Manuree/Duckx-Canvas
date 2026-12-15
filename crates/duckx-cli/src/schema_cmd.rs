@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use duckx_core::{
-    Image, NodeKind, Payload, Rgba, SocketInfo, Svg, canonical_kind_name, content_digest,
+    BlendMode, Image, NodeKind, Payload, Rgba, SocketInfo, Svg, canonical_kind_name, content_digest,
     default_payload_for_kind, inspect_object, node_catalog, payload_to_json, socket_defs,
     supported_payload_kinds,
 };
@@ -47,6 +47,7 @@ fn command_catalog() -> Vec<CommandDoc> {
                 "fill",
                 "stroke",
                 "stroke_width",
+                "stroke_align",
                 "parent_key",
                 "as",
             ],
@@ -55,13 +56,31 @@ fn command_catalog() -> Vec<CommandDoc> {
             cmd: "add_ellipse",
             summary: "Create an ellipse VectorPath.",
             required: &["name", "width", "height"],
-            optional: &["x", "y", "fill", "stroke", "stroke_width", "parent_key", "as"],
+            optional: &[
+                "x",
+                "y",
+                "fill",
+                "stroke",
+                "stroke_width",
+                "stroke_align",
+                "parent_key",
+                "as",
+            ],
         },
         CommandDoc {
             cmd: "add_polygon",
             summary: "Create a regular polygon VectorPath.",
             required: &["name", "sides", "width", "height"],
-            optional: &["x", "y", "fill", "stroke", "stroke_width", "parent_key", "as"],
+            optional: &[
+                "x",
+                "y",
+                "fill",
+                "stroke",
+                "stroke_width",
+                "stroke_align",
+                "parent_key",
+                "as",
+            ],
         },
         CommandDoc {
             cmd: "add_line",
@@ -76,6 +95,18 @@ fn command_catalog() -> Vec<CommandDoc> {
                 "parent_key",
                 "as",
             ],
+        },
+        CommandDoc {
+            cmd: "add_flow",
+            summary: "Create a smooth connector drawn behind objects. Ends are {key, anchor?, pointer?} (anchor: auto4|auto8|n|ne|...|free:u,v; pointer: {u, v, note}) or {point: [x, y]}.",
+            required: &["from", "to"],
+            optional: &["name", "label", "style", "as"],
+        },
+        CommandDoc {
+            cmd: "set_flow_end",
+            summary: "Replace the start (from) or end (to) of a flow with an end spec like add_flow.",
+            required: &["key", "end", "spec"],
+            optional: &[],
         },
         CommandDoc {
             cmd: "add_text",
@@ -648,19 +679,31 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
             _ => payload_to_json(&payload),
         };
         let sockets = socket_infos_for_payload(&payload);
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "kind": canonical,
             "default_data": default_data,
             "sockets": sockets,
         });
+        if matches!(
+            payload,
+            Payload::Node(ref node) if node.kind() == NodeKind::BlendingEffect
+        ) {
+            let modes: Vec<&'static str> = BlendMode::ALL.iter().map(|m| m.as_str()).collect();
+            value
+                .as_object_mut()
+                .expect("schema object")
+                .insert("blend_modes".to_string(), serde_json::json!(modes));
+        }
         return serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()));
     }
 
+    let blend_modes: Vec<&'static str> = BlendMode::ALL.iter().map(|m| m.as_str()).collect();
     let value = serde_json::json!({
         "payload_kinds": supported_payload_kinds(),
         "batch_ref_syntax": "Use `\"as\": \"alias\"` on any creation/group/duplicate/pathfinder command and reference `\"$alias\"` or `\"$alias[0]\"` in subsequent commands.",
         "commands": command_catalog(),
         "nodes": node_catalog(),
+        "blend_modes": blend_modes,
     });
     serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()))
 }

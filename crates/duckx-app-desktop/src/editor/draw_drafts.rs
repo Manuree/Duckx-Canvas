@@ -674,6 +674,7 @@ impl Editor {
                     comic_grid: None,
                     copy_files: None,
                     shadow: false,
+                    flow: None,
                     clip_masks: Vec::new(),
                     loading: None,
                 });
@@ -750,6 +751,7 @@ impl Editor {
                     comic_grid: None,
                     copy_files: None,
                     shadow: false,
+                    flow: None,
                     clip_masks: Vec::new(),
                     loading: None,
                 });
@@ -819,10 +821,7 @@ impl Editor {
             && let Some((_, start_pt, _)) = self.selected_open_endpoint()
             && (start_pt.anchor.x - cursor.x).hypot(start_pt.anchor.y - cursor.y) > 0.5
         {
-            let mut path = VectorPath::from_parts(
-                vec![start_pt, PathPoint::corner(cursor)],
-                false,
-            );
+            let mut path = VectorPath::from_parts(vec![start_pt, PathPoint::corner(cursor)], false);
             let shift = path.shift_to_origin();
             shapes.push(outline_shape(
                 "pen-continue-preview",
@@ -911,6 +910,7 @@ impl Editor {
                 comic_grid: None,
                 copy_files: None,
                 shadow: false,
+                flow: None,
                 clip_masks: Vec::new(),
                 loading: None,
             });

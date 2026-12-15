@@ -71,10 +71,16 @@ impl fmt::Display for ShareError {
             Self::NoNodes => write!(f, "selection contains no node objects to share"),
             Self::TooManyNodes => write!(f, "too many nodes to share (max {MAX_SHARED_NODES})"),
             Self::TooManyConnections => {
-                write!(f, "too many connections to share (max {MAX_SHARED_CONNECTIONS})")
+                write!(
+                    f,
+                    "too many connections to share (max {MAX_SHARED_CONNECTIONS})"
+                )
             }
             Self::CodeTooLong => {
-                write!(f, "share code exceeds maximum length ({MAX_SHARE_CODE_LEN} chars)")
+                write!(
+                    f,
+                    "share code exceeds maximum length ({MAX_SHARE_CODE_LEN} chars)"
+                )
             }
             Self::InvalidBase58 => write!(f, "invalid Base58 share code"),
             Self::InvalidFormat => write!(f, "invalid share code envelope"),
@@ -83,7 +89,10 @@ impl fmt::Display for ShareError {
             Self::ChecksumMismatch => write!(f, "share code checksum mismatch"),
             Self::DecompressFailed => write!(f, "failed to decompress share payload"),
             Self::PayloadTooLarge => {
-                write!(f, "share payload exceeds limit ({MAX_DECOMPRESSED_BYTES} bytes)")
+                write!(
+                    f,
+                    "share payload exceeds limit ({MAX_DECOMPRESSED_BYTES} bytes)"
+                )
             }
             Self::DecodeFailed => write!(f, "failed to decode share payload"),
             Self::InvalidGraph(reason) => write!(f, "invalid shared node graph: {reason}"),
@@ -300,9 +309,10 @@ impl SharedNodeGraph {
 
         let mut connections = Vec::new();
         for (_, conn) in document.iter_connections() {
-            if let (Some(&from_node), Some(&to_node)) =
-                (id_to_idx.get(&conn.from_object), id_to_idx.get(&conn.to_object))
-            {
+            if let (Some(&from_node), Some(&to_node)) = (
+                id_to_idx.get(&conn.from_object),
+                id_to_idx.get(&conn.to_object),
+            ) {
                 connections.push(SharedConnection {
                     from_node,
                     from_socket: conn.from_socket,
@@ -761,7 +771,9 @@ fn graph_from_wire_v1(wire: WireNodeGraphV1) -> Result<SharedNodeGraph, ShareErr
         let from_node = wc.from_node as usize;
         let to_node = wc.to_node as usize;
         if from_node >= count || to_node >= count {
-            return Err(ShareError::InvalidGraph("connection node index out of range"));
+            return Err(ShareError::InvalidGraph(
+                "connection node index out of range",
+            ));
         }
         if from_node == to_node {
             return Err(ShareError::InvalidGraph("self-connecting wire"));
@@ -1294,12 +1306,39 @@ impl From<WireResizeFitV1> for ResizeFit {
 
 #[derive(Serialize, Deserialize)]
 enum WireBlendModeV1 {
+    // Existing variants MUST remain at indices 0..=5 for postcard compatibility.
     Normal,
     Multiply,
     Screen,
     Overlay,
     Darken,
     Lighten,
+    // Extended blend modes (indices 6..=30).
+    Dissolve,
+    ColorBurn,
+    LinearBurn,
+    DarkerColor,
+    ColorDodge,
+    LinearDodge,
+    LighterColor,
+    SoftLight,
+    HardLight,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Difference,
+    Exclusion,
+    Subtract,
+    Divide,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Reflect,
+    Glow,
+    Negation,
+    Xor,
 }
 
 impl From<BlendMode> for WireBlendModeV1 {
@@ -1311,6 +1350,31 @@ impl From<BlendMode> for WireBlendModeV1 {
             BlendMode::Overlay => Self::Overlay,
             BlendMode::Darken => Self::Darken,
             BlendMode::Lighten => Self::Lighten,
+            BlendMode::Dissolve => Self::Dissolve,
+            BlendMode::ColorBurn => Self::ColorBurn,
+            BlendMode::LinearBurn => Self::LinearBurn,
+            BlendMode::DarkerColor => Self::DarkerColor,
+            BlendMode::ColorDodge => Self::ColorDodge,
+            BlendMode::LinearDodge => Self::LinearDodge,
+            BlendMode::LighterColor => Self::LighterColor,
+            BlendMode::SoftLight => Self::SoftLight,
+            BlendMode::HardLight => Self::HardLight,
+            BlendMode::VividLight => Self::VividLight,
+            BlendMode::LinearLight => Self::LinearLight,
+            BlendMode::PinLight => Self::PinLight,
+            BlendMode::HardMix => Self::HardMix,
+            BlendMode::Difference => Self::Difference,
+            BlendMode::Exclusion => Self::Exclusion,
+            BlendMode::Subtract => Self::Subtract,
+            BlendMode::Divide => Self::Divide,
+            BlendMode::Hue => Self::Hue,
+            BlendMode::Saturation => Self::Saturation,
+            BlendMode::Color => Self::Color,
+            BlendMode::Luminosity => Self::Luminosity,
+            BlendMode::Reflect => Self::Reflect,
+            BlendMode::Glow => Self::Glow,
+            BlendMode::Negation => Self::Negation,
+            BlendMode::Xor => Self::Xor,
         }
     }
 }
@@ -1324,6 +1388,31 @@ impl From<WireBlendModeV1> for BlendMode {
             WireBlendModeV1::Overlay => Self::Overlay,
             WireBlendModeV1::Darken => Self::Darken,
             WireBlendModeV1::Lighten => Self::Lighten,
+            WireBlendModeV1::Dissolve => Self::Dissolve,
+            WireBlendModeV1::ColorBurn => Self::ColorBurn,
+            WireBlendModeV1::LinearBurn => Self::LinearBurn,
+            WireBlendModeV1::DarkerColor => Self::DarkerColor,
+            WireBlendModeV1::ColorDodge => Self::ColorDodge,
+            WireBlendModeV1::LinearDodge => Self::LinearDodge,
+            WireBlendModeV1::LighterColor => Self::LighterColor,
+            WireBlendModeV1::SoftLight => Self::SoftLight,
+            WireBlendModeV1::HardLight => Self::HardLight,
+            WireBlendModeV1::VividLight => Self::VividLight,
+            WireBlendModeV1::LinearLight => Self::LinearLight,
+            WireBlendModeV1::PinLight => Self::PinLight,
+            WireBlendModeV1::HardMix => Self::HardMix,
+            WireBlendModeV1::Difference => Self::Difference,
+            WireBlendModeV1::Exclusion => Self::Exclusion,
+            WireBlendModeV1::Subtract => Self::Subtract,
+            WireBlendModeV1::Divide => Self::Divide,
+            WireBlendModeV1::Hue => Self::Hue,
+            WireBlendModeV1::Saturation => Self::Saturation,
+            WireBlendModeV1::Color => Self::Color,
+            WireBlendModeV1::Luminosity => Self::Luminosity,
+            WireBlendModeV1::Reflect => Self::Reflect,
+            WireBlendModeV1::Glow => Self::Glow,
+            WireBlendModeV1::Negation => Self::Negation,
+            WireBlendModeV1::Xor => Self::Xor,
         }
     }
 }
@@ -2395,7 +2484,9 @@ mod tests {
     use super::*;
     use crate::data::{CustomNodeParamDef, CustomParamKind, GroupPortValue, Text};
     use crate::math::Transform2D;
-    use crate::ops::{AddObject, ConnectSockets, GroupNodes, ImportSharedNodes, NewObject, OpResult};
+    use crate::ops::{
+        AddObject, ConnectSockets, GroupNodes, ImportSharedNodes, NewObject, OpResult,
+    };
     use crate::session::Session;
 
     fn add_node_at(
@@ -2748,10 +2839,7 @@ mod tests {
         .unwrap();
         assert_eq!(encoded.node_count, 30);
         assert!(
-            encoded
-                .code
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric()),
+            encoded.code.chars().all(|c| c.is_ascii_alphanumeric()),
             "Base58 output must be strictly alphanumeric"
         );
 
@@ -2769,7 +2857,10 @@ mod tests {
             }
             expected.params.sanitize();
             let got = &decoded.nodes[i];
-            assert_eq!(got.payload.params, expected.params, "params mismatch at {i}");
+            assert_eq!(
+                got.payload.params, expected.params,
+                "params mismatch at {i}"
+            );
             assert_eq!(got.payload.collapsed, expected.collapsed);
             assert!((got.payload.width - expected.width).abs() < 1e-3);
             assert!((got.payload.content_scale - expected.content_scale).abs() < 1e-3);
@@ -2792,7 +2883,10 @@ mod tests {
         );
         let tiny_out =
             encode_nodes_share_code(tiny.document(), &[v], ShareEncodeOptions::default()).unwrap();
-        assert!(!tiny_out.compressed, "incompressible tiny node should skip deflate");
+        assert!(
+            !tiny_out.compressed,
+            "incompressible tiny node should skip deflate"
+        );
         assert!(tiny_out.code.len() < 48, "got {}", tiny_out.code.len());
 
         let mut large = Session::new(Vec2::new(2000.0, 1200.0));
@@ -2965,7 +3059,13 @@ mod tests {
     #[test]
     fn url_hash_query_prefix_and_security_validation() {
         let mut session = Session::new(Vec2::new(800.0, 600.0));
-        let n1 = add_node_at(&mut session, "Val", NodePayload::new(NodeKind::Value), 0.0, 0.0);
+        let n1 = add_node_at(
+            &mut session,
+            "Val",
+            NodePayload::new(NodeKind::Value),
+            0.0,
+            0.0,
+        );
         let code =
             encode_nodes_share_code(session.document(), &[n1], ShareEncodeOptions::default())
                 .unwrap()
@@ -3004,7 +3104,10 @@ mod tests {
         // Wrong magic -> InvalidFormat
         let bad_magic_frame = vec![0xAA, 0x01, 0, 0, 0, 0];
         let bad_magic = bs58::encode(bad_magic_frame).into_string();
-        assert_eq!(decode_node_share_code(&bad_magic), Err(ShareError::InvalidFormat));
+        assert_eq!(
+            decode_node_share_code(&bad_magic),
+            Err(ShareError::InvalidFormat)
+        );
 
         // Unsupported version & scope
         let bad_ver = bs58::encode([SHARE_MAGIC, 0x02, 0, 0, 0, 0]).into_string();
@@ -3106,5 +3209,67 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn wire_blend_mode_v1_preserves_legacy_discriminants_and_round_trips_all() {
+        let legacy = [
+            BlendMode::Normal,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+        ];
+        for (idx, mode) in legacy.into_iter().enumerate() {
+            let wire = WireBlendModeV1::from(mode);
+            let encoded = postcard::to_stdvec(&wire).expect("postcard encode");
+            assert_eq!(
+                encoded,
+                vec![idx as u8],
+                "discriminant changed for {mode:?}"
+            );
+        }
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut node_ids = Vec::new();
+        for (chunk_idx, chunk) in BlendMode::ALL
+            .chunks(crate::data::MAX_BLEND_LAYERS)
+            .enumerate()
+        {
+            let layers = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, &mode)| BlendLayer {
+                    name: format!("L{i}"),
+                    mode,
+                    opacity: 100.0,
+                    visible: true,
+                    collapsed: false,
+                })
+                .collect();
+            let id = add_node_at(
+                &mut session,
+                &format!("Layers{chunk_idx}"),
+                NodePayload::from_params(NodeParams::BlendingEffect { layers }, false),
+                chunk_idx as f32 * 250.0,
+                0.0,
+            );
+            node_ids.push(id);
+        }
+
+        let out =
+            encode_nodes_share_code(session.document(), &node_ids, ShareEncodeOptions::default())
+                .expect("encode share code");
+        let decoded = decode_node_share_code(&out.code).expect("decode share code");
+        let decoded_modes: Vec<BlendMode> = decoded
+            .nodes
+            .iter()
+            .flat_map(|n| match &n.payload.params {
+                NodeParams::BlendingEffect { layers } => layers.iter().map(|l| l.mode).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(decoded_modes.as_slice(), &BlendMode::ALL);
     }
 }

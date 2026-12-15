@@ -384,6 +384,28 @@ impl Editor {
             preset_payload
         } else if self.session.context().tool() == ToolKind::Draw {
             StylePresetPayload::DrawLine(self.styles.recent.draw_line.clone())
+        } else if self.session.context().tool() == ToolKind::Flow {
+            let f = &self.styles.recent.flow;
+            if f.arrow_start || f.arrow_end {
+                StylePresetPayload::Arrow(duckx_core::RecentArrowStyle {
+                    stroke: f.stroke,
+                    stroke_width: f.stroke_width,
+                    arrow_start: f.arrow_start,
+                    arrow_end: f.arrow_end,
+                    arrow_size_ratio: f.arrow_size_ratio,
+                    stroke_dashed: f.stroke_dashed,
+                    stroke_dash_length: f.stroke_dash_length,
+                    stroke_dash_gap: f.stroke_dash_gap,
+                })
+            } else {
+                StylePresetPayload::DrawLine(RecentDrawLineStyle {
+                    stroke: f.stroke,
+                    stroke_width: f.stroke_width,
+                    stroke_dashed: f.stroke_dashed,
+                    stroke_dash_length: f.stroke_dash_length,
+                    stroke_dash_gap: f.stroke_dash_gap,
+                })
+            }
         } else {
             self.show_toast(
                 SnackbarKind::Warning,
@@ -425,6 +447,43 @@ impl Editor {
                     self.styles.recent.draw_line = RecentDrawLineStyle {
                         stroke: a.stroke,
                         stroke_width: a.stroke_width,
+                        stroke_dashed: a.stroke_dashed,
+                        stroke_dash_length: a.stroke_dash_length,
+                        stroke_dash_gap: a.stroke_dash_gap,
+                    };
+                    true
+                }
+                _ => false,
+            };
+            if applied {
+                style_store::save_recent_styles(&self.styles.recent);
+                cx.notify();
+                return 1;
+            }
+            return 0;
+        }
+        if updates.is_empty() && self.session.context().tool() == ToolKind::Flow {
+            let applied = match &preset.payload {
+                StylePresetPayload::DrawLine(d) => {
+                    self.styles.recent.flow = RecentFlowStyle {
+                        stroke: d.stroke,
+                        stroke_width: d.stroke_width,
+                        arrow_start: false,
+                        arrow_end: false,
+                        arrow_size_ratio: self.styles.recent.flow.arrow_size_ratio,
+                        stroke_dashed: d.stroke_dashed,
+                        stroke_dash_length: d.stroke_dash_length,
+                        stroke_dash_gap: d.stroke_dash_gap,
+                    };
+                    true
+                }
+                StylePresetPayload::Arrow(a) => {
+                    self.styles.recent.flow = RecentFlowStyle {
+                        stroke: a.stroke,
+                        stroke_width: a.stroke_width,
+                        arrow_start: a.arrow_start,
+                        arrow_end: a.arrow_end,
+                        arrow_size_ratio: a.arrow_size_ratio,
                         stroke_dashed: a.stroke_dashed,
                         stroke_dash_length: a.stroke_dash_length,
                         stroke_dash_gap: a.stroke_dash_gap,

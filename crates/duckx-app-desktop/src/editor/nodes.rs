@@ -162,8 +162,15 @@ fn select_next_hydration_sink(
         let replace = match best {
             None => true,
             Some((best_dist, best_id)) => {
-                (dist_sq.total_cmp(&best_dist), sink_id.index(), sink_id.generation())
-                    < (std::cmp::Ordering::Equal, best_id.index(), best_id.generation())
+                (
+                    dist_sq.total_cmp(&best_dist),
+                    sink_id.index(),
+                    sink_id.generation(),
+                ) < (
+                    std::cmp::Ordering::Equal,
+                    best_id.index(),
+                    best_id.generation(),
+                )
             }
         };
         if replace {
@@ -2514,7 +2521,6 @@ impl Editor {
         self.nodes.wire_cut = None;
         self.nodes.hovered_wire = None;
         self.nodes.picker_cursor = cursor;
-        self.session.select_only(object_id);
         self.nodes.flow.open_output(object_id);
         cx.notify();
     }
@@ -2587,7 +2593,6 @@ impl Editor {
                 self.nodes.picker_cursor = carry_cursor;
                 self.nodes.wire_cut = None;
                 self.nodes.hovered_wire = None;
-                self.session.select_only(target_obj);
                 cx.notify();
                 true
             }
@@ -3458,7 +3463,12 @@ mod tests {
             (vp_bounds.min.y + vp_bounds.max.y) * 0.5,
         );
 
-        let offscreen = add_sink(&mut session, "Offscreen", center.x + 5000.0, center.y + 5000.0);
+        let offscreen = add_sink(
+            &mut session,
+            "Offscreen",
+            center.x + 5000.0,
+            center.y + 5000.0,
+        );
         let far_visible = add_sink(&mut session, "Far", center.x + 380.0, center.y);
         let near_visible = add_sink(&mut session, "Near", center.x - 100.0, center.y - 100.0);
         let offscreen_with_visible_target = add_sink(

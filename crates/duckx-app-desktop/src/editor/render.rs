@@ -292,6 +292,7 @@ impl Render for Editor {
         ) {
             selections.clear();
         }
+        self.push_flow_chrome(&mut shapes);
         let backdrop_split = crate::project::backdrop_split_index(&self.session, &shapes);
         self.push_previews(&mut shapes, theme.accent);
         self.push_rect_from_bounds_preview(&mut shapes, theme.accent);
@@ -493,6 +494,10 @@ impl Render for Editor {
                         let screen =
                             Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
                         this.last_cursor_screen = Some(screen);
+                        let hover_world = this.session.context().viewport().screen_to_world(screen);
+                        if this.note_flow_hover(hover_world, window.modifiers().alt) {
+                            cx.notify();
+                        }
                         this.disarm_continuous_place_if_needed(window.modifiers().control, cx);
                         let placing = this.nodes.output_place.is_some()
                             || this.nodes.wire_duplicate.is_some()
@@ -539,7 +544,12 @@ impl Render for Editor {
                             return;
                         }
                         this.update_hovered_link_object(&pointer, cx);
-                        if this.path_edit.pen.as_ref().is_some_and(|p| p.drag.is_none()) {
+                        if this
+                            .path_edit
+                            .pen
+                            .as_ref()
+                            .is_some_and(|p| p.drag.is_none())
+                        {
                             let mods = window.modifiers();
                             let world = this.session.context().viewport().screen_to_world(screen);
                             let keys = GestureKeys {
@@ -915,6 +925,9 @@ impl Render for Editor {
         let text_extract_progress = self.text_extract_progress_overlay(&theme, density);
         let text_translate_progress = self.text_translate_progress_overlay(&theme, density);
         let mut stage_layers = Vec::new();
+        if let Some(flow_pins) = self.flow_stage_layer(&theme, density) {
+            stage_layers.push(flow_pins);
+        }
         if let Some(frame_labels) = frame_labels_layer {
             stage_layers.push(frame_labels);
         }
@@ -969,6 +982,8 @@ impl Render for Editor {
         } else if let Some(bar) = self.active_object_bar(&theme, density, cx) {
             workspace = workspace.follow_object_bar(bar);
         } else if let Some(bar) = self.draw_tool_bar(&theme, density, cx) {
+            workspace = workspace.object_bar(bar);
+        } else if let Some(bar) = self.flow_tool_bar(&theme, density, cx) {
             workspace = workspace.object_bar(bar);
         }
         workspace = if self.chrome.assets_open {

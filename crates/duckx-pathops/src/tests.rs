@@ -1,12 +1,12 @@
 use duckx_geom::hit::fill_contains;
 use duckx_geom::{
-    FillRule, PathAnchor, PathData, Point, Rect, Shape, StrokeCap, StrokeJoin, SubPath,
+    FillRule, PathAnchor, PathData, Point, Rect, Shape, StrokeAlign, StrokeCap, StrokeJoin, SubPath,
 };
 
 use crate::sweep::MAX_SWEEP_SEGMENTS;
 use crate::{
-    BooleanEngine, BooleanOp, LinesweeperEngine, PathfinderOp, PolygonEngine, boolean,
-    outline_stroke, pathfinder,
+    BooleanEngine, BooleanOp, LinesweeperEngine, PathfinderOp, PolygonEngine, StrokeStyle, boolean,
+    outline_stroke, outline_stroke_with_style, pathfinder,
 };
 
 fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> PathData {
@@ -228,4 +228,240 @@ fn outline_stroke_of_a_line_and_a_rect_has_positive_area() {
     )
     .unwrap_err();
     assert!(matches!(empty, crate::PathOpError::EmptyInput));
+}
+
+#[test]
+fn outline_stroke_with_style_supports_inner_and_outer_on_rect() {
+    let rect = rect_path(0.0, 0.0, 100.0, 40.0);
+
+    let inner = outline_stroke_with_style(
+        &rect,
+        StrokeStyle {
+            width: 8.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Inner,
+            dash: None,
+        },
+        0.25,
+    )
+    .unwrap();
+    let inner_bounds = inner.tight_bounds().unwrap();
+    assert!((inner_bounds.x0 - 0.0).abs() < 0.25);
+    assert!((inner_bounds.y0 - 0.0).abs() < 0.25);
+    assert!((inner_bounds.x1 - 100.0).abs() < 0.25);
+    assert!((inner_bounds.y1 - 40.0).abs() < 0.25);
+    approx(abs_area(&inner), 100.0 * 40.0 - 84.0 * 24.0);
+
+    let outer = outline_stroke_with_style(
+        &rect,
+        StrokeStyle {
+            width: 8.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Outer,
+            dash: None,
+        },
+        0.25,
+    )
+    .unwrap();
+    let outer_bounds = outer.tight_bounds().unwrap();
+    assert!((outer_bounds.x0 - (-8.0)).abs() < 0.25);
+    assert!((outer_bounds.y0 - (-8.0)).abs() < 0.25);
+    assert!((outer_bounds.x1 - 108.0).abs() < 0.25);
+    assert!((outer_bounds.y1 - 48.0).abs() < 0.25);
+    approx(abs_area(&outer), 116.0 * 56.0 - 100.0 * 40.0);
+
+    // Wide inner stroke clamps cleanly to the filled rect.
+    let wide_rect = rect_path(0.0, 0.0, 40.0, 40.0);
+    let clamped = outline_stroke_with_style(
+        &wide_rect,
+        StrokeStyle {
+            width: 30.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Inner,
+            dash: None,
+        },
+        0.25,
+    )
+    .unwrap();
+    approx(abs_area(&clamped), 1600.0);
+}
+
+#[test]
+fn outline_stroke_with_style_respects_compound_evenodd_holes_and_polygon_fallback() {
+    // Both contours clockwise -> only EvenOdd treats inner 40..60 square as a hole.
+    let cw_square = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(x0, y0)),
+                PathAnchor::corner(Point::new(x1, y0)),
+                PathAnchor::corner(Point::new(x1, y1)),
+                PathAnchor::corner(Point::new(x0, y1)),
+            ],
+            true,
+        )
+    };
+    let donut = PathData::new(
+        vec![
+            cw_square(0.0, 0.0, 100.0, 100.0),
+            cw_square(30.0, 30.0, 70.0, 70.0),
+        ],
+        FillRule::EvenOdd,
+    );
+
+    let inner = outline_stroke_with_style(
+        &donut,
+        StrokeStyle {
+            width: 5.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Inner,
+            dash: None,
+        },
+        0.25,
+    )
+    .unwrap();
+    let inner_bez = inner.to_bezpath();
+    // Inside the filled ring near outer edge & inner edge, NOT inside the center hole or outside outer edge.
+    assert!(fill_contains(
+        &inner_bez,
+        inner.fill_rule,
+        Point::new(50.0, 2.5)
+    ));
+    assert!(fill_contains(
+        &inner_bez,
+        inner.fill_rule,
+        Point::new(50.0, 27.5)
+    ));
+    assert!(!fill_contains(
+        &inner_bez,
+        inner.fill_rule,
+        Point::new(50.0, 32.5)
+    ));
+    assert!(!fill_contains(
+        &inner_bez,
+        inner.fill_rule,
+        Point::new(50.0, -2.5)
+    ));
+
+    let outer = outline_stroke_with_style(
+        &donut,
+        StrokeStyle {
+            width: 5.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Outer,
+            dash: None,
+        },
+        0.25,
+    )
+    .unwrap();
+    let outer_bez = outer.to_bezpath();
+    assert!(fill_contains(
+        &outer_bez,
+        outer.fill_rule,
+        Point::new(50.0, -2.5)
+    ));
+    assert!(fill_contains(
+        &outer_bez,
+        outer.fill_rule,
+        Point::new(50.0, 32.5)
+    ));
+    assert!(!fill_contains(
+        &outer_bez,
+        outer.fill_rule,
+        Point::new(50.0, 2.5)
+    ));
+    assert!(!fill_contains(
+        &outer_bez,
+        outer.fill_rule,
+        Point::new(50.0, 27.5)
+    ));
+
+    // Verify PolygonEngine directly handles mixed NonZero band + EvenOdd donut.
+    let band = crate::stroke_bez(
+        &donut.to_bezpath(),
+        10.0,
+        StrokeStyle {
+            width: 10.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Center,
+            dash: None,
+        },
+        0.25,
+    );
+    let poly_inner = PolygonEngine
+        .boolean(BooleanOp::Intersect, &[band, donut], 0.25)
+        .unwrap();
+    let poly_bez = poly_inner.to_bezpath();
+    assert!(fill_contains(
+        &poly_bez,
+        poly_inner.fill_rule,
+        Point::new(50.0, 2.5)
+    ));
+    assert!(fill_contains(
+        &poly_bez,
+        poly_inner.fill_rule,
+        Point::new(50.0, 27.5)
+    ));
+    assert!(!fill_contains(
+        &poly_bez,
+        poly_inner.fill_rule,
+        Point::new(50.0, 32.5)
+    ));
+}
+
+#[test]
+fn outline_stroke_with_style_supports_dashes_and_open_paths() {
+    let rect = rect_path(0.0, 0.0, 100.0, 40.0);
+    let dashed_outer = outline_stroke_with_style(
+        &rect,
+        StrokeStyle {
+            width: 6.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Outer,
+            dash: Some((8.0, 6.0)),
+        },
+        0.25,
+    )
+    .unwrap();
+    let b = dashed_outer.tight_bounds().unwrap();
+    assert!(b.x0 >= -6.5 && b.y0 >= -6.5 && b.x1 <= 106.5 && b.y1 <= 46.5);
+    assert!(abs_area(&dashed_outer) > 100.0);
+
+    let line = PathData::single(
+        SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(0.0, 0.0)),
+                PathAnchor::corner(Point::new(100.0, 0.0)),
+            ],
+            false,
+        ),
+        FillRule::EvenOdd,
+    );
+    let open_inner = outline_stroke_with_style(
+        &line,
+        StrokeStyle {
+            width: 10.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            align: StrokeAlign::Inner,
+            dash: None,
+        },
+        0.25,
+    )
+    .unwrap();
+    approx(abs_area(&open_inner), 1_000.0);
 }

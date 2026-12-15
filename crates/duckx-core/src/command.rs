@@ -10,26 +10,29 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 
-use duckx_geom::{AnchorRef, FillRule};
+use duckx_geom::{AnchorRef, FillRule, StrokeAlign};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{
-    CustomNodeData, Document, Frame, Line, NodeParams, NodePayload, Payload, Rgba, SocketKey,
-    Text, TextAlign, VectorPath, expand_frame_members, group_tight_aabb, is_frame,
+    CustomNodeData, Document, Flow, FlowAnchor, FlowEnd, FlowPointer, FlowSide, Frame, Line,
+    NodeParams, NodePayload, Payload, Rgba, SocketKey, Text, TextAlign, VectorPath,
+    expand_frame_members, group_tight_aabb, is_frame,
 };
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::ops::{
-    AddObject, AlignKind, AlignObjectIds, AlignPathPoints, AlignTarget, ApplyPayloads,
+    AddFlow, AddObject, AlignKind, AlignObjectIds, AlignPathPoints, AlignTarget, ApplyPayloads,
     ApplyTransforms, ConnectSockets, DeleteObjectIds, DisconnectSockets, DistributeKind,
     DistributeObjectIds, DistributePathPoints, DuplicateObjectIds, GroupNodes, GroupObjects,
     ImportSharedNodes, MakeClippingMask, MakeCompoundPath, MergePathPoints, NewObject,
     NudgeObjectIds, OpResult, OutlineStroke, PathfinderApply, PathfinderOp, PlaceNodeOnWire,
     ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer,
     ReorderObjectIds, ReplaceImageBytes, ReplaceImageItem, RewireSocket, SetDocumentMeta,
-    SetNode, SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPathFillRule, StackMove,
-    UngroupObjects,
+    SetFlowEnd, SetNode, SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPathFillRule,
+    StackMove, UngroupObjects,
 };
-use crate::schema::{decode_base64, node_from_json, patch_existing_payload, payload_from_kind_and_json};
+use crate::schema::{
+    decode_base64, node_from_json, patch_existing_payload, payload_from_kind_and_json,
+};
 use crate::session::Session;
 use crate::share::decode_node_share_code;
 use crate::{ConnectionId, ObjectId};
@@ -145,6 +148,103 @@ pub struct ParentChange {
     pub parent_key: Option<String>,
 }
 
+/// One end of a flow for [`Command::AddFlow`] and [`Command::SetFlowEnd`].
+///
+/// `{"key": "$card", "anchor": "auto8", "pointer": {"u": 0.3, "v": 0.6, "note": "Submit"}}`
+/// attaches to an object; `{"point": [x, y]}` leaves the end loose on the canvas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FlowEndSpec {
+    Object {
+        key: String,
+        /// `"auto4"` (default), `"auto8"`, a side (`"n"`, `"ne"`, ...), `"free:u,v"`, or `{"free": [u, v]}`.
+        #[serde(default)]
+        anchor: Option<serde_json::Value>,
+        #[serde(default)]
+        pointer: Option<FlowPointerSpec>,
+    },
+    Point {
+        point: [f32; 2],
+    },
+}
+
+/// Spot inside a flow target, normalized `0..1` from its top-left corner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowPointerSpec {
+    pub u: f32,
+    pub v: f32,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn flow_anchor_from_value(value: Option<&serde_json::Value>) -> Result<FlowAnchor, String> {
+    let Some(value) = value else {
+        return Ok(FlowAnchor::default());
+    };
+    if let Some(spec) = value.as_str() {
+        return FlowAnchor::parse_spec(spec).ok_or_else(|| format!("invalid flow anchor `{spec}`"));
+    }
+    if let Some([u, v]) = value
+        .get("free")
+        .and_then(|free| free.as_array())
+        .and_then(|uv| <&[serde_json::Value; 2]>::try_from(uv.as_slice()).ok())
+        && let (Some(u), Some(v)) = (u.as_f64(), v.as_f64())
+    {
+        return Ok(FlowAnchor::free(u as f32, v as f32));
+    }
+    Err(format!("invalid flow anchor `{value}`"))
+}
+
+fn resolve_flow_end(
+    session: &Session,
+    spec: &FlowEndSpec,
+    origin: Vec2,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Result<FlowEnd, String> {
+    match spec {
+        FlowEndSpec::Point { point } => {
+            if !point[0].is_finite() || !point[1].is_finite() {
+                return Err("flow point must be finite".to_string());
+            }
+            Ok(FlowEnd::Canvas(Vec2::new(
+                point[0] - origin.x,
+                point[1] - origin.y,
+            )))
+        }
+        FlowEndSpec::Object {
+            key,
+            anchor,
+            pointer,
+        } => {
+            let target = require_object(session, key, aliases)?;
+            if !session.document().is_flow_target(target) {
+                return Err(format!("object `{key}` cannot host a flow end"));
+            }
+            let pointer = match pointer {
+                Some(p) if !p.u.is_finite() || !p.v.is_finite() => {
+                    return Err("flow pointer u/v must be finite".to_string());
+                }
+                Some(p) => Some(
+                    FlowPointer::new(p.u, p.v).with_note(
+                        p.note
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .map(Into::into),
+                    ),
+                ),
+                None => None,
+            };
+            Ok(FlowEnd::Object {
+                target,
+                anchor: flow_anchor_from_value(anchor.as_ref())?,
+                pointer,
+            })
+        }
+    }
+}
+
 /// Serializable high-level edit command executable against a [`Session`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -189,6 +289,8 @@ pub enum Command {
         #[serde(default)]
         stroke_width: f32,
         #[serde(default)]
+        stroke_align: StrokeAlign,
+        #[serde(default)]
         parent_key: Option<String>,
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
@@ -207,6 +309,8 @@ pub enum Command {
         stroke: Option<Rgba>,
         #[serde(default)]
         stroke_width: f32,
+        #[serde(default)]
+        stroke_align: StrokeAlign,
         #[serde(default)]
         parent_key: Option<String>,
         #[serde(rename = "as", default)]
@@ -227,6 +331,8 @@ pub enum Command {
         stroke: Option<Rgba>,
         #[serde(default)]
         stroke_width: f32,
+        #[serde(default)]
+        stroke_align: StrokeAlign,
         #[serde(default)]
         parent_key: Option<String>,
         #[serde(rename = "as", default)]
@@ -250,6 +356,26 @@ pub enum Command {
         parent_key: Option<String>,
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
+    },
+    /// Smooth connector drawn behind objects. `style` uses the flow `style` JSON fields
+    /// (`stroke`, `stroke_width`, `stroke_dashed`, `arrow_start`, `arrow_end`, ...).
+    AddFlow {
+        #[serde(default = "default_flow_name")]
+        name: String,
+        from: FlowEndSpec,
+        to: FlowEndSpec,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        style: Option<serde_json::Value>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    /// Replaces the `"start"` (`"from"`) or `"end"` (`"to"`) of flow `key`.
+    SetFlowEnd {
+        key: String,
+        end: String,
+        spec: FlowEndSpec,
     },
     AddText {
         name: String,
@@ -673,9 +799,8 @@ impl FsPolicy {
                         root.display()
                     )
                 })?;
-                let canon_path = std::fs::canonicalize(path).map_err(|e| {
-                    format!("path `{}` could not be resolved: {e}", path.display())
-                })?;
+                let canon_path = std::fs::canonicalize(path)
+                    .map_err(|e| format!("path `{}` could not be resolved: {e}", path.display()))?;
                 if !canon_path.starts_with(&canon_root) {
                     return Err(format!(
                         "path `{}` escapes allowed directory `{}`",
@@ -737,10 +862,7 @@ impl FsPolicy {
                     cursor = parent;
                 }
                 let mut resolved = std::fs::canonicalize(cursor).map_err(|e| {
-                    format!(
-                        "ancestor `{}` could not be resolved: {e}",
-                        cursor.display()
-                    )
+                    format!("ancestor `{}` could not be resolved: {e}", cursor.display())
                 })?;
                 for comp in remainder.into_iter().rev() {
                     for part in Path::new(&comp).components() {
@@ -795,6 +917,10 @@ fn default_frame_height() -> f32 {
 
 fn default_line_stroke_width() -> f32 {
     2.0
+}
+
+fn default_flow_name() -> String {
+    "Flow".to_string()
 }
 
 fn default_svg_extent() -> f32 {
@@ -929,7 +1055,9 @@ fn load_binary_input(
     fs_policy: &FsPolicy,
 ) -> Result<Vec<u8>, String> {
     match (file_path, bytes_base64) {
-        (Some(_), Some(_)) => Err(format!("specify either `file_path` or `bytes_base64` for {label}, not both")),
+        (Some(_), Some(_)) => Err(format!(
+            "specify either `file_path` or `bytes_base64` for {label}, not both"
+        )),
         (Some(path), None) => {
             let safe_path = fs_policy.check_read(Path::new(path))?;
             let bytes = std::fs::read(&safe_path)
@@ -996,6 +1124,7 @@ fn apply_path_style(
     fill: Option<Rgba>,
     stroke: Option<Rgba>,
     stroke_width: f32,
+    stroke_align: StrokeAlign,
 ) {
     if let Some(fill) = fill {
         path.fill = Some(fill);
@@ -1010,6 +1139,7 @@ fn apply_path_style(
     } else if stroke_width.is_finite() && stroke_width > 0.0 {
         path.stroke_width = stroke_width;
     }
+    path.stroke_align = stroke_align;
 }
 
 fn insert_payload_object(
@@ -1069,6 +1199,7 @@ fn insert_payload_object(
         Payload::Draw(v) => NewObject::Draw(v),
         Payload::Line(v) => NewObject::Line(v),
         Payload::Node(v) => NewObject::Node(v),
+        Payload::Flow(v) => NewObject::Flow(v),
     };
     let id = match session.exec(AddObject {
         name,
@@ -1108,9 +1239,7 @@ fn resolve_connection_id(
         None => None,
     };
     let from_sock = match from_socket {
-        Some(fs) => Some(
-            SocketKey::intern(fs).ok_or_else(|| format!("invalid socket `{fs}`"))?,
-        ),
+        Some(fs) => Some(SocketKey::intern(fs).ok_or_else(|| format!("invalid socket `{fs}`"))?),
         None => None,
     };
     let found = session
@@ -1245,6 +1374,7 @@ impl Session {
                 fill,
                 stroke,
                 stroke_width,
+                stroke_align,
                 parent_key,
                 as_ref,
             } => {
@@ -1253,7 +1383,7 @@ impl Session {
                 }
                 let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
                 let mut path = VectorPath::rectangle(width, height, corner_radius);
-                apply_path_style(&mut path, fill, stroke, stroke_width);
+                apply_path_style(&mut path, fill, stroke, stroke_width, stroke_align);
                 let id = match self.exec(AddObject {
                     name,
                     object: NewObject::Path(path),
@@ -1281,6 +1411,7 @@ impl Session {
                 fill,
                 stroke,
                 stroke_width,
+                stroke_align,
                 parent_key,
                 as_ref,
             } => {
@@ -1289,7 +1420,7 @@ impl Session {
                 }
                 let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
                 let mut path = VectorPath::ellipse(width, height);
-                apply_path_style(&mut path, fill, stroke, stroke_width);
+                apply_path_style(&mut path, fill, stroke, stroke_width, stroke_align);
                 let id = match self.exec(AddObject {
                     name,
                     object: NewObject::Path(path),
@@ -1318,6 +1449,7 @@ impl Session {
                 fill,
                 stroke,
                 stroke_width,
+                stroke_align,
                 parent_key,
                 as_ref,
             } => {
@@ -1326,7 +1458,7 @@ impl Session {
                 }
                 let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
                 let mut path = VectorPath::polygon(sides, width, height);
-                apply_path_style(&mut path, fill, stroke, stroke_width);
+                apply_path_style(&mut path, fill, stroke, stroke_width, stroke_align);
                 let id = match self.exec(AddObject {
                     name,
                     object: NewObject::Path(path),
@@ -1391,6 +1523,50 @@ impl Session {
                 };
                 bind_alias(aliases, as_ref, &res);
                 Ok(res)
+            }
+            Command::AddFlow {
+                name,
+                from,
+                to,
+                label,
+                style,
+                as_ref,
+            } => {
+                let start = resolve_flow_end(self, &from, Vec2::ZERO, aliases)?;
+                let end = resolve_flow_end(self, &to, Vec2::ZERO, aliases)?;
+                let mut flow = Flow::new(start, end);
+                if let Some(style) = style {
+                    crate::io_flow::apply_style_json(&mut flow, style)?;
+                }
+                if label.is_some() {
+                    flow.set_label(label.as_deref());
+                }
+                let id = match self.exec(AddFlow { name, flow }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_flow rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::SetFlowEnd { key, end, spec } => {
+                let id = require_object(self, &key, aliases)?;
+                if !matches!(
+                    self.document().object_payload_ref(id),
+                    Some(Payload::Flow(_))
+                ) {
+                    return Err(format!("object `{key}` is not a flow"));
+                }
+                let side = FlowSide::parse(&end)
+                    .ok_or_else(|| format!("flow end must be `start` or `end`, got `{end}`"))?;
+                let origin = self.document().flow_origin(id);
+                let end = resolve_flow_end(self, &spec, origin, aliases)?;
+                match self.exec(SetFlowEnd { id, side, end }) {
+                    OpResult::Done(()) => Ok(CommandResult::Changed { changed: true }),
+                    OpResult::Rejected(r) => Err(format!("set_flow_end rejected: {r:?}")),
+                }
             }
             Command::AddText {
                 name,
@@ -1497,10 +1673,7 @@ impl Session {
                 let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
                 let mut spec = serde_json::Map::new();
                 spec.insert("kind".to_string(), serde_json::Value::String(kind));
-                spec.insert(
-                    "collapsed".to_string(),
-                    serde_json::Value::Bool(collapsed),
-                );
+                spec.insert("collapsed".to_string(), serde_json::Value::Bool(collapsed));
                 if !params.is_null() {
                     spec.insert("params".to_string(), params);
                 }
@@ -1943,10 +2116,7 @@ impl Session {
             }
             Command::Pathfinder { op, keys, as_ref } => {
                 let ids = require_objects(self, &keys, aliases)?;
-                let created = match self.exec(PathfinderApply {
-                    op: op.into(),
-                    ids,
-                }) {
+                let created = match self.exec(PathfinderApply { op: op.into(), ids }) {
                     OpResult::Done(created) => created,
                     OpResult::Rejected(r) => return Err(format!("pathfinder rejected: {r:?}")),
                 };
@@ -2250,13 +2420,16 @@ impl Session {
                 let target_id = require_object(self, &key, aliases)?;
                 let anchor_id = require_object(self, &anchor_key, aliases)?;
                 if target_id == anchor_id {
-                    return Err("place_relative target and anchor must be different objects".to_string());
+                    return Err(
+                        "place_relative target and anchor must be different objects".to_string()
+                    );
                 }
                 let target_aabb = group_tight_aabb(self.document(), target_id)
                     .ok_or_else(|| format!("target `{key}` has no bounds"))?;
                 let anchor_aabb = group_tight_aabb(self.document(), anchor_id)
                     .ok_or_else(|| format!("anchor `{anchor_key}` has no bounds"))?;
-                let (new_min_x, new_min_y) = compute_relative_origin(anchor_aabb, target_aabb, relation, gap, align);
+                let (new_min_x, new_min_y) =
+                    compute_relative_origin(anchor_aabb, target_aabb, relation, gap, align);
                 let delta = Vec2::new(new_min_x - target_aabb.min.x, new_min_y - target_aabb.min.y);
                 let mut seen = HashSet::new();
                 let mut updates = Vec::new();
@@ -2398,7 +2571,9 @@ impl Session {
                                 OpResult::Done(()) => {}
                                 OpResult::Rejected(crate::ops::OpReject::PollFailed) => {}
                                 OpResult::Rejected(r) => {
-                                    return Err(format!("stack_layout frame resize rejected: {r:?}"));
+                                    return Err(format!(
+                                        "stack_layout frame resize rejected: {r:?}"
+                                    ));
                                 }
                             }
                         }
@@ -2450,7 +2625,9 @@ impl Session {
                     OpResult::Done(ids) => {
                         let keys: Vec<String> = ids
                             .into_iter()
-                            .filter_map(|id| self.document().object(id).map(|o| o.key().to_string()))
+                            .filter_map(|id| {
+                                self.document().object(id).map(|o| o.key().to_string())
+                            })
                             .collect();
                         let res = CommandResult::ObjectsCreated { keys };
                         bind_alias(aliases, as_ref, &res);
@@ -2920,10 +3097,14 @@ mod tests {
         };
 
         let doc = session.document();
-        let card_bb = doc.world_aabb(doc.object_by_key(card_key).unwrap()).unwrap();
+        let card_bb = doc
+            .world_aabb(doc.object_by_key(card_key).unwrap())
+            .unwrap();
         let a_bb = doc.world_aabb(doc.object_by_key(a_key).unwrap()).unwrap();
         let b_bb = doc.world_aabb(doc.object_by_key(b_key).unwrap()).unwrap();
-        let badge_bb = doc.world_aabb(doc.object_by_key(badge_key).unwrap()).unwrap();
+        let badge_bb = doc
+            .world_aabb(doc.object_by_key(badge_key).unwrap())
+            .unwrap();
 
         // Card top-left stays pinned around (50, 40) ignoring default frame stroke_width=2.0 (+-1px)
         assert!((a_bb.min.x - (card_bb.min.x + 16.0)).abs() < 1.5);
@@ -3104,5 +3285,74 @@ mod tests {
             err.contains("unknown noise kind"),
             "expected a clear enum error, got {err}"
         );
+    }
+
+    #[test]
+    fn flow_commands_build_an_inspectable_relationship_graph() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_text", "name": "Login", "text": "Login", "x": 0, "y": 0, "as": "login" },
+            { "cmd": "add_rect", "name": "Screenshot", "x": 400, "y": 0, "width": 200, "height": 120, "as": "shot" },
+            {
+                "cmd": "add_flow",
+                "from": { "key": "$login", "anchor": "e" },
+                "to": { "key": "$shot", "anchor": { "free": [0.0, 0.5] }, "pointer": { "u": 0.32, "v": 0.61, "note": "Submit button" } },
+                "label": "calls",
+                "style": { "stroke_width": 3, "stroke_dashed": true },
+                "as": "f"
+            },
+            { "cmd": "add_flow", "from": { "key": "$login" }, "to": { "point": [100, 400] }, "as": "loose" }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).unwrap();
+        let CommandResult::ObjectCreated { key: flow_key } = &results[2] else {
+            panic!("expected flow key");
+        };
+
+        let flows = crate::schema::inspect_flows(session.document());
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].label.as_deref(), Some("calls"));
+        let text = crate::schema::flows_text(&flows);
+        assert!(text.contains("\"calls\""), "{text}");
+        assert!(text.contains(".E -->"), "{text}");
+        assert!(text.contains("@(0.32,0.61) \"Submit button\""), "{text}");
+        assert!(text.contains("(100,400)"), "{text}");
+
+        let lint =
+            crate::lint::lint_document(session.document(), &crate::lint::LintOptions::default());
+        let codes: Vec<_> = lint.findings.iter().map(|f| f.code).collect();
+        assert!(
+            codes.contains(&crate::lint::LintCode::FlowDetached),
+            "{codes:?}"
+        );
+
+        let shot = session.document().object_by_key(&{
+            let CommandResult::ObjectCreated { key } = &results[1] else {
+                panic!("expected rect key");
+            };
+            key.clone()
+        });
+        let retarget: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "set_flow_end", "key": flows[1].key, "end": "to", "spec": { "key": session.document().object(shot.unwrap()).unwrap().key(), "pointer": { "u": 0.5, "v": 0.5 } } }
+        ]))
+        .unwrap();
+        session.dispatch_batch(retarget).unwrap();
+        let lint =
+            crate::lint::lint_document(session.document(), &crate::lint::LintOptions::default());
+        let codes: Vec<_> = lint.findings.iter().map(|f| f.code).collect();
+        assert!(
+            !codes.contains(&crate::lint::LintCode::FlowDetached),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&crate::lint::LintCode::FlowPointerUnlabeled),
+            "{codes:?}"
+        );
+
+        let bad: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "set_flow_end", "key": flow_key, "end": "to", "spec": { "key": flow_key } }
+        ]))
+        .unwrap();
+        assert!(session.dispatch_batch(bad).is_err());
     }
 }

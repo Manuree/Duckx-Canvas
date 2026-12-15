@@ -365,7 +365,7 @@ impl ToolDock {
                     Self::lines_tool_item(),
                     Self::document_tool_item(),
                     ToolItem::new("node", "Node", "hierarchy").shortcut("O"),
-                    ToolItem::new("link", "Link", "link"),
+                    ToolItem::new("flow", "Flow", "sitemap"),
                     ToolItem::new("bookmark", "Bookmark", "bookmark").shortcut("B"),
                     Self::utility_tool_item(),
                     ToolItem::new("search", "Search Objects", "search").shortcut("Shift+A"),
@@ -833,6 +833,12 @@ mod tests {
 
         let sidebar = ToolDock::sidebar("select");
         let items: Vec<&ToolItem> = sidebar.groups.iter().flat_map(|g| &g.items).collect();
+        let flow = items
+            .iter()
+            .copied()
+            .find(|item| item.id.as_ref() == "flow")
+            .expect("flow item missing");
+        assert_eq!(flow.icon.as_ref(), "sitemap");
         let utility_idx = items
             .iter()
             .position(|item| item.id.as_ref() == "utility")

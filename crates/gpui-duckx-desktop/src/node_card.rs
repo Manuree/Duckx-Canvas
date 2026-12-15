@@ -755,36 +755,35 @@ impl RenderOnce for NodeCard {
             .when(pass_through, |d| d.cursor_pointer())
             .child(title_bar);
 
-        if pass_through && let Some(secondary) = self.on_secondary_click {
-            card = card.on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                cx.stop_propagation();
-                secondary(window, cx);
-            });
-        } else {
-            card = card.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        }
-
-        if let Some(click_cb) = self.on_click {
-            let double_click = double_click.clone();
-            card = card.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
-                cx.stop_propagation();
-                if ev.click_count >= 2
-                    && let Some(double_click) = double_click.clone()
-                {
-                    double_click(w, cx);
-                    return;
-                }
-                click_cb(w, cx);
-            });
-        } else if let Some(double_click) = double_click {
-            card = card.on_mouse_down(MouseButton::Left, move |ev, w, cx| {
-                cx.stop_propagation();
-                if ev.click_count >= 2 {
-                    double_click(w, cx);
-                }
-            });
-        } else {
-            card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !pass_through {
+            if let Some(click_cb) = self.on_click.take() {
+                let double_click = double_click.clone();
+                card = card
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2
+                            && let Some(double_click) = double_click.clone()
+                        {
+                            double_click(w, cx);
+                            return;
+                        }
+                        click_cb(w, cx);
+                    });
+            } else if let Some(double_click) = double_click {
+                card = card
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            double_click(w, cx);
+                        }
+                    });
+            } else {
+                card = card
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            }
         }
 
         if !content_collapsed {
@@ -848,6 +847,39 @@ impl RenderOnce for NodeCard {
                 .absolute()
                 .inset_0(),
             );
+        }
+
+        if pass_through {
+            let mut shield = div()
+                .id(SharedString::from(format!(
+                    "{}-pass-through-shield",
+                    self.id
+                )))
+                .absolute()
+                .inset_0()
+                .rounded(px(med_radius))
+                .block_mouse_except_scroll()
+                .cursor_pointer();
+
+            if let Some(click_cb) = self.on_click.take() {
+                shield = shield.on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    click_cb(w, cx);
+                });
+            } else {
+                shield = shield.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            }
+
+            if let Some(secondary) = self.on_secondary_click.take() {
+                shield = shield.on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                    cx.stop_propagation();
+                    secondary(w, cx);
+                });
+            } else {
+                shield = shield.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+            }
+
+            wrapper = wrapper.child(shield);
         }
 
         // Under the output rail and socket overlay so those keep the click.

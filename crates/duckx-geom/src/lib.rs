@@ -9,6 +9,7 @@
 
 pub mod bounds;
 pub mod flatten;
+pub mod flow;
 pub mod hit;
 pub mod path;
 pub mod snap;
@@ -16,6 +17,7 @@ pub mod snap;
 #[cfg(test)]
 mod tests;
 
+pub use flow::flow_cubic;
 pub use hit::NearestHit;
 pub use kurbo;
 pub use kurbo::{
@@ -23,5 +25,6 @@ pub use kurbo::{
     ParamCurveExtrema, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Shape, Size, Vec2,
 };
 pub use path::{
-    AnchorKind, AnchorRef, FillRule, PathAnchor, PathData, StrokeCap, StrokeJoin, SubPath,
+    AnchorKind, AnchorRef, FillRule, PathAnchor, PathData, StrokeAlign, StrokeCap, StrokeJoin,
+    SubPath,
 };

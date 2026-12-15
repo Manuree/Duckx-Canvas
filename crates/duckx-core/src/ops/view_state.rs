@@ -263,6 +263,7 @@ impl Session {
             && existing.stroke_cap == next.stroke_cap
             && existing.stroke_join == next.stroke_join
             && existing.stroke_miter_limit == next.stroke_miter_limit
+            && existing.stroke_align == next.stroke_align
             && existing.border_dashed == next.border_dashed
             && existing.border_dash_length == next.border_dash_length
             && existing.border_dash_gap == next.border_dash_gap
@@ -277,6 +278,7 @@ impl Session {
         existing.stroke_cap = next.stroke_cap;
         existing.stroke_join = next.stroke_join;
         existing.stroke_miter_limit = next.stroke_miter_limit;
+        existing.stroke_align = next.stroke_align;
         existing.border_dashed = next.border_dashed;
         existing.border_dash_length = next.border_dash_length;
         existing.border_dash_gap = next.border_dash_gap;

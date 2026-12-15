@@ -3,8 +3,8 @@
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
-    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, DocumentError, Draw, Frame,
-    Group, Line, Markdown, NodePayload, Rgba, ScheduledTasks, Text, TodoList, VectorPath,
+    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, DocumentError, Draw, Flow,
+    Frame, Group, Line, Markdown, NodePayload, Rgba, ScheduledTasks, Text, TodoList, VectorPath,
 };
 use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
@@ -41,6 +41,8 @@ pub enum NewObject {
     Draw(Draw),
     Line(Line),
     Node(NodePayload),
+    /// Placed at the root. The transform and parent of the [`AddObject`] are ignored.
+    Flow(Flow),
 }
 
 /// Inserts one path, image, or text box and selects it.
@@ -117,6 +119,7 @@ fn insert_new_object(document: &mut Document, item: AddObject) -> Result<ObjectI
         NewObject::Draw(draw) => document.add_draw(item.name, draw, item.transform, item.parent),
         NewObject::Line(line) => document.add_line(item.name, line, item.transform, item.parent),
         NewObject::Node(node) => document.add_node(item.name, node, item.transform, item.parent),
+        NewObject::Flow(flow) => document.add_flow(item.name, flow),
     }
 }
 

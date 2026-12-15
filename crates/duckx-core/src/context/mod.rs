@@ -48,6 +48,7 @@ pub enum ToolKind {
     Line,
     Arrow,
     Node,
+    Flow,
 }
 
 impl ToolKind {
@@ -75,6 +76,7 @@ impl ToolKind {
             Self::Line => "line",
             Self::Arrow => "arrow",
             Self::Node => "node",
+            Self::Flow => "flow",
         }
     }
 
@@ -102,6 +104,7 @@ impl ToolKind {
             "line" => Some(Self::Line),
             "arrow" => Some(Self::Arrow),
             "node" => Some(Self::Node),
+            "flow" => Some(Self::Flow),
             _ => None,
         }
     }

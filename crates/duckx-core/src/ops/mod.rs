@@ -12,6 +12,7 @@ mod delete;
 mod document_block;
 mod draw;
 mod duplicate;
+mod flow;
 mod frame;
 mod group;
 mod history;
@@ -53,6 +54,7 @@ pub use delete::{DeleteObjectIds, DeleteObjects};
 pub use document_block::{SetCodeBlock, SetMarkdown};
 pub use draw::SetDraw;
 pub use duplicate::{DuplicateNodeWithWires, DuplicateObjectIds, DuplicateObjects};
+pub use flow::{AddFlow, SetFlow, SetFlowEnd};
 pub use frame::{
     FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, ImportFrames,
     MergeFrameFrom, SetFrameSource, SetParents, append_frame_snapshot, merge_frame_into_document,

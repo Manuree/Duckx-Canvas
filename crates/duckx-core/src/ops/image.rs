@@ -243,9 +243,11 @@ impl OneShot for ReplaceObjectsWithImage {
                 session.document.retain_payload(payload);
             }
         }
+        let flows = crate::ops::delete::FlowDetach::capture(&session.document, &remove_set);
         for id in &remove_ids {
             session.remove_object(*id);
         }
+        flows.finish(&session.document, &mut deltas);
         for (child, before) in parent_before {
             let after = session
                 .document

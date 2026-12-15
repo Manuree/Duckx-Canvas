@@ -833,6 +833,8 @@ impl Editor {
                 }
             }
             NodeParams::BlendingEffect { layers } => {
+                let ui_scale = (ctx.zoom * node.content_scale).max(0.05);
+                let blend_items = blend_mode_dropdown_items();
                 let layers = layers.clone();
                 let layer_count = layers.len().clamp(1, MAX_BLEND_LAYERS);
                 let at_limit = layer_count >= MAX_BLEND_LAYERS;
@@ -885,16 +887,16 @@ impl Editor {
 
                     let row_top = NodeField::row(format!("layer-r1-{idx}"))
                         .child(
-                            NodeField::dropdown_options(
+                            NodeField::dropdown(
                                 format!("layer-mode-{idx}"),
-                                enum_dropdown_options(
-                                    &BlendMode::ALL,
-                                    |m| m.as_str(),
-                                    |m| m.label(),
-                                ),
+                                blend_items.clone(),
                                 Some(SharedString::from(cur_mode.as_str())),
                             )
                             .show_label(false)
+                            .searchable(true)
+                            .search_placeholder("Search blend mode…")
+                            .menu_width(px(195.0 * ui_scale))
+                            .max_menu_height(px(320.0))
                             .on_select(move |val, _, cx| {
                                 if let Some(next_m) = BlendMode::parse(val.as_ref()) {
                                     let mut next_layers = layers_for_mode.clone();
@@ -2406,29 +2408,35 @@ fn populate_noise_card(
 ) -> NodeCard {
     let image_wired = doc.connection_to_input(obj_id, SocketKey::IMAGE).is_some();
     let seed_driven = doc.connection_to_input(obj_id, SocketKey::SEED).is_some();
+    let warp_driven = doc
+        .connection_to_input(obj_id, SocketKey::WARP_STRENGTH)
+        .is_some();
     let show_worley = matches!(params.kind, NoiseKind::Worley | NoiseKind::Grunge);
     let show_octaves = params.fractal != NoiseFractal::Single;
+    let show_warp_scale = !image_wired && (params.warp_strength != 0.0 || warp_driven);
+    let dim_idx = NoiseDimension::ALL
+        .iter()
+        .position(|d| *d == params.dimension)
+        .unwrap_or(0);
 
     card = card.child(
-        NodeField::dropdown_options(
+        NodeField::segmented(
             "dimension",
-            enum_dropdown_options(
-                &NoiseDimension::ALL,
-                |item| item.as_str(),
-                |item| item.label(),
-            ),
-            Some(SharedString::from(params.dimension.as_str())),
+            NoiseDimension::ALL
+                .iter()
+                .map(|d| SegmentedOption::new(d.label()))
+                .collect(),
+            dim_idx,
         )
         .label("Dimension")
         .on_select({
             let view = view.clone();
-            move |val, _, cx| {
-                let Some(dimension) = NoiseDimension::parse(val.as_ref()) else {
-                    return;
-                };
-                let mut next = params;
-                next.dimension = dimension;
-                write_noise(&view, obj_id, next, false, cx);
+            move |idx, _, cx| {
+                if let Some(&dimension) = NoiseDimension::ALL.get(idx) {
+                    let mut next = params;
+                    next.dimension = dimension;
+                    write_noise(&view, obj_id, next, false, cx);
+                }
             }
         }),
     );
@@ -2466,60 +2474,65 @@ fn populate_noise_card(
         }),
     );
     if show_worley {
-        card = card.child(
-            NodeField::dropdown_options(
-                "metric",
-                enum_dropdown_options(&NoiseMetric::ALL, |item| item.as_str(), |item| item.label()),
-                Some(SharedString::from(params.metric.as_str())),
+        card = card
+            .child(
+                NodeField::dropdown_options(
+                    "metric",
+                    enum_dropdown_options(
+                        &NoiseMetric::ALL,
+                        |item| item.as_str(),
+                        |item| item.label(),
+                    ),
+                    Some(SharedString::from(params.metric.as_str())),
+                )
+                .label("Metric")
+                .on_select({
+                    let view = view.clone();
+                    move |val, _, cx| {
+                        let Some(metric) = NoiseMetric::parse(val.as_ref()) else {
+                            return;
+                        };
+                        let mut next = params;
+                        next.metric = metric;
+                        write_noise(&view, obj_id, next, false, cx);
+                    }
+                }),
             )
-            .label("Metric")
-            .on_select({
-                let view = view.clone();
-                move |val, _, cx| {
-                    let Some(metric) = NoiseMetric::parse(val.as_ref()) else {
-                        return;
-                    };
-                    let mut next = params;
-                    next.metric = metric;
-                    write_noise(&view, obj_id, next, false, cx);
-                }
-            }),
-        );
-        card = card.child(
-            NodeField::dropdown_options(
-                "worley_feature",
-                enum_dropdown_options(
-                    &WorleyFeature::ALL,
-                    |item| item.as_str(),
-                    |item| item.label(),
-                ),
-                Some(SharedString::from(params.worley_feature.as_str())),
+            .child(
+                NodeField::dropdown_options(
+                    "worley_feature",
+                    enum_dropdown_options(
+                        &WorleyFeature::ALL,
+                        |item| item.as_str(),
+                        |item| item.label(),
+                    ),
+                    Some(SharedString::from(params.worley_feature.as_str())),
+                )
+                .label("Feature")
+                .on_select({
+                    let view = view.clone();
+                    move |val, _, cx| {
+                        let Some(feature) = WorleyFeature::parse(val.as_ref()) else {
+                            return;
+                        };
+                        let mut next = params;
+                        next.worley_feature = feature;
+                        write_noise(&view, obj_id, next, false, cx);
+                    }
+                }),
             )
-            .label("Feature")
-            .on_select({
-                let view = view.clone();
-                move |val, _, cx| {
-                    let Some(feature) = WorleyFeature::parse(val.as_ref()) else {
-                        return;
-                    };
-                    let mut next = params;
-                    next.worley_feature = feature;
-                    write_noise(&view, obj_id, next, false, cx);
-                }
-            }),
-        );
-        card = card.child(noise_slider(
-            "jitter",
-            "Jitter",
-            params.jitter,
-            0.0..=1.0,
-            0.01,
-            2,
-            false,
-            live_f32(view.clone(), obj_id, params, |next, value| {
-                next.jitter = value;
-            }),
-        ));
+            .child(noise_number(
+                "jitter",
+                "Jitter",
+                params.jitter,
+                0.0..=1.0,
+                0.01,
+                2,
+                false,
+                live_f32(view.clone(), obj_id, params, |next, value| {
+                    next.jitter = value;
+                }),
+            ));
     }
 
     card = card.child(
@@ -2562,19 +2575,19 @@ fn populate_noise_card(
                         next.octaves = value.clamp(1, 12) as u8;
                     })),
             )
-            .child(noise_slider(
+            .child(noise_number(
                 "lacunarity",
                 "Lacunarity",
                 driven_number(doc, obj_id, SocketKey::LACUNARITY, params.lacunarity),
                 0.25..=8.0,
-                0.01,
+                0.05,
                 2,
                 false,
                 live_f32(view.clone(), obj_id, params, |next, value| {
                     next.lacunarity = value;
                 }),
             ))
-            .child(noise_slider(
+            .child(noise_number(
                 "persistence",
                 "Persistence",
                 driven_number(doc, obj_id, SocketKey::PERSISTENCE, params.persistence),
@@ -2588,100 +2601,13 @@ fn populate_noise_card(
             ));
     }
 
-    card = card.child(
-        NodeField::dropdown_options(
-            "color_mode",
-            enum_dropdown_options(
-                &NoiseColorMode::ALL,
-                |item| item.as_str(),
-                |item| item.label(),
-            ),
-            Some(SharedString::from(params.color_mode.as_str())),
-        )
-        .label("Color mode")
-        .on_select({
-            let view = view.clone();
-            move |val, _, cx| {
-                let Some(color_mode) = NoiseColorMode::parse(val.as_ref()) else {
-                    return;
-                };
-                let mut next = params;
-                next.color_mode = color_mode;
-                write_noise(&view, obj_id, next, false, cx);
-            }
-        }),
-    );
-    if params.color_mode == NoiseColorMode::ColorRamp {
-        let palette = editor.themes.custom_palette_colors();
-        card = card
-            .child(noise_color_field(
-                "color_a",
-                "Color A",
-                params.color_a,
-                palette.clone(),
-                view,
-                obj_id,
-                params,
-                |next, color| next.color_a = color,
-            ))
-            .child(noise_color_field(
-                "color_b",
-                "Color B",
-                params.color_b,
-                palette,
-                view,
-                obj_id,
-                params,
-                |next, color| next.color_b = color,
-            ));
-    }
-
-    if image_wired {
-        let text = match doc.wired_image_pixel_size(obj_id, SocketKey::IMAGE) {
-            Some((width, height)) => format!("{width} × {height} from input"),
-            None => "From input".to_string(),
-        };
-        card = card.child(NodeField::display("size", text).label("Size"));
-    } else {
-        let width = driven_int(
-            doc,
-            obj_id,
-            SocketKey::WIDTH,
-            params.width as i32,
-            1,
-            16_384,
-        );
-        let height = driven_int(
-            doc,
-            obj_id,
-            SocketKey::HEIGHT,
-            params.height as i32,
-            1,
-            16_384,
-        );
-        card = card
-            .child(
-                NodeField::int("width", width, 1..=16_384)
-                    .label("Width")
-                    .on_change(live_i32(view.clone(), obj_id, params, |next, value| {
-                        next.width = value.clamp(1, 16_384) as u32;
-                    })),
-            )
-            .child(
-                NodeField::int("height", height, 1..=16_384)
-                    .label("Height")
-                    .on_change(live_i32(view.clone(), obj_id, params, |next, value| {
-                        next.height = value.clamp(1, 16_384) as u32;
-                    })),
-            );
-    }
-
     let shown_seed = if seed_driven {
         let raw = effective_scalar_input(doc, obj_id, SocketKey::SEED, params.seed as f32);
         NoiseParams::seed_from_number(f64::from(raw))
     } else {
         params.seed
     };
+
     card = card
         .child(noise_number(
             "scale",
@@ -2689,36 +2615,45 @@ fn populate_noise_card(
             driven_number(doc, obj_id, SocketKey::SCALE, params.scale),
             0.001..=4096.0,
             0.1,
-            3,
+            2,
             false,
             live_f32(view.clone(), obj_id, params, |next, value| {
                 next.scale = value
             }),
         ))
-        .child(noise_number(
-            "offset_x",
-            "Offset X",
-            params.offset_x,
-            f32::MIN..=f32::MAX,
-            0.1,
-            2,
-            true,
-            live_f32(view.clone(), obj_id, params, |next, value| {
-                next.offset_x = value;
-            }),
-        ))
-        .child(noise_number(
-            "offset_y",
-            "Offset Y",
-            params.offset_y,
-            f32::MIN..=f32::MAX,
-            0.1,
-            2,
-            true,
-            live_f32(view.clone(), obj_id, params, |next, value| {
-                next.offset_y = value;
-            }),
-        ))
+        .child(
+            NodeField::row("offset")
+                .child(
+                    noise_number(
+                        "offset_x",
+                        "X",
+                        params.offset_x,
+                        f32::MIN..=f32::MAX,
+                        0.1,
+                        2,
+                        true,
+                        live_f32(view.clone(), obj_id, params, |next, value| {
+                            next.offset_x = value;
+                        }),
+                    )
+                    .tooltip("Offset X"),
+                )
+                .child(
+                    noise_number(
+                        "offset_y",
+                        "Y",
+                        params.offset_y,
+                        f32::MIN..=f32::MAX,
+                        0.1,
+                        2,
+                        true,
+                        live_f32(view.clone(), obj_id, params, |next, value| {
+                            next.offset_y = value;
+                        }),
+                    )
+                    .tooltip("Offset Y"),
+                ),
+        )
         .child(
             NodeField::row("seed")
                 .child(
@@ -2755,48 +2690,58 @@ fn populate_noise_card(
                 ),
         )
         .child(
-            NodeField::bool("tileable", params.tileable)
-                .label("Tileable")
-                .on_change(commit_bool(view.clone(), obj_id, params, |next, value| {
-                    next.tileable = value;
-                })),
+            NodeField::row("flags")
+                .child(
+                    NodeField::bool("tileable", params.tileable)
+                        .label("Tileable")
+                        .on_change(commit_bool(view.clone(), obj_id, params, |next, value| {
+                            next.tileable = value;
+                        })),
+                )
+                .child(
+                    NodeField::bool("invert", params.invert)
+                        .label("Invert")
+                        .on_change(commit_bool(view.clone(), obj_id, params, |next, value| {
+                            next.invert = value;
+                        })),
+                ),
         )
         .child(
-            NodeField::bool("invert", params.invert)
-                .label("Invert")
-                .on_change(commit_bool(view.clone(), obj_id, params, |next, value| {
-                    next.invert = value;
-                })),
-        )
-        .child(noise_slider(
-            "warp_strength",
-            "Warp",
-            driven_number(doc, obj_id, SocketKey::WARP_STRENGTH, params.warp_strength),
-            -4.0..=4.0,
-            0.01,
-            2,
-            true,
-            live_f32(view.clone(), obj_id, params, |next, value| {
-                next.warp_strength = value;
-            }),
-        )
-        .tooltip("Warp")
-        .tooltip_description(
-            "Shifts the pattern. A connected image warps from its pixels (mid-gray is zero offset); without one, the field warps itself.",
-        ))
-        .child(noise_number(
+            noise_number(
+                "warp_strength",
+                "Warp",
+                driven_number(doc, obj_id, SocketKey::WARP_STRENGTH, params.warp_strength),
+                -4.0..=4.0,
+                0.01,
+                2,
+                true,
+                live_f32(view.clone(), obj_id, params, |next, value| {
+                    next.warp_strength = value;
+                }),
+            )
+            .tooltip("Warp")
+            .tooltip_description(
+                "Shifts the pattern. A connected image warps from its pixels (mid-gray is zero offset); without one, the field warps itself.",
+            ),
+        );
+
+    if show_warp_scale {
+        card = card.child(noise_number(
             "warp_scale",
             "Warp scale",
             params.warp_scale,
             0.001..=4096.0,
             0.1,
-            3,
+            2,
             false,
             live_f32(view.clone(), obj_id, params, |next, value| {
                 next.warp_scale = value;
             }),
-        ))
-        .child(noise_slider(
+        ));
+    }
+
+    card = card
+        .child(noise_number(
             "contrast",
             "Contrast",
             driven_number(doc, obj_id, SocketKey::CONTRAST, params.contrast),
@@ -2808,7 +2753,7 @@ fn populate_noise_card(
                 next.contrast = value;
             }),
         ))
-        .child(noise_slider(
+        .child(noise_number(
             "brightness",
             "Brightness",
             driven_number(doc, obj_id, SocketKey::BRIGHTNESS, params.brightness),
@@ -2819,7 +2764,107 @@ fn populate_noise_card(
             live_f32(view.clone(), obj_id, params, |next, value| {
                 next.brightness = value;
             }),
-        ));
+        ))
+        .child(
+            NodeField::dropdown_options(
+                "color_mode",
+                enum_dropdown_options(
+                    &NoiseColorMode::ALL,
+                    |item| item.as_str(),
+                    |item| item.label(),
+                ),
+                Some(SharedString::from(params.color_mode.as_str())),
+            )
+            .label("Color")
+            .on_select({
+                let view = view.clone();
+                move |val, _, cx| {
+                    let Some(color_mode) = NoiseColorMode::parse(val.as_ref()) else {
+                        return;
+                    };
+                    let mut next = params;
+                    next.color_mode = color_mode;
+                    write_noise(&view, obj_id, next, false, cx);
+                }
+            }),
+        );
+
+    if params.color_mode == NoiseColorMode::ColorRamp {
+        let palette = editor.themes.custom_palette_colors();
+        card = card.child(
+            NodeField::row("ramp_colors")
+                .child(
+                    noise_color_field(
+                        "color_a",
+                        "A",
+                        params.color_a,
+                        palette.clone(),
+                        view,
+                        obj_id,
+                        params,
+                        |next, color| next.color_a = color,
+                    )
+                    .tooltip("Color A"),
+                )
+                .child(
+                    noise_color_field(
+                        "color_b",
+                        "B",
+                        params.color_b,
+                        palette,
+                        view,
+                        obj_id,
+                        params,
+                        |next, color| next.color_b = color,
+                    )
+                    .tooltip("Color B"),
+                ),
+        );
+    }
+
+    if image_wired {
+        let text = match doc.wired_image_pixel_size(obj_id, SocketKey::IMAGE) {
+            Some((width, height)) => format!("{width} × {height} from input"),
+            None => "From input".to_string(),
+        };
+        card = card.child(NodeField::display("size", text).label("Size"));
+    } else {
+        let width = driven_int(
+            doc,
+            obj_id,
+            SocketKey::WIDTH,
+            params.width as i32,
+            1,
+            16_384,
+        );
+        let height = driven_int(
+            doc,
+            obj_id,
+            SocketKey::HEIGHT,
+            params.height as i32,
+            1,
+            16_384,
+        );
+        card = card.child(
+            NodeField::row("size")
+                .child(
+                    NodeField::int("width", width, 1..=16_384)
+                        .label("W")
+                        .tooltip("Output width in pixels")
+                        .on_change(live_i32(view.clone(), obj_id, params, |next, value| {
+                            next.width = value.clamp(1, 16_384) as u32;
+                        })),
+                )
+                .child(
+                    NodeField::int("height", height, 1..=16_384)
+                        .label("H")
+                        .tooltip("Output height in pixels")
+                        .on_change(live_i32(view.clone(), obj_id, params, |next, value| {
+                            next.height = value.clamp(1, 16_384) as u32;
+                        })),
+                ),
+        );
+    }
     card
 }
 
@@ -2895,29 +2940,6 @@ fn driven_int(
     driven_number(doc, id, socket, stored as f32)
         .round()
         .clamp(min as f32, max as f32) as i32
-}
-
-#[allow(clippy::too_many_arguments)]
-fn noise_slider(
-    key: &'static str,
-    label: &'static str,
-    value: f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f32,
-    precision: usize,
-    signed: bool,
-    on_change: impl Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> NodeFloat {
-    let mut field = NodeField::float(key, value, range)
-        .label(label)
-        .step(step)
-        .precision(precision)
-        .slider(true)
-        .on_change(on_change);
-    if signed {
-        field = field.signed(true);
-    }
-    field
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3006,4 +3028,17 @@ fn random_noise_seed(current: u32) -> u32 {
         seed = seed.wrapping_add(1) & 0x7fff_ffff;
     }
     seed
+}
+
+fn blend_mode_dropdown_items() -> Vec<DropdownItem> {
+    let mut items = Vec::with_capacity(BlendMode::ALL.len() + BlendMode::GROUPS.len());
+    for (group_idx, group) in BlendMode::GROUPS.iter().enumerate() {
+        if group_idx > 0 {
+            items.push(DropdownItem::separator());
+        }
+        for mode in *group {
+            items.push(DropdownItem::option(mode.as_str(), mode.label()));
+        }
+    }
+    items
 }

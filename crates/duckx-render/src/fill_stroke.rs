@@ -130,16 +130,29 @@ fn hash_chain(
 
 /// Bitmap window for a painted path. Includes the stroke, which sits half its width outside the fill.
 pub(crate) fn fill_stroke_raster_bounds(path: &VectorPath) -> Aabb {
-    let tight = path.tight_bounds();
-    let pad = if path.stroke_width > 0.0 && path.stroke.a > 0.001 {
-        path.stroke_width * 0.5 + 1.0
-    } else {
-        0.0
+    let mut aabb = path.tight_bounds();
+    let pad = path.stroke_outward_pad();
+    let pad = if pad > 0.0 { pad + 1.0 } else { 0.0 };
+    aabb = Aabb {
+        min: Vec2::new(aabb.min.x - pad, aabb.min.y - pad),
+        max: Vec2::new(aabb.max.x + pad, aabb.max.y + pad),
     };
-    Aabb {
-        min: Vec2::new(tight.min.x - pad, tight.min.y - pad),
-        max: Vec2::new(tight.max.x + pad, tight.max.y + pad),
+    if path.stroke_align == duckx_core::StrokeAlign::Outer
+        && let Some(stroke_geom) = path.resolved_stroke_geometry(Vec2::new(1.0, 1.0))
+        && let Some(r) = stroke_geom.tight_bounds()
+    {
+        aabb = Aabb {
+            min: Vec2::new(
+                aabb.min.x.min(r.x0 as f32 - 1.0),
+                aabb.min.y.min(r.y0 as f32 - 1.0),
+            ),
+            max: Vec2::new(
+                aabb.max.x.max(r.x1 as f32 + 1.0),
+                aabb.max.y.max(r.y1 as f32 + 1.0),
+            ),
+        };
     }
+    aabb
 }
 
 /// Local-space path with this node's paint applied and bounds shifted to the origin.

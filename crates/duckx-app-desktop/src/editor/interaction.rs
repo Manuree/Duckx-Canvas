@@ -196,11 +196,15 @@ impl Editor {
             ToolKind::Node => {
                 self.handle_node_tool_pointer(pointer, window, cx);
             }
+            ToolKind::Flow => self.flow_pointer_down(world, window, cx),
             ToolKind::Draw => match self.draw_tool_mode {
                 DrawToolMode::Pen => self.begin_ink_stroke(world, window, cx),
                 DrawToolMode::Eraser => self.begin_ink_erase(world, window, cx),
             },
             ToolKind::Select => {
+                if self.try_flow_select_down(world, screen, pointer.click_count, window, cx) {
+                    return;
+                }
                 if self.session.context().mode() == EditorMode::EditAscii {
                     self.handle_ascii_edit_mouse_down(pointer, window, cx);
                     return;
@@ -451,6 +455,10 @@ impl Editor {
     }
 
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_flow_gesture() {
+            cx.notify();
+            return;
+        }
         if self.crop.is_open() {
             self.cancel_crop();
             cx.notify();
@@ -903,6 +911,10 @@ impl Editor {
         self.last_drag_sample = Some((at, keys));
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         let world = self.session.context().viewport().screen_to_world(screen);
+        if self.flow_drag_move(world, keys.alt) {
+            cx.notify();
+            return;
+        }
         if self.update_pen(screen, world, keys) {
             cx.notify();
             if self
@@ -1175,6 +1187,9 @@ impl Editor {
         self.last_drag_sample = None;
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         let released_without_canvas_drag = self.drag.is_none();
+        if self.flow_drag_up(screen, keys.alt, cx) {
+            return;
+        }
         if self.finish_pen_drag(cx) {
             if self.path_edit.pen.is_none() {
                 self.end_snap();
@@ -1356,6 +1371,7 @@ impl Editor {
 
     pub(super) fn tracking_pointer(&self) -> bool {
         self.drag.is_some()
+            || self.flow.busy()
             || self
                 .path_edit
                 .pen

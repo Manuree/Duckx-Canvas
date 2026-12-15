@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use duckx_core::{FillRule, PathData, Rgba, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath};
+use duckx_core::{
+    FillRule, PathData, Rgba, StrokeAlign, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath,
+};
 use duckx_geom::{Affine, BezPath, Point};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
@@ -486,7 +488,8 @@ fn convert_usvg_path(
 
 /// Exports one or more `(VectorPath, Transform2D)` items as a standalone SVG document.
 pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
-    let mut world_geoms: Vec<(PathData, &VectorPath)> = Vec::with_capacity(items.len());
+    let mut world_geoms: Vec<(PathData, Option<PathData>, &VectorPath)> =
+        Vec::with_capacity(items.len());
     let mut bounds: Option<duckx_geom::Rect> = None;
 
     for (path, transform) in items {
@@ -498,7 +501,24 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
                 None => b,
             });
         }
-        world_geoms.push((world, path));
+        let world_stroke = if path.stroke_align != StrokeAlign::Center
+            && path.stroke_width > 0.0
+            && path.stroke.a > 0.001
+        {
+            path.resolved_stroke_geometry(transform.scale)
+                .map(|g| g.transformed(affine))
+        } else {
+            None
+        };
+        if let Some(ws) = &world_stroke
+            && let Some(b) = ws.tight_bounds().or_else(|| ws.control_bounds())
+        {
+            bounds = Some(match bounds {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+        world_geoms.push((world, world_stroke, path));
     }
 
     let vb = bounds.unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -514,10 +534,10 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.4} {h:.4}" width="{w:.4}" height="{h:.4}">"#
     );
 
-    for (world, style) in world_geoms {
+    for (world, world_stroke, style) in world_geoms {
         let shifted = world.transformed(shift);
         let d = shifted.to_svg_d();
-        if d.is_empty() {
+        if d.is_empty() && world_stroke.is_none() {
             continue;
         }
         let fill_rule = match shifted.fill_rule {
@@ -529,6 +549,39 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
             Some(_) => ("none".to_string(), None),
             None => ("#4c8dff".to_string(), None),
         };
+
+        if let Some(ws) = world_stroke {
+            if !d.is_empty() && fill_attr != "none" {
+                let _ = write!(
+                    svg,
+                    r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
+                );
+                if let Some(op) = fill_opacity
+                    && op < 0.999
+                {
+                    let _ = write!(svg, r#" fill-opacity="{op:.4}""#);
+                }
+                svg.push_str("/>\n");
+            }
+            let ws_shifted = ws.transformed(shift);
+            let stroke_d = ws_shifted.to_svg_d();
+            if !stroke_d.is_empty() {
+                let stroke_hex = rgba_hex(style.stroke);
+                let stroke_fill_rule = match ws_shifted.fill_rule {
+                    FillRule::EvenOdd => "evenodd",
+                    FillRule::NonZero => "nonzero",
+                };
+                let _ = write!(
+                    svg,
+                    r#"  <path d="{stroke_d}" fill="{stroke_hex}" fill-rule="{stroke_fill_rule}""#
+                );
+                if style.stroke.a < 0.999 {
+                    let _ = write!(svg, r#" fill-opacity="{:.4}""#, style.stroke.a);
+                }
+                svg.push_str("/>\n");
+            }
+            continue;
+        }
 
         let _ = write!(
             svg,
@@ -574,6 +627,146 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
     svg
 }
 
+/// Exports the document as SVG in paint order: frames, flow curves, other objects, then pointer pins.
+pub fn document_scene_svg(document: &duckx_core::Document) -> String {
+    use duckx_core::Payload;
+    let mut ids = document.stack_order();
+    ids.sort_by_key(|id| match document.object_payload_ref(*id) {
+        Some(Payload::Frame(_)) => 0u8,
+        Some(Payload::Flow(_)) => 1,
+        _ => 2,
+    });
+    let mut pins = Vec::new();
+    let mut body = String::new();
+    let mut bounds: Option<duckx_core::Aabb> = None;
+    let grow = |bounds: &mut Option<duckx_core::Aabb>, next: duckx_core::Aabb| {
+        *bounds = Some(match *bounds {
+            Some(prev) => duckx_core::Aabb {
+                min: Vec2::new(prev.min.x.min(next.min.x), prev.min.y.min(next.min.y)),
+                max: Vec2::new(prev.max.x.max(next.max.x), prev.max.y.max(next.max.y)),
+            },
+            None => next,
+        });
+    };
+    for id in ids {
+        let Some(payload) = document.object_payload_ref(id) else {
+            continue;
+        };
+        if let Payload::Flow(flow) = payload {
+            let Some(geometry) = document.resolve_flow(id) else {
+                continue;
+            };
+            grow(&mut bounds, geometry.aabb());
+            let [p0, p1, p2, p3] = geometry.control_points();
+            let dash = if flow.stroke_dashed {
+                format!(
+                    r#" stroke-dasharray="{:.2} {:.2}""#,
+                    flow.stroke_dash_length, flow.stroke_dash_gap
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                body,
+                r#"<path data-flow="curve" d="M {:.2} {:.2} C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}" fill="none" stroke="{}" stroke-width="{:.2}" stroke-linecap="round"{dash}/>\n"#,
+                p0.x,
+                p0.y,
+                p1.x,
+                p1.y,
+                p2.x,
+                p2.y,
+                p3.x,
+                p3.y,
+                rgba_hex(flow.stroke),
+                flow.stroke_width
+            );
+            for (visible, to, from) in [
+                (flow.arrow_visible(duckx_core::FlowSide::Start), p0, p1),
+                (flow.arrow_visible(duckx_core::FlowSide::End), p3, p2),
+            ] {
+                let (dx, dy) = (to.x - from.x, to.y - from.y);
+                let len = dx.hypot(dy);
+                let half_len = flow.stroke_width * flow.arrow_size_ratio * 0.5;
+                if !visible || len <= 0.01 || half_len <= 0.0 {
+                    continue;
+                }
+                let (ox, oy) = (dx / len, dy / len);
+                let half_w = half_len * 2.0 / 3.0_f32.sqrt();
+                let (bx, by) = (to.x - half_len * ox, to.y - half_len * oy);
+                let _ = write!(
+                    body,
+                    r#"<polygon data-flow="arrow" points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{}"/>"#,
+                    to.x + half_len * ox,
+                    to.y + half_len * oy,
+                    bx - oy * half_w,
+                    by + ox * half_w,
+                    bx + oy * half_w,
+                    by - ox * half_w,
+                    rgba_hex(flow.stroke)
+                );
+                body.push('\n');
+            }
+            if let Some(label) = flow.label.as_deref() {
+                let mid = geometry.midpoint();
+                let text = label
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                let _ = write!(
+                    body,
+                    r##"<text data-flow="label" x="{:.2}" y="{:.2}" font-size="12" text-anchor="middle" dominant-baseline="middle" fill="#222222" stroke="#ffffff" stroke-width="3" paint-order="stroke">{}</text>"##,
+                    mid.x, mid.y, text
+                );
+                body.push('\n');
+            }
+            for at in geometry.pins() {
+                pins.push((at, flow.stroke));
+            }
+            continue;
+        }
+        let Some(aabb) = document.world_aabb(id) else {
+            continue;
+        };
+        if aabb.width() <= 0.0 || aabb.height() <= 0.0 {
+            continue;
+        }
+        grow(&mut bounds, aabb);
+        let tag = if matches!(payload, Payload::Frame(_)) {
+            "frame"
+        } else {
+            "object"
+        };
+        let _ = write!(
+            body,
+            "<rect data-flow=\"{tag}\" x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"none\" stroke=\"#888888\"/>\n",
+            aabb.min.x,
+            aabb.min.y,
+            aabb.width(),
+            aabb.height()
+        );
+    }
+    for (at, color) in pins {
+        let _ = write!(
+            body,
+            "<circle data-flow=\"pin\" cx=\"{:.2}\" cy=\"{:.2}\" r=\"6\" fill=\"#ffffff\" stroke=\"{}\"/>\n",
+            at.x,
+            at.y,
+            rgba_hex(color)
+        );
+    }
+    let bounds = bounds.unwrap_or(duckx_core::Aabb {
+        min: Vec2::ZERO,
+        max: Vec2::new(1.0, 1.0),
+    });
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{:.2} {:.2} {:.2} {:.2}">\n{body}</svg>\n"#,
+        bounds.min.x,
+        bounds.min.y,
+        bounds.width().max(1.0),
+        bounds.height().max(1.0)
+    )
+}
+
 fn rgba_hex(c: Rgba) -> String {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -584,6 +777,53 @@ fn rgba_hex(c: Rgba) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_scene_svg_paints_frames_then_flows_then_objects_then_pins() {
+        use duckx_core::{
+            AddObject, Document, Flow, FlowAnchor, FlowEnd, FlowPointer, Group, NewObject,
+            ObjectId, Payload, Transform2D, Vec2,
+        };
+        let mut doc = Document::new();
+        let frame = doc
+            .add_frame(
+                "Frame",
+                duckx_core::Frame::new(400.0, 240.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let card = doc
+            .add_group(
+                "Card",
+                Group::new(80.0, 40.0),
+                Transform2D {
+                    translation: Vec2::new(200.0, 40.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        let flow = Flow::new(
+            FlowEnd::Canvas(Vec2::new(20.0, 60.0)),
+            FlowEnd::Object {
+                target: card,
+                anchor: FlowAnchor::Four(None),
+                pointer: Some(FlowPointer::new(0.5, 0.5)),
+            },
+        );
+        let flow_id = doc.add_flow("rel", flow).unwrap();
+        let svg = document_scene_svg(&doc);
+        let frame_at = svg.find("data-flow=\"frame\"").unwrap();
+        let curve_at = svg.find("data-flow=\"curve\"").unwrap();
+        let object_at = svg.find("data-flow=\"object\"").unwrap();
+        let pin_at = svg.find("data-flow=\"pin\"").unwrap();
+        assert!(
+            frame_at < curve_at && curve_at < object_at && object_at < pin_at,
+            "{svg}"
+        );
+        let _ = (frame, flow_id, ObjectId::from_parts, Payload::Group);
+    }
 
     #[test]
     fn intrinsic_size_reads_viewbox_and_explicit_dimensions() {
@@ -726,5 +966,30 @@ mod tests {
         let adj_idx = (4 * 16 + 3) * 4;
         assert_eq!(untinted[adj_idx + 3], 0);
         assert!(untinted[adj_idx + 2] >= 250 && untinted[adj_idx + 1] >= 215);
+    }
+
+    #[test]
+    fn vector_paths_to_svg_exports_inner_and_outer_strokes_as_outlined_paths() {
+        let mut inner_rect = VectorPath::rectangle(100.0, 40.0, 0.0);
+        inner_rect.fill = Some(Rgba::new(0.0, 0.5, 1.0, 1.0));
+        inner_rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        inner_rect.stroke_width = 6.0;
+        inner_rect.stroke_align = StrokeAlign::Inner;
+
+        let inner_svg = vector_paths_to_svg(&[(inner_rect, Transform2D::IDENTITY)]);
+        assert!(inner_svg.contains(r#"viewBox="0 0 100.0000 40.0000""#));
+        assert!(inner_svg.contains(r##"fill="#ff0000""##));
+        assert!(!inner_svg.contains("stroke="));
+
+        let mut outer_rect = VectorPath::rectangle(100.0, 40.0, 0.0);
+        outer_rect.fill = Some(Rgba::TRANSPARENT);
+        outer_rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        outer_rect.stroke_width = 8.0;
+        outer_rect.stroke_align = StrokeAlign::Outer;
+
+        let outer_svg = vector_paths_to_svg(&[(outer_rect, Transform2D::IDENTITY)]);
+        assert!(outer_svg.contains(r#"viewBox="0 0 116.0000 56.0000""#));
+        assert!(outer_svg.contains(r##"fill="#ff0000""##));
+        assert!(!outer_svg.contains("stroke="));
     }
 }

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::ObjectId;
 use crate::context::Context;
-use crate::data::Document;
+use crate::data::{Document, Payload};
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpResult};
 use crate::session::Session;
@@ -100,9 +100,11 @@ fn delete_ids(session: &mut Session, mut ids: Vec<ObjectId>) -> OpResult<usize> 
             session.document.retain_payload(payload);
         }
     }
+    let flows = FlowDetach::capture(&session.document, &selected);
     for id in &ids {
         session.remove_object(*id);
     }
+    flows.finish(&session.document, &mut deltas);
     for (child, before) in parent_before {
         let after = session
             .document
@@ -118,6 +120,44 @@ fn delete_ids(session: &mut Session, mut ids: Vec<ObjectId>) -> OpResult<usize> 
     }
     session.commit_held(CommittedEdit::ObjectDelete, deltas);
     OpResult::Done(count)
+}
+
+/// Flows that survive a removal but lose a target. Removing the target turns
+/// that end into a canvas point, and these deltas let undo reattach it.
+pub(crate) struct FlowDetach(Vec<(ObjectId, Payload)>);
+
+impl FlowDetach {
+    /// Call before removing `removed`.
+    pub(crate) fn capture(document: &Document, removed: &HashSet<ObjectId>) -> Self {
+        Self(
+            document
+                .flow_ids()
+                .into_iter()
+                .filter(|id| !removed.contains(id))
+                .filter_map(|id| {
+                    let payload = document.object_payload_ref(id)?;
+                    let Payload::Flow(flow) = payload else {
+                        return None;
+                    };
+                    flow.targets()
+                        .any(|target| removed.contains(&target))
+                        .then(|| (id, payload.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    /// Call after removing, then commit `deltas`.
+    pub(crate) fn finish(self, document: &Document, deltas: &mut Vec<ObjectDelta>) {
+        for (id, before) in self.0 {
+            let Some(after) = document.object_payload(id) else {
+                continue;
+            };
+            if after != before {
+                deltas.push(ObjectDelta::Payload { id, before, after });
+            }
+        }
+    }
 }
 
 #[cfg(test)]

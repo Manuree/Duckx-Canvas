@@ -66,6 +66,19 @@ impl OneShot for PasteObjects {
             }
         }
 
+        for (idx, obj) in bundle.objects.iter().enumerate() {
+            if let crate::data::Payload::Flow(flow) = &obj.payload {
+                let mut flow = flow.clone();
+                flow.remap_targets(None, Vec2::ZERO, |target| {
+                    crate::clipboard::bundle_index(target)
+                        .and_then(|i| inserted_ids.get(i).copied())
+                });
+                session
+                    .document
+                    .replace_payload(inserted_ids[idx], crate::data::Payload::Flow(flow));
+            }
+        }
+
         // Apply remapped internal parents in a second pass (parent may follow child in z-order).
         for (idx, obj) in bundle.objects.iter().enumerate() {
             if let Some(parent_idx) = obj.parent

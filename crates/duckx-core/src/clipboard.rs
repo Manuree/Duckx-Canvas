@@ -26,6 +26,19 @@ const CLIPBOARD_FORMAT: &str = "duckx-clipboard";
 const CLIPBOARD_VERSION: u32 = 1;
 const CLIPBOARD_JSON_ENTRY: &str = "clipboard.json";
 
+/// Flow targets inside a bundle name another bundle object by its index, with
+/// this generation. Targets outside the bundle become canvas points at capture.
+const BUNDLE_GENERATION: u32 = u32::MAX;
+
+fn bundle_ref(index: usize) -> ObjectId {
+    ObjectId::from_parts(index as u32, BUNDLE_GENERATION).expect("nonzero generation")
+}
+
+/// Bundle index named by a flow target inside a [`ClipboardBundle`].
+pub(crate) fn bundle_index(id: ObjectId) -> Option<usize> {
+    (id.generation() == BUNDLE_GENERATION).then_some(id.index() as usize)
+}
+
 /// One serialized object inside a [`ClipboardBundle`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipboardObject {
@@ -88,10 +101,11 @@ struct ClipboardFileConnection {
 impl ClipboardBundle {
     /// Captures `selection` from `document` in back-to-front stack order.
     pub fn capture(document: &Document, selection: &[ObjectId]) -> Option<Self> {
-        let selected: HashSet<ObjectId> = selection.iter().copied().collect();
+        let mut selected: HashSet<ObjectId> = selection.iter().copied().collect();
         if selected.is_empty() {
             return None;
         }
+        selected.extend(document.flows_between(&selected));
         let ordered_ids: Vec<ObjectId> = document
             .stack_order()
             .into_iter()
@@ -113,7 +127,14 @@ impl ClipboardBundle {
 
         for &id in &ordered_ids {
             let object = document.object(id)?;
-            let payload = document.object_payload(id)?;
+            let mut payload = document.object_payload(id)?;
+            if let Payload::Flow(flow) = &mut payload {
+                flow.remap_targets(
+                    document.resolve_flow(id).as_ref(),
+                    document.flow_origin(id),
+                    |target| id_to_idx.get(&target).map(|&idx| bundle_ref(idx)),
+                );
+            }
             if let Some(aabb) = document.world_aabb(id) {
                 union_aabb = Some(match union_aabb {
                     Some(prev) => Aabb {

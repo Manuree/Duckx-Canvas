@@ -869,7 +869,7 @@ pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
         Payload::Svg(_) | Payload::Group(_) => Cow::Borrowed(OBJECT_OUT),
-        Payload::Frame(_) => Cow::Borrowed(&[]),
+        Payload::Frame(_) | Payload::Flow(_) => Cow::Borrowed(&[]),
         Payload::Node(node) => node_socket_defs(&node.params),
     }
 }
@@ -923,7 +923,11 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::Logic { .. } => Cow::Borrowed(NODE_LOGIC),
         NodeParams::GroupInput | NodeParams::GroupOutput => Cow::Borrowed(&[]),
         NodeParams::NodeGroup(group) => {
-            let defs = group.ports.iter().map(crate::GroupPort::socket_def).collect();
+            let defs = group
+                .ports
+                .iter()
+                .map(crate::GroupPort::socket_def)
+                .collect();
             Cow::Owned(defs)
         }
         NodeParams::CreateOutline { .. } => Cow::Borrowed(NODE_CREATE_OUTLINE),

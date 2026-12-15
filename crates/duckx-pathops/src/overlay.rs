@@ -74,12 +74,25 @@ fn flatten_inputs(
     }
     let eps = eps_for(prepared.bounds, tol);
     let flat_tol = eps.max(0.05);
+    let mixed_rules = prepared.rules.windows(2).any(|pair| pair[0] != pair[1]);
     let shapes = prepared
         .bezs
         .iter()
-        .map(|path| vec![flatten_contours(path, flat_tol)])
+        .zip(prepared.rules.iter().copied())
+        .map(|(path, rule)| {
+            let raw = vec![flatten_contours(path, flat_tol)];
+            if mixed_rules && has_area(&raw) {
+                overlay(BooleanOp::Union, map_fill(rule), &raw, &Vec::new())
+            } else {
+                raw
+            }
+        })
         .collect();
-    let fill = map_fill(prepared.rules.first().copied().unwrap_or(FillRule::EvenOdd));
+    let fill = if mixed_rules {
+        OverlayFill::EvenOdd
+    } else {
+        map_fill(prepared.rules.first().copied().unwrap_or(FillRule::EvenOdd))
+    };
     Ok((shapes, fill, eps))
 }
 

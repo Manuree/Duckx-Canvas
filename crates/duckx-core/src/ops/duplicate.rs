@@ -53,7 +53,8 @@ fn duplicate_ids_with_offset(
         }
         cursor += 1;
     }
-    let expanded_set: HashSet<ObjectId> = expanded.iter().copied().collect();
+    let mut expanded_set: HashSet<ObjectId> = expanded.iter().copied().collect();
+    expanded_set.extend(session.document.flows_between(&expanded_set));
     let sources: Vec<ObjectId> = session
         .document
         .stack_order()
@@ -130,71 +131,69 @@ impl OneShot for DuplicateNodeWithWires {
     }
 
     fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
-        let (clones, clone, internal_conns) = if crate::data::is_node_group(
-            &session.document,
-            self.source,
-        ) {
-            let Some(source_pos) = session
-                .document
-                .object(self.source)
-                .map(|o| o.transform().translation)
-            else {
-                return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
-                    self.source,
-                )));
-            };
-            let delta = Vec2::new(
-                self.translation.x - source_pos.x,
-                self.translation.y - source_pos.y,
-            );
-            let mut sources = vec![self.source];
-            let mut cursor = 0;
-            while cursor < sources.len() {
-                let id = sources[cursor];
-                for child in session.document.children(id) {
-                    if !sources.contains(&child) {
-                        sources.push(child);
+        let (clones, clone, internal_conns) =
+            if crate::data::is_node_group(&session.document, self.source) {
+                let Some(source_pos) = session
+                    .document
+                    .object(self.source)
+                    .map(|o| o.transform().translation)
+                else {
+                    return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
+                        self.source,
+                    )));
+                };
+                let delta = Vec2::new(
+                    self.translation.x - source_pos.x,
+                    self.translation.y - source_pos.y,
+                );
+                let mut sources = vec![self.source];
+                let mut cursor = 0;
+                while cursor < sources.len() {
+                    let id = sources[cursor];
+                    for child in session.document.children(id) {
+                        if !sources.contains(&child) {
+                            sources.push(child);
+                        }
                     }
+                    cursor += 1;
                 }
-                cursor += 1;
-            }
-            let (clones, map, internal_conns) = match clone_sources(session, &sources, delta) {
-                Ok(res) => res,
-                Err(err) => return OpResult::Rejected(OpReject::Document(err)),
+                let (clones, map, internal_conns) = match clone_sources(session, &sources, delta) {
+                    Ok(res) => res,
+                    Err(err) => return OpResult::Rejected(OpReject::Document(err)),
+                };
+                let Some(&clone) = map.get(&self.source) else {
+                    return OpResult::Rejected(OpReject::PollFailed);
+                };
+                (clones, clone, internal_conns)
+            } else {
+                let Some(clone) = session.document.clone_object(self.source) else {
+                    return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
+                        self.source,
+                    )));
+                };
+                if let Some(mut transform) = session
+                    .document
+                    .object(clone)
+                    .map(|object| object.transform())
+                {
+                    transform.translation = self.translation;
+                    session.document.set_transform(clone, transform);
+                }
+                let parent = session
+                    .document
+                    .object(clone)
+                    .and_then(|object| object.parent());
+                if let Some(parent) = parent
+                    && !crate::data::is_node_group(&session.document, parent)
+                    && !frames_fully_containing(&session.document, clone).contains(&parent)
+                {
+                    let _ = session.document.set_parent(clone, None);
+                }
+                let mut cloned = std::collections::HashMap::new();
+                cloned.insert(self.source, clone);
+                session.document.retarget_cloned_group_ports(&cloned);
+                (vec![clone], clone, Vec::new())
             };
-            let Some(&clone) = map.get(&self.source) else {
-                return OpResult::Rejected(OpReject::PollFailed);
-            };
-            (clones, clone, internal_conns)
-        } else {
-            let Some(clone) = session.document.clone_object(self.source) else {
-                return OpResult::Rejected(OpReject::Document(DocumentError::MissingObject(
-                    self.source,
-                )));
-            };
-            if let Some(mut transform) = session
-                .document
-                .object(clone)
-                .map(|object| object.transform())
-            {
-                transform.translation = self.translation;
-                session.document.set_transform(clone, transform);
-            }
-            let parent = session
-                .document
-                .object(clone)
-                .and_then(|object| object.parent());
-            if let Some(parent) = parent
-                && !crate::data::is_node_group(&session.document, parent)
-                && !frames_fully_containing(&session.document, clone).contains(&parent)
-            {
-                let _ = session.document.set_parent(clone, None);
-            }
-            let mut cloned = std::collections::HashMap::new();
-            cloned.insert(self.source, clone);
-            session.document.retarget_cloned_group_ports(&cloned);
-            (vec![clone], clone, Vec::new())
-        };
         let incoming: Vec<_> = session
             .document
             .connections_to(self.source)
@@ -259,6 +258,12 @@ fn clone_sources(
         clones.push(clone);
     }
     for (&source, &clone) in &source_to_clone {
+        if let Some(Payload::Flow(mut flow)) = session.document.object_payload(clone) {
+            flow.remap_targets(None, Vec2::ZERO, |target| {
+                Some(source_to_clone.get(&target).copied().unwrap_or(target))
+            });
+            session.document.replace_payload(clone, Payload::Flow(flow));
+        }
         let parent = session
             .document
             .object(source)

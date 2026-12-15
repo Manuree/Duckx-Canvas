@@ -17,7 +17,7 @@ use gpui_duckx::{
     Button, Color, Column, Combobox, Density, Divider, Dropdown, DropdownItem, DropdownOption,
     Frame, FrameTier, Icon, MONO_FONT_FAMILY, NumberInput, ObjectBar, ObjectBarColor,
     ObjectBarFollow, ObjectBarItem, ObjectBarPopover, PopoverPlacement, Row, Text as UiText,
-    TextSize, Theme, UI_FONT_FAMILY, chrome_layout, to_hsla,
+    TextInput, TextSize, Theme, UI_FONT_FAMILY, chrome_layout, to_hsla,
 };
 
 use crate::comic::ComicEditTool;
@@ -122,6 +122,8 @@ enum StrokeTarget {
     DrawTool,
     Line,
     Frame,
+    Flow,
+    FlowTool,
 }
 
 impl StrokeTarget {
@@ -133,6 +135,8 @@ impl StrokeTarget {
             Self::DrawTool => "draw-tool-stroke-width",
             Self::Line => "line-stroke-width",
             Self::Frame => "frame-stroke-width",
+            Self::Flow => "flow-stroke-width",
+            Self::FlowTool => "flow-tool-stroke-width",
         }
     }
 
@@ -144,6 +148,8 @@ impl StrokeTarget {
             Self::DrawTool => "draw-tool-stroke-dash",
             Self::Line => "line-stroke-dash",
             Self::Frame => "frame-stroke-dash",
+            Self::Flow => "flow-stroke-dash",
+            Self::FlowTool => "flow-tool-stroke-dash",
         }
     }
 
@@ -155,6 +161,8 @@ impl StrokeTarget {
             Self::DrawTool => "draw-tool-dash",
             Self::Line => "line-dash",
             Self::Frame => "frame-dash",
+            Self::Flow => "flow-dash",
+            Self::FlowTool => "flow-tool-dash",
         }
     }
 
@@ -166,6 +174,8 @@ impl StrokeTarget {
             Self::DrawTool => "draw-tool-dash-length",
             Self::Line => "line-dash-length",
             Self::Frame => "frame-dash-length",
+            Self::Flow => "flow-dash-length",
+            Self::FlowTool => "flow-tool-dash-length",
         }
     }
 
@@ -177,6 +187,8 @@ impl StrokeTarget {
             Self::DrawTool => "draw-tool-dash-gap",
             Self::Line => "line-dash-gap",
             Self::Frame => "frame-dash-gap",
+            Self::Flow => "flow-dash-gap",
+            Self::FlowTool => "flow-tool-dash-gap",
         }
     }
 
@@ -184,6 +196,7 @@ impl StrokeTarget {
         match self {
             Self::Path | Self::Text => 64.0,
             Self::Draw | Self::DrawTool | Self::Line | Self::Frame => 255.0,
+            Self::Flow | Self::FlowTool => 64.0,
         }
     }
 }
@@ -193,6 +206,24 @@ struct StrokeFields {
     border_dashed: bool,
     border_dash_length: f32,
     border_dash_gap: f32,
+    stroke_align: Option<duckx_core::StrokeAlign>,
+}
+
+struct FlowBarParams<'a> {
+    bar_id: &'static str,
+    dash_target: StrokeDashTarget,
+    stroke_target: StrokeTarget,
+    color_chrome: TextChrome,
+    mode: duckx_core::FlowAnchorMode,
+    stroke: Rgba,
+    stroke_width: f32,
+    stroke_dashed: bool,
+    stroke_dash_length: f32,
+    stroke_dash_gap: f32,
+    arrow_start: bool,
+    arrow_end: bool,
+    arrow_size_ratio: f32,
+    selected_flow: Option<&'a duckx_core::Flow>,
 }
 
 impl Editor {
@@ -217,6 +248,9 @@ impl Editor {
         density: Density,
         cx: &mut Context<Self>,
     ) -> Option<ObjectBar> {
+        if self.flow.busy() {
+            return None;
+        }
         let id = self.session.context().selection().active()?;
         // Mixed-kind multi-select has no shared controls. Same-kind selection
         // keeps this bar so style edits apply to every selected object.
@@ -242,6 +276,9 @@ impl Editor {
                 if select_like || matches!(tool, ToolKind::Line | ToolKind::Arrow) =>
             {
                 self.line_bar(id, &line, theme, density, cx)
+            }
+            Payload::Flow(flow) if select_like || tool == ToolKind::Flow => {
+                self.flow_bar(id, &flow, theme, density, cx)
             }
             Payload::Image(_) if select_like => {
                 self.image_bar(id, bento_image_count, theme, density, cx)?
@@ -285,6 +322,7 @@ impl Editor {
         let tool = self.session.context().tool();
         matches!(tool, ToolKind::Node | ToolKind::Frame)
             || (tool == ToolKind::Draw && self.selected_draw_id().is_none())
+            || (tool == ToolKind::Flow && self.selected_flow().is_none())
     }
 
     /// Top-docked [`ObjectBar`] when the Draw tool is active without a selected Draw layer.
@@ -309,6 +347,7 @@ impl Editor {
                 border_dashed: d.stroke_dashed,
                 border_dash_length: d.stroke_dash_length,
                 border_dash_gap: d.stroke_dash_gap,
+                stroke_align: None,
             },
             "Erase strokes after selecting a layer",
             theme,
@@ -362,6 +401,7 @@ impl Editor {
                 border_dashed: draw.default_dashed,
                 border_dash_length: draw.default_dash_length,
                 border_dash_gap: draw.default_dash_gap,
+                stroke_align: None,
             },
             "Erase strokes on the selected layer",
             theme,
@@ -436,6 +476,518 @@ impl Editor {
             .density(density)
     }
 
+    /// Top-docked [`ObjectBar`] when the Flow tool is active without a selected Flow.
+    pub(crate) fn flow_tool_bar(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectBar> {
+        if self.session.context().tool() != ToolKind::Flow || self.selected_flow().is_some() {
+            return None;
+        }
+        let f = &self.styles.recent.flow;
+        Some(self.build_flow_bar(
+            FlowBarParams {
+                bar_id: "canvas-flow-tool-bar",
+                dash_target: StrokeDashTarget::FlowTool,
+                stroke_target: StrokeTarget::FlowTool,
+                color_chrome: TextChrome::FlowToolStroke,
+                mode: self.flow.mode,
+                stroke: f.stroke,
+                stroke_width: f.stroke_width,
+                stroke_dashed: f.stroke_dashed,
+                stroke_dash_length: f.stroke_dash_length,
+                stroke_dash_gap: f.stroke_dash_gap,
+                arrow_start: f.arrow_start,
+                arrow_end: f.arrow_end,
+                arrow_size_ratio: f.arrow_size_ratio,
+                selected_flow: None,
+            },
+            theme,
+            density,
+            cx,
+        ))
+    }
+
+    fn flow_bar(
+        &self,
+        id: ObjectId,
+        flow: &duckx_core::Flow,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let mode = flow
+            .start
+            .anchor()
+            .or_else(|| flow.end.anchor())
+            .map(|anchor| anchor.mode())
+            .unwrap_or(self.flow.mode);
+        self.build_flow_bar(
+            FlowBarParams {
+                bar_id: "canvas-flow-bar",
+                dash_target: StrokeDashTarget::Object(id),
+                stroke_target: StrokeTarget::Flow,
+                color_chrome: TextChrome::FlowStroke,
+                mode,
+                stroke: flow.stroke,
+                stroke_width: flow.stroke_width,
+                stroke_dashed: flow.stroke_dashed,
+                stroke_dash_length: flow.stroke_dash_length,
+                stroke_dash_gap: flow.stroke_dash_gap,
+                arrow_start: flow.arrow_start,
+                arrow_end: flow.arrow_end,
+                arrow_size_ratio: flow.arrow_size_ratio,
+                selected_flow: Some(flow),
+            },
+            theme,
+            density,
+            cx,
+        )
+    }
+
+    fn build_flow_bar(
+        &self,
+        params: FlowBarParams<'_>,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let is_selected_flow = params.selected_flow.is_some();
+        let has_arrows = params.arrow_start || params.arrow_end;
+
+        let mode_btn = |btn_id: &'static str,
+                        label: &'static str,
+                        tip: &'static str,
+                        target_mode: duckx_core::FlowAnchorMode| {
+            let view = view.clone();
+            ObjectBarItem::button(btn_id, label)
+                .selected(params.mode == target_mode)
+                .tooltip(tip)
+                .on_click(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.flow.mode = target_mode;
+                        if is_selected_flow {
+                            this.edit_selected_flow(cx, |flow, resolved| {
+                                flow.set_anchor_mode(target_mode, resolved)
+                            });
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                })
+        };
+
+        let mut bar = ObjectBar::empty()
+            .id(params.bar_id)
+            .section_with(|g| {
+                g.item(self.style_presets_item(StylePresetFamily::Line, cx))
+                    .item(self.toolbar_color(
+                        if is_selected_flow {
+                            "flow-stroke"
+                        } else {
+                            "flow-tool-stroke"
+                        },
+                        "Stroke",
+                        params.color_chrome,
+                        params.stroke,
+                        cx,
+                    ))
+            })
+            .section([self.stroke_width_item(
+                params.dash_target,
+                params.stroke_target,
+                StrokeFields {
+                    stroke_width: params.stroke_width,
+                    border_dashed: params.stroke_dashed,
+                    border_dash_length: params.stroke_dash_length,
+                    border_dash_gap: params.stroke_dash_gap,
+                    stroke_align: None,
+                },
+                cx,
+            )])
+            .section_with(|g| {
+                g.item(
+                    ObjectBarItem::icon_button(
+                        if is_selected_flow {
+                            "flow-arrow-start"
+                        } else {
+                            "flow-tool-arrow-start"
+                        },
+                        "arrow-left",
+                    )
+                    .selected(params.arrow_start)
+                    .tooltip("Start arrowhead")
+                    .tooltip_description("Toggle arrowhead at start endpoint")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if is_selected_flow {
+                                    this.edit_selected_flow(cx, |flow, _| {
+                                        flow.arrow_start = !flow.arrow_start
+                                    });
+                                } else {
+                                    this.edit_flow_tool_recent_style(cx, |f| {
+                                        f.arrow_start = !f.arrow_start;
+                                    });
+                                }
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    ObjectBarItem::icon_button(
+                        if is_selected_flow {
+                            "flow-arrow-end"
+                        } else {
+                            "flow-tool-arrow-end"
+                        },
+                        "arrow-right",
+                    )
+                    .selected(params.arrow_end)
+                    .tooltip("End arrowhead")
+                    .tooltip_description("Toggle arrowhead at end endpoint")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if is_selected_flow {
+                                    this.edit_selected_flow(cx, |flow, _| {
+                                        flow.arrow_end = !flow.arrow_end
+                                    });
+                                } else {
+                                    this.edit_flow_tool_recent_style(cx, |f| {
+                                        f.arrow_end = !f.arrow_end;
+                                    });
+                                }
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    ObjectBarItem::number(
+                        if is_selected_flow {
+                            "flow-arrow-ratio"
+                        } else {
+                            "flow-tool-arrow-ratio"
+                        },
+                        params.arrow_size_ratio,
+                        Line::MIN_ARROW_SIZE_RATIO..=Line::MAX_ARROW_SIZE_RATIO,
+                    )
+                    .step(0.5)
+                    .precision(1)
+                    .icon("triangle")
+                    .tooltip("Arrowhead size")
+                    .tooltip_description(if has_arrows {
+                        "Multiplier relative to stroke width"
+                    } else {
+                        "Enable a start or end arrowhead first"
+                    })
+                    .disabled(!has_arrows)
+                    .on_change({
+                        let view = view.clone();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if is_selected_flow {
+                                    this.edit_selected_flow(cx, |flow, _| {
+                                        flow.set_arrow_size_ratio(value)
+                                    });
+                                } else {
+                                    this.edit_flow_tool_recent_style(cx, |f| {
+                                        f.arrow_size_ratio = value.clamp(
+                                            Line::MIN_ARROW_SIZE_RATIO,
+                                            Line::MAX_ARROW_SIZE_RATIO,
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    }),
+                )
+            })
+            .section([
+                mode_btn(
+                    "flow-mode-free",
+                    "Free",
+                    "Free edge point",
+                    duckx_core::FlowAnchorMode::Free,
+                ),
+                mode_btn(
+                    "flow-mode-4",
+                    "4",
+                    "Four directions",
+                    duckx_core::FlowAnchorMode::Four,
+                ),
+                mode_btn(
+                    "flow-mode-8",
+                    "8",
+                    "Eight directions",
+                    duckx_core::FlowAnchorMode::Eight,
+                ),
+            ]);
+
+        if let Some(flow) = params.selected_flow {
+            let has_pointer = flow.start.pointer().is_some() || flow.end.pointer().is_some();
+            let flow_label = flow.label.as_deref().map(str::to_string);
+            let has_label = flow_label.is_some();
+            let flow_note = flow
+                .end
+                .pointer()
+                .or_else(|| flow.start.pointer())
+                .and_then(|pointer| pointer.note.as_deref())
+                .map(str::to_string);
+            let has_note = flow_note.is_some();
+            let label_open = self.flow.label_open;
+            let note_open = self.flow.note_open;
+            let label_draft = self.flow.label_draft.clone();
+            let note_draft = self.flow.note_draft.clone();
+            let label_focus = self.flow.label_focus.clone();
+            let note_focus = self.flow.note_focus.clone();
+
+            let label_popover = ObjectBarItem::popover("flow-label", "tag")
+                .selected(label_open || has_label)
+                .tooltip("Label")
+                .tooltip_description(flow_label.as_deref().unwrap_or("Add relationship label"))
+                .open(label_open)
+                .placement(PopoverPlacement::BottomLeft)
+                .width(px(260.0))
+                .row()
+                .align_center()
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.flow.label_open {
+                                this.cancel_flow_label(window, cx);
+                            } else {
+                                this.open_flow_label(window, cx);
+                            }
+                        });
+                    }
+                })
+                .on_close({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.cancel_flow_label(window, cx);
+                        });
+                    }
+                })
+                .content({
+                    let view = view.clone();
+                    move |theme, density| {
+                        let mut row = Row::new()
+                            .gap_medium()
+                            .fill()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(
+                                div().flex_1().min_w(px(0.0)).child(
+                                    TextInput::new("flow-label-input", label_draft.clone())
+                                        .icon("tag")
+                                        .placeholder("Relationship, e.g. calls")
+                                        .compact()
+                                        .focus_handle(label_focus.clone())
+                                        .select_all_on_focus(true)
+                                        .on_change({
+                                            let view = view.clone();
+                                            move |next, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.flow.label_draft = next;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .on_submit({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.commit_flow_label(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .on_escape({
+                                            let view = view.clone();
+                                            move |window, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.cancel_flow_label(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .theme(theme.clone())
+                                        .density(density),
+                                ),
+                            );
+                        if has_label {
+                            row = row.child(
+                                Button::icon_square("trash")
+                                    .id("flow-label-clear")
+                                    .small()
+                                    .ghost()
+                                    .danger(true)
+                                    .tooltip("Clear label")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |window, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.clear_flow_label(window, cx);
+                                            });
+                                        }
+                                    })
+                                    .theme(theme.clone())
+                                    .density(density),
+                            );
+                        }
+                        row = row.child(
+                            Button::icon_square("check")
+                                .id("flow-label-save")
+                                .small()
+                                .ghost()
+                                .tooltip("Save label")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.commit_flow_label(window, cx);
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        );
+                        row.into_any_element()
+                    }
+                });
+
+            let note_popover = ObjectBarItem::popover("flow-note", "message")
+                .visible(has_pointer)
+                .selected(note_open || has_note)
+                .tooltip("Pointer note")
+                .tooltip_description(
+                    flow_note
+                        .as_deref()
+                        .unwrap_or("Describe what the pointer shows"),
+                )
+                .open(note_open)
+                .placement(PopoverPlacement::BottomLeft)
+                .width(px(260.0))
+                .row()
+                .align_center()
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.flow.note_open {
+                                this.cancel_flow_note(window, cx);
+                            } else {
+                                this.open_flow_note(window, cx);
+                            }
+                        });
+                    }
+                })
+                .on_close({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.cancel_flow_note(window, cx);
+                        });
+                    }
+                })
+                .content({
+                    let view = view.clone();
+                    move |theme, density| {
+                        let mut row = Row::new()
+                            .gap_medium()
+                            .fill()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(
+                                div().flex_1().min_w(px(0.0)).child(
+                                    TextInput::new("flow-note-input", note_draft.clone())
+                                        .icon("message")
+                                        .placeholder("What the pointer shows")
+                                        .compact()
+                                        .focus_handle(note_focus.clone())
+                                        .select_all_on_focus(true)
+                                        .on_change({
+                                            let view = view.clone();
+                                            move |next, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.flow.note_draft = next;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .on_submit({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.commit_flow_note(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .on_escape({
+                                            let view = view.clone();
+                                            move |window, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.cancel_flow_note(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .theme(theme.clone())
+                                        .density(density),
+                                ),
+                            );
+                        if has_note {
+                            row = row.child(
+                                Button::icon_square("trash")
+                                    .id("flow-note-clear")
+                                    .small()
+                                    .ghost()
+                                    .danger(true)
+                                    .tooltip("Clear note")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |window, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.clear_flow_note(window, cx);
+                                            });
+                                        }
+                                    })
+                                    .theme(theme.clone())
+                                    .density(density),
+                            );
+                        }
+                        row = row.child(
+                            Button::icon_square("check")
+                                .id("flow-note-save")
+                                .small()
+                                .ghost()
+                                .tooltip("Save note")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.commit_flow_note(window, cx);
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        );
+                        row.into_any_element()
+                    }
+                });
+
+            bar = bar.section([label_popover, note_popover]);
+        }
+
+        bar.theme(theme.clone()).density(density)
+    }
+
     fn line_bar(
         &self,
         active_id: ObjectId,
@@ -467,6 +1019,7 @@ impl Editor {
                     border_dashed: line.stroke_dashed,
                     border_dash_length: line.stroke_dash_length,
                     border_dash_gap: line.stroke_dash_gap,
+                    stroke_align: None,
                 },
                 cx,
             )])
@@ -704,6 +1257,7 @@ impl Editor {
                     border_dashed: path.border_dashed,
                     border_dash_length: path.border_dash_length,
                     border_dash_gap: path.border_dash_gap,
+                    stroke_align: Some(path.stroke_align),
                 },
                 cx,
             )])
@@ -884,6 +1438,30 @@ impl Editor {
                 line.stroke_dash_length = line.stroke_dash_length.clamp(1.0, 255.0);
                 line.stroke_dash_gap = line.stroke_dash_gap.clamp(1.0, 255.0);
             }),
+            StrokeTarget::Flow => self.edit_selected_flow(cx, |flow, _| {
+                mutate(
+                    &mut flow.stroke,
+                    &mut flow.stroke_width,
+                    &mut flow.stroke_dashed,
+                    &mut flow.stroke_dash_length,
+                    &mut flow.stroke_dash_gap,
+                );
+                flow.set_stroke_width(flow.stroke_width);
+                flow.stroke_dash_length = flow.stroke_dash_length.clamp(1.0, 256.0);
+                flow.stroke_dash_gap = flow.stroke_dash_gap.clamp(1.0, 256.0);
+            }),
+            StrokeTarget::FlowTool => self.edit_flow_tool_recent_style(cx, |f| {
+                mutate(
+                    &mut f.stroke,
+                    &mut f.stroke_width,
+                    &mut f.stroke_dashed,
+                    &mut f.stroke_dash_length,
+                    &mut f.stroke_dash_gap,
+                );
+                f.stroke_width = f.stroke_width.clamp(0.0, 64.0);
+                f.stroke_dash_length = f.stroke_dash_length.clamp(1.0, 256.0);
+                f.stroke_dash_gap = f.stroke_dash_gap.clamp(1.0, 256.0);
+            }),
             StrokeTarget::Frame => self.edit_active_frame(cx, |frame| {
                 mutate(
                     &mut frame.stroke,
@@ -903,6 +1481,7 @@ impl Editor {
     /// Text stroke lives inside the background popover, so that popover stays up.
     fn dismiss_chrome_around_stroke(&mut self, target: StrokeTarget) {
         self.picker = None;
+        self.flow.close_popovers();
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
         if matches!(target, StrokeTarget::Text) {
@@ -930,6 +1509,7 @@ impl Editor {
         let dashed = fields.border_dashed;
         let dash_length = fields.border_dash_length;
         let dash_gap = fields.border_dash_gap;
+        let stroke_align = fields.stroke_align;
 
         let mut stroke_input = ObjectBarItem::number(
             target.width_id(),
@@ -983,15 +1563,25 @@ impl Editor {
         });
 
         if !open {
+            let description = match stroke_align {
+                Some(duckx_core::StrokeAlign::Inner) => "Inner · Click for stroke options",
+                Some(duckx_core::StrokeAlign::Center) => "Center · Click for stroke options",
+                Some(duckx_core::StrokeAlign::Outer) => "Outer · Click for stroke options",
+                None => "Click for dash line",
+            };
             stroke_input = stroke_input
                 .tooltip("Stroke width")
-                .tooltip_description("Click for dash line");
+                .tooltip_description(description);
         }
 
         ObjectBarItem::popover_for(target.popover_id(), stroke_input)
             .open(open)
             .placement(PopoverPlacement::BottomLeft)
-            .frame(Frame::medium().row().align_center())
+            .frame(if stroke_align.is_some() {
+                Frame::medium().col()
+            } else {
+                Frame::medium().row().align_center()
+            })
             .on_close({
                 let view = view.clone();
                 move |_, cx| {
@@ -1085,7 +1675,7 @@ impl Editor {
                         )
                 };
 
-                Row::new()
+                let dash_row = Row::new()
                     .gap_medium()
                     .align_center(true)
                     .theme(theme.clone())
@@ -1109,8 +1699,74 @@ impl Editor {
                         "Dash gap",
                         dash_gap,
                         true,
-                    ))
-                    .into_any_element()
+                    ));
+
+                if let Some(current_align) = stroke_align {
+                    let align_btn =
+                        |id: &'static str,
+                         label: &'static str,
+                         tip: &'static str,
+                         next: duckx_core::StrokeAlign| {
+                            let view = view.clone();
+                            Button::new(label)
+                                .id(id)
+                                .small()
+                                .selected(current_align == next)
+                                .tooltip(tip)
+                                .on_click(move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.edit_path_style(cx, |path| {
+                                            path.stroke_align = next;
+                                            reveal_stroke(&mut path.stroke, &mut path.stroke_width);
+                                        });
+                                    });
+                                })
+                                .theme(theme.clone())
+                                .density(density)
+                        };
+                    let align_row = Row::new()
+                        .gap_small()
+                        .align_center(true)
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            UiText::new("Align")
+                                .xs()
+                                .secondary()
+                                .nowrap()
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(align_btn(
+                            "path-stroke-align-inner",
+                            "Inner",
+                            "Align stroke inside path",
+                            duckx_core::StrokeAlign::Inner,
+                        ))
+                        .child(align_btn(
+                            "path-stroke-align-center",
+                            "Center",
+                            "Center stroke on path",
+                            duckx_core::StrokeAlign::Center,
+                        ))
+                        .child(align_btn(
+                            "path-stroke-align-outer",
+                            "Outer",
+                            "Align stroke outside path",
+                            duckx_core::StrokeAlign::Outer,
+                        ));
+
+                    gpui_duckx::Column::new()
+                        .gap_small()
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(align_row)
+                        .child(Divider::horizontal().theme(theme.clone()))
+                        .child(dash_row)
+                        .into_any_element()
+                } else {
+                    dash_row.into_any_element()
+                }
             })
     }
 
@@ -1600,19 +2256,20 @@ impl Editor {
             .key_point
             .filter(|kp| self.path_edit.points.contains(kp));
 
-        let mut trigger = ObjectBarItem::icon_button("path-align-points-btn", "layout-align-center")
-            .selected(open || key_point.is_some())
-            .on_click({
-                let view = view.clone();
-                move |_, cx| {
-                    view.update(cx, |this, cx| {
-                        let opening = !this.path_edit.align_open;
-                        this.close_transient_popovers();
-                        this.path_edit.align_open = opening;
-                        cx.notify();
-                    });
-                }
-            });
+        let mut trigger =
+            ObjectBarItem::icon_button("path-align-points-btn", "layout-align-center")
+                .selected(open || key_point.is_some())
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            let opening = !this.path_edit.align_open;
+                            this.close_transient_popovers();
+                            this.path_edit.align_open = opening;
+                            cx.notify();
+                        });
+                    }
+                });
         if !open {
             trigger = trigger
                 .tooltip("Align points")
@@ -1996,6 +2653,7 @@ impl Editor {
                     border_dashed: text.border_dashed,
                     border_dash_length: text.border_dash_length,
                     border_dash_gap: text.border_dash_gap,
+                    stroke_align: None,
                 },
                 cx,
             );
@@ -2419,6 +3077,7 @@ impl Editor {
                     border_dashed: frame.border_dashed,
                     border_dash_length: frame.border_dash_length,
                     border_dash_gap: frame.border_dash_gap,
+                    stroke_align: None,
                 },
                 cx,
             )])
@@ -3822,6 +4481,8 @@ impl Editor {
                     | TextChrome::BookmarkStroke
                     | TextChrome::ComicStroke
                     | TextChrome::FrameStroke
+                    | TextChrome::FlowStroke
+                    | TextChrome::FlowToolStroke
             ))
             .tooltip(tooltip)
             .open(self.picker == Some(which))
@@ -3865,6 +4526,7 @@ impl Editor {
                             this.styles.presets_open = false;
                             this.styles.preset_context_menu = None;
                             this.comic.layout_popover_open = false;
+                            this.flow.close_popovers();
                             Some(which)
                         };
                         cx.notify();
@@ -3936,6 +4598,18 @@ impl Editor {
                             line.stroke_width = 2.0;
                         }
                     }),
+                    TextChrome::FlowStroke => this.edit_selected_flow(cx, |flow, _| {
+                        flow.stroke = core_rgba(color);
+                        if flow.stroke.a > 0.001 && flow.stroke_width <= 0.001 {
+                            flow.stroke_width = 2.0;
+                        }
+                    }),
+                    TextChrome::FlowToolStroke => this.edit_flow_tool_recent_style(cx, |f| {
+                        f.stroke = core_rgba(color);
+                        if f.stroke.a > 0.001 && f.stroke_width <= 0.001 {
+                            f.stroke_width = 2.0;
+                        }
+                    }),
                     TextChrome::BookmarkInk => {
                         this.edit_active_bookmark(cx, |bm| bm.text_color = core_rgba(color))
                     }
@@ -4004,6 +4678,7 @@ impl Editor {
                             this.picker = None;
                             this.stroke_dash_open = None;
                             this.text_bar.close_popovers();
+                            this.flow.close_popovers();
                         }
                         this.styles.preset_context_menu = None;
                         cx.notify();

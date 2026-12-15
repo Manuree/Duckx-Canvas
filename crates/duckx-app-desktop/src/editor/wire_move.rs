@@ -181,7 +181,6 @@ impl Editor {
             );
             return;
         }
-        self.session.select_only(object);
         self.nodes.wire_move_picker = Some(WireMovePicker {
             connection: drag.connection,
             end: drag.end,

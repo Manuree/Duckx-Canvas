@@ -26,8 +26,8 @@ use gpui::{
     SharedString, Size, Styled, canvas, div, point, px, size,
 };
 use gpui_duckx::{
-    Button, CanvasGesture, ClampedImage, Color, ColorFill, Density, DropdownOption, Frame,
-    GradientStop, Icon, LinearGradient, NodeCard, NodeColor, NodeConnectFlow, NodeField,
+    Button, CanvasGesture, ClampedImage, Color, ColorFill, Density, DropdownItem, DropdownOption,
+    Frame, GradientStop, Icon, LinearGradient, NodeCard, NodeColor, NodeConnectFlow, NodeField,
     NodeFileFilter, NodeFloat, NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut,
     NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
     SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,

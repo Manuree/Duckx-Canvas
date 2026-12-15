@@ -1,8 +1,10 @@
 use kurbo::{Affine, BezPath, ParamCurve, PathEl, Point, Rect, Vec2};
 
 use crate::flatten::flatten;
-use crate::hit::{fill_contains, intersects_rect, nearest_on_path, stroke_contains};
-use crate::path::{FillRule, PathAnchor, PathData, SubPath};
+use crate::hit::{
+    fill_contains, intersects_rect, nearest_on_path, stroke_contains, stroke_contains_aligned,
+};
+use crate::path::{FillRule, PathAnchor, PathData, StrokeAlign, SubPath};
 use crate::snap::{closest_target, constrain_angle, snap_point_to_grid, snap_to_grid};
 
 fn rect_subpath(x0: f64, y0: f64, x1: f64, y1: f64, ccw: bool) -> SubPath {
@@ -307,4 +309,110 @@ fn round_corners_skips_smooth_points_and_preserves_adjacent_bezier_curves() {
         min_out < 0.6,
         "after anchor not on original outgoing curve: {min_out}"
     );
+}
+
+#[test]
+fn stroke_contains_aligned_distinguishes_center_inner_and_outer() {
+    let rect = PathData::single(
+        SubPath::new(
+            vec![
+                PathAnchor::corner(Point::new(0.0, 0.0)),
+                PathAnchor::corner(Point::new(100.0, 0.0)),
+                PathAnchor::corner(Point::new(100.0, 40.0)),
+                PathAnchor::corner(Point::new(0.0, 40.0)),
+            ],
+            true,
+        ),
+        FillRule::EvenOdd,
+    );
+    let bez = rect.to_bezpath();
+    let inside_band = Point::new(50.0, 6.0);
+    let outside_band = Point::new(50.0, -6.0);
+    let center_hole = Point::new(50.0, 20.0);
+
+    // Center (width 8 => 4px inside, 4px outside, tol 0.5)
+    assert!(!stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Center,
+        0.5,
+        inside_band
+    ));
+    assert!(!stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Center,
+        0.5,
+        outside_band
+    ));
+    assert!(stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Center,
+        0.5,
+        Point::new(50.0, 3.0)
+    ));
+    assert!(stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Center,
+        0.5,
+        Point::new(50.0, -3.0)
+    ));
+
+    // Inner (width 8 => 0..8px inside only)
+    assert!(stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Inner,
+        0.5,
+        inside_band
+    ));
+    assert!(!stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Inner,
+        0.5,
+        outside_band
+    ));
+    assert!(!stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Inner,
+        0.5,
+        center_hole
+    ));
+
+    // Outer (width 8 => 0..8px outside only)
+    assert!(!stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Outer,
+        0.5,
+        inside_band
+    ));
+    assert!(stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Outer,
+        0.5,
+        outside_band
+    ));
+    assert!(!stroke_contains_aligned(
+        &bez,
+        FillRule::EvenOdd,
+        8.0,
+        StrokeAlign::Outer,
+        0.5,
+        center_hole
+    ));
 }

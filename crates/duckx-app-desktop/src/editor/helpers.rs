@@ -71,6 +71,7 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
         Some(Payload::Frame(_)) => "Frame",
         Some(Payload::Group(_)) => "Group",
         Some(Payload::Node(n)) => n.kind().default_title(),
+        Some(Payload::Flow(_)) => "Flow",
         None => "Object",
     };
     let display_name = payload_display_name(payload).unwrap_or_else(|| object.name().to_string());
@@ -870,6 +871,7 @@ pub(super) fn placed_outline_shape(
         comic_grid: None,
         copy_files: None,
         shadow: false,
+        flow: None,
         clip_masks: Vec::new(),
         loading: None,
     }
@@ -891,6 +893,17 @@ pub(super) fn styled_path_shape(
     shape.stroke_dashed = path.border_dashed;
     shape.dash_length = px((path.border_dash_length * zoom).max(0.0));
     shape.dash_gap = px((path.border_dash_gap * zoom).max(0.0));
+    if let Some(outline) = shape.outline.as_mut() {
+        attach_path_stroke_outline(
+            outline,
+            viewport,
+            transform,
+            path,
+            shape.fill.a,
+            pivot,
+            None,
+        );
+    }
     shape
 }
 
@@ -960,8 +973,7 @@ pub(super) fn key_point_knob(at: Point<Pixels>, theme: &Theme) -> impl IntoEleme
         .cursor_pointer()
         .child(
             ring(16.0, core_radius + 4.0, accent).child(
-                ring(12.0, core_radius + 2.0, contrast)
-                    .child(ring(8.0, core_radius, accent)),
+                ring(12.0, core_radius + 2.0, contrast).child(ring(8.0, core_radius, accent)),
             ),
         )
 }

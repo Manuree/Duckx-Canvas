@@ -30,7 +30,7 @@ Exposed tools (6 tools total):
 
 - `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v2 package.
 - `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
-- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, or encode/decode node share codes.
+- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, text?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
 - `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP files and/or an inline MCP image block.
 - `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph, including a `noise` node, and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`).
@@ -42,6 +42,7 @@ duckx-cli init board.duckx --json
 duckx-cli exec board.duckx --commands batch.json --atomic --strict --render preview.png --allow-dir .
 duckx-cli lint board.duckx --strict --json
 duckx-cli inspect board.duckx --full --json
+duckx-cli flows board.duckx --text
 duckx-cli query board.duckx --kind frame --json
 duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp
 duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff] [--json]
@@ -56,7 +57,7 @@ duckx-cli sockets --kind image --json
 - `0`: success
 - `1`: I/O, runtime exec, render, OCR, not-found, or exists error
 - `2`: CLI usage or JSON parse error
-- `3`: `--strict` lint check failed (`OVERFLOW_FRAME`, `SIBLING_OVERLAP`, `DEGENERATE_BOUNDS`, `ZERO_SIZE`, `MISSING_ASSET`, `UNCONNECTED_SINK`)
+- `3`: `--strict` lint check failed (`OVERFLOW_FRAME`, `SIBLING_OVERLAP`, `DEGENERATE_BOUNDS`, `ZERO_SIZE`, `MISSING_ASSET`, `UNCONNECTED_SINK`, `FLOW_DETACHED`); `FLOW_POINTER_UNLABELED` is info only
 - `4`: filesystem sandbox violation (`--no-fs` or path escaped `--allow-dir`)
 
 ---
@@ -117,10 +118,36 @@ duckx-cli render-node board.duckx --sink Out --out noise.png
 
 - `kind: "blending_effect"` (UI title `"Layers"`) composites up to 8 bottom-to-top layers (`layers: [{ name, mode, opacity, visible, collapsed }, ...]`). The bottom-most visible layer acts as the base canvas and defines output dimensions.
 - Layer 0 (bottom/Base) binds to `image_a` / `opacity_0`; layer 1 binds to `image_b` / `opacity`; layers `2..7` bind to `layer_2..layer_7` / `opacity_2..opacity_7`.
+- Supported `mode` values (31 total across 7 groups; tolerant alias parsing also accepts labels/PascalCase/compact keys and `"add"` / `"plus"` -> `"linear_dodge"`):
+  - **Normal:** `normal`, `dissolve`
+  - **Darken:** `darken`, `multiply`, `color_burn`, `linear_burn`, `darker_color`
+  - **Lighten:** `lighten`, `screen`, `color_dodge`, `linear_dodge`, `lighter_color`
+  - **Contrast:** `overlay`, `soft_light`, `hard_light`, `vivid_light`, `linear_light`, `pin_light`, `hard_mix`
+  - **Comparative:** `difference`, `exclusion`, `subtract`, `divide`
+  - **Component:** `hue`, `saturation`, `color`, `luminosity`
+  - **Extra:** `reflect`, `glow`, `negation`, `xor`
 - Use `reorder_blend_layer` (`{ key, from_index, to_index }`) and `remove_blend_layer` (`{ key, index }`) to reorder or remove layers while automatically shifting connected image and opacity/mask wires.
 
-### Vector Path Point Operations (`merge_path_points`, `align_path_points`, `distribute_path_points`)
+### Vector Path Stroke & Point Operations (`stroke_align`, `outline_stroke`, `merge_path_points`, `align_path_points`, `distribute_path_points`)
 
+- Path payloads (`add_rect`, `add_ellipse`, `add_polygon`, `patch_object`) accept `"stroke_align": "center" | "inner" | "outer"` (serde aliases `"inside"` / `"outside"`). `outline_stroke` expands strokes honoring `stroke_align`, `stroke_miter_limit`, and dash settings.
 - Address anchors with `{ "contour": 0, "anchor": 0 }`.
 - `merge_path_points` (`{ key, points }`) welds adjacent anchors, closes an open contour from its endpoints, or joins two open contours at their endpoints.
 - `align_path_points` (`{ key, points, kind, key_point? }`) aligns 2+ anchors along `left | center_h | right | top | center_v | bottom` in world space (pinning optional `key_point` stationary); `distribute_path_points` (`{ key, points, kind }`) spaces 3+ anchors evenly (`horizontal | vertical`).
+
+### Diagram Flows (`add_flow` + `flows`)
+
+Flows are smooth connectors drawn behind every object. Each end attaches to an object with an `anchor` (`"auto4"` default, `"auto8"`, a side `n|ne|e|se|s|sw|w|nw`, or `"free:u,v"` / `{ "free": [u, v] }` on the edge) and an optional `pointer` `{ u, v, note }` that targets a spot inside the object (for example one button in a screenshot). `{ "point": [x, y] }` leaves an end loose on the canvas.
+
+```json
+[
+  { "cmd": "add_text", "name": "Login", "text": "Login", "x": 0, "y": 0, "as": "login" },
+  { "cmd": "add_image", "name": "Screenshot", "file_path": "shot.png", "x": 360, "y": 0, "as": "shot" },
+  { "cmd": "add_flow", "from": { "key": "$login", "anchor": "e" }, "to": { "key": "$shot", "pointer": { "u": 0.32, "v": 0.61, "note": "Submit button" } }, "label": "calls", "as": "f1" },
+  { "cmd": "set_flow_end", "key": "$f1", "end": "from", "spec": { "key": "$login", "anchor": "auto8" } }
+]
+```
+
+- Read relationships without payload data: `duckx-cli flows board.duckx --text` (or MCP `inspect { mode: "flows", text: true }`) prints `flow k_f1 "calls": k_login "Login" (text) .E --> k_shot "Screenshot" (image) .W @(0.32,0.61) "Submit button"`. JSON mode returns `{ key, label, direction, from, to }` where each end is `{ key, name, kind, anchor, side, pointer? }` or `{ point }`. `inspect` summaries also include a `flows` array.
+- Style with `add_flow.style` or `patch_object` on the flow's `style` object (`stroke`, `stroke_width`, `stroke_dashed`, `stroke_dash_length`, `stroke_dash_gap`, `arrow_start`, `arrow_end`, `arrow_size_ratio`, `label`). `patch_object` replaces `start` / `end` wholesale.
+- Deleting a target leaves that end loose at its last position; `lint` reports `FLOW_DETACHED`. Add a `note` to every pointer to avoid `FLOW_POINTER_UNLABELED`.

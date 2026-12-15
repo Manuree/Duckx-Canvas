@@ -1751,6 +1751,7 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
                 ascii_artboard: None,
                 comic_grid: None,
                 shadow: false,
+                flow: None,
                 clip_masks: Vec::new(),
             },
             CanvasShape {
@@ -1781,6 +1782,7 @@ fn canvas_preview(app: &StoryApp) -> impl IntoElement {
                 ascii_artboard: None,
                 comic_grid: None,
                 shadow: false,
+                flow: None,
                 clip_masks: Vec::new(),
             },
         ])

@@ -21,7 +21,7 @@ pub struct ApplyPayloads {
     pub coalesce: bool,
 }
 
-fn valid_payload_for(existing: &Payload, next: &Payload) -> bool {
+fn valid_payload_for(document: &Document, existing: &Payload, next: &Payload) -> bool {
     match (existing, next) {
         (Payload::Path(_), Payload::Path(path)) => path.is_valid(),
         (Payload::Text(_), Payload::Text(_)) => true,
@@ -40,6 +40,9 @@ fn valid_payload_for(existing: &Payload, next: &Payload) -> bool {
         }
         (Payload::Line(_), Payload::Line(_)) => true,
         (Payload::Frame(_), Payload::Frame(_)) => true,
+        (Payload::Flow(_), Payload::Flow(flow)) => {
+            flow.targets().all(|target| document.is_flow_target(target))
+        }
         _ => false,
     }
 }
@@ -51,7 +54,7 @@ impl OneShot for ApplyPayloads {
         let payload_changed = self.updates.iter().any(|(id, next)| {
             document
                 .object_payload(*id)
-                .is_some_and(|before| valid_payload_for(&before, next) && &before != next)
+                .is_some_and(|before| valid_payload_for(document, &before, next) && &before != next)
         });
         let transform_changed = self.transforms.iter().any(|(id, next)| {
             document
@@ -92,7 +95,7 @@ impl OneShot for ApplyPayloads {
             let Some(before) = session.document.object_payload(*id) else {
                 continue;
             };
-            if !valid_payload_for(&before, after) || before == *after {
+            if !valid_payload_for(&session.document, &before, after) || before == *after {
                 continue;
             }
             session.document.retain_payload(&before);
@@ -353,5 +356,110 @@ mod tests {
         };
         assert!(!redone.preserve_colors);
         assert_eq!(redone.color, blue);
+    }
+
+    #[test]
+    fn apply_payloads_updates_flows_in_one_step_and_rejects_invalid_targets() {
+        use crate::data::{Flow, FlowAnchor, FlowAnchorMode, FlowEnd};
+        use crate::ops::AddFlow;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(box_a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Path(VectorPath::rectangle(80.0, 60.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add A");
+        };
+        let OpResult::Done(box_b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Path(VectorPath::rectangle(80.0, 60.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(240.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add B");
+        };
+        let OpResult::Done(f1) = session.exec(AddFlow {
+            name: "Flow 1".into(),
+            flow: Flow::new(
+                FlowEnd::attached(box_a, FlowAnchor::Four(None)),
+                FlowEnd::attached(box_b, FlowAnchor::Four(None)),
+            ),
+        }) else {
+            panic!("add f1");
+        };
+        let OpResult::Done(f2) = session.exec(AddFlow {
+            name: "Flow 2".into(),
+            flow: Flow::new(
+                FlowEnd::Canvas(Vec2::new(0.0, 200.0)),
+                FlowEnd::Canvas(Vec2::new(200.0, 200.0)),
+            ),
+        }) else {
+            panic!("add f2");
+        };
+
+        let mut next1 = match session.document().object_payload(f1).unwrap() {
+            Payload::Flow(f) => f,
+            _ => unreachable!(),
+        };
+        next1.stroke = Rgba::new(1.0, 0.2, 0.2, 1.0);
+        next1.set_stroke_width(5.0);
+        next1.arrow_start = true;
+        next1.set_anchor_mode(FlowAnchorMode::Eight, None);
+        next1.set_label(Some("calls"));
+
+        let mut next2 = match session.document().object_payload(f2).unwrap() {
+            Payload::Flow(f) => f,
+            _ => unreachable!(),
+        };
+        next2.stroke = Rgba::new(1.0, 0.2, 0.2, 1.0);
+        next2.set_stroke_width(5.0);
+
+        assert_eq!(
+            session.exec(ApplyPayloads {
+                updates: vec![(f1, Payload::Flow(next1.clone())), (f2, Payload::Flow(next2))],
+                transforms: Vec::new(),
+                coalesce: false,
+            }),
+            OpResult::Done(2)
+        );
+        let Payload::Flow(updated1) = session.document().object_payload(f1).unwrap() else {
+            panic!("expected flow");
+        };
+        assert_eq!(updated1.stroke_width, 5.0);
+        assert!(updated1.arrow_start);
+        assert_eq!(updated1.start.anchor(), Some(FlowAnchor::Eight(None)));
+        assert_eq!(updated1.label.as_deref(), Some("calls"));
+
+        let mut invalid = updated1.clone();
+        invalid.end = FlowEnd::attached(f2, FlowAnchor::Four(None));
+        assert!(
+            !session
+                .exec(ApplyPayloads {
+                    updates: vec![(f1, Payload::Flow(invalid))],
+                    transforms: Vec::new(),
+                    coalesce: false,
+                })
+                .is_done()
+        );
+
+        assert!(session.undo());
+        let Payload::Flow(reverted1) = session.document().object_payload(f1).unwrap() else {
+            panic!("expected flow");
+        };
+        assert_eq!(reverted1.stroke_width, Flow::DEFAULT_STROKE_WIDTH);
+        assert!(!reverted1.arrow_start);
+        assert_eq!(reverted1.start.anchor(), Some(FlowAnchor::Four(None)));
+        assert_eq!(reverted1.label, None);
+
+        assert!(session.redo());
+        let Payload::Flow(redone1) = session.document().object_payload(f1).unwrap() else {
+            panic!("expected flow");
+        };
+        assert_eq!(redone1, updated1);
     }
 }

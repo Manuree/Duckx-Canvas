@@ -6,6 +6,7 @@
 
 pub mod algorithms;
 mod alpha;
+mod blend;
 mod comic;
 mod decode;
 mod depth_of_field;
@@ -62,9 +63,9 @@ pub use rasterize::{
     rasterize_items_masked_rgba, rasterize_items_with_options,
 };
 pub use svg::{
-    MAX_SVG_BYTES, SvgTree, SvgVectorImport, parse_svg_tree, rasterize_svg_bgra,
-    rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector, svg_to_vector_in_world,
-    vector_paths_to_svg,
+    MAX_SVG_BYTES, SvgTree, SvgVectorImport, document_scene_svg, parse_svg_tree,
+    rasterize_svg_bgra, rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector,
+    svg_to_vector_in_world, vector_paths_to_svg,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
 pub use text_engine::{

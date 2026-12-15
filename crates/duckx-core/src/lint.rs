@@ -37,6 +37,8 @@ pub enum LintCode {
     UnconnectedSink,
     /// Unwired Noise whose width times height is above 2048×2048.
     NoisePixelBudget,
+    FlowDetached,
+    FlowPointerUnlabeled,
 }
 
 impl LintCode {
@@ -49,6 +51,8 @@ impl LintCode {
             Self::SiblingOverlap => "SIBLING_OVERLAP",
             Self::UnconnectedSink => "UNCONNECTED_SINK",
             Self::NoisePixelBudget => "NOISE_PIXEL_BUDGET",
+            Self::FlowDetached => "FLOW_DETACHED",
+            Self::FlowPointerUnlabeled => "FLOW_POINTER_UNLABELED",
         }
     }
 }
@@ -153,6 +157,36 @@ fn is_intentional_label_overlay(a: &LeafItem, b: &LeafItem, tol: f32) -> bool {
     check(a, b) || check(b, a)
 }
 
+fn lint_flow(name: &str, key: &str, flow: &crate::data::Flow, findings: &mut Vec<LintFinding>) {
+    let loose = [flow.start.target(), flow.end.target()]
+        .into_iter()
+        .filter(Option::is_none)
+        .count();
+    if loose > 0 {
+        findings.push(LintFinding {
+            code: LintCode::FlowDetached,
+            severity: LintSeverity::Warning,
+            keys: vec![key.to_string()],
+            message: format!("Flow `{name}` has {loose} end(s) not attached to an object"),
+        });
+    }
+    let unlabeled = [flow.start.pointer(), flow.end.pointer()]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.note.is_none())
+        .count();
+    if unlabeled > 0 {
+        findings.push(LintFinding {
+            code: LintCode::FlowPointerUnlabeled,
+            severity: LintSeverity::Info,
+            keys: vec![key.to_string()],
+            message: format!(
+                "Flow `{name}` has {unlabeled} pointer(s) without a note describing the spot"
+            ),
+        });
+    }
+}
+
 /// Runs deterministic geometry, asset, layout, and graph checks on `doc`.
 pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
     let tol = if opts.overlap_tolerance.is_finite() {
@@ -192,7 +226,10 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
         }
 
         if let Some(aabb) = aabb_opt
-            && !matches!(payload, Payload::Group(_) | Payload::Line(_))
+            && !matches!(
+                payload,
+                Payload::Group(_) | Payload::Line(_) | Payload::Flow(_)
+            )
             && (aabb.width() <= 1e-3 || aabb.height() <= 1e-3)
         {
             findings.push(LintFinding {
@@ -214,7 +251,11 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                     code: LintCode::MissingAsset,
                     severity: LintSeverity::Error,
                     keys: vec![key.clone()],
-                    message: format!("Image `{}` references missing asset `{}`", obj.name(), img.asset),
+                    message: format!(
+                        "Image `{}` references missing asset `{}`",
+                        obj.name(),
+                        img.asset
+                    ),
                 });
             }
             Payload::Svg(svg) if doc.asset_bytes(svg.asset).is_none() => {
@@ -222,10 +263,18 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                     code: LintCode::MissingAsset,
                     severity: LintSeverity::Error,
                     keys: vec![key.clone()],
-                    message: format!("SVG `{}` references missing asset `{}`", obj.name(), svg.asset),
+                    message: format!(
+                        "SVG `{}` references missing asset `{}`",
+                        obj.name(),
+                        svg.asset
+                    ),
                 });
             }
             _ => {}
+        }
+
+        if let Payload::Flow(flow) = &payload {
+            lint_flow(obj.name(), &key, flow, &mut findings);
         }
 
         if let Payload::Node(node) = &payload
@@ -292,7 +341,11 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
             && let Some(aabb) = aabb_opt
             && !matches!(
                 payload,
-                Payload::Frame(_) | Payload::Group(_) | Payload::Line(_) | Payload::Draw(_)
+                Payload::Frame(_)
+                    | Payload::Group(_)
+                    | Payload::Line(_)
+                    | Payload::Draw(_)
+                    | Payload::Flow(_)
             )
             && !obj.parent().is_some_and(|p| is_clip_group(doc, p))
         {
@@ -444,7 +497,10 @@ mod tests {
         assert!(codes.contains(&LintCode::UnconnectedSink), "{codes:?}");
         assert!(codes.contains(&LintCode::ZeroSize), "{codes:?}");
         assert_eq!(
-            codes.iter().filter(|&&c| c == LintCode::SiblingOverlap).count(),
+            codes
+                .iter()
+                .filter(|&&c| c == LintCode::SiblingOverlap)
+                .count(),
             2
         );
     }

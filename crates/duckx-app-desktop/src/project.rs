@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use duckx_core::{
-    Aabb, AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, ObjectId,
-    Payload, Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2, VectorPath,
-    Viewport, assign_bar_lanes, column_tick_label, current_local_timestamp,
+    Aabb, AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, Flow, FlowSide,
+    ObjectId, Payload, Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2,
+    VectorPath, Viewport, assign_bar_lanes, column_tick_label, current_local_timestamp,
     format_now_indicator_label, group_time_columns, inset_poly, timestamp_to_timeline_x,
 };
 use gpui::{
@@ -17,12 +17,13 @@ use gpui::{
 use gpui_duckx::{
     AsciiArtboardLayout, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
     CanvasComicPanelImage, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasFillRule,
-    CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLabelVectorRun, CanvasLine,
-    CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasScheduledBar,
+    CanvasFlow, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLabelVectorRun,
+    CanvasLine, CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasScheduledBar,
     CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
-    CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStroke, CanvasStrokeCap,
-    CanvasStrokeJoin, CanvasTextAlign, CanvasTextSpan, CanvasTodoList, CanvasTodoTask, Color,
-    CopyFilesLayout, MONO_FONT_FAMILY, ScheduledTasksLayout, TodoListLayout, UI_FONT_FAMILY,
+    CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStroke, CanvasStrokeAlign,
+    CanvasStrokeCap, CanvasStrokeJoin, CanvasTextAlign, CanvasTextSpan, CanvasTodoList,
+    CanvasTodoTask, Color, CopyFilesLayout, MONO_FONT_FAMILY, ScheduledTasksLayout, TodoListLayout,
+    UI_FONT_FAMILY,
 };
 
 use crate::clip_mask::{clip_mask_outlines, is_clip_mask_object, place_clipped_world_bake};
@@ -33,6 +34,73 @@ pub(crate) struct PlacedBox {
     pub(crate) origin: Point<Pixels>,
     pub(crate) size: Size<Pixels>,
     pub(crate) rotation_degrees: f32,
+}
+
+fn project_flow(
+    session: &Session,
+    viewport: Viewport,
+    id: ObjectId,
+    flow: &Flow,
+    mut path_cache: Option<&mut duckx_render::PathGeometryCache>,
+) -> Option<CanvasShape> {
+    let geometry = match path_cache.as_deref_mut() {
+        Some(cache) => cache.flow_geometry(session.document(), id)?,
+        None => session.document().resolve_flow(id)?,
+    };
+    let screen = |world: Vec2| {
+        let at = viewport.world_to_screen(world);
+        point(px(at.x), px(at.y))
+    };
+    let [p0, p1, p2, p3] = geometry.control_points().map(screen);
+    let zoom = viewport.zoom();
+    Some(CanvasShape {
+        id: object_key(id.index(), id.generation()).into(),
+        origin: p0,
+        size: size(px(0.0), px(0.0)),
+        rotation_degrees: 0.0,
+        corner_radius: px(0.0),
+        fill: Color::TRANSPARENT,
+        stroke: Color::TRANSPARENT,
+        stroke_width: px(0.0),
+        stroke_dashed: false,
+        dash_length: px(0.0),
+        dash_gap: px(0.0),
+        image: None,
+        image_edge_pad: 0,
+        opacity: 1.0,
+        loading: None,
+        label: None,
+        outline: None,
+        strokes: Vec::new(),
+        line: None,
+        flow: Some(CanvasFlow {
+            p0,
+            p1,
+            p2,
+            p3,
+            color: core_color(flow.stroke),
+            width: px((flow.stroke_width * zoom).max(0.0)),
+            dashed: flow.stroke_dashed,
+            dash_length: px((flow.stroke_dash_length * zoom).max(0.0)),
+            dash_gap: px((flow.stroke_dash_gap * zoom).max(0.0)),
+            arrow_start: flow.arrow_visible(FlowSide::Start),
+            arrow_end: flow.arrow_visible(FlowSide::End),
+            arrow_size_ratio: flow.arrow_size_ratio,
+            label: flow
+                .label
+                .as_deref()
+                .map(|text| SharedString::from(text.to_string())),
+        }),
+        hit_mask: None,
+        document: None,
+        todo: None,
+        scheduled_tasks: None,
+        ascii_artboard: None,
+        comic_grid: None,
+        copy_files: None,
+        shadow: false,
+        clip_masks: Vec::new(),
+    })
 }
 
 pub(crate) fn place_box(viewport: Viewport, transform: Transform2D, local: Vec2) -> PlacedBox {
@@ -189,13 +257,14 @@ pub fn project_with_documents(
     let mut visible = session.document().query_viewport(viewport.world_bounds());
     let isolated_group = session.isolated_group();
     visible.sort_by_key(|id| {
-        let frame = matches!(
-            session.document().object_payload_ref(*id),
-            Some(Payload::Frame(_))
-        );
+        let tier = match session.document().object_payload_ref(*id) {
+            Some(Payload::Frame(_)) => 0u8,
+            Some(Payload::Flow(_)) => 1,
+            _ => 2,
+        };
         let in_scope = isolated_group
             .is_none_or(|group_id| duckx_core::in_edit_scope(session.document(), *id, group_id));
-        (u8::from(in_scope), u8::from(!frame))
+        (u8::from(in_scope), tier)
     });
     for id in visible {
         let Some(object) = session.document().object(id) else {
@@ -263,11 +332,20 @@ pub fn project_with_documents(
                         comic_grid: None,
                         copy_files: None,
                         shadow: false,
+                        flow: None,
                         clip_masks: Vec::new(),
                     });
                     continue;
                 }
             }
+        }
+        if let Payload::Flow(flow) = payload {
+            if let Some(shape) =
+                project_flow(session, viewport, id, flow, path_cache.as_deref_mut())
+            {
+                shapes.push(shape);
+            }
+            continue;
         }
         let mut hit_mask: Option<CanvasHitMask> = None;
         let (
@@ -904,7 +982,7 @@ pub fn project_with_documents(
                     Some(card),
                 )
             }
-            Payload::Node(_) | Payload::Group(_) => (
+            Payload::Node(_) | Payload::Group(_) | Payload::Flow(_) => (
                 Color::TRANSPARENT,
                 0.0,
                 Color::TRANSPARENT,
@@ -935,7 +1013,7 @@ pub fn project_with_documents(
                 let resolved = path_cache
                     .as_deref_mut()
                     .and_then(|cache| cache.resolved_geometry(session.document(), id));
-                Some(match resolved {
+                let mut outline = match resolved {
                     Some(geom) => geometry_outline(
                         viewport,
                         object.transform(),
@@ -946,7 +1024,31 @@ pub fn project_with_documents(
                         path.size(),
                     ),
                     None => resolved_path_outline(viewport, object.transform(), path, path.size()),
-                })
+                };
+                let needs_stroke_geom = path.stroke_align != duckx_core::StrokeAlign::Center
+                    && path.stroke_width > 0.0
+                    && path.stroke.a > 0.001
+                    && path.has_closed_contours()
+                    && !(path.stroke_align == duckx_core::StrokeAlign::Outer
+                        && fill.a >= 0.999
+                        && path.all_contours_closed());
+                let cached_stroke = if needs_stroke_geom {
+                    path_cache
+                        .as_deref_mut()
+                        .and_then(|cache| cache.resolved_stroke_geometry(session.document(), id))
+                } else {
+                    None
+                };
+                attach_path_stroke_outline(
+                    &mut outline,
+                    viewport,
+                    object.transform(),
+                    path,
+                    fill.a,
+                    path.size(),
+                    cached_stroke.as_deref(),
+                );
+                Some(outline)
             }
             Payload::Text(text)
                 if text.border_dashed && text.stroke_width > 0.001 && text.stroke.a > 0.001 =>
@@ -974,7 +1076,8 @@ pub fn project_with_documents(
             | Payload::CopyFiles(_)
             | Payload::Frame(_)
             | Payload::Group(_)
-            | Payload::Node(_) => None,
+            | Payload::Node(_)
+            | Payload::Flow(_) => None,
         };
         let loading = if image.is_none()
             && let Payload::Image(img) = &payload
@@ -1024,6 +1127,7 @@ pub fn project_with_documents(
             comic_grid,
             copy_files,
             shadow: matches!(payload, Payload::Bookmark(_)),
+            flow: None,
             clip_masks: clip_mask_outlines(
                 session,
                 viewport,
@@ -1053,6 +1157,15 @@ pub fn project_with_documents(
                 scale: Vec2::new(1.0, 1.0),
             };
             place_box(viewport, transform, frame.size)
+        } else if matches!(payload, Payload::Flow(_)) {
+            let Some(bounds) = flow_screen_bounds(session, viewport, id) else {
+                continue;
+            };
+            PlacedBox {
+                origin: bounds.origin,
+                size: bounds.size,
+                rotation_degrees: 0.0,
+            }
         } else {
             place_box(viewport, object.transform(), payload.size())
         };
@@ -1074,7 +1187,7 @@ pub fn project_with_documents(
             rotatable: group_frame
                 .map(|frame| frame.rotatable)
                 .unwrap_or_else(|| payload.supports_rotation()),
-            show_outline: !is_node,
+            show_outline: !is_node && !matches!(payload, Payload::Flow(_)),
             line_endpoints,
         });
     }
@@ -1085,6 +1198,23 @@ pub fn project_with_documents(
         origin: point(px(zero.x), px(zero.y)),
     };
     (shapes, selections, grid)
+}
+
+/// Screen-space box around a flow curve (flow objects have a zero local size).
+pub(crate) fn flow_screen_bounds(
+    session: &Session,
+    viewport: Viewport,
+    id: ObjectId,
+) -> Option<gpui::Bounds<Pixels>> {
+    let aabb = session.document().resolve_flow(id)?.aabb();
+    let min = viewport.world_to_screen(aabb.min);
+    let max = viewport.world_to_screen(aabb.max);
+    let (x0, x1) = (min.x.min(max.x), min.x.max(max.x));
+    let (y0, y1) = (min.y.min(max.y), min.y.max(max.y));
+    Some(gpui::Bounds {
+        origin: point(px(x0), px(y0)),
+        size: size(px((x1 - x0).max(1.0)), px((y1 - y0).max(1.0))),
+    })
 }
 
 pub(crate) fn line_screen_endpoints(
@@ -1104,6 +1234,9 @@ pub(crate) fn line_screen_endpoints(
 pub fn project_bounds(session: &Session, id: ObjectId) -> Option<gpui::Bounds<Pixels>> {
     let object = session.document().object(id)?;
     let payload = session.document().object_payload(id)?;
+    if matches!(payload, Payload::Flow(_)) {
+        return flow_screen_bounds(session, session.context().viewport(), id);
+    }
     let placed = place_box(
         session.context().viewport(),
         object.transform(),
@@ -1146,6 +1279,9 @@ pub fn project_visual_bounds(session: &Session, id: ObjectId) -> Option<gpui::Bo
     let object = session.document().object(id)?;
     let payload = session.document().object_payload(id)?;
     let viewport = session.context().viewport();
+    if matches!(payload, Payload::Flow(_)) {
+        return flow_screen_bounds(session, viewport, id);
+    }
     if let Some(frame) = session.group_selection_frame(id) {
         let transform = Transform2D {
             translation: Vec2::new(
@@ -1397,6 +1533,57 @@ pub fn path_outline(
     )
 }
 
+pub(crate) fn canvas_stroke_align(align: duckx_core::StrokeAlign) -> CanvasStrokeAlign {
+    match align {
+        duckx_core::StrokeAlign::Center => CanvasStrokeAlign::Center,
+        duckx_core::StrokeAlign::Inner => CanvasStrokeAlign::Inner,
+        duckx_core::StrokeAlign::Outer => CanvasStrokeAlign::Outer,
+    }
+}
+
+pub(crate) fn attach_path_stroke_outline(
+    outline: &mut CanvasOutline,
+    viewport: Viewport,
+    transform: Transform2D,
+    path: &VectorPath,
+    effective_fill_a: f32,
+    pivot: Vec2,
+    cached_stroke: Option<&duckx_core::PathData>,
+) {
+    outline.stroke_align = canvas_stroke_align(path.stroke_align);
+    if path.stroke_align == duckx_core::StrokeAlign::Center
+        || !path.stroke_width.is_finite()
+        || path.stroke_width <= 0.0
+        || path.stroke.a <= 0.001
+        || !path.has_closed_contours()
+        || (path.stroke_align == duckx_core::StrokeAlign::Outer
+            && effective_fill_a >= 0.999
+            && path.all_contours_closed())
+    {
+        outline.stroke_geometry = None;
+        return;
+    }
+    let uncached;
+    let stroke_geom = match cached_stroke {
+        Some(geom) => Some(geom),
+        None => {
+            uncached = path.resolved_stroke_geometry(transform.scale);
+            uncached.as_ref()
+        }
+    };
+    outline.stroke_geometry = stroke_geom.map(|geom| {
+        Box::new(geometry_outline(
+            viewport,
+            transform,
+            geom,
+            path.stroke_cap,
+            path.stroke_join,
+            path.stroke_miter_limit,
+            pivot,
+        ))
+    });
+}
+
 /// Screen-space outline with [`duckx_core::VectorPath::corner_radius`] applied in scaled space.
 pub fn resolved_path_outline(
     viewport: Viewport,
@@ -1572,6 +1759,8 @@ fn project_visible_text_vector_runs(
                     stroke_cap: CanvasStrokeCap::Butt,
                     stroke_join: CanvasStrokeJoin::Miter,
                     stroke_miter_limit: 4.0,
+                    stroke_align: CanvasStrokeAlign::Center,
+                    stroke_geometry: None,
                 },
             });
             runs.last_mut().expect("just pushed")
@@ -1615,6 +1804,8 @@ pub fn geometry_outline(
             duckx_core::StrokeJoin::Bevel => CanvasStrokeJoin::Bevel,
         },
         stroke_miter_limit,
+        stroke_align: CanvasStrokeAlign::Center,
+        stroke_geometry: None,
     }
 }
 

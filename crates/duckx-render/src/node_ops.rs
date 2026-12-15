@@ -1374,21 +1374,23 @@ fn blend_layers(
                     let transparent = DecodedImage {
                         width: w,
                         height: h,
-                        rgba: std::sync::Arc::<[u8]>::from(vec![0u8; (w as usize) * (h as usize) * 4]),
+                        rgba: std::sync::Arc::<[u8]>::from(vec![
+                            0u8;
+                            (w as usize) * (h as usize) * 4
+                        ]),
                         extra_channels: top.extra_channels.clone(),
                     };
+                    let base_mode = if layer.mode == BlendMode::Dissolve {
+                        BlendMode::Dissolve
+                    } else {
+                        BlendMode::Normal
+                    };
                     let next = if let Some(mask) = mask {
-                        paint_masked(&transparent, top, mask, req.cancel, |b, t, cov| {
-                            blend_pixel(BlendMode::Normal, b, t, cov)
+                        paint_masked(&transparent, top, mask, req.cancel, |x, y, b, t, cov| {
+                            crate::blend::blend_pixel(base_mode, x, y, b, t, cov)
                         })
                     } else {
-                        composite(
-                            &transparent,
-                            top,
-                            BlendMode::Normal,
-                            layer.opacity,
-                            req.cancel,
-                        )
+                        composite(&transparent, top, base_mode, layer.opacity, req.cancel)
                     };
                     match next {
                         Some(img) => Some(img),
@@ -1398,8 +1400,8 @@ fn blend_layers(
             }
             Some(base) => {
                 let next = if let Some(mask) = mask {
-                    paint_masked(&base, top, mask, req.cancel, |base_px, top_px, t| {
-                        blend_pixel(layer.mode, base_px, top_px, t)
+                    paint_masked(&base, top, mask, req.cancel, |x, y, base_px, top_px, t| {
+                        crate::blend::blend_pixel(layer.mode, x, y, base_px, top_px, t)
                     })
                 } else if base.width == top.width && base.height == top.height {
                     composite(&base, top, layer.mode, layer.opacity, req.cancel)
@@ -1413,7 +1415,8 @@ fn blend_layers(
             }
         };
     }
-    acc.map(Some).ok_or_else(|| "No image connected".to_string())
+    acc.map(Some)
+        .ok_or_else(|| "No image connected".to_string())
 }
 
 fn mix_pair(req: &PixelRequest<'_>, factor: f32) -> Result<Option<DecodedImage>, String> {
@@ -1425,7 +1428,9 @@ fn mix_pair(req: &PixelRequest<'_>, factor: f32) -> Result<Option<DecodedImage>,
         (None, Some(b)) => Ok(Some(clone_image(b))),
         (Some(a), Some(b)) => {
             if let Some(mask) = req.images.get(&SocketKey::FACTOR) {
-                return Ok(paint_masked(a, b, mask, req.cancel, source_over));
+                return Ok(paint_masked(a, b, mask, req.cancel, |_, _, b, t, cov| {
+                    source_over(b, t, cov)
+                }));
             }
             let t = (factor / 100.0).clamp(0.0, 1.0);
             if t <= 1e-4 {
@@ -1458,7 +1463,7 @@ fn paint_masked(
     top: &DecodedImage,
     mask: &DecodedImage,
     cancel: &AtomicBool,
-    blend: impl Fn([u8; 4], [u8; 4], f32) -> [u8; 4],
+    blend: impl Fn(u32, u32, [u8; 4], [u8; 4], f32) -> [u8; 4],
 ) -> Option<DecodedImage> {
     let w = base.width.max(1);
     let h = base.height.max(1);
@@ -1488,6 +1493,8 @@ fn paint_masked(
                 } else {
                     let t = (row as usize * bw as usize + x as usize) * 4;
                     blend(
+                        x,
+                        row,
                         base_px,
                         [
                             top.rgba[t],
@@ -1624,8 +1631,10 @@ fn blend_on_canvas(
                 ];
                 let px = if overlaps && x < bw {
                     let t = (row as usize * bw as usize + x as usize) * 4;
-                    blend_pixel(
+                    crate::blend::blend_pixel(
                         mode,
+                        x,
+                        row,
                         base_px,
                         [
                             top.rgba[t],
@@ -1662,82 +1671,59 @@ fn composite(
     if t_opacity <= 1e-4 {
         return Some(clone_image(base));
     }
-    map_zip(base, top, cancel, |base_px, top_px| {
-        blend_pixel(mode, base_px, top_px, t_opacity)
-    })
-}
-
-fn blend_pixel(mode: BlendMode, base_px: [u8; 4], top_px: [u8; 4], t_opacity: f32) -> [u8; 4] {
-    let ta = (top_px[3] as f32 / 255.0) * t_opacity;
-    let ba = base_px[3] as f32 / 255.0;
-    let out_a = ta + ba * (1.0 - ta);
-    if out_a <= 1e-6 {
-        return [0, 0, 0, 0];
-    }
-    let mut out = [0u8; 4];
-    for c in 0..3 {
-        let cb = base_px[c] as f32 / 255.0;
-        let cs = top_px[c] as f32 / 255.0;
-        let blended = blend_channel(mode, cb, cs);
-        let src_term = (1.0 - ba) * cs + ba * blended;
-        let co = (src_term * ta + cb * ba * (1.0 - ta)) / out_a;
-        out[c] = (co * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
-    out[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-    out
-}
-
-fn blend_channel(mode: BlendMode, base: f32, top: f32) -> f32 {
-    match mode {
-        BlendMode::Normal => top,
-        BlendMode::Multiply => base * top,
-        BlendMode::Screen => 1.0 - (1.0 - base) * (1.0 - top),
-        BlendMode::Overlay => {
-            if base <= 0.5 {
-                2.0 * base * top
-            } else {
-                1.0 - 2.0 * (1.0 - base) * (1.0 - top)
-            }
-        }
-        BlendMode::Darken => base.min(top),
-        BlendMode::Lighten => base.max(top),
-    }
-}
-
-fn map_zip(
-    a: &DecodedImage,
-    b: &DecodedImage,
-    cancel: &AtomicBool,
-    mut f: impl FnMut([u8; 4], [u8; 4]) -> [u8; 4],
-) -> Option<DecodedImage> {
-    let n = a.rgba.len().min(b.rgba.len());
-    let mut dst = vec![0u8; (a.width as usize) * (a.height as usize) * 4];
-    let h = a.height;
-    let w = a.width;
+    let w = base.width.min(top.width).max(1);
+    let h = base.height.min(top.height).max(1);
+    let mut dst = vec![0u8; (base.width as usize) * (base.height as usize) * 4];
     let mut y = 0u32;
-    while y < h {
+    while y < base.height {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let y_end = (y + STRIP_ROWS).min(h);
-        let start = y as usize * w as usize * 4;
-        let end = (y_end as usize * w as usize * 4).min(n).min(dst.len());
-        for (idx, (pa, pb)) in a.rgba[start..end]
-            .chunks_exact(4)
-            .zip(b.rgba[start..end].chunks_exact(4))
-            .enumerate()
-        {
-            let px = f([pa[0], pa[1], pa[2], pa[3]], [pb[0], pb[1], pb[2], pb[3]]);
-            let o = start + idx * 4;
-            dst[o..o + 4].copy_from_slice(&px);
+        let y_end = (y + STRIP_ROWS).min(base.height);
+        for row in y..y_end {
+            let base_row = row as usize * base.width as usize * 4;
+            if row < h {
+                let top_row = row as usize * top.width as usize * 4;
+                for x in 0..base.width {
+                    let o = base_row + x as usize * 4;
+                    let base_px = [
+                        base.rgba[o],
+                        base.rgba[o + 1],
+                        base.rgba[o + 2],
+                        base.rgba[o + 3],
+                    ];
+                    let px = if x < w {
+                        let t = top_row + x as usize * 4;
+                        crate::blend::blend_pixel(
+                            mode,
+                            x,
+                            row,
+                            base_px,
+                            [
+                                top.rgba[t],
+                                top.rgba[t + 1],
+                                top.rgba[t + 2],
+                                top.rgba[t + 3],
+                            ],
+                            t_opacity,
+                        )
+                    } else {
+                        base_px
+                    };
+                    dst[o..o + 4].copy_from_slice(&px);
+                }
+            } else {
+                let end = base_row + base.width as usize * 4;
+                dst[base_row..end].copy_from_slice(&base.rgba[base_row..end]);
+            }
         }
         y = y_end;
     }
     Some(DecodedImage {
-        width: a.width,
-        height: a.height,
+        width: base.width,
+        height: base.height,
         rgba: std::sync::Arc::<[u8]>::from(dst),
-        extra_channels: a.extra_channels.clone(),
+        extra_channels: base.extra_channels.clone(),
     })
 }
 

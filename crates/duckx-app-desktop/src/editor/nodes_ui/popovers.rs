@@ -534,6 +534,13 @@ impl Editor {
                             cx.notify();
                             return;
                         }
+                        if this.nodes.wire_move_picker.take().is_some()
+                            || this.nodes.place_picker.take().is_some()
+                            || this.nodes.flow.cancel()
+                        {
+                            this.nodes.picker_cursor = None;
+                            this.nodes.hover_target = None;
+                        }
                         let Some(sk) = SocketKey::intern(key.as_ref()) else {
                             return;
                         };
