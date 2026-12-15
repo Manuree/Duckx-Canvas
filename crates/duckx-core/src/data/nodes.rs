@@ -75,6 +75,14 @@ impl SocketKey {
     pub const INPUT: Self = Self("input");
     pub const ROTATION: Self = Self("rotation");
     pub const SCALE: Self = Self("scale");
+    pub const SEED: Self = Self("seed");
+    pub const Z: Self = Self("z");
+    pub const OCTAVES: Self = Self("octaves");
+    pub const PERSISTENCE: Self = Self("persistence");
+    pub const LACUNARITY: Self = Self("lacunarity");
+    pub const WARP_STRENGTH: Self = Self("warp_strength");
+    pub const CONTRAST: Self = Self("contrast");
+    pub const BRIGHTNESS: Self = Self("brightness");
     pub const UNIT: Self = Self("unit");
     pub const PPI: Self = Self("ppi");
     pub const BACKGROUND: Self = Self("background");
@@ -240,6 +248,14 @@ impl SocketKey {
             "input" => "Input",
             "rotation" => "Rotation",
             "scale" => "Scale",
+            "seed" => "Seed",
+            "z" => "Z",
+            "octaves" => "Octaves",
+            "persistence" => "Persistence",
+            "lacunarity" => "Lacunarity",
+            "warp_strength" => "Warp Strength",
+            "contrast" => "Contrast",
+            "brightness" => "Brightness",
             "unit" => "Unit",
             "ppi" => "Resolution",
             "background" => "Background",
@@ -329,6 +345,14 @@ impl SocketKey {
             "input" => Some(Self::INPUT),
             "rotation" => Some(Self::ROTATION),
             "scale" => Some(Self::SCALE),
+            "seed" => Some(Self::SEED),
+            "z" => Some(Self::Z),
+            "octaves" => Some(Self::OCTAVES),
+            "persistence" => Some(Self::PERSISTENCE),
+            "lacunarity" => Some(Self::LACUNARITY),
+            "warp_strength" => Some(Self::WARP_STRENGTH),
+            "contrast" => Some(Self::CONTRAST),
+            "brightness" => Some(Self::BRIGHTNESS),
             "unit" => Some(Self::UNIT),
             "ppi" => Some(Self::PPI),
             "background" => Some(Self::BACKGROUND),
@@ -751,6 +775,24 @@ const NODE_DEPTH_OF_FIELD: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
+/// Image is optional. With no image, width and height size the bitmap.
+/// A wired image sets the size and, when warp strength is above zero, warps the field.
+const NODE_NOISE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::WIDTH, SocketType::Number),
+    s_in(SocketKey::HEIGHT, SocketType::Number),
+    s_in(SocketKey::SCALE, SocketType::Number),
+    s_in(SocketKey::SEED, SocketType::Number),
+    s_in(SocketKey::Z, SocketType::Number),
+    s_in(SocketKey::OCTAVES, SocketType::Number),
+    s_in(SocketKey::PERSISTENCE, SocketType::Number),
+    s_in(SocketKey::LACUNARITY, SocketType::Number),
+    s_in(SocketKey::WARP_STRENGTH, SocketType::Number),
+    s_in(SocketKey::CONTRAST, SocketType::Number),
+    s_in(SocketKey::BRIGHTNESS, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
 const NODE_TRANSFORM: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_in(SocketKey::X, SocketType::Number),
@@ -871,6 +913,7 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::Mix { .. } => Cow::Borrowed(NODE_MIX),
         NodeParams::Transform { .. } => Cow::Borrowed(NODE_TRANSFORM),
         NodeParams::DepthOfField { .. } => Cow::Borrowed(NODE_DEPTH_OF_FIELD),
+        NodeParams::Noise(_) => Cow::Borrowed(NODE_NOISE),
         NodeParams::Math { .. } => Cow::Borrowed(NODE_MATH),
         NodeParams::VectorXy { mode, .. } => Cow::Borrowed(match mode {
             VectorXyMode::Separate => NODE_VECTOR_SEPARATE,

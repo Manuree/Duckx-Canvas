@@ -21,8 +21,9 @@ use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
     BlendMode, BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort,
     GroupPortNumberConfig, GroupPortValue, LensEffects, LogicOp, MathOp, NodeGroupData, NodeKind,
-    NodeParams, NodePayload, OutputSettings, Payload, PreviewResolution, RASTER_SCALE_DEFAULT,
-    ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode,
+    NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric,
+    NoiseParams, OutputSettings, Payload, PreviewResolution, RASTER_SCALE_DEFAULT, ResizeFilter,
+    ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode, WorleyFeature,
     default_blend_layer_name, sanitize_raster_scale,
 };
 use crate::io::{
@@ -552,6 +553,36 @@ pub(crate) struct V2DepthOfFieldParams {
     pub(crate) bokeh_rotation: f32,
     #[serde(default)]
     pub(crate) bokeh_roundness: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2NoiseParams {
+    pub(crate) dimension: String,
+    pub(crate) z: f32,
+    pub(crate) kind: String,
+    pub(crate) fractal: String,
+    pub(crate) seed: u32,
+    pub(crate) scale: f32,
+    pub(crate) offset_x: f32,
+    pub(crate) offset_y: f32,
+    pub(crate) tileable: bool,
+    pub(crate) octaves: u8,
+    pub(crate) lacunarity: f32,
+    pub(crate) persistence: f32,
+    pub(crate) metric: String,
+    pub(crate) worley_feature: String,
+    pub(crate) jitter: f32,
+    pub(crate) warp_strength: f32,
+    pub(crate) warp_scale: f32,
+    pub(crate) contrast: f32,
+    pub(crate) brightness: f32,
+    pub(crate) invert: bool,
+    pub(crate) color_mode: String,
+    pub(crate) color_a: [u8; 4],
+    pub(crate) color_b: [u8; 4],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1118,6 +1149,37 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize depth_of_field"),
             None,
         ),
+        NodeParams::Noise(noise) => (
+            serde_json::to_value(V2NoiseParams {
+                dimension: noise.dimension.as_str().to_string(),
+                z: noise.z,
+                kind: noise.kind.as_str().to_string(),
+                fractal: noise.fractal.as_str().to_string(),
+                seed: noise.seed,
+                scale: noise.scale,
+                offset_x: noise.offset_x,
+                offset_y: noise.offset_y,
+                tileable: noise.tileable,
+                octaves: noise.octaves,
+                lacunarity: noise.lacunarity,
+                persistence: noise.persistence,
+                metric: noise.metric.as_str().to_string(),
+                worley_feature: noise.worley_feature.as_str().to_string(),
+                jitter: noise.jitter,
+                warp_strength: noise.warp_strength,
+                warp_scale: noise.warp_scale,
+                contrast: noise.contrast,
+                brightness: noise.brightness,
+                invert: noise.invert,
+                color_mode: noise.color_mode.as_str().to_string(),
+                color_a: noise.color_a,
+                color_b: noise.color_b,
+                width: noise.width,
+                height: noise.height,
+            })
+            .expect("serialize noise"),
+            None,
+        ),
         NodeParams::Transform {
             x,
             y,
@@ -1452,6 +1514,48 @@ pub(crate) fn node_from_serde_parts(
                     eclipsed: p.eclipsed,
                 },
             }
+        }
+        NodeKind::Noise => {
+            let p: V2NoiseParams = serde_json::from_value(params_val)?;
+            let dimension = NoiseDimension::parse(&p.dimension)
+                .ok_or(IoError::Invalid("unknown noise dimension"))?;
+            let kind =
+                NoiseKind::parse(&p.kind).ok_or(IoError::Invalid("unknown noise kind"))?;
+            let fractal = NoiseFractal::parse(&p.fractal)
+                .ok_or(IoError::Invalid("unknown noise fractal"))?;
+            let metric = NoiseMetric::parse(&p.metric)
+                .ok_or(IoError::Invalid("unknown noise metric"))?;
+            let worley_feature = WorleyFeature::parse(&p.worley_feature)
+                .ok_or(IoError::Invalid("unknown noise worley feature"))?;
+            let color_mode = NoiseColorMode::parse(&p.color_mode)
+                .ok_or(IoError::Invalid("unknown noise color mode"))?;
+            NodeParams::Noise(NoiseParams {
+                dimension,
+                z: p.z,
+                kind,
+                fractal,
+                seed: p.seed,
+                scale: p.scale,
+                offset_x: p.offset_x,
+                offset_y: p.offset_y,
+                tileable: p.tileable,
+                octaves: p.octaves,
+                lacunarity: p.lacunarity,
+                persistence: p.persistence,
+                metric,
+                worley_feature,
+                jitter: p.jitter,
+                warp_strength: p.warp_strength,
+                warp_scale: p.warp_scale,
+                contrast: p.contrast,
+                brightness: p.brightness,
+                invert: p.invert,
+                color_mode,
+                color_a: p.color_a,
+                color_b: p.color_b,
+                width: p.width,
+                height: p.height,
+            })
         }
         NodeKind::Transform => {
             let p: V2TransformParams = serde_json::from_value(params_val)?;

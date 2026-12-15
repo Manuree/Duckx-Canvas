@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::ObjectId;
-use crate::data::{Document, NodeKind, Payload, is_clip_group, is_frame};
+use crate::data::{Document, NodeKind, NodeParams, Payload, SocketKey, is_clip_group, is_frame};
 use crate::math::Aabb;
 
 /// Severity level for a [`LintFinding`].
@@ -35,6 +35,8 @@ pub enum LintCode {
     OverflowFrame,
     SiblingOverlap,
     UnconnectedSink,
+    /// Unwired Noise whose width times height is above 2048×2048.
+    NoisePixelBudget,
 }
 
 impl LintCode {
@@ -46,9 +48,13 @@ impl LintCode {
             Self::OverflowFrame => "OVERFLOW_FRAME",
             Self::SiblingOverlap => "SIBLING_OVERLAP",
             Self::UnconnectedSink => "UNCONNECTED_SINK",
+            Self::NoisePixelBudget => "NOISE_PIXEL_BUDGET",
         }
     }
 }
+
+/// Unwired Noise above 2048×2048 pixels is expensive to generate headlessly.
+const NOISE_UNWIRED_PIXEL_BUDGET: u64 = 2048 * 2048;
 
 /// Single diagnostic emitted by [`lint_document`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -223,6 +229,26 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
         }
 
         if let Payload::Node(node) = &payload
+            && let NodeParams::Noise(noise) = &node.params
+            && doc.effective_input(id, SocketKey::IMAGE).is_none()
+        {
+            let pixels = u64::from(noise.width) * u64::from(noise.height);
+            if pixels > NOISE_UNWIRED_PIXEL_BUDGET {
+                findings.push(LintFinding {
+                    code: LintCode::NoisePixelBudget,
+                    severity: LintSeverity::Warning,
+                    keys: vec![key.clone()],
+                    message: format!(
+                        "Noise `{}` asks for {}×{} pixels ({pixels}) with no image wired, above the {NOISE_UNWIRED_PIXEL_BUDGET} pixel budget",
+                        obj.name(),
+                        noise.width,
+                        noise.height
+                    ),
+                });
+            }
+        }
+
+        if let Payload::Node(node) = &payload
             && node.kind() == NodeKind::ImageOutput
             && doc.connections_to(id).is_empty()
         {
@@ -323,7 +349,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{Frame, NodePayload, Text, VectorPath};
+    use crate::data::{Frame, NodePayload, NoiseParams, Text, VectorPath};
     use crate::math::{Transform2D, Vec2};
 
     fn at(x: f32, y: f32) -> Transform2D {
@@ -421,5 +447,80 @@ mod tests {
             codes.iter().filter(|&&c| c == LintCode::SiblingOverlap).count(),
             2
         );
+    }
+
+    #[test]
+    fn noise_pixel_budget_warns_only_for_a_large_unwired_node() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Quiet",
+            NodePayload::new(NodeKind::Noise),
+            at(0.0, 0.0),
+            None,
+        )
+        .unwrap();
+        doc.add_node(
+            "Huge",
+            NodePayload::from_params(
+                NodeParams::Noise(NoiseParams {
+                    width: 4096,
+                    height: 4096,
+                    ..NoiseParams::default()
+                }),
+                false,
+            ),
+            at(800.0, 0.0),
+            None,
+        )
+        .unwrap();
+        let driven = doc
+            .add_node(
+                "Driven",
+                NodePayload::from_params(
+                    NodeParams::Noise(NoiseParams {
+                        width: 4096,
+                        height: 4096,
+                        ..NoiseParams::default()
+                    }),
+                    false,
+                ),
+                at(1600.0, 0.0),
+                None,
+            )
+            .unwrap();
+        let page = doc
+            .add_node(
+                "Page",
+                NodePayload::new(NodeKind::Blank),
+                at(0.0, 800.0),
+                None,
+            )
+            .unwrap();
+        doc.connect(page, SocketKey::IMAGE, driven, SocketKey::IMAGE)
+            .unwrap();
+        doc.add_node(
+            "Exact",
+            NodePayload::from_params(
+                NodeParams::Noise(NoiseParams {
+                    width: 2048,
+                    height: 2048,
+                    ..NoiseParams::default()
+                }),
+                false,
+            ),
+            at(2400.0, 0.0),
+            None,
+        )
+        .unwrap();
+
+        let report = lint_document(&doc, &LintOptions::default());
+        let hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.code == LintCode::NoisePixelBudget)
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", report.findings);
+        assert!(hits[0].message.contains("Huge"));
+        assert!(hits[0].message.contains("4096"));
     }
 }

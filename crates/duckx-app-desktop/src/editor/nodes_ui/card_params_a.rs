@@ -785,7 +785,8 @@ impl Editor {
                                                 .secondary()
                                                 .theme(action_theme.clone()),
                                         );
-                                    card = card.child(NodeField::custom("channels-info", detail_box));
+                                    card =
+                                        card.child(NodeField::custom("channels-info", detail_box));
                                 }
                             }
                             if !sink.extra_channel_names.is_empty()
@@ -1221,7 +1222,10 @@ fn format_output_image_info(
 
     let (dims_part, elapsed_part) = if let Some((fw, fh)) = full_dims {
         if (pw, ph) != (fw, fh) {
-            (format!("{stale_prefix}{pw}x{ph} (full {fw}x{fh})"), String::new())
+            (
+                format!("{stale_prefix}{pw}x{ph} (full {fw}x{fh})"),
+                String::new(),
+            )
         } else {
             (
                 format!("{stale_prefix}{fw}x{fh}"),
@@ -1245,7 +1249,8 @@ fn format_output_image_info(
         let summary = format!("{dims_part} • {total_channels} ch{elapsed_part}");
         let joined = extra_channel_names.join(", ");
         let channels_detail = format!("{base_label} + {joined}");
-        let tooltip = format!("{dims_part} • {total_channels} ch ({channels_detail}){elapsed_part}");
+        let tooltip =
+            format!("{dims_part} • {total_channels} ch ({channels_detail}){elapsed_part}");
         OutputImageInfoDisplay {
             summary,
             channels_detail: Some(channels_detail),
@@ -1260,11 +1265,19 @@ mod tests {
 
     #[test]
     fn output_image_info_shows_channel_count_and_custom_names() {
-        let opaque = format_output_image_info((1024, 1024), Some((1024, 1024)), false, Some(12), false, &[]);
+        let opaque = format_output_image_info(
+            (1024, 1024),
+            Some((1024, 1024)),
+            false,
+            Some(12),
+            false,
+            &[],
+        );
         assert_eq!(opaque.summary, "1024x1024 • 3 ch (RGB) • 12ms");
         assert_eq!(opaque.channels_detail, None);
 
-        let transparent = format_output_image_info((512, 512), Some((1024, 1024)), true, Some(8), true, &[]);
+        let transparent =
+            format_output_image_info((512, 512), Some((1024, 1024)), true, Some(8), true, &[]);
         assert_eq!(
             transparent.summary,
             "Stale • 512x512 (full 1024x1024) • 4 ch (RGBA)"
@@ -1290,10 +1303,7 @@ mod tests {
             true,
             &["Roughness".to_string(), "Metallic".to_string()],
         );
-        assert_eq!(
-            multi_custom.summary,
-            "512x512 (full 1024x1024) • 6 ch"
-        );
+        assert_eq!(multi_custom.summary, "512x512 (full 1024x1024) • 6 ch");
         assert_eq!(
             multi_custom.channels_detail.as_deref(),
             Some("RGBA + Roughness, Metallic")

@@ -559,7 +559,7 @@ pub fn inspect_document(doc: &Document, include_data: bool) -> DocumentInspect {
     }
 }
 
-/// Lists all 26 built-in [`NodeKind`]s with their default params, output defaults, and sockets.
+/// Lists every built-in [`NodeKind`] in [`NodeKind::ALL`] with default params, output defaults, and sockets.
 pub fn node_catalog() -> Vec<NodeCatalogEntry> {
     NodeKind::ALL
         .into_iter()
@@ -657,7 +657,7 @@ mod tests {
     use crate::math::Transform2D;
 
     #[test]
-    fn round_trip_every_non_asset_payload_and_all_26_nodes() {
+    fn round_trip_every_non_asset_payload_and_every_built_in_node() {
         let doc = Document::new();
         for kind in [
             "path",

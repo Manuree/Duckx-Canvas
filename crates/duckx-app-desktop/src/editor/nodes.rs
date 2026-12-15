@@ -10,11 +10,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use duckx_core::{
-    Aabb, AddObject, ConnectSockets, ConnectionId, DisconnectSockets, Document, MathOp, NewObject,
-    NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId, OpResult, OutputImageFormat,
-    OutputSettings, Payload, RemoveBlendLayer, RemoveCustomChannel, ReorderBlendLayer,
-    RewireSocket, SetNode, SocketDir, SocketKey, SocketType, Transform2D, Vec2, Viewport,
-    in_edit_scope, is_in_group_subtree, is_node_group, nearest_node_group_parent,
+    Aabb, AddObject, CommittedEdit, ConnectSockets, ConnectionId, DisconnectSockets, Document,
+    MathOp, ModalKind, NewObject, NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId,
+    OpResult, OutputImageFormat, OutputSettings, Payload, RemoveBlendLayer, RemoveCustomChannel,
+    ReorderBlendLayer, RewireSocket, SetNode, SocketDir, SocketKey, SocketType, Transform2D, Vec2,
+    Viewport, in_edit_scope, is_in_group_subtree, is_node_group, nearest_node_group_parent,
     resolved_blend_layer_name, resolved_custom_channel_name, shown_on_canvas,
 };
 use duckx_render::{
@@ -33,6 +33,18 @@ use super::{Drag, Editor, MoveDrag};
 use crate::images::{upload_bgra, upload_rgba};
 use crate::picker::{PickerOutcome, picker_outcome};
 use crate::tasks::{TaskId, TaskKind};
+
+/// True while the primary button is down. Typed commits see `false` and record one command.
+fn primary_pointer_held() -> bool {
+    #[cfg(windows)]
+    {
+        super::win_pointer::left_down()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 pub(super) const PROCESS_PROMOTION_MS: u64 = 300;
 const PUMP_INTERVAL_MS: u64 = 16;
@@ -2196,6 +2208,75 @@ impl Editor {
         }
         node.params = params;
         let _ = self.session.exec(SetNode { id, node, coalesce });
+        cx.notify();
+    }
+
+    /// Live slider or color drag. One history step on release via [`Self::confirm_node_param_gesture`].
+    ///
+    /// A change that arrives with the button up (typed commit) is one [`SetNode`] instead.
+    pub(crate) fn preview_node_params(
+        &mut self,
+        id: ObjectId,
+        params: NodeParams,
+        cx: &mut Context<Self>,
+    ) {
+        if !primary_pointer_held() {
+            if cfg!(windows) {
+                self.commit_node_params(id, params, cx);
+            } else {
+                self.set_node_params(id, params, true, cx);
+            }
+            return;
+        }
+        let Some(Payload::Node(mut node)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        if node.params == params {
+            return;
+        }
+        node.params = params;
+        let payload = Payload::Node(node);
+        let editing_this =
+            self.session
+                .modal_payload_baseline()
+                .is_some_and(|(modal_id, baseline)| {
+                    modal_id == id && matches!(baseline, Payload::Node(_))
+                });
+        if !editing_this
+            && (self.session.active_modal().is_some()
+                || !self
+                    .session
+                    .invoke_payload_edit(id, CommittedEdit::Node)
+                    .is_done())
+        {
+            return;
+        }
+        let _ = self.session.modal_update_payload(payload);
+        cx.notify();
+    }
+
+    /// One [`SetNode`] for a selector, toggle, or typed number.
+    pub(crate) fn commit_node_params(
+        &mut self,
+        id: ObjectId,
+        params: NodeParams,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_node_param_gesture(cx);
+        self.set_node_params(id, params, false, cx);
+    }
+
+    /// Records the open node-parameter drag as one undo step.
+    pub(crate) fn confirm_node_param_gesture(&mut self, cx: &mut Context<Self>) {
+        let open = self.session.active_modal() == Some(ModalKind::PayloadEdit)
+            && self
+                .session
+                .modal_payload_baseline()
+                .is_some_and(|(_, payload)| matches!(payload, Payload::Node(_)));
+        if !open {
+            return;
+        }
+        let _ = self.session.modal_confirm();
         cx.notify();
     }
 

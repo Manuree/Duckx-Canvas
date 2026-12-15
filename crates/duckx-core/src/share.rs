@@ -17,9 +17,10 @@ use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
     BlendMode, BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort,
     GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects, LogicOp, MathOp,
-    NodeGroupData, NodeKind, NodeParams, NodePayload, OutputImageFormat, OutputSettings, Payload,
+    NodeGroupData, NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal,
+    NoiseKind, NoiseMetric, NoiseParams, OutputImageFormat, OutputSettings, Payload,
     PreviewResolution, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode,
-    default_blend_layer_name, is_node_group,
+    WorleyFeature, default_blend_layer_name, is_node_group,
 };
 use crate::math::Vec2;
 use crate::{ObjectId, SocketDef};
@@ -1649,6 +1650,33 @@ enum WireNodeParamsV1 {
     BlendLayers {
         layers: Vec<WireBlendLayerV1>,
     },
+    Noise {
+        dimension: String,
+        z: f32,
+        kind: String,
+        fractal: String,
+        seed: u32,
+        scale: f32,
+        offset_x: f32,
+        offset_y: f32,
+        tileable: bool,
+        octaves: u8,
+        lacunarity: f32,
+        persistence: f32,
+        metric: String,
+        worley_feature: String,
+        jitter: f32,
+        warp_strength: f32,
+        warp_scale: f32,
+        contrast: f32,
+        brightness: f32,
+        invert: bool,
+        color_mode: String,
+        color_a: [u8; 4],
+        color_b: [u8; 4],
+        width: u32,
+        height: u32,
+    },
 }
 
 fn wire_params_from_node(
@@ -1954,6 +1982,33 @@ fn wire_params_from_node(
             }
             WireNodeParamsV1::Custom { json }
         }
+        NodeParams::Noise(noise) => WireNodeParamsV1::Noise {
+            dimension: noise.dimension.as_str().to_string(),
+            z: noise.z,
+            kind: noise.kind.as_str().to_string(),
+            fractal: noise.fractal.as_str().to_string(),
+            seed: noise.seed,
+            scale: noise.scale,
+            offset_x: noise.offset_x,
+            offset_y: noise.offset_y,
+            tileable: noise.tileable,
+            octaves: noise.octaves,
+            lacunarity: noise.lacunarity,
+            persistence: noise.persistence,
+            metric: noise.metric.as_str().to_string(),
+            worley_feature: noise.worley_feature.as_str().to_string(),
+            jitter: noise.jitter,
+            warp_strength: noise.warp_strength,
+            warp_scale: noise.warp_scale,
+            contrast: noise.contrast,
+            brightness: noise.brightness,
+            invert: noise.invert,
+            color_mode: noise.color_mode.as_str().to_string(),
+            color_a: noise.color_a,
+            color_b: noise.color_b,
+            width: noise.width,
+            height: noise.height,
+        },
     };
     Ok(out)
 }
@@ -2278,6 +2333,59 @@ fn wire_params_into_node(
                 })
                 .collect(),
         },
+        WireNodeParamsV1::Noise {
+            dimension,
+            z,
+            kind,
+            fractal,
+            seed,
+            scale,
+            offset_x,
+            offset_y,
+            tileable,
+            octaves,
+            lacunarity,
+            persistence,
+            metric,
+            worley_feature,
+            jitter,
+            warp_strength,
+            warp_scale,
+            contrast,
+            brightness,
+            invert,
+            color_mode,
+            color_a,
+            color_b,
+            width,
+            height,
+        } => NodeParams::Noise(NoiseParams {
+            dimension: NoiseDimension::parse(&dimension).ok_or(ShareError::DecodeFailed)?,
+            z,
+            kind: NoiseKind::parse(&kind).ok_or(ShareError::DecodeFailed)?,
+            fractal: NoiseFractal::parse(&fractal).ok_or(ShareError::DecodeFailed)?,
+            seed,
+            scale,
+            offset_x,
+            offset_y,
+            tileable,
+            octaves,
+            lacunarity,
+            persistence,
+            metric: NoiseMetric::parse(&metric).ok_or(ShareError::DecodeFailed)?,
+            worley_feature: WorleyFeature::parse(&worley_feature).ok_or(ShareError::DecodeFailed)?,
+            jitter,
+            warp_strength,
+            warp_scale,
+            contrast,
+            brightness,
+            invert,
+            color_mode: NoiseColorMode::parse(&color_mode).ok_or(ShareError::DecodeFailed)?,
+            color_a,
+            color_b,
+            width,
+            height,
+        }),
     };
     Ok((params, group_port_members))
 }
@@ -2312,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_all_29_node_kinds_with_non_default_params_and_layout() {
+    fn round_trip_all_30_node_kinds_with_non_default_params_and_layout() {
         let mut session = Session::new(Vec2::new(1200.0, 900.0));
         let all_params: Vec<(&str, NodeParams)> = vec![
             ("Invert", NodeParams::Invert { amount: 42.5 }),
@@ -2578,8 +2686,38 @@ mod tests {
                     params: serde_json::json!({ "dot_size": 8.0, "monochrome": false }),
                 }),
             ),
+            (
+                "Noise",
+                NodeParams::Noise(NoiseParams {
+                    dimension: NoiseDimension::D3,
+                    z: 1.25,
+                    kind: NoiseKind::Worley,
+                    fractal: NoiseFractal::Ridged,
+                    seed: 99,
+                    scale: 6.5,
+                    offset_x: -2.0,
+                    offset_y: 3.5,
+                    tileable: true,
+                    octaves: 6,
+                    lacunarity: 3.0,
+                    persistence: 0.35,
+                    metric: NoiseMetric::Chebyshev,
+                    worley_feature: WorleyFeature::F2MinusF1,
+                    jitter: 0.4,
+                    warp_strength: 0.8,
+                    warp_scale: 2.5,
+                    contrast: 1.4,
+                    brightness: -0.1,
+                    invert: true,
+                    color_mode: NoiseColorMode::ColorRamp,
+                    color_a: [10, 20, 30, 255],
+                    color_b: [240, 230, 220, 200],
+                    width: 640,
+                    height: 480,
+                }),
+            ),
         ];
-        assert_eq!(all_params.len(), 29);
+        assert_eq!(all_params.len(), 30);
 
         let mut ids = Vec::new();
         for (i, (title, params)) in all_params.into_iter().enumerate() {
@@ -2608,7 +2746,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(encoded.node_count, 29);
+        assert_eq!(encoded.node_count, 30);
         assert!(
             encoded
                 .code
@@ -2618,7 +2756,7 @@ mod tests {
         );
 
         let decoded = decode_node_share_code(&encoded.code).unwrap();
-        assert_eq!(decoded.nodes.len(), 29);
+        assert_eq!(decoded.nodes.len(), 30);
 
         for (i, &orig_id) in ids.iter().enumerate() {
             let mut expected = match session.document().object_payload(orig_id).unwrap() {

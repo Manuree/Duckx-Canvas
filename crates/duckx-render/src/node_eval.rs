@@ -17,8 +17,8 @@ use std::time::Instant;
 use duckx_core::{
     Aabb, AssetId, ChannelMode, CustomNodeData, Document, ImageInputSource, MAX_BLEND_LAYERS,
     MAX_CUSTOM_CHANNELS, NodeKind, NodeParams, ObjectId, OutputImageFormat, Payload,
-    PreviewResolution, ResizeFit, Rgba, SocketDir, SocketKey, SocketType, Transform2D,
-    raster_pixel_size,
+    NoiseParams, PreviewResolution, ResizeFit, Rgba, SocketDir, SocketKey, SocketType,
+    Transform2D, raster_pixel_size,
 };
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::ImageEncoder;
@@ -1334,14 +1334,29 @@ fn execute_snapshot_inner(
         );
         let resize_to = matches!(effective_params, NodeParams::ResizeImage { .. })
             .then(|| scale_dims(native.0, native.1, snap.resolution));
-        let planned = node_ops::planned_output_size(
-            &effective_params,
-            &images,
-            resize_to,
-            rgb_size,
-            blank_size,
-            pixel_scale,
-        );
+        let noise_full = match &effective_params {
+            NodeParams::Noise(_) => {
+                wired_full_size(&wires, SocketKey::IMAGE, &full_sizes, &images)
+            }
+            _ => None,
+        };
+        let planned = if let NodeParams::Noise(noise) = &effective_params {
+            let wired = crate::noise::wired_noise(
+                images.get(&SocketKey::IMAGE).map(|img| img.as_ref()),
+                noise_full,
+            );
+            let request = crate::noise::noise_render_request(noise, wired, snap.resolution);
+            (request.width, request.height)
+        } else {
+            node_ops::planned_output_size(
+                &effective_params,
+                &images,
+                resize_to,
+                rgb_size,
+                blank_size,
+                pixel_scale,
+            )
+        };
 
         let outputs = match &effective_params {
             NodeParams::ImageOutput(_) => {
@@ -1466,6 +1481,8 @@ fn execute_snapshot_inner(
                         blank_size,
                         pixel_scale,
                         buffer_scale,
+                        resolution: snap.resolution,
+                        noise_full,
                         cancel,
                     };
                     let Some(produced) = node_ops::apply(&request)? else {
@@ -1683,6 +1700,14 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
         }
         // New W / New H stay in scalar inputs. They replace the typed pixel size.
         NodeParams::ResizeImage { .. } => {}
+        NodeParams::Noise(noise) => {
+            for key in NoiseParams::NUMBER_SOCKETS {
+                if let Some(&value) = node.scalar_inputs.get(&key) {
+                    noise.apply_number(key, f64::from(value));
+                }
+            }
+            *noise = noise.sanitized();
+        }
         _ => {}
     }
     params.sanitize();
@@ -1796,6 +1821,8 @@ fn native_output_size(
                 )
             })
             .unwrap_or((1, 1)),
+        NodeParams::Noise(noise) => wired_full_size(wires, SocketKey::IMAGE, full_sizes, images)
+            .unwrap_or((noise.width.max(1), noise.height.max(1))),
         NodeParams::Channels {
             mode: ChannelMode::Combine,
             custom_channels,

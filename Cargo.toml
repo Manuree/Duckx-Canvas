@@ -9,6 +9,7 @@ members = [
     "crates/duckx-geom",
     "crates/duckx-pathops",
     "crates/duckx-dof",
+    "crates/duckx-noise",
     "crates/duckx-core",
     "crates/duckx-render",
     "crates/duckx-services",
@@ -62,6 +63,7 @@ gpui-duckx-desktop = { path = "crates/gpui-duckx-desktop" }
 duckx-geom = { path = "crates/duckx-geom" }
 duckx-pathops = { path = "crates/duckx-pathops" }
 duckx-dof = { path = "crates/duckx-dof" }
+duckx-noise = { path = "crates/duckx-noise" }
 duckx-core = { path = "crates/duckx-core" }
 duckx-render = { path = "crates/duckx-render" }
 duckx-services = { path = "crates/duckx-services" }

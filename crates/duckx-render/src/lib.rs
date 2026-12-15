@@ -17,6 +17,7 @@ mod masked_image;
 mod multichannel;
 mod node_eval;
 mod node_ops;
+mod noise;
 mod rasterize;
 mod svg;
 mod tessellate;

@@ -25,6 +25,9 @@ use super::nodes::NodeToolMode;
 const MENU_W: f32 = 320.0;
 const MENU_MAX_H: f32 = 360.0;
 
+/// Extra place-search words for Noise. The label and `node:noise` value already match "noise".
+const NOISE_SEARCH_TEXT: &str = "Perlin, simplex, Worley, Voronoi, clouds, marble, wood, grunge";
+
 /// What choosing a search row arms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaceAction {
@@ -231,10 +234,13 @@ pub(crate) fn placeable_items() -> Vec<DropdownItem> {
         }
         items.push(DropdownItem::group(cat.label()));
         for kind in kinds {
-            items.push(DropdownItem::from(
+            let mut option =
                 DropdownOption::new(format!("node:{}", kind.as_str()), kind.default_title())
-                    .icon(kind.icon()),
-            ));
+                    .icon(kind.icon());
+            if kind == NodeKind::Noise {
+                option = option.description(NOISE_SEARCH_TEXT);
+            }
+            items.push(DropdownItem::from(option));
         }
     }
     items
@@ -658,6 +664,30 @@ mod tests {
     }
 
     #[test]
+    fn noise_is_findable_by_pattern_names() {
+        let noise = placeable_items().into_iter().find_map(|item| match item {
+            DropdownItem::Option(option) if option.value.as_ref() == "node:noise" => Some(option),
+            _ => None,
+        });
+        let noise = noise.expect("noise row");
+        let haystack = format!(
+            "{} {} {}",
+            noise.label,
+            noise.value,
+            noise.description.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        for word in [
+            "noise", "perlin", "simplex", "voronoi", "worley", "clouds", "marble", "wood", "grunge",
+        ] {
+            assert!(
+                haystack.contains(word),
+                "{word} should match the noise place-search row"
+            );
+        }
+    }
+
+    #[test]
     fn catalog_resolves_canvas_tools_and_rejects_unknown_ids() {
         let values = option_values(&placeable_items());
         assert!(values.iter().any(|value| value == "tool:rect"));
@@ -716,11 +746,11 @@ mod tests {
 
     #[test]
     fn share_code_items_detects_valid_url_invalid_checksum_and_plain_search() {
+        use duckx_core::math::Transform2D;
+        use duckx_core::ops::{AddObject, NewObject, OpResult};
         use duckx_core::{
             NodeParams, NodePayload, ShareEncodeOptions, Session, Vec2, encode_nodes_share_code,
         };
-        use duckx_core::math::Transform2D;
-        use duckx_core::ops::{AddObject, NewObject, OpResult};
 
         let mut session = Session::new(Vec2::new(800.0, 600.0));
         let OpResult::Done(n1) = session.exec(AddObject {

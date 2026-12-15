@@ -12,6 +12,7 @@ use crate::data::node_payload::{
     BlankBackground, BlankUnit, ChannelMode, ImageInputSource, MAX_BLEND_LAYERS,
     MAX_CUSTOM_CHANNELS, NodeKind, NodeParams, ResizeFit, VectorXyMode,
 };
+use crate::data::noise::NoiseParams;
 use crate::data::nodes::{
     Connection, SocketDef, SocketDir, SocketKey, find_socket, input_accepts, node_socket_defs,
     socket_defs, types_compatible,
@@ -1006,6 +1007,36 @@ impl Document {
         Some(resolved)
     }
 
+    /// Noise parameters after number-socket overrides.
+    ///
+    /// Width and height in the returned params include a wired width or height.
+    /// A wired image still decides the bitmap size.
+    pub fn resolved_noise_params(&self, id: ObjectId) -> Option<NodeParams> {
+        let params = match self.object_payload(id)? {
+            Payload::Node(node) if matches!(node.params, NodeParams::Noise(_)) => node.params,
+            _ => return None,
+        };
+        let mut stack = HashSet::new();
+        self.resolve_noise(id, &params, &mut stack)
+    }
+
+    fn resolve_noise(
+        &self,
+        id: ObjectId,
+        params: &NodeParams,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> Option<NodeParams> {
+        let NodeParams::Noise(mut noise) = params.clone() else {
+            return None;
+        };
+        for key in NoiseParams::NUMBER_SOCKETS {
+            if let Some(value) = self.wired_number(id, key, stack) {
+                noise.apply_number(key, f64::from(value));
+            }
+        }
+        Some(NodeParams::Noise(noise.sanitized()))
+    }
+
     fn blank_scalar_output(
         &self,
         id: ObjectId,
@@ -1172,6 +1203,17 @@ impl Document {
                             }
                         }
                         None
+                    }
+                    NodeParams::Noise(_) => {
+                        if self.effective_input(id, SocketKey::IMAGE).is_some() {
+                            self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)
+                        } else {
+                            let resolved = self.resolve_noise(id, &node.params, stack)?;
+                            let NodeParams::Noise(noise) = resolved else {
+                                return None;
+                            };
+                            Some((noise.width, noise.height))
+                        }
                     }
                     NodeParams::ImageOutput(_)
                     | NodeParams::Invert { .. }
@@ -1383,9 +1425,13 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
     use crate::data::node_payload::{
         MathOp, NodeKind, NodeParams, NodePayload, ResizeFilter, ResizeFit,
     };
+    use crate::data::noise::NoiseParams;
+    use crate::data::nodes::node_socket_defs;
     use crate::data::nodes::{SocketDir, SocketType, socket_defs};
     use crate::data::payload::VectorPath;
     use crate::math::Transform2D;
@@ -1565,6 +1611,97 @@ mod tests {
             doc.wired_image_pixel_size(resize, SocketKey::IMAGE),
             Some((10, 4))
         );
+    }
+
+    #[test]
+    fn noise_sockets_and_driven_numbers_follow_the_spec() {
+        let defs = node_socket_defs(&NodeParams::default_for(NodeKind::Noise));
+        let keys: Vec<_> = defs
+            .iter()
+            .map(|def| (def.key.as_str(), def.ty, def.dir))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("image", SocketType::Image, SocketDir::In),
+                ("width", SocketType::Number, SocketDir::In),
+                ("height", SocketType::Number, SocketDir::In),
+                ("scale", SocketType::Number, SocketDir::In),
+                ("seed", SocketType::Number, SocketDir::In),
+                ("z", SocketType::Number, SocketDir::In),
+                ("octaves", SocketType::Number, SocketDir::In),
+                ("persistence", SocketType::Number, SocketDir::In),
+                ("lacunarity", SocketType::Number, SocketDir::In),
+                ("warp_strength", SocketType::Number, SocketDir::In),
+                ("contrast", SocketType::Number, SocketDir::In),
+                ("brightness", SocketType::Number, SocketDir::In),
+                ("image", SocketType::Image, SocketDir::Out),
+            ]
+        );
+
+        let mut doc = Document::new();
+        let noise = node(&mut doc, NodeKind::Noise);
+        let Payload::Node(mut stored) = doc.object_payload(noise).unwrap() else {
+            panic!("noise");
+        };
+        let NodeParams::Noise(ref mut params) = stored.params else {
+            panic!("noise params");
+        };
+        params.width = 64;
+        params.height = 32;
+        params.seed = 1;
+        doc.replace_payload(noise, Payload::Node(stored));
+
+        let width_src = node(&mut doc, NodeKind::Value);
+        let Payload::Node(mut width_node) = doc.object_payload(width_src).unwrap() else {
+            panic!("value");
+        };
+        width_node.params = NodeParams::Value { value: 100.4 };
+        doc.replace_payload(width_src, Payload::Node(width_node));
+        doc.connect(width_src, SocketKey::VALUE, noise, SocketKey::WIDTH)
+            .unwrap();
+
+        let seed_src = node(&mut doc, NodeKind::Value);
+        let Payload::Node(mut seed_node) = doc.object_payload(seed_src).unwrap() else {
+            panic!("value");
+        };
+        seed_node.params = NodeParams::Value { value: 7.6 };
+        doc.replace_payload(seed_src, Payload::Node(seed_node));
+        doc.connect(seed_src, SocketKey::VALUE, noise, SocketKey::SEED)
+            .unwrap();
+
+        let NodeParams::Noise(resolved) = doc.resolved_noise_params(noise).unwrap() else {
+            panic!("resolved noise");
+        };
+        assert_eq!(resolved.width, 100);
+        assert_eq!(resolved.height, 32);
+        assert_eq!(resolved.seed, 8);
+        assert_eq!(resolved.scale, NoiseParams::default().scale);
+
+        let Payload::Node(still_stored) = doc.object_payload(noise).unwrap() else {
+            panic!("stored");
+        };
+        let NodeParams::Noise(stored_params) = still_stored.params else {
+            panic!("stored noise");
+        };
+        assert_eq!(stored_params.width, 64);
+        assert_eq!(stored_params.seed, 1);
+
+        let mut stack = HashSet::new();
+        assert_eq!(doc.eval_image_full_dims(noise, &mut stack), Some((100, 32)));
+
+        let page = node(&mut doc, NodeKind::Blank);
+        doc.connect(page, SocketKey::IMAGE, noise, SocketKey::IMAGE)
+            .unwrap();
+        let mut stack = HashSet::new();
+        assert_eq!(
+            doc.eval_image_full_dims(noise, &mut stack),
+            Some((1920, 1080))
+        );
+        let NodeParams::Noise(with_image) = doc.resolved_noise_params(noise).unwrap() else {
+            panic!("resolved");
+        };
+        assert_eq!(with_image.width, 100);
     }
 
     #[test]

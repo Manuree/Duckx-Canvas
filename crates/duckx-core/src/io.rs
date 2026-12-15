@@ -2590,6 +2590,125 @@ mod tests {
     }
 
     #[test]
+    fn noise_v2_round_trips_every_field_and_its_wires() {
+        use crate::{
+            NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric, NoiseParams,
+            WorleyFeature,
+        };
+
+        let mut doc = Document::new();
+        let noise = doc
+            .add_node(
+                "Grain",
+                NodePayload::from_params(
+                    NodeParams::Noise(NoiseParams {
+                        dimension: NoiseDimension::D3,
+                        z: 1.25,
+                        kind: NoiseKind::Worley,
+                        fractal: NoiseFractal::Ridged,
+                        seed: 99,
+                        scale: 6.5,
+                        offset_x: -2.0,
+                        offset_y: 3.5,
+                        tileable: true,
+                        octaves: 6,
+                        lacunarity: 3.0,
+                        persistence: 0.35,
+                        metric: NoiseMetric::Chebyshev,
+                        worley_feature: WorleyFeature::F2MinusF1,
+                        jitter: 0.4,
+                        warp_strength: 0.8,
+                        warp_scale: 2.5,
+                        contrast: 1.4,
+                        brightness: -0.1,
+                        invert: true,
+                        color_mode: NoiseColorMode::ColorRamp,
+                        color_a: [10, 20, 30, 255],
+                        color_b: [240, 230, 220, 200],
+                        width: 640,
+                        height: 480,
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let value = doc
+            .add_node(
+                "SeedSrc",
+                NodePayload::from_params(NodeParams::Value { value: 7.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(value, SocketKey::VALUE, noise, SocketKey::SEED)
+            .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let loaded_noise = find_by_name(&loaded, "Grain");
+        let loaded_value = find_by_name(&loaded, "SeedSrc");
+        match loaded.object_payload(loaded_noise) {
+            Some(Payload::Node(node)) => match node.params {
+                NodeParams::Noise(params) => {
+                    assert_eq!(params.dimension, NoiseDimension::D3);
+                    assert!((params.z - 1.25).abs() < 1e-5);
+                    assert_eq!(params.kind, NoiseKind::Worley);
+                    assert_eq!(params.fractal, NoiseFractal::Ridged);
+                    assert_eq!(params.seed, 99);
+                    assert!((params.scale - 6.5).abs() < 1e-5);
+                    assert!((params.offset_x - -2.0).abs() < 1e-5);
+                    assert!((params.offset_y - 3.5).abs() < 1e-5);
+                    assert!(params.tileable);
+                    assert_eq!(params.octaves, 6);
+                    assert!((params.lacunarity - 3.0).abs() < 1e-5);
+                    assert!((params.persistence - 0.35).abs() < 1e-5);
+                    assert_eq!(params.metric, NoiseMetric::Chebyshev);
+                    assert_eq!(params.worley_feature, WorleyFeature::F2MinusF1);
+                    assert!((params.jitter - 0.4).abs() < 1e-5);
+                    assert!((params.warp_strength - 0.8).abs() < 1e-5);
+                    assert!((params.warp_scale - 2.5).abs() < 1e-5);
+                    assert!((params.contrast - 1.4).abs() < 1e-5);
+                    assert!((params.brightness - -0.1).abs() < 1e-5);
+                    assert!(params.invert);
+                    assert_eq!(params.color_mode, NoiseColorMode::ColorRamp);
+                    assert_eq!(params.color_a, [10, 20, 30, 255]);
+                    assert_eq!(params.color_b, [240, 230, 220, 200]);
+                    assert_eq!(params.width, 640);
+                    assert_eq!(params.height, 480);
+                }
+                ref other => panic!("expected noise params, got {other:?}"),
+            },
+            other => panic!("expected a node payload, got {other:?}"),
+        }
+        let wires: Vec<_> = loaded.connections_to(loaded_noise);
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].1.from_object, loaded_value);
+        assert_eq!(wires[0].1.from_socket, SocketKey::VALUE);
+        assert_eq!(wires[0].1.to_socket, SocketKey::SEED);
+    }
+
+    #[test]
+    fn v2_document_without_noise_still_loads() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "OnlyValue",
+            NodePayload::from_params(NodeParams::Value { value: 3.5 }, false),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).expect("older-shaped v2 doc");
+        match loaded.object_payload(find_by_name(&loaded, "OnlyValue")) {
+            Some(Payload::Node(node)) => match node.params {
+                NodeParams::Value { value } => assert!((value - 3.5).abs() < 1e-5),
+                ref other => panic!("expected value params, got {other:?}"),
+            },
+            other => panic!("expected a node payload, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn depth_of_field_v2_missing_bokeh_is_circle() {
         let parsed: crate::io_v2::V2DepthOfFieldParams =
             serde_json::from_str(r#"{"focus":0.2,"size":12.0}"#).expect("parse depth of field");

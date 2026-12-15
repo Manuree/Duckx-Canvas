@@ -1534,6 +1534,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "duckx-noise"
+version = "0.5.5"
+dependencies = [
+ "bytemuck",
+ "log",
+ "naga",
+ "pollster 0.4.0",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
 name = "duckx-pathops"
 version = "0.5.5"
 dependencies = [
@@ -1551,6 +1563,7 @@ dependencies = [
  "duckx-core",
  "duckx-dof",
  "duckx-geom",
+ "duckx-noise",
  "exr",
  "flate2",
  "image",

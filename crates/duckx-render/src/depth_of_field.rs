@@ -497,6 +497,8 @@ mod tests {
             blank_size: (side, side),
             pixel_scale: 1.0,
             buffer_scale,
+            resolution: crate::node_eval::EvalResolution::Full,
+            noise_full: None,
             cancel,
         }
     }

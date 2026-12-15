@@ -5,6 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use super::noise::NoiseParams;
 use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
 
 /// Toolbar category grouping for placeable nodes.
@@ -702,6 +703,7 @@ pub enum NodeKind {
     Mix,
     Transform,
     DepthOfField,
+    Noise,
     Rasterize,
     // Path
     CreateOutline,
@@ -722,7 +724,7 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 26] = [
+    pub const ALL: [NodeKind; 27] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
@@ -741,6 +743,7 @@ impl NodeKind {
         NodeKind::Mix,
         NodeKind::Transform,
         NodeKind::DepthOfField,
+        NodeKind::Noise,
         NodeKind::Rasterize,
         NodeKind::CreateOutline,
         NodeKind::FillStroke,
@@ -775,6 +778,7 @@ impl NodeKind {
             | Self::Mix
             | Self::Transform
             | Self::DepthOfField
+            | Self::Noise
             | Self::Rasterize => NodeCategory::ImageProcessing,
             Self::CreateOutline | Self::FillStroke => NodeCategory::Path,
             Self::Math | Self::VectorXy | Self::Sum => NodeCategory::Math,
@@ -803,6 +807,7 @@ impl NodeKind {
             Self::Mix => "mix",
             Self::Transform => "transform",
             Self::DepthOfField => "depth_of_field",
+            Self::Noise => "noise",
             Self::Rasterize => "rasterize",
             Self::Math => "math",
             Self::VectorXy => "vector_xy",
@@ -837,6 +842,7 @@ impl NodeKind {
             "mix" => Some(Self::Mix),
             "transform" => Some(Self::Transform),
             "depth_of_field" => Some(Self::DepthOfField),
+            "noise" => Some(Self::Noise),
             "rasterize" => Some(Self::Rasterize),
             "math" => Some(Self::Math),
             "vector_xy" => Some(Self::VectorXy),
@@ -872,6 +878,7 @@ impl NodeKind {
             Self::Mix => "Mix",
             Self::Transform => "Transform",
             Self::DepthOfField => "Depth of Field",
+            Self::Noise => "Noise",
             Self::Rasterize => "Rasterize",
             Self::Math => "Math",
             Self::VectorXy => "VectorXY",
@@ -906,6 +913,7 @@ impl NodeKind {
             Self::Mix => "droplets",
             Self::Transform => "transform",
             Self::DepthOfField => "aperture",
+            Self::Noise => "grain",
             Self::Rasterize => "photo",
             Self::Math => "cpu",
             Self::VectorXy => "vector-bezier",
@@ -959,6 +967,9 @@ impl NodeKind {
             }
             Self::DepthOfField => {
                 "Blurs an image by a depth map, in linear light. Range widens the sharp band around Focus. Max caps the blur and follows Size until set. With no depth map, Size is a uniform blur radius."
+            }
+            Self::Noise => {
+                "Procedural noise image. Kind, fractal, and color stay on the node. Number sockets drive scale, seed, and the rest. A wired image sets the size and can warp the field."
             }
             Self::Rasterize => {
                 "Bakes one connected canvas object into an RGBA image. Scale is pixels per canvas unit, from 0.25 to 64. The long edge still stops at 4096. This does not use the context menu's automatic photo density."
@@ -2386,6 +2397,7 @@ pub enum NodeParams {
         max_size: Option<f32>,
         lens: LensEffects,
     },
+    Noise(NoiseParams),
     VectorXy {
         mode: VectorXyMode,
         x: f32,
@@ -2521,6 +2533,7 @@ impl NodeParams {
                 max_size: None,
                 lens: LensEffects::default(),
             },
+            NodeKind::Noise => Self::Noise(NoiseParams::default()),
             NodeKind::VectorXy => Self::VectorXy {
                 mode: VectorXyMode::Separate,
                 x: 0.0,
@@ -2613,6 +2626,7 @@ impl NodeParams {
             Self::Mix { .. } => NodeKind::Mix,
             Self::Transform { .. } => NodeKind::Transform,
             Self::DepthOfField { .. } => NodeKind::DepthOfField,
+            Self::Noise(_) => NodeKind::Noise,
             Self::VectorXy { .. } => NodeKind::VectorXy,
             Self::Sum => NodeKind::Sum,
             Self::Logic { .. } => NodeKind::Logic,
@@ -2836,6 +2850,9 @@ impl NodeParams {
                 lens.astigmatism = clamp_finite(lens.astigmatism, 0.0, 1.0, 0.0);
                 lens.barndoors = clamp_finite(lens.barndoors, 0.0, 1.0, 0.0);
                 lens.axial = clamp_finite(lens.axial, 0.0, 1.0, 0.0);
+            }
+            Self::Noise(noise) => {
+                *noise = noise.sanitized();
             }
             Self::Channels {
                 custom_channels, ..
@@ -3092,6 +3109,7 @@ impl NodeParams {
                 lens.axial_colors.hash(state);
                 lens.eclipsed.hash(state);
             }
+            Self::Noise(noise) => noise.hash_bits(state),
             Self::VectorXy { mode, x, y } => {
                 mode.hash(state);
                 x.to_bits().hash(state);
@@ -3217,6 +3235,7 @@ impl NodeParams {
                     | "axial-colors"
                     | "eclipsed"
             ),
+            Self::Noise(_) => NoiseParams::is_param_key(key),
             Self::VectorXy { .. } => matches!(key, "mode" | "x" | "y"),
             Self::Logic { .. } => matches!(key, "op" | "a" | "b"),
             Self::CreateOutline { .. } => key == "split_by_color",
@@ -3633,6 +3652,7 @@ impl NodeParams {
                 .iter()
                 .find(|d| d.key == key)
                 .is_none_or(|d| custom.params.get(&d.key).is_none_or(|v| v == &d.default)),
+            (Self::Noise(noise), Self::Noise(_)) => noise.is_key_default(key),
             _ => true,
         }
     }
@@ -4040,6 +4060,7 @@ impl NodeParams {
                     }
                 }
             }
+            (Self::Noise(noise), Self::Noise(_)) => noise.reset_key(key),
             _ => {}
         }
         &before != self
@@ -4468,6 +4489,7 @@ impl NodeParams {
             ) => {
                 return false;
             }
+            (Self::Noise(noise), Self::Noise(_)) => noise.reset_undriven(&is_driven),
             _ => {}
         }
         &before != self
@@ -4627,6 +4649,35 @@ impl NodePayload {
                     ..
                 } => 472.0,
                 _ => 352.0,
+            },
+            NodeKind::Noise => match params {
+                NodeParams::Noise(noise) => {
+                    // Base: 3 sliders (warp, contrast, brightness) + 13 other rows.
+                    let mut sliders = 3usize;
+                    let mut others = 13usize;
+                    if noise.dimension == super::noise::NoiseDimension::D3 {
+                        others += 1;
+                    }
+                    if matches!(
+                        noise.kind,
+                        super::noise::NoiseKind::Worley | super::noise::NoiseKind::Grunge
+                    ) {
+                        others += 2;
+                        sliders += 1;
+                    }
+                    if noise.fractal != super::noise::NoiseFractal::Single {
+                        others += 1;
+                        sliders += 2;
+                    }
+                    if noise.color_mode == super::noise::NoiseColorMode::ColorRamp {
+                        others += 2;
+                    }
+                    let rows = sliders + others;
+                    58.0 + (sliders as f32) * 50.0
+                        + (others as f32) * 30.0
+                        + (rows.saturating_sub(1) as f32) * 4.0
+                }
+                _ => 800.0,
             },
             NodeKind::Blank => match params {
                 NodeParams::Blank {
@@ -5492,5 +5543,63 @@ mod tests {
             panic!("custom");
         }
         assert!(!custom.has_non_default_undriven_params(custom_driven));
+    }
+
+    #[test]
+    fn noise_default_for_uses_perlin_fbm_and_a_512_tile() {
+        let NodeParams::Noise(params) = NodeParams::default_for(NodeKind::Noise) else {
+            panic!("expected noise params");
+        };
+        assert_eq!(params, NoiseParams::default());
+        assert_eq!(params.dimension, super::super::noise::NoiseDimension::D2);
+        assert_eq!(params.z, 0.0);
+        assert_eq!(params.kind, super::super::noise::NoiseKind::Perlin);
+        assert_eq!(params.fractal, super::super::noise::NoiseFractal::Fbm);
+        assert_eq!(params.seed, 0);
+        assert_eq!(params.scale, 4.0);
+        assert_eq!(params.offset_x, 0.0);
+        assert_eq!(params.offset_y, 0.0);
+        assert!(!params.tileable);
+        assert_eq!(params.octaves, 4);
+        assert_eq!(params.lacunarity, 2.0);
+        assert_eq!(params.persistence, 0.5);
+        assert_eq!(params.metric, super::super::noise::NoiseMetric::Euclidean);
+        assert_eq!(
+            params.worley_feature,
+            super::super::noise::WorleyFeature::F1
+        );
+        assert_eq!(params.jitter, 1.0);
+        assert_eq!(params.warp_strength, 0.0);
+        assert_eq!(params.warp_scale, 2.0);
+        assert_eq!(params.contrast, 1.0);
+        assert_eq!(params.brightness, 0.0);
+        assert!(!params.invert);
+        assert_eq!(
+            params.color_mode,
+            super::super::noise::NoiseColorMode::Grayscale
+        );
+        assert_eq!(params.color_a, [0, 0, 0, 255]);
+        assert_eq!(params.color_b, [255, 255, 255, 255]);
+        assert_eq!(params.width, 512);
+        assert_eq!(params.height, 512);
+        assert_eq!(
+            NodePayload::computed_height(&NodeParams::Noise(params), false),
+            800.0
+        );
+        let tall = NoiseParams {
+            dimension: super::super::noise::NoiseDimension::D3,
+            kind: super::super::noise::NoiseKind::Worley,
+            fractal: super::super::noise::NoiseFractal::Fbm,
+            color_mode: super::super::noise::NoiseColorMode::ColorRamp,
+            ..params
+        };
+        assert_eq!(
+            NodePayload::computed_height(&NodeParams::Noise(tall), false),
+            1024.0
+        );
+        assert_eq!(NodeKind::Noise.icon(), "grain");
+        assert_eq!(NodeKind::Noise.as_str(), "noise");
+        assert_eq!(NodeKind::Noise.default_title(), "Noise");
+        assert_eq!(NodeKind::Noise.category(), NodeCategory::ImageProcessing);
     }
 }

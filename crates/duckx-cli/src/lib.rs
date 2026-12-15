@@ -163,6 +163,7 @@ USAGE:
   duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
   duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
   duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp> [--format <png|jpeg|tiff|exr|webp|bmp>] [--json]
+    A Noise node is add_node kind \"noise\". render-node evaluates it through an ImageOutput sink.
   duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
   duckx-cli share decode <code> [--json]
   duckx-cli share import <file.duckx> <code> [--x <f32>] [--y <f32>] [--out <out.duckx>] [--create] [--json]
@@ -1964,6 +1965,85 @@ mod tests {
         ])
         .expect("render-node after cli exec");
         assert!(std::fs::read(&out_png).unwrap().starts_with(b"\x89PNG"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_render_node_renders_a_noise_node() {
+        let dir = temp_dir("noise_node");
+        let doc_path = dir.join("noise.duckx");
+        let cmd_path = dir.join("noise.json");
+        let out_doc = dir.join("noise-out.duckx");
+        let out_png = dir.join("noise.png");
+        let export_png = dir.join("card.png");
+
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_node", "name": "Grain", "kind": "noise", "params": { "width": 8, "height": 8, "seed": 3, "scale": 3.0 }, "as": "noise" },
+                { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+                { "cmd": "connect_by_keys", "from_key": "$noise", "from_socket": "image", "to_key": "$sink", "to_socket": "image" },
+                { "cmd": "add_rect", "name": "Card", "x": 10.0, "y": 10.0, "width": 40.0, "height": 24.0 }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            out_doc.display().to_string(),
+        ])
+        .expect("exec noise node");
+
+        let inspect_json = run_args(&[
+            "inspect".into(),
+            out_doc.display().to_string(),
+            "--json".into(),
+        ])
+        .expect("inspect noise document");
+        let inspect: serde_json::Value = serde_json::from_str(&inspect_json).unwrap();
+        assert_eq!(inspect["nodes"], 2);
+        assert_eq!(inspect["connections"], 1);
+
+        let schema = run_args(&["schema".into(), "--json".into()]).expect("schema");
+        assert!(schema.contains("\"kind\": \"noise\""));
+        assert!(schema.contains("kind \\\"noise\\\""));
+
+        let help = run_args(&["--help".into()]).expect("help");
+        assert!(help.contains("kind \"noise\""));
+
+        let rendered = run_args(&[
+            "render-node".into(),
+            out_doc.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_png.display().to_string(),
+            "--json".into(),
+        ])
+        .expect("render noise node");
+        let rendered: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(rendered["ok"], true);
+        assert_eq!(rendered["width"], 8);
+        assert_eq!(rendered["height"], 8);
+        assert!(std::fs::read(&out_png).unwrap().starts_with(b"\x89PNG"));
+
+        let exported = run_args(&[
+            "export".into(),
+            out_doc.display().to_string(),
+            "--out".into(),
+            export_png.display().to_string(),
+            "--json".into(),
+        ])
+        .expect("export document that contains a noise node");
+        let exported: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(exported["ok"], true);
+        assert!(std::fs::read(&export_png).unwrap().starts_with(b"\x89PNG"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

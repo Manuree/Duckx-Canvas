@@ -111,7 +111,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_node",
-            summary: "Create a built-in processing node (or plugin node).",
+            summary: "Create a built-in processing node (or plugin node). kind \"noise\" is a procedural image (width, height, seed, scale, kind, fractal). Wire it to image_output and render it with render-node.",
             required: &["name", "kind"],
             optional: &[
                 "params",

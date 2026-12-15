@@ -33,7 +33,7 @@ Exposed tools (6 tools total):
 - `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
 - `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP files and/or an inline MCP image block.
-- `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`).
+- `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph, including a `noise` node, and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`).
 
 ### Option B — CLI
 
@@ -95,6 +95,22 @@ duckx-cli sockets --kind image --json
   { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "image", "to_key": "$lvl", "to_socket": "image" },
   { "cmd": "connect_by_keys", "from_key": "$lvl", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
 ]
+```
+
+### Noise node
+
+`kind: "noise"` writes a procedural image. With no image wired, `width` and `height` are the bitmap. A wired `image` sets that size. A non-zero `warp_strength` warps the field from that image. `render_node` evaluates the `image_output` sink.
+
+```json
+[
+  { "cmd": "add_node", "name": "Grain", "kind": "noise", "params": { "width": 256, "height": 256, "seed": 7, "scale": 4.0, "kind": "perlin" }, "as": "noise" },
+  { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+  { "cmd": "connect_by_keys", "from_key": "$noise", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+]
+```
+
+```bash
+duckx-cli render-node board.duckx --sink Out --out noise.png
 ```
 
 ### Multi-Layer Compositing (`blending_effect` / "Layers")

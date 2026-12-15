@@ -290,6 +290,8 @@ duckx-canvas/
 │   ├── duckx-dof/                 # 🔍 Clean-room Depth of Field engine (thin-lens CoC, layered disc blur; rayon CPU + wgpu GPU backend)
 │   │                              #    (DofBackend trait so a GPU backend can plug in later)
 │   │
+│   ├── duckx-noise/               # 🔍 Clean-room procedural noise (value, Perlin, simplex, Worley, fractal, warp, patterns; rayon CPU + wgpu GPU backend)
+│   │
 │   ├── duckx-render/              # ⚡ Platform-agnostic rendering prep & background node evaluation
 │   │                              #    (PathGeometryCache, TessellationCache, DecodeCache, NodeEvalEngine,
 │   │                              #     svg_to_vector, text_outline, masked_image, document_raster)
@@ -338,6 +340,7 @@ duckx-canvas/
 | Operators (`ops`) | `duckx-core` | One-shot + Modal ops + COW Undo/Redo | Only way to mutate document state |
 | Persistence (`io`) | `duckx-core` | `.duckx` zip package | Canvas + deduplicated assets |
 | Depth of Field | `duckx-dof` | Thin-lens CoC, layered disc blur, hole fill, linear light; `CpuBackend`, `GpuBackend` (wgpu compute, WGSL in `src/shaders/`, automatic CPU fallback), `AutoBackend` | Pure Rust + `rayon`; `wgpu` behind the default `gpu` feature; no UI deps |
+| Procedural noise | `duckx-noise` | Value, Perlin, simplex, Worley, fractal, domain warp, and Clouds, Marble, Wood, Grunge. `CpuBackend`, `GpuBackend` (wgpu compute, WGSL in `src/shaders/`), `AutoBackend` | Pure Rust + `rayon`; `wgpu` behind the default `gpu` feature; `DUCKX_NOISE_GPU=off` forces the CPU; `duckx-core` does not depend on this crate |
 | Render Prep & Cache | `duckx-render` | Path tessellation, SVG/text outline, image & node baking | Generation-cached |
 | Domain Services | `duckx-services` | AI providers/translate, on-device OCR, file-sync scan | Feature-gated, zero UI deps |
 | Headless CLI | `duckx-cli` | Inspect, lint, export, node-graph eval, batch ops, OCR, MCP stdio server | Keeps feature parity with non-UI `duckx-core` additions (`AGENTS.md` §2.11) |

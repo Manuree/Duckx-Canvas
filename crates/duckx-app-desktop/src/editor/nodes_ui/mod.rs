@@ -10,13 +10,13 @@ use std::rc::Rc;
 
 use duckx_core::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
-    BlendMode,
-    BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode, GroupPortValue,
-    LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNEL_NAME_LEN,
-    MAX_CUSTOM_CHANNELS, MathOp, NodeCategory,
-    NodeKind, NodeParams, NodePayload, ObjectId, OutputImageFormat, Payload, PreviewResolution,
-    RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType,
-    ToolKind, Vec2, VectorXyMode, default_blend_layer_name, default_custom_channel_name,
+    BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode,
+    GroupPortValue, LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
+    NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric, NoiseParams,
+    ObjectId, OutputImageFormat, Payload, PreviewResolution, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
+    ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, ToolKind, Vec2, VectorXyMode,
+    WorleyFeature, default_blend_layer_name, default_custom_channel_name,
     nearest_node_group_parent, next_blend_layer_name, next_custom_channel_name,
     resolved_blend_layer_name,
 };
@@ -27,18 +27,19 @@ use gpui::{
 };
 use gpui_duckx::{
     Button, CanvasGesture, ClampedImage, Color, ColorFill, Density, DropdownOption, Frame,
-    GradientStop, Icon, LinearGradient, NodeCard, NodeConnectFlow, NodeField, NodeFileFilter,
-    NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut, NumberInput, ObjectBar,
-    ObjectBarItem, Popover, PopoverPlacement, SegmentedOption, SocketDirectionUi, SocketPicker,
-    SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay, WirePreview, canvas_safe_insets,
-    socket_picker_at_cursor, socket_picker_height, socket_picker_position, wire_bezier_point,
+    GradientStop, Icon, LinearGradient, NodeCard, NodeColor, NodeConnectFlow, NodeField,
+    NodeFileFilter, NodeFloat, NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut,
+    NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
+    SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,
+    WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
+    socket_picker_position, wire_bezier_point,
 };
 
-use super::{Editor, core_rgba, ui_color};
 use super::nodes::{
     NodeToolMode, OutputPopoverKind, SinkEvalUiState, driven_sources_ui, effective_scalar_input,
     object_screen_bounds, object_sockets_ui, resolve_auto_save_path, socket_type_to_ui,
 };
+use super::{Editor, core_rgba, ui_color};
 use gpui_duckx::desktop::node_card::NodeFrameResize;
 
 use crate::project::object_key;

@@ -3031,4 +3031,78 @@ mod tests {
         assert!((pts_world[0].x - pts_world[1].x).abs() < 1e-3);
         assert!((pts_world[2].x - pts_world[1].x).abs() < 1e-3);
     }
+
+    #[test]
+    fn noise_command_fills_defaults_patches_one_field_and_binds_an_alias() {
+        use crate::{NoiseFractal, NoiseKind, NoiseParams, NodeKind};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_node",
+                "name": "Grain",
+                "kind": "noise",
+                "params": { "octaves": 7, "kind": "simplex" },
+                "as": "grain"
+            },
+            {
+                "cmd": "patch_object",
+                "key": "$grain",
+                "patch": { "params": { "seed": 42 } }
+            },
+            {
+                "cmd": "add_node",
+                "name": "SeedSrc",
+                "kind": "value",
+                "params": { "value": 3.0 },
+                "as": "seed_src"
+            },
+            {
+                "cmd": "connect_by_keys",
+                "from_key": "$seed_src",
+                "from_socket": "value",
+                "to_key": "$grain",
+                "to_socket": "seed"
+            }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).unwrap();
+        let CommandResult::ObjectCreated { key } = &results[0] else {
+            panic!("expected created noise, got {:?}", results[0]);
+        };
+        let id = session.document().object_by_key(key).unwrap();
+        let Payload::Node(node) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a node");
+        };
+        let NodeParams::Noise(params) = &node.params else {
+            panic!("expected noise params");
+        };
+        assert_eq!(node.kind(), NodeKind::Noise);
+        assert_eq!(params.octaves, 7);
+        assert_eq!(params.kind, NoiseKind::Simplex);
+        assert_eq!(params.fractal, NoiseFractal::Fbm);
+        assert_eq!(params.seed, 42);
+        assert_eq!(params.scale, NoiseParams::default().scale);
+        assert_eq!(params.width, 512);
+        assert_eq!(params.height, 512);
+        assert_eq!(params.color_a, [0, 0, 0, 255]);
+        assert_eq!(params.color_b, [255, 255, 255, 255]);
+        assert!(!params.tileable);
+        assert_eq!(session.document().connections_to(id).len(), 1);
+
+        let bad: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_node",
+                "name": "Bad",
+                "kind": "noise",
+                "params": { "kind": "not-a-noise" }
+            }
+        ]))
+        .unwrap();
+        let err = session.dispatch_batch(bad).unwrap_err();
+        assert!(
+            err.contains("unknown noise kind"),
+            "expected a clear enum error, got {err}"
+        );
+    }
 }

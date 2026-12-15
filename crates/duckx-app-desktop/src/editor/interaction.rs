@@ -1174,9 +1174,13 @@ impl Editor {
     ) {
         self.last_drag_sample = None;
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
+        let released_without_canvas_drag = self.drag.is_none();
         if self.finish_pen_drag(cx) {
             if self.path_edit.pen.is_none() {
                 self.end_snap();
+            }
+            if released_without_canvas_drag {
+                self.confirm_node_param_gesture(cx);
             }
             cx.notify();
             return;
@@ -1296,6 +1300,9 @@ impl Editor {
             }
             Some(Drag::WireSocket(drag)) => self.finish_wire_socket_drag(drag, screen, cx),
             _ => {}
+        }
+        if released_without_canvas_drag {
+            self.confirm_node_param_gesture(cx);
         }
         cx.notify();
     }

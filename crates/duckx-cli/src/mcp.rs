@@ -1145,7 +1145,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "exec",
-            "description": "Execute JSON command batch with $alias refs; optionally lint, save, and render inline preview in one turn.\nKey cmds: add_frame, add_rect, add_ellipse, add_text, add_line, add_node, add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,frame_key,fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
+            "description": "Execute JSON command batch with $alias refs; optionally lint, save, and render inline preview in one turn.\nKey cmds: add_frame, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,frame_key,fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
             "inputSchema": {
                 "type": "object",
                 "required": ["commands"],
@@ -1161,7 +1161,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "inspect",
-            "description": "Read-only document/object query, deterministic layout linter, schema/socket catalog, or node share encode/decode.",
+            "description": "Read-only document/object query, deterministic layout linter, schema/socket catalog (includes kind noise), or node share encode/decode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1202,7 +1202,7 @@ fn tool_definitions() -> Vec<Value> {
     {
         tools.push(json!({
             "name": "export",
-            "description": "Render canvas/Frame to PNG/JPG/WebP/BMP file(s) and/or inline base64 image block.",
+            "description": "Render canvas/Frame to PNG/JPG/WebP/BMP file(s) and/or inline base64 image block. A Noise node in the document does not block this. Render the noise image with render_node.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1219,7 +1219,7 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "render_node",
-            "description": "Evaluate an ImageOutput sink node and return inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp).",
+            "description": "Evaluate an ImageOutput sink, including a Noise node (kind noise), and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

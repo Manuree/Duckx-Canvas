@@ -1,0 +1,27 @@
+[package]
+name = "duckx-noise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room procedural noise for Duckx Canvas. CPU evaluation and an optional wgpu compute backend. No UI framework."
+
+[features]
+default = ["gpu"]
+## wgpu compute backend with automatic CPU fallback.
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:log"]
+
+[dependencies]
+rayon.workspace = true
+bytemuck = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
+
+[dev-dependencies]
+# Offline shader validation with the same Naga revision wgpu compiles with.
+naga = { workspace = true, features = ["wgsl-in", "spv-out", "hlsl-out", "msl-out"] }
+
+[lints]
+workspace = true

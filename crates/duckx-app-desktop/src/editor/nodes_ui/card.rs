@@ -23,8 +23,8 @@ impl Editor {
         let doc = self.session.document();
         let obj = doc.object(obj_id)?;
         let pinned = matches!(surface, NodeCardSurface::Pinned);
-        let is_renaming = !pinned
-            && self.inline_edit.target == Some(super::super::EditTarget::NodeName(obj_id));
+        let is_renaming =
+            !pinned && self.inline_edit.target == Some(super::super::EditTarget::NodeName(obj_id));
         let title = if is_renaming {
             String::new()
         } else if obj.name().trim().is_empty() {
@@ -644,12 +644,8 @@ pub(crate) fn node_name_edit_spec(
     } else {
         sizes.button_sm + small_gap
     };
-    let left_inset = sizes.inset_x_compact
-        + sizes.icon_xs
-        + small_gap
-        + collapse_w
-        + sizes.icon_xs
-        + small_gap;
+    let left_inset =
+        sizes.inset_x_compact + sizes.icon_xs + small_gap + collapse_w + sizes.icon_xs + small_gap;
     let extra_actions = if node.kind() == NodeKind::NodeGroup {
         sizes.button_sm + small_gap
     } else {
@@ -722,8 +718,7 @@ mod tests {
             size: size(px(260.0), px(180.0)),
         };
         let (edit_bounds, paint) =
-            node_name_edit_spec(bounds, &node, &theme, Density::Desktop, 1.0)
-                .expect("edit spec");
+            node_name_edit_spec(bounds, &node, &theme, Density::Desktop, 1.0).expect("edit spec");
         let sizes = theme.control_sizes(Density::Desktop);
         let med_pad = theme.frame.padding(FrameTier::Medium);
         let small_gap = theme.frame.gap(FrameTier::Small);
@@ -738,7 +733,9 @@ mod tests {
             + sizes.icon_xs
             + small_gap;
         assert!((edit_bounds.origin.x.as_f32() - expected_left).abs() < 1e-3);
-        assert!((edit_bounds.origin.y.as_f32() - (bounds.origin.y.as_f32() + outer_inset)).abs() < 1e-3);
+        assert!(
+            (edit_bounds.origin.y.as_f32() - (bounds.origin.y.as_f32() + outer_inset)).abs() < 1e-3
+        );
         assert!(edit_bounds.size.width.as_f32() > 50.0);
         assert!((paint.weight - 600.0).abs() < 1e-3);
     }

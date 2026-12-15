@@ -67,7 +67,8 @@ pub use data::{
     GroupPortNumberConfig, GroupPortValue, Image, ImageInputSource, LensEffects, Line, LogicOp,
     MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNEL_NAME_LEN,
     MAX_CUSTOM_CHANNELS, MAX_RASTER_EDGE, Markdown, MarkdownFormat, MathOp, NodeCategory,
-    NodeGroupData, NodeKind, NodeParams, NodePayload, Object, OutputImageFormat, OutputSettings,
+    NodeGroupData, NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal,
+    NoiseKind, NoiseMetric, NoiseParams, Object, OutputImageFormat, OutputSettings,
     PathPoint, Payload,
     PipState, PreviewResolution, RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
     ResizeFilter, ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask,
@@ -94,7 +95,7 @@ pub use data::{
     sanitize_markdown_filename, seam_line_for_panel, seam_segment_on_poly, select_in_scope,
     shown_on_canvas, snap_timestamp, snap_to_nearest_boundary, socket_defs, stamp_template,
     stamp_template_styled, timeline_x_to_timestamp, timestamp_to_timeline_x, types_compatible,
-    union_tight_aabb,
+    union_tight_aabb, WorleyFeature,
 };
 pub use events::SessionEvent;
 pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};

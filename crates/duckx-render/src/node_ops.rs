@@ -21,6 +21,7 @@ use image::imageops::FilterType;
 use image::{GrayImage, imageops};
 
 use crate::decode::{DecodedImage, ExtraChannel};
+use crate::node_eval::EvalResolution;
 
 const STRIP_ROWS: u32 = 64;
 pub(crate) const RGB_NATIVE_SIZE: u32 = 64;
@@ -40,6 +41,10 @@ pub(crate) struct PixelRequest<'a> {
     /// long-edge previews. Full resolution is `1.0`. Depth of Field scales its
     /// pixel sizes by this so a preview blurs like the final render.
     pub buffer_scale: f32,
+    /// Resolution Noise uses to choose its bitmap. Other ops ignore it.
+    pub resolution: EvalResolution,
+    /// Full pixel size of the image wired into Noise, before preview.
+    pub noise_full: Option<(u32, u32)>,
     pub cancel: &'a AtomicBool,
 }
 
@@ -278,6 +283,14 @@ pub(crate) fn apply(
                 req.cancel,
             )
             .map(|img| vec![(SocketKey::IMAGE, img)]))
+        }
+        NodeParams::Noise(noise) => {
+            let wired = crate::noise::wired_noise(
+                req.images.get(&SocketKey::IMAGE).map(|img| img.as_ref()),
+                req.noise_full,
+            );
+            crate::noise::render_noise(noise, wired, req.resolution, req.cancel)
+                .map(|image| image.map(|image| vec![(SocketKey::IMAGE, image)]))
         }
         other => Err(format!(
             "{} is not an image processor",
@@ -2152,6 +2165,8 @@ mod tests {
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
             cancel: &cancel,
         };
         apply(&req).unwrap().unwrap().pop().unwrap().1
@@ -2226,6 +2241,8 @@ mod tests {
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
             cancel: &cancel,
         };
         let outs = apply(&req).unwrap().unwrap();
@@ -2282,6 +2299,8 @@ mod tests {
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
             cancel: &cancel,
         };
         let sep_outs = apply(&sep_req).unwrap().unwrap();
@@ -2314,6 +2333,8 @@ mod tests {
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
             cancel: &cancel,
         };
         let out = apply(&req).unwrap().unwrap().pop().unwrap().1;
@@ -2708,6 +2729,8 @@ mod tests {
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
             cancel: &cancel,
         };
         apply(&req).unwrap().unwrap().into_iter().collect()
@@ -2962,6 +2985,8 @@ mod tests {
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
             cancel: &cancel,
         };
         let resized = apply(&resize_req).unwrap().unwrap().pop().unwrap().1;

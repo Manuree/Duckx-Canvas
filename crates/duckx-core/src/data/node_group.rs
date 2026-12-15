@@ -852,6 +852,42 @@ fn configure_port_from_member(
             }
             _ => {}
         },
+        NodeParams::Noise(noise) => match socket {
+            s if s == SocketKey::WIDTH => {
+                set_num(port, noise.width as f32, 1.0, 16_384.0, 1.0, 0, "", false, true)
+            }
+            s if s == SocketKey::HEIGHT => {
+                set_num(port, noise.height as f32, 1.0, 16_384.0, 1.0, 0, "", false, true)
+            }
+            s if s == SocketKey::SCALE => {
+                set_num(port, noise.scale, 0.01, 1024.0, 0.1, 2, "", false, false)
+            }
+            s if s == SocketKey::SEED => {
+                set_num(port, noise.seed as f32, 0.0, 1_000_000_000.0, 1.0, 0, "", false, true)
+            }
+            s if s == SocketKey::Z => {
+                set_num(port, noise.z, -1_000_000.0, 1_000_000.0, 0.1, 2, "", false, false)
+            }
+            s if s == SocketKey::OCTAVES => {
+                set_num(port, f32::from(noise.octaves), 1.0, 12.0, 1.0, 0, "", true, true)
+            }
+            s if s == SocketKey::PERSISTENCE => {
+                set_num(port, noise.persistence, 0.0, 1.0, 0.05, 2, "", true, false)
+            }
+            s if s == SocketKey::LACUNARITY => {
+                set_num(port, noise.lacunarity, 0.01, 8.0, 0.1, 2, "", false, false)
+            }
+            s if s == SocketKey::WARP_STRENGTH => {
+                set_num(port, noise.warp_strength, -8.0, 8.0, 0.05, 2, "", true, false)
+            }
+            s if s == SocketKey::CONTRAST => {
+                set_num(port, noise.contrast, 0.0, 4.0, 0.05, 2, "", true, false)
+            }
+            s if s == SocketKey::BRIGHTNESS => {
+                set_num(port, noise.brightness, -1.0, 1.0, 0.05, 2, "", true, false)
+            }
+            _ => {}
+        },
         _ => {}
     }
     port.sanitize_default_value();

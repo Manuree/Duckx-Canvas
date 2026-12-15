@@ -13,6 +13,7 @@ mod group;
 mod node_group;
 mod node_payload;
 mod nodes;
+mod noise;
 mod object;
 mod payload;
 mod scheduled_tasks;
@@ -72,6 +73,10 @@ pub use node_payload::{
 pub use nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,
     socket_defs, types_compatible,
+};
+pub use noise::{
+    NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric, NoiseParams,
+    WorleyFeature,
 };
 pub use object::Object;
 pub use payload::{
