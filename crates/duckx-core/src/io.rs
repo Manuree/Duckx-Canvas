@@ -3083,7 +3083,7 @@ mod tests {
     fn text_draw_line_code_markdown_bookmark_todo_scheduled_ascii_copyfiles_comic_round_trip() {
         let mut doc = Document::new();
 
-        let mut text = Text::new("hello\nà¸ªà¸§à¸±à¸ªà¸”à¸µ");
+        let mut text = Text::new("hello\nสวัสดี");
         text.italic = true;
         text.align = TextAlign::Center;
         text.set_range_color(0..5, Rgba::new(0.9, 0.1, 0.1, 1.0));

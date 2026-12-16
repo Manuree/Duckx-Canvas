@@ -493,23 +493,23 @@ fn long_edge_size(base_w: u32, base_h: u32, edge: u32) -> (u32, u32) {
 /// Blend mode for [`NodeKind::BlendingEffect`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
-    // Group 1 Ã¢â‚¬â€ Normal
+    // Group 1 — Normal
     #[default]
     Normal,
     Dissolve,
-    // Group 2 Ã¢â‚¬â€ Darken
+    // Group 2 — Darken
     Darken,
     Multiply,
     ColorBurn,
     LinearBurn,
     DarkerColor,
-    // Group 3 Ã¢â‚¬â€ Lighten
+    // Group 3 — Lighten
     Lighten,
     Screen,
     ColorDodge,
     LinearDodge,
     LighterColor,
-    // Group 4 Ã¢â‚¬â€ Contrast
+    // Group 4 — Contrast
     Overlay,
     SoftLight,
     HardLight,
@@ -517,17 +517,17 @@ pub enum BlendMode {
     LinearLight,
     PinLight,
     HardMix,
-    // Group 5 Ã¢â‚¬â€ Comparative
+    // Group 5 — Comparative
     Difference,
     Exclusion,
     Subtract,
     Divide,
-    // Group 6 Ã¢â‚¬â€ Component
+    // Group 6 — Component
     Hue,
     Saturation,
     Color,
     Luminosity,
-    // Group 7 Ã¢â‚¬â€ Extra
+    // Group 7 — Extra
     Reflect,
     Glow,
     Negation,
@@ -1180,7 +1180,7 @@ impl NodeKind {
                 "Blank page. Width, height, unit, resolution, and background can be driven and read back. Background is a flat color or a linear gradient. Pixels outputs the bitmap size. Inches and centimeters become pixels through PPI."
             }
             Self::RgbColor => "Constant R/G/B color image generator.",
-            Self::Invert => "Invert RGB channels by 0Ã¢â‚¬â€œ100%.",
+            Self::Invert => "Invert RGB channels by 0–100%.",
             Self::Levels => "Adjust black/white input, gamma, and output tonal range.",
             Self::Channels => {
                 "Split RGBA + custom channels or pack RGB, R/G/B/A, and custom channels (TIFF/EXR)."
@@ -1212,7 +1212,7 @@ impl NodeKind {
             Self::Rasterize => {
                 "Bakes one connected canvas object into an RGBA image. Scale is pixels per canvas unit, from 0.25 to 64. The long edge still stops at 4096. This does not use the context menu's automatic photo density."
             }
-            Self::Math => "Arithmetic (+, -, Ãƒâ€”, ÃƒÂ·) on two inputs.",
+            Self::Math => "Arithmetic (+, -, ×, ÷) on two inputs.",
             Self::VectorXy => "Split a vector into X/Y, or combine X/Y into a vector.",
             Self::Sum => "Sum every number wired into Values.",
             Self::Logic => "Boolean logic gate (AND, OR, XOR, NAND).",
@@ -1305,8 +1305,8 @@ impl MathOp {
         match self {
             Self::Add => "+",
             Self::Sub => "-",
-            Self::Mul => "Ãƒâ€”",
-            Self::Div => "ÃƒÂ·",
+            Self::Mul => "×",
+            Self::Div => "÷",
         }
     }
 

@@ -1957,7 +1957,7 @@ impl Editor {
                     let status = if targets.is_empty() {
                         format!("{total_contours} contour(s)")
                     } else {
-                        format!("{total_contours} contour(s) â†’ {} path(s)", targets.len())
+                        format!("{total_contours} contour(s) → {} path(s)", targets.len())
                     };
                     self.nodes.outline_status.insert(node_id, status);
                 }
@@ -2017,7 +2017,7 @@ impl Editor {
                     let status = if targets.is_empty() {
                         format!("{contours} contour(s)")
                     } else {
-                        format!("{contours} contour(s) â†’ {} path(s)", targets.len())
+                        format!("{contours} contour(s) → {} path(s)", targets.len())
                     };
                     self.nodes.fill_stroke_status.insert(node_id, status);
                 }
