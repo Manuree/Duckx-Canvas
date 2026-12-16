@@ -691,13 +691,13 @@ impl Editor {
                         opt
                     })
                     .collect();
-                card = card.child(
+                let format_field =
                     NodeField::dropdown_options(
                         "format",
                         format_options,
                         Some(SharedString::from(settings.format.as_str())),
                     )
-                    .label("Format")
+                    .show_label(false)
                     .icon(settings.format.icon())
                     .menu_width(px(210.0 * ui_scale))
                     .tooltip("Output file format (switching updates the save extension)")
@@ -711,9 +711,61 @@ impl Editor {
                                 this.set_output_format(obj_id, next_fmt, cx);
                             });
                         }
-                    }),
-                );
+                    });
 
+                let name_wired = doc.effective_input(obj_id, SocketKey::NAME).is_some();
+                let effective_name = if name_wired {
+                    doc.output_file_name(obj_id).unwrap_or_default()
+                } else {
+                    settings.file_name.clone()
+                };
+                let name_field =
+                    NodeField::string("file-name", effective_name)
+                        .show_label(false)
+                        .icon("file-text")
+                        .placeholder("File name")
+                        .max_len(120)
+                        .dimmed(name_wired)
+                        .tooltip(if name_wired {
+                            "File name comes from the connected Name input"
+                        } else {
+                            "Saved file name (without extension). Connect Name to drive it"
+                        })
+                        .on_change({
+                            let view = view.clone();
+                            let settings = settings.clone();
+                            move |next, _, cx| {
+                                if name_wired {
+                                    return;
+                                }
+                                let mut next_settings = settings.clone();
+                                next_settings.auto_save_path = next_settings
+                                    .auto_save_path
+                                    .as_deref()
+                                    .map(|p| {
+                                        duckx_core::OutputSettings::path_with_file_name(
+                                            std::path::Path::new(p),
+                                            &next,
+                                        )
+                                        .to_string_lossy()
+                                        .into_owned()
+                                    });
+                                next_settings.file_name = next;
+                                view.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        NodeParams::ImageOutput(next_settings),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                card = card.child(
+                    NodeField::row("output-name-format")
+                        .child(name_field)
+                        .fixed_child(format_field),
+                );
                 // Status / progress line.
                 let mut showed_idle_dims = false;
                 if let Some(sink) = sink {

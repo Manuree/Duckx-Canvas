@@ -647,6 +647,7 @@ const NODE_LEVELS: &[SocketDef] = &[
 
 const NODE_IMAGE_OUTPUT: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::NAME, SocketType::Text),
     s_out(SocketKey::IMAGE, SocketType::Image),
     s_out(SocketKey::WIDTH, SocketType::Number),
     s_out(SocketKey::HEIGHT, SocketType::Number),

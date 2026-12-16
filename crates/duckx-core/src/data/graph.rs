@@ -652,6 +652,29 @@ impl Document {
         self.eval_lightweight_inner(id, socket, &mut stack)
     }
 
+    /// File name (no extension) an Output Image sink saves under: the wired name
+    /// input when present, otherwise the authored file_name. None keeps the chosen path as is.
+    pub fn output_file_name(&self, id: ObjectId) -> Option<String> {
+        let Some(Payload::Node(node)) = self.object_payload(id) else {
+            return None;
+        };
+        let NodeParams::ImageOutput(settings) = &node.params else {
+            return None;
+        };
+        if self.effective_input(id, SocketKey::NAME).is_some() {
+            if let Some(ScalarValue::Text(text)) =
+                self.eval_lightweight_output_input(id, SocketKey::NAME)
+            {
+                return crate::data::OutputSettings::sanitize_file_stem(&text);
+            }
+        }
+        crate::data::OutputSettings::sanitize_file_stem(&settings.file_name)
+    }
+
+    fn eval_lightweight_output_input(&self, id: ObjectId, socket: SocketKey) -> Option<ScalarValue> {
+        let (src, sock) = self.effective_input(id, socket)?;
+        self.eval_lightweight_output(src, sock)
+    }
     fn eval_lightweight_inner(
         &self,
         id: ObjectId,

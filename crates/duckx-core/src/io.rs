@@ -2290,6 +2290,7 @@ mod tests {
                         format: crate::data::OutputImageFormat::Tiff,
                         auto_save_enabled: true,
                         auto_save_path: Some("renders/final.tif".to_string()),
+                        file_name: String::new(),
                     }),
                     false,
                 ),
@@ -2938,6 +2939,7 @@ mod tests {
                     enabled: false,
                     path: Some("exports/render.exr".to_string()),
                 },
+                file_name: String::new(),
             }),
         )
         .unwrap();
@@ -3081,7 +3083,7 @@ mod tests {
     fn text_draw_line_code_markdown_bookmark_todo_scheduled_ascii_copyfiles_comic_round_trip() {
         let mut doc = Document::new();
 
-        let mut text = Text::new("hello\nสวัสดี");
+        let mut text = Text::new("hello\nà¸ªà¸§à¸±à¸ªà¸”à¸µ");
         text.italic = true;
         text.align = TextAlign::Center;
         text.set_range_color(0..5, Rgba::new(0.9, 0.1, 0.1, 1.0));

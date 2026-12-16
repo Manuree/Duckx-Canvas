@@ -1706,6 +1706,7 @@ impl Editor {
             return;
         }
 
+        let named = self.session.document().output_file_name(sink_id);
         let (resolution, save_path, force_task_manager) = match lane {
             NodeJobLane::Preview => {
                 // If preview is 100% AND auto_save is enabled and valid, save directly during this full-res pass
@@ -1719,7 +1720,10 @@ impl Editor {
                     let (resolved, ok) =
                         resolve_auto_save_path(stored, self.doc_io.path.as_deref());
                     if ok {
-                        direct_save = Some(resolved);
+                        direct_save = Some(match named {
+                            Some(ref n) => OutputSettings::path_with_file_name(&resolved, n),
+                            None => resolved,
+                        });
                     }
                 }
                 (
@@ -1741,6 +1745,10 @@ impl Editor {
                     );
                     return;
                 }
+                let resolved = match named {
+                    Some(ref n) => OutputSettings::path_with_file_name(&resolved, n),
+                    None => resolved,
+                };
                 (EvalResolution::Full, Some(resolved), true)
             }
             NodeJobLane::Place => (EvalResolution::Full, None, false),
@@ -1949,7 +1957,7 @@ impl Editor {
                     let status = if targets.is_empty() {
                         format!("{total_contours} contour(s)")
                     } else {
-                        format!("{total_contours} contour(s) → {} path(s)", targets.len())
+                        format!("{total_contours} contour(s) â†’ {} path(s)", targets.len())
                     };
                     self.nodes.outline_status.insert(node_id, status);
                 }
@@ -2009,7 +2017,7 @@ impl Editor {
                     let status = if targets.is_empty() {
                         format!("{contours} contour(s)")
                     } else {
-                        format!("{contours} contour(s) → {} path(s)", targets.len())
+                        format!("{contours} contour(s) â†’ {} path(s)", targets.len())
                     };
                     self.nodes.fill_stroke_status.insert(node_id, status);
                 }
@@ -2979,6 +2987,7 @@ impl Editor {
             })
             .unwrap_or_else(|| PathBuf::from("."));
         let default_ext = sink_format.extension();
+        let wired_name = self.session.document().output_file_name(sink_id);
         let suggested = {
             let existing_stem = existing_path
                 .as_deref()
@@ -2986,7 +2995,10 @@ impl Editor {
                 .and_then(|s| s.to_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let base = existing_stem
+            let base = wired_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(existing_stem)
                 .or_else(|| {
                     self.session
                         .document()
@@ -3035,6 +3047,13 @@ impl Editor {
                     );
                 } else {
                     this.nodes.sinks.entry(sink_id).or_default().auto_save_error = None;
+                }
+                if let Some(stem) = chosen
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(OutputSettings::sanitize_file_stem)
+                {
+                    settings.file_name = stem;
                 }
                 settings.auto_save_path = Some(normalized);
                 let _ = this.session.exec(SetNode {
@@ -3145,6 +3164,7 @@ mod tests {
             format: OutputImageFormat::Tiff,
             auto_save_enabled: false,
             auto_save_path: Some("out.tif".into()),
+            file_name: String::new(),
         });
         assert!(
             session

@@ -144,6 +144,8 @@ pub(crate) struct V2OutputSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) format: Option<String>,
     pub(crate) auto_save: V2AutoSaveSettings,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) file_name: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -883,6 +885,7 @@ pub(crate) fn node_to_serde_parts(
                         enabled: settings.auto_save_enabled,
                         path: settings.auto_save_path.clone(),
                     },
+                    file_name: settings.file_name.clone(),
                 }),
             )
         }
@@ -1330,6 +1333,7 @@ pub(crate) fn node_from_serde_parts(
                 format,
                 auto_save_enabled: out.auto_save.enabled,
                 auto_save_path: out.auto_save.path,
+                file_name: out.file_name,
             })
         }
         NodeKind::Value => {

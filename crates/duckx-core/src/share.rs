@@ -2137,6 +2137,7 @@ fn wire_params_into_node(
             format: format.into(),
             auto_save_enabled: false,
             auto_save_path: None,
+            file_name: String::new(),
         }),
         WireNodeParamsV1::Value { value } => NodeParams::Value { value },
         WireNodeParamsV1::Math { op, a, b } => NodeParams::Math {
@@ -2534,6 +2535,7 @@ mod tests {
                     format: OutputImageFormat::Tiff,
                     auto_save_enabled: true,
                     auto_save_path: Some("/tmp/secret/render.tif".into()),
+                    file_name: String::new(),
                 }),
             ),
             ("Value", NodeParams::Value { value: 3.25 }),
@@ -3173,6 +3175,7 @@ mod tests {
                 NodeParams::ImageOutput(OutputSettings {
                     auto_save_enabled: true,
                     auto_save_path: Some("C:\\Users\\Alice\\out.png".into()),
+                    file_name: String::new(),
                     ..OutputSettings::default()
                 }),
                 false,
