@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use crate::ObjectId;
+use crate::data::math_nodes::MapRangeInterpolation;
 use crate::data::node_payload::{
     ChannelMode, MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNELS, NodeParams, VectorXyMode,
 };
@@ -52,6 +53,17 @@ impl SocketKey {
     pub const VALUE: Self = Self("value");
     pub const A: Self = Self("a");
     pub const B: Self = Self("b");
+    pub const C: Self = Self("c");
+    pub const VECTOR_A: Self = Self("vec_a");
+    pub const VECTOR_B: Self = Self("vec_b");
+    pub const VECTOR_C: Self = Self("vec_c");
+    pub const FROM_MIN: Self = Self("from_min");
+    pub const FROM_MAX: Self = Self("from_max");
+    pub const TO_MIN: Self = Self("to_min");
+    pub const TO_MAX: Self = Self("to_max");
+    pub const STEPS: Self = Self("steps");
+    pub const MIN: Self = Self("min");
+    pub const MAX: Self = Self("max");
     pub const RESULT: Self = Self("result");
     pub const R: Self = Self("r");
     pub const G: Self = Self("g");
@@ -75,6 +87,10 @@ impl SocketKey {
     pub const INPUT: Self = Self("input");
     pub const ROTATION: Self = Self("rotation");
     pub const SCALE: Self = Self("scale");
+    pub const COLUMNS: Self = Self("columns");
+    pub const ROWS: Self = Self("rows");
+    pub const OFFSET_X: Self = Self("offset_x");
+    pub const OFFSET_Y: Self = Self("offset_y");
     pub const SEED: Self = Self("seed");
     pub const Z: Self = Self("z");
     pub const OCTAVES: Self = Self("octaves");
@@ -225,6 +241,17 @@ impl SocketKey {
             "value" => "Value",
             "a" => "A",
             "b" => "B",
+            "c" => "C",
+            "vec_a" => "Vector A",
+            "vec_b" => "Vector B",
+            "vec_c" => "Vector C",
+            "from_min" => "From Min",
+            "from_max" => "From Max",
+            "to_min" => "To Min",
+            "to_max" => "To Max",
+            "steps" => "Steps",
+            "min" => "Min",
+            "max" => "Max",
             "result" => "Result",
             "r" => "R",
             "g" => "G",
@@ -248,6 +275,10 @@ impl SocketKey {
             "input" => "Input",
             "rotation" => "Rotation",
             "scale" => "Scale",
+            "columns" => "Columns",
+            "rows" => "Rows",
+            "offset_x" => "Offset X",
+            "offset_y" => "Offset Y",
             "seed" => "Seed",
             "z" => "Z",
             "octaves" => "Octaves",
@@ -322,6 +353,17 @@ impl SocketKey {
             "value" => Some(Self::VALUE),
             "a" => Some(Self::A),
             "b" => Some(Self::B),
+            "c" => Some(Self::C),
+            "vec_a" => Some(Self::VECTOR_A),
+            "vec_b" => Some(Self::VECTOR_B),
+            "vec_c" => Some(Self::VECTOR_C),
+            "from_min" => Some(Self::FROM_MIN),
+            "from_max" => Some(Self::FROM_MAX),
+            "to_min" => Some(Self::TO_MIN),
+            "to_max" => Some(Self::TO_MAX),
+            "steps" => Some(Self::STEPS),
+            "min" => Some(Self::MIN),
+            "max" => Some(Self::MAX),
             "result" => Some(Self::RESULT),
             "r" => Some(Self::R),
             "g" => Some(Self::G),
@@ -345,6 +387,10 @@ impl SocketKey {
             "input" => Some(Self::INPUT),
             "rotation" => Some(Self::ROTATION),
             "scale" => Some(Self::SCALE),
+            "columns" => Some(Self::COLUMNS),
+            "rows" => Some(Self::ROWS),
+            "offset_x" => Some(Self::OFFSET_X),
+            "offset_y" => Some(Self::OFFSET_Y),
             "seed" => Some(Self::SEED),
             "z" => Some(Self::Z),
             "octaves" => Some(Self::OCTAVES),
@@ -544,8 +590,9 @@ pub struct SocketDef {
     /// When false, a second connection into this input is rejected.
     #[serde(default)]
     pub multi: bool,
-    /// A number input that also accepts an image. The image replaces the
-    /// number per pixel: white is full, black and transparent are zero.
+    /// A number or vector input that also accepts an image. For numbers, the
+    /// image replaces the value per pixel (white is full, black/transparent is zero).
+    /// For vectors, the image RGB channels supply the per-pixel vector.
     #[serde(default)]
     pub mask: bool,
 }
@@ -564,6 +611,16 @@ const fn s_in_mask(key: SocketKey) -> SocketDef {
     SocketDef {
         key,
         ty: SocketType::Number,
+        dir: SocketDir::In,
+        multi: false,
+        mask: true,
+    }
+}
+
+const fn s_in_vec_mask(key: SocketKey) -> SocketDef {
+    SocketDef {
+        key,
+        ty: SocketType::Vec2,
         dir: SocketDir::In,
         multi: false,
         mask: true,
@@ -687,6 +744,18 @@ const NODE_RGB_COLOR: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
+const NODE_COLOR: &[SocketDef] = &[
+    s_out(SocketKey::COLOR, SocketType::Color),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_COLOR_RAMP: &[SocketDef] = &[
+    s_in_mask(SocketKey::FACTOR),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::COLOR, SocketType::Color),
+    s_out(SocketKey::ALPHA, SocketType::Image),
+];
+
 const NODE_CHANNELS_SEPARATE_ALL: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_out(SocketKey::R, SocketType::Image),
@@ -803,10 +872,112 @@ const NODE_TRANSFORM: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
-const NODE_MATH: &[SocketDef] = &[
-    s_in(SocketKey::A, SocketType::Number),
-    s_in(SocketKey::B, SocketType::Number),
+const NODE_TILE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::COLUMNS, SocketType::Number),
+    s_in(SocketKey::ROWS, SocketType::Number),
+    s_in(SocketKey::OFFSET_X, SocketType::Number),
+    s_in(SocketKey::OFFSET_Y, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_MATH_1: &[SocketDef] = &[
+    s_in_mask(SocketKey::A),
     s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_MATH_2: &[SocketDef] = &[
+    s_in_mask(SocketKey::A),
+    s_in_mask(SocketKey::B),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_MATH_3: &[SocketDef] = &[
+    s_in_mask(SocketKey::A),
+    s_in_mask(SocketKey::B),
+    s_in_mask(SocketKey::C),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_1_IMG: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_out(SocketKey::VECTOR, SocketType::Vec2),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_1_SCALAR_OUT: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_1_SCALE: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_in_mask(SocketKey::SCALE),
+    s_out(SocketKey::VECTOR, SocketType::Vec2),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_2_IMG: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_in_vec_mask(SocketKey::VECTOR_B),
+    s_out(SocketKey::VECTOR, SocketType::Vec2),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_2_SCALAR_OUT: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_in_vec_mask(SocketKey::VECTOR_B),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_2_SCALE: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_in_vec_mask(SocketKey::VECTOR_B),
+    s_in_mask(SocketKey::SCALE),
+    s_out(SocketKey::VECTOR, SocketType::Vec2),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VMATH_3_IMG: &[SocketDef] = &[
+    s_in_vec_mask(SocketKey::VECTOR_A),
+    s_in_vec_mask(SocketKey::VECTOR_B),
+    s_in_vec_mask(SocketKey::VECTOR_C),
+    s_out(SocketKey::VECTOR, SocketType::Vec2),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_MAP_RANGE: &[SocketDef] = &[
+    s_in_mask(SocketKey::VALUE),
+    s_in_mask(SocketKey::FROM_MIN),
+    s_in_mask(SocketKey::FROM_MAX),
+    s_in_mask(SocketKey::TO_MIN),
+    s_in_mask(SocketKey::TO_MAX),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_MAP_RANGE_STEPPED: &[SocketDef] = &[
+    s_in_mask(SocketKey::VALUE),
+    s_in_mask(SocketKey::FROM_MIN),
+    s_in_mask(SocketKey::FROM_MAX),
+    s_in_mask(SocketKey::TO_MIN),
+    s_in_mask(SocketKey::TO_MAX),
+    s_in_mask(SocketKey::STEPS),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_CLAMP: &[SocketDef] = &[
+    s_in_mask(SocketKey::VALUE),
+    s_in_mask(SocketKey::MIN),
+    s_in_mask(SocketKey::MAX),
+    s_out(SocketKey::RESULT, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
 const NODE_VECTOR_SEPARATE: &[SocketDef] = &[
@@ -886,6 +1057,8 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::ImageInput { .. } => Cow::Borrowed(NODE_IMAGE_INPUT),
         NodeParams::Blank { .. } => Cow::Borrowed(NODE_BLANK),
         NodeParams::RgbColor { .. } => Cow::Borrowed(NODE_RGB_COLOR),
+        NodeParams::Color { .. } => Cow::Borrowed(NODE_COLOR),
+        NodeParams::ColorRamp(_) => Cow::Borrowed(NODE_COLOR_RAMP),
         NodeParams::Channels {
             mode,
             custom_channels,
@@ -913,9 +1086,28 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         }
         NodeParams::Mix { .. } => Cow::Borrowed(NODE_MIX),
         NodeParams::Transform { .. } => Cow::Borrowed(NODE_TRANSFORM),
+        NodeParams::Tile { .. } => Cow::Borrowed(NODE_TILE),
         NodeParams::DepthOfField { .. } => Cow::Borrowed(NODE_DEPTH_OF_FIELD),
         NodeParams::Noise(_) => Cow::Borrowed(NODE_NOISE),
-        NodeParams::Math { .. } => Cow::Borrowed(NODE_MATH),
+        NodeParams::Math { op, .. } => Cow::Borrowed(match op.arity() {
+            1 => NODE_MATH_1,
+            3 => NODE_MATH_3,
+            _ => NODE_MATH_2,
+        }),
+        NodeParams::VectorMath { op, .. } => Cow::Borrowed(match (op.vector_arity(), op.uses_scale(), op.is_scalar_output()) {
+            (1, true, _) => NODE_VMATH_1_SCALE,
+            (1, false, true) => NODE_VMATH_1_SCALAR_OUT,
+            (1, false, false) => NODE_VMATH_1_IMG,
+            (3, _, _) => NODE_VMATH_3_IMG,
+            (_, true, _) => NODE_VMATH_2_SCALE,
+            (_, false, true) => NODE_VMATH_2_SCALAR_OUT,
+            _ => NODE_VMATH_2_IMG,
+        }),
+        NodeParams::MapRange { interpolation, .. } => Cow::Borrowed(match interpolation {
+            MapRangeInterpolation::Stepped => NODE_MAP_RANGE_STEPPED,
+            _ => NODE_MAP_RANGE,
+        }),
+        NodeParams::Clamp { .. } => Cow::Borrowed(NODE_CLAMP),
         NodeParams::VectorXy { mode, .. } => Cow::Borrowed(match mode {
             VectorXyMode::Separate => NODE_VECTOR_SEPARATE,
             VectorXyMode::Combine => NODE_VECTOR_COMBINE,
@@ -960,5 +1152,5 @@ pub fn input_accepts(from: SocketType, to: &SocketDef) -> bool {
     if from == to.ty {
         return true;
     }
-    to.mask && from == SocketType::Image && to.ty == SocketType::Number
+    to.mask && from == SocketType::Image && matches!(to.ty, SocketType::Number | SocketType::Vec2)
 }

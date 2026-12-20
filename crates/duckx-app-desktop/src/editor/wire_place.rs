@@ -381,7 +381,7 @@ fn kind_accepts(kind: NodeKind, ty: SocketType) -> bool {
     let node = NodePayload::new(kind);
     node_socket_defs(&node.params)
         .iter()
-        .any(|def| def.dir == SocketDir::In && def.ty == ty)
+        .any(|def| def.dir == SocketDir::In && duckx_core::input_accepts(ty, def))
 }
 
 fn node_items_for_socket(ty: SocketType) -> Vec<DropdownItem> {

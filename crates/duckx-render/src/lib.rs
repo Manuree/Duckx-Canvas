@@ -15,6 +15,7 @@ mod fill_stroke;
 pub mod image_export;
 mod image_ops;
 mod masked_image;
+mod math_ops;
 mod multichannel;
 mod node_eval;
 mod node_ops;
@@ -24,6 +25,7 @@ mod svg;
 mod tessellate;
 mod text_engine;
 mod text_outline;
+mod tile;
 
 pub use alpha::{
     GPU_IMAGE_EDGE_PAD, MAX_PADDED_GPU_EDGE, bleed_bgra_transparent_rgb, fit_thumbnail_dimensions,
@@ -50,7 +52,8 @@ pub use masked_image::{
     rasterize_masked_image,
 };
 pub use multichannel::{
-    decode_image_bytes, image_dimensions_from_bytes, is_exr_bytes, is_tiff_bytes,
+    ImageMetadata, decode_image_bytes, image_dimensions_from_bytes, inspect_image_metadata,
+    inspect_image_metadata_from_path, is_exr_bytes, is_tiff_bytes,
 };
 pub use node_eval::{
     CustomNodeEvalInput, CustomNodeExecutor, EvalNodeSpec, EvalResolution, NodeEvalEngine,

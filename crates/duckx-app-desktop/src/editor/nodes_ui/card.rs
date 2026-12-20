@@ -116,9 +116,9 @@ impl Editor {
                 .is_none_or(|scope| duckx_core::in_edit_scope(doc, obj_id, scope));
         if node.kind() == NodeKind::NodeGroup && editable {
             let enter = view.clone();
-            card = card.on_double_click(move |_, cx| {
+            card = card.on_double_click(move |window, cx| {
                 enter.update(cx, |this, cx| {
-                    this.enter_group_level(obj_id, None, cx);
+                    this.enter_group_level(obj_id, None, window, cx);
                 });
             });
         }

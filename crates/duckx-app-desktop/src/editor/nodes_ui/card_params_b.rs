@@ -11,6 +11,19 @@ impl Editor {
         let doc = ctx.doc;
         let view = ctx.view;
         match &node.params {
+            NodeParams::Color {
+                r,
+                g,
+                b,
+                a,
+                is_gradient,
+                gradient,
+            } => {
+                card = self.populate_color_card(card, ctx, *r, *g, *b, *a, *is_gradient, gradient);
+            }
+            NodeParams::ColorRamp(ramp) => {
+                card = self.populate_color_ramp_card(card, ctx, ramp);
+            }
             NodeParams::RgbColor { r, g, b } => {
                 let (r, g, b) = (*r, *g, *b);
                 let eff_r = effective_scalar_input(doc, obj_id, SocketKey::R, r);
@@ -1165,6 +1178,15 @@ impl Editor {
                             }),
                     );
             }
+            NodeParams::VectorMath { .. } => {
+                card = self.populate_vector_math_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::MapRange { .. } => {
+                card = self.populate_map_range_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::Clamp { .. } => {
+                card = self.populate_clamp_card(card, obj_id, &node.params, doc, view);
+            }
             NodeParams::VectorXy { mode, x, y } => {
                 let (mode, x, y) = (*mode, *x, *y);
                 let eff_x = effective_scalar_input(doc, obj_id, SocketKey::X, x);
@@ -2219,6 +2241,9 @@ impl Editor {
             }
             NodeParams::Noise(params) => {
                 card = populate_noise_card(card, obj_id, *params, doc, view, self);
+            }
+            NodeParams::Tile { .. } => {
+                card = self.populate_tile_card(card, obj_id, &node.params, doc, view);
             }
             _ => {}
         }

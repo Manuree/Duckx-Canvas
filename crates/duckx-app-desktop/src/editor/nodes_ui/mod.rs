@@ -10,15 +10,17 @@ use std::rc::Rc;
 
 use duckx_core::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
-    BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomParamKind, FilterMode,
+    BlendMode, BokehShape, ChannelMode, ClampMode, ColorRampColorMode, ColorRampHueInterpolation,
+    ColorRampInterpolation, ColorRampParams, CustomNodeData, CustomParamKind, FilterMode,
     GroupPortValue, LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
-    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeKind, NodeParams,
-    NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric, NoiseParams,
-    ObjectId, OutputImageFormat, Payload, PreviewResolution, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
-    ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, ToolKind, Vec2, VectorXyMode,
-    WorleyFeature, default_blend_layer_name, default_custom_channel_name,
-    nearest_node_group_parent, next_blend_layer_name, next_custom_channel_name,
-    resolved_blend_layer_name,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MapRangeInterpolation, MathOp, NodeCategory,
+    NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind,
+    NoiseMetric, NoiseParams, ObjectId, OutputImageFormat, Payload, PreviewResolution,
+    RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType,
+    TILE_COUNT_MAX, TILE_COUNT_MIN, TileSizeMode, ToolKind, Vec2, VectorMathOp, VectorSpace,
+    VectorXyMode, WorleyFeature, default_blend_layer_name, default_custom_channel_name,
+    eval_clamp, eval_map_range, nearest_node_group_parent, next_blend_layer_name,
+    next_custom_channel_name, resolved_blend_layer_name, tile_count_from_number, tile_output_size,
 };
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, InteractiveElement,
@@ -46,8 +48,11 @@ use crate::project::object_key;
 
 mod bar;
 mod card;
+mod card_color_ramp;
+mod card_math;
 mod card_params_a;
 mod card_params_b;
+mod card_tile;
 mod pin;
 mod popovers;
 
@@ -170,17 +175,6 @@ pub(super) fn node_card_paint_order<T>(
     }
     back.extend(front);
     back
-}
-
-/// Operator buttons on the Math node. Tabler outline icons, icon-only.
-pub(super) fn math_op_segment(op: MathOp) -> SegmentedOption {
-    let (icon, tip) = match op {
-        MathOp::Add => ("plus", "Add"),
-        MathOp::Sub => ("minus", "Subtract"),
-        MathOp::Mul => ("x", "Multiply"),
-        MathOp::Div => ("divide", "Divide"),
-    };
-    SegmentedOption::icon_only(icon).tooltip(tip)
 }
 
 pub(super) fn blank_params(

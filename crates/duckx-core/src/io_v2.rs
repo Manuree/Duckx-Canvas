@@ -19,11 +19,15 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
-    BlendMode, BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort,
-    GroupPortNumberConfig, GroupPortValue, LensEffects, LogicOp, MathOp, NodeGroupData, NodeKind,
+    BlendMode, BokehShape, ChannelMode, ClampMode, ColorRampColorMode, ColorRampHueInterpolation,
+    ColorRampInterpolation, ColorRampParams, ColorRampStop, CustomNodeData,
+    DEFAULT_COLOR_RAMP_FACTOR, Document, FilterMode, GroupPort,
+    GroupPortNumberConfig, GroupPortValue, LensEffects, LogicOp, MapRangeInterpolation, MathOp,
+    NodeGroupData, NodeKind,
     NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric,
     NoiseParams, OutputSettings, Payload, PreviewResolution, RASTER_SCALE_DEFAULT, ResizeFilter,
-    ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode, WorleyFeature,
+    ResizeFit, SocketDir, SocketKey, SocketType, TileSizeMode, VectorMathOp, VectorSpace,
+    VectorXyMode, WorleyFeature,
     default_blend_layer_name, sanitize_raster_scale,
 };
 use crate::io::{
@@ -335,6 +339,60 @@ pub(crate) struct V2MathParams {
     pub(crate) op: String,
     pub(crate) a: f32,
     pub(crate) b: f32,
+    #[serde(default)]
+    pub(crate) c: f32,
+    #[serde(default)]
+    pub(crate) clamp: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2VectorMathParams {
+    pub(crate) op: String,
+    #[serde(default = "default_vector_space")]
+    pub(crate) space: String,
+    pub(crate) a: [f32; 3],
+    pub(crate) b: [f32; 3],
+    #[serde(default)]
+    pub(crate) c: [f32; 3],
+    #[serde(default = "default_one")]
+    pub(crate) scale: f32,
+}
+
+fn default_vector_space() -> String {
+    VectorSpace::Unit.as_str().to_string()
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_steps() -> f32 {
+    4.0
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2MapRangeParams {
+    pub(crate) interpolation: String,
+    #[serde(default = "default_true")]
+    pub(crate) clamp: bool,
+    pub(crate) value: f32,
+    pub(crate) from_min: f32,
+    pub(crate) from_max: f32,
+    pub(crate) to_min: f32,
+    pub(crate) to_max: f32,
+    #[serde(default = "default_steps")]
+    pub(crate) steps: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ClampParams {
+    pub(crate) mode: String,
+    pub(crate) value: f32,
+    pub(crate) min: f32,
+    pub(crate) max: f32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -349,6 +407,87 @@ pub(crate) struct V2RgbParams {
     pub(crate) r: f32,
     pub(crate) g: f32,
     pub(crate) b: f32,
+}
+
+fn default_color_channel_half() -> f32 {
+    0.5
+}
+
+fn default_color_alpha_one() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorParams {
+    #[serde(default = "default_color_channel_half")]
+    pub(crate) r: f32,
+    #[serde(default = "default_color_channel_half")]
+    pub(crate) g: f32,
+    #[serde(default = "default_color_channel_half")]
+    pub(crate) b: f32,
+    #[serde(default = "default_color_alpha_one")]
+    pub(crate) a: f32,
+    #[serde(default)]
+    pub(crate) is_gradient: bool,
+    #[serde(default)]
+    pub(crate) gradient: Option<V2BlankGradient>,
+}
+
+fn default_color_ramp_color_mode() -> String {
+    ColorRampColorMode::Rgb.as_str().to_string()
+}
+
+fn default_color_ramp_interpolation() -> String {
+    ColorRampInterpolation::Linear.as_str().to_string()
+}
+
+fn default_color_ramp_hue_interpolation() -> String {
+    ColorRampHueInterpolation::Near.as_str().to_string()
+}
+
+fn default_color_ramp_factor() -> f32 {
+    DEFAULT_COLOR_RAMP_FACTOR
+}
+
+fn default_color_ramp_stops() -> Vec<V2ColorRampStop> {
+    ColorRampParams::default()
+        .stops
+        .into_iter()
+        .map(|s| V2ColorRampStop {
+            position: s.position,
+            r: s.r,
+            g: s.g,
+            b: s.b,
+            a: s.a,
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorRampStop {
+    pub(crate) position: f32,
+    pub(crate) r: f32,
+    pub(crate) g: f32,
+    pub(crate) b: f32,
+    #[serde(default = "default_color_alpha_one")]
+    pub(crate) a: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorRampParams {
+    #[serde(default = "default_color_ramp_color_mode")]
+    pub(crate) color_mode: String,
+    #[serde(default = "default_color_ramp_interpolation")]
+    pub(crate) interpolation: String,
+    #[serde(default = "default_color_ramp_hue_interpolation")]
+    pub(crate) hue_interpolation: String,
+    #[serde(default = "default_color_ramp_factor")]
+    pub(crate) factor: f32,
+    #[serde(default = "default_color_ramp_stops")]
+    pub(crate) stops: Vec<V2ColorRampStop>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -594,6 +733,18 @@ pub(crate) struct V2TransformParams {
     pub(crate) y: f32,
     pub(crate) rotation: f32,
     pub(crate) scale: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TileParams {
+    pub(crate) size_mode: String,
+    pub(crate) columns: u32,
+    pub(crate) rows: u32,
+    pub(crate) mirror_x: bool,
+    pub(crate) mirror_y: bool,
+    pub(crate) offset_x: f32,
+    pub(crate) offset_y: f32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -893,13 +1044,72 @@ pub(crate) fn node_to_serde_parts(
             serde_json::to_value(V2ValueParams { value: *value }).expect("serialize value"),
             None,
         ),
-        NodeParams::Math { op, a, b } => (
+        NodeParams::Math { op, a, b, c, clamp } => (
             serde_json::to_value(V2MathParams {
                 op: op.as_str().to_string(),
                 a: *a,
                 b: *b,
+                c: *c,
+                clamp: *clamp,
             })
             .expect("serialize math"),
+            None,
+        ),
+        NodeParams::VectorMath {
+            op,
+            space,
+            a,
+            b,
+            c,
+            scale,
+        } => (
+            serde_json::to_value(V2VectorMathParams {
+                op: op.as_str().to_string(),
+                space: space.as_str().to_string(),
+                a: *a,
+                b: *b,
+                c: *c,
+                scale: *scale,
+            })
+            .expect("serialize vector_math"),
+            None,
+        ),
+        NodeParams::MapRange {
+            interpolation,
+            clamp,
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+        } => (
+            serde_json::to_value(V2MapRangeParams {
+                interpolation: interpolation.as_str().to_string(),
+                clamp: *clamp,
+                value: *value,
+                from_min: *from_min,
+                from_max: *from_max,
+                to_min: *to_min,
+                to_max: *to_max,
+                steps: *steps,
+            })
+            .expect("serialize map_range"),
+            None,
+        ),
+        NodeParams::Clamp {
+            mode,
+            value,
+            min,
+            max,
+        } => (
+            serde_json::to_value(V2ClampParams {
+                mode: mode.as_str().to_string(),
+                value: *value,
+                min: *min,
+                max: *max,
+            })
+            .expect("serialize clamp"),
             None,
         ),
         NodeParams::Output | NodeParams::Sum | NodeParams::GroupInput | NodeParams::GroupOutput => {
@@ -1009,6 +1219,46 @@ pub(crate) fn node_to_serde_parts(
                 b: *b,
             })
             .expect("serialize rgb"),
+            None,
+        ),
+        NodeParams::Color {
+            r,
+            g,
+            b,
+            a,
+            is_gradient,
+            gradient,
+        } => (
+            serde_json::to_value(V2ColorParams {
+                r: *r,
+                g: *g,
+                b: *b,
+                a: *a,
+                is_gradient: *is_gradient,
+                gradient: Some(blank_gradient_to_v2(gradient)),
+            })
+            .expect("serialize color"),
+            None,
+        ),
+        NodeParams::ColorRamp(ramp) => (
+            serde_json::to_value(V2ColorRampParams {
+                color_mode: ramp.color_mode.as_str().to_string(),
+                interpolation: ramp.interpolation.as_str().to_string(),
+                hue_interpolation: ramp.hue_interpolation.as_str().to_string(),
+                factor: ramp.factor,
+                stops: ramp
+                    .stops
+                    .iter()
+                    .map(|s| V2ColorRampStop {
+                        position: s.position,
+                        r: s.r,
+                        g: s.g,
+                        b: s.b,
+                        a: s.a,
+                    })
+                    .collect(),
+            })
+            .expect("serialize color_ramp"),
             None,
         ),
         NodeParams::Channels {
@@ -1200,6 +1450,27 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize transform"),
             None,
         ),
+        NodeParams::Tile {
+            size_mode,
+            columns,
+            rows,
+            mirror_x,
+            mirror_y,
+            offset_x,
+            offset_y,
+        } => (
+            serde_json::to_value(V2TileParams {
+                size_mode: size_mode.as_str().to_string(),
+                columns: *columns,
+                rows: *rows,
+                mirror_x: *mirror_x,
+                mirror_y: *mirror_y,
+                offset_x: *offset_x,
+                offset_y: *offset_y,
+            })
+            .expect("serialize tile"),
+            None,
+        ),
         NodeParams::VectorXy { mode, x, y } => (
             serde_json::to_value(V2VectorParams {
                 mode: mode.as_str().to_string(),
@@ -1343,7 +1614,53 @@ pub(crate) fn node_from_serde_parts(
         NodeKind::Math => {
             let p: V2MathParams = serde_json::from_value(params_val)?;
             let op = MathOp::parse(&p.op).ok_or(IoError::Invalid("unknown math op"))?;
-            NodeParams::Math { op, a: p.a, b: p.b }
+            NodeParams::Math {
+                op,
+                a: p.a,
+                b: p.b,
+                c: p.c,
+                clamp: p.clamp,
+            }
+        }
+        NodeKind::VectorMath => {
+            let p: V2VectorMathParams = serde_json::from_value(params_val)?;
+            let op =
+                VectorMathOp::parse(&p.op).ok_or(IoError::Invalid("unknown vector math op"))?;
+            let space =
+                VectorSpace::parse(&p.space).ok_or(IoError::Invalid("unknown vector space"))?;
+            NodeParams::VectorMath {
+                op,
+                space,
+                a: p.a,
+                b: p.b,
+                c: p.c,
+                scale: p.scale,
+            }
+        }
+        NodeKind::MapRange => {
+            let p: V2MapRangeParams = serde_json::from_value(params_val)?;
+            let interpolation = MapRangeInterpolation::parse(&p.interpolation)
+                .ok_or(IoError::Invalid("unknown map range interpolation"))?;
+            NodeParams::MapRange {
+                interpolation,
+                clamp: p.clamp,
+                value: p.value,
+                from_min: p.from_min,
+                from_max: p.from_max,
+                to_min: p.to_min,
+                to_max: p.to_max,
+                steps: p.steps,
+            }
+        }
+        NodeKind::Clamp => {
+            let p: V2ClampParams = serde_json::from_value(params_val)?;
+            let mode = ClampMode::parse(&p.mode).ok_or(IoError::Invalid("unknown clamp mode"))?;
+            NodeParams::Clamp {
+                mode,
+                value: p.value,
+                min: p.min,
+                max: p.max,
+            }
         }
         NodeKind::Output => {
             let _: V2EmptyParams = serde_json::from_value(params_val)?;
@@ -1377,6 +1694,41 @@ pub(crate) fn node_from_serde_parts(
                 g: p.g,
                 b: p.b,
             }
+        }
+        NodeKind::Color => {
+            let p: V2ColorParams = serde_json::from_value(params_val)?;
+            let mut params = NodeParams::Color {
+                r: p.r,
+                g: p.g,
+                b: p.b,
+                a: p.a,
+                is_gradient: p.is_gradient,
+                gradient: p.gradient.map(blank_gradient_from_v2).unwrap_or_default(),
+            };
+            params.sanitize();
+            params
+        }
+        NodeKind::ColorRamp => {
+            let p: V2ColorRampParams = serde_json::from_value(params_val)?;
+            let color_mode = ColorRampColorMode::parse(&p.color_mode)
+                .ok_or(IoError::Invalid("unknown color ramp color_mode"))?;
+            let interpolation = ColorRampInterpolation::parse(&p.interpolation)
+                .ok_or(IoError::Invalid("unknown color ramp interpolation"))?;
+            let hue_interpolation = ColorRampHueInterpolation::parse(&p.hue_interpolation)
+                .ok_or(IoError::Invalid("unknown color ramp hue_interpolation"))?;
+            let mut ramp = ColorRampParams {
+                color_mode,
+                interpolation,
+                hue_interpolation,
+                factor: p.factor,
+                stops: p
+                    .stops
+                    .into_iter()
+                    .map(|s| ColorRampStop::new(s.position, s.r, s.g, s.b, s.a))
+                    .collect(),
+            };
+            ramp.sanitize();
+            NodeParams::ColorRamp(ramp)
         }
         NodeKind::Channels => {
             let p: V2ChannelsParams = serde_json::from_value(params_val)?;
@@ -1570,6 +1922,20 @@ pub(crate) fn node_from_serde_parts(
                 y: p.y,
                 rotation: p.rotation,
                 scale: p.scale,
+            }
+        }
+        NodeKind::Tile => {
+            let p: V2TileParams = serde_json::from_value(params_val)?;
+            let size_mode = TileSizeMode::parse(&p.size_mode)
+                .ok_or(IoError::Invalid("unknown tile size mode"))?;
+            NodeParams::Tile {
+                size_mode,
+                columns: p.columns,
+                rows: p.rows,
+                mirror_x: p.mirror_x,
+                mirror_y: p.mirror_y,
+                offset_x: p.offset_x,
+                offset_y: p.offset_y,
             }
         }
         NodeKind::VectorXy => {

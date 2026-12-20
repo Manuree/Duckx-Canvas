@@ -2127,6 +2127,65 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn cli_render_node_tiles_a_noise_node() {
+        let dir = temp_dir("tile_noise_node");
+        let doc_path = dir.join("tile.duckx");
+        let cmd_path = dir.join("tile.json");
+        let out_doc = dir.join("tile-out.duckx");
+        let out_png = dir.join("tiled.png");
+
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_node", "name": "Grain", "kind": "noise", "params": { "width": 128, "height": 128, "tileable": true, "seed": 7, "scale": 4.0 }, "as": "noise" },
+                { "cmd": "add_node", "name": "Tile", "kind": "tile", "params": { "size_mode": "expand", "columns": 5, "rows": 5, "mirror_x": false, "mirror_y": false, "offset_x": 0.0, "offset_y": 0.0 }, "as": "tile" },
+                { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+                { "cmd": "connect_by_keys", "from_key": "$noise", "from_socket": "image", "to_key": "$tile", "to_socket": "image" },
+                { "cmd": "connect_by_keys", "from_key": "$tile", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            out_doc.display().to_string(),
+        ])
+        .expect("exec tile node graph");
+
+        let schema = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:tile".into(),
+            "--json".into(),
+        ])
+        .expect("schema node:tile");
+        assert!(schema.contains("\"kind\": \"tile\""));
+
+        let rendered = run_args(&[
+            "render-node".into(),
+            out_doc.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_png.display().to_string(),
+            "--json".into(),
+        ])
+        .expect("render tiled noise node");
+        let rendered: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(rendered["ok"], true);
+        assert_eq!(rendered["width"], 640);
+        assert_eq!(rendered["height"], 640);
+        assert!(std::fs::read(&out_png).unwrap().starts_with(b"\x89PNG"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn cli_render_node_supports_tiff_exr_jpeg_and_reports_channels() {
         let dir = temp_dir("render_node_formats");
         let doc_path = dir.join("channels.duckx");
@@ -3054,4 +3113,66 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn color_and_color_ramp_schema_and_exec() {
+        let dir = temp_dir("color-ramp-cli");
+        let doc_path = dir.join("ramp.duckx");
+        run_args(&["init".into(), doc_path.display().to_string(), "--json".into()]).unwrap();
+
+        let color_schema = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:color".into(),
+            "--json".into(),
+        ]);
+        assert!(color_schema.is_ok(), "color schema failed: {color_schema:?}");
+        let ramp_schema = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:color_ramp".into(),
+            "--json".into(),
+        ]);
+        assert!(ramp_schema.is_ok(), "color_ramp schema failed: {ramp_schema:?}");
+
+        let cmds = serde_json::json!([
+            { "cmd": "add_node", "name": "C", "kind": "color", "params": { "r": 0.2, "g": 0.4, "b": 0.8, "a": 1.0 }, "as": "c" },
+            { "cmd": "add_node", "name": "R", "kind": "color_ramp", "params": { "color_mode": "hsv", "hue_interpolation": "near", "factor": 0.5, "stops": [ { "position": 0.0, "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }, { "position": 1.0, "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } ] }, "as": "r" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$c", "from_socket": "image", "to_key": "$r", "to_socket": "factor" },
+            { "cmd": "connect_by_keys", "from_key": "$r", "from_socket": "image", "to_key": "$out", "to_socket": "image" }
+        ]);
+        let cmds_path = dir.join("cmds.json");
+        std::fs::write(&cmds_path, serde_json::to_vec(&cmds).unwrap()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--out".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+
+        #[cfg(feature = "render")]
+        {
+            let out_png = dir.join("out.png");
+            run_args(&[
+                "render-node".into(),
+                doc_path.display().to_string(),
+                "--sink".into(),
+                "Out".into(),
+                "--out".into(),
+                out_png.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            assert!(out_png.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

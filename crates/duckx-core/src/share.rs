@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
-    BlendMode, BokehShape, ChannelMode, CustomNodeData, Document, FilterMode, GroupPort,
-    GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects, LogicOp, MathOp,
+    BlendMode, BokehShape, ChannelMode, ColorRampColorMode, ColorRampHueInterpolation,
+    ColorRampInterpolation, ColorRampParams, ColorRampStop, CustomNodeData, Document, FilterMode,
+    GroupPort,
+    ClampMode, GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects, LogicOp, MapRangeInterpolation, MathOp,
     NodeGroupData, NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal,
     NoiseKind, NoiseMetric, NoiseParams, OutputImageFormat, OutputSettings, Payload,
-    PreviewResolution, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, VectorXyMode,
-    WorleyFeature, default_blend_layer_name, is_node_group,
+    PreviewResolution, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, TileSizeMode,
+    VectorMathOp, VectorSpace, VectorXyMode, WorleyFeature, default_blend_layer_name, is_node_group,
 };
 use crate::math::Vec2;
 use crate::{ObjectId, SocketDef};
@@ -1060,13 +1062,15 @@ enum WireMathOpV1 {
     Div,
 }
 
-impl From<MathOp> for WireMathOpV1 {
-    fn from(value: MathOp) -> Self {
+impl TryFrom<MathOp> for WireMathOpV1 {
+    type Error = ();
+    fn try_from(value: MathOp) -> Result<Self, Self::Error> {
         match value {
-            MathOp::Add => Self::Add,
-            MathOp::Sub => Self::Sub,
-            MathOp::Mul => Self::Mul,
-            MathOp::Div => Self::Div,
+            MathOp::Add => Ok(Self::Add),
+            MathOp::Sub => Ok(Self::Sub),
+            MathOp::Mul => Ok(Self::Mul),
+            MathOp::Div => Ok(Self::Div),
+            _ => Err(()),
         }
     }
 }
@@ -1185,6 +1189,15 @@ impl From<WireBlankBackgroundV1> for BlankBackground {
 }
 
 #[derive(Serialize, Deserialize)]
+struct WireColorRampStopV1 {
+    position: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct WireBlankGradientStopV1 {
     position: f32,
     r: f32,
@@ -1639,6 +1652,23 @@ enum WireNodeParamsV1 {
         g: f32,
         b: f32,
     },
+    Color {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        #[serde(default)]
+        is_gradient: bool,
+        #[serde(default)]
+        gradient: Option<WireBlankGradientV1>,
+    },
+    ColorRamp {
+        color_mode: String,
+        interpolation: String,
+        hue_interpolation: String,
+        factor: f32,
+        stops: Vec<WireColorRampStopV1>,
+    },
     Channels {
         mode: WireChannelModeV1,
         custom_channels: Vec<String>,
@@ -1766,6 +1796,46 @@ enum WireNodeParamsV1 {
         width: u32,
         height: u32,
     },
+    Tile {
+        size_mode: String,
+        columns: u32,
+        rows: u32,
+        mirror_x: bool,
+        mirror_y: bool,
+        offset_x: f32,
+        offset_y: f32,
+    },
+    MathExt {
+        op: String,
+        a: f32,
+        b: f32,
+        c: f32,
+        clamp: bool,
+    },
+    VectorMath {
+        op: String,
+        space: String,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        scale: f32,
+    },
+    MapRange {
+        interpolation: String,
+        clamp: bool,
+        value: f32,
+        from_min: f32,
+        from_max: f32,
+        to_min: f32,
+        to_max: f32,
+        steps: f32,
+    },
+    Clamp {
+        mode: String,
+        value: f32,
+        min: f32,
+        max: f32,
+    },
 }
 
 fn wire_params_from_node(
@@ -1800,10 +1870,70 @@ fn wire_params_from_node(
             format: s.format.into(),
         },
         NodeParams::Value { value } => WireNodeParamsV1::Value { value: *value },
-        NodeParams::Math { op, a, b } => WireNodeParamsV1::Math {
-            op: (*op).into(),
+        NodeParams::Math { op, a, b, c, clamp } => {
+            if !*clamp
+                && c.abs() <= f32::EPSILON
+                && let Ok(legacy_op) = WireMathOpV1::try_from(*op)
+            {
+                WireNodeParamsV1::Math {
+                    op: legacy_op,
+                    a: *a,
+                    b: *b,
+                }
+            } else {
+                WireNodeParamsV1::MathExt {
+                    op: op.as_str().to_string(),
+                    a: *a,
+                    b: *b,
+                    c: *c,
+                    clamp: *clamp,
+                }
+            }
+        }
+        NodeParams::VectorMath {
+            op,
+            space,
+            a,
+            b,
+            c,
+            scale,
+        } => WireNodeParamsV1::VectorMath {
+            op: op.as_str().to_string(),
+            space: space.as_str().to_string(),
             a: *a,
             b: *b,
+            c: *c,
+            scale: *scale,
+        },
+        NodeParams::MapRange {
+            interpolation,
+            clamp,
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+        } => WireNodeParamsV1::MapRange {
+            interpolation: interpolation.as_str().to_string(),
+            clamp: *clamp,
+            value: *value,
+            from_min: *from_min,
+            from_max: *from_max,
+            to_min: *to_min,
+            to_max: *to_max,
+            steps: *steps,
+        },
+        NodeParams::Clamp {
+            mode,
+            value,
+            min,
+            max,
+        } => WireNodeParamsV1::Clamp {
+            mode: mode.as_str().to_string(),
+            value: *value,
+            min: *min,
+            max: *max,
         },
         NodeParams::Output => WireNodeParamsV1::Output,
         NodeParams::ImageInput { source } => WireNodeParamsV1::ImageInput {
@@ -1851,6 +1981,51 @@ fn wire_params_from_node(
             r: *r,
             g: *g,
             b: *b,
+        },
+        NodeParams::Color {
+            r,
+            g,
+            b,
+            a,
+            is_gradient,
+            gradient,
+        } => WireNodeParamsV1::Color {
+            r: *r,
+            g: *g,
+            b: *b,
+            a: *a,
+            is_gradient: *is_gradient,
+            gradient: Some(WireBlankGradientV1 {
+                angle: gradient.angle,
+                stops: gradient
+                    .stops
+                    .iter()
+                    .map(|stop| WireBlankGradientStopV1 {
+                        position: stop.position,
+                        r: stop.r,
+                        g: stop.g,
+                        b: stop.b,
+                        a: stop.a,
+                    })
+                    .collect(),
+            }),
+        },
+        NodeParams::ColorRamp(ramp) => WireNodeParamsV1::ColorRamp {
+            color_mode: ramp.color_mode.as_str().to_string(),
+            interpolation: ramp.interpolation.as_str().to_string(),
+            hue_interpolation: ramp.hue_interpolation.as_str().to_string(),
+            factor: ramp.factor,
+            stops: ramp
+                .stops
+                .iter()
+                .map(|s| WireColorRampStopV1 {
+                    position: s.position,
+                    r: s.r,
+                    g: s.g,
+                    b: s.b,
+                    a: s.a,
+                })
+                .collect(),
         },
         NodeParams::Channels {
             mode,
@@ -2098,6 +2273,23 @@ fn wire_params_from_node(
             width: noise.width,
             height: noise.height,
         },
+        NodeParams::Tile {
+            size_mode,
+            columns,
+            rows,
+            mirror_x,
+            mirror_y,
+            offset_x,
+            offset_y,
+        } => WireNodeParamsV1::Tile {
+            size_mode: size_mode.as_str().to_string(),
+            columns: *columns,
+            rows: *rows,
+            mirror_x: *mirror_x,
+            mirror_y: *mirror_y,
+            offset_x: *offset_x,
+            offset_y: *offset_y,
+        },
     };
     Ok(out)
 }
@@ -2144,6 +2336,67 @@ fn wire_params_into_node(
             op: op.into(),
             a,
             b,
+            c: 0.0,
+            clamp: false,
+        },
+        WireNodeParamsV1::MathExt {
+            op,
+            a,
+            b,
+            c,
+            clamp,
+        } => NodeParams::Math {
+            op: MathOp::parse(&op).ok_or(ShareError::DecodeFailed)?,
+            a,
+            b,
+            c,
+            clamp,
+        },
+        WireNodeParamsV1::VectorMath {
+            op,
+            space,
+            a,
+            b,
+            c,
+            scale,
+        } => NodeParams::VectorMath {
+            op: VectorMathOp::parse(&op).ok_or(ShareError::DecodeFailed)?,
+            space: VectorSpace::parse(&space).ok_or(ShareError::DecodeFailed)?,
+            a,
+            b,
+            c,
+            scale,
+        },
+        WireNodeParamsV1::MapRange {
+            interpolation,
+            clamp,
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+        } => NodeParams::MapRange {
+            interpolation: MapRangeInterpolation::parse(&interpolation)
+                .ok_or(ShareError::DecodeFailed)?,
+            clamp,
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+        },
+        WireNodeParamsV1::Clamp {
+            mode,
+            value,
+            min,
+            max,
+        } => NodeParams::Clamp {
+            mode: ClampMode::parse(&mode).ok_or(ShareError::DecodeFailed)?,
+            value,
+            min,
+            max,
         },
         WireNodeParamsV1::Output => NodeParams::Output,
         WireNodeParamsV1::ImageInput { source } => NodeParams::ImageInput { source },
@@ -2179,6 +2432,52 @@ fn wire_params_into_node(
             },
         },
         WireNodeParamsV1::RgbColor { r, g, b } => NodeParams::RgbColor { r, g, b },
+        WireNodeParamsV1::Color {
+            r,
+            g,
+            b,
+            a,
+            is_gradient,
+            gradient,
+        } => NodeParams::Color {
+            r,
+            g,
+            b,
+            a,
+            is_gradient,
+            gradient: match gradient {
+                Some(g) => BlankGradient {
+                    angle: g.angle,
+                    stops: g
+                        .stops
+                        .into_iter()
+                        .map(|s| BlankGradientStop::new(s.position, s.r, s.g, s.b, s.a))
+                        .collect(),
+                },
+                None => BlankGradient::default(),
+            },
+        },
+        WireNodeParamsV1::ColorRamp {
+            color_mode,
+            interpolation,
+            hue_interpolation,
+            factor,
+            stops,
+        } => {
+            let mut ramp = ColorRampParams {
+                color_mode: ColorRampColorMode::parse(&color_mode).unwrap_or_default(),
+                interpolation: ColorRampInterpolation::parse(&interpolation).unwrap_or_default(),
+                hue_interpolation: ColorRampHueInterpolation::parse(&hue_interpolation)
+                    .unwrap_or_default(),
+                factor,
+                stops: stops
+                    .into_iter()
+                    .map(|s| ColorRampStop::new(s.position, s.r, s.g, s.b, s.a))
+                    .collect(),
+            };
+            ramp.sanitize();
+            NodeParams::ColorRamp(ramp)
+        }
         WireNodeParamsV1::Channels {
             mode,
             custom_channels,
@@ -2476,6 +2775,23 @@ fn wire_params_into_node(
             width,
             height,
         }),
+        WireNodeParamsV1::Tile {
+            size_mode,
+            columns,
+            rows,
+            mirror_x,
+            mirror_y,
+            offset_x,
+            offset_y,
+        } => NodeParams::Tile {
+            size_mode: TileSizeMode::parse(&size_mode).ok_or(ShareError::DecodeFailed)?,
+            columns,
+            rows,
+            mirror_x,
+            mirror_y,
+            offset_x,
+            offset_y,
+        },
     };
     Ok((params, group_port_members))
 }
@@ -2545,6 +2861,8 @@ mod tests {
                     op: MathOp::Mul,
                     a: 2.5,
                     b: 4.0,
+                    c: 0.0,
+                    clamp: false,
                 },
             ),
             ("Output", NodeParams::Output),
@@ -2943,6 +3261,8 @@ mod tests {
                     op: MathOp::Add,
                     a: 1.0,
                     b: 2.0,
+                    c: 0.0,
+                    clamp: false,
                 },
                 false,
             ),
@@ -3275,4 +3595,117 @@ mod tests {
             .collect();
         assert_eq!(decoded_modes.as_slice(), &BlendMode::ALL);
     }
+
+    #[test]
+    fn share_code_round_trips_tile_node() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let tile = add_node_at(
+            &mut session,
+            "Tile",
+            NodePayload::from_params(
+                NodeParams::Tile {
+                    size_mode: TileSizeMode::Expand,
+                    columns: 5,
+                    rows: 5,
+                    mirror_x: true,
+                    mirror_y: false,
+                    offset_x: 0.5,
+                    offset_y: -0.25,
+                },
+                false,
+            ),
+            0.0,
+            0.0,
+        );
+        let out =
+            encode_nodes_share_code(session.document(), &[tile], ShareEncodeOptions::default())
+                .expect("encode tile");
+        let decoded = decode_node_share_code(&out.code).expect("decode tile");
+        assert_eq!(decoded.nodes.len(), 1);
+        assert_eq!(
+            decoded.nodes[0].payload.params,
+            NodeParams::Tile {
+                size_mode: TileSizeMode::Expand,
+                columns: 5,
+                rows: 5,
+                mirror_x: true,
+                mirror_y: false,
+                offset_x: 0.5,
+                offset_y: -0.25,
+            }
+        );
+    }
+
+    #[test]
+    fn color_and_color_ramp_share_round_trip() {
+        let mut doc = Document::new();
+        let color = doc
+            .add_node(
+                "C",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 0.2,
+                        g: 0.6,
+                        b: 0.8,
+                        a: 0.7,
+                        is_gradient: true,
+                        gradient: BlankGradient {
+                            angle: 45.0,
+                            stops: vec![
+                                BlankGradientStop::new(0.0, 10.0, 20.0, 30.0, 1.0),
+                                BlankGradientStop::new(1.0, 200.0, 210.0, 220.0, 0.8),
+                            ],
+                        },
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ramp_params = ColorRampParams {
+            color_mode: ColorRampColorMode::Hsl,
+            interpolation: ColorRampInterpolation::Cardinal,
+            hue_interpolation: ColorRampHueInterpolation::Clockwise,
+            factor: 0.42,
+            stops: vec![
+                ColorRampStop::new(0.1, 0.9, 0.2, 0.1, 1.0),
+                ColorRampStop::new(0.9, 0.1, 0.3, 0.95, 0.4),
+            ],
+        };
+        let ramp = doc
+            .add_node(
+                "R",
+                NodePayload::from_params(NodeParams::ColorRamp(ramp_params.clone()), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = encode_nodes_share_code(&doc, &[color, ramp], ShareEncodeOptions::default())
+            .expect("encode color and color_ramp");
+        let decoded = decode_node_share_code(&out.code).expect("decode color and color_ramp");
+        assert_eq!(decoded.nodes.len(), 2);
+        assert_eq!(
+            decoded.nodes[0].payload.params,
+            NodeParams::Color {
+                r: 0.2,
+                g: 0.6,
+                b: 0.8,
+                a: 0.7,
+                is_gradient: true,
+                gradient: BlankGradient {
+                    angle: 45.0,
+                    stops: vec![
+                        BlankGradientStop::new(0.0, 10.0, 20.0, 30.0, 1.0),
+                        BlankGradientStop::new(1.0, 200.0, 210.0, 220.0, 0.8),
+                    ],
+                },
+            }
+        );
+        assert_eq!(
+            decoded.nodes[1].payload.params,
+            NodeParams::ColorRamp(ramp_params)
+        );
+    }
+
 }

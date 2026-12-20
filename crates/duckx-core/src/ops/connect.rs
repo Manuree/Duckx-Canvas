@@ -861,7 +861,7 @@ mod tests {
         let wire = connect(&mut session, image, output);
         let steps = session.history().len();
 
-        let OpResult::Done(math) = place_on(&mut session, NodeKind::Math, wire) else {
+        let OpResult::Done(math) = place_on(&mut session, NodeKind::Value, wire) else {
             panic!("place");
         };
         assert_eq!(session.history().len(), steps + 1);
@@ -1294,7 +1294,7 @@ mod tests {
         let image = add_image(&mut session, "a", b"asset-a");
         let output = add_node(&mut session, NodeKind::ImageOutput);
         let wire = connect(&mut session, image, output);
-        let math = add_node(&mut session, NodeKind::Math);
+        let math = add_node(&mut session, NodeKind::Value);
 
         session.select_only(math);
         assert!(session.invoke_translate(Vec2::new(0.0, 0.0)).is_done());
@@ -1495,5 +1495,67 @@ mod tests {
 
         assert!(session.document().connection(wire_ab).is_some());
         assert_eq!(session.document().connection_count(), 2);
+    }
+
+    #[test]
+    fn vector_math_splices_onto_both_vec2_and_image_wires() {
+        use crate::math::Vec2;
+        use crate::{NodeParams, VectorXyMode};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let img = add_image(&mut session, "img", b"asset-img");
+        let out = add_node(&mut session, NodeKind::ImageOutput);
+        let img_wire = connect(&mut session, img, out);
+        let vm_img = add_node(&mut session, NodeKind::VectorMath);
+        let img_conn = session.document().connection(img_wire).unwrap();
+        let img_splice = session.document().wire_splice_for_node(vm_img, img_conn);
+        assert!(img_splice.connects());
+        assert_eq!(img_splice.input, Some(SocketKey::VECTOR_A));
+        assert_eq!(img_splice.output, Some(SocketKey::IMAGE));
+
+        let OpResult::Done(xy_a) = session.exec(AddObject {
+            name: "XY A".into(),
+            object: NewObject::Node(NodePayload::from_params(
+                NodeParams::VectorXy {
+                    mode: VectorXyMode::Combine,
+                    x: 1.0,
+                    y: 2.0,
+                },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add xy_a");
+        };
+        let OpResult::Done(xy_b) = session.exec(AddObject {
+            name: "XY B".into(),
+            object: NewObject::Node(NodePayload::from_params(
+                NodeParams::VectorXy {
+                    mode: VectorXyMode::Separate,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add xy_b");
+        };
+        let OpResult::Done(vec_wire) = session.exec(ConnectSockets {
+            from_object: xy_a,
+            from_socket: SocketKey::VECTOR,
+            to_object: xy_b,
+            to_socket: SocketKey::VECTOR,
+        }) else {
+            panic!("connect vec2");
+        };
+        let vm_vec = add_node(&mut session, NodeKind::VectorMath);
+        let vec_conn = session.document().connection(vec_wire).unwrap();
+        let vec_splice = session.document().wire_splice_for_node(vm_vec, vec_conn);
+        assert!(vec_splice.connects());
+        assert_eq!(vec_splice.input, Some(SocketKey::VECTOR_A));
+        assert_eq!(vec_splice.output, Some(SocketKey::VECTOR));
     }
 }

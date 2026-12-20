@@ -309,12 +309,14 @@ impl Editor {
     ) {
         if let Some(session) = self.inline_edit.session.clone() {
             let text = glyph.to_string();
-            session.update(cx, |session, cx| {
-                session.insert_text(&text, window, cx);
-                session.focus_handle.focus(window, cx);
-            });
             self.emoji.library.note_used(glyph);
             cx.notify();
+            window.defer(cx, move |window, cx| {
+                session.update(cx, |session, cx| {
+                    session.insert_text(&text, window, cx);
+                    session.focus_handle.focus(window, cx);
+                });
+            });
             return;
         }
         self.arm_emoji_placement(glyph, name, window, cx);

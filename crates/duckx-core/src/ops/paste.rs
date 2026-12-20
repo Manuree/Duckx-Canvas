@@ -45,16 +45,30 @@ impl OneShot for PasteObjects {
             session.document.stage_asset(bytes);
         }
 
+        let target_parent = session.isolated_group().filter(|&gid| {
+            crate::data::is_group(&session.document, gid)
+                || crate::data::is_node_group(&session.document, gid)
+        });
+
         let mut inserted_ids: Vec<ObjectId> = Vec::with_capacity(bundle.objects.len());
         for obj in &bundle.objects {
             let mut transform = obj.transform;
             transform.translation.x += shift.x;
             transform.translation.y += shift.y;
+            let parent = if obj.parent.is_none()
+                && !matches!(
+                    obj.payload,
+                    crate::data::Payload::Flow(_) | crate::data::Payload::Frame(_)
+                ) {
+                target_parent
+            } else {
+                None
+            };
             match session.document.insert_cloned_with_payload(
                 obj.name.clone(),
                 obj.payload.clone(),
                 transform,
-                None,
+                parent,
             ) {
                 Ok(id) => inserted_ids.push(id),
                 Err(err) => {
@@ -117,7 +131,16 @@ impl OneShot for PasteObjects {
             }
         }
 
-        session.select_set(inserted_ids.iter().copied());
+        let selected = crate::data::promote_in_scope(
+            &session.document,
+            inserted_ids.iter().copied(),
+            session.isolated_group(),
+        );
+        if selected.is_empty() {
+            session.select_set(inserted_ids.iter().copied());
+        } else {
+            session.select_set(selected);
+        }
         session.commit(CommittedEdit::ObjectPaste, deltas);
         OpResult::Done(inserted_ids)
     }
@@ -238,5 +261,410 @@ mod tests {
         assert!(dst.redo());
         assert_eq!(dst.document().object_count(), 4);
         assert_eq!(dst.document().iter_connections().count(), 1);
+    }
+
+    #[test]
+    fn paste_in_place_into_isolated_canvas_group_and_clip_group() {
+        use crate::data::{Group, Payload};
+        use crate::ops::{GroupObjects, MakeClippingMask};
+
+        for make_clip in [false, true] {
+            let mut session = Session::new(Vec2::new(800.0, 600.0));
+            let OpResult::Done(mask) = session.exec(AddObject {
+                name: "Mask".into(),
+                object: NewObject::Path(VectorPath::rectangle(200.0, 150.0, 0.0)),
+                transform: Transform2D {
+                    translation: Vec2::new(10.0, 20.0),
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            }) else {
+                panic!("add mask");
+            };
+            let OpResult::Done(item) = session.exec(AddObject {
+                name: "Item".into(),
+                object: NewObject::Image {
+                    width: 60.0,
+                    height: 40.0,
+                    bytes: b"group-item".to_vec(),
+                },
+                transform: Transform2D {
+                    translation: Vec2::new(30.0, 40.0),
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            }) else {
+                panic!("add item");
+            };
+            let group_id = if make_clip {
+                let OpResult::Done(gid) = session.exec(MakeClippingMask {
+                    ids: vec![mask, item],
+                }) else {
+                    panic!("make clip group");
+                };
+                gid
+            } else {
+                let OpResult::Done(gid) = session.exec(GroupObjects {
+                    ids: vec![mask, item],
+                }) else {
+                    panic!("make group");
+                };
+                gid
+            };
+            assert!(matches!(
+                session.document().object_payload(group_id),
+                Some(Payload::Group(Group { .. }))
+            ));
+
+            let OpResult::Done(source) = session.exec(AddObject {
+                name: "Copied".into(),
+                object: NewObject::Path(VectorPath::rectangle(30.0, 25.0, 0.0)),
+                transform: Transform2D {
+                    translation: Vec2::new(50.0, 60.0),
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            }) else {
+                panic!("add source");
+            };
+            let bundle = ClipboardBundle::capture(session.document(), &[source]).unwrap();
+            let orig_center = Vec2::new(
+                bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+                bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+            );
+
+            assert!(session.enter_group(group_id));
+            let OpResult::Done(pasted) = session.exec(PasteObjects {
+                bundle,
+                anchor_center: orig_center,
+            }) else {
+                panic!("paste into group");
+            };
+            assert_eq!(pasted.len(), 1);
+            let pasted_id = pasted[0];
+            assert_eq!(
+                session.document().object(pasted_id).unwrap().parent(),
+                Some(group_id)
+            );
+            let t = session.document().object(pasted_id).unwrap().transform();
+            assert!((t.translation.x - 50.0).abs() < 1e-3);
+            assert!((t.translation.y - 60.0).abs() < 1e-3);
+            assert_eq!(session.selection().iter().collect::<Vec<_>>(), vec![pasted_id]);
+
+            assert!(session.undo());
+            assert!(session.document().object(pasted_id).is_none());
+            assert!(session.redo());
+            assert_eq!(
+                session.document().object(pasted_id).unwrap().parent(),
+                Some(group_id)
+            );
+        }
+    }
+
+    #[test]
+    fn paste_nested_subgroup_into_isolated_group_preserves_hierarchy_and_selection() {
+        use crate::ops::GroupObjects;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(target_a) = session.exec(AddObject {
+            name: "TA".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add target_a");
+        };
+        let OpResult::Done(target_b) = session.exec(AddObject {
+            name: "TB".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(60.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add target_b");
+        };
+        let OpResult::Done(target_group) = session.exec(GroupObjects {
+            ids: vec![target_a, target_b],
+        }) else {
+            panic!("group target");
+        };
+
+        let OpResult::Done(sub_a) = session.exec(AddObject {
+            name: "SA".into(),
+            object: NewObject::Path(VectorPath::rectangle(20.0, 20.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(10.0, 10.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add sub_a");
+        };
+        let OpResult::Done(sub_b) = session.exec(AddObject {
+            name: "SB".into(),
+            object: NewObject::Text(Text::new("Sub")),
+            transform: Transform2D {
+                translation: Vec2::new(30.0, 10.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add sub_b");
+        };
+        let OpResult::Done(sub_group) = session.exec(GroupObjects {
+            ids: vec![sub_a, sub_b],
+        }) else {
+            panic!("group sub");
+        };
+
+        let bundle =
+            ClipboardBundle::capture(session.document(), &[sub_group, sub_a, sub_b]).unwrap();
+        let orig_center = Vec2::new(
+            bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+            bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+        );
+
+        assert!(session.enter_group(target_group));
+        let OpResult::Done(pasted) = session.exec(PasteObjects {
+            bundle,
+            anchor_center: orig_center,
+        }) else {
+            panic!("paste subgroup");
+        };
+        assert_eq!(pasted.len(), 3);
+        let pasted_sub = pasted
+            .iter()
+            .copied()
+            .find(|&id| crate::data::is_group(session.document(), id))
+            .expect("pasted subgroup");
+        assert_eq!(
+            session.document().object(pasted_sub).unwrap().parent(),
+            Some(target_group)
+        );
+        for &id in &pasted {
+            if id != pasted_sub {
+                assert_eq!(
+                    session.document().object(id).unwrap().parent(),
+                    Some(pasted_sub)
+                );
+            }
+        }
+        assert_eq!(
+            session.selection().iter().collect::<Vec<_>>(),
+            vec![pasted_sub]
+        );
+    }
+
+    #[test]
+    fn paste_flow_and_frame_stay_at_root_when_inside_isolated_group() {
+        use crate::data::{Flow, FlowAnchor, FlowEnd, Frame};
+        use crate::ops::{AddFlow, GroupObjects};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(g1) = session.exec(AddObject {
+            name: "G1".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add g1");
+        };
+        let OpResult::Done(g2) = session.exec(AddObject {
+            name: "G2".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(80.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add g2");
+        };
+        let OpResult::Done(group_id) = session.exec(GroupObjects { ids: vec![g1, g2] }) else {
+            panic!("group");
+        };
+
+        let OpResult::Done(r1) = session.exec(AddObject {
+            name: "R1".into(),
+            object: NewObject::Path(VectorPath::rectangle(30.0, 30.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(10.0, 100.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add r1");
+        };
+        let OpResult::Done(r2) = session.exec(AddObject {
+            name: "R2".into(),
+            object: NewObject::Path(VectorPath::rectangle(30.0, 30.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(120.0, 100.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add r2");
+        };
+        let OpResult::Done(flow_id) = session.exec(AddFlow {
+            name: "F".into(),
+            flow: Flow::new(
+                FlowEnd::attached(r1, FlowAnchor::free(0.0, 0.0)),
+                FlowEnd::attached(r2, FlowAnchor::free(0.0, 0.0)),
+            ),
+        }) else {
+            panic!("add flow");
+        };
+        let OpResult::Done(frame_id) = session.exec(AddObject {
+            name: "Frame".into(),
+            object: NewObject::Frame(Frame::new(200.0, 120.0)),
+            transform: Transform2D {
+                translation: Vec2::new(0.0, 80.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add frame");
+        };
+
+        let bundle =
+            ClipboardBundle::capture(session.document(), &[r1, r2, flow_id, frame_id]).unwrap();
+        let orig_center = Vec2::new(
+            bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+            bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+        );
+
+        assert!(session.enter_group(group_id));
+        let OpResult::Done(pasted) = session.exec(PasteObjects {
+            bundle,
+            anchor_center: orig_center,
+        }) else {
+            panic!("paste");
+        };
+        assert_eq!(pasted.len(), 4);
+        for &id in &pasted {
+            let parent = session.document().object(id).unwrap().parent();
+            match session.document().object_payload(id) {
+                Some(crate::data::Payload::Flow(_)) | Some(crate::data::Payload::Frame(_)) => {
+                    assert_eq!(parent, None);
+                }
+                _ => {
+                    assert_eq!(parent, Some(group_id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paste_connected_nodes_into_isolated_node_group() {
+        use crate::data::{NodeKind, NodeParams, NodePayload, Payload};
+        use crate::ops::GroupNodes;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(n1) = session.exec(AddObject {
+            name: "N1".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Value)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add n1");
+        };
+        let OpResult::Done(n2) = session.exec(AddObject {
+            name: "N2".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Math)),
+            transform: Transform2D {
+                translation: Vec2::new(220.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add n2");
+        };
+        let OpResult::Done(node_group) = session.exec(GroupNodes { ids: vec![n1, n2] }) else {
+            panic!("group nodes");
+        };
+        let ports_before = match session.document().object_payload(node_group) {
+            Some(Payload::Node(n)) => match n.params {
+                NodeParams::NodeGroup(data) => data.ports.len(),
+                _ => panic!("expected NodeGroup"),
+            },
+            _ => panic!("expected Node"),
+        };
+
+        let OpResult::Done(src_a) = session.exec(AddObject {
+            name: "SrcA".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Value)),
+            transform: Transform2D {
+                translation: Vec2::new(0.0, 200.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add src_a");
+        };
+        let OpResult::Done(src_b) = session.exec(AddObject {
+            name: "SrcB".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Math)),
+            transform: Transform2D {
+                translation: Vec2::new(220.0, 200.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add src_b");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: src_a,
+                    from_socket: SocketKey::VALUE,
+                    to_object: src_b,
+                    to_socket: SocketKey::A,
+                })
+                .is_done()
+        );
+        let bundle = ClipboardBundle::capture(session.document(), &[src_a, src_b]).unwrap();
+        let orig_center = Vec2::new(
+            bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+            bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+        );
+
+        assert!(session.enter_group(node_group));
+        let wires_before = session.document().iter_connections().count();
+        let OpResult::Done(pasted) = session.exec(PasteObjects {
+            bundle,
+            anchor_center: orig_center,
+        }) else {
+            panic!("paste into node group");
+        };
+        assert_eq!(pasted.len(), 2);
+        for &id in &pasted {
+            assert_eq!(
+                session.document().object(id).unwrap().parent(),
+                Some(node_group)
+            );
+        }
+        assert_eq!(session.document().iter_connections().count(), wires_before + 1);
+        let ports_after = match session.document().object_payload(node_group) {
+            Some(Payload::Node(n)) => match n.params {
+                NodeParams::NodeGroup(data) => data.ports.len(),
+                _ => panic!("expected NodeGroup"),
+            },
+            _ => panic!("expected Node"),
+        };
+        assert_eq!(ports_after, ports_before);
+        assert_eq!(session.selection().iter().collect::<Vec<_>>(), pasted);
+
+        assert!(session.undo());
+        assert_eq!(session.document().iter_connections().count(), wires_before);
+        assert!(session.document().object(pasted[0]).is_none());
+        assert!(session.redo());
+        assert_eq!(session.document().iter_connections().count(), wires_before + 1);
+        assert_eq!(
+            session.document().object(pasted[0]).unwrap().parent(),
+            Some(node_group)
+        );
     }
 }

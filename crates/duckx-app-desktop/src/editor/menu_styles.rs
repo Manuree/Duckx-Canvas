@@ -875,7 +875,7 @@ impl Editor {
                     && (is_group(self.session.document(), group_id)
                         || is_node_group(self.session.document(), group_id))
                 {
-                    self.enter_group_level(group_id, None, cx);
+                    self.enter_group_level(group_id, None, window, cx);
                 }
                 return;
             }

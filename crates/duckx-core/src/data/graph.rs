@@ -8,14 +8,16 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 
 use crate::data::document::{Document, DocumentError};
+use crate::data::math_nodes::{eval_clamp, eval_map_range};
 use crate::data::node_payload::{
     BlankBackground, BlankUnit, ChannelMode, ImageInputSource, MAX_BLEND_LAYERS,
-    MAX_CUSTOM_CHANNELS, NodeKind, NodeParams, ResizeFit, VectorXyMode,
+    MAX_CUSTOM_CHANNELS, NodeKind, NodeParams, ResizeFit, VectorXyMode, tile_count_from_number,
+    tile_output_size,
 };
 use crate::data::noise::NoiseParams;
 use crate::data::nodes::{
     Connection, SocketDef, SocketDir, SocketKey, find_socket, input_accepts, node_socket_defs,
-    socket_defs, types_compatible,
+    socket_defs,
 };
 use crate::data::payload::Payload;
 use crate::{AssetId, ConnectionId, ObjectId};
@@ -322,10 +324,19 @@ impl Document {
             input: pick_splice_socket(
                 &defs,
                 SocketDir::In,
-                |def| types_compatible(flow, def.ty),
+                |def| def.ty == flow,
                 connection.from_socket,
                 connection.to_socket,
-            ),
+            )
+            .or_else(|| {
+                pick_splice_socket(
+                    &defs,
+                    SocketDir::In,
+                    |def| input_accepts(flow, def),
+                    connection.from_socket,
+                    connection.to_socket,
+                )
+            }),
             output: pick_splice_socket(
                 &defs,
                 SocketDir::Out,
@@ -575,6 +586,40 @@ impl Document {
         match self.object_payload(obj)? {
             Payload::Text(text) if sock == SocketKey::COLOR => Some(text.color),
             Payload::Node(node) => match &node.params {
+                NodeParams::Color {
+                    r,
+                    g,
+                    b,
+                    a,
+                    is_gradient,
+                    gradient,
+                } if sock == SocketKey::COLOR => {
+                    if *is_gradient {
+                        let [sr, sg, sb, sa] = gradient.sample(0.5);
+                        Some(crate::Rgba {
+                            r: sr as f32 / 255.0,
+                            g: sg as f32 / 255.0,
+                            b: sb as f32 / 255.0,
+                            a: sa as f32 / 255.0,
+                        })
+                    } else {
+                        Some(crate::Rgba {
+                            r: *r,
+                            g: *g,
+                            b: *b,
+                            a: *a,
+                        })
+                    }
+                }
+                NodeParams::ColorRamp(ramp) if sock == SocketKey::COLOR => {
+                    let fac = self
+                        .effective_input(obj, SocketKey::FACTOR)
+                        .and_then(|(src, src_sock)| self.eval_lightweight_output(src, src_sock))
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(ramp.factor);
+                    let [r, g, b, a] = ramp.evaluate(fac);
+                    Some(crate::Rgba { r, g, b, a })
+                }
                 NodeParams::NodeGroup(data) => data.port(sock).and_then(|port| port.default_rgba()),
                 _ => None,
             },
@@ -730,10 +775,88 @@ impl Document {
                     (NodeParams::Value { value }, key) if key == SocketKey::VALUE => {
                         Some(ScalarValue::Number(*value))
                     }
-                    (NodeParams::Math { op, a, b }, key) if key == SocketKey::RESULT => {
+                    (NodeParams::Math { op, a, b, c, clamp }, key) if key == SocketKey::RESULT => {
                         let a_val = self.eval_number_input(id, SocketKey::A, *a, stack);
                         let b_val = self.eval_number_input(id, SocketKey::B, *b, stack);
-                        Some(ScalarValue::Number(op.eval(a_val, b_val)))
+                        let c_val = self.eval_number_input(id, SocketKey::C, *c, stack);
+                        Some(ScalarValue::Number(op.eval3(a_val, b_val, c_val, *clamp)))
+                    }
+                    (
+                        NodeParams::VectorMath {
+                            op,
+                            a,
+                            b,
+                            c,
+                            scale,
+                            ..
+                        },
+                        key,
+                    ) if (key == SocketKey::RESULT && op.is_scalar_output())
+                        || (key == SocketKey::VECTOR && !op.is_scalar_output()) =>
+                    {
+                        let (ax, ay) =
+                            self.eval_vec2_input(id, SocketKey::VECTOR_A, (a[0], a[1]), stack);
+                        let (bx, by) =
+                            self.eval_vec2_input(id, SocketKey::VECTOR_B, (b[0], b[1]), stack);
+                        let (cx, cy) =
+                            self.eval_vec2_input(id, SocketKey::VECTOR_C, (c[0], c[1]), stack);
+                        let eff_a = [ax, ay, a[2]];
+                        let eff_b = [bx, by, b[2]];
+                        let eff_c = [cx, cy, c[2]];
+                        if key == SocketKey::RESULT {
+                            Some(ScalarValue::Number(op.eval_scalar(eff_a, eff_b)))
+                        } else {
+                            let eff_scale =
+                                self.eval_number_input(id, SocketKey::SCALE, *scale, stack);
+                            let v = op.eval_vec(eff_a, eff_b, eff_c, eff_scale);
+                            Some(ScalarValue::Vec2(v[0], v[1]))
+                        }
+                    }
+                    (
+                        NodeParams::MapRange {
+                            interpolation,
+                            clamp,
+                            value,
+                            from_min,
+                            from_max,
+                            to_min,
+                            to_max,
+                            steps,
+                        },
+                        key,
+                    ) if key == SocketKey::RESULT => {
+                        let v = self.eval_number_input(id, SocketKey::VALUE, *value, stack);
+                        let fmin =
+                            self.eval_number_input(id, SocketKey::FROM_MIN, *from_min, stack);
+                        let fmax =
+                            self.eval_number_input(id, SocketKey::FROM_MAX, *from_max, stack);
+                        let tmin = self.eval_number_input(id, SocketKey::TO_MIN, *to_min, stack);
+                        let tmax = self.eval_number_input(id, SocketKey::TO_MAX, *to_max, stack);
+                        let st = self.eval_number_input(id, SocketKey::STEPS, *steps, stack);
+                        Some(ScalarValue::Number(eval_map_range(
+                            *interpolation,
+                            *clamp,
+                            v,
+                            fmin,
+                            fmax,
+                            tmin,
+                            tmax,
+                            st,
+                        )))
+                    }
+                    (
+                        NodeParams::Clamp {
+                            mode,
+                            value,
+                            min,
+                            max,
+                        },
+                        key,
+                    ) if key == SocketKey::RESULT => {
+                        let v = self.eval_number_input(id, SocketKey::VALUE, *value, stack);
+                        let lo = self.eval_number_input(id, SocketKey::MIN, *min, stack);
+                        let hi = self.eval_number_input(id, SocketKey::MAX, *max, stack);
+                        Some(ScalarValue::Number(eval_clamp(*mode, v, lo, hi)))
                     }
                     (NodeParams::Sum, key) if key == SocketKey::SUM => {
                         let total: f32 = self
@@ -1142,6 +1265,38 @@ impl Document {
                         .blank_pixel_size(),
                     NodeParams::Rasterize { scale } => self.rasterize_output_size(id, *scale),
                     NodeParams::RgbColor { .. } => Some((64, 64)),
+                    NodeParams::Color { .. } => Some((512, 512)),
+                    NodeParams::ColorRamp(_) => self
+                        .eval_wired_image_full_dims(id, SocketKey::FACTOR, stack)
+                        .or(Some((512, 512))),
+                    NodeParams::Math { .. } => [SocketKey::A, SocketKey::B, SocketKey::C]
+                        .into_iter()
+                        .find_map(|key| self.eval_wired_image_full_dims(id, key, stack))
+                        .or(Some((64, 64))),
+                    NodeParams::VectorMath { .. } => [
+                        SocketKey::VECTOR_A,
+                        SocketKey::VECTOR_B,
+                        SocketKey::VECTOR_C,
+                        SocketKey::SCALE,
+                    ]
+                    .into_iter()
+                    .find_map(|key| self.eval_wired_image_full_dims(id, key, stack))
+                    .or(Some((64, 64))),
+                    NodeParams::MapRange { .. } => [
+                        SocketKey::VALUE,
+                        SocketKey::FROM_MIN,
+                        SocketKey::FROM_MAX,
+                        SocketKey::TO_MIN,
+                        SocketKey::TO_MAX,
+                        SocketKey::STEPS,
+                    ]
+                    .into_iter()
+                    .find_map(|key| self.eval_wired_image_full_dims(id, key, stack))
+                    .or(Some((64, 64))),
+                    NodeParams::Clamp { .. } => [SocketKey::VALUE, SocketKey::MIN, SocketKey::MAX]
+                        .into_iter()
+                        .find_map(|key| self.eval_wired_image_full_dims(id, key, stack))
+                        .or(Some((64, 64))),
                     NodeParams::ResizeImage {
                         fit,
                         width,
@@ -1188,21 +1343,80 @@ impl Document {
                             src_w, src_h, x_val, y_val, rot_val, scale_val,
                         ))
                     }
+                    NodeParams::Tile {
+                        size_mode,
+                        columns,
+                        rows,
+                        ..
+                    } => {
+                        let (src_w, src_h) =
+                            self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)?;
+                        let cols = tile_count_from_number(self.eval_number_input(
+                            id,
+                            SocketKey::COLUMNS,
+                            *columns as f32,
+                            stack,
+                        ));
+                        let rows_val = tile_count_from_number(self.eval_number_input(
+                            id,
+                            SocketKey::ROWS,
+                            *rows as f32,
+                            stack,
+                        ));
+                        tile_output_size(src_w, src_h, cols, rows_val, *size_mode).ok()
+                    }
                     NodeParams::Mix { .. } => self
                         .eval_wired_image_full_dims(id, SocketKey::IMAGE_A, stack)
                         .or_else(|| self.eval_wired_image_full_dims(id, SocketKey::IMAGE_B, stack)),
-                    NodeParams::BlendingEffect { layers } => layers
-                        .iter()
-                        .take(MAX_BLEND_LAYERS)
-                        .enumerate()
-                        .filter(|(_, layer)| layer.visible)
-                        .find_map(|(idx, _)| {
-                            self.eval_wired_image_full_dims(
-                                id,
-                                SocketKey::BLEND_LAYER_IMAGES[idx],
-                                stack,
-                            )
-                        }),
+                    NodeParams::BlendingEffect { layers } => {
+                        let is_fill_layer = |idx: usize| -> bool {
+                            let Some((src, _)) =
+                                self.effective_input(id, SocketKey::BLEND_LAYER_IMAGES[idx])
+                            else {
+                                return false;
+                            };
+                            match self.object_payload(src) {
+                                Some(Payload::Node(n)) => match &n.params {
+                                    NodeParams::Color { .. } => true,
+                                    NodeParams::ColorRamp(_) => self
+                                        .effective_input(src, SocketKey::FACTOR)
+                                        .and_then(|(fs, fs_sock)| {
+                                            self.get_socket(fs, fs_sock, SocketDir::Out)
+                                        })
+                                        .is_none_or(|d| d.ty != crate::SocketType::Image),
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                        };
+                        let visible: Vec<usize> = layers
+                            .iter()
+                            .take(MAX_BLEND_LAYERS)
+                            .enumerate()
+                            .filter(|(_, layer)| layer.visible)
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        visible
+                            .iter()
+                            .copied()
+                            .filter(|&idx| !is_fill_layer(idx))
+                            .find_map(|idx| {
+                                self.eval_wired_image_full_dims(
+                                    id,
+                                    SocketKey::BLEND_LAYER_IMAGES[idx],
+                                    stack,
+                                )
+                            })
+                            .or_else(|| {
+                                visible.into_iter().find_map(|idx| {
+                                    self.eval_wired_image_full_dims(
+                                        id,
+                                        SocketKey::BLEND_LAYER_IMAGES[idx],
+                                        stack,
+                                    )
+                                })
+                            })
+                    }
                     NodeParams::Channels {
                         mode: ChannelMode::Combine,
                         custom_channels,
@@ -1450,7 +1664,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    use crate::data::node_payload::{
+use crate::data::node_payload::{
         MathOp, NodeKind, NodeParams, NodePayload, ResizeFilter, ResizeFit,
     };
     use crate::data::noise::NoiseParams;
@@ -1869,6 +2083,8 @@ mod tests {
                         op: MathOp::Div,
                         a: 0.0,
                         b: 0.0,
+                        c: 0.0,
+                        clamp: false,
                     },
                     false,
                 ),
@@ -1889,7 +2105,7 @@ mod tests {
 
     #[test]
     fn scalar_nodes_pass_wires_and_image_input_reports_pixels() {
-        use crate::data::node_payload::{ImageInputSource, LogicOp, VectorXyMode};
+use crate::data::node_payload::{ImageInputSource, LogicOp, VectorXyMode};
 
         let mut doc = Document::new();
         let vx = doc
@@ -2121,7 +2337,7 @@ mod tests {
 
     #[test]
     fn blank_parameter_sockets_drive_the_page_and_read_back() {
-        use crate::data::node_payload::{BlankBackground, BlankGradient, BlankUnit};
+use crate::data::node_payload::{BlankBackground, BlankGradient, BlankUnit};
         use crate::data::payload::Text;
 
         let mut doc = Document::new();
@@ -2199,7 +2415,7 @@ mod tests {
                         r: 0.0,
                         g: 0.0,
                         b: 0.0,
-                        gradient: BlankGradient::default(),
+                        gradient: crate::BlankGradient::default(),
                     },
                     false,
                 ),
@@ -2276,7 +2492,7 @@ mod tests {
                         r: 0.0,
                         g: 0.0,
                         b: 0.0,
-                        gradient: BlankGradient::default(),
+                        gradient: crate::BlankGradient::default(),
                     },
                     false,
                 ),
@@ -2700,4 +2916,162 @@ mod tests {
         assert_eq!(doc.eval_lightweight_output(raster, SocketKey::WIDTH), None);
         assert_eq!(doc.eval_lightweight_output(raster, SocketKey::HEIGHT), None);
     }
+
+    #[test]
+    fn tile_full_dims_expand_keep_size_and_follow_number_sockets() {
+        use crate::TileSizeMode;
+
+        let mut doc = Document::new();
+        let noise = doc
+            .add_node(
+                "Noise",
+                NodePayload::from_params(
+                    NodeParams::Noise(NoiseParams {
+                        width: 128,
+                        height: 128,
+                        ..NoiseParams::default()
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let tile = doc
+            .add_node(
+                "Tile",
+                NodePayload::from_params(
+                    NodeParams::Tile {
+                        size_mode: TileSizeMode::Expand,
+                        columns: 5,
+                        rows: 5,
+                        mirror_x: false,
+                        mirror_y: false,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(noise, SocketKey::IMAGE, tile, SocketKey::IMAGE)
+            .unwrap();
+        assert_eq!(
+            doc.wired_image_pixel_size(tile, SocketKey::IMAGE),
+            Some((128, 128))
+        );
+        let mut stack = HashSet::new();
+        assert_eq!(doc.eval_image_full_dims(tile, &mut stack), Some((640, 640)));
+
+        let cols = doc
+            .add_node(
+                "Cols",
+                NodePayload::from_params(NodeParams::Value { value: 4.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let rows = doc
+            .add_node(
+                "Rows",
+                NodePayload::from_params(NodeParams::Value { value: 3.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(cols, SocketKey::VALUE, tile, SocketKey::COLUMNS)
+            .unwrap();
+        doc.connect(rows, SocketKey::VALUE, tile, SocketKey::ROWS)
+            .unwrap();
+        let mut stack = HashSet::new();
+        assert_eq!(doc.eval_image_full_dims(tile, &mut stack), Some((512, 384)));
+
+        let keep = doc
+            .add_node(
+                "Keep",
+                NodePayload::from_params(
+                    NodeParams::Tile {
+                        size_mode: TileSizeMode::KeepSize,
+                        columns: 5,
+                        rows: 5,
+                        mirror_x: false,
+                        mirror_y: false,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(noise, SocketKey::IMAGE, keep, SocketKey::IMAGE)
+            .unwrap();
+        let mut stack = HashSet::new();
+        assert_eq!(doc.eval_image_full_dims(keep, &mut stack), Some((128, 128)));
+    }
+
+    #[test]
+    fn color_and_color_ramp_eval_color_output_and_dims() {
+        let mut doc = Document::new();
+        let color = doc
+            .add_node(
+                "Color",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 0.25,
+                        g: 0.5,
+                        b: 0.75,
+                        a: 0.8,
+                        is_gradient: false,
+                        gradient: crate::BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let val = doc
+            .add_node(
+                "Val",
+                NodePayload::from_params(NodeParams::Value { value: 0.5 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ramp = doc
+            .add_node(
+                "Ramp",
+                NodePayload::new(NodeKind::ColorRamp),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(val, SocketKey::VALUE, ramp, SocketKey::FACTOR)
+            .unwrap();
+
+        assert_eq!(
+            doc.eval_color_output(color, SocketKey::COLOR),
+            Some(crate::Rgba {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+                a: 0.8,
+            })
+        );
+        let sampled = doc.eval_color_output(ramp, SocketKey::COLOR).unwrap();
+        assert!((sampled.r - 0.5).abs() < 1e-4);
+        assert!((sampled.g - 0.5).abs() < 1e-4);
+        assert!((sampled.b - 0.5).abs() < 1e-4);
+        assert!((sampled.a - 1.0).abs() < 1e-4);
+
+        let mut stack = HashSet::new();
+        assert_eq!(doc.eval_image_full_dims(color, &mut stack), Some((512, 512)));
+        let mut stack = HashSet::new();
+        assert_eq!(doc.eval_image_full_dims(ramp, &mut stack), Some((512, 512)));
+    }
+
 }

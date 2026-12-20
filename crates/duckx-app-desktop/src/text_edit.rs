@@ -480,16 +480,7 @@ impl TextSession {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8 = 0;
-        let mut utf16 = 0;
-        for ch in self.content.chars() {
-            if utf16 >= offset {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8
+        offset_from_utf16_in(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -654,7 +645,7 @@ impl TextSession {
         }
         self.selected_range = new_selected_utf16
             .as_ref()
-            .map(|range| self.range_from_utf16(range))
+            .map(|range| range_from_utf16_in(new_text, range))
             .map(|range| start + range.start..start + range.end)
             .unwrap_or(start + new_text.len()..start + new_text.len());
         self.selection_reversed = false;
@@ -885,6 +876,25 @@ impl Focusable for TextSession {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+fn offset_from_utf16_in(text: &str, offset: usize) -> usize {
+    let mut utf8 = 0;
+    let mut utf16 = 0;
+    for ch in text.chars() {
+        if utf16 >= offset {
+            break;
+        }
+        utf16 += ch.len_utf16();
+        utf8 += ch.len_utf8();
+    }
+    utf8
+}
+
+fn range_from_utf16_in(text: &str, range: &Range<usize>) -> Range<usize> {
+    let start = offset_from_utf16_in(text, range.start);
+    let end = offset_from_utf16_in(text, range.end).max(start);
+    start..end
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {
@@ -1270,5 +1280,96 @@ mod tests {
         assert_eq!(runs[3].len, content.len() - thai_start);
         assert_eq!(runs[3].color, red);
         assert!(runs[3].underline.is_none());
+    }
+
+    #[gpui::test]
+    fn deferred_insert_text_from_owner_update_avoids_reentrant_lease_panic(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Owner {
+            doc: String,
+            session: Option<Entity<TextSession>>,
+        }
+
+        impl Render for Owner {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let (owner, cx) = cx.add_window_view(|_window, cx| {
+            let weak = cx.entity().downgrade();
+            let session = cx.new(|cx| {
+                TextSession::new(
+                    cx,
+                    "hi ".to_string(),
+                    false,
+                    move |range, replacement, _window, app| {
+                        let replacement = replacement.to_string();
+                        let _ = weak.update(app, |owner: &mut Owner, _| {
+                            owner.doc.replace_range(range, &replacement);
+                        });
+                    },
+                    |_window, _app| {},
+                )
+            });
+            Owner {
+                doc: "hi ".to_string(),
+                session: Some(session),
+            }
+        });
+
+        cx.update(|window, cx| {
+            owner.update(cx, |this, cx| {
+                let session = this.session.clone().unwrap();
+                window.defer(cx, move |window, cx| {
+                    session.update(cx, |session, cx| {
+                        session.insert_text("🔥", window, cx);
+                        session.focus_handle.focus(window, cx);
+                    });
+                });
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_window, cx| {
+            let owner = owner.read(cx);
+            assert_eq!(owner.doc, "hi 🔥");
+            assert_eq!(owner.session.as_ref().unwrap().read(cx).content(), "hi 🔥");
+        });
+    }
+
+    #[gpui::test]
+    fn replace_and_mark_uses_utf16_selection_relative_to_new_text(cx: &mut gpui::TestAppContext) {
+        let initial = "😀สวัสดี".to_string();
+        let initial_len = initial.len();
+        let (session, cx) = cx.add_window_view(move |_window, cx| {
+            TextSession::new(
+                cx,
+                initial,
+                false,
+                |_range, _replacement, _window, _app| {},
+                |_window, _app| {},
+            )
+        });
+
+        cx.update(|window, cx| {
+            session.update(cx, |s, cx| {
+                // "a" (1 UTF-16 unit) + "🔥" (2 UTF-16 units) = 3 UTF-16 units, 5 UTF-8 bytes
+                s.replace_and_mark_text_in_range(None, "a🔥", Some(1..3), window, cx);
+                let content = s.content().to_string();
+                let selected = s.selected_range();
+                assert_eq!(content, "😀สวัสดีa🔥");
+                assert!(content.is_char_boundary(selected.start));
+                assert!(content.is_char_boundary(selected.end));
+                assert_eq!(selected, (initial_len + 1)..(initial_len + 5));
+                assert_eq!(&content[selected.clone()], "🔥");
+                let _ = s.line_bounds(selected.end);
+                let mut actual = None;
+                let got = s.text_for_range(0..20, &mut actual, window, cx);
+                assert_eq!(got.as_deref(), Some(content.as_str()));
+            });
+        });
     }
 }

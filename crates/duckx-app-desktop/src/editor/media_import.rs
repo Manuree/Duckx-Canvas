@@ -96,6 +96,7 @@ impl Editor {
 
         let mut doc_start_x = world.x;
         let mut doc_start_y = world.y;
+        let parent = self.session.isolated_group();
         let mut batch_items: Vec<AddObject> = Vec::with_capacity(doc_items.len() + svg_items.len());
         let mut cur_y = doc_start_y;
         for (name, w, h, bytes) in svg_items {
@@ -112,7 +113,7 @@ impl Editor {
                     translation: Vec2::new(doc_start_x - w * 0.5, cur_y - h * 0.5),
                     ..Transform2D::IDENTITY
                 },
-                parent: None,
+                parent,
             });
             cur_y += h + 24.0;
         }
@@ -128,7 +129,7 @@ impl Editor {
                         translation: Vec2::new(doc_start_x, cur_y),
                         ..Transform2D::IDENTITY
                     },
-                    parent: None,
+                    parent,
                 });
                 cur_y += h + 24.0;
             } else {
@@ -142,7 +143,7 @@ impl Editor {
                         translation: Vec2::new(doc_start_x, cur_y),
                         ..Transform2D::IDENTITY
                     },
-                    parent: None,
+                    parent,
                 });
                 cur_y += h + 24.0;
             }
@@ -218,6 +219,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let total = image_paths.len();
+        let target_parent = self.session.isolated_group();
         let (task_id, cancel_flag) = self.tasks.start(
             TaskKind::ImageImport,
             format!("Importing {total} image(s)"),
@@ -358,6 +360,7 @@ impl Editor {
                         this.finish_async_image_import(
                             task_id,
                             world,
+                            target_parent,
                             loaded_images,
                             from_drop,
                             keep_tool,
@@ -380,6 +383,7 @@ impl Editor {
         &mut self,
         task_id: TaskId,
         world: Vec2,
+        target_parent: Option<ObjectId>,
         loaded_images: Vec<(String, Vec<u8>, f32, f32)>,
         from_drop: bool,
         keep_tool: bool,
@@ -408,6 +412,7 @@ impl Editor {
             return;
         }
 
+        let parent = target_parent.filter(|&p| self.session.document().object(p).is_some());
         let mut batch_items: Vec<AddObject> = Vec::with_capacity(loaded_images.len());
         if loaded_images.len() == 1 {
             let (name, bytes, raw_w, raw_h) = loaded_images.into_iter().next().unwrap();
@@ -424,7 +429,7 @@ impl Editor {
                     translation: origin,
                     ..Transform2D::IDENTITY
                 },
-                parent: None,
+                parent,
             });
         } else {
             let fitted: Vec<(f32, f32)> = loaded_images
@@ -471,7 +476,7 @@ impl Editor {
                         ),
                         ..Transform2D::IDENTITY
                     },
-                    parent: None,
+                    parent,
                 });
             }
         }

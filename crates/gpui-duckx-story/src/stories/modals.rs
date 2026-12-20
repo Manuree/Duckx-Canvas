@@ -468,7 +468,14 @@ pub fn render_assets_panel(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
             AssetEntry::new("banner", "Hero Banner.png"),
             AssetEntry::new("palette", "Palette Ref.webp").icon("photo"),
         ])
-        .object_rows([("Name", "Hero Banner.png"), ("Type", "Image")])
+        .object_rows([
+            ("Name", "Hero Banner.png"),
+            ("Type", "Image"),
+            ("Format", "PNG · 8-bit"),
+            ("Size", "1920 × 1080"),
+            ("Channels", "5 ch (RGBA + 1)"),
+        ])
+        .object_tags(["R", "G", "B", "A", "Roughness"])
         .on_tab(bind(cx, |this, tab, _, cx| {
             this.state.assets_tab = tab;
             cx.notify();

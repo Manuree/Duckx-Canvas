@@ -3,6 +3,7 @@
 mod ascii_artboard;
 mod asset;
 mod bookmark;
+mod color_ramp;
 mod comic_grid;
 mod copy_files;
 mod document;
@@ -11,6 +12,7 @@ mod flow;
 mod frame;
 mod graph;
 mod group;
+mod math_nodes;
 mod node_group;
 mod node_payload;
 mod nodes;
@@ -29,6 +31,10 @@ pub use ascii_artboard::{
 };
 pub use asset::{AssetStore, content_digest};
 pub use bookmark::Bookmark;
+pub use color_ramp::{
+    ColorRampColorMode, ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams,
+    ColorRampStop, DEFAULT_COLOR_RAMP_FACTOR, MAX_COLOR_RAMP_STOPS, MIN_COLOR_RAMP_STOPS,
+};
 pub use comic_grid::{
     ALL_COMIC_LAYOUT_PRESETS, ComicEvalResult, ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly,
     EvaluatedComicLeaf, EvaluatedComicSeam, clamp_content_offset, clip_poly_halfplane,
@@ -60,6 +66,10 @@ pub use group::{
     outermost_group, promote_in_scope, promote_to_outer_groups, resolve_in_scope, select_in_scope,
     union_tight_aabb,
 };
+pub use math_nodes::{
+    ClampMode, MapRangeInterpolation, MathOp, VectorMathOp, VectorSpace, eval_clamp,
+    eval_map_range,
+};
 pub use node_group::{
     edit_scope_chain, in_edit_scope, is_node_group, nearest_node_group_parent, node_group_members,
     outermost_node_group, shown_on_canvas,
@@ -69,12 +79,13 @@ pub use node_payload::{
     BlendLayer, BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef,
     CustomParamKind, FilterMode, GroupPort, GroupPortNumberConfig, GroupPortValue,
     ImageInputSource, LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
-    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MathOp, NodeCategory, NodeGroupData,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, NodeCategory, NodeGroupData,
     NodeKind, NodeParams, NodePayload, OutputImageFormat, OutputSettings, PreviewResolution,
     RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit,
-    VectorXyMode, default_blend_layer_name, default_custom_channel_name, next_blend_layer_name,
+    TILE_COUNT_MAX, TILE_COUNT_MIN, TILE_MAX_EDGE, TileSizeMode, VectorXyMode,
+    default_blend_layer_name, default_custom_channel_name, next_blend_layer_name,
     next_custom_channel_name, resolved_blend_layer_name, resolved_custom_channel_name,
-    sanitize_raster_scale,
+    sanitize_raster_scale, tile_count_from_number, tile_output_size,
 };
 pub use nodes::{
     Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,

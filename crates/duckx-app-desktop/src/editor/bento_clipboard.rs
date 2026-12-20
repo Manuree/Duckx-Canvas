@@ -213,14 +213,19 @@ impl Editor {
 
         match clipboard::read_clipboard_action(cx) {
             ClipboardPasteAction::Bundle { token, bundle } => {
-                let base_anchor = match placement {
-                    PastePlacement::InPlace => Vec2::new(
-                        bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
-                        bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
-                    ),
-                    PastePlacement::At(anchor_world) => anchor_world.unwrap_or(cursor_or_pan),
+                let anchor_center = match placement {
+                    PastePlacement::InPlace => {
+                        self.last_paste = None;
+                        Vec2::new(
+                            bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+                            bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+                        )
+                    }
+                    PastePlacement::At(anchor_world) => {
+                        let base_anchor = anchor_world.unwrap_or(cursor_or_pan);
+                        self.resolve_paste_anchor(&token, base_anchor)
+                    }
                 };
-                let anchor_center = self.resolve_paste_anchor(&token, base_anchor);
                 let OpResult::Done(_) = self.session.exec(PasteObjects {
                     bundle,
                     anchor_center,
@@ -258,6 +263,7 @@ impl Editor {
                 let (w, h) = fit_edge(width, height, IMAGE_MAX);
                 let translation = Vec2::new(anchor.x - w * 0.5, anchor.y - h * 0.5);
                 let name = format!("Image {}", self.session.document().object_count() + 1);
+                let parent = self.session.isolated_group();
                 if self
                     .session
                     .exec(AddObject {
@@ -271,7 +277,7 @@ impl Editor {
                             translation,
                             ..Transform2D::IDENTITY
                         },
-                        parent: None,
+                        parent,
                     })
                     .is_done()
                 {
@@ -339,6 +345,7 @@ impl Editor {
                     anchor.y - text_obj.height * 0.5,
                 );
                 let name = format!("Text {}", self.session.document().object_count() + 1);
+                let parent = self.session.isolated_group();
                 if self
                     .session
                     .exec(AddObject {
@@ -348,7 +355,7 @@ impl Editor {
                             translation,
                             ..Transform2D::IDENTITY
                         },
-                        parent: None,
+                        parent,
                     })
                     .is_done()
                 {

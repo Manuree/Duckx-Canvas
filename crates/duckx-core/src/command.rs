@@ -3288,6 +3288,61 @@ mod tests {
     }
 
     #[test]
+    fn tile_command_fills_defaults_patches_fields_and_rejects_bad_mode() {
+        use crate::{NodeKind, TileSizeMode};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_node",
+                "name": "Grid",
+                "kind": "tile",
+                "params": { "columns": 5, "rows": 5, "mirror_x": true },
+                "as": "tile"
+            },
+            {
+                "cmd": "patch_object",
+                "key": "$tile",
+                "patch": { "params": { "size_mode": "keep_size", "offset_x": 0.5 } }
+            }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).unwrap();
+        let CommandResult::ObjectCreated { key } = &results[0] else {
+            panic!("expected created tile, got {:?}", results[0]);
+        };
+        let id = session.document().object_by_key(key).unwrap();
+        let Payload::Node(node) = session.document().object_payload(id).unwrap() else {
+            panic!("expected a node");
+        };
+        assert_eq!(node.kind(), NodeKind::Tile);
+        assert_eq!(
+            node.params,
+            NodeParams::Tile {
+                size_mode: TileSizeMode::KeepSize,
+                columns: 5,
+                rows: 5,
+                mirror_x: true,
+                mirror_y: false,
+                offset_x: 0.5,
+                offset_y: 0.0,
+            }
+        );
+
+        let bad: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_node",
+                "name": "BadTile",
+                "kind": "tile",
+                "params": { "size_mode": "bogus" }
+            }
+        ]))
+        .unwrap();
+        let err = session.dispatch_batch(bad).unwrap_err();
+        assert!(err.contains("unknown tile size mode"), "got {err}");
+    }
+
+    #[test]
     fn flow_commands_build_an_inspectable_relationship_graph() {
         let mut session = Session::new(Vec2::new(800.0, 600.0));
         let batch: Vec<Command> = serde_json::from_value(serde_json::json!([

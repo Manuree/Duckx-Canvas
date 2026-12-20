@@ -98,6 +98,35 @@ duckx-cli sockets --kind image --json
 ]
 ```
 
+### Color & Color Ramp nodes (`color`, `color_ramp`)
+
+- `kind: "color"` outputs a solid color or linear gradient (`"is_gradient": true`, `"gradient": { "angle": 180.0, "stops": [...] }`). It outputs a normalized RGBA `color` (`0.0..=1.0`) and an RGBA `image` that automatically matches the target canvas size in `blending_effect` / `mix` (defaults to `512×512` standalone).
+- `kind: "color_ramp"` maps a scalar or image luminance input on `factor` (mask socket) through up to 32 normalized gradient `stops` (`{ "position", "r", "g", "b", "a" }`). Supports Blender-compatible `color_mode` (`"rgb" | "hsv" | "hsl"`), `interpolation` (`"linear" | "ease" | "cardinal" | "b_spline" | "constant"`), and `hue_interpolation` (`"near" | "far" | "clockwise" | "counter_clockwise"`). Outputs `image` (RGBA), `color` (Color), and `alpha` (grayscale Image).
+
+```json
+[
+  { "cmd": "add_node", "name": "Noise", "kind": "noise", "params": { "width": 128, "height": 128, "seed": 3 }, "as": "n" },
+  {
+    "cmd": "add_node",
+    "name": "Ramp",
+    "kind": "color_ramp",
+    "params": {
+      "color_mode": "hsv",
+      "hue_interpolation": "near",
+      "factor": 0.5,
+      "stops": [
+        { "position": 0.0, "r": 0.1, "g": 0.0, "b": 0.4, "a": 1.0 },
+        { "position": 1.0, "r": 1.0, "g": 0.8, "b": 0.2, "a": 1.0 }
+      ]
+    },
+    "as": "ramp"
+  },
+  { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+  { "cmd": "connect_by_keys", "from_key": "$n", "from_socket": "image", "to_key": "$ramp", "to_socket": "factor" },
+  { "cmd": "connect_by_keys", "from_key": "$ramp", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+]
+```
+
 ### Noise node
 
 `kind: "noise"` writes a procedural image. With no image wired, `width` and `height` are the bitmap. A wired `image` sets that size. A non-zero `warp_strength` warps the field from that image. `render_node` evaluates the `image_output` sink.
@@ -112,6 +141,43 @@ duckx-cli sockets --kind image --json
 
 ```bash
 duckx-cli render-node board.duckx --sink Out --out noise.png
+```
+
+### Tile node
+
+`kind: "tile"` repeats an input image in a `columns × rows` grid. `size_mode: "expand"` (default) multiplies the input dimensions (e.g. `128×128` → `5×5` = `640×640`, capped at `16384px` per edge); `size_mode: "keep_size"` fits all tiles inside the original dimensions. Supports `mirror_x` / `mirror_y` (flip odd columns/rows) and `offset_x` / `offset_y` (`-1.0..=1.0` brick/stagger shifts). `columns`, `rows`, `offset_x`, and `offset_y` also accept Number socket wires.
+
+```json
+[
+  { "cmd": "add_node", "name": "Grain", "kind": "noise", "params": { "width": 128, "height": 128, "tileable": true, "seed": 7, "scale": 4.0 }, "as": "noise" },
+  { "cmd": "add_node", "name": "Tile", "kind": "tile", "params": { "size_mode": "expand", "columns": 5, "rows": 5, "mirror_x": false, "mirror_y": false, "offset_x": 0.0, "offset_y": 0.0 }, "as": "tile" },
+  { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+  { "cmd": "connect_by_keys", "from_key": "$noise", "from_socket": "image", "to_key": "$tile", "to_socket": "image" },
+  { "cmd": "connect_by_keys", "from_key": "$tile", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+]
+```
+
+```bash
+duckx-cli render-node board.duckx --sink Out --out tiled.png
+```
+
+### Math & Normal-Map Nodes (`math`, `vector_math`, `map_range`, `clamp`)
+
+- `kind: "math"` supports 41 Blender-style ops (`op`, `a`, `b`, `c`, `clamp`). Its inputs accept either `Number` wires or `Image` wires (evaluated per RGB channel with optional `0..1` clamping).
+- `kind: "vector_math"` supports 27 3D vector ops (`add`, `sub`, `mul`, `div`, `multiply_add`, `scale`, `cross_product`, `dot_product`, `project`, `reflect`, `refract`, `faceforward`, `distance`, `length`, `normalize`, `absolute`, `minimum`, `maximum`, `floor`, `ceil`, `fract`, `modulo`, `wrap`, `snap`, `sine`, `cosine`, `tangent`). Inputs (`vec_a`, `vec_b`, `vec_c`) accept either `Vec2` wires or `Image` wires (per-pixel RGB); vector ops output both `vector` (`Vec2`) and `image` (`Image`), while scalar ops (`dot_product`, `length`, `distance`) output `result` (`Number`) and `image` (`Image`). Set `"space": "signed"` (vs `"unit"`, default) to decode 8-bit image channels `[0..255]` → `[-1..1]` and pack vector results back to `[0..255]`.
+- `kind: "map_range"` remaps scalars or images (`interpolation: "linear" | "stepped" | "smoothstep" | "smootherstep"`, `clamp`, `value`, `from_min`, `from_max`, `to_min`, `to_max`, `steps`).
+- `kind: "clamp"` constrains scalars or images (`mode: "min_max" | "range"`, `value`, `min`, `max`).
+
+```json
+[
+  { "cmd": "add_node", "name": "FlatNormal", "kind": "rgb_color", "params": { "r": 128.0, "g": 128.0, "b": 255.0 }, "as": "nrm" },
+  { "cmd": "add_node", "name": "LightDot", "kind": "vector_math", "params": { "op": "dot_product", "space": "signed", "b": [0.0, 0.0, 1.0] }, "as": "dot" },
+  { "cmd": "add_node", "name": "Remap", "kind": "map_range", "params": { "interpolation": "smoothstep", "from_min": 0.2, "from_max": 0.9, "to_min": 0.0, "to_max": 1.0 }, "as": "mr" },
+  { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+  { "cmd": "connect_by_keys", "from_key": "$nrm", "from_socket": "image", "to_key": "$dot", "to_socket": "vec_a" },
+  { "cmd": "connect_by_keys", "from_key": "$dot", "from_socket": "image", "to_key": "$mr", "to_socket": "value" },
+  { "cmd": "connect_by_keys", "from_key": "$mr", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+]
 ```
 
 ### Multi-Layer Compositing (`blending_effect` / "Layers")

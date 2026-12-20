@@ -556,17 +556,11 @@ fn unpredict_and_store_tile_row(
     }
 }
 
-fn split_tiff_samples(
-    width: u32,
-    height: u32,
+fn tiff_rgb_channel_layout(
     total_samples: usize,
-    interleaved: &[u8],
     extra_samples: &[u16],
     irb_names: &[String],
-) -> DecodedImage {
-    let pixels = (width as usize) * (height as usize);
-    let mut rgba = vec![0u8; pixels * 4];
-
+) -> (bool, Vec<String>) {
     // Decide whether sample index 3 is transparency Alpha or the first custom channel:
     // - Unspecified (0) at index 0 -> never transparency; all extra samples are custom channels.
     // - AssociatedAlpha (1) at index 0 -> transparency alpha (premultiplied), remaining extra samples are custom.
@@ -590,11 +584,38 @@ fn split_tiff_samples(
         _ => !(irb_names.len() == extra_count && !irb_names.is_empty()),
     };
 
-    let associated_alpha = has_alpha_channel && first_extra == Some(1);
     let custom_start = if has_alpha_channel { 4 } else { 3 };
     let custom_count = total_samples.saturating_sub(custom_start);
     let name_skip = usize::from(has_alpha_channel && irb_names.len() == custom_count + 1);
-    let mut custom_bufs: Vec<Vec<u8>> = (0..custom_count)
+    let names = (0..custom_count)
+        .map(|idx| {
+            irb_names
+                .get(name_skip + idx)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Alpha {}", idx + 1))
+        })
+        .collect();
+    (has_alpha_channel, names)
+}
+
+fn split_tiff_samples(
+    width: u32,
+    height: u32,
+    total_samples: usize,
+    interleaved: &[u8],
+    extra_samples: &[u16],
+    irb_names: &[String],
+) -> DecodedImage {
+    let pixels = (width as usize) * (height as usize);
+    let mut rgba = vec![0u8; pixels * 4];
+
+    let (has_alpha_channel, extra_names) =
+        tiff_rgb_channel_layout(total_samples, extra_samples, irb_names);
+    let associated_alpha = has_alpha_channel && extra_samples.first().copied() == Some(1);
+    let custom_start = if has_alpha_channel { 4 } else { 3 };
+    let mut custom_bufs: Vec<Vec<u8>> = (0..extra_names.len())
         .map(|_| Vec::with_capacity(pixels))
         .collect();
 
@@ -627,18 +648,10 @@ fn split_tiff_samples(
 
     let extra_channels = custom_bufs
         .into_iter()
-        .enumerate()
-        .map(|(idx, data)| {
-            let name = irb_names
-                .get(name_skip + idx)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Alpha {}", idx + 1));
-            ExtraChannel {
-                name,
-                data: Arc::<[u8]>::from(data),
-            }
+        .zip(extra_names)
+        .map(|(data, name)| ExtraChannel {
+            name,
+            data: Arc::<[u8]>::from(data),
         })
         .collect();
 
@@ -802,6 +815,377 @@ fn decode_exr(bytes: &[u8]) -> Result<DecodedImage, String> {
         rgba: Arc::<[u8]>::from(rgba),
         extra_channels: ordered_extras,
     })
+}
+
+fn order_exr_extra_names(
+    mut extras: Vec<String>,
+    other_attrs: &std::collections::HashMap<exr::prelude::Text, exr::prelude::AttributeValue>,
+) -> Vec<String> {
+    use exr::prelude::{AttributeValue, Text};
+    if let Some(AttributeValue::Custom {
+        kind,
+        bytes: map_bytes,
+    }) = other_attrs.get(&Text::new_or_panic(EXR_ATTR_CHANNEL_MAP))
+        && kind.to_string() == EXR_ATTR_CUSTOM_KIND
+    {
+        let map = decode_exr_channel_map(map_bytes);
+        let mut out = Vec::with_capacity(map.len() + extras.len());
+        for (exr_name, disp_name) in map {
+            if let Some(pos) = extras.iter().position(|n| n == &exr_name) {
+                extras.remove(pos);
+                out.push(disp_name);
+            }
+        }
+        out.extend(extras);
+        out
+    } else {
+        extras
+    }
+}
+
+// ============================================================================
+// Header-only image metadata inspection (format, bit depth, channels)
+// ============================================================================
+
+/// Lightweight header-only metadata describing an image file's format and channels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMetadata {
+    pub format: &'static str,
+    pub dimensions: (u32, u32),
+    pub base_channels: &'static str,
+    pub base_channel_count: usize,
+    pub has_alpha: bool,
+    pub bits_per_channel: Option<u8>,
+    pub is_float: bool,
+    pub extra_channels: Vec<String>,
+}
+
+impl ImageMetadata {
+    pub fn total_channels(&self) -> usize {
+        self.base_channel_count + self.extra_channels.len()
+    }
+
+    pub fn format_label(&self) -> String {
+        match (self.bits_per_channel, self.is_float) {
+            (Some(bits), true) => format!("{} · {bits}-bit float", self.format),
+            (Some(bits), false) => format!("{} · {bits}-bit", self.format),
+            (None, _) => self.format.to_string(),
+        }
+    }
+
+    pub fn channel_summary(&self) -> String {
+        let total = self.total_channels();
+        if self.extra_channels.is_empty() {
+            if !self.base_channels.is_empty() {
+                format!("{total} ch ({})", self.base_channels)
+            } else {
+                format!("{total} ch")
+            }
+        } else if !self.base_channels.is_empty() {
+            format!("{total} ch ({} + {})", self.base_channels, self.extra_channels.len())
+        } else {
+            format!("{total} ch")
+        }
+    }
+
+    pub fn channel_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = match self.base_channels {
+            "RGB" => vec!["R".into(), "G".into(), "B".into()],
+            "RGBA" => vec!["R".into(), "G".into(), "B".into(), "A".into()],
+            "Gray" => vec!["Gray".into()],
+            "Gray + A" => vec!["Gray".into(), "A".into()],
+            "CMYK" => vec!["C".into(), "M".into(), "Y".into(), "K".into()],
+            "CMYK + A" => vec!["C".into(), "M".into(), "Y".into(), "K".into(), "A".into()],
+            "Indexed" => vec!["Indexed".into()],
+            "" => Vec::new(),
+            other => vec![other.into()],
+        };
+        labels.extend(self.extra_channels.iter().cloned());
+        labels
+    }
+}
+
+fn image_format_label(fmt: image::ImageFormat) -> &'static str {
+    match fmt {
+        image::ImageFormat::Png => "PNG",
+        image::ImageFormat::Jpeg => "JPEG",
+        image::ImageFormat::WebP => "WebP",
+        image::ImageFormat::Gif => "GIF",
+        image::ImageFormat::Bmp => "BMP",
+        image::ImageFormat::Ico => "ICO",
+        image::ImageFormat::Tiff => "TIFF",
+        image::ImageFormat::OpenExr => "EXR",
+        image::ImageFormat::Avif => "AVIF",
+        image::ImageFormat::Hdr => "HDR",
+        image::ImageFormat::Tga => "TGA",
+        image::ImageFormat::Pnm => "PNM",
+        image::ImageFormat::Qoi => "QOI",
+        image::ImageFormat::Dds => "DDS",
+        image::ImageFormat::Farbfeld => "Farbfeld",
+        _ => "Image",
+    }
+}
+
+fn inspect_tiff_reader<R: Read + std::io::Seek>(reader: R) -> Option<ImageMetadata> {
+    let mut dec = TiffDecoder::new(reader).ok()?;
+    let dimensions = dec.dimensions().ok()?;
+    let photometric = dec
+        .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+        .ok()
+        .flatten()
+        .unwrap_or(1);
+    let samples = dec
+        .find_tag_unsigned::<u16>(Tag::SamplesPerPixel)
+        .ok()
+        .flatten()
+        .unwrap_or(1) as usize;
+    let extra_samples = dec
+        .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let bits_per_sample = dec
+        .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![1]);
+    let sample_formats = dec
+        .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![1]);
+    let irb_names = match dec.find_tag(Tag::Unknown(TAG_PHOTOSHOP_IRB)) {
+        Ok(Some(val)) => val
+            .into_u8_vec()
+            .map(|bytes| parse_photoshop_channel_irb(&bytes))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let (base_channels, base_channel_count, has_alpha, extra_channels) = match photometric {
+        2 => {
+            let (has_alpha, extras) = tiff_rgb_channel_layout(samples, &extra_samples, &irb_names);
+            if has_alpha {
+                ("RGBA", 4, true, extras)
+            } else {
+                ("RGB", 3, false, extras)
+            }
+        }
+        0 | 1 => {
+            let first_extra = extra_samples.first().copied();
+            let extra_count = samples.saturating_sub(1);
+            let has_alpha = samples >= 2
+                && match first_extra {
+                    Some(0) => false,
+                    Some(1 | 2) => true,
+                    _ => !(irb_names.len() == extra_count && !irb_names.is_empty()),
+                };
+            let base_count = if has_alpha { 2 } else { 1 };
+            let custom_count = samples.saturating_sub(base_count);
+            let name_skip = usize::from(has_alpha && irb_names.len() == custom_count + 1);
+            let extras = (0..custom_count)
+                .map(|idx| {
+                    irb_names
+                        .get(name_skip + idx)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Alpha {}", idx + 1))
+                })
+                .collect();
+            if has_alpha {
+                ("Gray + A", 2, true, extras)
+            } else {
+                ("Gray", 1, false, extras)
+            }
+        }
+        5 => {
+            let has_alpha = samples > 4 && matches!(extra_samples.first().copied(), Some(1 | 2));
+            let base_count = if has_alpha { 5 } else { 4 };
+            let custom_count = samples.saturating_sub(base_count);
+            let name_skip = usize::from(has_alpha && irb_names.len() == custom_count + 1);
+            let extras = (0..custom_count)
+                .map(|idx| {
+                    irb_names
+                        .get(name_skip + idx)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Alpha {}", idx + 1))
+                })
+                .collect();
+            if has_alpha {
+                ("CMYK + A", 5, true, extras)
+            } else {
+                ("CMYK", 4, false, extras)
+            }
+        }
+        3 => ("Indexed", 1, false, Vec::new()),
+        _ => {
+            let has_alpha = !extra_samples.is_empty();
+            ("", samples, has_alpha, Vec::new())
+        }
+    };
+
+    let bits_per_channel = bits_per_sample
+        .first()
+        .copied()
+        .and_then(|b| u8::try_from(b).ok());
+    let is_float = sample_formats.first().copied() == Some(3);
+
+    Some(ImageMetadata {
+        format: "TIFF",
+        dimensions,
+        base_channels,
+        base_channel_count,
+        has_alpha,
+        bits_per_channel,
+        is_float,
+        extra_channels,
+    })
+}
+
+fn inspect_exr_reader<R: Read + std::io::Seek>(reader: R) -> Option<ImageMetadata> {
+    use exr::meta::attribute::SampleType;
+    let meta = exr::meta::MetaData::read_from_buffered(reader, false).ok()?;
+    let header = meta.headers.first()?;
+    let dimensions = (header.layer_size.0 as u32, header.layer_size.1 as u32);
+
+    let mut has_r = false;
+    let mut has_g = false;
+    let mut has_b = false;
+    let mut has_a = false;
+    let mut has_y = false;
+    let mut raw_extras = Vec::new();
+    let mut alpha_name = None;
+
+    for ch in &header.channels.list {
+        let name = ch.name.to_string();
+        match name.to_ascii_uppercase().as_str() {
+            "R" => has_r = true,
+            "G" => has_g = true,
+            "B" => has_b = true,
+            "A" => {
+                has_a = true;
+                alpha_name = Some(name);
+            }
+            "Y" => has_y = true,
+            _ => raw_extras.push(name),
+        }
+    }
+
+    let (base_channels, base_channel_count, has_alpha) = if has_r || has_g || has_b {
+        if has_a {
+            ("RGBA", 4, true)
+        } else {
+            ("RGB", 3, false)
+        }
+    } else if has_y {
+        if has_a {
+            ("Gray + A", 2, true)
+        } else {
+            ("Gray", 1, false)
+        }
+    } else {
+        if let Some(a) = alpha_name {
+            raw_extras.push(a);
+        }
+        ("", 0, false)
+    };
+
+    let extra_channels = order_exr_extra_names(raw_extras, &header.own_attributes.other);
+    let (bits_per_channel, is_float) = match header.channels.list.first().map(|c| c.sample_type) {
+        Some(SampleType::F16) => (Some(16), true),
+        Some(SampleType::F32) => (Some(32), true),
+        Some(SampleType::U32) => (Some(32), false),
+        None => (None, false),
+    };
+
+    Some(ImageMetadata {
+        format: "EXR",
+        dimensions,
+        base_channels,
+        base_channel_count,
+        has_alpha,
+        bits_per_channel,
+        is_float,
+        extra_channels,
+    })
+}
+
+fn inspect_standard_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Option<ImageMetadata> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(reader).with_guessed_format().ok()?;
+    let format = reader.format()?;
+    let decoder = reader.into_decoder().ok()?;
+    let dimensions = decoder.dimensions();
+    let color = decoder.color_type();
+
+    let (base_channels, base_channel_count, has_alpha, bits_per_channel, is_float) = match color {
+        image::ColorType::L8 => ("Gray", 1, false, Some(8), false),
+        image::ColorType::L16 => ("Gray", 1, false, Some(16), false),
+        image::ColorType::La8 => ("Gray + A", 2, true, Some(8), false),
+        image::ColorType::La16 => ("Gray + A", 2, true, Some(16), false),
+        image::ColorType::Rgb8 => ("RGB", 3, false, Some(8), false),
+        image::ColorType::Rgb16 => ("RGB", 3, false, Some(16), false),
+        image::ColorType::Rgb32F => ("RGB", 3, false, Some(32), true),
+        image::ColorType::Rgba8 => ("RGBA", 4, true, Some(8), false),
+        image::ColorType::Rgba16 => ("RGBA", 4, true, Some(16), false),
+        image::ColorType::Rgba32F => ("RGBA", 4, true, Some(32), true),
+        _ => (
+            "",
+            color.channel_count() as usize,
+            color.has_alpha(),
+            Some((color.bits_per_pixel() / color.channel_count().max(1) as u16) as u8),
+            false,
+        ),
+    };
+
+    Some(ImageMetadata {
+        format: image_format_label(format),
+        dimensions,
+        base_channels,
+        base_channel_count,
+        has_alpha,
+        bits_per_channel,
+        is_float,
+        extra_channels: Vec::new(),
+    })
+}
+
+/// Inspects image format, dimensions, bit depth, and channels from headers only.
+pub fn inspect_image_metadata(bytes: &[u8]) -> Option<ImageMetadata> {
+    if is_tiff_bytes(bytes)
+        && let Some(meta) = inspect_tiff_reader(Cursor::new(bytes))
+    {
+        return Some(meta);
+    }
+    if is_exr_bytes(bytes)
+        && let Some(meta) = inspect_exr_reader(Cursor::new(bytes))
+    {
+        return Some(meta);
+    }
+    inspect_standard_reader(Cursor::new(bytes))
+}
+
+/// Inspects image format, dimensions, bit depth, and channels from a file path
+/// using buffered header reads without loading pixel data into memory.
+pub fn inspect_image_metadata_from_path(path: &std::path::Path) -> Option<ImageMetadata> {
+    use std::io::BufReader;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    let read_len = file.read(&mut magic).ok()?;
+    let magic = &magic[..read_len];
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0)).ok()?;
+
+    if is_tiff_bytes(magic) {
+        return inspect_tiff_reader(BufReader::new(file));
+    }
+    if is_exr_bytes(magic) {
+        return inspect_exr_reader(BufReader::new(file));
+    }
+    inspect_standard_reader(BufReader::new(file))
 }
 
 #[cfg(test)]
@@ -1149,5 +1533,123 @@ mod tests {
 
         let decoded = decode_image_bytes(&exr_bytes).expect("decode exr");
         assert_eq!(decoded, img);
+    }
+
+    #[test]
+    fn inspect_image_metadata_reads_png_variants_and_jpeg() {
+        fn encode_png_color(w: u32, h: u32, color: image::ColorType, data: &[u8]) -> Vec<u8> {
+            use image::ImageEncoder;
+            let mut out = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut out)
+                .write_image(data, w, h, color.into())
+                .expect("encode png");
+            out
+        }
+
+        let rgb8 = encode_png_color(2, 3, image::ColorType::Rgb8, &[0; 2 * 3 * 3]);
+        let meta = inspect_image_metadata(&rgb8).expect("rgb8 png");
+        assert_eq!(meta.format, "PNG");
+        assert_eq!(meta.dimensions, (2, 3));
+        assert_eq!(meta.format_label(), "PNG · 8-bit");
+        assert_eq!(meta.channel_summary(), "3 ch (RGB)");
+        assert_eq!(meta.channel_labels(), vec!["R", "G", "B"]);
+
+        let rgba8 = encode_png_color(4, 2, image::ColorType::Rgba8, &[255; 4 * 2 * 4]);
+        let meta = inspect_image_metadata(&rgba8).expect("rgba8 png");
+        assert_eq!(meta.format_label(), "PNG · 8-bit");
+        assert_eq!(meta.channel_summary(), "4 ch (RGBA)");
+        assert_eq!(meta.channel_labels(), vec!["R", "G", "B", "A"]);
+
+        let l8 = encode_png_color(2, 2, image::ColorType::L8, &[128; 4]);
+        let meta = inspect_image_metadata(&l8).expect("l8 png");
+        assert_eq!(meta.channel_summary(), "1 ch (Gray)");
+        assert_eq!(meta.channel_labels(), vec!["Gray"]);
+
+        let la8 = encode_png_color(2, 2, image::ColorType::La8, &[128; 8]);
+        let meta = inspect_image_metadata(&la8).expect("la8 png");
+        assert_eq!(meta.channel_summary(), "2 ch (Gray + A)");
+        assert_eq!(meta.channel_labels(), vec!["Gray", "A"]);
+
+        let rgb16 = encode_png_color(2, 2, image::ColorType::Rgb16, &[0; 2 * 2 * 3 * 2]);
+        let meta = inspect_image_metadata(&rgb16).expect("rgb16 png");
+        assert_eq!(meta.format_label(), "PNG · 16-bit");
+        assert_eq!(meta.channel_summary(), "3 ch (RGB)");
+
+        let mut jpg = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(3, 2))
+            .write_to(&mut jpg, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let meta = inspect_image_metadata(&jpg.into_inner()).expect("jpeg");
+        assert_eq!(meta.format_label(), "JPEG · 8-bit");
+        assert_eq!(meta.dimensions, (3, 2));
+        assert_eq!(meta.channel_summary(), "3 ch (RGB)");
+    }
+
+    #[test]
+    fn inspect_image_metadata_reads_multichannel_tiff_and_exr_and_path() {
+        let opaque_tiff_img = DecodedImage {
+            width: 2,
+            height: 2,
+            rgba: Arc::from([10, 20, 30, 255].repeat(4)),
+            extra_channels: vec![
+                ExtraChannel {
+                    name: "Roughness".to_string(),
+                    data: Arc::from([100u8; 4]),
+                },
+                ExtraChannel {
+                    name: "Metallic".to_string(),
+                    data: Arc::from([200u8; 4]),
+                },
+            ],
+        };
+        let opaque_tiff = encode_tiff(&opaque_tiff_img).expect("opaque tiff");
+        let meta = inspect_image_metadata(&opaque_tiff).expect("inspect opaque tiff");
+        assert_eq!(meta.format_label(), "TIFF · 8-bit");
+        assert_eq!(meta.dimensions, (2, 2));
+        assert_eq!(meta.channel_summary(), "5 ch (RGB + 2)");
+        assert_eq!(
+            meta.channel_labels(),
+            vec!["R", "G", "B", "Roughness", "Metallic"]
+        );
+
+        let trans_tiff_img = DecodedImage {
+            width: 2,
+            height: 2,
+            rgba: Arc::from([10, 20, 30, 128].repeat(4)),
+            extra_channels: vec![ExtraChannel {
+                name: "AO".to_string(),
+                data: Arc::from([50u8; 4]),
+            }],
+        };
+        let trans_tiff = encode_tiff(&trans_tiff_img).expect("transparent tiff");
+        let meta = inspect_image_metadata(&trans_tiff).expect("inspect trans tiff");
+        assert_eq!(meta.format_label(), "TIFF · 8-bit");
+        assert_eq!(meta.channel_summary(), "5 ch (RGBA + 1)");
+        assert_eq!(meta.channel_labels(), vec!["R", "G", "B", "A", "AO"]);
+
+        let exr_bytes = encode_exr(&trans_tiff_img).expect("exr");
+        let meta = inspect_image_metadata(&exr_bytes).expect("inspect exr");
+        assert_eq!(meta.format_label(), "EXR · 16-bit float");
+        assert_eq!(meta.dimensions, (2, 2));
+        assert_eq!(meta.channel_summary(), "5 ch (RGBA + 1)");
+        assert_eq!(meta.channel_labels(), vec!["R", "G", "B", "A", "AO"]);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "duckx_meta_test_{}_{}.tif",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp_path, &opaque_tiff).expect("write temp tiff");
+        let from_path = inspect_image_metadata_from_path(&tmp_path).expect("inspect from path");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(from_path.format_label(), "TIFF · 8-bit");
+        assert_eq!(from_path.channel_summary(), "5 ch (RGB + 2)");
+        assert_eq!(
+            from_path.channel_labels(),
+            vec!["R", "G", "B", "Roughness", "Metallic"]
+        );
     }
 }

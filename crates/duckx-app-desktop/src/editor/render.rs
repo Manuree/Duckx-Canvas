@@ -988,11 +988,12 @@ impl Render for Editor {
         }
         workspace = if self.chrome.assets_open {
             let tab = self.chrome.assets_tab;
-            let rows = object_info_rows(&self.session);
+            let info = object_info_details(&self.session, &mut self.images, &self.nodes.sinks);
             let items = asset_entries(&self.session);
             let selected = selected_asset_entry_id(&self.session);
             let mut panel = AssetsPanel::new(tab)
-                .object_rows(rows)
+                .object_rows(info.rows)
+                .object_tags(info.tags)
                 .items(items)
                 .selected(selected)
                 .on_tab({

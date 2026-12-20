@@ -8,7 +8,8 @@ use duckx_core::{
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, div, point, px, size,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, Window, div, point, px,
+    size,
 };
 use gpui_duckx::{
     Button, Column, Density, Elevation, Frame, Icon, Modal, ModalGeometry, Row, SurfaceKind, Theme,
@@ -257,6 +258,7 @@ impl Editor {
         &mut self,
         group_id: ObjectId,
         select_leaf_hint: Option<ObjectId>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.session.active_modal().is_some() {
@@ -277,6 +279,7 @@ impl Editor {
             self.session.select_only(resolved);
         }
         self.close_transient_popovers();
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -294,13 +297,19 @@ impl Editor {
         }
     }
 
-    pub(crate) fn select_layer_row(&mut self, id: ObjectId, shift: bool, cx: &mut Context<Self>) {
+    pub(crate) fn select_layer_row(
+        &mut self,
+        id: ObjectId,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let doc = self.session.document();
         if doc.object(id).is_none() {
             return;
         }
         if is_group(doc, id) {
-            self.enter_group_level(id, None, cx);
+            self.enter_group_level(id, None, window, cx);
             return;
         }
         let parent_group = doc
@@ -328,6 +337,7 @@ impl Editor {
             }
         }
         self.close_transient_popovers();
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -396,9 +406,9 @@ impl Editor {
                             .selected(is_current)
                             .on_click({
                                 let view = view.clone();
-                                move |_, cx| {
+                                move |window, cx| {
                                     view.update(cx, |this, cx| {
-                                        this.enter_group_level(gid, None, cx);
+                                        this.enter_group_level(gid, None, window, cx);
                                     });
                                 }
                             })
@@ -496,7 +506,7 @@ impl Editor {
                             move |window, cx| {
                                 let shift = window.modifiers().shift;
                                 view.update(cx, |this, cx| {
-                                    this.select_layer_row(row_id, shift, cx);
+                                    this.select_layer_row(row_id, shift, window, cx);
                                 });
                             }
                         })
@@ -614,9 +624,9 @@ impl Editor {
                         .selected(is_current)
                         .on_click({
                             let view = view.clone();
-                            move |_, cx| {
+                            move |window, cx| {
                                 view.update(cx, |this, cx| {
-                                    this.enter_group_level(gid, None, cx);
+                                    this.enter_group_level(gid, None, window, cx);
                                 });
                             }
                         })

@@ -845,6 +845,7 @@ impl AssetEntry {
 pub struct AssetsPanel {
     active_tab: AssetsTab,
     object_rows: Vec<(SharedString, SharedString)>,
+    object_tags: Vec<SharedString>,
     items: Vec<AssetEntry>,
     selected: Option<SharedString>,
     header_extension: Option<AnyElement>,
@@ -864,6 +865,7 @@ impl AssetsPanel {
         Self {
             active_tab,
             object_rows: Vec::new(),
+            object_tags: Vec::new(),
             items: Vec::new(),
             selected: None,
             header_extension: None,
@@ -887,6 +889,15 @@ impl AssetsPanel {
             .into_iter()
             .map(|(label, value)| (label.into(), value.into()))
             .collect();
+        self
+    }
+
+    /// Optional wrapped monospace chips rendered below the Object Info rows (e.g. image channels).
+    pub fn object_tags(
+        mut self,
+        tags: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.object_tags = tags.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1090,6 +1101,22 @@ impl RenderOnce for AssetsPanel {
                         )
                 }),
             ));
+        }
+        if !self.object_tags.is_empty() {
+            details = details.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(row_gap)
+                    .children(self.object_tags.into_iter().map(|tag| {
+                        Badge::new(tag)
+                            .mono()
+                            .theme(theme.clone())
+                            .density(density)
+                    })),
+            );
         }
 
         let body = if let Some(body) = self.body {

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crate::ObjectId;
 use crate::data::document::{Document, DocumentError};
 use crate::data::node_payload::{
-    GroupPort, GroupPortNumberConfig, GroupPortValue, NodeGroupData, NodeParams,
+    GroupPort, GroupPortNumberConfig, GroupPortValue, NodeGroupData, NodeParams, TILE_COUNT_MAX,
 };
 use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
 use crate::data::payload::Payload;
@@ -181,7 +181,7 @@ impl Document {
                     dir: socket_dir,
                     multi: false,
                     mask: socket_dir == SocketDir::In
-                        && port.ty == SocketType::Number
+                        && matches!(port.ty, SocketType::Number | SocketType::Vec2)
                         && port.number.mask,
                 })
                 .collect(),
@@ -482,7 +482,9 @@ impl Document {
         let mut port = GroupPort::new_custom(key, def.key.display_label(), def.ty, def.dir);
         port.member_key = member_key;
         port.socket = socket;
-        port.number.mask = def.dir == SocketDir::In && def.ty == SocketType::Number && def.mask;
+        port.number.mask = def.dir == SocketDir::In
+            && matches!(def.ty, SocketType::Number | SocketType::Vec2)
+            && def.mask;
         if def.dir == SocketDir::In {
             configure_port_from_member(self, member, socket, &mut port);
         }
@@ -676,6 +678,9 @@ fn configure_port_from_member(
             s if s == SocketKey::BL => set_num(port, *b, 0.0, 255.0, 1.0, 0, "", false, false),
             _ => {}
         },
+        NodeParams::ColorRamp(ramp) if socket == SocketKey::FACTOR => {
+            set_num(port, ramp.factor, 0.0, 1.0, 0.01, 2, "", true, false)
+        }
         NodeParams::Hsl {
             hue,
             saturation,
@@ -782,15 +787,100 @@ fn configure_port_from_member(
             s if s == SocketKey::SCALE => set_num(port, *scale, 0.01, 64.0, 0.1, 2, "", false, false),
             _ => {}
         },
-        NodeParams::Math { a, b, .. } => match socket {
-            s if s == SocketKey::A => {
-                set_num(port, *a, -10_000.0, 10_000.0, 0.5, 2, "", false, false)
+        NodeParams::Tile {
+            columns,
+            rows,
+            offset_x,
+            offset_y,
+            ..
+        } => match socket {
+            s if s == SocketKey::COLUMNS => {
+                set_num(port, *columns as f32, 1.0, TILE_COUNT_MAX as f32, 1.0, 0, "", false, true)
             }
-            s if s == SocketKey::B => {
-                set_num(port, *b, -10_000.0, 10_000.0, 0.5, 2, "", false, false)
+            s if s == SocketKey::ROWS => {
+                set_num(port, *rows as f32, 1.0, TILE_COUNT_MAX as f32, 1.0, 0, "", false, true)
+            }
+            s if s == SocketKey::OFFSET_X => {
+                set_num(port, *offset_x, -1.0, 1.0, 0.05, 2, "", true, false)
+            }
+            s if s == SocketKey::OFFSET_Y => {
+                set_num(port, *offset_y, -1.0, 1.0, 0.05, 2, "", true, false)
             }
             _ => {}
         },
+        NodeParams::Math { a, b, c, .. } => match socket {
+            s if s == SocketKey::A => {
+                set_num(port, *a, -10_000.0, 10_000.0, 0.5, 2, "", false, false);
+                port.number.mask = true;
+            }
+            s if s == SocketKey::B => {
+                set_num(port, *b, -10_000.0, 10_000.0, 0.5, 2, "", false, false);
+                port.number.mask = true;
+            }
+            s if s == SocketKey::C => {
+                set_num(port, *c, -10_000.0, 10_000.0, 0.5, 2, "", false, false);
+                port.number.mask = true;
+            }
+            _ => {}
+        },
+        NodeParams::VectorMath {
+            a, b, c, scale, ..
+        } => match socket {
+            s if s == SocketKey::VECTOR_A => {
+                port.default_value = GroupPortValue::Vec2([a[0], a[1]]);
+                port.number.mask = true;
+            }
+            s if s == SocketKey::VECTOR_B => {
+                port.default_value = GroupPortValue::Vec2([b[0], b[1]]);
+                port.number.mask = true;
+            }
+            s if s == SocketKey::VECTOR_C => {
+                port.default_value = GroupPortValue::Vec2([c[0], c[1]]);
+                port.number.mask = true;
+            }
+            s if s == SocketKey::SCALE => {
+                set_num(port, *scale, -10_000.0, 10_000.0, 0.1, 2, "", false, false);
+                port.number.mask = true;
+            }
+            _ => {}
+        },
+        NodeParams::MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+            ..
+        } => {
+            let val = match socket {
+                s if s == SocketKey::VALUE => Some(*value),
+                s if s == SocketKey::FROM_MIN => Some(*from_min),
+                s if s == SocketKey::FROM_MAX => Some(*from_max),
+                s if s == SocketKey::TO_MIN => Some(*to_min),
+                s if s == SocketKey::TO_MAX => Some(*to_max),
+                s if s == SocketKey::STEPS => Some(*steps),
+                _ => None,
+            };
+            if let Some(v) = val {
+                set_num(port, v, -10_000.0, 10_000.0, 0.05, 2, "", false, false);
+                port.number.mask = true;
+            }
+        }
+        NodeParams::Clamp {
+            value, min, max, ..
+        } => {
+            let val = match socket {
+                s if s == SocketKey::VALUE => Some(*value),
+                s if s == SocketKey::MIN => Some(*min),
+                s if s == SocketKey::MAX => Some(*max),
+                _ => None,
+            };
+            if let Some(v) = val {
+                set_num(port, v, -10_000.0, 10_000.0, 0.05, 2, "", false, false);
+                port.number.mask = true;
+            }
+        }
         NodeParams::VectorXy { x, y, .. } => match socket {
             s if s == SocketKey::X => {
                 set_num(port, *x, -10_000.0, 10_000.0, 1.0, 2, "", false, false)
@@ -931,6 +1021,8 @@ mod tests {
                         op: MathOp::Add,
                         a: 1.0,
                         b: 4.0,
+                        c: 0.0,
+                        clamp: false,
                     },
                     false,
                 ),
@@ -1477,6 +1569,8 @@ mod tests {
                     op: crate::MathOp::Add,
                     a: 0.0,
                     b: 1.0,
+                    c: 0.0,
+                    clamp: false,
                 },
                 false,
             )),
@@ -1492,6 +1586,8 @@ mod tests {
                     op: crate::MathOp::Add,
                     a: 0.0,
                     b: 2.0,
+                    c: 0.0,
+                    clamp: false,
                 },
                 false,
             )),

@@ -2389,6 +2389,8 @@ mod tests {
                         op: MathOp::Mul,
                         a: 1.0,
                         b: 3.0,
+                        c: 0.0,
+                        clamp: false,
                     },
                     false,
                 ),
@@ -2717,6 +2719,65 @@ mod tests {
         assert_eq!(wires[0].1.from_object, loaded_value);
         assert_eq!(wires[0].1.from_socket, SocketKey::VALUE);
         assert_eq!(wires[0].1.to_socket, SocketKey::SEED);
+    }
+
+    #[test]
+    fn tile_v2_round_trips_every_field_and_its_wires() {
+        use crate::TileSizeMode;
+
+        let mut doc = Document::new();
+        let tile = doc
+            .add_node(
+                "Brick",
+                NodePayload::from_params(
+                    NodeParams::Tile {
+                        size_mode: TileSizeMode::KeepSize,
+                        columns: 5,
+                        rows: 4,
+                        mirror_x: true,
+                        mirror_y: false,
+                        offset_x: 0.5,
+                        offset_y: -0.25,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let val = doc
+            .add_node(
+                "ColsSrc",
+                NodePayload::from_params(NodeParams::Value { value: 6.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(val, SocketKey::VALUE, tile, SocketKey::COLUMNS)
+            .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let loaded_tile = find_by_name(&loaded, "Brick");
+        let loaded_val = find_by_name(&loaded, "ColsSrc");
+        match loaded.object_payload(loaded_tile) {
+            Some(Payload::Node(node)) => assert_eq!(
+                node.params,
+                NodeParams::Tile {
+                    size_mode: TileSizeMode::KeepSize,
+                    columns: 5,
+                    rows: 4,
+                    mirror_x: true,
+                    mirror_y: false,
+                    offset_x: 0.5,
+                    offset_y: -0.25,
+                }
+            ),
+            other => panic!("expected tile node, got {other:?}"),
+        }
+        let wires: Vec<_> = loaded.connections_to(loaded_tile);
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].1.from_object, loaded_val);
+        assert_eq!(wires[0].1.to_socket, SocketKey::COLUMNS);
     }
 
     #[test]
@@ -4439,4 +4500,66 @@ mod tests {
             Some((l_img_in, SocketKey::NAME))
         );
     }
+
+    #[test]
+    fn color_and_color_ramp_nodes_round_trip() {
+        use crate::{
+            ColorRampColorMode, ColorRampHueInterpolation, ColorRampInterpolation,
+            ColorRampParams, ColorRampStop,
+        };
+        let mut doc = Document::new();
+        let color = doc
+            .add_node(
+                "MyColor",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 0.1,
+                        g: 0.4,
+                        b: 0.9,
+                        a: 0.6,
+                        is_gradient: true,
+                        gradient: crate::BlankGradient {
+                            angle: 90.0,
+                            stops: vec![
+                                crate::BlankGradientStop::new(0.0, 255.0, 0.0, 0.0, 1.0),
+                                crate::BlankGradientStop::new(1.0, 0.0, 0.0, 255.0, 0.5),
+                            ],
+                        },
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ramp_params = ColorRampParams {
+            color_mode: ColorRampColorMode::Hsv,
+            interpolation: ColorRampInterpolation::Ease,
+            hue_interpolation: ColorRampHueInterpolation::Far,
+            factor: 0.35,
+            stops: vec![
+                ColorRampStop::new(0.0, 1.0, 0.0, 0.0, 1.0),
+                ColorRampStop::new(0.5, 0.0, 1.0, 0.0, 0.5),
+                ColorRampStop::new(1.0, 0.0, 0.0, 1.0, 1.0),
+            ],
+        };
+        let ramp = doc
+            .add_node(
+                "MyRamp",
+                NodePayload::from_params(NodeParams::ColorRamp(ramp_params.clone()), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "MyColor")),
+            doc.object_payload(color)
+        );
+        assert_eq!(
+            loaded.object_payload(find_by_name(&loaded, "MyRamp")),
+            doc.object_payload(ramp)
+        );
+    }
+
 }

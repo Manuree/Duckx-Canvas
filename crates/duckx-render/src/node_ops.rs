@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duckx_core::{
-    BlankGradient, BlankGradientAxis, BlendLayer, BlendMode, ChannelMode, FilterMode,
+    BlankGradient, BlankGradientAxis, BlendLayer, BlendMode, ChannelMode, ColorRampParams,
+    FilterMode,
     MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNELS, NodeParams, ResizeFilter, SocketKey,
     resolved_custom_channel_name,
 };
@@ -25,12 +26,15 @@ use crate::node_eval::EvalResolution;
 
 const STRIP_ROWS: u32 = 64;
 pub(crate) const RGB_NATIVE_SIZE: u32 = 64;
+pub(crate) const COLOR_DEFAULT_SIZE: u32 = 512;
 
 pub(crate) struct PixelRequest<'a> {
     pub images: &'a HashMap<SocketKey, ArcImage>,
     pub params: &'a NodeParams,
     pub resize_to: Option<(u32, u32)>,
     pub rgb_size: (u32, u32),
+    /// Downstream-matched (or default 512×512) bitmap size for `Color` / unwired `ColorRamp`.
+    pub color_size: (u32, u32),
     /// Preview-scaled bitmap size for a Blank page. Native size is recorded separately.
     pub blank_size: (u32, u32),
     /// Multiplier for pixel offsets such as Transform translation.
@@ -45,6 +49,10 @@ pub(crate) struct PixelRequest<'a> {
     pub resolution: EvalResolution,
     /// Full pixel size of the image wired into Noise, before preview.
     pub noise_full: Option<(u32, u32)>,
+    /// Preview-scaled target pixel dimensions for a Tile node.
+    pub tile_target: Option<(u32, u32)>,
+    /// Full pixel size of the image wired into Tile, before preview.
+    pub tile_full_src: Option<(u32, u32)>,
     pub cancel: &'a AtomicBool,
 }
 
@@ -54,13 +62,41 @@ pub(crate) fn planned_output_size(
     params: &NodeParams,
     images: &HashMap<SocketKey, ArcImage>,
     resize_to: Option<(u32, u32)>,
+    tile_target: Option<(u32, u32)>,
     rgb_size: (u32, u32),
+    color_size: (u32, u32),
     blank_size: (u32, u32),
     pixel_scale: f32,
 ) -> (u32, u32) {
     match params {
         NodeParams::ResizeImage { .. } => resize_to.unwrap_or((1, 1)),
+        NodeParams::Tile { .. } => tile_target.unwrap_or((1, 1)),
         NodeParams::RgbColor { .. } => rgb_size,
+        NodeParams::Color { .. } => color_size,
+        NodeParams::Math { .. } => crate::math_ops::planned_math_size(
+            images,
+            &crate::math_ops::MATH_IMAGE_KEYS,
+            rgb_size,
+        ),
+        NodeParams::VectorMath { .. } => crate::math_ops::planned_math_size(
+            images,
+            &crate::math_ops::VMATH_IMAGE_KEYS,
+            rgb_size,
+        ),
+        NodeParams::MapRange { .. } => crate::math_ops::planned_math_size(
+            images,
+            &crate::math_ops::MAP_RANGE_IMAGE_KEYS,
+            rgb_size,
+        ),
+        NodeParams::Clamp { .. } => crate::math_ops::planned_math_size(
+            images,
+            &crate::math_ops::CLAMP_IMAGE_KEYS,
+            rgb_size,
+        ),
+        NodeParams::ColorRamp(_) => images
+            .get(&SocketKey::FACTOR)
+            .map(|img| (img.width.max(1), img.height.max(1)))
+            .unwrap_or(color_size),
         NodeParams::Blank { .. } => (blank_size.0.max(1), blank_size.1.max(1)),
         NodeParams::Mix { .. } => {
             if let Some(a) = images.get(&SocketKey::IMAGE_A) {
@@ -134,6 +170,51 @@ pub(crate) fn apply(
                 SocketKey::IMAGE,
                 solid(*r, *g, *b, w.max(1), h.max(1)),
             )]))
+        }
+        NodeParams::Color {
+            r,
+            g,
+            b,
+            a,
+            is_gradient,
+            gradient,
+        } => {
+            let (w, h) = req.color_size;
+            if *is_gradient {
+                Ok(gradient_rgba(gradient, w.max(1), h.max(1), req.cancel)
+                    .map(|img| vec![(SocketKey::IMAGE, img)]))
+            } else {
+                let fill = [
+                    (*r * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (*g * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (*b * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (*a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ];
+                Ok(solid_rgba(fill, w.max(1), h.max(1), req.cancel)
+                    .map(|img| vec![(SocketKey::IMAGE, img)]))
+            }
+        }
+        NodeParams::ColorRamp(ramp) => {
+            if let Some(src) = req.images.get(&SocketKey::FACTOR) {
+                Ok(apply_color_ramp(src, ramp, req.cancel))
+            } else {
+                let (w, h) = req.color_size;
+                let w = w.max(1);
+                let h = h.max(1);
+                let rgba = ramp.evaluate_rgba8(ramp.factor);
+                let Some(color_img) = solid_rgba(rgba, w, h, req.cancel) else {
+                    return Ok(None);
+                };
+                let Some(alpha_img) =
+                    solid_rgba([rgba[3], rgba[3], rgba[3], 255], w, h, req.cancel)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(vec![
+                    (SocketKey::IMAGE, color_img),
+                    (SocketKey::ALPHA, alpha_img),
+                ]))
+            }
         }
         NodeParams::Blank { .. } => {
             let (w, h) = req.blank_size;
@@ -291,6 +372,85 @@ pub(crate) fn apply(
             );
             crate::noise::render_noise(noise, wired, req.resolution, req.cancel)
                 .map(|image| image.map(|image| vec![(SocketKey::IMAGE, image)]))
+        }
+        NodeParams::Math { op, a, b, c, clamp } => {
+            Ok(crate::math_ops::apply_math(req, *op, *a, *b, *c, *clamp)
+                .map(|img| vec![(SocketKey::IMAGE, img)]))
+        }
+        NodeParams::VectorMath {
+            op,
+            space,
+            a,
+            b,
+            c,
+            scale,
+        } => Ok(
+            crate::math_ops::apply_vector_math(req, *op, *space, *a, *b, *c, *scale)
+                .map(|img| vec![(SocketKey::IMAGE, img)]),
+        ),
+        NodeParams::MapRange {
+            interpolation,
+            clamp,
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+        } => Ok(crate::math_ops::apply_map_range(
+            req,
+            *interpolation,
+            *clamp,
+            *value,
+            *from_min,
+            *from_max,
+            *to_min,
+            *to_max,
+            *steps,
+        )
+        .map(|img| vec![(SocketKey::IMAGE, img)])),
+        NodeParams::Clamp {
+            mode,
+            value,
+            min,
+            max,
+        } => Ok(
+            crate::math_ops::apply_clamp(req, *mode, *value, *min, *max)
+                .map(|img| vec![(SocketKey::IMAGE, img)]),
+        ),
+        NodeParams::Tile {
+            size_mode,
+            columns,
+            rows,
+            mirror_x,
+            mirror_y,
+            offset_x,
+            offset_y,
+        } => {
+            let src = require(req, SocketKey::IMAGE)?;
+            let full_src = req
+                .tile_full_src
+                .unwrap_or((src.width.max(1), src.height.max(1)));
+            let target = req.tile_target.unwrap_or_else(|| {
+                duckx_core::tile_output_size(src.width, src.height, *columns, *rows, *size_mode)
+                    .unwrap_or((src.width.max(1), src.height.max(1)))
+            });
+            crate::tile::apply_tile(
+                src,
+                crate::tile::TileArgs {
+                    size_mode: *size_mode,
+                    columns: *columns,
+                    rows: *rows,
+                    mirror_x: *mirror_x,
+                    mirror_y: *mirror_y,
+                    offset_x: *offset_x,
+                    offset_y: *offset_y,
+                },
+                full_src,
+                target,
+                req.cancel,
+            )
+            .map(|image| image.map(|img| vec![(SocketKey::IMAGE, img)]))
         }
         other => Err(format!(
             "{} is not an image processor",
@@ -521,7 +681,9 @@ fn combine_channels(req: &PixelRequest<'_>, custom_channels: &[String]) -> Optio
         req.params,
         req.images,
         None,
+        None,
         req.rgb_size,
+        req.color_size,
         req.blank_size,
         req.pixel_scale,
     );
@@ -673,6 +835,68 @@ fn apply_hsl(
         let (r, g, b) = hsl_to_rgb(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
         [r, g, b, px[3]]
     })
+}
+
+fn apply_color_ramp(
+    src: &DecodedImage,
+    ramp: &ColorRampParams,
+    cancel: &AtomicBool,
+) -> Option<Vec<(SocketKey, DecodedImage)>> {
+    let w = src.width;
+    let h = src.height;
+    let stride = w as usize * 4;
+    let mut color_rgba = vec![0u8; src.rgba.len()];
+    let mut alpha_rgba = vec![0u8; src.rgba.len()];
+    let mut y = 0u32;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y_end = (y + STRIP_ROWS).min(h);
+        for row in y..y_end {
+            let start = row as usize * stride;
+            let end = start + stride;
+            let src_row = &src.rgba[start..end];
+            let dst_c = &mut color_rgba[start..end];
+            let dst_a = &mut alpha_rgba[start..end];
+            for ((sp, cp), ap) in src_row
+                .chunks_exact(4)
+                .zip(dst_c.chunks_exact_mut(4))
+                .zip(dst_a.chunks_exact_mut(4))
+            {
+                let t = (0.2126 * sp[0] as f32 + 0.7152 * sp[1] as f32 + 0.0722 * sp[2] as f32)
+                    / 255.0;
+                let out = ramp.evaluate_rgba8(t);
+                cp.copy_from_slice(&out);
+                let a = out[3];
+                ap[0] = a;
+                ap[1] = a;
+                ap[2] = a;
+                ap[3] = 255;
+            }
+        }
+        y = y_end;
+    }
+    Some(vec![
+        (
+            SocketKey::IMAGE,
+            DecodedImage {
+                width: w,
+                height: h,
+                rgba: color_rgba.into(),
+                extra_channels: src.extra_channels.clone(),
+            },
+        ),
+        (
+            SocketKey::ALPHA,
+            DecodedImage {
+                width: w,
+                height: h,
+                rgba: alpha_rgba.into(),
+                extra_channels: Vec::new(),
+            },
+        ),
+    ])
 }
 
 fn apply_threshold(
@@ -1290,7 +1514,7 @@ fn sample(src: &DecodedImage, w: i32, h: i32, x: i32, y: i32) -> [f32; 3] {
     ]
 }
 
-fn resize_image(
+pub(crate) fn resize_image(
     src: &DecodedImage,
     w: u32,
     h: u32,
@@ -2147,12 +2371,15 @@ mod tests {
             images: &images,
             params: &params,
             resize_to: None,
+            color_size: (4, 4),
             rgb_size: (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         apply(&req).unwrap().unwrap().pop().unwrap().1
@@ -2223,12 +2450,15 @@ mod tests {
             images: &src,
             params: &params,
             resize_to: None,
+            color_size: (4, 4),
             rgb_size: (8, 8),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         let outs = apply(&req).unwrap().unwrap();
@@ -2281,12 +2511,15 @@ mod tests {
             images: &sep_in,
             params: &sep_params,
             resize_to: None,
+            color_size: (4, 4),
             rgb_size: (8, 8),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         let sep_outs = apply(&sep_req).unwrap().unwrap();
@@ -2315,12 +2548,15 @@ mod tests {
             images: &images,
             params: &params,
             resize_to: Some((4, 4)),
+            color_size: (4, 4),
             rgb_size: (4, 4),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         let out = apply(&req).unwrap().unwrap().pop().unwrap().1;
@@ -2711,12 +2947,15 @@ mod tests {
             images: &images,
             params: &params,
             resize_to: None,
+            color_size: (4, 4),
             rgb_size: (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         apply(&req).unwrap().unwrap().into_iter().collect()
@@ -2967,12 +3206,15 @@ mod tests {
             images: &resize_in,
             params: &resize_params,
             resize_to: Some((3, 1)),
+            color_size: (4, 4),
             rgb_size: (3, 1),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         let resized = apply(&resize_req).unwrap().unwrap().pop().unwrap().1;
@@ -3020,4 +3262,81 @@ mod tests {
         );
         assert_eq!(pixel(&out_s, 0, 0), [255, 220, 0, 255]);
     }
+
+    #[test]
+    fn color_and_color_ramp_eval_rgba_and_alpha() {
+        let cancel = AtomicBool::new(false);
+        let empty = HashMap::new();
+        let color_out = apply(&PixelRequest {
+            images: &empty,
+            params: &NodeParams::Color {
+                r: 1.0,
+                g: 0.5,
+                b: 0.0,
+                a: 0.5,
+                is_gradient: false,
+                gradient: BlankGradient::default(),
+            },
+            resize_to: None,
+            color_size: (4, 4),
+            rgb_size: (4, 4),
+            blank_size: (1, 1),
+            pixel_scale: 1.0,
+            buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
+            cancel: &cancel,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(color_out.len(), 1);
+        assert_eq!(color_out[0].0, SocketKey::IMAGE);
+        assert_eq!(pixel(&color_out[0].1, 0, 0), [255, 128, 0, 128]);
+
+        // Image wired into ColorRamp Factor: black -> (0,0,0,0), white -> (255,0,0,255)
+        let ramp = duckx_core::ColorRampParams {
+            stops: vec![
+                duckx_core::ColorRampStop::new(0.0, 0.0, 0.0, 0.0, 0.0),
+                duckx_core::ColorRampStop::new(1.0, 1.0, 0.0, 0.0, 1.0),
+            ],
+            ..Default::default()
+        };
+        let mut fac_img = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255].into(),
+            extra_channels: Vec::new(),
+        };
+        let _ = &mut fac_img;
+        let mut images = HashMap::new();
+        images.insert(SocketKey::FACTOR, std::sync::Arc::new(fac_img));
+        let ramp_out = apply(&PixelRequest {
+            images: &images,
+            params: &NodeParams::ColorRamp(ramp),
+            resize_to: None,
+            color_size: (4, 4),
+            rgb_size: (4, 4),
+            blank_size: (1, 1),
+            pixel_scale: 1.0,
+            buffer_scale: 1.0,
+            resolution: EvalResolution::Full,
+            noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
+            cancel: &cancel,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(ramp_out.len(), 2);
+        let img = &ramp_out.iter().find(|(k, _)| *k == SocketKey::IMAGE).unwrap().1;
+        let alpha = &ramp_out.iter().find(|(k, _)| *k == SocketKey::ALPHA).unwrap().1;
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(pixel(img, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(img, 1, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(alpha, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel(alpha, 1, 0), [255, 255, 255, 255]);
+    }
+
 }

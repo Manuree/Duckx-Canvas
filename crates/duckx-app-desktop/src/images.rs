@@ -14,8 +14,8 @@ use duckx_core::{
     Vec2, VectorPath, inset_poly,
 };
 use duckx_render::{
-    ComicRasterSource, DecodeCache, DecodeState, DecodedImage, PathGeometryCache, RasterItem,
-    RasterItemKind, RasterTextFont,
+    ComicRasterSource, DecodeCache, DecodeState, DecodedImage, ImageMetadata, PathGeometryCache,
+    RasterItem, RasterItemKind, RasterTextFont,
 };
 use gpui::{RenderImage, Window};
 use gpui_duckx::CanvasHitMask;
@@ -87,6 +87,8 @@ struct ClipBakeEntry {
 
 pub struct ImageGallery {
     decode: DecodeCache,
+    metadata: HashMap<AssetId, Option<ImageMetadata>>,
+    path_metadata: HashMap<String, Option<ImageMetadata>>,
     gpu: HashMap<AssetId, Arc<RenderImage>>,
     spun: HashMap<(AssetId, i32), Arc<RenderImage>>,
     spin_order: Vec<(AssetId, i32)>,
@@ -116,6 +118,8 @@ impl ImageGallery {
     pub fn new() -> Self {
         Self {
             decode: DecodeCache::new(),
+            metadata: HashMap::new(),
+            path_metadata: HashMap::new(),
             gpu: HashMap::new(),
             spun: HashMap::new(),
             spin_order: Vec::new(),
@@ -146,6 +150,7 @@ impl ImageGallery {
     pub fn invalidate_sync_cache(&mut self) {
         self.live_assets_epoch = None;
         self.live_output_previews.clear();
+        self.path_metadata.clear();
         self.live_comic_grids.clear();
         self.live_comic_panels.clear();
         self.has_any_comic_grid = false;
@@ -159,6 +164,25 @@ impl ImageGallery {
 
     pub fn decoded(&self, asset: AssetId) -> Option<&DecodedImage> {
         self.decode.get(asset)
+    }
+
+    pub fn image_metadata(&mut self, asset: AssetId, bytes: &[u8]) -> Option<&ImageMetadata> {
+        self.metadata
+            .entry(asset)
+            .or_insert_with(|| duckx_render::inspect_image_metadata(bytes))
+            .as_ref()
+    }
+
+    pub fn path_image_metadata(&mut self, path: &str) -> Option<&ImageMetadata> {
+        if !self.path_metadata.contains_key(path) {
+            let meta = duckx_render::inspect_image_metadata_from_path(Path::new(path));
+            self.path_metadata.insert(path.to_string(), meta);
+        }
+        self.path_metadata.get(path).and_then(Option::as_ref)
+    }
+
+    pub fn invalidate_path_metadata(&mut self, path: &str) {
+        self.path_metadata.remove(path);
     }
 
     pub fn is_uploaded(&self, asset: AssetId) -> bool {
@@ -968,6 +992,7 @@ impl ImageGallery {
                 self.spin_order.retain(|stored| *stored != key);
             }
         }
+        self.metadata.retain(|id, _| live.contains(id));
         self.decode.retain_live(live);
     }
 

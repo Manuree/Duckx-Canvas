@@ -142,7 +142,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_node",
-            summary: "Create a built-in processing node (or plugin node). kind \"noise\" is a procedural image (width, height, seed, scale, kind, fractal). Wire it to image_output and render it with render-node.",
+            summary: "Create a built-in processing node (or plugin node). kind \"noise\" is a procedural image (width, height, seed, scale, kind, fractal); kind \"tile\" repeats an image in a grid (size_mode: expand|keep_size, columns, rows, mirror_x, mirror_y, offset_x, offset_y); kind \"math\" (41 Blender ops, optional clamp, accepts Numbers or Images per pixel), \"vector_math\" (27 3D ops, space: unit|signed for normal maps), \"map_range\" (linear|stepped|smoothstep|smootherstep), and \"clamp\" (min_max|range) support both scalar and per-pixel image workflows. Wire to image_output and render with render-node.",
             required: &["name", "kind"],
             optional: &[
                 "params",

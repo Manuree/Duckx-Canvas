@@ -27,6 +27,15 @@ const MENU_MAX_H: f32 = 360.0;
 
 /// Extra place-search words for Noise. The label and `node:noise` value already match "noise".
 const NOISE_SEARCH_TEXT: &str = "Perlin, simplex, Worley, Voronoi, clouds, marble, wood, grunge";
+/// Extra place-search words for Tile.
+const TILE_SEARCH_TEXT: &str = "repeat, pattern, seamless, grid, mosaic, brick, mirror";
+const MATH_SEARCH_TEXT: &str =
+    "add, subtract, multiply, divide, power, log, sqrt, abs, min, max, compare, smooth, round, floor, ceil, fract, modulo, wrap, snap, pingpong, sin, cos, tan, asin, acos, atan, radians, degrees, clamp";
+const VECTOR_MATH_SEARCH_TEXT: &str =
+    "normal, dot, cross, normalize, reflect, refract, project, faceforward, distance, length, scale, signed, vector3, tangent";
+const MAP_RANGE_SEARCH_TEXT: &str =
+    "remap, range, linear, stepped, smoothstep, smootherstep, normalize, contrast, clamp";
+const CLAMP_SEARCH_TEXT: &str = "limit, min, max, range, saturate, clip";
 
 /// What choosing a search row arms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +255,16 @@ pub(crate) fn placeable_items() -> Vec<DropdownItem> {
                     .icon(kind.icon());
             if kind == NodeKind::Noise {
                 option = option.description(NOISE_SEARCH_TEXT);
+            } else if kind == NodeKind::Tile {
+                option = option.description(TILE_SEARCH_TEXT);
+            } else if kind == NodeKind::Math {
+                option = option.description(MATH_SEARCH_TEXT);
+            } else if kind == NodeKind::VectorMath {
+                option = option.description(VECTOR_MATH_SEARCH_TEXT);
+            } else if kind == NodeKind::MapRange {
+                option = option.description(MAP_RANGE_SEARCH_TEXT);
+            } else if kind == NodeKind::Clamp {
+                option = option.description(CLAMP_SEARCH_TEXT);
             }
             items.push(DropdownItem::from(option));
         }

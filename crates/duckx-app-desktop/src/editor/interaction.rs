@@ -237,7 +237,7 @@ impl Editor {
                     if let Some(target_id) = resolved {
                         if is_group(doc, target_id) || is_node_group(doc, target_id) {
                             if pointer.click_count >= 2 && !alt && !pointer.shift {
-                                self.enter_group_level(target_id, Some(raw_id), cx);
+                                self.enter_group_level(target_id, Some(raw_id), window, cx);
                                 return;
                             }
                         } else if !alt
@@ -279,7 +279,7 @@ impl Editor {
                 && !pointer.shift
                 && !alt
             {
-                self.enter_group_level(target_id, Some(id), cx);
+                self.enter_group_level(target_id, Some(id), window, cx);
                 return;
             }
             if self.arm_object_drag(id, pointer.shift, alt, screen) {
@@ -804,7 +804,7 @@ impl Editor {
                     if let Some(target_id) = resolved {
                         if is_group(doc, target_id) || is_node_group(doc, target_id) {
                             if click_count >= 2 && !alt && !shift {
-                                self.enter_group_level(target_id, Some(raw_id), cx);
+                                self.enter_group_level(target_id, Some(raw_id), window, cx);
                                 return;
                             }
                         } else if !alt

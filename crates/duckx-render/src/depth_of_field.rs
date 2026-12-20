@@ -493,12 +493,15 @@ mod tests {
             images,
             params,
             resize_to: None,
+            color_size: (512, 512),
             rgb_size: (side, side),
             blank_size: (side, side),
             pixel_scale: 1.0,
             buffer_scale,
             resolution: crate::node_eval::EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel,
         }
     }

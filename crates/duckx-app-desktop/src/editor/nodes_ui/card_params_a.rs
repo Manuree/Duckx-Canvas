@@ -37,77 +37,8 @@ impl Editor {
                         }),
                 );
             }
-            NodeParams::Math { op, a, b } => {
-                let op = *op;
-                let a = *a;
-                let b = *b;
-                let result = effective_scalar_input(doc, obj_id, SocketKey::A, a);
-                let rhs = effective_scalar_input(doc, obj_id, SocketKey::B, b);
-                let evaluated = op.eval(result, rhs);
-                let selected_idx = MathOp::ALL.iter().position(|x| *x == op).unwrap_or(0);
-                card = card
-                    .child(
-                        NodeField::segmented(
-                            "op",
-                            MathOp::ALL.iter().copied().map(math_op_segment).collect(),
-                            selected_idx,
-                        )
-                        .label("Op")
-                        .show_label(false)
-                        .on_select({
-                            let view = view.clone();
-                            move |idx, _, cx| {
-                                if let Some(&next_op) = MathOp::ALL.get(idx) {
-                                    view.update(cx, |this, cx| {
-                                        this.set_node_math_op(obj_id, next_op, cx);
-                                    });
-                                }
-                            }
-                        }),
-                    )
-                    .child(
-                        NodeField::float(SocketKey::A.as_str(), result, -10000.0..=10000.0)
-                            .label("A")
-                            .step(0.5)
-                            .precision(2)
-                            .on_change({
-                                let view = view.clone();
-                                move |next, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.set_node_params(
-                                            obj_id,
-                                            NodeParams::Math { op, a: next, b },
-                                            true,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        NodeField::float(SocketKey::B.as_str(), rhs, -10000.0..=10000.0)
-                            .label("B")
-                            .step(0.5)
-                            .precision(2)
-                            .on_change({
-                                let view = view.clone();
-                                move |next, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.set_node_params(
-                                            obj_id,
-                                            NodeParams::Math { op, a, b: next },
-                                            true,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        NodeField::display("result", format!("{evaluated:.2}"))
-                            .label("Out")
-                            .socket_type(gpui_duckx::SocketTypeUi::Number),
-                    );
+            NodeParams::Math { .. } => {
+                card = self.populate_math_card(card, obj_id, &node.params, doc, view);
             }
             NodeParams::Invert { amount } => {
                 let amount = *amount;
@@ -908,8 +839,14 @@ impl Editor {
                                     this.prompt_image_input_file(obj_id, window, cx);
                                 });
                             })
-                            .on_reload(move |_, cx| {
-                                v_reload.update(cx, |_, cx| cx.notify());
+                            .on_reload({
+                                let reload_source = source.clone();
+                                move |_, cx| {
+                                    v_reload.update(cx, |this, cx| {
+                                        this.images.invalidate_path_metadata(&reload_source);
+                                        cx.notify();
+                                    });
+                                }
                             }),
                     )
                     .child(NodeField::display("size", size_label).label("Size"));

@@ -1114,9 +1114,9 @@ impl Editor {
                 .tooltip_shortcut("Double-click")
                 .on_click({
                     let view = view.clone();
-                    move |_, cx| {
+                    move |window, cx| {
                         view.update(cx, |this, cx| {
-                            this.enter_group_level(id, None, cx);
+                            this.enter_group_level(id, None, window, cx);
                         });
                     }
                 }),

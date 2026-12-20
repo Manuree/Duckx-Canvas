@@ -1,6 +1,7 @@
 //! Pure editor helper functions: geometry, hit-testing, shape building, and color conversion.
 
 use super::*;
+use duckx_core::{ImageInputSource, NodeParams, SocketKey};
 
 pub(super) fn handle_keys(keys: GestureKeys) -> HandleKeys {
     HandleKeys {
@@ -39,12 +40,36 @@ pub(super) fn parse_object_key(key: &str) -> Option<ObjectId> {
     ObjectId::from_parts(index.parse().ok()?, generation.parse().ok()?)
 }
 
-pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedString)> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ObjectInfoDetails {
+    pub(super) rows: Vec<(SharedString, SharedString)>,
+    pub(super) tags: Vec<SharedString>,
+}
+
+fn push_image_metadata(
+    rows: &mut Vec<(SharedString, SharedString)>,
+    tags: &mut Vec<SharedString>,
+    meta: &duckx_render::ImageMetadata,
+) {
+    rows.push(("Format".into(), meta.format_label().into()));
+    rows.push((
+        "Size".into(),
+        format!("{} × {}", meta.dimensions.0, meta.dimensions.1).into(),
+    ));
+    rows.push(("Channels".into(), meta.channel_summary().into()));
+    tags.extend(meta.channel_labels().into_iter().map(SharedString::from));
+}
+
+pub(super) fn object_info_details(
+    session: &Session,
+    images: &mut ImageGallery,
+    sinks: &HashMap<ObjectId, super::nodes::SinkRuntimeState>,
+) -> ObjectInfoDetails {
     let Some(id) = session.context().selection().active() else {
-        return Vec::new();
+        return ObjectInfoDetails::default();
     };
     let Some(object) = session.document().object(id) else {
-        return Vec::new();
+        return ObjectInfoDetails::default();
     };
     let payload = session.document().payload_ref(object.payload());
     let kind = match payload {
@@ -79,20 +104,88 @@ pub(super) fn object_info_rows(session: &Session) -> Vec<(SharedString, SharedSt
         ("Name".into(), display_name.into()),
         ("Type".into(), kind.into()),
     ];
-    if let Some((width, height)) = session.document().image_pixel_size(id) {
-        rows.push(("Size".into(), format!("{width} × {height}").into()));
-    } else if let Some(Payload::Svg(svg)) = payload {
-        rows.push((
-            "Size".into(),
-            format!(
-                "{} × {}",
-                svg.width.round() as i32,
-                svg.height.round() as i32
-            )
-            .into(),
-        ));
+    let mut tags = Vec::new();
+    match payload {
+        Some(Payload::Image(img)) => {
+            if let Some(bytes) = session.document().asset_bytes(img.asset)
+                && let Some(meta) = images.image_metadata(img.asset, &bytes)
+            {
+                push_image_metadata(&mut rows, &mut tags, meta);
+            } else if let Some((width, height)) = session.document().image_pixel_size(id) {
+                rows.push(("Size".into(), format!("{width} × {height}").into()));
+            }
+        }
+        Some(Payload::Svg(svg)) => {
+            rows.push((
+                "Size".into(),
+                format!(
+                    "{} × {}",
+                    svg.width.round() as i32,
+                    svg.height.round() as i32
+                )
+                .into(),
+            ));
+        }
+        Some(Payload::Node(node)) => match &node.params {
+            NodeParams::ImageOutput(settings) => {
+                rows.push(("Format".into(), settings.format.label().into()));
+                let sink = sinks.get(&id);
+                let dims = sink
+                    .and_then(|s| s.full_dims.or(s.preview_dims))
+                    .or_else(|| session.document().wired_image_pixel_size(id, SocketKey::IMAGE));
+                if let Some((w, h)) = dims {
+                    rows.push(("Size".into(), format!("{w} × {h}").into()));
+                }
+                if let Some(sink) = sink
+                    && sink.preview_dims.is_some()
+                {
+                    let base = if sink.has_transparency { "RGBA" } else { "RGB" };
+                    let base_count = if sink.has_transparency { 4 } else { 3 };
+                    let total = base_count + sink.extra_channel_names.len();
+                    let summary = if sink.extra_channel_names.is_empty() {
+                        format!("{total} ch ({base})")
+                    } else {
+                        format!("{total} ch ({base} + {})", sink.extra_channel_names.len())
+                    };
+                    rows.push(("Channels".into(), summary.into()));
+                    tags.extend(["R", "G", "B"].into_iter().map(SharedString::from));
+                    if sink.has_transparency {
+                        tags.push("A".into());
+                    }
+                    tags.extend(
+                        sink.extra_channel_names
+                            .iter()
+                            .cloned()
+                            .map(SharedString::from),
+                    );
+                }
+            }
+            NodeParams::ImageInput { source } => match ImageInputSource::parse(source) {
+                ImageInputSource::Canvas { index, generation } => {
+                    if let Some((_, obj)) = session
+                        .document()
+                        .iter_objects()
+                        .find(|(oid, _)| oid.index() == index && oid.generation() == generation)
+                        && let Some(Payload::Image(img)) =
+                            session.document().payload_ref(obj.payload())
+                        && let Some(bytes) = session.document().asset_bytes(img.asset)
+                        && let Some(meta) = images.image_metadata(img.asset, &bytes)
+                    {
+                        push_image_metadata(&mut rows, &mut tags, meta);
+                    }
+                }
+                ImageInputSource::Path(path) => {
+                    if let Some(meta) = images.path_image_metadata(&path) {
+                        push_image_metadata(&mut rows, &mut tags, meta);
+                    }
+                }
+                ImageInputSource::Empty => {}
+            },
+            _ => {}
+        },
+        _ => {}
     }
-    rows
+    ObjectInfoDetails { rows, tags }
 }
 
 /// Live, user-visible name derived from payload content (title / filename / label).
@@ -1023,4 +1116,210 @@ pub(crate) fn read_image(path: &PathBuf) -> Option<(Vec<u8>, f32, f32)> {
         return None;
     }
     Some((bytes, width as f32, height as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use duckx_render::{DecodedImage, ExtraChannel, encode_exr, encode_tiff};
+
+    fn row_value<'a>(info: &'a ObjectInfoDetails, label: &str) -> Option<&'a str> {
+        info.rows
+            .iter()
+            .find(|(k, _)| k.as_ref() == label)
+            .map(|(_, v)| v.as_ref())
+    }
+
+    fn tag_strs(info: &ObjectInfoDetails) -> Vec<&str> {
+        info.tags.iter().map(SharedString::as_ref).collect()
+    }
+
+    fn encode_png_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(w, h))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("png");
+        out.into_inner()
+    }
+
+    fn encode_jpeg_rgb(w: u32, h: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h))
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .expect("jpeg");
+        out.into_inner()
+    }
+
+    #[test]
+    fn object_info_details_reports_format_and_channels_for_images() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let mut images = ImageGallery::new();
+        let sinks = HashMap::new();
+
+        // RGBA PNG
+        let png = encode_png_rgba(4, 3);
+        let res = session.exec(AddObject {
+            name: "Banner".into(),
+            object: NewObject::Image {
+                width: 4.0,
+                height: 3.0,
+                bytes: png,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        });
+        let png_id = match res {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        session.select_only(png_id);
+        let info = object_info_details(&session, &mut images, &sinks);
+        assert_eq!(row_value(&info, "Format"), Some("PNG · 8-bit"));
+        assert_eq!(row_value(&info, "Size"), Some("4 × 3"));
+        assert_eq!(row_value(&info, "Channels"), Some("4 ch (RGBA)"));
+        assert_eq!(tag_strs(&info), vec!["R", "G", "B", "A"]);
+
+        // JPEG
+        let jpg = encode_jpeg_rgb(5, 2);
+        let jpg_id = match session.exec(AddObject {
+            name: "Photo".into(),
+            object: NewObject::Image {
+                width: 5.0,
+                height: 2.0,
+                bytes: jpg,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        session.select_only(jpg_id);
+        let info = object_info_details(&session, &mut images, &sinks);
+        assert_eq!(row_value(&info, "Format"), Some("JPEG · 8-bit"));
+        assert_eq!(row_value(&info, "Size"), Some("5 × 2"));
+        assert_eq!(row_value(&info, "Channels"), Some("3 ch (RGB)"));
+        assert_eq!(tag_strs(&info), vec!["R", "G", "B"]);
+
+        // Multi-channel TIFF (opaque RGB + 2 custom)
+        let mc_img = DecodedImage {
+            width: 2,
+            height: 2,
+            rgba: Arc::from([10, 20, 30, 255].repeat(4)),
+            extra_channels: vec![
+                ExtraChannel {
+                    name: "Roughness".into(),
+                    data: Arc::from([100u8; 4]),
+                },
+                ExtraChannel {
+                    name: "Metallic".into(),
+                    data: Arc::from([200u8; 4]),
+                },
+            ],
+        };
+        let tiff = encode_tiff(&mc_img).expect("tiff");
+        let tiff_id = match session.exec(AddObject {
+            name: "Packed".into(),
+            object: NewObject::Image {
+                width: 2.0,
+                height: 2.0,
+                bytes: tiff,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        session.select_only(tiff_id);
+        let info = object_info_details(&session, &mut images, &sinks);
+        assert_eq!(row_value(&info, "Format"), Some("TIFF · 8-bit"));
+        assert_eq!(row_value(&info, "Size"), Some("2 × 2"));
+        assert_eq!(row_value(&info, "Channels"), Some("5 ch (RGB + 2)"));
+        assert_eq!(
+            tag_strs(&info),
+            vec!["R", "G", "B", "Roughness", "Metallic"]
+        );
+
+        // Multi-channel EXR (RGBA + 2 custom)
+        let exr = encode_exr(&mc_img).expect("exr");
+        let exr_id = match session.exec(AddObject {
+            name: "HdrPacked".into(),
+            object: NewObject::Image {
+                width: 2.0,
+                height: 2.0,
+                bytes: exr,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        session.select_only(exr_id);
+        let info = object_info_details(&session, &mut images, &sinks);
+        assert_eq!(row_value(&info, "Format"), Some("EXR · 16-bit float"));
+        assert_eq!(row_value(&info, "Size"), Some("2 × 2"));
+        assert_eq!(row_value(&info, "Channels"), Some("6 ch (RGBA + 2)"));
+        assert_eq!(
+            tag_strs(&info),
+            vec!["R", "G", "B", "A", "Roughness", "Metallic"]
+        );
+
+        // Image Input node pointing to canvas TIFF
+        let mut input_node = NodePayload::new(NodeKind::ImageInput);
+        input_node.params = NodeParams::ImageInput {
+            source: ImageInputSource::format_canvas(tiff_id.index(), tiff_id.generation()),
+        };
+        let input_id = match session.exec(AddObject {
+            name: "Input".into(),
+            object: NewObject::Node(input_node),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        session.select_only(input_id);
+        let info = object_info_details(&session, &mut images, &sinks);
+        assert_eq!(row_value(&info, "Format"), Some("TIFF · 8-bit"));
+        assert_eq!(row_value(&info, "Channels"), Some("5 ch (RGB + 2)"));
+        assert_eq!(
+            tag_strs(&info),
+            vec!["R", "G", "B", "Roughness", "Metallic"]
+        );
+    }
+
+    #[test]
+    fn object_info_details_reports_output_image_sink_channels() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let mut images = ImageGallery::new();
+        let mut sinks = HashMap::new();
+
+        let out_node = NodePayload::new(NodeKind::ImageOutput);
+        let out_id = match session.exec(AddObject {
+            name: "Output Image".into(),
+            object: NewObject::Node(out_node),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        let mut sink = super::nodes::SinkRuntimeState::default();
+        sink.preview_dims = Some((512, 512));
+        sink.full_dims = Some((4096, 4096));
+        sink.has_transparency = true;
+        sink.extra_channel_names = vec!["Roughness".into(), "AO".into()];
+        sinks.insert(out_id, sink);
+
+        session.select_only(out_id);
+        let info = object_info_details(&session, &mut images, &sinks);
+        assert_eq!(row_value(&info, "Format"), Some("PNG"));
+        assert_eq!(row_value(&info, "Size"), Some("4096 × 4096"));
+        assert_eq!(row_value(&info, "Channels"), Some("6 ch (RGBA + 2)"));
+        assert_eq!(tag_strs(&info), vec!["R", "G", "B", "A", "Roughness", "AO"]);
+    }
 }

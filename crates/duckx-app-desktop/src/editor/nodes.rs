@@ -300,6 +300,8 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) engine: NodeEvalEngine,
     pub(crate) sinks: HashMap<ObjectId, SinkRuntimeState>,
     pub(crate) output_popover: Option<(ObjectId, OutputPopoverKind)>,
+    pub(crate) color_ramp_selected_stop: HashMap<ObjectId, usize>,
+    pub(crate) color_ramp_tools_popover: Option<ObjectId>,
     pub(crate) output_place: Option<OutputImagePlace>,
     /// Selected node armed for Duplicate with Wire. The ghost follows the cursor
     /// until a click places the copy and reconnects its incoming wires.
@@ -378,6 +380,8 @@ impl NodeRuntimeState {
             engine: NodeEvalEngine::new(),
             sinks: HashMap::new(),
             output_popover: None,
+            color_ramp_selected_stop: HashMap::new(),
+            color_ramp_tools_popover: None,
             output_place: None,
             wire_duplicate: None,
             flow: NodeConnectFlow::Idle,
@@ -407,6 +411,7 @@ impl NodeRuntimeState {
     pub(crate) fn close_popovers(&mut self) {
         self.open_category = None;
         self.output_popover = None;
+        self.color_ramp_tools_popover = None;
         self.flow.cancel();
         self.picker_cursor = None;
         self.hover_target = None;
@@ -421,6 +426,8 @@ impl NodeRuntimeState {
         self.sinks.clear();
         self.open_category = None;
         self.output_popover = None;
+        self.color_ramp_selected_stop.clear();
+        self.color_ramp_tools_popover = None;
         self.output_place = None;
         self.wire_duplicate = None;
         self.flow.cancel();
@@ -692,6 +699,33 @@ pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey)
                     return format!("{} Opacity", resolved_blend_layer_name(raw, idx));
                 }
             }
+            NodeParams::Math { op, .. } => {
+                let (la, lb, lc) = op.input_labels();
+                if key == SocketKey::A && !la.is_empty() {
+                    return la.to_string();
+                }
+                if key == SocketKey::B && !lb.is_empty() {
+                    return lb.to_string();
+                }
+                if key == SocketKey::C && !lc.is_empty() {
+                    return lc.to_string();
+                }
+            }
+            NodeParams::VectorMath { op, .. } => {
+                let (la, lb, lc, ls) = op.input_labels();
+                if key == SocketKey::VECTOR_A && !la.is_empty() {
+                    return la.to_string();
+                }
+                if key == SocketKey::VECTOR_B && !lb.is_empty() {
+                    return lb.to_string();
+                }
+                if key == SocketKey::VECTOR_C && !lc.is_empty() {
+                    return lc.to_string();
+                }
+                if key == SocketKey::SCALE && !ls.is_empty() {
+                    return ls.to_string();
+                }
+            }
             _ => {}
         }
     }
@@ -835,6 +869,12 @@ fn hash_fill_stroke_chain(
                 if let Some((from_object, _)) = doc.effective_input(id, key) {
                     hash_fill_stroke_chain(doc, from_object, hasher, seen);
                 }
+            }
+            let _ = node;
+        }
+        Payload::Node(node) if matches!(node.params, NodeParams::ColorRamp(_)) => {
+            if let Some((from_object, _)) = doc.effective_input(id, SocketKey::FACTOR) {
+                hash_fill_stroke_chain(doc, from_object, hasher, seen);
             }
             let _ = node;
         }
@@ -1167,6 +1207,7 @@ impl Editor {
             && self.nodes.output_place.is_none()
             && self.nodes.hovered_wire.is_none()
             && self.nodes.output_popover.is_none()
+            && self.nodes.color_ramp_tools_popover.is_none()
             && self.nodes.flow.is_idle()
             && !self.nodes.engine.has_pending()
         {
@@ -2315,6 +2356,7 @@ impl Editor {
         let closed_existing = self.menu.take().is_some()
             || self.styles.preset_context_menu.take().is_some()
             || self.nodes.output_popover.take().is_some()
+            || self.nodes.color_ramp_tools_popover.take().is_some()
             || self.nodes.param_context_menu.take().is_some();
         self.nodes.flow.cancel();
 
@@ -2394,8 +2436,19 @@ impl Editor {
         let Some(Payload::Node(node)) = self.session.document().object_payload(id) else {
             return;
         };
-        if let NodeParams::Math { a, b, .. } = node.params {
-            self.set_node_params(id, NodeParams::Math { op, a, b }, false, cx);
+        if let NodeParams::Math { a, b, c, clamp, .. } = node.params {
+            self.set_node_params(
+                id,
+                NodeParams::Math {
+                    op,
+                    a,
+                    b,
+                    c,
+                    clamp,
+                },
+                false,
+                cx,
+            );
         }
     }
 

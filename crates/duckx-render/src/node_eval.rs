@@ -30,7 +30,7 @@ use std::io::Cursor;
 use crate::decode::{DecodedImage, ExtraChannel};
 use crate::document_raster::{collect_document_raster_items, is_rasterizable};
 use crate::image_export::{ImageEncodeOptions, save_image_atomic_no_mkdir};
-use crate::node_ops::{self, PixelRequest, RGB_NATIVE_SIZE};
+use crate::node_ops::{self, COLOR_DEFAULT_SIZE, PixelRequest, RGB_NATIVE_SIZE};
 use crate::rasterize::{RasterItem, RasterTextFont, rasterize_items_exact};
 
 const STRIP_ROWS: u32 = 64;
@@ -94,6 +94,7 @@ pub struct EvalNodeSpec {
     pub params: NodeParams,
     pub image_wires: Vec<ImageWire>,
     pub scalar_inputs: HashMap<SocketKey, f32>,
+    pub vec2_inputs: HashMap<SocketKey, (f32, f32)>,
     /// Set only for [`NodeKind::Rasterize`].
     pub raster: Option<RasterBake>,
 }
@@ -197,6 +198,7 @@ impl NodeEvalSnapshot {
                     let sockets = doc.object_sockets(obj_id);
                     let mut image_wires = Vec::new();
                     let mut scalar_inputs = HashMap::new();
+                    let mut vec2_inputs = HashMap::new();
                     for (to_socket, from_object, from_socket) in doc.input_feeds(obj_id) {
                         let Some(def) = sockets
                             .iter()
@@ -227,6 +229,23 @@ impl NodeEvalSnapshot {
                                     scalar_inputs.insert(to_socket, num);
                                 }
                             }
+                            SocketType::Vec2 => {
+                                let from_is_image = doc
+                                    .get_socket(from_object, from_socket, SocketDir::Out)
+                                    .is_some_and(|src| src.ty == SocketType::Image);
+                                if def.mask && from_is_image {
+                                    image_wires.push(ImageWire {
+                                        to_socket,
+                                        from_object,
+                                        from_socket,
+                                    });
+                                } else if let Some(val) =
+                                    doc.eval_lightweight_output(from_object, from_socket)
+                                    && let Some(v2) = val.as_vec2()
+                                {
+                                    vec2_inputs.insert(to_socket, v2);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -243,6 +262,7 @@ impl NodeEvalSnapshot {
                         params,
                         image_wires,
                         scalar_inputs,
+                        vec2_inputs,
                         raster,
                     });
                 }
@@ -518,7 +538,7 @@ fn collect_image_upstream(doc: &Document, sink_id: ObjectId) -> Vec<ObjectId> {
                 };
                 let carries_image = match def.ty {
                     SocketType::Image => true,
-                    SocketType::Number if def.mask => doc
+                    SocketType::Number | SocketType::Vec2 if def.mask => doc
                         .get_socket(from_object, from_socket, SocketDir::Out)
                         .is_some_and(|src| src.ty == SocketType::Image),
                     _ => false,
@@ -1307,6 +1327,14 @@ fn execute_snapshot_inner(
         let effective_params = resolve_node_params(node);
         let params_fp = hash_params_for_node(&effective_params, node);
         let rgb_size = scale_dims(RGB_NATIVE_SIZE, RGB_NATIVE_SIZE, snap.resolution);
+        let is_fill_node = matches!(effective_params, NodeParams::Color { .. })
+            || (matches!(effective_params, NodeParams::ColorRamp(_))
+                && !images.contains_key(&SocketKey::FACTOR));
+        let fill_native = is_fill_node
+            .then(|| resolve_fill_native_size(node.id, snap, &full_sizes));
+        let color_size = fill_native
+            .map(|(w, h)| scale_dims(w, h, snap.resolution))
+            .unwrap_or_else(|| scale_dims(COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE, snap.resolution));
         let blank_native = effective_params.blank_pixel_size();
         let blank_size = blank_native
             .map(|(w, h)| scale_dims(w, h, snap.resolution))
@@ -1314,6 +1342,7 @@ fn execute_snapshot_inner(
         let pixel_scale = buffer_pixel_scale(snap.resolution);
         let buffer_scale = input_buffer_scale(&wires, &buffer_scales)
             .or_else(|| blank_native.map(|native| dims_ratio(blank_size, native)))
+            .or_else(|| fill_native.map(|native| dims_ratio(color_size, native)))
             .unwrap_or_else(|| {
                 if matches!(effective_params, NodeParams::RgbColor { .. }) {
                     dims_ratio(rgb_size, (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE))
@@ -1328,11 +1357,17 @@ fn execute_snapshot_inner(
             &images,
             &full_sizes,
             blank_native,
+            fill_native,
             node.raster
                 .as_ref()
                 .map(|bake| (bake.full_width, bake.full_height)),
         );
         let resize_to = matches!(effective_params, NodeParams::ResizeImage { .. })
+            .then(|| scale_dims(native.0, native.1, snap.resolution));
+        let tile_full_src = matches!(effective_params, NodeParams::Tile { .. })
+            .then(|| wired_full_size(&wires, SocketKey::IMAGE, &full_sizes, &images))
+            .flatten();
+        let tile_target = matches!(effective_params, NodeParams::Tile { .. })
             .then(|| scale_dims(native.0, native.1, snap.resolution));
         let noise_full = match &effective_params {
             NodeParams::Noise(_) => {
@@ -1352,7 +1387,9 @@ fn execute_snapshot_inner(
                 &effective_params,
                 &images,
                 resize_to,
+                tile_target,
                 rgb_size,
+                color_size,
                 blank_size,
                 pixel_scale,
             )
@@ -1478,11 +1515,14 @@ fn execute_snapshot_inner(
                         params: &effective_params,
                         resize_to,
                         rgb_size,
+                        color_size,
                         blank_size,
                         pixel_scale,
                         buffer_scale,
                         resolution: snap.resolution,
                         noise_full,
+                        tile_target,
+                        tile_full_src,
                         cancel,
                     };
                     let Some(produced) = node_ops::apply(&request)? else {
@@ -1644,6 +1684,52 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             take(g, SocketKey::G);
             take(b, SocketKey::BL);
         }
+        NodeParams::Math { a, b, c, .. } => {
+            take(a, SocketKey::A);
+            take(b, SocketKey::B);
+            take(c, SocketKey::C);
+        }
+        NodeParams::VectorMath {
+            a, b, c, scale, ..
+        } => {
+            if let Some(&(x, y)) = node.vec2_inputs.get(&SocketKey::VECTOR_A) {
+                a[0] = x;
+                a[1] = y;
+            }
+            if let Some(&(x, y)) = node.vec2_inputs.get(&SocketKey::VECTOR_B) {
+                b[0] = x;
+                b[1] = y;
+            }
+            if let Some(&(x, y)) = node.vec2_inputs.get(&SocketKey::VECTOR_C) {
+                c[0] = x;
+                c[1] = y;
+            }
+            take(scale, SocketKey::SCALE);
+        }
+        NodeParams::MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            steps,
+            ..
+        } => {
+            take(value, SocketKey::VALUE);
+            take(from_min, SocketKey::FROM_MIN);
+            take(from_max, SocketKey::FROM_MAX);
+            take(to_min, SocketKey::TO_MIN);
+            take(to_max, SocketKey::TO_MAX);
+            take(steps, SocketKey::STEPS);
+        }
+        NodeParams::Clamp {
+            value, min, max, ..
+        } => {
+            take(value, SocketKey::VALUE);
+            take(min, SocketKey::MIN);
+            take(max, SocketKey::MAX);
+        }
+        NodeParams::ColorRamp(ramp) => take(&mut ramp.factor, SocketKey::FACTOR),
         NodeParams::Hsl {
             hue,
             saturation,
@@ -1697,6 +1783,22 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             take(y, SocketKey::Y);
             take(rotation, SocketKey::ROTATION);
             take(scale, SocketKey::SCALE);
+        }
+        NodeParams::Tile {
+            columns,
+            rows,
+            offset_x,
+            offset_y,
+            ..
+        } => {
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::COLUMNS) {
+                *columns = duckx_core::tile_count_from_number(v);
+            }
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::ROWS) {
+                *rows = duckx_core::tile_count_from_number(v);
+            }
+            take(offset_x, SocketKey::OFFSET_X);
+            take(offset_y, SocketKey::OFFSET_Y);
         }
         // New W / New H stay in scalar inputs. They replace the typed pixel size.
         NodeParams::ResizeImage { .. } => {}
@@ -1761,6 +1863,86 @@ fn dim_from_scalar(v: f32) -> u32 {
     v.round().clamp(1.0, 16_384.0) as u32
 }
 
+fn static_node_native_size(
+    id: ObjectId,
+    snap: &NodeEvalSnapshot,
+    full_sizes: &HashMap<(ObjectId, SocketKey), (u32, u32)>,
+    visited: &mut HashSet<ObjectId>,
+) -> Option<(u32, u32)> {
+    if !visited.insert(id) {
+        return None;
+    }
+    if let Some(&sz) = full_sizes.get(&(id, SocketKey::IMAGE)) {
+        return Some(sz);
+    }
+    let spec = snap.nodes_topo.iter().find(|n| n.id == id)?;
+    match &spec.params {
+        NodeParams::Color { .. } => None,
+        NodeParams::ColorRamp(_) => spec
+            .image_wires
+            .iter()
+            .find(|w| w.to_socket == SocketKey::FACTOR)
+            .and_then(|w| static_node_native_size(w.from_object, snap, full_sizes, visited)),
+        NodeParams::RgbColor { .. } => Some((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE)),
+        NodeParams::Blank { .. } => spec.params.blank_pixel_size(),
+        NodeParams::Noise(noise) => spec
+            .image_wires
+            .iter()
+            .find(|w| w.to_socket == SocketKey::IMAGE)
+            .and_then(|w| static_node_native_size(w.from_object, snap, full_sizes, visited))
+            .or(Some((noise.width, noise.height))),
+        NodeParams::Rasterize { .. } => spec
+            .raster
+            .as_ref()
+            .map(|b| (b.full_width, b.full_height)),
+        NodeParams::BlendingEffect { .. } | NodeParams::Mix { .. } => spec
+            .image_wires
+            .iter()
+            .find_map(|w| static_node_native_size(w.from_object, snap, full_sizes, visited)),
+        _ => spec
+            .image_wires
+            .iter()
+            .find(|w| w.to_socket == SocketKey::IMAGE)
+            .or_else(|| spec.image_wires.first())
+            .and_then(|w| static_node_native_size(w.from_object, snap, full_sizes, visited)),
+    }
+}
+
+/// Resolves the target native canvas size for resolution-independent fill nodes
+/// (`Color`, unwired `ColorRamp`) by inspecting concrete sibling image inputs on
+/// downstream nodes (e.g. `Layers`, `Mix`). Falls back to `COLOR_DEFAULT_SIZE`.
+fn resolve_fill_native_size(
+    node_id: ObjectId,
+    snap: &NodeEvalSnapshot,
+    full_sizes: &HashMap<(ObjectId, SocketKey), (u32, u32)>,
+) -> (u32, u32) {
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    seen.insert(node_id);
+    queue.push_back(node_id);
+    while let Some(curr) = queue.pop_front() {
+        for downstream in &snap.nodes_topo {
+            if !downstream.image_wires.iter().any(|w| w.from_object == curr) {
+                continue;
+            }
+            for wire in &downstream.image_wires {
+                if wire.from_object == curr {
+                    continue;
+                }
+                if let Some(sz) =
+                    static_node_native_size(wire.from_object, snap, full_sizes, &mut HashSet::new())
+                {
+                    return (sz.0.max(1), sz.1.max(1));
+                }
+            }
+            if seen.insert(downstream.id) {
+                queue.push_back(downstream.id);
+            }
+        }
+    }
+    (COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE)
+}
+
 fn wired_full_size(
     wires: &[ImageWire],
     socket: SocketKey,
@@ -1785,10 +1967,31 @@ fn native_output_size(
     images: &HashMap<SocketKey, Arc<DecodedImage>>,
     full_sizes: &HashMap<(ObjectId, SocketKey), (u32, u32)>,
     blank_native: Option<(u32, u32)>,
+    fill_native: Option<(u32, u32)>,
     raster_full: Option<(u32, u32)>,
 ) -> (u32, u32) {
     match params {
         NodeParams::RgbColor { .. } => (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
+        NodeParams::Color { .. } => fill_native.unwrap_or((COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE)),
+        NodeParams::Math { .. } => crate::math_ops::MATH_IMAGE_KEYS
+            .into_iter()
+            .find_map(|key| wired_full_size(wires, key, full_sizes, images))
+            .unwrap_or((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE)),
+        NodeParams::VectorMath { .. } => crate::math_ops::VMATH_IMAGE_KEYS
+            .into_iter()
+            .find_map(|key| wired_full_size(wires, key, full_sizes, images))
+            .unwrap_or((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE)),
+        NodeParams::MapRange { .. } => crate::math_ops::MAP_RANGE_IMAGE_KEYS
+            .into_iter()
+            .find_map(|key| wired_full_size(wires, key, full_sizes, images))
+            .unwrap_or((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE)),
+        NodeParams::Clamp { .. } => crate::math_ops::CLAMP_IMAGE_KEYS
+            .into_iter()
+            .find_map(|key| wired_full_size(wires, key, full_sizes, images))
+            .unwrap_or((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE)),
+        NodeParams::ColorRamp(_) => wired_full_size(wires, SocketKey::FACTOR, full_sizes, images)
+            .or(fill_native)
+            .unwrap_or((COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE)),
         NodeParams::Blank { .. } => blank_native.unwrap_or((1, 1)),
         NodeParams::Rasterize { .. } => raster_full.unwrap_or((1, 1)),
         NodeParams::ResizeImage { .. } => {
@@ -1803,6 +2006,17 @@ fn native_output_size(
             let (src_w, src_h) =
                 wired_full_size(wires, SocketKey::IMAGE, full_sizes, images).unwrap_or((1, 1));
             node_ops::transform_canvas_size(src_w, src_h, *x, *y, *rotation, *scale)
+        }
+        NodeParams::Tile {
+            size_mode,
+            columns,
+            rows,
+            ..
+        } => {
+            let (src_w, src_h) =
+                wired_full_size(wires, SocketKey::IMAGE, full_sizes, images).unwrap_or((1, 1));
+            duckx_core::tile_output_size(src_w, src_h, *columns, *rows, *size_mode)
+                .unwrap_or((1, 1))
         }
         NodeParams::Mix { .. } => wired_full_size(wires, SocketKey::IMAGE_A, full_sizes, images)
             .or_else(|| wired_full_size(wires, SocketKey::IMAGE_B, full_sizes, images))
@@ -1892,6 +2106,7 @@ fn resize_full_target(
 
 const OUT_IMAGE: [SocketKey; 1] = [SocketKey::IMAGE];
 const OUT_CHROMA_KEY: [SocketKey; 2] = [SocketKey::IMAGE, SocketKey::BW];
+const OUT_COLOR_RAMP: [SocketKey; 2] = [SocketKey::IMAGE, SocketKey::ALPHA];
 const OUT_CHANNELS_ALL: [SocketKey; 12] = [
     SocketKey::R,
     SocketKey::G,
@@ -1917,6 +2132,7 @@ fn output_sockets(params: &NodeParams) -> &'static [SocketKey] {
             &OUT_CHANNELS_ALL[..4 + extra]
         }
         NodeParams::ChromaKey { .. } => &OUT_CHROMA_KEY,
+        NodeParams::ColorRamp(_) => &OUT_COLOR_RAMP,
         _ => &OUT_IMAGE,
     }
 }
@@ -2059,7 +2275,7 @@ fn eval_image_node(
                 y = y_end;
             }
         }
-        NodeParams::ImageOutput(_) | NodeParams::Value { .. } | NodeParams::Math { .. } => {
+        NodeParams::ImageOutput(_) | NodeParams::Value { .. } => {
             return Ok(Some(input.clone()));
         }
         other => {
@@ -3566,6 +3782,8 @@ mod tests {
                         op: duckx_core::MathOp::Add,
                         a: 0.0,
                         b: 100.0,
+                        c: 0.0,
+                        clamp: false,
                     },
                     false,
                 ),
@@ -4367,5 +4585,156 @@ mod tests {
         let bytes = preview_cache.expect("preview_cache bytes");
         let decoded = image::load_from_memory(&bytes).expect("decode preview_cache png");
         assert_eq!((decoded.width(), decoded.height()), (512, 256));
+    }
+
+    #[test]
+    fn color_node_standalone_is_512_and_matches_layers_sibling_size() {
+        let mut engine = NodeEvalEngine::new();
+        let eval_out = |engine: &mut NodeEvalEngine, doc: &Document, out: ObjectId| -> DecodedImage {
+            let snap =
+                NodeEvalSnapshot::capture(doc, out, EvalResolution::Full, None, |_| None).unwrap();
+            let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+            match drain_until_done(engine, out, job) {
+                NodeEvalEvent::Finished { image, .. } => image,
+                other => panic!("expected Finished, got {other:?}"),
+            }
+        };
+
+        let mut doc = Document::new();
+        let solo_color = doc
+            .add_node(
+                "SoloColor",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let solo_out = doc
+            .add_node(
+                "SoloOut",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(solo_color, SocketKey::IMAGE, solo_out, SocketKey::IMAGE)
+            .unwrap();
+        let solo_res = eval_out(&mut engine, &doc, solo_out);
+        assert_eq!((solo_res.width, solo_res.height), (512, 512));
+
+        // Encode a 120x80 photo
+        let photo_buf = RgbaImage::from_pixel(120, 80, image::Rgba([10, 20, 30, 255]));
+        let mut photo_bytes = Vec::new();
+        DynamicImage::ImageRgba8(photo_buf)
+            .write_to(&mut Cursor::new(&mut photo_bytes), ImageFormat::Png)
+            .unwrap();
+
+        // Layer 1 = red Color, Layer 2 = 120x80 photo -> output size must match 120x80
+        let mut doc2 = Document::new();
+        let photo2 = doc2
+            .add_image("Photo", 120.0, 80.0, &photo_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let fill2 = doc2
+            .add_node(
+                "Fill",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let layers2 = doc2
+            .add_node(
+                "Layers",
+                NodePayload::new(NodeKind::BlendingEffect),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out2 = doc2
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc2.connect(fill2, SocketKey::IMAGE, layers2, SocketKey::IMAGE_A)
+            .unwrap();
+        doc2.connect(photo2, SocketKey::IMAGE, layers2, SocketKey::IMAGE_B)
+            .unwrap();
+        doc2.connect(layers2, SocketKey::IMAGE, out2, SocketKey::IMAGE)
+            .unwrap();
+        let res2 = eval_out(&mut engine, &doc2, out2);
+        assert_eq!((res2.width, res2.height), (120, 80));
+
+        // Flip order: Layer 1 = 120x80 photo, Layer 2 = opaque red Color -> entire 120x80 is red!
+        let mut doc3 = Document::new();
+        let photo3 = doc3
+            .add_image("Photo", 120.0, 80.0, &photo_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let fill3 = doc3
+            .add_node(
+                "Fill",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let layers3 = doc3
+            .add_node(
+                "Layers",
+                NodePayload::new(NodeKind::BlendingEffect),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out3 = doc3
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc3.connect(photo3, SocketKey::IMAGE, layers3, SocketKey::IMAGE_A)
+            .unwrap();
+        doc3.connect(fill3, SocketKey::IMAGE, layers3, SocketKey::IMAGE_B)
+            .unwrap();
+        doc3.connect(layers3, SocketKey::IMAGE, out3, SocketKey::IMAGE)
+            .unwrap();
+        let res3 = eval_out(&mut engine, &doc3, out3);
+        assert_eq!((res3.width, res3.height), (120, 80));
+        let br = ((79 * 120) + 119) * 4;
+        assert_eq!(&res3.rgba[br..br + 4], &[255, 0, 0, 255]);
     }
 }

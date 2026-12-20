@@ -5,6 +5,8 @@
 
 use std::hash::{Hash, Hasher};
 
+use super::color_ramp::ColorRampParams;
+pub(crate) use super::math_nodes::{ClampMode, MapRangeInterpolation, MathOp, VectorMathOp, VectorSpace};
 use super::noise::NoiseParams;
 use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
 
@@ -918,6 +920,87 @@ pub fn sanitize_raster_scale(scale: f32) -> f32 {
     )
 }
 
+/// Minimum/maximum repeat count per axis for [`NodeKind::Tile`].
+pub const TILE_COUNT_MIN: u32 = 1;
+pub const TILE_COUNT_MAX: u32 = 128;
+/// Maximum output edge in pixels for [`NodeKind::Tile`].
+pub const TILE_MAX_EDGE: u32 = 16_384;
+
+/// Output sizing strategy for [`NodeKind::Tile`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TileSizeMode {
+    /// Multiplies the input dimensions by `columns × rows`.
+    #[default]
+    Expand,
+    /// Keeps the input dimensions and fits `columns × rows` tiles inside.
+    KeepSize,
+}
+
+impl TileSizeMode {
+    pub const ALL: [TileSizeMode; 2] = [TileSizeMode::Expand, TileSizeMode::KeepSize];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expand => "expand",
+            Self::KeepSize => "keep_size",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "expand" => Some(Self::Expand),
+            "keep_size" => Some(Self::KeepSize),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Expand => "Expand",
+            Self::KeepSize => "Keep Size",
+        }
+    }
+}
+
+/// Converts a scalar socket value to a sanitized tile repeat count (`1..=128`).
+pub fn tile_count_from_number(value: f32) -> u32 {
+    if !value.is_finite() {
+        return TILE_COUNT_MIN;
+    }
+    value
+        .round()
+        .clamp(TILE_COUNT_MIN as f32, TILE_COUNT_MAX as f32) as u32
+}
+
+/// Computes the full-resolution output pixel dimensions for [`NodeKind::Tile`].
+///
+/// Returns an error when [`TileSizeMode::Expand`] would exceed [`TILE_MAX_EDGE`].
+pub fn tile_output_size(
+    src_w: u32,
+    src_h: u32,
+    columns: u32,
+    rows: u32,
+    size_mode: TileSizeMode,
+) -> Result<(u32, u32), String> {
+    let src_w = src_w.max(1);
+    let src_h = src_h.max(1);
+    let cols = columns.clamp(TILE_COUNT_MIN, TILE_COUNT_MAX);
+    let rows = rows.clamp(TILE_COUNT_MIN, TILE_COUNT_MAX);
+    match size_mode {
+        TileSizeMode::KeepSize => Ok((src_w.min(TILE_MAX_EDGE), src_h.min(TILE_MAX_EDGE))),
+        TileSizeMode::Expand => {
+            let out_w = u64::from(src_w) * u64::from(cols);
+            let out_h = u64::from(src_h) * u64::from(rows);
+            if out_w > u64::from(TILE_MAX_EDGE) || out_h > u64::from(TILE_MAX_EDGE) {
+                return Err(format!(
+                    "Tile output {out_w}×{out_h} exceeds the {TILE_MAX_EDGE}px maximum edge"
+                ));
+            }
+            Ok((out_w as u32, out_h as u32))
+        }
+    }
+}
+
 /// Supported processing, sink, and legacy-placeholder node kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeKind {
@@ -928,7 +1011,9 @@ pub enum NodeKind {
     ImageInput,
     Blank,
     RgbColor,
+    Color,
     // Image Processing
+    ColorRamp,
     Invert,
     Levels,
     Channels,
@@ -940,6 +1025,7 @@ pub enum NodeKind {
     BlendingEffect,
     Mix,
     Transform,
+    Tile,
     DepthOfField,
     Noise,
     Rasterize,
@@ -948,6 +1034,9 @@ pub enum NodeKind {
     FillStroke,
     // Math
     Math,
+    VectorMath,
+    MapRange,
+    Clamp,
     VectorXy,
     Sum,
     // Utilities
@@ -962,13 +1051,15 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 27] = [
+    pub const ALL: [NodeKind; 33] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
         NodeKind::ImageInput,
         NodeKind::Blank,
         NodeKind::RgbColor,
+        NodeKind::Color,
+        NodeKind::ColorRamp,
         NodeKind::Invert,
         NodeKind::Levels,
         NodeKind::Channels,
@@ -980,12 +1071,16 @@ impl NodeKind {
         NodeKind::BlendingEffect,
         NodeKind::Mix,
         NodeKind::Transform,
+        NodeKind::Tile,
         NodeKind::DepthOfField,
         NodeKind::Noise,
         NodeKind::Rasterize,
         NodeKind::CreateOutline,
         NodeKind::FillStroke,
         NodeKind::Math,
+        NodeKind::VectorMath,
+        NodeKind::MapRange,
+        NodeKind::Clamp,
         NodeKind::VectorXy,
         NodeKind::Sum,
         NodeKind::Logic,
@@ -1003,8 +1098,10 @@ impl NodeKind {
             | Self::Output
             | Self::ImageInput
             | Self::Blank
-            | Self::RgbColor => NodeCategory::InputOutput,
-            Self::Invert
+            | Self::RgbColor
+            | Self::Color => NodeCategory::InputOutput,
+            Self::ColorRamp
+            | Self::Invert
             | Self::Levels
             | Self::Channels
             | Self::Hsl
@@ -1015,11 +1112,17 @@ impl NodeKind {
             | Self::BlendingEffect
             | Self::Mix
             | Self::Transform
+            | Self::Tile
             | Self::DepthOfField
             | Self::Noise
             | Self::Rasterize => NodeCategory::ImageProcessing,
             Self::CreateOutline | Self::FillStroke => NodeCategory::Path,
-            Self::Math | Self::VectorXy | Self::Sum => NodeCategory::Math,
+            Self::Math
+            | Self::VectorMath
+            | Self::MapRange
+            | Self::Clamp
+            | Self::VectorXy
+            | Self::Sum => NodeCategory::Math,
             Self::Logic | Self::NodeGroup | Self::Custom => NodeCategory::Utilities,
             Self::GroupInput | Self::GroupOutput => NodeCategory::InputOutput,
         }
@@ -1033,6 +1136,8 @@ impl NodeKind {
             Self::ImageInput => "image_input",
             Self::Blank => "blank",
             Self::RgbColor => "rgb_color",
+            Self::Color => "color",
+            Self::ColorRamp => "color_ramp",
             Self::Invert => "invert",
             Self::Levels => "levels",
             Self::Channels => "channels",
@@ -1044,10 +1149,14 @@ impl NodeKind {
             Self::BlendingEffect => "blending_effect",
             Self::Mix => "mix",
             Self::Transform => "transform",
+            Self::Tile => "tile",
             Self::DepthOfField => "depth_of_field",
             Self::Noise => "noise",
             Self::Rasterize => "rasterize",
             Self::Math => "math",
+            Self::VectorMath => "vector_math",
+            Self::MapRange => "map_range",
+            Self::Clamp => "clamp",
             Self::VectorXy => "vector_xy",
             Self::Sum => "sum",
             Self::Logic => "logic",
@@ -1068,6 +1177,8 @@ impl NodeKind {
             "image_input" => Some(Self::ImageInput),
             "blank" => Some(Self::Blank),
             "rgb_color" => Some(Self::RgbColor),
+            "color" => Some(Self::Color),
+            "color_ramp" => Some(Self::ColorRamp),
             "invert" => Some(Self::Invert),
             "levels" => Some(Self::Levels),
             "channels" => Some(Self::Channels),
@@ -1079,10 +1190,14 @@ impl NodeKind {
             "blending_effect" => Some(Self::BlendingEffect),
             "mix" => Some(Self::Mix),
             "transform" => Some(Self::Transform),
+            "tile" => Some(Self::Tile),
             "depth_of_field" => Some(Self::DepthOfField),
             "noise" => Some(Self::Noise),
             "rasterize" => Some(Self::Rasterize),
             "math" => Some(Self::Math),
+            "vector_math" => Some(Self::VectorMath),
+            "map_range" => Some(Self::MapRange),
+            "clamp" => Some(Self::Clamp),
             "vector_xy" => Some(Self::VectorXy),
             "sum" => Some(Self::Sum),
             "logic" => Some(Self::Logic),
@@ -1104,6 +1219,8 @@ impl NodeKind {
             Self::ImageInput => "Image Input",
             Self::Blank => "Blank",
             Self::RgbColor => "RGB",
+            Self::Color => "Color",
+            Self::ColorRamp => "Color Ramp",
             Self::Invert => "Invert",
             Self::Levels => "Levels",
             Self::Channels => "Channels",
@@ -1115,10 +1232,14 @@ impl NodeKind {
             Self::BlendingEffect => "Layers",
             Self::Mix => "Mix",
             Self::Transform => "Transform",
+            Self::Tile => "Tile",
             Self::DepthOfField => "Depth of Field",
             Self::Noise => "Noise",
             Self::Rasterize => "Rasterize",
             Self::Math => "Math",
+            Self::VectorMath => "Vector Math",
+            Self::MapRange => "Map Range",
+            Self::Clamp => "Clamp",
             Self::VectorXy => "VectorXY",
             Self::Sum => "Sum",
             Self::Logic => "Logic",
@@ -1139,6 +1260,8 @@ impl NodeKind {
             Self::ImageInput => "file-import",
             Self::Blank => "file",
             Self::RgbColor => "color-swatch",
+            Self::Color => "droplet",
+            Self::ColorRamp => "rainbow",
             Self::Invert => "contrast-2",
             Self::Levels => "adjustments",
             Self::Channels => "adjustments-horizontal",
@@ -1150,10 +1273,14 @@ impl NodeKind {
             Self::BlendingEffect => "layers-intersect",
             Self::Mix => "droplets",
             Self::Transform => "transform",
+            Self::Tile => "grid-pattern",
             Self::DepthOfField => "aperture",
             Self::Noise => "grain",
             Self::Rasterize => "photo",
-            Self::Math => "cpu",
+            Self::Math => "math-function",
+            Self::VectorMath => "vector-triangle",
+            Self::MapRange => "arrows-diff",
+            Self::Clamp => "brackets-contain",
             Self::VectorXy => "vector-bezier",
             Self::Sum => "sum",
             Self::Logic => "git-fork",
@@ -1180,6 +1307,10 @@ impl NodeKind {
                 "Blank page. Width, height, unit, resolution, and background can be driven and read back. Background is a flat color or a linear gradient. Pixels outputs the bitmap size. Inches and centimeters become pixels through PPI."
             }
             Self::RgbColor => "Constant R/G/B color image generator.",
+            Self::Color => "Solid color or linear gradient fill. Outputs a Color value and an RGBA image that automatically matches the target canvas size.",
+            Self::ColorRamp => {
+                "Maps scalar or image luminance values to colors and alpha along a multi-stop gradient (RGB, HSV, or HSL)."
+            }
             Self::Invert => "Invert RGB channels by 0–100%.",
             Self::Levels => "Adjust black/white input, gamma, and output tonal range.",
             Self::Channels => {
@@ -1203,6 +1334,9 @@ impl NodeKind {
             Self::Transform => {
                 "Moves, rotates, and scales an image around its center. Translation keeps the original top-left as the origin."
             }
+            Self::Tile => {
+                "Repeats an image in a grid. Expand multiplies dimensions by Columns × Rows; Keep Size fits all tiles inside the original size. Supports mirroring and brick/stagger offsets."
+            }
             Self::DepthOfField => {
                 "Blurs an image by a depth map, in linear light. Range widens the sharp band around Focus. Max caps the blur and follows Size until set. With no depth map, Size is a uniform blur radius."
             }
@@ -1212,7 +1346,18 @@ impl NodeKind {
             Self::Rasterize => {
                 "Bakes one connected canvas object into an RGBA image. Scale is pixels per canvas unit, from 0.25 to 64. The long edge still stops at 4096. This does not use the context menu's automatic photo density."
             }
-            Self::Math => "Arithmetic (+, -, ×, ÷) on two inputs.",
+            Self::Math => {
+                "Blender-style scalar math (41 ops). Accepts Numbers or Images per pixel (optional 0–1 clamp)."
+            }
+            Self::VectorMath => {
+                "3D vector math (27 ops: dot, cross, normalize, reflect, refract, etc.). Signed -1..1 mode supports normal maps."
+            }
+            Self::MapRange => {
+                "Remaps a value or image from [From Min, From Max] to [To Min, To Max] with linear, stepped, or smooth interpolation."
+            }
+            Self::Clamp => {
+                "Constrains a value or image between Min and Max (Min Max or Range mode)."
+            }
             Self::VectorXy => "Split a vector into X/Y, or combine X/Y into a vector.",
             Self::Sum => "Sum every number wired into Values.",
             Self::Logic => "Boolean logic gate (AND, OR, XOR, NAND).",
@@ -1241,7 +1386,6 @@ impl NodeKind {
         matches!(
             self,
             Self::Value
-                | Self::Math
                 | Self::Output
                 | Self::VectorXy
                 | Self::Sum
@@ -1260,70 +1404,15 @@ impl NodeKind {
     pub const fn default_width(self) -> f32 {
         match self {
             Self::Value | Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => 200.0,
-            Self::ChromaKey => 260.0,
+            Self::MapRange => 248.0,
+            Self::ChromaKey | Self::VectorMath => 260.0,
             Self::ImageOutput => 264.0,
             Self::Blank | Self::BlendingEffect => 280.0,
+            Self::ColorRamp => 288.0,
+            Self::Tile => 300.0,
             Self::DepthOfField => 320.0,
             _ => 240.0,
         }
-    }
-}
-
-/// Arithmetic operation for [`NodeKind::Math`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MathOp {
-    #[default]
-    Add,
-    Sub,
-    Mul,
-    Div,
-}
-
-impl MathOp {
-    pub const ALL: [MathOp; 4] = [MathOp::Add, MathOp::Sub, MathOp::Mul, MathOp::Div];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Sub => "sub",
-            Self::Mul => "mul",
-            Self::Div => "div",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "add" => Some(Self::Add),
-            "sub" => Some(Self::Sub),
-            "mul" => Some(Self::Mul),
-            "div" => Some(Self::Div),
-            _ => None,
-        }
-    }
-
-    pub const fn symbol(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Sub => "-",
-            Self::Mul => "×",
-            Self::Div => "÷",
-        }
-    }
-
-    pub fn eval(self, a: f32, b: f32) -> f32 {
-        let out = match self {
-            Self::Add => a + b,
-            Self::Sub => a - b,
-            Self::Mul => a * b,
-            Self::Div => {
-                if b.abs() <= 1e-6 {
-                    0.0
-                } else {
-                    a / b
-                }
-            }
-        };
-        if out.is_finite() { out } else { 0.0 }
     }
 }
 
@@ -2318,7 +2407,9 @@ impl GroupPort {
             ty: self.ty,
             dir: self.dir,
             multi: false,
-            mask: self.dir == SocketDir::In && self.ty == SocketType::Number && self.number.mask,
+            mask: self.dir == SocketDir::In
+                && matches!(self.ty, SocketType::Number | SocketType::Vec2)
+                && self.number.mask,
         }
     }
 
@@ -2566,6 +2657,32 @@ pub enum NodeParams {
         op: MathOp,
         a: f32,
         b: f32,
+        c: f32,
+        clamp: bool,
+    },
+    VectorMath {
+        op: VectorMathOp,
+        space: VectorSpace,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        scale: f32,
+    },
+    MapRange {
+        interpolation: MapRangeInterpolation,
+        clamp: bool,
+        value: f32,
+        from_min: f32,
+        from_max: f32,
+        to_min: f32,
+        to_max: f32,
+        steps: f32,
+    },
+    Clamp {
+        mode: ClampMode,
+        value: f32,
+        min: f32,
+        max: f32,
     },
     Output,
     ImageInput {
@@ -2589,6 +2706,15 @@ pub enum NodeParams {
         g: f32,
         b: f32,
     },
+    Color {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        is_gradient: bool,
+        gradient: BlankGradient,
+    },
+    ColorRamp(ColorRampParams),
     Channels {
         mode: ChannelMode,
         custom_channels: Vec<String>,
@@ -2643,6 +2769,15 @@ pub enum NodeParams {
         y: f32,
         rotation: f32,
         scale: f32,
+    },
+    Tile {
+        size_mode: TileSizeMode,
+        columns: u32,
+        rows: u32,
+        mirror_x: bool,
+        mirror_y: bool,
+        offset_x: f32,
+        offset_y: f32,
     },
     DepthOfField {
         bokeh: BokehShape,
@@ -2715,6 +2850,32 @@ impl NodeParams {
                 op: MathOp::Add,
                 a: 0.0,
                 b: 0.0,
+                c: 0.0,
+                clamp: false,
+            },
+            NodeKind::VectorMath => Self::VectorMath {
+                op: VectorMathOp::Add,
+                space: VectorSpace::Unit,
+                a: [0.0, 0.0, 0.0],
+                b: [0.0, 0.0, 0.0],
+                c: [0.0, 0.0, 0.0],
+                scale: 1.0,
+            },
+            NodeKind::MapRange => Self::MapRange {
+                interpolation: MapRangeInterpolation::Linear,
+                clamp: true,
+                value: 0.5,
+                from_min: 0.0,
+                from_max: 1.0,
+                to_min: 0.0,
+                to_max: 1.0,
+                steps: 4.0,
+            },
+            NodeKind::Clamp => Self::Clamp {
+                mode: ClampMode::MinMax,
+                value: 0.5,
+                min: 0.0,
+                max: 1.0,
             },
             NodeKind::Output => Self::Output,
             NodeKind::ImageInput => Self::ImageInput {
@@ -2736,6 +2897,15 @@ impl NodeParams {
                 g: 255.0,
                 b: 255.0,
             },
+            NodeKind::Color => Self::Color {
+                r: 0.5,
+                g: 0.5,
+                b: 0.5,
+                a: 1.0,
+                is_gradient: false,
+                gradient: BlankGradient::default(),
+            },
+            NodeKind::ColorRamp => Self::ColorRamp(ColorRampParams::default()),
             NodeKind::Channels => Self::Channels {
                 mode: ChannelMode::Separate,
                 custom_channels: Vec::new(),
@@ -2784,6 +2954,15 @@ impl NodeParams {
                 y: 0.0,
                 rotation: 0.0,
                 scale: 1.0,
+            },
+            NodeKind::Tile => Self::Tile {
+                size_mode: TileSizeMode::Expand,
+                columns: 3,
+                rows: 3,
+                mirror_x: false,
+                mirror_y: false,
+                offset_x: 0.0,
+                offset_y: 0.0,
             },
             NodeKind::DepthOfField => Self::DepthOfField {
                 bokeh: BokehShape::Circle,
@@ -2875,10 +3054,15 @@ impl NodeParams {
             Self::ImageOutput(_) => NodeKind::ImageOutput,
             Self::Value { .. } => NodeKind::Value,
             Self::Math { .. } => NodeKind::Math,
+            Self::VectorMath { .. } => NodeKind::VectorMath,
+            Self::MapRange { .. } => NodeKind::MapRange,
+            Self::Clamp { .. } => NodeKind::Clamp,
             Self::Output => NodeKind::Output,
             Self::ImageInput { .. } => NodeKind::ImageInput,
             Self::Blank { .. } => NodeKind::Blank,
             Self::RgbColor { .. } => NodeKind::RgbColor,
+            Self::Color { .. } => NodeKind::Color,
+            Self::ColorRamp(_) => NodeKind::ColorRamp,
             Self::Channels { .. } => NodeKind::Channels,
             Self::Hsl { .. } => NodeKind::Hsl,
             Self::Threshold { .. } => NodeKind::Threshold,
@@ -2888,6 +3072,7 @@ impl NodeParams {
             Self::BlendingEffect { .. } => NodeKind::BlendingEffect,
             Self::Mix { .. } => NodeKind::Mix,
             Self::Transform { .. } => NodeKind::Transform,
+            Self::Tile { .. } => NodeKind::Tile,
             Self::DepthOfField { .. } => NodeKind::DepthOfField,
             Self::Noise(_) => NodeKind::Noise,
             Self::VectorXy { .. } => NodeKind::VectorXy,
@@ -2972,7 +3157,67 @@ impl NodeParams {
                     *value = 0.0;
                 }
             }
-            Self::Math { a, b, .. } | Self::VectorXy { x: a, y: b, .. } => {
+            Self::Math { a, b, c, .. } => {
+                if !a.is_finite() {
+                    *a = 0.0;
+                }
+                if !b.is_finite() {
+                    *b = 0.0;
+                }
+                if !c.is_finite() {
+                    *c = 0.0;
+                }
+            }
+            Self::VectorMath { a, b, c, scale, .. } => {
+                for v in a.iter_mut().chain(b.iter_mut()).chain(c.iter_mut()) {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+                if !scale.is_finite() {
+                    *scale = 1.0;
+                }
+            }
+            Self::MapRange {
+                value,
+                from_min,
+                from_max,
+                to_min,
+                to_max,
+                steps,
+                ..
+            } => {
+                if !value.is_finite() {
+                    *value = 0.0;
+                }
+                if !from_min.is_finite() {
+                    *from_min = 0.0;
+                }
+                if !from_max.is_finite() {
+                    *from_max = 1.0;
+                }
+                if !to_min.is_finite() {
+                    *to_min = 0.0;
+                }
+                if !to_max.is_finite() {
+                    *to_max = 1.0;
+                }
+                *steps = clamp_finite(*steps, 0.0, 1024.0, 4.0);
+            }
+            Self::Clamp {
+                value, min, max, ..
+            } => {
+                if !value.is_finite() {
+                    *value = 0.0;
+                }
+                if !min.is_finite() {
+                    *min = 0.0;
+                }
+                if !max.is_finite() {
+                    *max = 1.0;
+                }
+            }
+            Self::VectorXy { x: a, y: b, .. } => {
                 if !a.is_finite() {
                     *a = 0.0;
                 }
@@ -3004,6 +3249,21 @@ impl NodeParams {
                 *g = clamp_finite(*g, 0.0, 255.0, 255.0);
                 *b = clamp_finite(*b, 0.0, 255.0, 255.0);
             }
+            Self::Color {
+                r,
+                g,
+                b,
+                a,
+                gradient,
+                ..
+            } => {
+                *r = clamp_finite(*r, 0.0, 1.0, 0.5);
+                *g = clamp_finite(*g, 0.0, 1.0, 0.5);
+                *b = clamp_finite(*b, 0.0, 1.0, 0.5);
+                *a = clamp_finite(*a, 0.0, 1.0, 1.0);
+                gradient.sanitize();
+            }
+            Self::ColorRamp(ramp) => ramp.sanitize(),
             Self::Hsl {
                 hue,
                 saturation,
@@ -3114,6 +3374,18 @@ impl NodeParams {
                 lens.barndoors = clamp_finite(lens.barndoors, 0.0, 1.0, 0.0);
                 lens.axial = clamp_finite(lens.axial, 0.0, 1.0, 0.0);
             }
+            Self::Tile {
+                columns,
+                rows,
+                offset_x,
+                offset_y,
+                ..
+            } => {
+                *columns = (*columns).clamp(TILE_COUNT_MIN, TILE_COUNT_MAX);
+                *rows = (*rows).clamp(TILE_COUNT_MIN, TILE_COUNT_MAX);
+                *offset_x = clamp_finite(*offset_x, -1.0, 1.0, 0.0);
+                *offset_y = clamp_finite(*offset_y, -1.0, 1.0, 0.0);
+            }
             Self::Noise(noise) => {
                 *noise = noise.sanitized();
             }
@@ -3214,10 +3486,57 @@ impl NodeParams {
                 output.preview.hash(state);
             }
             Self::Value { value } => value.to_bits().hash(state),
-            Self::Math { op, a, b } => {
+            Self::Math { op, a, b, c, clamp } => {
                 op.hash(state);
                 a.to_bits().hash(state);
                 b.to_bits().hash(state);
+                c.to_bits().hash(state);
+                clamp.hash(state);
+            }
+            Self::VectorMath {
+                op,
+                space,
+                a,
+                b,
+                c,
+                scale,
+            } => {
+                op.hash(state);
+                space.hash(state);
+                for v in a.iter().chain(b.iter()).chain(c.iter()) {
+                    v.to_bits().hash(state);
+                }
+                scale.to_bits().hash(state);
+            }
+            Self::MapRange {
+                interpolation,
+                clamp,
+                value,
+                from_min,
+                from_max,
+                to_min,
+                to_max,
+                steps,
+            } => {
+                interpolation.hash(state);
+                clamp.hash(state);
+                value.to_bits().hash(state);
+                from_min.to_bits().hash(state);
+                from_max.to_bits().hash(state);
+                to_min.to_bits().hash(state);
+                to_max.to_bits().hash(state);
+                steps.to_bits().hash(state);
+            }
+            Self::Clamp {
+                mode,
+                value,
+                min,
+                max,
+            } => {
+                mode.hash(state);
+                value.to_bits().hash(state);
+                min.to_bits().hash(state);
+                max.to_bits().hash(state);
             }
             Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => {}
             Self::NodeGroup(data) => {
@@ -3261,6 +3580,22 @@ impl NodeParams {
                 g.to_bits().hash(state);
                 b.to_bits().hash(state);
             }
+            Self::Color {
+                r,
+                g,
+                b,
+                a,
+                is_gradient,
+                gradient,
+            } => {
+                r.to_bits().hash(state);
+                g.to_bits().hash(state);
+                b.to_bits().hash(state);
+                a.to_bits().hash(state);
+                is_gradient.hash(state);
+                gradient.hash_bits(state);
+            }
+            Self::ColorRamp(ramp) => ramp.hash_bits(state),
             Self::Channels {
                 mode,
                 custom_channels,
@@ -3342,6 +3677,23 @@ impl NodeParams {
                 y.to_bits().hash(state);
                 rotation.to_bits().hash(state);
                 scale.to_bits().hash(state);
+            }
+            Self::Tile {
+                size_mode,
+                columns,
+                rows,
+                mirror_x,
+                mirror_y,
+                offset_x,
+                offset_y,
+            } => {
+                size_mode.hash(state);
+                columns.hash(state);
+                rows.hash(state);
+                mirror_x.hash(state);
+                mirror_y.hash(state);
+                offset_x.to_bits().hash(state);
+                offset_y.to_bits().hash(state);
             }
             Self::DepthOfField {
                 bokeh,
@@ -3438,7 +3790,22 @@ impl NodeParams {
     pub fn can_reset_param(&self, key: &str) -> bool {
         match self {
             Self::Value { .. } => key == "value",
-            Self::Math { .. } => matches!(key, "op" | "a" | "b"),
+            Self::Math { .. } => matches!(key, "op" | "a" | "b" | "c" | "clamp"),
+            Self::VectorMath { .. } => {
+                matches!(key, "op" | "space" | "vec_a" | "vec_b" | "vec_c" | "scale")
+            }
+            Self::MapRange { .. } => matches!(
+                key,
+                "interpolation"
+                    | "clamp"
+                    | "value"
+                    | "from_min"
+                    | "from_max"
+                    | "to_min"
+                    | "to_max"
+                    | "steps"
+            ),
+            Self::Clamp { .. } => matches!(key, "mode" | "value" | "min" | "max"),
             Self::Invert { .. } => key == "amount",
             Self::Levels { .. } => matches!(
                 key,
@@ -3452,6 +3819,11 @@ impl NodeParams {
                 )
             }
             Self::RgbColor { .. } => matches!(key, "r" | "g" | "bl"),
+            Self::Color { .. } => matches!(key, "color" | "gradient" | "r" | "g" | "b" | "a"),
+            Self::ColorRamp(_) => matches!(
+                key,
+                "factor" | "color_mode" | "interpolation" | "hue_interpolation" | "stops" | "ramp"
+            ),
             Self::Channels {
                 custom_channels, ..
             } => key == "mode" || parse_custom_channel_index(key, custom_channels.len()).is_some(),
@@ -3496,6 +3868,10 @@ impl NodeParams {
                     | "axial-colors"
                     | "eclipsed"
             ),
+            Self::Tile { .. } => matches!(
+                key,
+                "size_mode" | "columns" | "rows" | "mirror_x" | "mirror_y" | "offset_x" | "offset_y"
+            ),
             Self::Noise(_) => NoiseParams::is_param_key(key),
             Self::VectorXy { .. } => matches!(key, "mode" | "x" | "y"),
             Self::Logic { .. } => matches!(key, "op" | "a" | "b"),
@@ -3523,16 +3899,98 @@ impl NodeParams {
                 }
             }
             (
-                Self::Math { op, a, b },
+                Self::Math { op, a, b, c, clamp },
                 Self::Math {
                     op: d_op,
                     a: d_a,
                     b: d_b,
+                    c: d_c,
+                    clamp: d_clamp,
                 },
             ) => match key {
                 "op" => op == d_op,
                 "a" => f32_eq(*a, *d_a),
                 "b" => f32_eq(*b, *d_b),
+                "c" => f32_eq(*c, *d_c),
+                "clamp" => clamp == d_clamp,
+                _ => true,
+            },
+            (
+                Self::VectorMath {
+                    op,
+                    space,
+                    a,
+                    b,
+                    c,
+                    scale,
+                },
+                Self::VectorMath {
+                    op: d_op,
+                    space: d_space,
+                    a: d_a,
+                    b: d_b,
+                    c: d_c,
+                    scale: d_scale,
+                },
+            ) => match key {
+                "op" => op == d_op,
+                "space" => space == d_space,
+                "vec_a" => f32_eq(a[0], d_a[0]) && f32_eq(a[1], d_a[1]) && f32_eq(a[2], d_a[2]),
+                "vec_b" => f32_eq(b[0], d_b[0]) && f32_eq(b[1], d_b[1]) && f32_eq(b[2], d_b[2]),
+                "vec_c" => f32_eq(c[0], d_c[0]) && f32_eq(c[1], d_c[1]) && f32_eq(c[2], d_c[2]),
+                "scale" => f32_eq(*scale, *d_scale),
+                _ => true,
+            },
+            (
+                Self::MapRange {
+                    interpolation,
+                    clamp,
+                    value,
+                    from_min,
+                    from_max,
+                    to_min,
+                    to_max,
+                    steps,
+                },
+                Self::MapRange {
+                    interpolation: d_i,
+                    clamp: d_c,
+                    value: d_v,
+                    from_min: d_fn,
+                    from_max: d_fx,
+                    to_min: d_tn,
+                    to_max: d_tx,
+                    steps: d_s,
+                },
+            ) => match key {
+                "interpolation" => interpolation == d_i,
+                "clamp" => clamp == d_c,
+                "value" => f32_eq(*value, *d_v),
+                "from_min" => f32_eq(*from_min, *d_fn),
+                "from_max" => f32_eq(*from_max, *d_fx),
+                "to_min" => f32_eq(*to_min, *d_tn),
+                "to_max" => f32_eq(*to_max, *d_tx),
+                "steps" => f32_eq(*steps, *d_s),
+                _ => true,
+            },
+            (
+                Self::Clamp {
+                    mode,
+                    value,
+                    min,
+                    max,
+                },
+                Self::Clamp {
+                    mode: d_m,
+                    value: d_v,
+                    min: d_min,
+                    max: d_max,
+                },
+            ) => match key {
+                "mode" => mode == d_m,
+                "value" => f32_eq(*value, *d_v),
+                "min" => f32_eq(*min, *d_min),
+                "max" => f32_eq(*max, *d_max),
                 _ => true,
             },
             (Self::Invert { amount }, Self::Invert { amount: d_amt }) => {
@@ -3616,6 +4074,52 @@ impl NodeParams {
                 "r" => f32_eq(*r, *d_r),
                 "g" => f32_eq(*g, *d_g),
                 "bl" => f32_eq(*b, *d_b),
+                _ => true,
+            },
+            (
+                Self::Color {
+                    r,
+                    g,
+                    b,
+                    a,
+                    is_gradient,
+                    gradient,
+                },
+                Self::Color {
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                    a: d_a,
+                    is_gradient: d_is_grad,
+                    gradient: d_grad,
+                },
+            ) => match key {
+                "color" => {
+                    *is_gradient == *d_is_grad
+                        && f32_eq(*r, *d_r)
+                        && f32_eq(*g, *d_g)
+                        && f32_eq(*b, *d_b)
+                        && f32_eq(*a, *d_a)
+                }
+                "gradient" => *is_gradient == *d_is_grad && gradient.approx_eq(d_grad),
+                "r" => f32_eq(*r, *d_r),
+                "g" => f32_eq(*g, *d_g),
+                "b" => f32_eq(*b, *d_b),
+                "a" => f32_eq(*a, *d_a),
+                _ => true,
+            },
+            (Self::ColorRamp(ramp), Self::ColorRamp(d_ramp)) => match key {
+                "factor" => f32_eq(ramp.factor, d_ramp.factor),
+                "color_mode" => ramp.color_mode == d_ramp.color_mode,
+                "interpolation" => ramp.interpolation == d_ramp.interpolation,
+                "hue_interpolation" => ramp.hue_interpolation == d_ramp.hue_interpolation,
+                "stops" => ramp.stops.len() == d_ramp.stops.len()
+                    && ramp
+                        .stops
+                        .iter()
+                        .zip(&d_ramp.stops)
+                        .all(|(a, b)| a.approx_eq(*b)),
+                "ramp" => ramp.approx_eq(d_ramp),
                 _ => true,
             },
             (
@@ -3748,6 +4252,35 @@ impl NodeParams {
                     None => true,
                 }
             }
+            (
+                Self::Tile {
+                    size_mode,
+                    columns,
+                    rows,
+                    mirror_x,
+                    mirror_y,
+                    offset_x,
+                    offset_y,
+                },
+                Self::Tile {
+                    size_mode: d_mode,
+                    columns: d_cols,
+                    rows: d_rows,
+                    mirror_x: d_mx,
+                    mirror_y: d_my,
+                    offset_x: d_ox,
+                    offset_y: d_oy,
+                },
+            ) => match key {
+                "size_mode" => size_mode == d_mode,
+                "columns" => columns == d_cols,
+                "rows" => rows == d_rows,
+                "mirror_x" => mirror_x == d_mx,
+                "mirror_y" => mirror_y == d_my,
+                "offset_x" => f32_eq(*offset_x, *d_ox),
+                "offset_y" => f32_eq(*offset_y, *d_oy),
+                _ => true,
+            },
             (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
                 if key == "factor" {
                     f32_eq(*factor, *d_f)
@@ -3926,16 +4459,98 @@ impl NodeParams {
                 }
             }
             (
-                Self::Math { op, a, b },
+                Self::Math { op, a, b, c, clamp },
                 Self::Math {
                     op: d_op,
                     a: d_a,
                     b: d_b,
+                    c: d_c,
+                    clamp: d_clamp,
                 },
             ) => match key {
                 "op" => *op = *d_op,
                 "a" => *a = *d_a,
                 "b" => *b = *d_b,
+                "c" => *c = *d_c,
+                "clamp" => *clamp = *d_clamp,
+                _ => {}
+            },
+            (
+                Self::VectorMath {
+                    op,
+                    space,
+                    a,
+                    b,
+                    c,
+                    scale,
+                },
+                Self::VectorMath {
+                    op: d_op,
+                    space: d_space,
+                    a: d_a,
+                    b: d_b,
+                    c: d_c,
+                    scale: d_scale,
+                },
+            ) => match key {
+                "op" => *op = *d_op,
+                "space" => *space = *d_space,
+                "vec_a" => *a = *d_a,
+                "vec_b" => *b = *d_b,
+                "vec_c" => *c = *d_c,
+                "scale" => *scale = *d_scale,
+                _ => {}
+            },
+            (
+                Self::MapRange {
+                    interpolation,
+                    clamp,
+                    value,
+                    from_min,
+                    from_max,
+                    to_min,
+                    to_max,
+                    steps,
+                },
+                Self::MapRange {
+                    interpolation: d_i,
+                    clamp: d_c,
+                    value: d_v,
+                    from_min: d_fn,
+                    from_max: d_fx,
+                    to_min: d_tn,
+                    to_max: d_tx,
+                    steps: d_s,
+                },
+            ) => match key {
+                "interpolation" => *interpolation = *d_i,
+                "clamp" => *clamp = *d_c,
+                "value" => *value = *d_v,
+                "from_min" => *from_min = *d_fn,
+                "from_max" => *from_max = *d_fx,
+                "to_min" => *to_min = *d_tn,
+                "to_max" => *to_max = *d_tx,
+                "steps" => *steps = *d_s,
+                _ => {}
+            },
+            (
+                Self::Clamp {
+                    mode,
+                    value,
+                    min,
+                    max,
+                },
+                Self::Clamp {
+                    mode: d_m,
+                    value: d_v,
+                    min: d_min,
+                    max: d_max,
+                },
+            ) => match key {
+                "mode" => *mode = *d_m,
+                "value" => *value = *d_v,
+                "min" => *min = *d_min,
+                "max" => *max = *d_max,
                 _ => {}
             },
             (Self::Invert { amount }, Self::Invert { amount: d_amt }) => {
@@ -4025,6 +4640,50 @@ impl NodeParams {
                 "r" => *r = *d_r,
                 "g" => *g = *d_g,
                 "bl" => *b = *d_b,
+                _ => {}
+            },
+            (
+                Self::Color {
+                    r,
+                    g,
+                    b,
+                    a,
+                    is_gradient,
+                    gradient,
+                },
+                Self::Color {
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                    a: d_a,
+                    is_gradient: d_is_grad,
+                    gradient: d_grad,
+                },
+            ) => match key {
+                "color" => {
+                    *r = *d_r;
+                    *g = *d_g;
+                    *b = *d_b;
+                    *a = *d_a;
+                    *is_gradient = *d_is_grad;
+                }
+                "gradient" => {
+                    *is_gradient = *d_is_grad;
+                    *gradient = d_grad.clone();
+                }
+                "r" => *r = *d_r,
+                "g" => *g = *d_g,
+                "b" => *b = *d_b,
+                "a" => *a = *d_a,
+                _ => {}
+            },
+            (Self::ColorRamp(ramp), Self::ColorRamp(d_ramp)) => match key {
+                "factor" => ramp.factor = d_ramp.factor,
+                "color_mode" => ramp.color_mode = d_ramp.color_mode,
+                "interpolation" => ramp.interpolation = d_ramp.interpolation,
+                "hue_interpolation" => ramp.hue_interpolation = d_ramp.hue_interpolation,
+                "stops" => ramp.stops = d_ramp.stops.clone(),
+                "ramp" => *ramp = d_ramp.clone(),
                 _ => {}
             },
             (
@@ -4155,6 +4814,35 @@ impl NodeParams {
                     None => {}
                 }
             }
+            (
+                Self::Tile {
+                    size_mode,
+                    columns,
+                    rows,
+                    mirror_x,
+                    mirror_y,
+                    offset_x,
+                    offset_y,
+                },
+                Self::Tile {
+                    size_mode: d_mode,
+                    columns: d_cols,
+                    rows: d_rows,
+                    mirror_x: d_mx,
+                    mirror_y: d_my,
+                    offset_x: d_ox,
+                    offset_y: d_oy,
+                },
+            ) => match key {
+                "size_mode" => *size_mode = *d_mode,
+                "columns" => *columns = *d_cols,
+                "rows" => *rows = *d_rows,
+                "mirror_x" => *mirror_x = *d_mx,
+                "mirror_y" => *mirror_y = *d_my,
+                "offset_x" => *offset_x = *d_ox,
+                "offset_y" => *offset_y = *d_oy,
+                _ => {}
+            },
             (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
                 if key == "factor" {
                     *factor = *d_f;
@@ -4333,19 +5021,126 @@ impl NodeParams {
                 *value = *d_val;
             }
             (
-                Self::Math { op, a, b },
+                Self::Math { op, a, b, c, clamp },
                 Self::Math {
                     op: d_op,
                     a: d_a,
                     b: d_b,
+                    c: d_c,
+                    clamp: d_clamp,
                 },
             ) => {
                 *op = *d_op;
+                *clamp = *d_clamp;
                 if !is_driven(SocketKey::A) {
                     *a = *d_a;
                 }
                 if !is_driven(SocketKey::B) {
                     *b = *d_b;
+                }
+                if !is_driven(SocketKey::C) {
+                    *c = *d_c;
+                }
+            }
+            (
+                Self::VectorMath {
+                    op,
+                    space,
+                    a,
+                    b,
+                    c,
+                    scale,
+                },
+                Self::VectorMath {
+                    op: d_op,
+                    space: d_space,
+                    a: d_a,
+                    b: d_b,
+                    c: d_c,
+                    scale: d_scale,
+                },
+            ) => {
+                *op = *d_op;
+                *space = *d_space;
+                if !is_driven(SocketKey::VECTOR_A) {
+                    *a = *d_a;
+                }
+                if !is_driven(SocketKey::VECTOR_B) {
+                    *b = *d_b;
+                }
+                if !is_driven(SocketKey::VECTOR_C) {
+                    *c = *d_c;
+                }
+                if !is_driven(SocketKey::SCALE) {
+                    *scale = *d_scale;
+                }
+            }
+            (
+                Self::MapRange {
+                    interpolation,
+                    clamp,
+                    value,
+                    from_min,
+                    from_max,
+                    to_min,
+                    to_max,
+                    steps,
+                },
+                Self::MapRange {
+                    interpolation: d_i,
+                    clamp: d_c,
+                    value: d_v,
+                    from_min: d_fn,
+                    from_max: d_fx,
+                    to_min: d_tn,
+                    to_max: d_tx,
+                    steps: d_s,
+                },
+            ) => {
+                *interpolation = *d_i;
+                *clamp = *d_c;
+                if !is_driven(SocketKey::VALUE) {
+                    *value = *d_v;
+                }
+                if !is_driven(SocketKey::FROM_MIN) {
+                    *from_min = *d_fn;
+                }
+                if !is_driven(SocketKey::FROM_MAX) {
+                    *from_max = *d_fx;
+                }
+                if !is_driven(SocketKey::TO_MIN) {
+                    *to_min = *d_tn;
+                }
+                if !is_driven(SocketKey::TO_MAX) {
+                    *to_max = *d_tx;
+                }
+                if !is_driven(SocketKey::STEPS) {
+                    *steps = *d_s;
+                }
+            }
+            (
+                Self::Clamp {
+                    mode,
+                    value,
+                    min,
+                    max,
+                },
+                Self::Clamp {
+                    mode: d_m,
+                    value: d_v,
+                    min: d_min,
+                    max: d_max,
+                },
+            ) => {
+                *mode = *d_m;
+                if !is_driven(SocketKey::VALUE) {
+                    *value = *d_v;
+                }
+                if !is_driven(SocketKey::MIN) {
+                    *min = *d_min;
+                }
+                if !is_driven(SocketKey::MAX) {
+                    *max = *d_max;
                 }
             }
             (Self::Invert { amount }, Self::Invert { amount: d_amt }) => {
@@ -4448,6 +5243,38 @@ impl NodeParams {
                 }
                 if !is_driven(SocketKey::BL) {
                     *b = *d_b;
+                }
+            }
+            (
+                Self::Color {
+                    r,
+                    g,
+                    b,
+                    a,
+                    is_gradient,
+                    gradient,
+                },
+                Self::Color {
+                    r: d_r,
+                    g: d_g,
+                    b: d_b,
+                    a: d_a,
+                    is_gradient: d_is_grad,
+                    gradient: d_grad,
+                },
+            ) => {
+                *r = *d_r;
+                *g = *d_g;
+                *b = *d_b;
+                *a = *d_a;
+                *is_gradient = *d_is_grad;
+                *gradient = d_grad.clone();
+            }
+            (Self::ColorRamp(ramp), Self::ColorRamp(d_ramp)) => {
+                let keep_factor = is_driven(SocketKey::FACTOR).then_some(ramp.factor);
+                *ramp = d_ramp.clone();
+                if let Some(fac) = keep_factor {
+                    ramp.factor = fac;
                 }
             }
             (Self::Channels { mode, .. }, Self::Channels { mode: d_mode, .. }) => {
@@ -4558,6 +5385,42 @@ impl NodeParams {
                     if !is_driven(SocketKey::BLEND_LAYER_OPACITIES[idx]) {
                         layer.opacity = 100.0;
                     }
+                }
+            }
+            (
+                Self::Tile {
+                    size_mode,
+                    columns,
+                    rows,
+                    mirror_x,
+                    mirror_y,
+                    offset_x,
+                    offset_y,
+                },
+                Self::Tile {
+                    size_mode: d_mode,
+                    columns: d_cols,
+                    rows: d_rows,
+                    mirror_x: d_mx,
+                    mirror_y: d_my,
+                    offset_x: d_ox,
+                    offset_y: d_oy,
+                },
+            ) => {
+                *size_mode = *d_mode;
+                if !is_driven(SocketKey::COLUMNS) {
+                    *columns = *d_cols;
+                }
+                if !is_driven(SocketKey::ROWS) {
+                    *rows = *d_rows;
+                }
+                *mirror_x = *d_mx;
+                *mirror_y = *d_my;
+                if !is_driven(SocketKey::OFFSET_X) {
+                    *offset_x = *d_ox;
+                }
+                if !is_driven(SocketKey::OFFSET_Y) {
+                    *offset_y = *d_oy;
                 }
             }
             (Self::Mix { factor }, Self::Mix { factor: d_f }) => {
@@ -4941,12 +5804,17 @@ impl NodePayload {
                 } => 268.0,
                 _ => 236.0,
             },
+            NodeKind::Color => 76.0,
+            NodeKind::ColorRamp => 256.0,
             NodeKind::RgbColor
             | NodeKind::Hsl
-            | NodeKind::Math
             | NodeKind::VectorXy
             | NodeKind::Logic => 156.0,
+            NodeKind::Math | NodeKind::Clamp => 196.0,
+            NodeKind::VectorMath => 220.0,
+            NodeKind::MapRange => 268.0,
             NodeKind::ResizeImage => 188.0,
+            NodeKind::Tile => 196.0,
             NodeKind::Levels => 206.0,
             NodeKind::ChromaKey => 508.0,
             NodeKind::ImageOutput => 196.0,
@@ -5933,5 +6801,46 @@ mod tests {
         assert!(BlendMode::Normal.is_separable());
         assert!(BlendMode::HardMix.is_separable());
         assert!(BlendMode::Xor.is_separable());
+    }
+
+    #[test]
+    fn tile_output_size_and_sanitize_cover_expand_keep_size_and_limit() {
+        assert_eq!(
+            tile_output_size(128, 128, 5, 5, TileSizeMode::Expand).unwrap(),
+            (640, 640)
+        );
+        assert_eq!(
+            tile_output_size(128, 128, 5, 5, TileSizeMode::KeepSize).unwrap(),
+            (128, 128)
+        );
+        assert!(tile_output_size(4096, 4096, 5, 1, TileSizeMode::Expand).is_err());
+
+        assert_eq!(tile_count_from_number(f32::NAN), 1);
+        assert_eq!(tile_count_from_number(0.0), 1);
+        assert_eq!(tile_count_from_number(5.4), 5);
+        assert_eq!(tile_count_from_number(999.0), TILE_COUNT_MAX);
+
+        let mut params = NodeParams::Tile {
+            size_mode: TileSizeMode::Expand,
+            columns: 0,
+            rows: 500,
+            mirror_x: true,
+            mirror_y: false,
+            offset_x: 3.0,
+            offset_y: f32::NAN,
+        };
+        params.sanitize();
+        assert_eq!(
+            params,
+            NodeParams::Tile {
+                size_mode: TileSizeMode::Expand,
+                columns: 1,
+                rows: TILE_COUNT_MAX,
+                mirror_x: true,
+                mirror_y: false,
+                offset_x: 1.0,
+                offset_y: 0.0,
+            }
+        );
     }
 }

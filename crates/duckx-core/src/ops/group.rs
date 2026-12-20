@@ -1260,6 +1260,8 @@ mod tests {
                         op: MathOp::Add,
                         a: 1.0,
                         b: 4.0,
+                        c: 0.0,
+                        clamp: false,
                     },
                     false,
                 ),

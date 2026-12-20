@@ -538,12 +538,15 @@ mod tests {
             images: &images,
             params: &node,
             resize_to: None,
+            color_size: (512, 512),
             rgb_size: (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
             blank_size: (1, 1),
             pixel_scale: 1.0,
             buffer_scale: 1.0,
             resolution: EvalResolution::Full,
             noise_full: None,
+            tile_target: None,
+            tile_full_src: None,
             cancel: &cancel,
         };
         assert!(matches!(crate::node_ops::apply(&req), Ok(None)));
