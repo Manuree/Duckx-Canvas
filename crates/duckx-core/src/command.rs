@@ -22,7 +22,8 @@ use crate::math::{Aabb, Transform2D, Vec2};
 use crate::ops::{
     AddFlow, AddObject, AlignKind, AlignObjectIds, AlignPathPoints, AlignTarget, ApplyPayloads,
     ApplyTransforms, ConnectSockets, DeleteObjectIds, DisconnectSockets, DistributeKind,
-    DistributeObjectIds, DistributePathPoints, DuplicateObjectIds, GroupNodes, GroupObjects,
+    DistributeObjectIds, DistributePathPoints, DuplicateNodesWithWires, DuplicateObjectIds,
+    GroupNodes, GroupObjects,
     ImportSharedNodes, MakeClippingMask, MakeCompoundPath, MergePathPoints, NewObject,
     NudgeObjectIds, OpResult, OutlineStroke, PathfinderApply, PathfinderOp, PlaceNodeOnWire,
     ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer,
@@ -539,6 +540,15 @@ pub enum Command {
         keys: Vec<String>,
     },
     DuplicateByKeys {
+        keys: Vec<String>,
+        #[serde(default)]
+        offset_x: Option<f32>,
+        #[serde(default)]
+        offset_y: Option<f32>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    DuplicateNodesWithWires {
         keys: Vec<String>,
         #[serde(default)]
         offset_x: Option<f32>,
@@ -2007,6 +2017,32 @@ impl Session {
                 bind_alias(aliases, as_ref, &res);
                 Ok(res)
             }
+            Command::DuplicateNodesWithWires {
+                keys,
+                offset_x,
+                offset_y,
+                as_ref,
+            } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let offset = match (offset_x, offset_y) {
+                    (None, None) => Vec2::new(24.0, 24.0),
+                    (ox, oy) => Vec2::new(ox.unwrap_or(0.0), oy.unwrap_or(0.0)),
+                };
+                let clones = match self.exec(DuplicateNodesWithWires {
+                    sources: ids,
+                    offset,
+                }) {
+                    OpResult::Done(clones) => clones,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("duplicate_nodes_with_wires rejected: {r:?}"));
+                    }
+                };
+                let res = CommandResult::ObjectsCreated {
+                    keys: keys_for_ids(self, &clones),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
             Command::GroupByKeys { keys, as_ref } => {
                 let ids = require_objects(self, &keys, aliases)?;
                 let group_id = match self.exec(GroupObjects { ids }) {
@@ -2899,7 +2935,7 @@ mod tests {
             { "cmd": "connect_by_keys", "from_key": "$v2", "from_socket": "value", "to_key": "$sum", "to_socket": "values" },
             { "cmd": "connect_by_keys", "from_key": "$sum", "from_socket": "sum", "to_key": "$out", "to_socket": "input" },
             { "cmd": "disconnect_by_keys", "to_key": "$sum", "to_socket": "values", "from_key": "$v1", "from_socket": "value" },
-            { "cmd": "add_node", "name": "RGB", "kind": "rgb_color", "params": { "r": 100.0, "g": 150.0, "b": 200.0 }, "as": "rgb" },
+            { "cmd": "add_node", "name": "Color", "kind": "color", "params": { "r": 0.39, "g": 0.59, "b": 0.78, "a": 1.0 }, "as": "rgb" },
             { "cmd": "add_node", "name": "Sink", "kind": "image_output", "as": "sink" },
             { "cmd": "connect_by_keys", "from_key": "$rgb", "from_socket": "image", "to_key": "$sink", "to_socket": "image" },
             { "cmd": "place_node_on_wire", "name": "Inv", "kind": "invert", "params": { "amount": 0.5 }, "to_key": "$sink", "to_socket": "image", "as": "inv" },
@@ -2933,9 +2969,9 @@ mod tests {
 
         let mut blend_session = Session::new(Vec2::new(800.0, 600.0));
         let blend_cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
-            { "cmd": "add_node", "name": "Base", "kind": "rgb_color", "params": { "r": 10.0, "g": 20.0, "b": 30.0 }, "as": "base" },
-            { "cmd": "add_node", "name": "L1", "kind": "rgb_color", "params": { "r": 200.0, "g": 0.0, "b": 0.0 }, "as": "l1" },
-            { "cmd": "add_node", "name": "L2", "kind": "rgb_color", "params": { "r": 0.0, "g": 200.0, "b": 0.0 }, "as": "l2" },
+            { "cmd": "add_node", "name": "Base", "kind": "color", "params": { "r": 0.04, "g": 0.08, "b": 0.12, "a": 1.0 }, "as": "base" },
+            { "cmd": "add_node", "name": "L1", "kind": "color", "params": { "r": 0.78, "g": 0.0, "b": 0.0, "a": 1.0 }, "as": "l1" },
+            { "cmd": "add_node", "name": "L2", "kind": "color", "params": { "r": 0.0, "g": 0.78, "b": 0.0, "a": 1.0 }, "as": "l2" },
             { "cmd": "add_node", "name": "Mask2", "kind": "value", "params": { "value": 80.0 }, "as": "m2" },
             {
                 "cmd": "add_node",
@@ -3409,5 +3445,42 @@ mod tests {
         ]))
         .unwrap();
         assert!(session.dispatch_batch(bad).is_err());
+    }
+
+    #[test]
+    fn duplicate_nodes_with_wires_command_preserves_internal_and_external_wires() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_node", "name": "Src", "kind": "color", "x": 0.0, "y": 0.0, "as": "src" },
+            { "cmd": "add_node", "name": "Inv", "kind": "invert", "x": 200.0, "y": 0.0, "as": "inv" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "x": 400.0, "y": 0.0, "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "image", "to_key": "$inv", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$inv", "from_socket": "image", "to_key": "$out", "to_socket": "image" },
+            { "cmd": "duplicate_nodes_with_wires", "keys": ["$inv", "$out"], "offset_x": 0.0, "offset_y": 200.0, "as": "dup" }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).expect("batch should succeed");
+        let CommandResult::ObjectsCreated { keys } = &results[5] else {
+            panic!("expected ObjectsCreated");
+        };
+        assert_eq!(keys.len(), 2);
+        let c_inv = session.document().object_by_key(&keys[0]).unwrap();
+        let c_out = session.document().object_by_key(&keys[1]).unwrap();
+        assert_eq!(session.document().object_count(), 5);
+        assert_eq!(session.document().connection_count(), 4);
+        assert!(
+            session
+                .document()
+                .connections_to(c_inv)
+                .iter()
+                .any(|(_, c)| c.from_object != c_inv)
+        );
+        assert!(
+            session
+                .document()
+                .connections_from(c_inv)
+                .iter()
+                .any(|(_, c)| c.to_object == c_out)
+        );
     }
 }

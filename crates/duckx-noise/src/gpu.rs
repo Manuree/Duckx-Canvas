@@ -784,6 +784,7 @@ mod tests {
             };
             let pipeline = naga::back::hlsl::PipelineOptions {
                 entry_point: Some((naga::ShaderStage::Compute, "main".to_string())),
+                ..Default::default()
             };
             let mut hlsl = String::new();
             let reflection = naga::back::hlsl::Writer::new(&mut hlsl, &options, &pipeline)

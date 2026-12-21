@@ -2843,8 +2843,8 @@ mod tests {
         let mut doc = Document::new();
         let src = doc
             .add_node(
-                "Rgb",
-                NodePayload::new(NodeKind::RgbColor),
+                "Color",
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 None,
             )
@@ -3511,7 +3511,7 @@ mod tests {
         let src_rgb = doc
             .add_node(
                 "RGBSrc",
-                NodePayload::new(NodeKind::RgbColor),
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 None,
             )
@@ -3519,7 +3519,7 @@ mod tests {
         let src_alpha = doc
             .add_node(
                 "RoughnessSrc",
-                NodePayload::new(NodeKind::RgbColor),
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 None,
             )
@@ -3602,7 +3602,7 @@ mod tests {
         let l0 = doc
             .add_node(
                 "L0",
-                NodePayload::new(NodeKind::RgbColor),
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 None,
             )
@@ -3610,7 +3610,7 @@ mod tests {
         let l1 = doc
             .add_node(
                 "L1",
-                NodePayload::new(NodeKind::RgbColor),
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 None,
             )
@@ -3618,7 +3618,7 @@ mod tests {
         let l2 = doc
             .add_node(
                 "L2",
-                NodePayload::new(NodeKind::RgbColor),
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 None,
             )

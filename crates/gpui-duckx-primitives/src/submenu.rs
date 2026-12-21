@@ -3,23 +3,28 @@
 //! Renders a flyout list of selectable actions, sections, separators, and optional
 //! header/footer slots inside a [`Popover`] anchored to a trigger element or bounds.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce,
-    SharedString, Styled, Window, div, px,
+    AnyElement, App, AvailableSpace, Bounds, Element, GlobalElementId, InspectorElementId,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce, ScrollHandle, SharedString,
+    Size, Styled, Window, div, point, px, size,
 };
-use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Density, Elevation, FrameTier, Theme, layout};
 
+use crate::feedback::Tooltip;
 use crate::icon::{Icon, IconVariant};
 use crate::layout::{Divider, Row};
-use crate::panel::Frame;
+use crate::panel::{Frame, SurfaceKind};
 use crate::popover::{Popover, PopoverPlacement};
+use crate::scroll_edge_fade::ScrollEdgeFade;
 use crate::text::Text;
 use crate::theme_ext::{resolve_theme, to_hsla};
 
 pub type SubmenuSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+pub type SubmenuChangeCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 pub type SubmenuCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Selectable action row inside a [`Submenu`].
@@ -31,6 +36,8 @@ pub struct SubmenuAction {
     pub icon_variant: IconVariant,
     pub shortcut: Option<SharedString>,
     pub description: Option<SharedString>,
+    pub tooltip: Option<SharedString>,
+    pub submenu: Vec<SubmenuItem>,
     pub selected: bool,
     pub disabled: bool,
     pub danger: bool,
@@ -45,10 +52,17 @@ impl SubmenuAction {
             icon_variant: IconVariant::Outline,
             shortcut: None,
             description: None,
+            tooltip: None,
+            submenu: Vec::new(),
             selected: false,
             disabled: false,
             danger: false,
         }
+    }
+
+    pub fn submenu(mut self, items: Vec<SubmenuItem>) -> Self {
+        self.submenu = items;
+        self
     }
 
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
@@ -68,6 +82,11 @@ impl SubmenuAction {
 
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
@@ -98,6 +117,14 @@ pub enum SubmenuItem {
 impl SubmenuItem {
     pub fn action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
         Self::Action(SubmenuAction::new(id, label))
+    }
+
+    pub fn submenu(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        items: Vec<SubmenuItem>,
+    ) -> Self {
+        Self::Action(SubmenuAction::new(id, label).submenu(items))
     }
 
     pub fn separator() -> Self {
@@ -136,6 +163,13 @@ impl SubmenuItem {
         self
     }
 
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        if let Self::Action(action) = &mut self {
+            action.tooltip = Some(tooltip.into());
+        }
+        self
+    }
+
     pub fn selected(mut self, selected: bool) -> Self {
         if let Self::Action(action) = &mut self {
             action.selected = selected;
@@ -153,6 +187,13 @@ impl SubmenuItem {
     pub fn danger(mut self, danger: bool) -> Self {
         if let Self::Action(action) = &mut self {
             action.danger = danger;
+        }
+        self
+    }
+
+    pub fn with_submenu(mut self, items: Vec<SubmenuItem>) -> Self {
+        if let Self::Action(action) = &mut self {
+            action.submenu = items;
         }
         self
     }
@@ -180,6 +221,7 @@ pub struct Submenu {
     trigger: Option<AnyElement>,
     anchor_bounds: Option<Bounds<Pixels>>,
     open: bool,
+    open_submenu: Option<SharedString>,
     active_id: Option<SharedString>,
     placement: PopoverPlacement,
     gap: Option<Pixels>,
@@ -189,6 +231,7 @@ pub struct Submenu {
     snap_to_window: bool,
     priority: usize,
     width: Option<Pixels>,
+    submenu_width: Option<Pixels>,
     max_height: Option<Pixels>,
     compact: bool,
     frame_tier: FrameTier,
@@ -199,6 +242,7 @@ pub struct Submenu {
     dismiss_on_outside_click: bool,
     consume_outside_press: bool,
     on_select: Option<SubmenuSelectCallback>,
+    on_submenu_change: Option<SubmenuChangeCallback>,
     on_close: Option<SubmenuCloseCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -212,6 +256,7 @@ impl Submenu {
             trigger: None,
             anchor_bounds: None,
             open: false,
+            open_submenu: None,
             active_id: None,
             placement: PopoverPlacement::RightTop,
             gap: None,
@@ -221,6 +266,7 @@ impl Submenu {
             snap_to_window: true,
             priority: 3,
             width: None,
+            submenu_width: None,
             max_height: None,
             compact: false,
             frame_tier: FrameTier::Medium,
@@ -231,6 +277,7 @@ impl Submenu {
             dismiss_on_outside_click: true,
             consume_outside_press: true,
             on_select: None,
+            on_submenu_change: None,
             on_close: None,
             theme: None,
             density: None,
@@ -254,6 +301,24 @@ impl Submenu {
 
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self
+    }
+
+    pub fn open_submenu(mut self, id: Option<SharedString>) -> Self {
+        self.open_submenu = id;
+        self
+    }
+
+    pub fn submenu_width(mut self, width: Pixels) -> Self {
+        self.submenu_width = Some(width);
+        self
+    }
+
+    pub fn on_submenu_change(
+        mut self,
+        cb: impl Fn(Option<SharedString>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_submenu_change = Some(Rc::new(cb));
         self
     }
 
@@ -374,6 +439,184 @@ impl Submenu {
 
     fn is_action_selected(action: &SubmenuAction, active_id: Option<&SharedString>) -> bool {
         action.selected || active_id.is_some_and(|active| active == &action.id)
+    }
+
+    fn flyout_offsets(
+        menu_width: Pixels,
+        submenu_width: Pixels,
+        submenu_on_left: bool,
+        frame_tier: FrameTier,
+        theme: &Theme,
+    ) -> (Pixels, Pixels) {
+        let group_padding = if frame_tier == FrameTier::Large {
+            theme.frame.padding(FrameTier::Medium)
+        } else {
+            0.0
+        };
+        let inset = 1.0 + theme.frame.padding(frame_tier) + group_padding;
+        let gap = theme.frame.gap(FrameTier::Medium);
+        let left = if submenu_on_left {
+            -(submenu_width + px(inset) + px(gap))
+        } else {
+            menu_width - px(inset) + px(gap)
+        };
+        (left, px(-inset))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flyout_origin(
+        row_bounds: Bounds<Pixels>,
+        flyout_size: Size<Pixels>,
+        menu_width: Pixels,
+        submenu_on_left: bool,
+        frame_tier: FrameTier,
+        viewport: Size<Pixels>,
+        margin: Pixels,
+        theme: &Theme,
+    ) -> Point<Pixels> {
+        let (rel_left, rel_top) = Self::flyout_offsets(
+            menu_width,
+            flyout_size.width,
+            submenu_on_left,
+            frame_tier,
+            theme,
+        );
+        let mut x = row_bounds.origin.x + rel_left;
+        if viewport.width > px(0.0) {
+            if !submenu_on_left && x + flyout_size.width > viewport.width - margin {
+                let (left_rel, _) =
+                    Self::flyout_offsets(menu_width, flyout_size.width, true, frame_tier, theme);
+                let left_x = row_bounds.origin.x + left_rel;
+                if left_x >= margin {
+                    x = left_x;
+                }
+            } else if submenu_on_left && x < margin {
+                let (right_rel, _) =
+                    Self::flyout_offsets(menu_width, flyout_size.width, false, frame_tier, theme);
+                let right_x = row_bounds.origin.x + right_rel;
+                if right_x + flyout_size.width <= viewport.width - margin {
+                    x = right_x;
+                }
+            }
+            let max_x = (viewport.width - flyout_size.width - margin).max(margin);
+            x = x.clamp(margin, max_x);
+        }
+
+        let mut y = row_bounds.origin.y + rel_top;
+        if viewport.height > px(0.0) {
+            let max_y = (viewport.height - flyout_size.height - margin).max(margin);
+            y = y.clamp(margin, max_y);
+        }
+        point(x, y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_flyout_panel(
+        id_prefix: &SharedString,
+        items: Vec<SubmenuItem>,
+        active_id: Option<&SharedString>,
+        row_h: f32,
+        width: Pixels,
+        max_height: Pixels,
+        frame_tier: FrameTier,
+        close_on_select: bool,
+        on_select: &Option<SubmenuSelectCallback>,
+        on_close: &Option<SubmenuCloseCallback>,
+        scroll_handle: &ScrollHandle,
+        theme: &Theme,
+        density: Density,
+    ) -> AnyElement {
+        let sizes = theme.control_sizes(density);
+        let mut list = div()
+            .id(SharedString::from(format!("{id_prefix}-flyout-scroll")))
+            .w_full()
+            .max_h(max_height)
+            .overflow_y_scroll()
+            .track_scroll(scroll_handle)
+            .on_scroll(|_, window, cx| {
+                cx.stop_propagation();
+                window.refresh();
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(theme.frame.gap(FrameTier::Medium)));
+
+        for (ix, item) in items.into_iter().enumerate() {
+            match item {
+                SubmenuItem::Separator => {
+                    list = list.child(Divider::horizontal().theme(theme.clone()));
+                }
+                SubmenuItem::Section(title) => {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .px(px(sizes.inset_x_compact))
+                            .pt(px(theme.frame.radius_min))
+                            .child(
+                                Text::new(title)
+                                    .xs()
+                                    .semibold()
+                                    .muted()
+                                    .nowrap()
+                                    .truncate()
+                                    .theme(theme.clone()),
+                            ),
+                    );
+                }
+                SubmenuItem::Action(action) => {
+                    list = list.child(Self::render_action_row(
+                        id_prefix,
+                        ix,
+                        action,
+                        active_id,
+                        row_h,
+                        close_on_select,
+                        on_select,
+                        on_close,
+                        theme,
+                        density,
+                    ));
+                }
+            }
+        }
+
+        let mut panel = Frame::new(frame_tier)
+            .surface(SurfaceKind::Floating)
+            .elevation(Elevation::Floating)
+            .bordered(true)
+            .width(width)
+            .theme(theme.clone())
+            .density(density);
+
+        let scroll_wrap = div()
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(theme.frame.radius(FrameTier::Small)))
+            .child(list)
+            .child(
+                ScrollEdgeFade::vertical(scroll_handle)
+                    .surface(SurfaceKind::Floating)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+
+        if frame_tier == FrameTier::Large {
+            let inner = Frame::medium()
+                .transparent()
+                .fill_width()
+                .theme(theme.clone())
+                .density(density)
+                .child(scroll_wrap);
+            panel = panel.child(inner);
+        } else {
+            panel = panel.child(scroll_wrap);
+        }
+
+        panel.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -544,6 +787,16 @@ impl Submenu {
             row = row.child(div().flex_shrink_0().child(sc_text));
         }
 
+        if let Some(tip) = action.tooltip {
+            let tip_theme = theme.clone();
+            row = row.tooltip(move |_, cx| {
+                Tooltip::new(tip.clone())
+                    .theme(tip_theme.clone())
+                    .density(density)
+                    .into_view(cx)
+            });
+        }
+
         row.into_any_element()
     }
 }
@@ -597,12 +850,40 @@ impl RenderOnce for Submenu {
             return popover;
         }
 
+        let sub_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        popover = popover.extra_inside_bounds(sub_bounds_cell.clone());
+        let submenu_width = self.submenu_width.unwrap_or(width);
+        let client_inset = _window.client_inset().unwrap_or(px(0.0));
+        let effective_margin = self
+            .viewport_margin
+            .unwrap_or_else(|| px(layout::CHROME_GAP))
+            + client_inset;
+        let submenu_on_left = matches!(
+            self.placement,
+            PopoverPlacement::LeftTop
+                | PopoverPlacement::LeftCenter
+                | PopoverPlacement::LeftBottom
+        );
+
+        let root_scroll_handle = _window
+            .use_keyed_state(
+                SharedString::from(format!("{}-scroll-handle", self.id)),
+                cx,
+                |_, _| ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
+
         let mut list = div()
             .id(SharedString::from(format!("{}-scroll", self.id)))
             .w_full()
             .max_h(max_height)
             .overflow_y_scroll()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .track_scroll(&root_scroll_handle)
+            .on_scroll(|_, window, cx| {
+                cx.stop_propagation();
+                window.refresh();
+            })
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .flex()
@@ -650,18 +931,228 @@ impl RenderOnce for Submenu {
                         );
                     }
                     SubmenuItem::Action(action) => {
-                        list = list.child(Self::render_action_row(
-                            &self.id,
-                            ix,
-                            action,
-                            self.active_id.as_ref(),
-                            row_h,
-                            self.close_on_select,
-                            &self.on_select,
-                            &self.on_close,
-                            &theme,
-                            density,
-                        ));
+                        if !action.submenu.is_empty() {
+                            let is_open = self
+                                .open_submenu
+                                .as_ref()
+                                .is_some_and(|id| id == &action.id);
+                            let sizes = theme.control_sizes(density);
+                            let small_r = px(theme.frame.radius(FrameTier::Small));
+                            let hover_bg = to_hsla(theme.button_hover_bg());
+                            let active_bg = to_hsla(theme.button_active_bg());
+                            let is_selected =
+                                Self::is_action_selected(&action, self.active_id.as_ref());
+                            let row_id: SharedString =
+                                format!("{}-sub-{ix}-{}", self.id, action.id).into();
+                            let interactive = !action.disabled;
+                            let action_id = action.id.clone();
+
+                            let label_color = if is_selected || is_open {
+                                theme.button.active_fg
+                            } else {
+                                theme.text.primary
+                            };
+                            let icon_color = if is_selected || is_open {
+                                theme.accent
+                            } else {
+                                theme.text.secondary
+                            };
+
+                            let mut left = Row::new()
+                                .gap_small()
+                                .fill()
+                                .theme(theme.clone())
+                                .density(density);
+                            if let Some(ic) = action.icon {
+                                left = left.child(
+                                    div().flex_shrink_0().child(
+                                        Icon::new(ic)
+                                            .variant(action.icon_variant)
+                                            .size(px(sizes.icon_small))
+                                            .color(icon_color)
+                                            .theme(theme.clone()),
+                                    ),
+                                );
+                            }
+                            let mut text_col = div().flex_1().min_w_0().flex().flex_col().child(
+                                Text::new(action.label)
+                                    .md()
+                                    .color(label_color)
+                                    .nowrap()
+                                    .truncate()
+                                    .theme(theme.clone()),
+                            );
+                            if let Some(desc) = action.description {
+                                text_col = text_col.child(
+                                    Text::new(desc)
+                                        .xs()
+                                        .muted()
+                                        .nowrap()
+                                        .truncate()
+                                        .theme(theme.clone()),
+                                );
+                            }
+                            left = left
+                                .child(div().flex_1().min_w_0().overflow_hidden().child(text_col));
+
+                            let mut row = div()
+                                .id(row_id)
+                                .w_full()
+                                .min_h(px(row_h))
+                                .px(px(sizes.inset_x_compact))
+                                .py(px(theme.frame.radius_min))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(theme.frame.gap(FrameTier::Small)))
+                                .rounded(small_r)
+                                .border_1()
+                                .border_color(if is_selected || is_open {
+                                    to_hsla(theme.button.border_active)
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .when(is_selected || is_open, |d| d.bg(active_bg))
+                                .when(action.disabled, |d| d.opacity(0.42))
+                                .when(interactive, |d| {
+                                    let bg = if is_selected || is_open {
+                                        active_bg
+                                    } else {
+                                        hover_bg
+                                    };
+                                    let mut d = d.cursor_pointer().hover(move |s| s.bg(bg));
+                                    if let Some(ref on_sub) = self.on_submenu_change {
+                                        let cb_hover = on_sub.clone();
+                                        let id_hover = action_id.clone();
+                                        let cb_click = on_sub.clone();
+                                        let id_click = action_id.clone();
+                                        d = d
+                                            .on_hover(move |hovered, window, cx| {
+                                                if *hovered && !is_open {
+                                                    cb_hover(Some(id_hover.clone()), window, cx);
+                                                }
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    cb_click(
+                                                        if is_open {
+                                                            None
+                                                        } else {
+                                                            Some(id_click.clone())
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            );
+                                    }
+                                    d
+                                })
+                                .child(left)
+                                .child(
+                                    div().flex_shrink_0().child(
+                                        Icon::new("chevron-right")
+                                            .size(px(sizes.icon_xs))
+                                            .color(if is_open {
+                                                theme.accent
+                                            } else {
+                                                theme.text.muted
+                                            })
+                                            .theme(theme.clone()),
+                                    ),
+                                );
+
+        if let Some(tip) = action.tooltip {
+            let tip_theme = theme.clone();
+            row = row.tooltip(move |_, cx| {
+                Tooltip::new(tip.clone())
+                    .theme(tip_theme.clone())
+                    .density(density)
+                    .into_view(cx)
+            });
+        }
+
+                            let flyout = if is_open && interactive {
+                                let flyout_id =
+                                    SharedString::from(format!("{}-{}", self.id, action.id));
+                                let flyout_scroll = _window
+                                    .use_keyed_state(
+                                        SharedString::from(format!(
+                                            "{flyout_id}-flyout-scroll-handle"
+                                        )),
+                                        cx,
+                                        |_, _| ScrollHandle::new(),
+                                    )
+                                    .read(cx)
+                                    .clone();
+                                Some(Self::render_flyout_panel(
+                                    &flyout_id,
+                                    action.submenu,
+                                    self.active_id.as_ref(),
+                                    row_h,
+                                    submenu_width,
+                                    max_height,
+                                    self.frame_tier,
+                                    self.close_on_select,
+                                    &self.on_select,
+                                    &self.on_close,
+                                    &flyout_scroll,
+                                    &theme,
+                                    density,
+                                ))
+                            } else {
+                                let _ = &mut row;
+                                None
+                            };
+
+                            list = list.child(SubmenuFlyoutRowElement {
+                                row: row.into_any_element(),
+                                flyout,
+                                menu_width: width,
+                                submenu_on_left,
+                                frame_tier: self.frame_tier,
+                                margin: effective_margin,
+                                priority: self.priority + 1,
+                                sub_bounds_cell: sub_bounds_cell.clone(),
+                                theme: theme.clone(),
+                            });
+                        } else {
+                            let row = Self::render_action_row(
+                                &self.id,
+                                ix,
+                                action,
+                                self.active_id.as_ref(),
+                                row_h,
+                                self.close_on_select,
+                                &self.on_select,
+                                &self.on_close,
+                                &theme,
+                                density,
+                            );
+                            if self.open_submenu.is_some()
+                                && let Some(ref on_sub) = self.on_submenu_change
+                            {
+                                let cb = on_sub.clone();
+                                let wrap_id: SharedString =
+                                    format!("{}-item-hover-{ix}", self.id).into();
+                                list = list.child(
+                                    div()
+                                        .id(wrap_id)
+                                        .w_full()
+                                        .on_hover(move |hovered, window, cx| {
+                                            if *hovered {
+                                                cb(None, window, cx);
+                                            }
+                                        })
+                                        .child(row),
+                                );
+                            } else {
+                                list = list.child(row);
+                            }
+                        }
                     }
                 }
             }
@@ -669,6 +1160,19 @@ impl RenderOnce for Submenu {
 
         let header = self.header.take();
         let footer = self.footer.take();
+
+        let scroll_wrap = div()
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(theme.frame.radius(FrameTier::Small)))
+            .child(list)
+            .child(
+                ScrollEdgeFade::vertical(&root_scroll_handle)
+                    .surface(SurfaceKind::Floating)
+                    .theme(theme.clone())
+                    .density(density),
+            );
 
         if self.frame_tier == FrameTier::Large {
             // Preserve Nested Curves (Large -> Medium -> Small) without tier skipping.
@@ -682,7 +1186,7 @@ impl RenderOnce for Submenu {
                     .child(h)
                     .child(Divider::horizontal().theme(theme.clone()));
             }
-            inner = inner.child(list);
+            inner = inner.child(scroll_wrap);
             if let Some(f) = footer {
                 inner = inner
                     .child(Divider::horizontal().theme(theme.clone()))
@@ -695,7 +1199,7 @@ impl RenderOnce for Submenu {
                     .child(h)
                     .child(Divider::horizontal().theme(theme.clone()));
             }
-            popover = popover.child(list);
+            popover = popover.child(scroll_wrap);
             if let Some(f) = footer {
                 popover = popover
                     .child(Divider::horizontal().theme(theme.clone()))
@@ -703,6 +1207,86 @@ impl RenderOnce for Submenu {
             }
             popover
         }
+    }
+}
+
+struct SubmenuFlyoutRowElement {
+    row: AnyElement,
+    flyout: Option<AnyElement>,
+    menu_width: Pixels,
+    submenu_on_left: bool,
+    frame_tier: FrameTier,
+    margin: Pixels,
+    priority: usize,
+    sub_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    theme: Theme,
+}
+
+impl Element for SubmenuFlyoutRowElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.row.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.row.prepaint(window, cx);
+        if let Some(mut flyout) = self.flyout.take() {
+            let flyout_size = flyout.layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            let origin = Submenu::flyout_origin(
+                bounds,
+                flyout_size,
+                self.menu_width,
+                self.submenu_on_left,
+                self.frame_tier,
+                window.viewport_size(),
+                self.margin,
+                &self.theme,
+            );
+            self.sub_bounds_cell
+                .set(Some(Bounds::new(origin, flyout_size)));
+            window.defer_draw(flyout, origin, self.priority, None);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.row.paint(window, cx);
     }
 }
 
@@ -720,6 +1304,7 @@ mod tests {
             .icon_variant(IconVariant::Filled)
             .shortcut("R")
             .description("Draw rectangle")
+            .tooltip("Draws a rectangular shape")
             .selected(true)
             .disabled(false)
             .danger(false);
@@ -731,6 +1316,7 @@ mod tests {
         assert_eq!(action.icon_variant, IconVariant::Filled);
         assert_eq!(action.shortcut.as_deref(), Some("R"));
         assert_eq!(action.description.as_deref(), Some("Draw rectangle"));
+        assert_eq!(action.tooltip.as_deref(), Some("Draws a rectangular shape"));
         assert!(action.selected);
         assert!(!action.disabled);
         assert!(!action.danger);
@@ -748,5 +1334,36 @@ mod tests {
         assert!(Submenu::is_action_selected(&rect, Some(&active)));
         assert!(Submenu::is_action_selected(&ellipse, Some(&active)));
         assert!(!Submenu::is_action_selected(&rect, None));
+    }
+
+    #[test]
+    fn submenu_nested_flyout_builder_and_origin() {
+        use gpui::{Bounds, point, px, size};
+        use gpui_duckx_theme::{FrameTier, Theme};
+
+        let nested = SubmenuItem::submenu(
+            "math_bool",
+            "Boolean & Logic",
+            vec![SubmenuItem::action("boolean", "Boolean")],
+        );
+        let action = nested.as_action().expect("expected Action");
+        assert_eq!(action.submenu.len(), 1);
+        assert_eq!(action.submenu[0].as_action().unwrap().id.as_ref(), "boolean");
+
+        let theme = Theme::duckx_light();
+        let row = Bounds::new(point(px(200.0), px(100.0)), size(px(200.0), px(32.0)));
+        let flyout = size(px(210.0), px(160.0));
+        let origin = Submenu::flyout_origin(
+            row,
+            flyout,
+            px(210.0),
+            false,
+            FrameTier::Medium,
+            size(px(1200.0), px(800.0)),
+            px(10.0),
+            &theme,
+        );
+        assert!(origin.x > row.origin.x);
+        assert!(origin.y <= row.origin.y);
     }
 }

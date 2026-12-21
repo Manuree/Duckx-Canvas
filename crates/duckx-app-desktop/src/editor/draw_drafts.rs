@@ -918,28 +918,46 @@ impl Editor {
     }
 
     pub(super) fn wire_duplicate_overlay(&self, theme: &Theme) -> Option<AnyElement> {
-        let source = self.nodes.wire_duplicate?;
+        let sources = self.nodes.wire_duplicate.as_deref()?;
         let cursor = self.placement_cursor?;
-        let Payload::Node(node) = self.session.document().object_payload(source)? else {
-            return None;
-        };
-        let name = self
-            .session
-            .document()
-            .object(source)
-            .map(|object| object.name().trim().to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| node.kind().default_title().to_string());
-        let zoom = self.session.context().viewport().zoom();
-        let bounds = centered_placement_bounds(cursor, Vec2::new(node.width, node.height), zoom);
-        Some(object_placement_ghost(
-            &name,
-            node.kind().icon(),
-            bounds,
-            zoom,
-            8.0,
-            theme,
-        ))
+        let offset = self.wire_duplicate_world_offset(sources, cursor)?;
+        let doc = self.session.document();
+        let viewport = self.session.context().viewport();
+        let zoom = viewport.zoom();
+        let mut layer = div().absolute().inset_0();
+        let mut drew_any = false;
+        for &source in sources {
+            let Some(object) = doc.object(source) else {
+                continue;
+            };
+            let Some(Payload::Node(node)) = doc.object_payload(source) else {
+                continue;
+            };
+            let name = {
+                let trimmed = object.name().trim();
+                if trimmed.is_empty() {
+                    node.kind().default_title().to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let t = object.transform().translation;
+            let origin = viewport.world_to_screen(Vec2::new(t.x + offset.x, t.y + offset.y));
+            let bounds = Bounds {
+                origin: point(px(origin.x), px(origin.y)),
+                size: size(px(node.width * zoom), px(node.height * zoom)),
+            };
+            layer = layer.child(object_placement_ghost_box(
+                &name,
+                node.kind().icon(),
+                bounds,
+                zoom,
+                8.0,
+                theme,
+            ));
+            drew_any = true;
+        }
+        drew_any.then(|| layer.into_any_element())
     }
 
     pub(super) fn placement_preview_overlay(&self, theme: &Theme) -> Option<AnyElement> {

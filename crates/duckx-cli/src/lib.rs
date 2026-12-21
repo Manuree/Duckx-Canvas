@@ -1918,10 +1918,13 @@ mod tests {
             .add_node(
                 "RGB",
                 NodePayload::from_params(
-                    NodeParams::RgbColor {
-                        r: 12.0,
-                        g: 34.0,
-                        b: 56.0,
+                    NodeParams::Color {
+                        r: 12.0 / 255.0,
+                        g: 34.0 / 255.0,
+                        b: 56.0 / 255.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
                     },
                     false,
                 ),
@@ -2007,7 +2010,7 @@ mod tests {
         std::fs::write(
             &cmd_path,
             r#"[
-                { "cmd": "add_node", "name": "Color", "kind": "rgb_color", "params": { "r": 200.0, "g": 80.0, "b": 40.0 }, "as": "rgb" },
+                { "cmd": "add_node", "name": "Color", "kind": "color", "params": { "r": 0.784, "g": 0.314, "b": 0.157, "a": 1.0 }, "as": "rgb" },
                 { "cmd": "add_node", "name": "Sink", "kind": "image_output", "as": "sink" },
                 { "cmd": "connect_by_keys", "from_key": "$rgb", "from_socket": "image", "to_key": "$sink", "to_socket": "image" },
                 { "cmd": "add_frame", "name": "Card", "x": 10.0, "y": 10.0, "width": 300.0, "height": 200.0, "as": "frame" },
@@ -2198,8 +2201,8 @@ mod tests {
         std::fs::write(
             &cmd_path,
             r#"[
-                { "cmd": "add_node", "name": "Color", "kind": "rgb_color", "params": { "r": 210.0, "g": 120.0, "b": 40.0 }, "as": "rgb" },
-                { "cmd": "add_node", "name": "Mask", "kind": "rgb_color", "params": { "r": 96.0, "g": 96.0, "b": 96.0 }, "as": "mask" },
+                { "cmd": "add_node", "name": "Color", "kind": "color", "params": { "r": 0.824, "g": 0.471, "b": 0.157, "a": 1.0 }, "as": "rgb" },
+                { "cmd": "add_node", "name": "Mask", "kind": "color", "params": { "r": 0.376, "g": 0.376, "b": 0.376, "a": 1.0 }, "as": "mask" },
                 {
                     "cmd": "add_node",
                     "name": "Pack",
@@ -2791,9 +2794,9 @@ mod tests {
         std::fs::write(
             &cmd_path,
             r#"[
-                { "cmd": "add_node", "name": "Base", "kind": "rgb_color", "params": { "r": 255.0, "g": 255.0, "b": 255.0 }, "as": "base" },
-                { "cmd": "add_node", "name": "Red", "kind": "rgb_color", "params": { "r": 200.0, "g": 0.0, "b": 0.0 }, "as": "red" },
-                { "cmd": "add_node", "name": "Blue", "kind": "rgb_color", "params": { "r": 0.0, "g": 0.0, "b": 220.0 }, "as": "blue" },
+                { "cmd": "add_node", "name": "Base", "kind": "color", "params": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 }, "as": "base" },
+                { "cmd": "add_node", "name": "Red", "kind": "color", "params": { "r": 0.78431374, "g": 0.0, "b": 0.0, "a": 1.0 }, "as": "red" },
+                { "cmd": "add_node", "name": "Blue", "kind": "color", "params": { "r": 0.0, "g": 0.0, "b": 0.8627451, "a": 1.0 }, "as": "blue" },
                 {
                     "cmd": "add_node",
                     "name": "Layers",
@@ -2895,15 +2898,25 @@ mod tests {
                 {
                     "cmd": "add_node",
                     "name": "Base",
-                    "kind": "rgb_color",
-                    "params": { "r": base_rgb[0], "g": base_rgb[1], "b": base_rgb[2] },
+                    "kind": "color",
+                    "params": {
+                        "r": f32::from(base_rgb[0]) / 255.0,
+                        "g": f32::from(base_rgb[1]) / 255.0,
+                        "b": f32::from(base_rgb[2]) / 255.0,
+                        "a": 1.0
+                    },
                     "as": "base"
                 },
                 {
                     "cmd": "add_node",
                     "name": "Top",
-                    "kind": "rgb_color",
-                    "params": { "r": top_rgb[0], "g": top_rgb[1], "b": top_rgb[2] },
+                    "kind": "color",
+                    "params": {
+                        "r": f32::from(top_rgb[0]) / 255.0,
+                        "g": f32::from(top_rgb[1]) / 255.0,
+                        "b": f32::from(top_rgb[2]) / 255.0,
+                        "a": 1.0
+                    },
                     "as": "top"
                 },
                 {
@@ -2957,8 +2970,8 @@ mod tests {
         let dissolve_png = dir.join("dissolve.png");
         std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
         let cmds = serde_json::json!([
-            { "cmd": "add_node", "name": "Base", "kind": "rgb_color", "params": { "r": 10.0, "g": 20.0, "b": 30.0 }, "as": "base" },
-            { "cmd": "add_node", "name": "Top", "kind": "rgb_color", "params": { "r": 210.0, "g": 220.0, "b": 230.0 }, "as": "top" },
+            { "cmd": "add_node", "name": "Base", "kind": "color", "params": { "r": 0.039215688, "g": 0.078431375, "b": 0.11764706, "a": 1.0 }, "as": "base" },
+            { "cmd": "add_node", "name": "Top", "kind": "color", "params": { "r": 0.8235294, "g": 0.8627451, "b": 0.9019608, "a": 1.0 }, "as": "top" },
             {
                 "cmd": "add_node",
                 "name": "Layers",
@@ -3141,6 +3154,75 @@ mod tests {
             { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "out" },
             { "cmd": "connect_by_keys", "from_key": "$c", "from_socket": "image", "to_key": "$r", "to_socket": "factor" },
             { "cmd": "connect_by_keys", "from_key": "$r", "from_socket": "image", "to_key": "$out", "to_socket": "image" }
+        ]);
+        let cmds_path = dir.join("cmds.json");
+        std::fs::write(&cmds_path, serde_json::to_vec(&cmds).unwrap()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--out".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+
+        #[cfg(feature = "render")]
+        {
+            let out_png = dir.join("out.png");
+            run_args(&[
+                "render-node".into(),
+                doc_path.display().to_string(),
+                "--sink".into(),
+                "Out".into(),
+                "--out".into(),
+                out_png.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            assert!(out_png.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_boolean_logic_compare_and_if_else_parity() {
+        let dir = temp_dir("bool_nodes");
+        let doc_path = dir.join("bool.duckx");
+        run_args(&["init".into(), doc_path.display().to_string(), "--json".into()]).unwrap();
+
+        let schema_json = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:if_else".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let parsed_schema: serde_json::Value = serde_json::from_str(&schema_json).unwrap();
+        assert_eq!(parsed_schema["category"], "math");
+        assert_eq!(parsed_schema["subcategory"], "boolean_logic");
+
+        for kind in ["node:boolean", "node:logic", "node:compare", "node:if_else"] {
+            let res = run_args(&["schema".into(), "--kind".into(), kind.into(), "--json".into()]);
+            assert!(res.is_ok(), "schema failed for {kind}: {res:?}");
+        }
+
+        let cmds = serde_json::json!([
+            { "cmd": "add_node", "name": "Flag", "kind": "boolean", "params": { "value": true }, "as": "flag" },
+            { "cmd": "add_node", "name": "Gate", "kind": "boolean_math", "params": { "op": "not", "a": false, "b": false }, "as": "gate" },
+            { "cmd": "add_node", "name": "Cmp", "kind": "compare", "params": { "data_type": "number", "op": "greater_than", "a_num": 5.0, "b_num": 2.0 }, "as": "cmp" },
+            { "cmd": "add_node", "name": "Red", "kind": "color", "params": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }, "as": "red" },
+            { "cmd": "add_node", "name": "Blue", "kind": "color", "params": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 }, "as": "blue" },
+            { "cmd": "add_node", "name": "Switch", "kind": "if_else", "params": { "data_type": "image", "condition": false }, "as": "sw" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$flag", "from_socket": "value", "to_key": "$gate", "to_socket": "a" },
+            { "cmd": "connect_by_keys", "from_key": "$cmp", "from_socket": "result", "to_key": "$sw", "to_socket": "condition" },
+            { "cmd": "connect_by_keys", "from_key": "$red", "from_socket": "image", "to_key": "$sw", "to_socket": "true" },
+            { "cmd": "connect_by_keys", "from_key": "$blue", "from_socket": "image", "to_key": "$sw", "to_socket": "false" },
+            { "cmd": "connect_by_keys", "from_key": "$sw", "from_socket": "result", "to_key": "$out", "to_socket": "image" }
         ]);
         let cmds_path = dir.join("cmds.json");
         std::fs::write(&cmds_path, serde_json::to_vec(&cmds).unwrap()).unwrap();

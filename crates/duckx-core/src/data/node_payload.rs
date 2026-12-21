@@ -5,10 +5,48 @@
 
 use std::hash::{Hash, Hasher};
 
+use super::bool_nodes::{
+    CompareDataType, CompareOp, CompareVecMode, DEFAULT_COMPARE_EPSILON, LogicOp,
+    sanitize_compare_epsilon,
+};
 use super::color_ramp::ColorRampParams;
 pub(crate) use super::math_nodes::{ClampMode, MapRangeInterpolation, MathOp, VectorMathOp, VectorSpace};
 use super::noise::NoiseParams;
 use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
+
+/// Toolbar subcategory grouping for nested flyout menus under a [`NodeCategory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeSubcategory {
+    MathScalar,
+    Vector,
+    BooleanLogic,
+}
+
+impl NodeSubcategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MathScalar => "math_scalar",
+            Self::Vector => "vector",
+            Self::BooleanLogic => "boolean_logic",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MathScalar => "Math",
+            Self::Vector => "Vector",
+            Self::BooleanLogic => "Boolean & Logic",
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::MathScalar => "math-function",
+            Self::Vector => "vector-triangle",
+            Self::BooleanLogic => "git-branch",
+        }
+    }
+}
 
 /// Toolbar category grouping for placeable nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,8 +84,19 @@ impl NodeCategory {
             Self::InputOutput => "Input / Output",
             Self::ImageProcessing => "Image Processing",
             Self::Path => "Path",
-            Self::Math => "Math",
+            Self::Math => "Math & Logic",
             Self::Utilities => "Utilities",
+        }
+    }
+
+    pub const fn subcategories(self) -> &'static [NodeSubcategory] {
+        match self {
+            Self::Math => &[
+                NodeSubcategory::MathScalar,
+                NodeSubcategory::Vector,
+                NodeSubcategory::BooleanLogic,
+            ],
+            _ => &[],
         }
     }
 
@@ -852,56 +901,7 @@ impl Default for BlendLayer {
     }
 }
 
-/// Boolean operator for [`NodeKind::Logic`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LogicOp {
-    #[default]
-    And,
-    Or,
-    Xor,
-    Nand,
-}
-
-impl LogicOp {
-    pub const ALL: [LogicOp; 4] = [LogicOp::And, LogicOp::Or, LogicOp::Xor, LogicOp::Nand];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::And => "and",
-            Self::Or => "or",
-            Self::Xor => "xor",
-            Self::Nand => "nand",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "and" => Some(Self::And),
-            "or" => Some(Self::Or),
-            "xor" => Some(Self::Xor),
-            "nand" => Some(Self::Nand),
-            _ => None,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::And => "AND",
-            Self::Or => "OR",
-            Self::Xor => "XOR",
-            Self::Nand => "NAND",
-        }
-    }
-
-    pub const fn eval(self, a: bool, b: bool) -> bool {
-        match self {
-            Self::And => a && b,
-            Self::Or => a || b,
-            Self::Xor => a ^ b,
-            Self::Nand => !(a && b),
-        }
-    }
-}
+/// Boolean operator for [`NodeKind::Logic`] is defined in [`super::bool_nodes::LogicOp`].
 
 /// Lowest pixels-per-canvas-unit stored on [`NodeKind::Rasterize`].
 pub const RASTER_SCALE_MIN: f32 = 0.25;
@@ -1010,7 +1010,6 @@ pub enum NodeKind {
     Output,
     ImageInput,
     Blank,
-    RgbColor,
     Color,
     // Image Processing
     ColorRamp,
@@ -1032,15 +1031,18 @@ pub enum NodeKind {
     // Path
     CreateOutline,
     FillStroke,
-    // Math
+    // Math & Logic
     Math,
     VectorMath,
     MapRange,
     Clamp,
     VectorXy,
     Sum,
-    // Utilities
+    Boolean,
     Logic,
+    Compare,
+    IfElse,
+    // Utilities
     NodeGroup,
     /// Outputs inside a node group. Sockets mirror the group's inputs.
     GroupInput,
@@ -1051,13 +1053,12 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 33] = [
+    pub const ALL: [NodeKind; 35] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
         NodeKind::ImageInput,
         NodeKind::Blank,
-        NodeKind::RgbColor,
         NodeKind::Color,
         NodeKind::ColorRamp,
         NodeKind::Invert,
@@ -1083,12 +1084,34 @@ impl NodeKind {
         NodeKind::Clamp,
         NodeKind::VectorXy,
         NodeKind::Sum,
+        NodeKind::Boolean,
         NodeKind::Logic,
+        NodeKind::Compare,
+        NodeKind::IfElse,
         NodeKind::NodeGroup,
     ];
 
     pub fn in_category(cat: NodeCategory) -> impl Iterator<Item = NodeKind> {
         Self::ALL.into_iter().filter(move |k| k.category() == cat)
+    }
+
+    pub fn in_subcategory(sub: NodeSubcategory) -> impl Iterator<Item = NodeKind> {
+        Self::ALL
+            .into_iter()
+            .filter(move |k| k.subcategory() == Some(sub))
+    }
+
+    pub const fn subcategory(self) -> Option<NodeSubcategory> {
+        match self {
+            Self::Math | Self::MapRange | Self::Clamp | Self::Sum => {
+                Some(NodeSubcategory::MathScalar)
+            }
+            Self::VectorMath | Self::VectorXy => Some(NodeSubcategory::Vector),
+            Self::Boolean | Self::Logic | Self::Compare | Self::IfElse => {
+                Some(NodeSubcategory::BooleanLogic)
+            }
+            _ => None,
+        }
     }
 
     pub const fn category(self) -> NodeCategory {
@@ -1098,7 +1121,6 @@ impl NodeKind {
             | Self::Output
             | Self::ImageInput
             | Self::Blank
-            | Self::RgbColor
             | Self::Color => NodeCategory::InputOutput,
             Self::ColorRamp
             | Self::Invert
@@ -1122,8 +1144,12 @@ impl NodeKind {
             | Self::MapRange
             | Self::Clamp
             | Self::VectorXy
-            | Self::Sum => NodeCategory::Math,
-            Self::Logic | Self::NodeGroup | Self::Custom => NodeCategory::Utilities,
+            | Self::Sum
+            | Self::Boolean
+            | Self::Logic
+            | Self::Compare
+            | Self::IfElse => NodeCategory::Math,
+            Self::NodeGroup | Self::Custom => NodeCategory::Utilities,
             Self::GroupInput | Self::GroupOutput => NodeCategory::InputOutput,
         }
     }
@@ -1135,7 +1161,6 @@ impl NodeKind {
             Self::Output => "output",
             Self::ImageInput => "image_input",
             Self::Blank => "blank",
-            Self::RgbColor => "rgb_color",
             Self::Color => "color",
             Self::ColorRamp => "color_ramp",
             Self::Invert => "invert",
@@ -1159,7 +1184,10 @@ impl NodeKind {
             Self::Clamp => "clamp",
             Self::VectorXy => "vector_xy",
             Self::Sum => "sum",
+            Self::Boolean => "boolean",
             Self::Logic => "logic",
+            Self::Compare => "compare",
+            Self::IfElse => "if_else",
             Self::NodeGroup => "node_group",
             Self::GroupInput => "group_input",
             Self::GroupOutput => "group_output",
@@ -1176,7 +1204,6 @@ impl NodeKind {
             "output" => Some(Self::Output),
             "image_input" => Some(Self::ImageInput),
             "blank" => Some(Self::Blank),
-            "rgb_color" => Some(Self::RgbColor),
             "color" => Some(Self::Color),
             "color_ramp" => Some(Self::ColorRamp),
             "invert" => Some(Self::Invert),
@@ -1200,7 +1227,10 @@ impl NodeKind {
             "clamp" => Some(Self::Clamp),
             "vector_xy" => Some(Self::VectorXy),
             "sum" => Some(Self::Sum),
-            "logic" => Some(Self::Logic),
+            "boolean" => Some(Self::Boolean),
+            "logic" | "boolean_math" => Some(Self::Logic),
+            "compare" => Some(Self::Compare),
+            "if_else" => Some(Self::IfElse),
             "node_group" => Some(Self::NodeGroup),
             "group_input" => Some(Self::GroupInput),
             "group_output" => Some(Self::GroupOutput),
@@ -1218,7 +1248,6 @@ impl NodeKind {
             Self::Output => "Output",
             Self::ImageInput => "Image Input",
             Self::Blank => "Blank",
-            Self::RgbColor => "RGB",
             Self::Color => "Color",
             Self::ColorRamp => "Color Ramp",
             Self::Invert => "Invert",
@@ -1242,7 +1271,10 @@ impl NodeKind {
             Self::Clamp => "Clamp",
             Self::VectorXy => "VectorXY",
             Self::Sum => "Sum",
-            Self::Logic => "Logic",
+            Self::Boolean => "Boolean",
+            Self::Logic => "Boolean Math",
+            Self::Compare => "Compare",
+            Self::IfElse => "If...Else",
             Self::NodeGroup => "Node Group",
             Self::GroupInput => "Group Input",
             Self::GroupOutput => "Group Output",
@@ -1255,24 +1287,23 @@ impl NodeKind {
     pub const fn icon(self) -> &'static str {
         match self {
             Self::ImageOutput => "photo-scan",
-            Self::Value => "circle-dot",
+            Self::Value => "number-123",
             Self::Output => "logout-2",
             Self::ImageInput => "file-import",
             Self::Blank => "file",
-            Self::RgbColor => "color-swatch",
-            Self::Color => "droplet",
+            Self::Color => "palette",
             Self::ColorRamp => "rainbow",
             Self::Invert => "contrast-2",
             Self::Levels => "adjustments",
-            Self::Channels => "adjustments-horizontal",
+            Self::Channels => "color-filter",
             Self::Hsl => "palette",
             Self::Threshold => "contrast",
             Self::ChromaKey => "color-picker",
             Self::Filters => "grid-dots",
             Self::ResizeImage => "resize",
-            Self::BlendingEffect => "layers-intersect",
-            Self::Mix => "droplets",
-            Self::Transform => "transform",
+            Self::BlendingEffect => "stack-2",
+            Self::Mix => "stack",
+            Self::Transform => "transform-point",
             Self::Tile => "grid-pattern",
             Self::DepthOfField => "aperture",
             Self::Noise => "grain",
@@ -1283,7 +1314,10 @@ impl NodeKind {
             Self::Clamp => "brackets-contain",
             Self::VectorXy => "vector-bezier",
             Self::Sum => "sum",
-            Self::Logic => "git-fork",
+            Self::Boolean => "toggle-left",
+            Self::Logic => "logic-and",
+            Self::Compare => "scale",
+            Self::IfElse => "git-branch",
             Self::NodeGroup => "box",
             Self::GroupInput => "login-2",
             Self::GroupOutput => "logout-2",
@@ -1306,7 +1340,6 @@ impl NodeKind {
             Self::Blank => {
                 "Blank page. Width, height, unit, resolution, and background can be driven and read back. Background is a flat color or a linear gradient. Pixels outputs the bitmap size. Inches and centimeters become pixels through PPI."
             }
-            Self::RgbColor => "Constant R/G/B color image generator.",
             Self::Color => "Solid color or linear gradient fill. Outputs a Color value and an RGBA image that automatically matches the target canvas size.",
             Self::ColorRamp => {
                 "Maps scalar or image luminance values to colors and alpha along a multi-stop gradient (RGB, HSV, or HSL)."
@@ -1360,7 +1393,14 @@ impl NodeKind {
             }
             Self::VectorXy => "Split a vector into X/Y, or combine X/Y into a vector.",
             Self::Sum => "Sum every number wired into Values.",
-            Self::Logic => "Boolean logic gate (AND, OR, XOR, NAND).",
+            Self::Boolean => "Constant boolean (true/false) value.",
+            Self::Logic => {
+                "Blender-style boolean math (AND, OR, NOT, NAND, NOR, XNOR, XOR, IMPLY, NIMPLY)."
+            }
+            Self::Compare => "Compares two Numbers, Vectors, Colors, or Texts and outputs a Boolean.",
+            Self::IfElse => {
+                "Switches between True and False branches based on Condition. Evaluates only the active branch."
+            }
             Self::NodeGroup => {
                 "Groups inner nodes. Pin a parameter to expose an input. Publish an output for a socket that leaves the group."
             }
@@ -1389,7 +1429,10 @@ impl NodeKind {
                 | Self::Output
                 | Self::VectorXy
                 | Self::Sum
+                | Self::Boolean
                 | Self::Logic
+                | Self::Compare
+                | Self::IfElse
                 | Self::NodeGroup
                 | Self::GroupInput
                 | Self::GroupOutput
@@ -1403,8 +1446,13 @@ impl NodeKind {
 
     pub const fn default_width(self) -> f32 {
         match self {
-            Self::Value | Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => 200.0,
-            Self::MapRange => 248.0,
+            Self::Value
+            | Self::Output
+            | Self::Sum
+            | Self::Boolean
+            | Self::GroupInput
+            | Self::GroupOutput => 200.0,
+            Self::MapRange | Self::Compare | Self::IfElse => 248.0,
             Self::ChromaKey | Self::VectorMath => 260.0,
             Self::ImageOutput => 264.0,
             Self::Blank | Self::BlendingEffect => 280.0,
@@ -2259,6 +2307,54 @@ impl GroupPortValue {
     }
 }
 
+pub(crate) fn sanitize_group_port_value_for_type(ty: SocketType, value: &mut GroupPortValue) {
+    match ty {
+        SocketType::Number => {
+            let v = match value {
+                GroupPortValue::Number(v) if v.is_finite() => *v,
+                _ => 0.0,
+            };
+            *value = GroupPortValue::Number(v);
+        }
+        SocketType::Bool => {
+            let b = matches!(value, GroupPortValue::Bool(true));
+            *value = GroupPortValue::Bool(b);
+        }
+        SocketType::Text => {
+            let s = match value {
+                GroupPortValue::Text(s) => s.chars().filter(|c| !c.is_control()).collect(),
+                _ => String::new(),
+            };
+            *value = GroupPortValue::Text(s);
+        }
+        SocketType::Color => {
+            let [r, g, b, a] = match *value {
+                GroupPortValue::Color(rgba) => rgba,
+                _ => [1.0, 1.0, 1.0, 1.0],
+            };
+            *value = GroupPortValue::Color([
+                clamp_finite(r, 0.0, 1.0, 1.0),
+                clamp_finite(g, 0.0, 1.0, 1.0),
+                clamp_finite(b, 0.0, 1.0, 1.0),
+                clamp_finite(a, 0.0, 1.0, 1.0),
+            ]);
+        }
+        SocketType::Vec2 => {
+            let [x, y] = match *value {
+                GroupPortValue::Vec2(v) => v,
+                _ => [0.0, 0.0],
+            };
+            *value = GroupPortValue::Vec2([
+                if x.is_finite() { x } else { 0.0 },
+                if y.is_finite() { y } else { 0.0 },
+            ]);
+        }
+        SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+            *value = GroupPortValue::None;
+        }
+    }
+}
+
 /// Numeric / slider / mask settings for a [`GroupPort`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupPortNumberConfig {
@@ -2701,11 +2797,6 @@ pub enum NodeParams {
         /// Linear gradient, kept when the background is not [`BlankBackground::Gradient`].
         gradient: BlankGradient,
     },
-    RgbColor {
-        r: f32,
-        g: f32,
-        b: f32,
-    },
     Color {
         r: f32,
         g: f32,
@@ -2802,10 +2893,33 @@ pub enum NodeParams {
         y: f32,
     },
     Sum,
+    Boolean {
+        value: bool,
+    },
     Logic {
         op: LogicOp,
         a: bool,
         b: bool,
+    },
+    Compare {
+        data_type: CompareDataType,
+        op: CompareOp,
+        vec_mode: CompareVecMode,
+        epsilon: f32,
+        a_num: f32,
+        b_num: f32,
+        a_vec: [f32; 2],
+        b_vec: [f32; 2],
+        a_color: [f32; 4],
+        b_color: [f32; 4],
+        a_text: String,
+        b_text: String,
+    },
+    IfElse {
+        data_type: SocketType,
+        condition: bool,
+        true_value: GroupPortValue,
+        false_value: GroupPortValue,
     },
     NodeGroup(NodeGroupData),
     GroupInput,
@@ -2892,11 +3006,6 @@ impl NodeParams {
                 b: 255.0,
                 gradient: BlankGradient::default(),
             },
-            NodeKind::RgbColor => Self::RgbColor {
-                r: 255.0,
-                g: 255.0,
-                b: 255.0,
-            },
             NodeKind::Color => Self::Color {
                 r: 0.5,
                 g: 0.5,
@@ -2982,10 +3091,31 @@ impl NodeParams {
                 y: 0.0,
             },
             NodeKind::Sum => Self::Sum,
+            NodeKind::Boolean => Self::Boolean { value: false },
             NodeKind::Logic => Self::Logic {
                 op: LogicOp::And,
                 a: false,
                 b: false,
+            },
+            NodeKind::Compare => Self::Compare {
+                data_type: CompareDataType::Number,
+                op: CompareOp::GreaterThan,
+                vec_mode: CompareVecMode::ElementWise,
+                epsilon: DEFAULT_COMPARE_EPSILON,
+                a_num: 0.0,
+                b_num: 0.0,
+                a_vec: [0.0, 0.0],
+                b_vec: [0.0, 0.0],
+                a_color: [1.0, 1.0, 1.0, 1.0],
+                b_color: [0.0, 0.0, 0.0, 1.0],
+                a_text: String::new(),
+                b_text: String::new(),
+            },
+            NodeKind::IfElse => Self::IfElse {
+                data_type: SocketType::Image,
+                condition: false,
+                true_value: GroupPortValue::default_for(SocketType::Image),
+                false_value: GroupPortValue::default_for(SocketType::Image),
             },
             NodeKind::NodeGroup => Self::NodeGroup(NodeGroupData::default()),
             NodeKind::GroupInput => Self::GroupInput,
@@ -3060,7 +3190,6 @@ impl NodeParams {
             Self::Output => NodeKind::Output,
             Self::ImageInput { .. } => NodeKind::ImageInput,
             Self::Blank { .. } => NodeKind::Blank,
-            Self::RgbColor { .. } => NodeKind::RgbColor,
             Self::Color { .. } => NodeKind::Color,
             Self::ColorRamp(_) => NodeKind::ColorRamp,
             Self::Channels { .. } => NodeKind::Channels,
@@ -3077,7 +3206,10 @@ impl NodeParams {
             Self::Noise(_) => NodeKind::Noise,
             Self::VectorXy { .. } => NodeKind::VectorXy,
             Self::Sum => NodeKind::Sum,
+            Self::Boolean { .. } => NodeKind::Boolean,
             Self::Logic { .. } => NodeKind::Logic,
+            Self::Compare { .. } => NodeKind::Compare,
+            Self::IfElse { .. } => NodeKind::IfElse,
             Self::NodeGroup(_) => NodeKind::NodeGroup,
             Self::GroupInput => NodeKind::GroupInput,
             Self::GroupOutput => NodeKind::GroupOutput,
@@ -3243,11 +3375,6 @@ impl NodeParams {
                 *g = clamp_finite(*g, 0.0, 255.0, 255.0);
                 *b = clamp_finite(*b, 0.0, 255.0, 255.0);
                 gradient.sanitize();
-            }
-            Self::RgbColor { r, g, b } => {
-                *r = clamp_finite(*r, 0.0, 255.0, 255.0);
-                *g = clamp_finite(*g, 0.0, 255.0, 255.0);
-                *b = clamp_finite(*b, 0.0, 255.0, 255.0);
             }
             Self::Color {
                 r,
@@ -3461,6 +3588,41 @@ impl NodeParams {
             Self::Rasterize { scale } => {
                 *scale = sanitize_raster_scale(*scale);
             }
+            Self::Boolean { .. } => {}
+            Self::Compare {
+                epsilon,
+                a_num,
+                b_num,
+                a_vec,
+                b_vec,
+                a_color,
+                b_color,
+                ..
+            } => {
+                *epsilon = sanitize_compare_epsilon(*epsilon);
+                *a_num = if a_num.is_finite() { *a_num } else { 0.0 };
+                *b_num = if b_num.is_finite() { *b_num } else { 0.0 };
+                for v in a_vec.iter_mut().chain(b_vec.iter_mut()) {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+                for c in a_color.iter_mut().chain(b_color.iter_mut()) {
+                    *c = clamp_finite(*c, 0.0, 1.0, 1.0);
+                }
+            }
+            Self::IfElse {
+                data_type,
+                true_value,
+                false_value,
+                ..
+            } => {
+                if !SocketType::ALL_USER_TYPES.contains(data_type) {
+                    *data_type = SocketType::Image;
+                }
+                sanitize_group_port_value_for_type(*data_type, true_value);
+                sanitize_group_port_value_for_type(*data_type, false_value);
+            }
         }
     }
 
@@ -3539,6 +3701,47 @@ impl NodeParams {
                 max.to_bits().hash(state);
             }
             Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => {}
+            Self::Boolean { value } => value.hash(state),
+            Self::Compare {
+                data_type,
+                op,
+                vec_mode,
+                epsilon,
+                a_num,
+                b_num,
+                a_vec,
+                b_vec,
+                a_color,
+                b_color,
+                a_text,
+                b_text,
+            } => {
+                data_type.hash(state);
+                op.hash(state);
+                vec_mode.hash(state);
+                epsilon.to_bits().hash(state);
+                a_num.to_bits().hash(state);
+                b_num.to_bits().hash(state);
+                for v in a_vec.iter().chain(b_vec.iter()) {
+                    v.to_bits().hash(state);
+                }
+                for c in a_color.iter().chain(b_color.iter()) {
+                    c.to_bits().hash(state);
+                }
+                a_text.hash(state);
+                b_text.hash(state);
+            }
+            Self::IfElse {
+                data_type,
+                condition,
+                true_value,
+                false_value,
+            } => {
+                data_type.hash(state);
+                condition.hash(state);
+                true_value.hash_bits(state);
+                false_value.hash_bits(state);
+            }
             Self::NodeGroup(data) => {
                 data.next_index.hash(state);
                 for port in &data.ports {
@@ -3574,11 +3777,6 @@ impl NodeParams {
                 g.to_bits().hash(state);
                 b.to_bits().hash(state);
                 gradient.hash_bits(state);
-            }
-            Self::RgbColor { r, g, b } => {
-                r.to_bits().hash(state);
-                g.to_bits().hash(state);
-                b.to_bits().hash(state);
             }
             Self::Color {
                 r,
@@ -3818,7 +4016,6 @@ impl NodeParams {
                     "width" | "height" | "unit" | "ppi" | "background" | "color" | "gradient"
                 )
             }
-            Self::RgbColor { .. } => matches!(key, "r" | "g" | "bl"),
             Self::Color { .. } => matches!(key, "color" | "gradient" | "r" | "g" | "b" | "a"),
             Self::ColorRamp(_) => matches!(
                 key,
@@ -3874,7 +4071,32 @@ impl NodeParams {
             ),
             Self::Noise(_) => NoiseParams::is_param_key(key),
             Self::VectorXy { .. } => matches!(key, "mode" | "x" | "y"),
-            Self::Logic { .. } => matches!(key, "op" | "a" | "b"),
+            Self::Boolean { .. } => key == "value",
+            Self::Logic { op, .. } => {
+                if op.arity() == 1 {
+                    matches!(key, "op" | "a")
+                } else {
+                    matches!(key, "op" | "a" | "b")
+                }
+            }
+            Self::Compare { data_type, op, .. } => match key {
+                "data_type" | "op" | "a" | "b" => true,
+                "vec_mode" => *data_type == CompareDataType::Vec2,
+                "epsilon" => op.uses_epsilon(*data_type),
+                _ => false,
+            },
+            Self::IfElse { data_type, .. } => match key {
+                "data_type" | "condition" => true,
+                "true" | "false" => matches!(
+                    data_type,
+                    SocketType::Number
+                        | SocketType::Bool
+                        | SocketType::Text
+                        | SocketType::Color
+                        | SocketType::Vec2
+                ),
+                _ => false,
+            },
             Self::CreateOutline { .. } => key == "split_by_color",
             Self::FillStroke { .. } => matches!(key, "fill" | "fill_on" | "stroke" | "width"),
             Self::Rasterize { .. } => key == "scale",
@@ -4061,19 +4283,6 @@ impl NodeParams {
                 "background" => background == d_bg,
                 "color" => f32_eq(*r, *d_r) && f32_eq(*g, *d_g) && f32_eq(*b, *d_b),
                 "gradient" => gradient.approx_eq(d_gradient),
-                _ => true,
-            },
-            (
-                Self::RgbColor { r, g, b },
-                Self::RgbColor {
-                    r: d_r,
-                    g: d_g,
-                    b: d_b,
-                },
-            ) => match key {
-                "r" => f32_eq(*r, *d_r),
-                "g" => f32_eq(*g, *d_g),
-                "bl" => f32_eq(*b, *d_b),
                 _ => true,
             },
             (
@@ -4366,6 +4575,10 @@ impl NodeParams {
                 _ => true,
             },
             (
+                Self::Boolean { value },
+                Self::Boolean { value: d_value },
+            ) => key == "value" && value == d_value,
+            (
                 Self::Logic { op, a, b },
                 Self::Logic {
                     op: d_op,
@@ -4376,6 +4589,83 @@ impl NodeParams {
                 "op" => op == d_op,
                 "a" => a == d_a,
                 "b" => b == d_b,
+                _ => true,
+            },
+            (
+                Self::Compare {
+                    data_type,
+                    op,
+                    vec_mode,
+                    epsilon,
+                    a_num,
+                    b_num,
+                    a_vec,
+                    b_vec,
+                    a_color,
+                    b_color,
+                    a_text,
+                    b_text,
+                },
+                Self::Compare {
+                    data_type: d_ty,
+                    op: d_op,
+                    vec_mode: d_vm,
+                    epsilon: d_eps,
+                    a_num: d_an,
+                    b_num: d_bn,
+                    a_vec: d_av,
+                    b_vec: d_bv,
+                    a_color: d_ac,
+                    b_color: d_bc,
+                    a_text: d_at,
+                    b_text: d_bt,
+                },
+            ) => match key {
+                "data_type" => data_type == d_ty,
+                "op" => op == d_op,
+                "vec_mode" => vec_mode == d_vm,
+                "epsilon" => (*epsilon - *d_eps).abs() <= 1e-6,
+                "a" => match data_type {
+                    CompareDataType::Number => (*a_num - *d_an).abs() <= 1e-6,
+                    CompareDataType::Vec2 => {
+                        (a_vec[0] - d_av[0]).abs() <= 1e-6 && (a_vec[1] - d_av[1]).abs() <= 1e-6
+                    }
+                    CompareDataType::Color => a_color
+                        .iter()
+                        .zip(d_ac.iter())
+                        .all(|(x, y)| (*x - *y).abs() <= 1e-6),
+                    CompareDataType::Text => a_text == d_at,
+                },
+                "b" => match data_type {
+                    CompareDataType::Number => (*b_num - *d_bn).abs() <= 1e-6,
+                    CompareDataType::Vec2 => {
+                        (b_vec[0] - d_bv[0]).abs() <= 1e-6 && (b_vec[1] - d_bv[1]).abs() <= 1e-6
+                    }
+                    CompareDataType::Color => b_color
+                        .iter()
+                        .zip(d_bc.iter())
+                        .all(|(x, y)| (*x - *y).abs() <= 1e-6),
+                    CompareDataType::Text => b_text == d_bt,
+                },
+                _ => true,
+            },
+            (
+                Self::IfElse {
+                    data_type,
+                    condition,
+                    true_value,
+                    false_value,
+                },
+                Self::IfElse {
+                    data_type: d_ty,
+                    condition: d_cond,
+                    ..
+                },
+            ) => match key {
+                "data_type" => data_type == d_ty,
+                "condition" => condition == d_cond,
+                "true" => *true_value == GroupPortValue::default_for(*data_type),
+                "false" => *false_value == GroupPortValue::default_for(*data_type),
                 _ => true,
             },
             (
@@ -4627,19 +4917,6 @@ impl NodeParams {
                     *b = *d_b;
                 }
                 "gradient" => *gradient = d_gradient.clone(),
-                _ => {}
-            },
-            (
-                Self::RgbColor { r, g, b },
-                Self::RgbColor {
-                    r: d_r,
-                    g: d_g,
-                    b: d_b,
-                },
-            ) => match key {
-                "r" => *r = *d_r,
-                "g" => *g = *d_g,
-                "bl" => *b = *d_b,
                 _ => {}
             },
             (
@@ -4921,6 +5198,11 @@ impl NodeParams {
                 "y" => *y = *d_y,
                 _ => {}
             },
+            (Self::Boolean { value }, Self::Boolean { value: d_value }) => {
+                if key == "value" {
+                    *value = *d_value;
+                }
+            }
             (
                 Self::Logic { op, a, b },
                 Self::Logic {
@@ -4932,6 +5214,77 @@ impl NodeParams {
                 "op" => *op = *d_op,
                 "a" => *a = *d_a,
                 "b" => *b = *d_b,
+                _ => {}
+            },
+            (
+                Self::Compare {
+                    data_type,
+                    op,
+                    vec_mode,
+                    epsilon,
+                    a_num,
+                    b_num,
+                    a_vec,
+                    b_vec,
+                    a_color,
+                    b_color,
+                    a_text,
+                    b_text,
+                },
+                Self::Compare {
+                    data_type: d_ty,
+                    op: d_op,
+                    vec_mode: d_vm,
+                    epsilon: d_eps,
+                    a_num: d_an,
+                    b_num: d_bn,
+                    a_vec: d_av,
+                    b_vec: d_bv,
+                    a_color: d_ac,
+                    b_color: d_bc,
+                    a_text: d_at,
+                    b_text: d_bt,
+                },
+            ) => match key {
+                "data_type" => *data_type = *d_ty,
+                "op" => *op = *d_op,
+                "vec_mode" => *vec_mode = *d_vm,
+                "epsilon" => *epsilon = *d_eps,
+                "a" => match data_type {
+                    CompareDataType::Number => *a_num = *d_an,
+                    CompareDataType::Vec2 => *a_vec = *d_av,
+                    CompareDataType::Color => *a_color = *d_ac,
+                    CompareDataType::Text => *a_text = d_at.clone(),
+                },
+                "b" => match data_type {
+                    CompareDataType::Number => *b_num = *d_bn,
+                    CompareDataType::Vec2 => *b_vec = *d_bv,
+                    CompareDataType::Color => *b_color = *d_bc,
+                    CompareDataType::Text => *b_text = d_bt.clone(),
+                },
+                _ => {}
+            },
+            (
+                Self::IfElse {
+                    data_type,
+                    condition,
+                    true_value,
+                    false_value,
+                },
+                Self::IfElse {
+                    data_type: d_ty,
+                    condition: d_cond,
+                    ..
+                },
+            ) => match key {
+                "data_type" => {
+                    *data_type = *d_ty;
+                    *true_value = GroupPortValue::default_for(*data_type);
+                    *false_value = GroupPortValue::default_for(*data_type);
+                }
+                "condition" => *condition = *d_cond,
+                "true" => *true_value = GroupPortValue::default_for(*data_type),
+                "false" => *false_value = GroupPortValue::default_for(*data_type),
                 _ => {}
             },
             (
@@ -5228,24 +5581,6 @@ impl NodeParams {
                 *gradient = d_gradient.clone();
             }
             (
-                Self::RgbColor { r, g, b },
-                Self::RgbColor {
-                    r: d_r,
-                    g: d_g,
-                    b: d_b,
-                },
-            ) => {
-                if !is_driven(SocketKey::R) {
-                    *r = *d_r;
-                }
-                if !is_driven(SocketKey::G) {
-                    *g = *d_g;
-                }
-                if !is_driven(SocketKey::BL) {
-                    *b = *d_b;
-                }
-            }
-            (
                 Self::Color {
                     r,
                     g,
@@ -5509,6 +5844,9 @@ impl NodeParams {
                     *y = *d_y;
                 }
             }
+            (Self::Boolean { value }, Self::Boolean { value: d_value }) => {
+                *value = *d_value;
+            }
             (
                 Self::Logic { op, a, b },
                 Self::Logic {
@@ -5523,6 +5861,76 @@ impl NodeParams {
                 }
                 if !is_driven(SocketKey::B) {
                     *b = *d_b;
+                }
+            }
+            (
+                Self::Compare {
+                    data_type,
+                    op,
+                    vec_mode,
+                    epsilon,
+                    a_num,
+                    b_num,
+                    a_vec,
+                    b_vec,
+                    a_color,
+                    b_color,
+                    a_text,
+                    b_text,
+                },
+                Self::Compare {
+                    data_type: d_ty,
+                    op: d_op,
+                    vec_mode: d_vm,
+                    epsilon: d_eps,
+                    a_num: d_an,
+                    b_num: d_bn,
+                    a_vec: d_av,
+                    b_vec: d_bv,
+                    a_color: d_ac,
+                    b_color: d_bc,
+                    a_text: d_at,
+                    b_text: d_bt,
+                },
+            ) => {
+                *data_type = *d_ty;
+                *op = *d_op;
+                *vec_mode = *d_vm;
+                if !is_driven(SocketKey::EPSILON) {
+                    *epsilon = *d_eps;
+                }
+                if !is_driven(SocketKey::A) {
+                    *a_num = *d_an;
+                    *a_vec = *d_av;
+                    *a_color = *d_ac;
+                    *a_text = d_at.clone();
+                }
+                if !is_driven(SocketKey::B) {
+                    *b_num = *d_bn;
+                    *b_vec = *d_bv;
+                    *b_color = *d_bc;
+                    *b_text = d_bt.clone();
+                }
+            }
+            (
+                Self::IfElse {
+                    condition,
+                    true_value,
+                    false_value,
+                    data_type,
+                },
+                Self::IfElse {
+                    condition: d_cond, ..
+                },
+            ) => {
+                if !is_driven(SocketKey::CONDITION) {
+                    *condition = *d_cond;
+                }
+                if !is_driven(SocketKey::TRUE) {
+                    *true_value = GroupPortValue::default_for(*data_type);
+                }
+                if !is_driven(SocketKey::FALSE) {
+                    *false_value = GroupPortValue::default_for(*data_type);
                 }
             }
             (
@@ -5743,6 +6151,7 @@ impl NodePayload {
             NodeKind::Value
             | NodeKind::Output
             | NodeKind::Sum
+            | NodeKind::Boolean
             | NodeKind::GroupInput
             | NodeKind::GroupOutput => 76.0,
             NodeKind::Invert | NodeKind::Threshold | NodeKind::Mix | NodeKind::Rasterize => 104.0,
@@ -5806,10 +6215,33 @@ impl NodePayload {
             },
             NodeKind::Color => 76.0,
             NodeKind::ColorRamp => 256.0,
-            NodeKind::RgbColor
-            | NodeKind::Hsl
-            | NodeKind::VectorXy
-            | NodeKind::Logic => 156.0,
+            NodeKind::Hsl | NodeKind::VectorXy => 156.0,
+            NodeKind::Logic => match params {
+                NodeParams::Logic {
+                    op: LogicOp::Not, ..
+                } => 148.0,
+                _ => 176.0,
+            },
+            NodeKind::Compare => match params {
+                NodeParams::Compare { data_type, op, .. } => {
+                    let mut rows = 5usize; // type, op, a, b, result
+                    if *data_type == CompareDataType::Vec2 {
+                        rows += 1;
+                    }
+                    if op.uses_epsilon(*data_type) {
+                        rows += 1;
+                    }
+                    58.0 + (rows as f32) * 30.0
+                }
+                _ => 208.0,
+            },
+            NodeKind::IfElse => match params {
+                NodeParams::IfElse { data_type, .. } => match data_type {
+                    SocketType::Vec2 => 260.0,
+                    _ => 208.0,
+                },
+                _ => 208.0,
+            },
             NodeKind::Math | NodeKind::Clamp => 196.0,
             NodeKind::VectorMath => 220.0,
             NodeKind::MapRange => 268.0,

@@ -11,7 +11,8 @@ use std::rc::Rc;
 use duckx_core::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
     BlendMode, BokehShape, ChannelMode, ClampMode, ColorRampColorMode, ColorRampHueInterpolation,
-    ColorRampInterpolation, ColorRampParams, CustomNodeData, CustomParamKind, FilterMode,
+    ColorRampInterpolation, ColorRampParams, CompareDataType, CompareOp, CompareVecMode,
+    CustomNodeData, CustomParamKind, FilterMode,
     GroupPortValue, LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
     MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MapRangeInterpolation, MathOp, NodeCategory,
     NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind,
@@ -29,10 +30,12 @@ use gpui::{
 };
 use gpui_duckx::{
     Button, CanvasGesture, ClampedImage, Color, ColorFill, Density, DropdownItem, DropdownOption,
-    Frame, GradientStop, Icon, LinearGradient, NodeCard, NodeColor, NodeConnectFlow, NodeField,
+    Frame, FrameTier, GradientStop, Icon, LinearGradient, NodeCard, NodeColor, NodeConnectFlow,
+    NodeField,
     NodeFileFilter, NodeFloat, NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut,
     NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
-    SocketDirectionUi, SocketPicker, SocketTypeUi, Switch, Text as UiText, Theme, WireCutOverlay,
+    SocketDirectionUi, SocketPicker, SocketTypeUi, Submenu, SubmenuItem, Switch, Text as UiText,
+    Theme, WireCutOverlay,
     WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
     socket_picker_position, wire_bezier_point,
 };
@@ -48,6 +51,7 @@ use crate::project::object_key;
 
 mod bar;
 mod card;
+mod card_bool;
 mod card_color_ramp;
 mod card_math;
 mod card_params_a;

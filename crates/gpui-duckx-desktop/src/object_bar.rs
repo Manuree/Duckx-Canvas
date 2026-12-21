@@ -622,7 +622,7 @@ impl ObjectBar {
 }
 
 impl RenderOnce for ObjectBar {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let sizes = density.sizes();
         let medium_gap = theme.frame.gap(FrameTier::Medium);
@@ -908,6 +908,14 @@ impl RenderOnce for ObjectBar {
         };
 
         if has_main {
+            let scroll_handle = window
+                .use_keyed_state(
+                    SharedString::from(format!("{}-scroll-handle", self.id)),
+                    cx,
+                    |_, _| gpui::ScrollHandle::new(),
+                )
+                .read(cx)
+                .clone();
             let mut scroll_strip = div()
                 .id(self.id)
                 .flex()
@@ -917,7 +925,11 @@ impl RenderOnce for ObjectBar {
                 .flex_shrink_1()
                 .min_w_0()
                 .overflow_x_scroll()
-                .on_scroll(|_, _, cx| cx.stop_propagation());
+                .track_scroll(&scroll_handle)
+                .on_scroll(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.refresh();
+                });
 
             let last_ix = main_groups.len().saturating_sub(1);
             for (ix, grp) in main_groups.into_iter().enumerate() {
@@ -932,7 +944,21 @@ impl RenderOnce for ObjectBar {
                     );
                 }
             }
-            bar = bar.child(scroll_strip);
+            let scroll_wrap = div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_shrink_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(scroll_strip)
+                .child(
+                    gpui_duckx_primitives::ScrollEdgeFade::horizontal(&scroll_handle)
+                        .surface(SurfaceKind::Floating)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            bar = bar.child(scroll_wrap);
         }
 
         if let Some(trailing) = trailing_el {

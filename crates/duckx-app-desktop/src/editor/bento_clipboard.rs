@@ -389,8 +389,8 @@ impl Editor {
         }
     }
 
-    /// Arms a place-ghost for the active node. A click drops the copy and
-    /// reconnects the wires that feed the original.
+    /// Arms place-ghosts for all selected nodes. A click drops the copies,
+    /// preserves internal wires, and reconnects external incoming wires.
     pub(crate) fn duplicate_selection_with_wires(
         &mut self,
         window: &mut Window,
@@ -399,22 +399,41 @@ impl Editor {
         if !self.can_dispatch_canvas_clipboard() {
             return;
         }
-        let Some(id) = self.session.selection().active() else {
+        let ids: Vec<ObjectId> = self
+            .session
+            .selection()
+            .iter()
+            .filter(|&id| {
+                matches!(
+                    self.session.document().object_payload(id),
+                    Some(Payload::Node(_))
+                )
+            })
+            .collect();
+        if ids.is_empty() {
             return;
-        };
-        self.begin_wire_duplicate(id, window, cx);
+        }
+        self.begin_wire_duplicate(ids, window, cx);
     }
 
     pub(crate) fn begin_wire_duplicate(
         &mut self,
-        id: ObjectId,
+        ids: Vec<ObjectId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(
-            self.session.document().object_payload(id),
-            Some(Payload::Node(_))
-        ) {
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if matches!(
+                self.session.document().object_payload(id),
+                Some(Payload::Node(_))
+            ) && seen.insert(id)
+            {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
             return;
         }
         self.cancel_output_image_place();
@@ -425,10 +444,46 @@ impl Editor {
         self.bento.popover_open = false;
         self.bento.session = None;
         self.nodes.close_popovers();
-        self.nodes.wire_duplicate = Some(id);
+        self.nodes.wire_duplicate = Some(unique);
         self.placement_cursor = self.last_cursor_screen;
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn wire_duplicate_world_offset(
+        &self,
+        sources: &[ObjectId],
+        cursor_screen: Vec2,
+    ) -> Option<Vec2> {
+        let doc = self.session.document();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut found = false;
+        for &id in sources {
+            let Some(object) = doc.object(id) else {
+                continue;
+            };
+            let Some(Payload::Node(node)) = doc.object_payload(id) else {
+                continue;
+            };
+            let t = object.transform().translation;
+            min_x = min_x.min(t.x);
+            min_y = min_y.min(t.y);
+            max_x = max_x.max(t.x + node.width);
+            max_y = max_y.max(t.y + node.height);
+            found = true;
+        }
+        if !found {
+            return None;
+        }
+        let union_center = Vec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+        let cursor_world = self.session.context().viewport().screen_to_world(cursor_screen);
+        Some(Vec2::new(
+            cursor_world.x - union_center.x,
+            cursor_world.y - union_center.y,
+        ))
     }
 
     pub(super) fn cancel_wire_duplicate(&mut self) -> bool {
@@ -445,23 +500,18 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(source) = self.nodes.wire_duplicate.take() else {
+        let Some(sources) = self.nodes.wire_duplicate.take() else {
             return;
         };
-        let Some(Payload::Node(node)) = self.session.document().object_payload(source) else {
+        let Some(offset) = self.wire_duplicate_world_offset(&sources, screen) else {
             self.placement_cursor = None;
             cx.notify();
             return;
         };
-        let world = self.session.context().viewport().screen_to_world(screen);
-        let translation = Vec2::new(world.x - node.width * 0.5, world.y - node.height * 0.5);
         self.placement_cursor = None;
         if self
             .session
-            .exec(DuplicateNodeWithWires {
-                source,
-                translation,
-            })
+            .exec(DuplicateNodesWithWires { sources, offset })
             .is_done()
         {
             self.bento.popover_open = false;

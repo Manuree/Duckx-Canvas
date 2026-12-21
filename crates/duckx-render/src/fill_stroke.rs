@@ -112,13 +112,27 @@ fn hash_chain(
                 SocketKey::STROKE,
                 SocketKey::WIDTH,
             ] {
+                if let Some((_, conn)) = doc.connection_to_input(id, key) {
+                    hash_chain(doc, conn.from_object, seen, hasher);
+                }
                 if let Some((from_object, _)) = doc.effective_input(id, key) {
                     hash_chain(doc, from_object, seen, hasher);
                 }
             }
             let _ = node;
         }
+        Payload::Node(node) if matches!(node.params, NodeParams::IfElse { .. }) => {
+            node.params.eval_hash(hasher);
+            for key in [SocketKey::CONDITION, SocketKey::TRUE, SocketKey::FALSE] {
+                if let Some((_, conn)) = doc.connection_to_input(id, key) {
+                    hash_chain(doc, conn.from_object, seen, hasher);
+                }
+            }
+        }
         Payload::Node(node) if matches!(node.params, NodeParams::CreateOutline { .. }) => {
+            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::TEXT) {
+                hash_chain(doc, conn.from_object, seen, hasher);
+            }
             if let Some((text_id, _)) = doc.connected_text_source(id) {
                 hash_chain(doc, text_id, seen, hasher);
             }

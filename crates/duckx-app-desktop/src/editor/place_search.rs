@@ -36,6 +36,13 @@ const VECTOR_MATH_SEARCH_TEXT: &str =
 const MAP_RANGE_SEARCH_TEXT: &str =
     "remap, range, linear, stepped, smoothstep, smootherstep, normalize, contrast, clamp";
 const CLAMP_SEARCH_TEXT: &str = "limit, min, max, range, saturate, clip";
+const BOOLEAN_SEARCH_TEXT: &str = "bool, true, false, toggle, flag, switch, constant";
+const LOGIC_SEARCH_TEXT: &str =
+    "boolean math, and, or, not, nand, nor, xor, xnor, equal, not equal, imply, nimply, subtract, gate";
+const COMPARE_SEARCH_TEXT: &str =
+    "compare, less than, greater than, equal, not equal, epsilon, number, vector, color, text, bool";
+const IF_ELSE_SEARCH_TEXT: &str =
+    "if, else, switch, branch, condition, ternary, select, route, true, false";
 
 /// What choosing a search row arms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,32 +251,61 @@ pub(crate) fn placeable_items() -> Vec<DropdownItem> {
         items.push(DropdownItem::from(option));
     }
     for cat in NodeCategory::ALL {
-        let kinds: Vec<NodeKind> = NodeKind::in_category(cat).collect();
-        if kinds.is_empty() {
-            continue;
-        }
-        items.push(DropdownItem::group(cat.label()));
-        for kind in kinds {
-            let mut option =
-                DropdownOption::new(format!("node:{}", kind.as_str()), kind.default_title())
-                    .icon(kind.icon());
-            if kind == NodeKind::Noise {
-                option = option.description(NOISE_SEARCH_TEXT);
-            } else if kind == NodeKind::Tile {
-                option = option.description(TILE_SEARCH_TEXT);
-            } else if kind == NodeKind::Math {
-                option = option.description(MATH_SEARCH_TEXT);
-            } else if kind == NodeKind::VectorMath {
-                option = option.description(VECTOR_MATH_SEARCH_TEXT);
-            } else if kind == NodeKind::MapRange {
-                option = option.description(MAP_RANGE_SEARCH_TEXT);
-            } else if kind == NodeKind::Clamp {
-                option = option.description(CLAMP_SEARCH_TEXT);
+        let subcats = cat.subcategories();
+        if subcats.is_empty() {
+            let kinds: Vec<NodeKind> = NodeKind::in_category(cat).collect();
+            if kinds.is_empty() {
+                continue;
             }
-            items.push(DropdownItem::from(option));
+            items.push(DropdownItem::group(cat.label()));
+            for kind in kinds {
+                items.push(placeable_node_item(kind));
+            }
+        } else {
+            for sub in subcats {
+                let kinds: Vec<NodeKind> = NodeKind::in_subcategory(*sub).collect();
+                if kinds.is_empty() {
+                    continue;
+                }
+                items.push(DropdownItem::group(format!(
+                    "{} › {}",
+                    cat.label(),
+                    sub.label()
+                )));
+                for kind in kinds {
+                    items.push(placeable_node_item(kind));
+                }
+            }
         }
     }
     items
+}
+
+fn placeable_node_item(kind: NodeKind) -> DropdownItem {
+    let mut option = DropdownOption::new(format!("node:{}", kind.as_str()), kind.default_title())
+        .icon(kind.icon());
+    if kind == NodeKind::Noise {
+        option = option.description(NOISE_SEARCH_TEXT);
+    } else if kind == NodeKind::Tile {
+        option = option.description(TILE_SEARCH_TEXT);
+    } else if kind == NodeKind::Math {
+        option = option.description(MATH_SEARCH_TEXT);
+    } else if kind == NodeKind::VectorMath {
+        option = option.description(VECTOR_MATH_SEARCH_TEXT);
+    } else if kind == NodeKind::MapRange {
+        option = option.description(MAP_RANGE_SEARCH_TEXT);
+    } else if kind == NodeKind::Clamp {
+        option = option.description(CLAMP_SEARCH_TEXT);
+    } else if kind == NodeKind::Boolean {
+        option = option.description(BOOLEAN_SEARCH_TEXT);
+    } else if kind == NodeKind::Logic {
+        option = option.description(LOGIC_SEARCH_TEXT);
+    } else if kind == NodeKind::Compare {
+        option = option.description(COMPARE_SEARCH_TEXT);
+    } else if kind == NodeKind::IfElse {
+        option = option.description(IF_ELSE_SEARCH_TEXT);
+    }
+    DropdownItem::from(option)
 }
 
 pub(crate) fn resolve_placeable(value: &str) -> Option<PlaceAction> {

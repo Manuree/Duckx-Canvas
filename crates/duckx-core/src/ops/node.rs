@@ -622,7 +622,7 @@ mod tests {
         let mut session = Session::new(Vec2::new(800.0, 600.0));
         let OpResult::Done(src_a) = session.exec(AddObject {
             name: "SrcA".into(),
-            object: NewObject::Node(NodePayload::new(NodeKind::RgbColor)),
+            object: NewObject::Node(NodePayload::new(NodeKind::Color)),
             transform: Transform2D::IDENTITY,
             parent: None,
         }) else {
@@ -630,7 +630,7 @@ mod tests {
         };
         let OpResult::Done(src_b) = session.exec(AddObject {
             name: "SrcB".into(),
-            object: NewObject::Node(NodePayload::new(NodeKind::RgbColor)),
+            object: NewObject::Node(NodePayload::new(NodeKind::Color)),
             transform: Transform2D::IDENTITY,
             parent: None,
         }) else {
@@ -811,7 +811,7 @@ mod tests {
         let mut add_rgb = |name: &str| {
             let OpResult::Done(id) = session.exec(AddObject {
                 name: name.into(),
-                object: NewObject::Node(NodePayload::new(NodeKind::RgbColor)),
+                object: NewObject::Node(NodePayload::new(NodeKind::Color)),
                 transform: Transform2D::IDENTITY,
                 parent: None,
             }) else {

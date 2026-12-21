@@ -5,7 +5,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, ElementId, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, div, px, svg,
+    App, ElementId, IntoElement, Pixels, RenderOnce, SharedString, Styled, TimedTransformation,
+    Transformation, Window, div, px, svg,
 };
 use gpui_duckx_theme::{Color, Density, Theme};
 
@@ -57,6 +58,7 @@ pub struct Icon {
     color: Option<Color>,
     group_hover: Option<(SharedString, Color)>,
     group_active: Option<(ElementId, SharedString, Color)>,
+    transformation: Option<TimedTransformation>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -70,6 +72,7 @@ impl Icon {
             color: None,
             group_hover: None,
             group_active: None,
+            transformation: None,
             theme: None,
             density: None,
         }
@@ -137,6 +140,20 @@ impl Icon {
         self
     }
 
+    /// Applies a static [`Transformation`] to the underlying GPUI SVG element.
+    /// Does not affect layout or hit testing.
+    pub fn transformation(mut self, transformation: Transformation) -> Self {
+        self.transformation = Some(transformation.into());
+        self
+    }
+
+    /// Applies a scene-level periodic [`TimedTransformation`] to the underlying GPUI SVG element.
+    /// GPUI clips and orders the animated SVG by its starting bounds, so keep motion within them.
+    pub fn timed_transformation(mut self, transformation: TimedTransformation) -> Self {
+        self.transformation = Some(transformation);
+        self
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -172,7 +189,10 @@ impl RenderOnce for Icon {
             return div().into_any_element();
         }
 
-        let base = svg().path(path).flex_shrink_0().text_color(to_hsla(color));
+        let mut base = svg().path(path).flex_shrink_0().text_color(to_hsla(color));
+        if let Some(transformation) = self.transformation {
+            base = base.with_timed_transformation(transformation);
+        }
         let mut base = match self.sizing {
             IconSize::Auto => base.size(fixed_size.unwrap_or(px(0.0))),
             IconSize::Fixed(size) => base.size(size),
@@ -190,5 +210,25 @@ impl RenderOnce for Icon {
         } else {
             base.into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn icon_stores_static_and_timed_transformations() {
+        let static_tf = Transformation::scale(gpui::size(0.9, 0.9));
+        let icon = Icon::new("plug").transformation(static_tf);
+        assert_eq!(icon.transformation, Some(static_tf.into()));
+
+        let timed_tf = TimedTransformation::new(Duration::from_millis(600))
+            .from(Transformation::scale(gpui::size(0.85, 0.85)))
+            .to(Transformation::scale(gpui::size(1.0, 1.0)))
+            .alternate();
+        let animated = Icon::new("plug").timed_transformation(timed_tf);
+        assert_eq!(animated.transformation, Some(timed_tf));
     }
 }

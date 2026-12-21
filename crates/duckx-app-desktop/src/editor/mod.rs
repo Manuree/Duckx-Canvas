@@ -60,7 +60,7 @@ use duckx_core::{
     ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms,
     AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, Cardinal, CodeBlock,
     ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
-    DrawStroke, DuplicateNodeWithWires, DuplicateObjects, EditorMode, Frame as CanvasFrame,
+    DrawStroke, DuplicateNodesWithWires, DuplicateObjects, EditorMode, Frame as CanvasFrame,
     GroupNodes, GroupObjects, HandleKeys, Line, LineEndpoint, MakeClippingMask, Markdown,
     MarkdownFormat, ModalKind, NewObject, NudgeSelection, ObjectId, OneShot, OpReject, OpResult,
     PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentFlowStyle, RecentStyles,

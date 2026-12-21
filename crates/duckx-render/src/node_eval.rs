@@ -1343,13 +1343,7 @@ fn execute_snapshot_inner(
         let buffer_scale = input_buffer_scale(&wires, &buffer_scales)
             .or_else(|| blank_native.map(|native| dims_ratio(blank_size, native)))
             .or_else(|| fill_native.map(|native| dims_ratio(color_size, native)))
-            .unwrap_or_else(|| {
-                if matches!(effective_params, NodeParams::RgbColor { .. }) {
-                    dims_ratio(rgb_size, (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE))
-                } else {
-                    pixel_scale
-                }
-            });
+            .unwrap_or(pixel_scale);
         let native = native_output_size(
             node,
             &effective_params,
@@ -1679,11 +1673,6 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             take(out_black, SocketKey::OUT_BLACK);
             take(out_white, SocketKey::OUT_WHITE);
         }
-        NodeParams::RgbColor { r, g, b } => {
-            take(r, SocketKey::R);
-            take(g, SocketKey::G);
-            take(b, SocketKey::BL);
-        }
         NodeParams::Math { a, b, c, .. } => {
             take(a, SocketKey::A);
             take(b, SocketKey::B);
@@ -1883,7 +1872,6 @@ fn static_node_native_size(
             .iter()
             .find(|w| w.to_socket == SocketKey::FACTOR)
             .and_then(|w| static_node_native_size(w.from_object, snap, full_sizes, visited)),
-        NodeParams::RgbColor { .. } => Some((RGB_NATIVE_SIZE, RGB_NATIVE_SIZE)),
         NodeParams::Blank { .. } => spec.params.blank_pixel_size(),
         NodeParams::Noise(noise) => spec
             .image_wires
@@ -1971,7 +1959,6 @@ fn native_output_size(
     raster_full: Option<(u32, u32)>,
 ) -> (u32, u32) {
     match params {
-        NodeParams::RgbColor { .. } => (RGB_NATIVE_SIZE, RGB_NATIVE_SIZE),
         NodeParams::Color { .. } => fill_native.unwrap_or((COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE)),
         NodeParams::Math { .. } => crate::math_ops::MATH_IMAGE_KEYS
             .into_iter()
@@ -2966,10 +2953,13 @@ mod tests {
             .add_node(
                 "RGB",
                 NodePayload::from_params(
-                    NodeParams::RgbColor {
+                    NodeParams::Color {
                         r: 0.0,
-                        g: 128.0,
-                        b: 255.0,
+                        g: 128.0 / 255.0,
+                        b: 1.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
                     },
                     false,
                 ),
@@ -3002,8 +2992,8 @@ mod tests {
         else {
             panic!("expected Finished");
         };
-        assert_eq!(full_dims, (64, 64));
-        assert_eq!((image.width, image.height), (32, 32));
+        assert_eq!(full_dims, (512, 512));
+        assert_eq!((image.width, image.height), (256, 256));
         assert_eq!(&image.rgba[..4], &[0, 128, 255, 255]);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3575,10 +3565,13 @@ mod tests {
             .add_node(
                 "RGB",
                 NodePayload::from_params(
-                    NodeParams::RgbColor {
-                        r: 10.0,
-                        g: 20.0,
-                        b: 30.0,
+                    NodeParams::Color {
+                        r: 10.0 / 255.0,
+                        g: 20.0 / 255.0,
+                        b: 30.0 / 255.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
                     },
                     false,
                 ),
@@ -4202,8 +4195,8 @@ mod tests {
             .unwrap();
         let color = doc
             .add_node(
-                "RGB",
-                NodePayload::new(NodeKind::RgbColor),
+                "Color",
+                NodePayload::new(NodeKind::Color),
                 Transform2D::IDENTITY,
                 Some(group),
             )
@@ -4736,5 +4729,94 @@ mod tests {
         assert_eq!((res3.width, res3.height), (120, 80));
         let br = ((79 * 120) + 119) * 4;
         assert_eq!(&res3.rgba[br..br + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn if_else_image_evaluates_only_active_branch() {
+        let mut doc = Document::new();
+        let cond = doc
+            .add_node(
+                "Cond",
+                NodePayload::from_params(NodeParams::Boolean { value: true }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let green = doc
+            .add_node(
+                "Green",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 0.0,
+                        g: 1.0,
+                        b: 0.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: Default::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let broken = doc
+            .add_node(
+                "Broken",
+                NodePayload::from_params(
+                    NodeParams::ImageInput {
+                        source: "Z:\\definitely_missing_duckx_if_else_test.png".to_string(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let sw = doc
+            .add_node(
+                "Switch",
+                NodePayload::from_params(
+                    NodeParams::IfElse {
+                        data_type: SocketType::Image,
+                        condition: false,
+                        true_value: duckx_core::GroupPortValue::None,
+                        false_value: duckx_core::GroupPortValue::None,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        doc.connect(cond, SocketKey::VALUE, sw, SocketKey::CONDITION)
+            .unwrap();
+        doc.connect(green, SocketKey::IMAGE, sw, SocketKey::TRUE)
+            .unwrap();
+        doc.connect(broken, SocketKey::IMAGE, sw, SocketKey::FALSE)
+            .unwrap();
+        doc.connect(sw, SocketKey::RESULT, out, SocketKey::IMAGE)
+            .unwrap();
+
+        // Active branch is `green` — broken `false` branch must NOT be collected into the snapshot.
+        let snap = NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None)
+            .expect("capture should succeed");
+        assert!(snap.load_errors.is_empty(), "inactive broken branch leaked");
+        let mut engine = NodeEvalEngine::new();
+        let (job, _) = engine.submit(NodeJobLane::Preview, snap);
+        let res = match drain_until_done(&mut engine, out, job) {
+            NodeEvalEvent::Finished { image, .. } => image,
+            other => panic!("expected Finished, got {other:?}"),
+        };
+        assert_eq!(&res.rgba[0..4], &[0, 255, 0, 255]);
     }
 }

@@ -20,15 +20,16 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
     BlendMode, BokehShape, ChannelMode, ClampMode, ColorRampColorMode, ColorRampHueInterpolation,
-    ColorRampInterpolation, ColorRampParams, ColorRampStop, CustomNodeData,
-    DEFAULT_COLOR_RAMP_FACTOR, Document, FilterMode, GroupPort,
+    ColorRampInterpolation, ColorRampParams, ColorRampStop, CompareDataType, CompareOp,
+    CompareVecMode, CustomNodeData,
+    DEFAULT_COLOR_RAMP_FACTOR, DEFAULT_COMPARE_EPSILON, Document, FilterMode, GroupPort,
     GroupPortNumberConfig, GroupPortValue, LensEffects, LogicOp, MapRangeInterpolation, MathOp,
     NodeGroupData, NodeKind,
     NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric,
     NoiseParams, OutputSettings, Payload, PreviewResolution, RASTER_SCALE_DEFAULT, ResizeFilter,
     ResizeFit, SocketDir, SocketKey, SocketType, TileSizeMode, VectorMathOp, VectorSpace,
     VectorXyMode, WorleyFeature,
-    default_blend_layer_name, sanitize_raster_scale,
+    default_blend_layer_name, sanitize_compare_epsilon, sanitize_raster_scale,
 };
 use crate::io::{
     DocumentMeta, FileComicNode, FilePayload, IoError, SaveOptions, SavedView,
@@ -401,14 +402,6 @@ pub(crate) struct V2SourceParams {
     pub(crate) source: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct V2RgbParams {
-    pub(crate) r: f32,
-    pub(crate) g: f32,
-    pub(crate) b: f32,
-}
-
 fn default_color_channel_half() -> f32 {
     0.5
 }
@@ -757,10 +750,82 @@ pub(crate) struct V2VectorParams {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct V2BooleanParams {
+    #[serde(default)]
+    pub(crate) value: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct V2LogicParams {
     pub(crate) op: String,
     pub(crate) a: bool,
     pub(crate) b: bool,
+}
+
+fn default_compare_data_type() -> String {
+    CompareDataType::Number.as_str().to_string()
+}
+fn default_compare_op() -> String {
+    CompareOp::GreaterThan.as_str().to_string()
+}
+fn default_compare_vec_mode() -> String {
+    CompareVecMode::ElementWise.as_str().to_string()
+}
+fn default_compare_epsilon() -> f32 {
+    DEFAULT_COMPARE_EPSILON
+}
+fn default_color_white() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+fn default_color_black() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2CompareParams {
+    #[serde(default = "default_compare_data_type")]
+    pub(crate) data_type: String,
+    #[serde(default = "default_compare_op")]
+    pub(crate) op: String,
+    #[serde(default = "default_compare_vec_mode")]
+    pub(crate) vec_mode: String,
+    #[serde(default = "default_compare_epsilon")]
+    pub(crate) epsilon: f32,
+    #[serde(default)]
+    pub(crate) a_num: f32,
+    #[serde(default)]
+    pub(crate) b_num: f32,
+    #[serde(default)]
+    pub(crate) a_vec: [f32; 2],
+    #[serde(default)]
+    pub(crate) b_vec: [f32; 2],
+    #[serde(default = "default_color_white")]
+    pub(crate) a_color: [f32; 4],
+    #[serde(default = "default_color_black")]
+    pub(crate) b_color: [f32; 4],
+    #[serde(default)]
+    pub(crate) a_text: String,
+    #[serde(default)]
+    pub(crate) b_text: String,
+}
+
+fn default_if_else_type() -> String {
+    SocketType::Image.as_str().to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2IfElseParams {
+    #[serde(default = "default_if_else_type")]
+    pub(crate) data_type: String,
+    #[serde(default)]
+    pub(crate) condition: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) true_value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) false_value: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1212,15 +1277,6 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize blank"),
             None,
         ),
-        NodeParams::RgbColor { r, g, b } => (
-            serde_json::to_value(V2RgbParams {
-                r: *r,
-                g: *g,
-                b: *b,
-            })
-            .expect("serialize rgb"),
-            None,
-        ),
         NodeParams::Color {
             r,
             g,
@@ -1480,6 +1536,10 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize vector_xy"),
             None,
         ),
+        NodeParams::Boolean { value } => (
+            serde_json::to_value(V2BooleanParams { value: *value }).expect("serialize boolean"),
+            None,
+        ),
         NodeParams::Logic { op, a, b } => (
             serde_json::to_value(V2LogicParams {
                 op: op.as_str().to_string(),
@@ -1487,6 +1547,52 @@ pub(crate) fn node_to_serde_parts(
                 b: *b,
             })
             .expect("serialize logic"),
+            None,
+        ),
+        NodeParams::Compare {
+            data_type,
+            op,
+            vec_mode,
+            epsilon,
+            a_num,
+            b_num,
+            a_vec,
+            b_vec,
+            a_color,
+            b_color,
+            a_text,
+            b_text,
+        } => (
+            serde_json::to_value(V2CompareParams {
+                data_type: data_type.as_str().to_string(),
+                op: op.as_str().to_string(),
+                vec_mode: vec_mode.as_str().to_string(),
+                epsilon: *epsilon,
+                a_num: *a_num,
+                b_num: *b_num,
+                a_vec: *a_vec,
+                b_vec: *b_vec,
+                a_color: *a_color,
+                b_color: *b_color,
+                a_text: a_text.clone(),
+                b_text: b_text.clone(),
+            })
+            .expect("serialize compare"),
+            None,
+        ),
+        NodeParams::IfElse {
+            data_type,
+            condition,
+            true_value,
+            false_value,
+        } => (
+            serde_json::to_value(V2IfElseParams {
+                data_type: data_type.as_str().to_string(),
+                condition: *condition,
+                true_value: group_port_value_to_v2(true_value),
+                false_value: group_port_value_to_v2(false_value),
+            })
+            .expect("serialize if_else"),
             None,
         ),
         NodeParams::CreateOutline { split_by_color } => (
@@ -1685,14 +1791,6 @@ pub(crate) fn node_from_serde_parts(
                 g: p.g,
                 b: p.b,
                 gradient: blank_gradient_from_v2(p.gradient),
-            }
-        }
-        NodeKind::RgbColor => {
-            let p: V2RgbParams = serde_json::from_value(params_val)?;
-            NodeParams::RgbColor {
-                r: p.r,
-                g: p.g,
-                b: p.b,
             }
         }
         NodeKind::Color => {
@@ -1960,10 +2058,54 @@ pub(crate) fn node_from_serde_parts(
             let _: V2EmptyParams = serde_json::from_value(params_val).unwrap_or(V2EmptyParams {});
             NodeParams::GroupOutput
         }
+        NodeKind::Boolean => {
+            let p: V2BooleanParams = serde_json::from_value(params_val)?;
+            NodeParams::Boolean { value: p.value }
+        }
         NodeKind::Logic => {
             let p: V2LogicParams = serde_json::from_value(params_val)?;
             let op = LogicOp::parse(&p.op).ok_or(IoError::Invalid("unknown logic op"))?;
             NodeParams::Logic { op, a: p.a, b: p.b }
+        }
+        NodeKind::Compare => {
+            let p: V2CompareParams = serde_json::from_value(params_val)?;
+            let data_type = CompareDataType::parse(&p.data_type)
+                .ok_or(IoError::Invalid("unknown compare data type"))?;
+            let op = CompareOp::parse(&p.op).ok_or(IoError::Invalid("unknown compare op"))?;
+            let vec_mode = CompareVecMode::parse(&p.vec_mode)
+                .ok_or(IoError::Invalid("unknown compare vec mode"))?;
+            NodeParams::Compare {
+                data_type,
+                op,
+                vec_mode,
+                epsilon: sanitize_compare_epsilon(p.epsilon),
+                a_num: p.a_num,
+                b_num: p.b_num,
+                a_vec: p.a_vec,
+                b_vec: p.b_vec,
+                a_color: p.a_color,
+                b_color: p.b_color,
+                a_text: p.a_text,
+                b_text: p.b_text,
+            }
+        }
+        NodeKind::IfElse => {
+            let p: V2IfElseParams = serde_json::from_value(params_val)?;
+            let mut data_type = SocketType::parse(&p.data_type)
+                .ok_or(IoError::Invalid("unknown if_else data type"))?;
+            if !SocketType::ALL_USER_TYPES.contains(&data_type) {
+                data_type = SocketType::Image;
+            }
+            let mut true_value = group_port_value_from_v2(data_type, p.true_value);
+            let mut false_value = group_port_value_from_v2(data_type, p.false_value);
+            crate::data::sanitize_group_port_value_for_type(data_type, &mut true_value);
+            crate::data::sanitize_group_port_value_for_type(data_type, &mut false_value);
+            NodeParams::IfElse {
+                data_type,
+                condition: p.condition,
+                true_value,
+                false_value,
+            }
         }
         NodeKind::NodeGroup => {
             let parsed: V2GroupParams = serde_json::from_value(params_val).unwrap_or_default();

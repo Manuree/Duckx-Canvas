@@ -474,6 +474,8 @@ pub struct DocumentInspect {
 pub struct NodeCatalogEntry {
     pub kind: String,
     pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcategory: Option<String>,
     pub label: String,
     pub default_params: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -746,6 +748,7 @@ pub fn node_catalog() -> Vec<NodeCatalogEntry> {
             NodeCatalogEntry {
                 kind: nk.as_str().to_string(),
                 category: nk.category().as_str().to_string(),
+                subcategory: nk.subcategory().map(|s| s.as_str().to_string()),
                 label: nk.default_title().to_string(),
                 default_params,
                 output_defaults,

@@ -24,64 +24,6 @@ impl Editor {
             NodeParams::ColorRamp(ramp) => {
                 card = self.populate_color_ramp_card(card, ctx, ramp);
             }
-            NodeParams::RgbColor { r, g, b } => {
-                let (r, g, b) = (*r, *g, *b);
-                let eff_r = effective_scalar_input(doc, obj_id, SocketKey::R, r);
-                let eff_g = effective_scalar_input(doc, obj_id, SocketKey::G, g);
-                let eff_b = effective_scalar_input(doc, obj_id, SocketKey::BL, b);
-                let v_r = view.clone();
-                let v_g = view.clone();
-                let v_b = view.clone();
-                card = card
-                    .child(
-                        NodeField::float(SocketKey::R.as_str(), eff_r, 0.0..=255.0)
-                            .label("R")
-                            .step(1.0)
-                            .precision(0)
-                            .on_change(move |next, _, cx| {
-                                v_r.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::RgbColor { r: next, g, b },
-                                        true,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(
-                        NodeField::float(SocketKey::G.as_str(), eff_g, 0.0..=255.0)
-                            .label("G")
-                            .step(1.0)
-                            .precision(0)
-                            .on_change(move |next, _, cx| {
-                                v_g.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::RgbColor { r, g: next, b },
-                                        true,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(
-                        NodeField::float(SocketKey::BL.as_str(), eff_b, 0.0..=255.0)
-                            .label("B")
-                            .step(1.0)
-                            .precision(0)
-                            .on_change(move |next, _, cx| {
-                                v_b.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::RgbColor { r, g, b: next },
-                                        true,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    );
-            }
             NodeParams::Channels {
                 mode,
                 custom_channels,
@@ -1279,72 +1221,17 @@ impl Editor {
                         .socket_type(SocketTypeUi::Number),
                 );
             }
-            NodeParams::Logic { op, a, b } => {
-                let (op, a, b) = (*op, *a, *b);
-                let idx = LogicOp::ALL.iter().position(|m| *m == op).unwrap_or(0);
-                let evaluated =
-                    scalar_display(doc.eval_lightweight_output(obj_id, SocketKey::RESULT));
-                let vo = view.clone();
-                let va = view.clone();
-                let vb = view.clone();
-                card = card
-                    .child(
-                        NodeField::segmented(
-                            "op",
-                            LogicOp::ALL
-                                .iter()
-                                .map(|m| SegmentedOption::new(m.label()))
-                                .collect(),
-                            idx,
-                        )
-                        .label("Op")
-                        .show_label(false)
-                        .on_select(move |next_idx, _, cx| {
-                            if let Some(&next_op) = LogicOp::ALL.get(next_idx) {
-                                vo.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::Logic { op: next_op, a, b },
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                    )
-                    .child(
-                        NodeField::bool(SocketKey::A.as_str(), a)
-                            .label("A")
-                            .on_change(move |next, _, cx| {
-                                va.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::Logic { op, a: next, b },
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(
-                        NodeField::bool(SocketKey::B.as_str(), b)
-                            .label("B")
-                            .on_change(move |next, _, cx| {
-                                vb.update(cx, |this, cx| {
-                                    this.set_node_params(
-                                        obj_id,
-                                        NodeParams::Logic { op, a, b: next },
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(
-                        NodeField::display("result", evaluated)
-                            .label("Out")
-                            .socket_type(SocketTypeUi::Bool),
-                    );
+            NodeParams::Boolean { .. } => {
+                card = self.populate_boolean_card(card, obj_id, &node.params, &view);
+            }
+            NodeParams::Logic { .. } => {
+                card = self.populate_logic_card(card, obj_id, &node.params, doc, &view);
+            }
+            NodeParams::Compare { .. } => {
+                card = self.populate_compare_card(card, obj_id, &node.params, doc, &view);
+            }
+            NodeParams::IfElse { .. } => {
+                card = self.populate_if_else_card(card, obj_id, &node.params, doc, &view);
             }
             NodeParams::GroupInput | NodeParams::GroupOutput => {
                 let ports = nearest_node_group_parent(doc, obj_id)

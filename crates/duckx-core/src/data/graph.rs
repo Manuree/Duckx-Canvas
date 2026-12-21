@@ -103,6 +103,29 @@ fn parse_blank_background(text: &str) -> Option<BlankBackground> {
 
 const MAX_PIXEL_DIM: u32 = 16_384;
 
+fn inline_port_value_to_scalar(
+    data_type: crate::SocketType,
+    value: &crate::GroupPortValue,
+) -> Option<ScalarValue> {
+    match (data_type, value) {
+        (crate::SocketType::Number, crate::GroupPortValue::Number(v)) => {
+            Some(ScalarValue::Number(*v))
+        }
+        (crate::SocketType::Number, _) => Some(ScalarValue::Number(0.0)),
+        (crate::SocketType::Bool, crate::GroupPortValue::Bool(b)) => Some(ScalarValue::Bool(*b)),
+        (crate::SocketType::Bool, _) => Some(ScalarValue::Bool(false)),
+        (crate::SocketType::Text, crate::GroupPortValue::Text(s)) => {
+            Some(ScalarValue::Text(s.clone()))
+        }
+        (crate::SocketType::Text, _) => Some(ScalarValue::Text(String::new())),
+        (crate::SocketType::Vec2, crate::GroupPortValue::Vec2([x, y])) => {
+            Some(ScalarValue::Vec2(*x, *y))
+        }
+        (crate::SocketType::Vec2, _) => Some(ScalarValue::Vec2(0.0, 0.0)),
+        _ => None,
+    }
+}
+
 fn clamp_pixel_dim(value: f32) -> u32 {
     if !value.is_finite() {
         return 1;
@@ -541,6 +564,20 @@ impl Document {
                     }
                     continue;
                 }
+                if let Payload::Node(n) = &payload
+                    && let NodeParams::IfElse { condition, .. } = n.params
+                {
+                    let cond = self.eval_if_else_condition(conn.to_object, condition);
+                    let active_branch = if cond {
+                        SocketKey::TRUE
+                    } else {
+                        SocketKey::FALSE
+                    };
+                    if conn.to_socket == active_branch {
+                        queue.push_back((conn.to_object, SocketKey::RESULT));
+                    }
+                    continue;
+                }
                 if conn.to_socket == wanted_socket && accept(&payload) {
                     targets.push(conn.to_object);
                 }
@@ -621,6 +658,24 @@ impl Document {
                     Some(crate::Rgba { r, g, b, a })
                 }
                 NodeParams::NodeGroup(data) => data.port(sock).and_then(|port| port.default_rgba()),
+                NodeParams::IfElse {
+                    data_type: crate::SocketType::Color,
+                    condition,
+                    true_value,
+                    false_value,
+                } if sock == SocketKey::RESULT => {
+                    let cond = self.eval_if_else_condition(obj, *condition);
+                    let branch = if cond { true_value } else { false_value };
+                    match branch {
+                        crate::GroupPortValue::Color([r, g, b, a]) => Some(crate::Rgba::new(
+                            r.clamp(0.0, 1.0),
+                            g.clamp(0.0, 1.0),
+                            b.clamp(0.0, 1.0),
+                            a.clamp(0.0, 1.0),
+                        )),
+                        _ => Some(crate::Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                    }
+                }
                 _ => None,
             },
             _ => None,
@@ -720,7 +775,7 @@ impl Document {
         let (src, sock) = self.effective_input(id, socket)?;
         self.eval_lightweight_output(src, sock)
     }
-    fn eval_lightweight_inner(
+    pub(crate) fn eval_lightweight_inner(
         &self,
         id: ObjectId,
         socket: SocketKey,
@@ -870,10 +925,111 @@ impl Document {
                             .sum();
                         Some(ScalarValue::Number(total))
                     }
+                    (NodeParams::Boolean { value }, key) if key == SocketKey::VALUE => {
+                        Some(ScalarValue::Bool(*value))
+                    }
                     (NodeParams::Logic { op, a, b }, key) if key == SocketKey::RESULT => {
                         let a_val = self.eval_bool_input(id, SocketKey::A, *a, stack);
-                        let b_val = self.eval_bool_input(id, SocketKey::B, *b, stack);
+                        let b_val = if op.arity() == 1 {
+                            false
+                        } else {
+                            self.eval_bool_input(id, SocketKey::B, *b, stack)
+                        };
                         Some(ScalarValue::Bool(op.eval(a_val, b_val)))
+                    }
+                    (
+                        NodeParams::Compare {
+                            data_type,
+                            op,
+                            vec_mode,
+                            epsilon,
+                            a_num,
+                            b_num,
+                            a_vec,
+                            b_vec,
+                            a_color,
+                            b_color,
+                            a_text,
+                            b_text,
+                        },
+                        key,
+                    ) if key == SocketKey::RESULT => {
+                        let eps = if op.uses_epsilon(*data_type) {
+                            self.eval_number_input(id, SocketKey::EPSILON, *epsilon, stack)
+                        } else {
+                            *epsilon
+                        };
+                        let res = match data_type {
+                            crate::CompareDataType::Number => {
+                                let av = self.eval_number_input(id, SocketKey::A, *a_num, stack);
+                                let bv = self.eval_number_input(id, SocketKey::B, *b_num, stack);
+                                crate::eval_compare_number(*op, av, bv, eps)
+                            }
+                            crate::CompareDataType::Vec2 => {
+                                let av = self.eval_vec2_input(
+                                    id,
+                                    SocketKey::A,
+                                    (a_vec[0], a_vec[1]),
+                                    stack,
+                                );
+                                let bv = self.eval_vec2_input(
+                                    id,
+                                    SocketKey::B,
+                                    (b_vec[0], b_vec[1]),
+                                    stack,
+                                );
+                                crate::eval_compare_vec2(*op, *vec_mode, av, bv, eps)
+                            }
+                            crate::CompareDataType::Color => {
+                                let av = self
+                                    .effective_input(id, SocketKey::A)
+                                    .and_then(|(src, sock)| self.eval_color_output(src, sock))
+                                    .map(|c| [c.r, c.g, c.b, c.a])
+                                    .unwrap_or(*a_color);
+                                let bv = self
+                                    .effective_input(id, SocketKey::B)
+                                    .and_then(|(src, sock)| self.eval_color_output(src, sock))
+                                    .map(|c| [c.r, c.g, c.b, c.a])
+                                    .unwrap_or(*b_color);
+                                crate::eval_compare_color(*op, av, bv, eps)
+                            }
+                            crate::CompareDataType::Text => {
+                                let av = self
+                                    .wired_text(id, SocketKey::A, stack)
+                                    .unwrap_or_else(|| a_text.clone());
+                                let bv = self
+                                    .wired_text(id, SocketKey::B, stack)
+                                    .unwrap_or_else(|| b_text.clone());
+                                crate::eval_compare_text(*op, &av, &bv)
+                            }
+                        };
+                        Some(ScalarValue::Bool(res))
+                    }
+                    (
+                        NodeParams::IfElse {
+                            data_type,
+                            condition,
+                            true_value,
+                            false_value,
+                        },
+                        key,
+                    ) if key == SocketKey::RESULT => {
+                        let cond = self.eval_if_else_condition_inner(id, *condition, stack);
+                        let (branch_key, inline) = if cond {
+                            (SocketKey::TRUE, true_value)
+                        } else {
+                            (SocketKey::FALSE, false_value)
+                        };
+                        if let Some((from_object, from_socket)) =
+                            self.effective_input(id, branch_key)
+                        {
+                            if from_object == id && from_socket == key {
+                                return inline_port_value_to_scalar(*data_type, inline);
+                            }
+                            self.eval_lightweight_inner(from_object, from_socket, stack)
+                        } else {
+                            inline_port_value_to_scalar(*data_type, inline)
+                        }
                     }
                     (NodeParams::VectorXy { mode, x, y }, key) => {
                         let (vx, vy) = match mode {
@@ -1264,8 +1420,20 @@ impl Document {
                         .resolve_blank(id, &node.params, stack)?
                         .blank_pixel_size(),
                     NodeParams::Rasterize { scale } => self.rasterize_output_size(id, *scale),
-                    NodeParams::RgbColor { .. } => Some((64, 64)),
                     NodeParams::Color { .. } => Some((512, 512)),
+                    NodeParams::IfElse {
+                        data_type: crate::SocketType::Image,
+                        condition,
+                        ..
+                    } => {
+                        let cond = self.eval_if_else_condition(id, *condition);
+                        let branch = if cond {
+                            SocketKey::TRUE
+                        } else {
+                            SocketKey::FALSE
+                        };
+                        self.eval_wired_image_full_dims(id, branch, stack)
+                    }
                     NodeParams::ColorRamp(_) => self
                         .eval_wired_image_full_dims(id, SocketKey::FACTOR, stack)
                         .or(Some((512, 512))),
@@ -2105,7 +2273,8 @@ use crate::data::node_payload::{
 
     #[test]
     fn scalar_nodes_pass_wires_and_image_input_reports_pixels() {
-use crate::data::node_payload::{ImageInputSource, LogicOp, VectorXyMode};
+use crate::data::bool_nodes::LogicOp;
+use crate::data::node_payload::{ImageInputSource, VectorXyMode};
 
         let mut doc = Document::new();
         let vx = doc
@@ -3072,6 +3241,150 @@ use crate::data::node_payload::{BlankBackground, BlankGradient, BlankUnit};
         assert_eq!(doc.eval_image_full_dims(color, &mut stack), Some((512, 512)));
         let mut stack = HashSet::new();
         assert_eq!(doc.eval_image_full_dims(ramp, &mut stack), Some((512, 512)));
+    }
+
+    #[test]
+    fn boolean_logic_compare_and_if_else_eval() {
+        use crate::data::bool_nodes::{CompareDataType, CompareOp, CompareVecMode, LogicOp};
+        use crate::data::node_payload::GroupPortValue;
+
+        let mut doc = Document::new();
+        let b_true = doc
+            .add_node(
+                "True",
+                NodePayload::from_params(NodeParams::Boolean { value: true }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let b_false = doc
+            .add_node(
+                "False",
+                NodePayload::from_params(NodeParams::Boolean { value: false }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let not_node = doc
+            .add_node(
+                "Not",
+                NodePayload::from_params(
+                    NodeParams::Logic {
+                        op: LogicOp::Not,
+                        a: false,
+                        b: true,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(b_true, SocketKey::VALUE, not_node, SocketKey::A)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(not_node, SocketKey::RESULT),
+            Some(ScalarValue::Bool(false))
+        );
+        assert!(
+            doc.get_socket(not_node, SocketKey::B, SocketDir::In)
+                .is_none()
+        );
+
+        let cmp_num = doc
+            .add_node(
+                "CmpNum",
+                NodePayload::from_params(
+                    NodeParams::Compare {
+                        data_type: CompareDataType::Number,
+                        op: CompareOp::Equal,
+                        vec_mode: CompareVecMode::ElementWise,
+                        epsilon: 0.01,
+                        a_num: 1.0,
+                        b_num: 1.005,
+                        a_vec: [0.0, 0.0],
+                        b_vec: [0.0, 0.0],
+                        a_color: [1.0, 1.0, 1.0, 1.0],
+                        b_color: [0.0, 0.0, 0.0, 1.0],
+                        a_text: String::new(),
+                        b_text: String::new(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(cmp_num, SocketKey::RESULT),
+            Some(ScalarValue::Bool(true))
+        );
+
+        // IfElse (Number) switching between inline and wired branches
+        let v10 = doc
+            .add_node(
+                "Ten",
+                NodePayload::from_params(NodeParams::Value { value: 10.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let if_num = doc
+            .add_node(
+                "IfNum",
+                NodePayload::from_params(
+                    NodeParams::IfElse {
+                        data_type: SocketType::Number,
+                        condition: false,
+                        true_value: GroupPortValue::Number(0.0),
+                        false_value: GroupPortValue::Number(42.0),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(v10, SocketKey::VALUE, if_num, SocketKey::TRUE)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(if_num, SocketKey::RESULT),
+            Some(ScalarValue::Number(42.0))
+        );
+        doc.connect(b_true, SocketKey::VALUE, if_num, SocketKey::CONDITION)
+            .unwrap();
+        assert_eq!(
+            doc.eval_lightweight_output(if_num, SocketKey::RESULT),
+            Some(ScalarValue::Number(10.0))
+        );
+
+        // IfElse (Color) with inline values
+        let if_col = doc
+            .add_node(
+                "IfCol",
+                NodePayload::from_params(
+                    NodeParams::IfElse {
+                        data_type: SocketType::Color,
+                        condition: true,
+                        true_value: GroupPortValue::Color([1.0, 0.0, 0.0, 1.0]),
+                        false_value: GroupPortValue::Color([0.0, 0.0, 1.0, 1.0]),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            doc.eval_color_output(if_col, SocketKey::RESULT),
+            Some(crate::Rgba::new(1.0, 0.0, 0.0, 1.0))
+        );
+        doc.connect(b_false, SocketKey::VALUE, if_col, SocketKey::CONDITION)
+            .unwrap();
+        assert_eq!(
+            doc.eval_color_output(if_col, SocketKey::RESULT),
+            Some(crate::Rgba::new(0.0, 0.0, 1.0, 1.0))
+        );
     }
 
 }

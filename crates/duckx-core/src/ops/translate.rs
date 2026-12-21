@@ -125,6 +125,7 @@ impl ResizeHandle {
 struct DuplicateDrag {
     original_selection: Vec<ObjectId>,
     clones: Vec<ObjectId>,
+    connections: Vec<ConnectionId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,14 +180,30 @@ impl TranslateModal {
             document.set_transform(*id, *baseline);
         }
         let original_selection: Vec<ObjectId> = context.selection().iter().collect();
-        let selected: HashSet<ObjectId> = self.baselines.iter().map(|(id, _)| *id).collect();
+        let mut move_set: HashSet<ObjectId> = self.baselines.iter().map(|(id, _)| *id).collect();
+        move_set.extend(document.flows_between(&move_set));
+
+        let mut expanded: Vec<ObjectId> = move_set.iter().copied().collect();
+        let mut cursor = 0;
+        while cursor < expanded.len() {
+            let id = expanded[cursor];
+            if crate::data::is_node_group(document, id) {
+                for child in document.children(id) {
+                    if !expanded.contains(&child) {
+                        expanded.push(child);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        let all_sources_set: HashSet<ObjectId> = expanded.into_iter().collect();
         let sources: Vec<ObjectId> = document
             .stack_order()
             .into_iter()
-            .filter(|id| selected.contains(id))
+            .filter(|id| all_sources_set.contains(id))
             .collect();
         let mut clones = Vec::with_capacity(sources.len());
-        let mut clone_baselines = Vec::with_capacity(sources.len());
+        let mut clone_baselines = Vec::with_capacity(move_set.len());
         let mut source_to_clone = std::collections::HashMap::with_capacity(sources.len());
         for source in sources {
             let Some(clone) = document.clone_object(source) else {
@@ -204,9 +221,17 @@ impl TranslateModal {
             };
             source_to_clone.insert(source, clone);
             clones.push(clone);
-            clone_baselines.push((clone, baseline));
+            if move_set.contains(&source) {
+                clone_baselines.push((clone, baseline));
+            }
         }
         for (&source, &clone) in &source_to_clone {
+            if let Some(Payload::Flow(mut flow)) = document.object_payload(clone) {
+                flow.remap_targets(None, Vec2::ZERO, |target| {
+                    Some(source_to_clone.get(&target).copied().unwrap_or(target))
+                });
+                document.replace_payload(clone, Payload::Flow(flow));
+            }
             let parent = document.object(source).and_then(|object| object.parent());
             if let Some(parent) = parent
                 && let Some(&mapped) = source_to_clone.get(&parent)
@@ -214,6 +239,31 @@ impl TranslateModal {
                 let _ = document.set_parent(clone, Some(mapped));
             }
         }
+        document.retarget_cloned_group_ports(&source_to_clone);
+
+        let internal_specs: Vec<_> = document
+            .connections_touching(&all_sources_set)
+            .into_iter()
+            .filter(|(_, conn)| {
+                source_to_clone.contains_key(&conn.from_object)
+                    && source_to_clone.contains_key(&conn.to_object)
+            })
+            .map(|(_, conn)| {
+                (
+                    source_to_clone[&conn.from_object],
+                    conn.from_socket,
+                    source_to_clone[&conn.to_object],
+                    conn.to_socket,
+                )
+            })
+            .collect();
+        let mut connections = Vec::with_capacity(internal_specs.len());
+        for (from_obj, from_sock, to_obj, to_sock) in internal_specs {
+            if let Ok(cid) = document.connect(from_obj, from_sock, to_obj, to_sock) {
+                connections.push(cid);
+            }
+        }
+
         context.selection_mut().clear();
         for &original in &original_selection {
             if let Some(&clone) = source_to_clone.get(&original) {
@@ -224,11 +274,15 @@ impl TranslateModal {
         self.duplicated = Some(DuplicateDrag {
             original_selection,
             clones,
+            connections,
         });
     }
 
     fn restore(&self, session: &mut Session) {
         if let Some(dup) = &self.duplicated {
+            for &cid in &dup.connections {
+                session.document.disconnect(cid);
+            }
             for &clone in &dup.clones {
                 session.document.remove_object(clone);
             }
@@ -1527,15 +1581,19 @@ impl Session {
         let mut deltas = Vec::new();
         let kind = match modal {
             ActiveModalOp::Translate(modal) => {
-                let single_moved_id = if let Some(dup) = &modal.duplicated {
-                    (dup.clones.len() == 1).then(|| dup.clones[0])
-                } else {
-                    (modal.baselines.len() == 1).then(|| modal.baselines[0].0)
-                };
+                let single_moved_id = (modal.baselines.len() == 1).then(|| modal.baselines[0].0);
                 let kind = if let Some(dup) = modal.duplicated {
                     for id in dup.clones {
                         if let Some(state) = self.document.snapshot(id) {
                             deltas.push(ObjectDelta::Add { id, state });
+                        }
+                    }
+                    for cid in dup.connections {
+                        if let Some(connection) = self.document.connection(cid) {
+                            deltas.push(ObjectDelta::Connect {
+                                id: cid,
+                                connection,
+                            });
                         }
                     }
                     CommittedEdit::ObjectDuplicate
@@ -4345,5 +4403,319 @@ mod tests {
             )
         );
         assert!(session.modal_confirm().is_done());
+    }
+
+    #[test]
+    fn alt_drag_multiple_connected_nodes_clones_internal_wires_and_undoes() {
+        use crate::data::{NodeKind, NodePayload, SocketKey};
+        use crate::ops::ConnectSockets;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let add_n = |s: &mut Session, kind: NodeKind, at: Vec2| -> ObjectId {
+            let OpResult::Done(id) = s.exec(AddObject {
+                name: kind.default_title().into(),
+                object: NewObject::Node(NodePayload::new(kind)),
+                transform: Transform2D {
+                    translation: at,
+                    ..Transform2D::IDENTITY
+                },
+                parent: None,
+            }) else {
+                panic!("add node failed");
+            };
+            id
+        };
+        let upstream = add_n(&mut session, NodeKind::ImageInput, Vec2::new(0.0, 0.0));
+        let invert = add_n(&mut session, NodeKind::Invert, Vec2::new(200.0, 0.0));
+        let output = add_n(&mut session, NodeKind::ImageOutput, Vec2::new(400.0, 0.0));
+        let wire_ext = session.exec(ConnectSockets {
+            from_object: upstream,
+            from_socket: SocketKey::IMAGE,
+            to_object: invert,
+            to_socket: SocketKey::IMAGE,
+        });
+        assert!(wire_ext.is_done());
+        let wire_int = session.exec(ConnectSockets {
+            from_object: invert,
+            from_socket: SocketKey::IMAGE,
+            to_object: output,
+            to_socket: SocketKey::IMAGE,
+        });
+        assert!(wire_int.is_done());
+
+        session.select_set([invert, output]);
+        let hist_before = session.history().len();
+        let origin = session
+            .context()
+            .viewport()
+            .world_to_screen(Vec2::new(220.0, 20.0));
+        assert!(session.invoke_translate(origin).is_done());
+        assert!(
+            session
+                .modal_update_keys(
+                    Vec2::new(origin.x, origin.y + 120.0),
+                    HandleKeys {
+                        shift: false,
+                        control: false,
+                        alt: true,
+                    },
+                )
+                .is_done()
+        );
+
+        let clones: Vec<ObjectId> = session.selection().iter().collect();
+        assert_eq!(clones.len(), 2);
+        let c_invert = clones[0];
+        let c_output = clones[1];
+        assert_ne!(c_invert, invert);
+        assert_ne!(c_output, output);
+        assert_eq!(session.document().object_count(), 5);
+        // Live during drag: internal wire cloned, external wire stays on original only.
+        assert_eq!(session.document().connection_count(), 3);
+        assert!(
+            session
+                .document()
+                .connections_from(c_invert)
+                .iter()
+                .any(|(_, c)| c.to_object == c_output)
+        );
+        assert!(session.document().connections_to(c_invert).is_empty());
+
+        assert!(session.modal_confirm().is_done());
+        assert_eq!(session.history().len(), hist_before + 1);
+        assert_eq!(
+            session.history().last_edit(),
+            Some(CommittedEdit::ObjectDuplicate)
+        );
+
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 3);
+        assert_eq!(session.document().connection_count(), 2);
+
+        assert!(session.redo());
+        assert_eq!(session.document().object_count(), 5);
+        assert_eq!(session.document().connection_count(), 3);
+        assert!(
+            session
+                .document()
+                .connections_from(c_invert)
+                .iter()
+                .any(|(_, c)| c.to_object == c_output)
+        );
+    }
+
+    #[test]
+    fn canceling_alt_drag_of_connected_nodes_removes_clones_and_wires() {
+        use crate::data::{NodeKind, NodePayload, SocketKey};
+        use crate::ops::ConnectSockets;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(a) = session.exec(AddObject {
+            name: "a".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageInput)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add a failed");
+        };
+        let OpResult::Done(b) = session.exec(AddObject {
+            name: "b".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageOutput)),
+            transform: Transform2D {
+                translation: Vec2::new(240.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add b failed");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: a,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: b,
+                    to_socket: SocketKey::IMAGE,
+                })
+                .is_done()
+        );
+
+        session.select_set([a, b]);
+        let hist_before = session.history().len();
+        assert!(session.invoke_translate(Vec2::new(50.0, 50.0)).is_done());
+        assert!(
+            session
+                .modal_update_keys(
+                    Vec2::new(50.0, 180.0),
+                    HandleKeys {
+                        shift: false,
+                        control: false,
+                        alt: true,
+                    },
+                )
+                .is_done()
+        );
+        assert_eq!(session.document().object_count(), 4);
+        assert_eq!(session.document().connection_count(), 2);
+
+        assert!(session.modal_cancel().is_done());
+        assert_eq!(session.document().object_count(), 2);
+        assert_eq!(session.document().connection_count(), 1);
+        assert_eq!(session.history().len(), hist_before);
+        let sel: Vec<ObjectId> = session.selection().iter().collect();
+        assert_eq!(sel, vec![a, b]);
+    }
+
+    #[test]
+    fn alt_drag_node_group_clones_children_wires_and_retargets_ports() {
+        use crate::data::{NodeKind, NodePayload, SocketKey};
+        use crate::ops::{ConnectSockets, GroupNodes};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(src) = session.exec(AddObject {
+            name: "src".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Value)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add src");
+        };
+        let OpResult::Done(m1) = session.exec(AddObject {
+            name: "m1".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Math)),
+            transform: Transform2D {
+                translation: Vec2::new(150.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add m1");
+        };
+        let OpResult::Done(m2) = session.exec(AddObject {
+            name: "m2".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Math)),
+            transform: Transform2D {
+                translation: Vec2::new(250.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add m2");
+        };
+        let OpResult::Done(out) = session.exec(AddObject {
+            name: "out".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Math)),
+            transform: Transform2D {
+                translation: Vec2::new(400.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add out");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: src,
+                    from_socket: SocketKey::VALUE,
+                    to_object: m1,
+                    to_socket: SocketKey::A,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: m1,
+                    from_socket: SocketKey::RESULT,
+                    to_object: m2,
+                    to_socket: SocketKey::A,
+                })
+                .is_done()
+        );
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: m2,
+                    from_socket: SocketKey::RESULT,
+                    to_object: out,
+                    to_socket: SocketKey::A,
+                })
+                .is_done()
+        );
+        let OpResult::Done(group) = session.exec(GroupNodes { ids: vec![m1, m2] }) else {
+            panic!("group nodes");
+        };
+        let _out_port = session
+            .document()
+            .node_group_data(group)
+            .unwrap()
+            .ports
+            .iter()
+            .find(|p| p.dir == crate::data::SocketDir::Out)
+            .unwrap()
+            .key;
+
+        let before_objects = session.document().object_count();
+        let before_conns = session.document().connection_count();
+        let before_children = session.document().children(group).len();
+        session.select_only(group);
+
+        assert!(session.invoke_translate(Vec2::new(100.0, 100.0)).is_done());
+        assert!(
+            session
+                .modal_update_keys(
+                    Vec2::new(100.0, 220.0),
+                    HandleKeys {
+                        shift: false,
+                        control: false,
+                        alt: true,
+                    },
+                )
+                .is_done()
+        );
+        let dup_group = session.selection().active().unwrap();
+        assert_ne!(dup_group, group);
+        assert_eq!(session.document().children(dup_group).len(), before_children);
+        assert_eq!(
+            session.document().object_count(),
+            before_objects + 1 + before_children
+        );
+        // Internal children did not shift with the outer group drag delta.
+        let dup_children = session.document().children(dup_group);
+        let orig_m1_pos = session.document().object(m1).unwrap().transform().translation;
+        let orig_m2_pos = session.document().object(m2).unwrap().transform().translation;
+        let dup_math_positions: Vec<Vec2> = dup_children
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    session.document().object_payload(id),
+                    Some(Payload::Node(n)) if n.kind() == NodeKind::Math
+                )
+            })
+            .map(|&id| session.document().object(id).unwrap().transform().translation)
+            .collect();
+        assert_eq!(dup_math_positions.len(), 2);
+        assert!(dup_math_positions.contains(&orig_m1_pos));
+        assert!(dup_math_positions.contains(&orig_m2_pos));
+        // Group port retargeted to cloned member.
+        let dup_child_keys: HashSet<String> = dup_children
+            .iter()
+            .map(|&id| session.document().object(id).unwrap().key().to_string())
+            .collect();
+        let dup_ports = session.document().node_group_data(dup_group).unwrap().ports;
+        assert!(dup_ports.iter().any(|p| dup_child_keys.contains(&p.member_key)));
+
+        assert!(session.modal_confirm().is_done());
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), before_objects);
+        assert_eq!(session.document().connection_count(), before_conns);
+
+        assert!(session.redo());
+        assert_eq!(
+            session.document().object_count(),
+            before_objects + 1 + before_children
+        );
+        assert_eq!(session.document().children(dup_group).len(), before_children);
     }
 }

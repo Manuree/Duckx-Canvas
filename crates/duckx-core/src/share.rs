@@ -16,13 +16,15 @@ use serde::{Deserialize, Serialize};
 use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
     BlendMode, BokehShape, ChannelMode, ColorRampColorMode, ColorRampHueInterpolation,
-    ColorRampInterpolation, ColorRampParams, ColorRampStop, CustomNodeData, Document, FilterMode,
+    ColorRampInterpolation, ColorRampParams, ColorRampStop, CompareDataType, CompareOp,
+    CompareVecMode, CustomNodeData, Document, FilterMode,
     GroupPort,
     ClampMode, GroupPortNumberConfig, GroupPortValue, ImageInputSource, LensEffects, LogicOp, MapRangeInterpolation, MathOp,
     NodeGroupData, NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal,
     NoiseKind, NoiseMetric, NoiseParams, OutputImageFormat, OutputSettings, Payload,
     PreviewResolution, ResizeFilter, ResizeFit, SocketDir, SocketKey, SocketType, TileSizeMode,
     VectorMathOp, VectorSpace, VectorXyMode, WorleyFeature, default_blend_layer_name, is_node_group,
+    sanitize_compare_epsilon,
 };
 use crate::math::Vec2;
 use crate::{ObjectId, SocketDef};
@@ -1506,6 +1508,11 @@ enum WireLogicOpV1 {
     Or,
     Xor,
     Nand,
+    Not,
+    Nor,
+    Xnor,
+    Imply,
+    Nimply,
 }
 
 impl From<LogicOp> for WireLogicOpV1 {
@@ -1515,6 +1522,11 @@ impl From<LogicOp> for WireLogicOpV1 {
             LogicOp::Or => Self::Or,
             LogicOp::Xor => Self::Xor,
             LogicOp::Nand => Self::Nand,
+            LogicOp::Not => Self::Not,
+            LogicOp::Nor => Self::Nor,
+            LogicOp::Xnor => Self::Xnor,
+            LogicOp::Imply => Self::Imply,
+            LogicOp::Nimply => Self::Nimply,
         }
     }
 }
@@ -1526,6 +1538,104 @@ impl From<WireLogicOpV1> for LogicOp {
             WireLogicOpV1::Or => Self::Or,
             WireLogicOpV1::Xor => Self::Xor,
             WireLogicOpV1::Nand => Self::Nand,
+            WireLogicOpV1::Not => Self::Not,
+            WireLogicOpV1::Nor => Self::Nor,
+            WireLogicOpV1::Xnor => Self::Xnor,
+            WireLogicOpV1::Imply => Self::Imply,
+            WireLogicOpV1::Nimply => Self::Nimply,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireCompareDataTypeV1 {
+    Number,
+    Vec2,
+    Color,
+    Text,
+}
+
+impl From<CompareDataType> for WireCompareDataTypeV1 {
+    fn from(v: CompareDataType) -> Self {
+        match v {
+            CompareDataType::Number => Self::Number,
+            CompareDataType::Vec2 => Self::Vec2,
+            CompareDataType::Color => Self::Color,
+            CompareDataType::Text => Self::Text,
+        }
+    }
+}
+
+impl From<WireCompareDataTypeV1> for CompareDataType {
+    fn from(v: WireCompareDataTypeV1) -> Self {
+        match v {
+            WireCompareDataTypeV1::Number => Self::Number,
+            WireCompareDataTypeV1::Vec2 => Self::Vec2,
+            WireCompareDataTypeV1::Color => Self::Color,
+            WireCompareDataTypeV1::Text => Self::Text,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireCompareOpV1 {
+    LessThan,
+    LessEqual,
+    GreaterThan,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+}
+
+impl From<CompareOp> for WireCompareOpV1 {
+    fn from(v: CompareOp) -> Self {
+        match v {
+            CompareOp::LessThan => Self::LessThan,
+            CompareOp::LessEqual => Self::LessEqual,
+            CompareOp::GreaterThan => Self::GreaterThan,
+            CompareOp::GreaterEqual => Self::GreaterEqual,
+            CompareOp::Equal => Self::Equal,
+            CompareOp::NotEqual => Self::NotEqual,
+        }
+    }
+}
+
+impl From<WireCompareOpV1> for CompareOp {
+    fn from(v: WireCompareOpV1) -> Self {
+        match v {
+            WireCompareOpV1::LessThan => Self::LessThan,
+            WireCompareOpV1::LessEqual => Self::LessEqual,
+            WireCompareOpV1::GreaterThan => Self::GreaterThan,
+            WireCompareOpV1::GreaterEqual => Self::GreaterEqual,
+            WireCompareOpV1::Equal => Self::Equal,
+            WireCompareOpV1::NotEqual => Self::NotEqual,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireCompareVecModeV1 {
+    ElementWise,
+    Length,
+    Average,
+}
+
+impl From<CompareVecMode> for WireCompareVecModeV1 {
+    fn from(v: CompareVecMode) -> Self {
+        match v {
+            CompareVecMode::ElementWise => Self::ElementWise,
+            CompareVecMode::Length => Self::Length,
+            CompareVecMode::Average => Self::Average,
+        }
+    }
+}
+
+impl From<WireCompareVecModeV1> for CompareVecMode {
+    fn from(v: WireCompareVecModeV1) -> Self {
+        match v {
+            WireCompareVecModeV1::ElementWise => Self::ElementWise,
+            WireCompareVecModeV1::Length => Self::Length,
+            WireCompareVecModeV1::Average => Self::Average,
         }
     }
 }
@@ -1646,11 +1756,6 @@ enum WireNodeParamsV1 {
         g: f32,
         b: f32,
         gradient: Option<WireBlankGradientV1>,
-    },
-    RgbColor {
-        r: f32,
-        g: f32,
-        b: f32,
     },
     Color {
         r: f32,
@@ -1836,6 +1941,29 @@ enum WireNodeParamsV1 {
         min: f32,
         max: f32,
     },
+    Boolean {
+        value: bool,
+    },
+    Compare {
+        data_type: WireCompareDataTypeV1,
+        op: WireCompareOpV1,
+        vec_mode: WireCompareVecModeV1,
+        epsilon: f32,
+        a_num: f32,
+        b_num: f32,
+        a_vec: [f32; 2],
+        b_vec: [f32; 2],
+        a_color: [f32; 4],
+        b_color: [f32; 4],
+        a_text: String,
+        b_text: String,
+    },
+    IfElse {
+        data_type: WireSocketTypeV1,
+        condition: bool,
+        true_value: WireGroupPortValueV1,
+        false_value: WireGroupPortValueV1,
+    },
 }
 
 fn wire_params_from_node(
@@ -1976,11 +2104,6 @@ fn wire_params_from_node(
                         .collect(),
                 })
             },
-        },
-        NodeParams::RgbColor { r, g, b } => WireNodeParamsV1::RgbColor {
-            r: *r,
-            g: *g,
-            b: *b,
         },
         NodeParams::Color {
             r,
@@ -2160,10 +2283,49 @@ fn wire_params_from_node(
             y: *y,
         },
         NodeParams::Sum => WireNodeParamsV1::Sum,
+        NodeParams::Boolean { value } => WireNodeParamsV1::Boolean { value: *value },
         NodeParams::Logic { op, a, b } => WireNodeParamsV1::Logic {
             op: (*op).into(),
             a: *a,
             b: *b,
+        },
+        NodeParams::Compare {
+            data_type,
+            op,
+            vec_mode,
+            epsilon,
+            a_num,
+            b_num,
+            a_vec,
+            b_vec,
+            a_color,
+            b_color,
+            a_text,
+            b_text,
+        } => WireNodeParamsV1::Compare {
+            data_type: (*data_type).into(),
+            op: (*op).into(),
+            vec_mode: (*vec_mode).into(),
+            epsilon: *epsilon,
+            a_num: *a_num,
+            b_num: *b_num,
+            a_vec: *a_vec,
+            b_vec: *b_vec,
+            a_color: *a_color,
+            b_color: *b_color,
+            a_text: a_text.clone(),
+            b_text: b_text.clone(),
+        },
+        NodeParams::IfElse {
+            data_type,
+            condition,
+            true_value,
+            false_value,
+        } => WireNodeParamsV1::IfElse {
+            data_type: (*data_type).into(),
+            condition: *condition,
+            true_value: true_value.into(),
+            false_value: false_value.into(),
         },
         NodeParams::NodeGroup(data) => {
             let mut ports = Vec::with_capacity(data.ports.len());
@@ -2431,7 +2593,6 @@ fn wire_params_into_node(
                 None => BlankGradient::default(),
             },
         },
-        WireNodeParamsV1::RgbColor { r, g, b } => NodeParams::RgbColor { r, g, b },
         WireNodeParamsV1::Color {
             r,
             g,
@@ -2608,11 +2769,60 @@ fn wire_params_into_node(
             y,
         },
         WireNodeParamsV1::Sum => NodeParams::Sum,
+        WireNodeParamsV1::Boolean { value } => NodeParams::Boolean { value },
         WireNodeParamsV1::Logic { op, a, b } => NodeParams::Logic {
             op: op.into(),
             a,
             b,
         },
+        WireNodeParamsV1::Compare {
+            data_type,
+            op,
+            vec_mode,
+            epsilon,
+            a_num,
+            b_num,
+            a_vec,
+            b_vec,
+            a_color,
+            b_color,
+            a_text,
+            b_text,
+        } => NodeParams::Compare {
+            data_type: data_type.into(),
+            op: op.into(),
+            vec_mode: vec_mode.into(),
+            epsilon: sanitize_compare_epsilon(epsilon),
+            a_num,
+            b_num,
+            a_vec,
+            b_vec,
+            a_color,
+            b_color,
+            a_text,
+            b_text,
+        },
+        WireNodeParamsV1::IfElse {
+            data_type,
+            condition,
+            true_value,
+            false_value,
+        } => {
+            let mut ty: SocketType = data_type.into();
+            if !SocketType::ALL_USER_TYPES.contains(&ty) {
+                ty = SocketType::Image;
+            }
+            let mut t_val: GroupPortValue = true_value.into();
+            let mut f_val: GroupPortValue = false_value.into();
+            crate::data::sanitize_group_port_value_for_type(ty, &mut t_val);
+            crate::data::sanitize_group_port_value_for_type(ty, &mut f_val);
+            NodeParams::IfElse {
+                data_type: ty,
+                condition,
+                true_value: t_val,
+                false_value: f_val,
+            }
+        }
         WireNodeParamsV1::NodeGroup(group) => {
             let mut ports = Vec::with_capacity(group.ports.len());
             for (port_idx, wp) in group.ports.into_iter().enumerate() {
@@ -2894,11 +3104,14 @@ mod tests {
                 },
             ),
             (
-                "RGB",
-                NodeParams::RgbColor {
-                    r: 64.0,
-                    g: 128.0,
-                    b: 255.0,
+                "Color",
+                NodeParams::Color {
+                    r: 0.25,
+                    g: 0.5,
+                    b: 1.0,
+                    a: 1.0,
+                    is_gradient: false,
+                    gradient: BlankGradient::default(),
                 },
             ),
             (
@@ -3705,6 +3918,110 @@ mod tests {
         assert_eq!(
             decoded.nodes[1].payload.params,
             NodeParams::ColorRamp(ramp_params)
+        );
+    }
+
+    #[test]
+    fn round_trip_boolean_logic_compare_and_if_else_share_code() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let b_id = add_node_at(
+            &mut session,
+            "Flag",
+            NodePayload::from_params(NodeParams::Boolean { value: true }, false),
+            0.0,
+            0.0,
+        );
+        let logic_id = add_node_at(
+            &mut session,
+            "Gate",
+            NodePayload::from_params(
+                NodeParams::Logic {
+                    op: LogicOp::Nimply,
+                    a: true,
+                    b: false,
+                },
+                false,
+            ),
+            100.0,
+            0.0,
+        );
+        let cmp_id = add_node_at(
+            &mut session,
+            "Cmp",
+            NodePayload::from_params(
+                NodeParams::Compare {
+                    data_type: CompareDataType::Vec2,
+                    op: CompareOp::Equal,
+                    vec_mode: CompareVecMode::Length,
+                    epsilon: 0.002,
+                    a_num: 1.0,
+                    b_num: 2.0,
+                    a_vec: [3.0, 4.0],
+                    b_vec: [5.0, 0.0],
+                    a_color: [0.2, 0.4, 0.6, 1.0],
+                    b_color: [0.8, 0.6, 0.4, 1.0],
+                    a_text: "a".into(),
+                    b_text: "b".into(),
+                },
+                false,
+            ),
+            200.0,
+            0.0,
+        );
+        let if_id = add_node_at(
+            &mut session,
+            "Branch",
+            NodePayload::from_params(
+                NodeParams::IfElse {
+                    data_type: SocketType::Text,
+                    condition: true,
+                    true_value: GroupPortValue::Text("yes".into()),
+                    false_value: GroupPortValue::Text("no".into()),
+                },
+                false,
+            ),
+            300.0,
+            0.0,
+        );
+        let out = encode_nodes_share_code(
+            session.document(),
+            &[b_id, logic_id, cmp_id, if_id],
+            ShareEncodeOptions::default(),
+        )
+        .expect("encode bool nodes");
+        let decoded = decode_node_share_code(&out.code).expect("decode bool nodes");
+        assert_eq!(decoded.nodes.len(), 4);
+        assert_eq!(
+            decoded.nodes[0].payload.params,
+            NodeParams::Boolean { value: true }
+        );
+        assert_eq!(
+            decoded.nodes[1].payload.params,
+            NodeParams::Logic {
+                op: LogicOp::Nimply,
+                a: true,
+                b: false,
+            }
+        );
+        assert_eq!(
+            decoded.nodes[2].payload.params,
+            session
+                .document()
+                .object_payload(cmp_id)
+                .and_then(|p| match p {
+                    Payload::Node(n) => Some(n.params),
+                    _ => None,
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            decoded.nodes[3].payload.params,
+            NodeParams::IfElse {
+                data_type: SocketType::Text,
+                condition: true,
+                true_value: GroupPortValue::Text("yes".into()),
+                false_value: GroupPortValue::Text("no".into()),
+            }
         );
     }
 

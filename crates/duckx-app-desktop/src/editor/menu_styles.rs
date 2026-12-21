@@ -850,8 +850,33 @@ impl Editor {
                 if self.inline_edit.target.is_some() {
                     self.finish_text_edit(window, cx);
                 }
-                if let Some(id) = target {
-                    self.begin_wire_duplicate(id, window, cx);
+                let selected_nodes: Vec<ObjectId> = self
+                    .session
+                    .selection()
+                    .iter()
+                    .filter(|&id| {
+                        matches!(
+                            self.session.document().object_payload(id),
+                            Some(Payload::Node(_))
+                        )
+                    })
+                    .collect();
+                let ids = if let Some(id) = target {
+                    if selected_nodes.contains(&id) {
+                        selected_nodes
+                    } else if matches!(
+                        self.session.document().object_payload(id),
+                        Some(Payload::Node(_))
+                    ) {
+                        vec![id]
+                    } else {
+                        selected_nodes
+                    }
+                } else {
+                    selected_nodes
+                };
+                if !ids.is_empty() {
+                    self.begin_wire_duplicate(ids, window, cx);
                 }
                 return;
             }
@@ -1314,7 +1339,7 @@ impl Editor {
                     .with_icon("share"),
             );
         }
-        if matches!(payload, Some(Payload::Node(_))) {
+        if selection_has_nodes || matches!(payload, Some(Payload::Node(_))) {
             items.push(
                 ContextMenuItem::action("duplicate_with_wires", "Duplicate with Wire")
                     .with_icon("git-branch")

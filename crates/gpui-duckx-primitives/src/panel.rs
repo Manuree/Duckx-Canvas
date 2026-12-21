@@ -4,11 +4,13 @@
 //! derived strictly from `theme.frame`, never passed as ad-hoc numbers.
 
 use gpui::{
-    AnyElement, App, BoxShadow, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window,
-    div, px,
+    AnyElement, App, BoxShadow, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme};
 
+use crate::scroll_edge_fade::ScrollEdgeFade;
+use crate::scrollbar::ScrollbarAxis;
 use crate::theme_ext::{elevation_shadows, resolve_theme, to_hsla, transparent_hsla};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,11 @@ pub struct Frame {
     height: Option<Pixels>,
     min_width: Option<Pixels>,
     max_width: Option<Pixels>,
+    max_height: Option<Pixels>,
+    scroll_axis: Option<ScrollbarAxis>,
+    scroll_id: Option<SharedString>,
+    scroll_handle: Option<ScrollHandle>,
+    scroll_fade: bool,
     fill_w: bool,
     fill_h: bool,
     max_w_full: bool,
@@ -93,6 +100,11 @@ impl Frame {
             height: None,
             min_width: None,
             max_width: None,
+            max_height: None,
+            scroll_axis: None,
+            scroll_id: None,
+            scroll_handle: None,
+            scroll_fade: true,
             fill_w: false,
             fill_h: false,
             max_w_full: false,
@@ -259,6 +271,39 @@ impl Frame {
         self
     }
 
+    pub fn max_height(mut self, h: Pixels) -> Self {
+        self.max_height = Some(h);
+        self
+    }
+
+    pub fn scroll_y(mut self, id: impl Into<SharedString>) -> Self {
+        self.scroll_axis = Some(ScrollbarAxis::Vertical);
+        self.scroll_id = Some(id.into());
+        self
+    }
+
+    pub fn scroll_x(mut self, id: impl Into<SharedString>) -> Self {
+        self.scroll_axis = Some(ScrollbarAxis::Horizontal);
+        self.scroll_id = Some(id.into());
+        self
+    }
+
+    pub fn scroll_both(mut self, id: impl Into<SharedString>) -> Self {
+        self.scroll_axis = Some(ScrollbarAxis::Both);
+        self.scroll_id = Some(id.into());
+        self
+    }
+
+    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
+        self.scroll_handle = Some(handle);
+        self
+    }
+
+    pub fn scroll_fade(mut self, enabled: bool) -> Self {
+        self.scroll_fade = enabled;
+        self
+    }
+
     pub fn fill_width(mut self) -> Self {
         self.fill_w = true;
         self
@@ -386,8 +431,8 @@ impl Frame {
 }
 
 impl RenderOnce for Frame {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (theme, _) = resolve_theme(cx, self.theme, self.density);
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let radius = px(theme.frame.radius(self.tier));
         let padding = px(theme.frame.padding(self.tier));
         let gap = px(theme.frame.gap(self.tier));
@@ -485,6 +530,9 @@ impl RenderOnce for Frame {
         if let Some(mw) = self.max_width {
             d = d.max_w(mw);
         }
+        if let Some(mh) = self.max_height {
+            d = d.max_h(mh);
+        }
         if self.fill_w {
             d = d.w_full();
         }
@@ -496,6 +544,81 @@ impl RenderOnce for Frame {
         }
         if self.max_h_full {
             d = d.max_h_full();
+        }
+
+        if let Some(axis) = self.scroll_axis {
+            let sid = self
+                .scroll_id
+                .unwrap_or_else(|| SharedString::from("frame-scroll"));
+            let handle = self.scroll_handle.unwrap_or_else(|| {
+                let key = SharedString::from(format!("{sid}-scroll-handle"));
+                window
+                    .use_keyed_state(key, cx, |_, _| ScrollHandle::new())
+                    .read(cx)
+                    .clone()
+            });
+            let mut inner = div()
+                .id(sid)
+                .flex()
+                .gap(gap)
+                .w_full()
+                .track_scroll(&handle)
+                .on_scroll(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.refresh();
+                });
+            inner = match self.axis {
+                Axis::Row => inner.flex_row(),
+                Axis::Column => inner.flex_col(),
+            };
+            if self.wrap {
+                inner = inner.flex_wrap();
+            }
+            if self.align_center {
+                inner = inner.items_center();
+            }
+            if self.justify_between {
+                inner = inner.justify_between();
+            }
+            inner = match axis {
+                ScrollbarAxis::Vertical => inner.overflow_y_scroll().min_h_0(),
+                ScrollbarAxis::Horizontal => inner.overflow_x_scroll().min_w_0(),
+                ScrollbarAxis::Both => inner.overflow_scroll().min_h_0().min_w_0(),
+            };
+            if self.fill_h || self.flex_1 {
+                inner = inner.flex_1();
+            }
+            let mut wrap = div()
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+            if self.fill_h || self.flex_1 {
+                wrap = wrap.flex_1().min_h_0();
+            }
+            if self.min_w_0 {
+                wrap = wrap.min_w_0();
+            }
+            if self.max_height.is_some() {
+                wrap = wrap.min_h_0();
+            }
+            wrap = wrap.child(inner.children(self.children));
+            if self.scroll_fade {
+                let mut fade = match axis {
+                    ScrollbarAxis::Vertical => ScrollEdgeFade::vertical(&handle),
+                    ScrollbarAxis::Horizontal => ScrollEdgeFade::horizontal(&handle),
+                    ScrollbarAxis::Both => ScrollEdgeFade::both(&handle),
+                }
+                .surface(self.surface)
+                .theme(theme)
+                .density(density);
+                if let Some(fill) = self.fill {
+                    fade = fade.color(fill);
+                }
+                wrap = wrap.child(fade);
+            }
+            return d.child(wrap);
         }
 
         d.children(self.children)

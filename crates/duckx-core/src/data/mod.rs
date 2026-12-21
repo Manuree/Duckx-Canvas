@@ -3,6 +3,7 @@
 mod ascii_artboard;
 mod asset;
 mod bookmark;
+mod bool_nodes;
 mod color_ramp;
 mod comic_grid;
 mod copy_files;
@@ -31,6 +32,11 @@ pub use ascii_artboard::{
 };
 pub use asset::{AssetStore, content_digest};
 pub use bookmark::Bookmark;
+pub use bool_nodes::{
+    CompareDataType, CompareOp, CompareVecMode, DEFAULT_COMPARE_EPSILON, LogicOp,
+    MAX_COMPARE_EPSILON, MIN_COMPARE_EPSILON, eval_compare_color, eval_compare_number,
+    eval_compare_text, eval_compare_vec2, sanitize_compare_epsilon,
+};
 pub use color_ramp::{
     ColorRampColorMode, ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams,
     ColorRampStop, DEFAULT_COLOR_RAMP_FACTOR, MAX_COLOR_RAMP_STOPS, MIN_COLOR_RAMP_STOPS,
@@ -74,13 +80,15 @@ pub use node_group::{
     edit_scope_chain, in_edit_scope, is_node_group, nearest_node_group_parent, node_group_members,
     outermost_node_group, shown_on_canvas,
 };
+pub(crate) use node_payload::sanitize_group_port_value_for_type;
 pub use node_payload::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
     BlendLayer, BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef,
     CustomParamKind, FilterMode, GroupPort, GroupPortNumberConfig, GroupPortValue,
-    ImageInputSource, LensEffects, LogicOp, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
+    ImageInputSource, LensEffects, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
     MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, NodeCategory, NodeGroupData,
-    NodeKind, NodeParams, NodePayload, OutputImageFormat, OutputSettings, PreviewResolution,
+    NodeKind, NodeParams, NodePayload, NodeSubcategory, OutputImageFormat, OutputSettings,
+    PreviewResolution,
     RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit,
     TILE_COUNT_MAX, TILE_COUNT_MIN, TILE_MAX_EDGE, TileSizeMode, VectorXyMode,
     default_blend_layer_name, default_custom_channel_name, next_blend_layer_name,

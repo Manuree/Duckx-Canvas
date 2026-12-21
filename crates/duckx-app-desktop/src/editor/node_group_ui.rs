@@ -520,11 +520,21 @@ impl Editor {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.node_group_ui.list_scroll)
+                            .on_scroll(|_, window, cx| {
+                                cx.stop_propagation();
+                                window.refresh();
+                            })
                             .pr(px(SCROLLBAR_GUTTER))
                             .child(list_content),
                     )
                     .child(
                         Scrollbar::vertical("ng-port-list-sb", &self.node_group_ui.list_scroll)
+                            .theme(theme.clone())
+                            .density(density),
+                    )
+                    .child(
+                        gpui_duckx::ScrollEdgeFade::vertical(&self.node_group_ui.list_scroll)
+                            .surface(SurfaceKind::Field)
                             .theme(theme.clone())
                             .density(density),
                     ),
@@ -569,6 +579,10 @@ impl Editor {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.node_group_ui.inspector_scroll)
+                            .on_scroll(|_, window, cx| {
+                                cx.stop_propagation();
+                                window.refresh();
+                            })
                             .pr(px(SCROLLBAR_GUTTER))
                             .child(inspector_content),
                     )
@@ -579,6 +593,12 @@ impl Editor {
                         )
                         .theme(theme.clone())
                         .density(density),
+                    )
+                    .child(
+                        gpui_duckx::ScrollEdgeFade::vertical(&self.node_group_ui.inspector_scroll)
+                            .surface(SurfaceKind::Field)
+                            .theme(theme.clone())
+                            .density(density),
                     ),
             );
 

@@ -60,7 +60,8 @@ pub use scrollbar::{
     scroll_offset_for_thumb_position,
 };
 pub use submenu::{
-    Submenu, SubmenuAction, SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback,
+    Submenu, SubmenuAction, SubmenuChangeCallback, SubmenuCloseCallback, SubmenuItem,
+    SubmenuSelectCallback,
 };
 pub use text::{Text, TextTone};
 pub use theme_ext::{

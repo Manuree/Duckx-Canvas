@@ -82,6 +82,7 @@ impl Editor {
                     move |_, cx| {
                         view.update(cx, |this, cx| {
                             this.nodes.open_category = None;
+                            this.nodes.open_subcategory = None;
                             this.nodes.tool_mode =
                                 if this.nodes.tool_mode == NodeToolMode::GetSocket {
                                     NodeToolMode::Idle
@@ -99,73 +100,123 @@ impl Editor {
             .map(|cat| {
                 let is_open = self.nodes.open_category == Some(cat);
                 let has_active_kind = active_place_kind.is_some_and(|k| k.category() == cat);
+                let open_sub = self.nodes.open_subcategory.clone();
                 let view_click = view.clone();
                 let view_close = view.clone();
-                let view_content = view.clone();
-                ObjectBarItem::popover_button(format!("node-cat-{}", cat.as_str()), cat.label())
-                    .icon(cat.icon())
-                    .selected(is_open || has_active_kind)
-                    .open(is_open)
-                    .placement(PopoverPlacement::BottomLeft)
-                    .frame(Frame::medium())
-                    .col()
-                    .min_width(px(210.0))
-                    .tooltip(format!("Browse {} nodes", cat.label()))
-                    .on_click(move |_, cx| {
-                        view_click.update(cx, |this, cx| {
-                            this.nodes.open_category = if this.nodes.open_category == Some(cat) {
-                                None
-                            } else {
-                                Some(cat)
-                            };
-                            this.nodes.flow = NodeConnectFlow::Idle;
-                            this.nodes.output_popover = None;
-                            cx.notify();
-                        });
-                    })
-                    .on_close(move |_, cx| {
-                        view_close.update(cx, |this, cx| {
-                            if this.nodes.open_category == Some(cat) {
-                                this.nodes.open_category = None;
+                let view_select = view.clone();
+                let view_sub = view.clone();
+                ObjectBarItem::custom_with(move |bar_theme, bar_density| {
+                    let trigger = Button::new(cat.label())
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "node-cat-{}",
+                            cat.as_str()
+                        ))))
+                        .icon(cat.icon())
+                        .small()
+                        .selected(is_open || has_active_kind)
+                        .tooltip(format!("Browse {} nodes", cat.label()))
+                        .theme(bar_theme.clone())
+                        .density(bar_density)
+                        .on_click(move |_, cx| {
+                            view_click.update(cx, |this, cx| {
+                                this.nodes.open_category =
+                                    if this.nodes.open_category == Some(cat) {
+                                        None
+                                    } else {
+                                        Some(cat)
+                                    };
+                                this.nodes.open_subcategory = None;
+                                this.nodes.flow = NodeConnectFlow::Idle;
+                                this.nodes.output_popover = None;
                                 cx.notify();
-                            }
+                            });
                         });
-                    })
-                    .content(move |pop_theme, pop_density| {
-                        let mut list = Frame::small()
-                            .transparent()
-                            .col()
-                            .fill_width()
-                            .theme(pop_theme.clone())
-                            .density(pop_density);
-                        for kind in NodeKind::in_category(cat) {
-                            let trailing = if kind.is_placeholder() { "Soon" } else { "" };
-                            let v = view_content.clone();
-                            let row = Button::list_row(kind.default_title(), trailing)
-                                .id(ElementId::Name(SharedString::from(format!(
-                                    "node-pick-{}",
-                                    kind.as_str()
-                                ))))
-                                .icon(kind.icon())
-                                .small()
-                                .ghost()
-                                .selected(active_place_kind == Some(kind))
-                                .tooltip(kind.description())
-                                .on_click(move |_, cx| {
-                                    v.update(cx, |this, cx| {
-                                        this.nodes.tool_mode = NodeToolMode::Place(kind);
-                                        this.nodes.open_category = None;
-                                        this.nodes.flow = NodeConnectFlow::Idle;
-                                        cx.notify();
-                                    });
-                                })
-                                .theme(pop_theme.clone())
-                                .density(pop_density);
-                            list = list.child(row);
-                        }
-                        list.into_any_element()
-                    })
-                    .into()
+
+                    let subcats = cat.subcategories();
+                    let items: Vec<SubmenuItem> = if subcats.is_empty() {
+                        NodeKind::in_category(cat)
+                            .map(|kind| {
+                                let mut item =
+                                    SubmenuItem::action(kind.as_str(), kind.default_title())
+                                        .icon(kind.icon())
+                                        .tooltip(kind.description())
+                                        .selected(active_place_kind == Some(kind));
+                                if kind.is_placeholder() {
+                                    item = item.shortcut("Soon");
+                                }
+                                item
+                            })
+                            .collect()
+                    } else {
+                        subcats
+                            .iter()
+                            .map(|sub| {
+                                let children: Vec<SubmenuItem> = NodeKind::in_subcategory(*sub)
+                                    .map(|kind| {
+                                        let mut item = SubmenuItem::action(
+                                            kind.as_str(),
+                                            kind.default_title(),
+                                        )
+                                        .icon(kind.icon())
+                                        .tooltip(kind.description())
+                                        .selected(active_place_kind == Some(kind));
+                                        if kind.is_placeholder() {
+                                            item = item.shortcut("Soon");
+                                        }
+                                        item
+                                    })
+                                    .collect();
+                                let sub_selected = active_place_kind
+                                    .is_some_and(|k| k.subcategory() == Some(*sub));
+                                SubmenuItem::submenu(sub.as_str(), sub.label(), children)
+                                    .icon(sub.icon())
+                                    .selected(sub_selected)
+                            })
+                            .collect()
+                    };
+
+                    Submenu::new(format!("node-cat-menu-{}", cat.as_str()), items)
+                        .trigger(trigger)
+                        .open(is_open)
+                        .open_submenu(if is_open { open_sub } else { None })
+                        .placement(PopoverPlacement::BottomLeft)
+                        .width(px(196.0))
+                        .submenu_width(px(200.0))
+                        .frame_tier(FrameTier::Medium)
+                        .compact()
+                        .theme(bar_theme.clone())
+                        .density(bar_density)
+                        .on_submenu_change(move |next, _, cx| {
+                            view_sub.update(cx, |this, cx| {
+                                if this.nodes.open_category == Some(cat) {
+                                    this.nodes.open_subcategory = next;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_select(move |id, _, cx| {
+                            if let Some(kind) = NodeKind::parse(id.as_ref()) {
+                                view_select.update(cx, |this, cx| {
+                                    this.nodes.tool_mode = NodeToolMode::Place(kind);
+                                    this.nodes.open_category = None;
+                                    this.nodes.open_subcategory = None;
+                                    this.nodes.flow = NodeConnectFlow::Idle;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .on_close(move |_, cx| {
+                            view_close.update(cx, |this, cx| {
+                                if this.nodes.open_category == Some(cat) {
+                                    this.nodes.open_category = None;
+                                    this.nodes.open_subcategory = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .into_any_element()
+                })
+                .into()
             })
             .collect();
 

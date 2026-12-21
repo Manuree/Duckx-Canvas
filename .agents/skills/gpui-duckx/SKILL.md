@@ -77,11 +77,17 @@ fn floating_toolbar() -> impl IntoElement {
 - **Dialogs:** never call OS message boxes directly. Use `Dialog` (app-owned state: queue, focused index, `FocusHandle`) or `window.prompt` with `install_dialog_prompts`. Every centered modal sits on `ModalBackdrop`; keyboard focus is shown with `Button::focused` / `Button::focus_ring`.
 - **Zero ad-hoc literals:** read colors, radii, paddings, gaps, shadows, typography sizes, and control heights from `Theme` / `Density` tokens.
 
+### Scrollable Containers & Edge Fade (Default Rule)
+- **Every scrollable UI container MUST enable `ScrollEdgeFade` by default** on every overflowing edge (top/bottom for vertical, left/right for horizontal, all edges for dual-axis) so users can always tell at a glance that a frame, menu, toolbar strip, modal body, or panel can scroll.
+- Prefer `Frame::scroll_y(id)` / `.scroll_x(id)` / `.scroll_both(id)` (which manages a keyed `ScrollHandle`, stops scroll propagation, refreshes live on scroll, and paints a soft two-layer ease-out `ScrollEdgeFade` matched to the frame's `SurfaceKind` / `fill` by default via `.scroll_fade(true)`).
+- When building a custom scrollable container, always pair `.track_scroll(&handle)` and `window.refresh()` inside `.on_scroll(...)` with `ScrollEdgeFade::vertical/horizontal/both(&handle)` inside a `.relative()` wrapper. Never leave a bare `.overflow_y_scroll()` / `.overflow_x_scroll()` without a scroll edge fade unless the caller explicitly opts out (`.scroll_fade(false)`).
+- **Minimal menu rows:** in `Submenu` / node menus, prefer single-line `[icon] Title` rows and move descriptions into `.tooltip(...)` rather than crowding rows with inline secondary text.
+
 ### Tabler Icons & Icon-Only Buttons
 - Use [Tabler Icons](https://github.com/tabler/tabler-icons) only, referenced by name via `Icon::new("name")` (default `Outline`, optional `.filled()`).
 - Fetch icons locally with `powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1` into `assets/icons/tabler/`; never commit or vendor `.svg` icon files.
 - **Button 3-tier height scale & icon-only rule:** All 5 `ButtonLayout`s (`Pill`, `IconSquare`, `Toolbar`, `ListRow`, `TabStrip`) share a unified 3-tier `ButtonSize` scale: `Small` (`22px` Desktop / `32px` Touch), `Medium` (`28px` / `38px`), and `Large` (`34px` / `44px`, default). `Button::icon_square(...)`, `Button::toolbar_icon(...)`, `Button::close()`, and any `Button` without text default their inner icon to `.fill_height()` (`IconSize::FillHeight`), sized by token padding (`control.inset_icon` / `control.inset_icon_medium` / `control.inset_icon_compact`) rather than small fixed pixel dimensions.
-- **Zero-size SVG guard:** `Icon` is `flex_shrink_0`. Fill modes also keep a 1px minimum so a crushed parent cannot paint a 0×0 SVG (`gpui::elements::svg: can't render at a zero size`). A fixed size ≤ 0 skips the SVG. Icon-only buttons and number steppers do not flex-shrink below their token box.
+- **Zero-size SVG guard:** `Icon` is `flex_shrink_0`. Fill modes also keep a 1px minimum so a crushed parent cannot paint a 0×0 SVG (`gpui::elements::svg: can't render at a zero size`). A fixed size ≤ 0 skips the SVG. Icon-only buttons and number steppers do not flex-shrink below their token box. `Icon` also exposes `.transformation(gpui::Transformation)` and `.timed_transformation(gpui::TimedTransformation)` for scene-level SVG animations (keep motion within the SVG's starting bounds because GPUI clips and orders by them).
 
 ### Core-Agnostic Components
 - Components implement `RenderOnce` with a fluent builder pattern and optional `.theme(theme)` / `.density(density)` overrides (falling back to global `UiTheme`).

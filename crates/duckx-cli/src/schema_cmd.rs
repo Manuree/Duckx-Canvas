@@ -242,6 +242,12 @@ fn command_catalog() -> Vec<CommandDoc> {
             optional: &["offset_x", "offset_y", "as"],
         },
         CommandDoc {
+            cmd: "duplicate_nodes_with_wires",
+            summary: "Clone one or more nodes preserving internal wires and reconnecting external incoming wires.",
+            required: &["keys"],
+            optional: &["offset_x", "offset_y", "as"],
+        },
+        CommandDoc {
             cmd: "group_by_keys",
             summary: "Group objects into a persistent Group.",
             required: &["keys"],
@@ -684,6 +690,16 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
             "default_data": default_data,
             "sockets": sockets,
         });
+        if let Payload::Node(ref node) = payload {
+            let map = value.as_object_mut().expect("schema object");
+            map.insert(
+                "category".to_string(),
+                serde_json::json!(node.kind().category().as_str()),
+            );
+            if let Some(sub) = node.kind().subcategory() {
+                map.insert("subcategory".to_string(), serde_json::json!(sub.as_str()));
+            }
+        }
         if matches!(
             payload,
             Payload::Node(ref node) if node.kind() == NodeKind::BlendingEffect

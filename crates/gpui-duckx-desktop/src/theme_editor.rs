@@ -2125,6 +2125,37 @@ impl RenderOnce for ThemeEditor {
             }
         }
 
+        let list_handle = _window
+            .use_keyed_state(
+                gpui::SharedString::from("theme-editor-list-scroll-handle"),
+                cx,
+                |_, _| gpui::ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
+        let list_scroll = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                list_scroll
+                    .track_scroll(&list_handle)
+                    .on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    }),
+            )
+            .child(
+                gpui_duckx_primitives::ScrollEdgeFade::vertical(&list_handle)
+                    .surface(SurfaceKind::Field)
+                    .theme(theme.clone())
+                    .density(density),
+            );
+
         let mut left_col = Frame::medium()
             .surface(SurfaceKind::Field)
             .bordered(true)
@@ -2235,6 +2266,37 @@ impl RenderOnce for ThemeEditor {
             .flex_col()
             .gap(px(theme.frame.large.padding))
             .children(section_children);
+
+        let tokens_handle = _window
+            .use_keyed_state(
+                gpui::SharedString::from("theme-editor-tokens-scroll-handle"),
+                cx,
+                |_, _| gpui::ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
+        let tokens_scroll = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                tokens_scroll
+                    .track_scroll(&tokens_handle)
+                    .on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    }),
+            )
+            .child(
+                gpui_duckx_primitives::ScrollEdgeFade::vertical(&tokens_handle)
+                    .surface(SurfaceKind::Field)
+                    .theme(theme.clone())
+                    .density(density),
+            );
 
         let right_col = Frame::medium()
             .surface(SurfaceKind::Field)

@@ -90,13 +90,22 @@ duckx-cli sockets --kind image --json
 
 ```json
 [
-  { "cmd": "add_node", "name": "Color", "kind": "rgb_color", "params": { "r": 64.0, "g": 140.0, "b": 230.0 }, "x": 0, "y": 0, "as": "src" },
+  { "cmd": "add_node", "name": "Color", "kind": "color", "params": { "r": 0.25, "g": 0.55, "b": 0.9, "a": 1.0 }, "x": 0, "y": 0, "as": "src" },
   { "cmd": "add_node", "name": "Levels", "kind": "levels", "params": { "gamma": 1.4 }, "x": 280, "y": 0, "as": "lvl" },
   { "cmd": "add_node", "name": "FinalOut", "kind": "image_output", "x": 560, "y": 0, "as": "sink" },
   { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "image", "to_key": "$lvl", "to_socket": "image" },
   { "cmd": "connect_by_keys", "from_key": "$lvl", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
 ]
 ```
+
+### Boolean, Logic & Conditional nodes (`boolean`, `logic`, `compare`, `if_else`)
+
+All four live under category `math` (`"Math & Logic"`), subcategory `boolean_logic` (`"Boolean & Logic"`). `NodeKind::Logic` also accepts alias `"boolean_math"`.
+
+- `kind: "boolean"` — `{ "value": bool }`. Outputs `value` (`Bool`).
+- `kind: "logic"` — `{ "op": "and"|"or"|"not"|"nand"|"nor"|"xnor"|"xor"|"imply"|"nimply", "a": bool, "b": bool }`. Unary `not` exposes only `a` and `result`.
+- `kind: "compare"` — `{ "data_type": "number"|"vec2"|"color"|"text", "op": "less_than"|"less_equal"|"greater_than"|"greater_equal"|"equal"|"not_equal", "vec_mode": "element_wise"|"length"|"average", "epsilon": f32, "a_num", "b_num", "a_vec", "b_vec", "a_color", "b_color", "a_text", "b_text" }`. Outputs `result` (`Bool`). Exposes `epsilon` socket when `op` is `equal`/`not_equal` on `number`/`vec2`/`color`.
+- `kind: "if_else"` — `{ "data_type": "image"|"number"|"bool"|"text"|"color"|"vec2"|"path"|"object", "condition": bool, "true_value", "false_value" }`. Routes `condition` (`Bool`) between `true` and `false` onto `result`. Only the active branch is collected and evaluated during `render_node`.
 
 ### Color & Color Ramp nodes (`color`, `color_ramp`)
 
@@ -170,7 +179,7 @@ duckx-cli render-node board.duckx --sink Out --out tiled.png
 
 ```json
 [
-  { "cmd": "add_node", "name": "FlatNormal", "kind": "rgb_color", "params": { "r": 128.0, "g": 128.0, "b": 255.0 }, "as": "nrm" },
+  { "cmd": "add_node", "name": "FlatNormal", "kind": "color", "params": { "r": 0.5, "g": 0.5, "b": 1.0, "a": 1.0 }, "as": "nrm" },
   { "cmd": "add_node", "name": "LightDot", "kind": "vector_math", "params": { "op": "dot_product", "space": "signed", "b": [0.0, 0.0, 1.0] }, "as": "dot" },
   { "cmd": "add_node", "name": "Remap", "kind": "map_range", "params": { "interpolation": "smoothstep", "from_min": 0.2, "from_max": 0.9, "to_min": 0.0, "to_max": 1.0 }, "as": "mr" },
   { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },

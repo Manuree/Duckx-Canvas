@@ -41,7 +41,7 @@ fn compute_fade_extent(axis_len: f32, explicit: Option<Pixels>) -> f32 {
             let v = px_val.as_f32();
             if v.is_finite() { v.max(0.0) } else { 0.0 }
         }
-        None => (axis_len * 0.28).clamp(12.0, 28.0),
+        None => (axis_len * 0.24).clamp(16.0, 34.0),
     };
     raw.min(axis_len * 0.5)
 }
@@ -69,12 +69,45 @@ fn paint_edge_fade(
     {
         return;
     }
-    let bg = linear_gradient(
+    // Two-layer soft ease-out fade so content melts smoothly into the surface.
+    let soft = linear_gradient(
         angle,
-        linear_color_stop(to_hsla(base.with_alpha(strength)), 0.0),
+        linear_color_stop(to_hsla(base.with_alpha(0.85 * strength)), 0.0),
         linear_color_stop(to_hsla(base.with_alpha(0.0)), 1.0),
     );
-    window.paint_quad(fill(bounds, bg));
+    window.paint_quad(fill(bounds, soft));
+
+    let inner_bounds = match angle as i32 {
+        180 => Bounds::new(
+            bounds.origin,
+            size(bounds.size.width, bounds.size.height * 0.45),
+        ),
+        0 => {
+            let h = bounds.size.height * 0.45;
+            Bounds::new(
+                point(bounds.origin.x, bounds.bottom() - h),
+                size(bounds.size.width, h),
+            )
+        }
+        90 => Bounds::new(
+            bounds.origin,
+            size(bounds.size.width * 0.45, bounds.size.height),
+        ),
+        270 => {
+            let w = bounds.size.width * 0.45;
+            Bounds::new(
+                point(bounds.right() - w, bounds.origin.y),
+                size(w, bounds.size.height),
+            )
+        }
+        _ => bounds,
+    };
+    let core = linear_gradient(
+        angle,
+        linear_color_stop(to_hsla(base.with_alpha(0.65 * strength)), 0.0),
+        linear_color_stop(to_hsla(base.with_alpha(0.0)), 1.0),
+    );
+    window.paint_quad(fill(inner_bounds, core));
 }
 
 /// Click-through gradient edge fade bound to a [`ScrollHandle`] inside a `.relative()` container.
@@ -262,8 +295,8 @@ mod tests {
         assert_eq!(compute_fade_extent(0.0, None), 0.0);
         assert_eq!(compute_fade_extent(2.0, None), 0.0);
         assert_eq!(compute_fade_extent(20.0, None), 10.0);
-        assert_eq!(compute_fade_extent(50.0, None), 14.0);
-        assert_eq!(compute_fade_extent(200.0, None), 28.0);
+        assert_eq!(compute_fade_extent(50.0, None), 16.0);
+        assert_eq!(compute_fade_extent(200.0, None), 34.0);
         assert_eq!(compute_fade_extent(30.0, Some(px(24.0))), 15.0);
         assert_eq!(compute_fade_extent(100.0, Some(px(20.0))), 20.0);
     }

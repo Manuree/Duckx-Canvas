@@ -521,7 +521,7 @@ fn render_about_tab(
 }
 
 impl RenderOnce for SettingsModal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let props = self.props;
 
@@ -700,13 +700,42 @@ impl RenderOnce for SettingsModal {
                     SettingsTab::Appearance => unreachable!(),
                 };
                 if is_floating {
+                    let handle = window
+                        .use_keyed_state(
+                            SharedString::from("settings-tab-scroll-handle"),
+                            cx,
+                            |_, _| ScrollHandle::new(),
+                        )
+                        .read(cx)
+                        .clone();
                     div()
-                        .id("settings-tab-scroll")
+                        .relative()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scroll()
-                        .child(inner)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("settings-tab-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&handle)
+                                .on_scroll(|_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.refresh();
+                                })
+                                .child(inner),
+                        )
+                        .child(
+                            gpui_duckx_primitives::ScrollEdgeFade::vertical(&handle)
+                                .surface(SurfaceKind::Modal)
+                                .theme(theme.clone())
+                                .density(density),
+                        )
                         .into_any_element()
                 } else {
                     inner
@@ -1221,6 +1250,12 @@ impl RenderOnce for AssetsPanel {
                 )
                 .child(
                     Scrollbar::vertical("assets-panel-body-scrollbar", &body_scroll)
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .child(
+                    gpui_duckx_primitives::ScrollEdgeFade::vertical(&body_scroll)
+                        .surface(SurfaceKind::Panel)
                         .theme(theme.clone())
                         .density(density),
                 )

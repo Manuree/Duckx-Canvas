@@ -167,7 +167,7 @@ impl ProcessManager {
 }
 
 impl RenderOnce for ProcessManager {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.items.is_empty() {
             return div().into_any_element();
         }
@@ -301,11 +301,24 @@ impl RenderOnce for ProcessManager {
                 .child(header_left)
                 .child(header_actions);
 
+            let list_scroll_handle = window
+                .use_keyed_state(
+                    gpui::SharedString::from("process-manager-scroll-handle"),
+                    cx,
+                    |_, _| gpui::ScrollHandle::new(),
+                )
+                .read(cx)
+                .clone();
             let mut list = div()
                 .id("process-manager-list")
                 .w_full()
                 .max_h(px(LIST_MAX_HEIGHT))
                 .overflow_y_scroll()
+                .track_scroll(&list_scroll_handle)
+                .on_scroll(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.refresh();
+                })
                 .flex()
                 .flex_col()
                 .gap(px(theme.frame.gap(FrameTier::Large)));
@@ -449,6 +462,19 @@ impl RenderOnce for ProcessManager {
                 list = list.child(row_frame);
             }
 
+            let list_wrap = div()
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(theme.frame.radius(FrameTier::Medium)))
+                .child(list)
+                .child(
+                    gpui_duckx_primitives::ScrollEdgeFade::vertical(&list_scroll_handle)
+                        .surface(SurfaceKind::Floating)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+
             let panel = Frame::floating()
                 .width(px(PANEL_WIDTH))
                 .col()
@@ -456,7 +482,7 @@ impl RenderOnce for ProcessManager {
                 .density(density)
                 .child(header)
                 .child(Divider::horizontal().theme(theme.clone()))
-                .child(list);
+                .child(list_wrap);
 
             container = container.child(panel);
         }

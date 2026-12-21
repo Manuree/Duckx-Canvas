@@ -71,7 +71,6 @@ pub(crate) fn planned_output_size(
     match params {
         NodeParams::ResizeImage { .. } => resize_to.unwrap_or((1, 1)),
         NodeParams::Tile { .. } => tile_target.unwrap_or((1, 1)),
-        NodeParams::RgbColor { .. } => rgb_size,
         NodeParams::Color { .. } => color_size,
         NodeParams::Math { .. } => crate::math_ops::planned_math_size(
             images,
@@ -164,13 +163,6 @@ pub(crate) fn apply(
         return Ok(None);
     }
     match req.params {
-        NodeParams::RgbColor { r, g, b } => {
-            let (w, h) = req.rgb_size;
-            Ok(Some(vec![(
-                SocketKey::IMAGE,
-                solid(*r, *g, *b, w.max(1), h.max(1)),
-            )]))
-        }
         NodeParams::Color {
             r,
             g,
@@ -473,22 +465,6 @@ fn first_size(images: &HashMap<SocketKey, ArcImage>, keys: &[SocketKey]) -> (u32
         }
     }
     (1, 1)
-}
-
-fn solid(r: f32, g: f32, b: f32, w: u32, h: u32) -> DecodedImage {
-    let cancel = AtomicBool::new(false);
-    solid_rgba(
-        [
-            r.round().clamp(0.0, 255.0) as u8,
-            g.round().clamp(0.0, 255.0) as u8,
-            b.round().clamp(0.0, 255.0) as u8,
-            255,
-        ],
-        w,
-        h,
-        &cancel,
-    )
-    .expect("solid fill")
 }
 
 fn solid_rgba(px: [u8; 4], w: u32, h: u32, cancel: &AtomicBool) -> Option<DecodedImage> {

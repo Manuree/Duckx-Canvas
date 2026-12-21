@@ -317,14 +317,14 @@ pub(super) fn centered_placement_bounds(
     }
 }
 
-pub(super) fn object_placement_ghost(
+pub(super) fn object_placement_ghost_box(
     label: &str,
     icon: &str,
     screen_bounds: Bounds<Pixels>,
     zoom: f32,
     corner_radius: f32,
     theme: &Theme,
-) -> AnyElement {
+) -> gpui::Div {
     let z = zoom.clamp(0.45, 2.0);
     let icon_size = (15.0 * z).max(11.0);
     let label_size = (13.0 * z).max(9.0);
@@ -337,36 +337,52 @@ pub(super) fn object_placement_ghost(
 
     div()
         .absolute()
-        .inset_0()
+        .left(screen_bounds.origin.x)
+        .top(screen_bounds.origin.y)
+        .w(screen_bounds.size.width)
+        .h(screen_bounds.size.height)
+        .rounded(px((corner_radius * zoom).max(0.0)))
+        .border_2()
+        .border_dashed()
+        .border_color(accent)
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px((6.0 * z).max(3.0)))
+        .px(px(6.0 * z))
+        .overflow_hidden()
+        .font_family(UI_FONT_FAMILY)
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(label_size))
+        .text_color(text)
         .child(
-            div()
-                .absolute()
-                .left(screen_bounds.origin.x)
-                .top(screen_bounds.origin.y)
-                .w(screen_bounds.size.width)
-                .h(screen_bounds.size.height)
-                .rounded(px((corner_radius * zoom).max(0.0)))
-                .border_2()
-                .border_dashed()
-                .border_color(accent)
-                .bg(fill)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px((6.0 * z).max(3.0)))
-                .px(px(6.0 * z))
-                .overflow_hidden()
-                .font_family(UI_FONT_FAMILY)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(label_size))
-                .text_color(text)
-                .child(
-                    Icon::new(icon.to_owned())
-                        .size(px(icon_size))
-                        .color(theme.accent),
-                )
-                .child(div().whitespace_nowrap().child(label.to_owned())),
+            Icon::new(icon.to_owned())
+                .size(px(icon_size))
+                .color(theme.accent),
         )
+        .child(div().whitespace_nowrap().child(label.to_owned()))
+}
+
+pub(super) fn object_placement_ghost(
+    label: &str,
+    icon: &str,
+    screen_bounds: Bounds<Pixels>,
+    zoom: f32,
+    corner_radius: f32,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(object_placement_ghost_box(
+            label,
+            icon,
+            screen_bounds,
+            zoom,
+            corner_radius,
+            theme,
+        ))
         .into_any_element()
 }
 
@@ -1123,6 +1139,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use duckx_core::{NodeKind, NodePayload};
     use duckx_render::{DecodedImage, ExtraChannel, encode_exr, encode_tiff};
 
     fn row_value<'a>(info: &'a ObjectInfoDetails, label: &str) -> Option<&'a str> {

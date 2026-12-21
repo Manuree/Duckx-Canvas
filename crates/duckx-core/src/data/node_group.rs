@@ -194,6 +194,40 @@ impl Document {
     /// For an unwired `NodeGroup` input with an inline default (`Number`, `Bool`, `Text`,
     /// `Color`, `Vec2`), returns `(group_id, port_key)` so evaluators can read its default.
     /// For a disconnected media/object group port, returns `None`.
+    /// Evaluates the boolean condition input of an `IfElse` node, using `fallback` if unwired.
+    pub fn eval_if_else_condition(&self, id: ObjectId, fallback: bool) -> bool {
+        let mut stack = HashSet::new();
+        self.eval_if_else_condition_inner(id, fallback, &mut stack)
+    }
+
+    pub(crate) fn eval_if_else_condition_inner(
+        &self,
+        id: ObjectId,
+        fallback: bool,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> bool {
+        if !stack.insert((id, SocketKey::CONDITION)) {
+            return fallback;
+        }
+        let result = (|| {
+            let Some((_, conn)) = self.connection_to_input(id, SocketKey::CONDITION) else {
+                return fallback;
+            };
+            let Some((from_object, from_socket)) =
+                self.resolve_output_portal(conn.from_object, conn.from_socket)
+            else {
+                return fallback;
+            };
+            match self.eval_lightweight_inner(from_object, from_socket, stack) {
+                Some(crate::ScalarValue::Bool(v)) => v,
+                Some(crate::ScalarValue::Number(n)) => n.abs() > 1e-4,
+                _ => fallback,
+            }
+        })();
+        stack.remove(&(id, SocketKey::CONDITION));
+        result
+    }
+
     pub fn resolve_output_portal(
         &self,
         mut object: ObjectId,
@@ -252,6 +286,34 @@ impl Document {
                         object = conn.from_object;
                         socket = conn.from_socket;
                         continue;
+                    }
+                    NodeParams::IfElse {
+                        data_type,
+                        condition,
+                        ..
+                    } if socket == SocketKey::RESULT => {
+                        let cond = self.eval_if_else_condition(object, *condition);
+                        let branch = if cond {
+                            SocketKey::TRUE
+                        } else {
+                            SocketKey::FALSE
+                        };
+                        if let Some((_, conn)) = self.connection_to_input(object, branch) {
+                            object = conn.from_object;
+                            socket = conn.from_socket;
+                            continue;
+                        }
+                        if matches!(
+                            data_type,
+                            SocketType::Number
+                                | SocketType::Bool
+                                | SocketType::Text
+                                | SocketType::Color
+                                | SocketType::Vec2
+                        ) {
+                            return Some((object, socket));
+                        }
+                        return None;
                     }
                     _ => return Some((object, socket)),
                 },
@@ -324,6 +386,44 @@ impl Document {
         let mut sources = Vec::new();
         for (_, object, _) in self.input_feeds(id) {
             sources.push(object);
+        }
+        // Include raw upstream `IfElse` nodes so dirty-tracking signatures invalidate when
+        // an `IfElse` node's condition or inline branch value changes (even though
+        // `input_feeds` resolves straight through to the active branch for lazy evaluation).
+        for (_, conn) in self.connections_to(id) {
+            if matches!(
+                self.object_payload(conn.from_object),
+                Some(Payload::Node(node)) if matches!(node.params, NodeParams::IfElse { .. })
+            ) {
+                sources.push(conn.from_object);
+            }
+        }
+        if let Some(Payload::Node(node)) = self.object_payload(id)
+            && let NodeParams::IfElse { condition, .. } = node.params
+        {
+            let cond_val = self.eval_if_else_condition(id, condition);
+            let active_branch = if cond_val {
+                SocketKey::TRUE
+            } else {
+                SocketKey::FALSE
+            };
+            sources.clear();
+            if let Some((_, conn)) = self.connection_to_input(id, SocketKey::CONDITION) {
+                sources.push(conn.from_object);
+                if let Some((resolved, _)) =
+                    self.resolve_output_portal(conn.from_object, conn.from_socket)
+                {
+                    sources.push(resolved);
+                }
+            }
+            if let Some((_, conn)) = self.connection_to_input(id, active_branch) {
+                sources.push(conn.from_object);
+                if let Some((resolved, _)) =
+                    self.resolve_output_portal(conn.from_object, conn.from_socket)
+                {
+                    sources.push(resolved);
+                }
+            }
         }
         if let Some(data) = self.node_group_data(id) {
             let (_, outputs) = self.group_interface_nodes(id);
@@ -672,12 +772,6 @@ fn configure_port_from_member(
             }
             _ => {}
         },
-        NodeParams::RgbColor { r, g, b } => match socket {
-            s if s == SocketKey::R => set_num(port, *r, 0.0, 255.0, 1.0, 0, "", false, false),
-            s if s == SocketKey::G => set_num(port, *g, 0.0, 255.0, 1.0, 0, "", false, false),
-            s if s == SocketKey::BL => set_num(port, *b, 0.0, 255.0, 1.0, 0, "", false, false),
-            _ => {}
-        },
         NodeParams::ColorRamp(ramp) if socket == SocketKey::FACTOR => {
             set_num(port, ramp.factor, 0.0, 1.0, 0.01, 2, "", true, false)
         }
@@ -893,6 +987,77 @@ fn configure_port_from_member(
         NodeParams::Logic { a, b, .. } => match socket {
             s if s == SocketKey::A => port.default_value = GroupPortValue::Bool(*a),
             s if s == SocketKey::B => port.default_value = GroupPortValue::Bool(*b),
+            _ => {}
+        },
+        NodeParams::Compare {
+            data_type,
+            epsilon,
+            a_num,
+            b_num,
+            a_vec,
+            b_vec,
+            a_color,
+            b_color,
+            a_text,
+            b_text,
+            ..
+        } => match socket {
+            s if s == SocketKey::EPSILON => {
+                set_num(port, *epsilon, 0.0, 10_000.0, 0.001, 4, "", false, false);
+            }
+            s if s == SocketKey::A => match data_type {
+                crate::CompareDataType::Number => {
+                    set_num(port, *a_num, -10_000.0, 10_000.0, 0.1, 2, "", false, false);
+                }
+                crate::CompareDataType::Vec2 => port.default_value = GroupPortValue::Vec2(*a_vec),
+                crate::CompareDataType::Color => {
+                    port.default_value = GroupPortValue::Color(*a_color);
+                }
+                crate::CompareDataType::Text => {
+                    port.default_value = GroupPortValue::Text(a_text.clone());
+                }
+            },
+            s if s == SocketKey::B => match data_type {
+                crate::CompareDataType::Number => {
+                    set_num(port, *b_num, -10_000.0, 10_000.0, 0.1, 2, "", false, false);
+                }
+                crate::CompareDataType::Vec2 => port.default_value = GroupPortValue::Vec2(*b_vec),
+                crate::CompareDataType::Color => {
+                    port.default_value = GroupPortValue::Color(*b_color);
+                }
+                crate::CompareDataType::Text => {
+                    port.default_value = GroupPortValue::Text(b_text.clone());
+                }
+            },
+            _ => {}
+        },
+        NodeParams::IfElse {
+            data_type,
+            condition,
+            true_value,
+            false_value,
+        } => match socket {
+            s if s == SocketKey::CONDITION => {
+                port.default_value = GroupPortValue::Bool(*condition);
+            }
+            s if s == SocketKey::TRUE => {
+                if *data_type == SocketType::Number
+                    && let GroupPortValue::Number(v) = *true_value
+                {
+                    set_num(port, v, -10_000.0, 10_000.0, 0.1, 2, "", false, false);
+                } else {
+                    port.default_value = true_value.clone();
+                }
+            }
+            s if s == SocketKey::FALSE => {
+                if *data_type == SocketType::Number
+                    && let GroupPortValue::Number(v) = *false_value
+                {
+                    set_num(port, v, -10_000.0, 10_000.0, 0.1, 2, "", false, false);
+                } else {
+                    port.default_value = false_value.clone();
+                }
+            }
             _ => {}
         },
         NodeParams::FillStroke {

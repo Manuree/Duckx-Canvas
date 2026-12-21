@@ -447,13 +447,13 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
 
 fn guess_gpui_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     match image::guess_format(bytes).ok()? {
-        image::ImageFormat::Png => Some(ImageFormat::Png),
-        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
-        image::ImageFormat::Gif => Some(ImageFormat::Gif),
-        image::ImageFormat::WebP => Some(ImageFormat::Webp),
-        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
-        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
-        image::ImageFormat::Ico => Some(ImageFormat::Ico),
+        image::ImageFormat::Png => Some(ImageFormat::PNG),
+        image::ImageFormat::Jpeg => Some(ImageFormat::JPEG),
+        image::ImageFormat::Gif => Some(ImageFormat::GIF),
+        image::ImageFormat::WebP => Some(ImageFormat::WEBP),
+        image::ImageFormat::Bmp => Some(ImageFormat::BMP),
+        image::ImageFormat::Tiff => Some(ImageFormat::TIFF),
+        image::ImageFormat::Ico => Some(ImageFormat::ICO),
         _ => None,
     }
 }
@@ -473,7 +473,7 @@ fn normalize_external_image(img: &gpui::Image) -> Option<(Vec<u8>, f32, f32)> {
     if width == 0 || height == 0 {
         return None;
     }
-    if img.format() == ImageFormat::Bmp || img.format() == ImageFormat::Tiff {
+    if img.format() == ImageFormat::BMP || img.format() == ImageFormat::TIFF {
         let mut png_bytes = Vec::new();
         decoded
             .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
@@ -665,7 +665,7 @@ mod tests {
         let mut bmp = Vec::new();
         img.write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
             .unwrap();
-        let gpui_img = gpui::Image::from_bytes(ImageFormat::Bmp, bmp);
+        let gpui_img = gpui::Image::from_bytes(ImageFormat::BMP, bmp);
         let (png_bytes, w, h) = normalize_external_image(&gpui_img).unwrap();
         assert_eq!((w, h), (4.0, 3.0));
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));

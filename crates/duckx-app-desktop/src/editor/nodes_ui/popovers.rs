@@ -1,4 +1,3 @@
-use super::super::centered_placement_bounds;
 use super::super::nodes::PinDrag;
 use super::pin::{NodeCardSurface, pin_chrome_insets, pin_stage_rect, prune_pins};
 use super::*;
@@ -68,6 +67,8 @@ impl Editor {
             self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire.is_some();
         let is_placing = self.nodes.output_place.is_some() || self.nodes.wire_duplicate.is_some();
         let place_open = self.nodes.place_picker.is_some();
+        let wire_move_open = self.nodes.wire_move_picker.is_some();
+        let wire_drag_live = self.active_wire_drag().is_some();
         let hover_armed = self.socket_hover_armed();
 
         let stage_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
@@ -80,7 +81,13 @@ impl Editor {
             |bounds, _, _| bounds,
             move |bounds, _, window, _| {
                 tracker_bounds_cell.set(Some(bounds));
-                if !place_open && (is_carrying || is_cutting || is_hover_wire || is_placing) {
+                if !place_open
+                    && (is_carrying
+                        || is_cutting
+                        || is_hover_wire
+                        || is_placing
+                        || (!wire_move_open && (get_socket_mode || wire_drag_live)))
+                {
                     window.set_window_cursor_style(CursorStyle::Crosshair);
                 }
                 if pin_drag_live {
@@ -373,56 +380,90 @@ impl Editor {
             NodeConnectFlow::Idle | NodeConnectFlow::PickingOutput { .. } => {}
         }
 
-        // Pending Duplicate-with-Wire: one dashed curve per incoming wire, from the
-        // live source socket to that input on the placement ghost. Paint only.
-        if let Some(source) = self.nodes.wire_duplicate
-            && in_isolation_scope(source)
+        // Pending Duplicate-with-Wire: dashed curves for internal wires between
+        // ghosts and for external incoming wires from live sources. Paint only.
+        if let Some(sources) = self.nodes.wire_duplicate.as_deref()
             && let Some(cursor) = self.placement_cursor
-            && let Some(payload) = doc.object_payload(source)
-            && matches!(payload, Payload::Node(_))
+            && let Some(offset) = self.wire_duplicate_world_offset(sources, cursor)
         {
-            let ghost = centered_placement_bounds(cursor, payload.size(), zoom);
-            let ghost_sockets = object_sockets_ui(doc, source);
-            for (_, conn) in doc.connections_to(source) {
-                if !in_isolation_scope(conn.from_object) {
+            let mut ghost_bounds: std::collections::HashMap<ObjectId, Bounds<Pixels>> =
+                std::collections::HashMap::with_capacity(sources.len());
+            for &source in sources {
+                if !in_isolation_scope(source) {
                     continue;
                 }
-                let Some(from_bounds) = object_screen_bounds(doc, viewport, conn.from_object)
-                else {
+                let Some(object) = doc.object(source) else {
                     continue;
                 };
-                let from_sockets = object_sockets_ui(doc, conn.from_object);
-                let Some(from_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
-                    from_bounds,
-                    SocketDirectionUi::Output,
-                    &from_sockets,
-                    conn.from_socket.as_str(),
-                    stack_width,
-                ) else {
+                let Some(payload) = doc.object_payload(source) else {
                     continue;
                 };
-                let Some(to_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
-                    ghost,
-                    SocketDirectionUi::Input,
-                    &ghost_sockets,
-                    conn.to_socket.as_str(),
-                    stack_width,
-                ) else {
+                if !matches!(payload, Payload::Node(_)) {
                     continue;
-                };
-                let sock_color = doc
-                    .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
-                    .map(|def| socket_type_to_ui(def.ty).color(theme))
-                    .unwrap_or_else(|| theme.wire());
-                layer = layer.child(
-                    WirePreview::new(from_pt, to_pt)
-                        .dashed(true)
-                        .color(sock_color)
-                        .zoom(zoom)
-                        .show_endpoints(false)
-                        .theme(theme.clone())
-                        .density(density),
+                }
+                let t = object.transform().translation;
+                let origin = viewport.world_to_screen(Vec2::new(t.x + offset.x, t.y + offset.y));
+                let sz = payload.size();
+                ghost_bounds.insert(
+                    source,
+                    Bounds {
+                        origin: point(px(origin.x), px(origin.y)),
+                        size: size(px(sz.x * zoom), px(sz.y * zoom)),
+                    },
                 );
+            }
+            for &source in sources {
+                let Some(&ghost) = ghost_bounds.get(&source) else {
+                    continue;
+                };
+                let ghost_sockets = object_sockets_ui(doc, source);
+                for (_, conn) in doc.connections_to(source) {
+                    let from_bounds = if let Some(&src_ghost) = ghost_bounds.get(&conn.from_object)
+                    {
+                        src_ghost
+                    } else if in_isolation_scope(conn.from_object) {
+                        let Some(live_bounds) =
+                            object_screen_bounds(doc, viewport, conn.from_object)
+                        else {
+                            continue;
+                        };
+                        live_bounds
+                    } else {
+                        continue;
+                    };
+                    let from_sockets = object_sockets_ui(doc, conn.from_object);
+                    let Some(from_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                        from_bounds,
+                        SocketDirectionUi::Output,
+                        &from_sockets,
+                        conn.from_socket.as_str(),
+                        stack_width,
+                    ) else {
+                        continue;
+                    };
+                    let Some(to_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                        ghost,
+                        SocketDirectionUi::Input,
+                        &ghost_sockets,
+                        conn.to_socket.as_str(),
+                        stack_width,
+                    ) else {
+                        continue;
+                    };
+                    let sock_color = doc
+                        .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                        .map(|def| socket_type_to_ui(def.ty).color(theme))
+                        .unwrap_or_else(|| theme.wire());
+                    layer = layer.child(
+                        WirePreview::new(from_pt, to_pt)
+                            .dashed(true)
+                            .color(sock_color)
+                            .zoom(zoom)
+                            .show_endpoints(false)
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                }
             }
         }
 
@@ -836,6 +877,10 @@ impl Editor {
                     .theme(theme.clone())
                     .density(density),
             );
+        }
+
+        if let Some(plug) = self.socket_plug_overlay(theme) {
+            layer = layer.child(plug);
         }
 
         Some(layer.into_any_element())

@@ -53,7 +53,9 @@ pub use copy_files::SetCopyFiles;
 pub use delete::{DeleteObjectIds, DeleteObjects};
 pub use document_block::{SetCodeBlock, SetMarkdown};
 pub use draw::SetDraw;
-pub use duplicate::{DuplicateNodeWithWires, DuplicateObjectIds, DuplicateObjects};
+pub use duplicate::{
+    DuplicateNodeWithWires, DuplicateNodesWithWires, DuplicateObjectIds, DuplicateObjects,
+};
 pub use flow::{AddFlow, SetFlow, SetFlowEnd};
 pub use frame::{
     FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire, ImportFrames,

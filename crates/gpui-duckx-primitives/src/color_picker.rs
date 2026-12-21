@@ -219,6 +219,22 @@ fn cached_gradient_image(
     image
 }
 
+/// Orders two gradient stops ascending by position so GPUI's CSS-compliant
+/// `linear_gradient` (which treats `pos0 >= pos1` as a hard stop) keeps smooth fades.
+fn ordered_two_stops(
+    a: gpui_duckx_theme::GradientStop,
+    b: gpui_duckx_theme::GradientStop,
+) -> (
+    gpui_duckx_theme::GradientStop,
+    gpui_duckx_theme::GradientStop,
+) {
+    if a.position > b.position {
+        (b, a)
+    } else {
+        (a, b)
+    }
+}
+
 /// Paints a 2-stop or multi-stop [`LinearGradient`] inside `bounds` with rounded corners.
 pub fn paint_linear_gradient(
     window: &mut Window,
@@ -243,10 +259,11 @@ pub fn paint_linear_gradient(
     }
 
     if gradient.stops.len() == 2 {
+        let (s0, s1) = ordered_two_stops(gradient.stops[0], gradient.stops[1]);
         let bg = linear_gradient(
             gradient.angle,
-            linear_color_stop(to_hsla(gradient.stops[0].color), gradient.stops[0].position),
-            linear_color_stop(to_hsla(gradient.stops[1].color), gradient.stops[1].position),
+            linear_color_stop(to_hsla(s0.color), s0.position),
+            linear_color_stop(to_hsla(s1.color), s1.position),
         );
         window.paint_quad(quad(
             bounds,
@@ -470,8 +487,8 @@ impl RenderOnce for FillPreview {
                 .bg(to_hsla(c))
                 .into_any_element(),
             ColorFill::LinearGradient(g) if g.stops.len() <= 2 => {
-                let s0 = g.stops[0];
-                let s1 = g.stops.get(1).copied().unwrap_or(s0);
+                let (s0, s1) =
+                    ordered_two_stops(g.stops[0], g.stops.get(1).copied().unwrap_or(g.stops[0]));
                 div()
                     .absolute()
                     .inset_0()
@@ -4175,5 +4192,18 @@ mod tests {
         let with_panel_theme =
             ColorPicker::new("pt", Color::WHITE).panel_theme(Theme::duckx_dark());
         assert!(with_panel_theme.panel_theme.is_some());
+    }
+
+    #[test]
+    fn ordered_two_stops_sorts_descending_positions_ascending() {
+        let hi = gpui_duckx_theme::GradientStop::new(0.8, Color::WHITE);
+        let lo = gpui_duckx_theme::GradientStop::new(0.2, Color::BLACK);
+        let (first, second) = super::ordered_two_stops(hi, lo);
+        assert_eq!(first, lo);
+        assert_eq!(second, hi);
+
+        let (already_first, already_second) = super::ordered_two_stops(lo, hi);
+        assert_eq!(already_first, lo);
+        assert_eq!(already_second, hi);
     }
 }

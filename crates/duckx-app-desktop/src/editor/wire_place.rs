@@ -1,22 +1,28 @@
 //! Pull Socket hover and the carried-wire "search, place, pick a socket, then connect" combobox.
 
+use std::f32::consts::FRAC_PI_4;
+use std::time::Duration;
+
 use duckx_core::{
-    ConnectionId, Document, NodeCategory, NodeKind, NodePayload, ObjectId, OpResult, Payload,
-    PlaceNodeOnWire, SocketDir, SocketKey, SocketType, ToolKind, Transform2D, Vec2, Viewport,
-    node_socket_defs,
+    ConnectionId, Document, NodeCategory, NodeKind, NodeParams, NodePayload, ObjectId, OpResult,
+    Payload, PlaceNodeOnWire, SocketDir, SocketKey, SocketType, ToolKind, Transform2D, Vec2,
+    Viewport, node_socket_defs,
 };
 use gpui::{
-    AnyElement, Bounds, Context, Edges, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, Pixels, Point, SharedString, Size, Styled, Window, canvas, div,
-    point, px, size,
+    AnyElement, Bounds, Context, Easing, Edges, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathBuilder, Pixels, Point, SharedString, Size, Styled, TimedTransformation,
+    Transformation, Window, canvas, div, point, px, radians, size,
 };
 use gpui_duckx::{
-    Combobox, Density, DropdownItem, DropdownOption, Theme, WIRE_HIT_TOLERANCE_PX,
-    canvas_safe_insets, socket_picker_at_cursor, to_hsla, wire_bezier_point,
+    Combobox, Density, DropdownItem, DropdownOption, Elevation, Icon, NodeConnectFlow,
+    SocketDirectionUi, Theme, WIRE_HIT_TOLERANCE_PX, canvas_safe_insets, elevation_shadows,
+    socket_picker_at_cursor, socket_wire_anchor_by_key_with_width, to_hsla, wire_bezier_point,
 };
 
 use super::Editor;
-use super::nodes::{NodeToolMode, WirePlacePicker};
+use super::nodes::{
+    NodeToolMode, WirePlacePicker, object_screen_bounds, object_sockets_ui, socket_type_to_ui,
+};
 
 const PLACE_MENU_W: f32 = 280.0;
 const PLACE_MENU_H: f32 = 360.0;
@@ -28,6 +34,7 @@ impl Editor {
         }
         if !self.socket_hover_armed() {
             self.nodes.hover_target = None;
+            self.nodes.socket_cursor = None;
         }
     }
 
@@ -46,17 +53,33 @@ impl Editor {
 
     pub(crate) fn update_socket_hover(&mut self, screen: Vec2, cx: &mut Context<Self>) {
         if !self.socket_hover_armed() {
-            if self.nodes.hover_target.take().is_some() {
+            let changed =
+                self.nodes.hover_target.take().is_some() | self.nodes.socket_cursor.take().is_some();
+            if changed {
                 cx.notify();
             }
             return;
         }
+        if screen.x < 0.0 || screen.y < 0.0 {
+            let changed =
+                self.nodes.hover_target.take().is_some() | self.nodes.socket_cursor.take().is_some();
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        let next_cursor = if !self.nodes.flow.is_carrying() && self.active_wire_drag().is_none() {
+            Some(point(px(screen.x), px(screen.y)))
+        } else {
+            None
+        };
         let doc = self.session.document();
         let viewport = self.session.context().viewport();
         let hit = front_object_at(doc, viewport, screen);
         let next = hit.filter(|id| self.socket_hover_candidate(*id));
-        if next != self.nodes.hover_target {
+        if next != self.nodes.hover_target || next_cursor != self.nodes.socket_cursor {
             self.nodes.hover_target = next;
+            self.nodes.socket_cursor = next_cursor;
             cx.notify();
         }
     }
@@ -110,6 +133,122 @@ impl Editor {
         )
     }
 
+    pub(crate) fn socket_plug_overlay(&self, theme: &Theme) -> Option<AnyElement> {
+        if self.nodes.place_picker.is_some()
+            || self.nodes.wire_move_picker.is_some()
+            || self.nodes.wire_cut.is_some()
+            || matches!(
+                self.nodes.flow,
+                NodeConnectFlow::PickingOutput { .. } | NodeConnectFlow::PickingInput { .. }
+            )
+        {
+            return None;
+        }
+
+        let doc = self.session.document();
+        let viewport = self.session.context().viewport();
+        let zoom = viewport.zoom();
+        let stack_width = (theme.node.socket_stack.width * zoom).max(3.0);
+
+        let (cursor, mode, icon_name, color, base_svg_angle, dir_rad) =
+            if let Some(band) = self.wire_move_band() {
+                let drag = self.active_wire_drag()?;
+                let moving_to = drag.end == SocketDir::In;
+                let cursor = if moving_to { band.to } else { band.from };
+                let dir_rad = plug_tangent_angle(band.from, band.to, moving_to);
+                let base_svg_angle = plug_svg_rotation(dir_rad);
+                let wire_color = socket_type_to_ui(band.ty).color(theme);
+                let cursor_vec = Vec2::new(cursor.x.as_f32(), cursor.y.as_f32());
+                let (mode, icon_name, color) = if self.nodes.hover_target.is_some() {
+                    (PlugCursorMode::PutReady, "plug-connected", wire_color)
+                } else if front_object_at(doc, viewport, cursor_vec).is_some() {
+                    (PlugCursorMode::PutBlocked, "plug-x", theme.status.error)
+                } else {
+                    (PlugCursorMode::Carrying, "plug", wire_color)
+                };
+                (cursor, mode, icon_name, color, base_svg_angle, dir_rad)
+            } else if let NodeConnectFlow::CarryingWire {
+                source,
+                out_key,
+                ty,
+                cursor,
+                ..
+            } = &self.nodes.flow
+            {
+                let from_pt = object_screen_bounds(doc, viewport, *source).map_or(*cursor, |b| {
+                    let from_sockets = object_sockets_ui(doc, *source);
+                    socket_wire_anchor_by_key_with_width(
+                        b,
+                        SocketDirectionUi::Output,
+                        &from_sockets,
+                        out_key.as_ref(),
+                        stack_width,
+                    )
+                    .unwrap_or_else(|| point(b.right(), b.top() + b.size.height * 0.5))
+                });
+                let dir_rad = plug_tangent_angle(from_pt, *cursor, true);
+                let base_svg_angle = plug_svg_rotation(dir_rad);
+                let wire_color = ty.color(theme);
+                let cursor_vec = Vec2::new(cursor.x.as_f32(), cursor.y.as_f32());
+                let blocked_hit = front_object_at(doc, viewport, cursor_vec)
+                    .is_some_and(|hit_id| hit_id != *source);
+                let (mode, icon_name, color) = if self.nodes.hover_target.is_some() {
+                    (PlugCursorMode::PutReady, "plug-connected", wire_color)
+                } else if blocked_hit {
+                    (PlugCursorMode::PutBlocked, "plug-x", theme.status.error)
+                } else {
+                    (PlugCursorMode::Carrying, "plug", wire_color)
+                };
+                (*cursor, mode, icon_name, color, base_svg_angle, dir_rad)
+            } else if self.session.context().tool() == ToolKind::Node
+                && self.nodes.tool_mode == NodeToolMode::GetSocket
+                && let Some(cursor) = self.nodes.socket_cursor
+            {
+                let (mode, color) = if self.nodes.hover_target.is_some() {
+                    (PlugCursorMode::PullReady, theme.accent)
+                } else {
+                    (PlugCursorMode::PullIdle, theme.text.primary)
+                };
+                (cursor, mode, "plug", color, 0.0, 0.0)
+            } else {
+                return None;
+            };
+
+        let timed = plug_timed_transformation(mode, base_svg_angle, dir_rad);
+        let badge_size = px(28.0);
+        let offset = px(10.0);
+        let border_color = match mode {
+            PlugCursorMode::PullIdle => theme.border,
+            PlugCursorMode::PullReady | PlugCursorMode::PutReady | PlugCursorMode::Carrying => {
+                color.opacity(0.6)
+            }
+            PlugCursorMode::PutBlocked => theme.status.error.opacity(0.75),
+        };
+
+        Some(
+            div()
+                .absolute()
+                .left(cursor.x + offset)
+                .top(cursor.y + offset)
+                .size(badge_size)
+                .rounded(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(to_hsla(theme.floating_surface_with_blur_fallback()))
+                .border_1()
+                .border_color(to_hsla(border_color))
+                .shadow(elevation_shadows(theme, Elevation::Floating))
+                .child(
+                    Icon::new(icon_name)
+                        .size(px(24.0))
+                        .color(color)
+                        .timed_transformation(timed),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn open_wire_place_picker(
         &mut self,
         cursor: Point<Pixels>,
@@ -158,6 +297,79 @@ impl Editor {
             cx.notify();
             return;
         };
+        if let Some(src_def) = self
+            .session
+            .document()
+            .get_socket(source, out_key, SocketDir::Out)
+        {
+            match kind {
+                NodeKind::IfElse if src_def.ty != SocketType::Bool => {
+                    if let Some(Payload::Node(node)) = self.session.document().object_payload(id)
+                        && let NodeParams::IfElse { condition, .. } = node.params
+                    {
+                        self.set_node_params(
+                            id,
+                            NodeParams::IfElse {
+                                data_type: src_def.ty,
+                                condition,
+                                true_value: duckx_core::GroupPortValue::default_for(src_def.ty),
+                                false_value: duckx_core::GroupPortValue::default_for(src_def.ty),
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                NodeKind::Compare => {
+                    let cmp_ty = match src_def.ty {
+                        SocketType::Number => Some(duckx_core::CompareDataType::Number),
+                        SocketType::Vec2 => Some(duckx_core::CompareDataType::Vec2),
+                        SocketType::Color => Some(duckx_core::CompareDataType::Color),
+                        SocketType::Text => Some(duckx_core::CompareDataType::Text),
+                        _ => None,
+                    };
+                    if let Some(next_ty) = cmp_ty
+                        && let Some(Payload::Node(node)) =
+                            self.session.document().object_payload(id)
+                        && let NodeParams::Compare {
+                            op,
+                            vec_mode,
+                            epsilon,
+                            a_num,
+                            b_num,
+                            a_vec,
+                            b_vec,
+                            a_color,
+                            b_color,
+                            a_text,
+                            b_text,
+                            ..
+                        } = node.params
+                    {
+                        self.set_node_params(
+                            id,
+                            NodeParams::Compare {
+                                data_type: next_ty,
+                                op,
+                                vec_mode,
+                                epsilon,
+                                a_num,
+                                b_num,
+                                a_vec,
+                                b_vec,
+                                a_color,
+                                b_color,
+                                a_text,
+                                b_text,
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
         self.session.select_set(prev_selection);
         if let Some(key) = prev_key {
             let _ = self.session.set_key_object(Some(key));
@@ -378,6 +590,15 @@ fn socket_ui_to_core(ty: gpui_duckx::SocketTypeUi) -> SocketType {
 }
 
 fn kind_accepts(kind: NodeKind, ty: SocketType) -> bool {
+    if kind == NodeKind::IfElse {
+        return SocketType::ALL_USER_TYPES.contains(&ty);
+    }
+    if kind == NodeKind::Compare {
+        return matches!(
+            ty,
+            SocketType::Number | SocketType::Vec2 | SocketType::Color | SocketType::Text
+        );
+    }
     let node = NodePayload::new(kind);
     node_socket_defs(&node.params)
         .iter()
@@ -387,19 +608,43 @@ fn kind_accepts(kind: NodeKind, ty: SocketType) -> bool {
 fn node_items_for_socket(ty: SocketType) -> Vec<DropdownItem> {
     let mut items = Vec::new();
     for cat in NodeCategory::ALL {
-        let kinds: Vec<NodeKind> = NodeKind::in_category(cat)
-            .filter(|kind| kind_accepts(*kind, ty))
-            .collect();
-        if kinds.is_empty() {
-            continue;
-        }
-        items.push(DropdownItem::group(cat.label()));
-        for kind in kinds {
-            items.push(DropdownItem::from(
-                DropdownOption::new(kind.as_str(), kind.default_title())
-                    .icon(kind.icon())
-                    .description(kind.description()),
-            ));
+        let subcats = cat.subcategories();
+        if subcats.is_empty() {
+            let kinds: Vec<NodeKind> = NodeKind::in_category(cat)
+                .filter(|kind| kind_accepts(*kind, ty))
+                .collect();
+            if kinds.is_empty() {
+                continue;
+            }
+            items.push(DropdownItem::group(cat.label()));
+            for kind in kinds {
+                items.push(DropdownItem::from(
+                    DropdownOption::new(kind.as_str(), kind.default_title())
+                        .icon(kind.icon())
+                        .description(kind.description()),
+                ));
+            }
+        } else {
+            for sub in subcats {
+                let kinds: Vec<NodeKind> = NodeKind::in_subcategory(*sub)
+                    .filter(|kind| kind_accepts(*kind, ty))
+                    .collect();
+                if kinds.is_empty() {
+                    continue;
+                }
+                items.push(DropdownItem::group(format!(
+                    "{} › {}",
+                    cat.label(),
+                    sub.label()
+                )));
+                for kind in kinds {
+                    items.push(DropdownItem::from(
+                        DropdownOption::new(kind.as_str(), kind.default_title())
+                            .icon(kind.icon())
+                            .description(kind.description()),
+                    ));
+                }
+            }
         }
     }
     items
@@ -469,6 +714,103 @@ fn point_in_corners(screen: Vec2, corners: [Point<Pixels>; 4]) -> bool {
         || corners.iter().any(|corner| {
             (corner.x.as_f32() - x).abs() < 1e-3 && (corner.y.as_f32() - y).abs() < 1e-3
         })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlugCursorMode {
+    PullIdle,
+    PullReady,
+    Carrying,
+    PutReady,
+    PutBlocked,
+}
+
+/// Direction angle (radians, screen coords `+X` right / `+Y` down) of the moving tip of a wire.
+/// Samples the Bézier curve near the moving tip rather than using `to - c2` (which is always horizontal).
+fn plug_tangent_angle(from: Point<Pixels>, to: Point<Pixels>, moving_to: bool) -> f32 {
+    let (tip, prev) = if moving_to {
+        (to, wire_bezier_point(from, to, 0.85))
+    } else {
+        (from, wire_bezier_point(from, to, 0.15))
+    };
+    let dx = (tip.x - prev.x).as_f32();
+    let dy = (tip.y - prev.y).as_f32();
+    if dx.hypot(dy) >= 1e-3 {
+        return dy.atan2(dx);
+    }
+    let (fx, fy) = if moving_to {
+        ((to.x - from.x).as_f32(), (to.y - from.y).as_f32())
+    } else {
+        ((from.x - to.x).as_f32(), (from.y - to.y).as_f32())
+    };
+    if fx.hypot(fy) >= 1e-3 {
+        fy.atan2(fx)
+    } else {
+        0.0
+    }
+}
+
+/// Converts a screen-space direction angle into the rotation for Tabler's `plug*.svg` icons,
+/// whose prongs point toward top-right (`-FRAC_PI_4` rad).
+fn plug_svg_rotation(dir_rad: f32) -> f32 {
+    dir_rad + FRAC_PI_4
+}
+
+/// Builds the scene-level periodic [`TimedTransformation`] for the floating Plug badge.
+/// Keeps scale within `0.82..=1.0` and translation within `2.0px` so GPUI's starting-bounds clip
+/// never cuts off the prongs.
+fn plug_timed_transformation(
+    mode: PlugCursorMode,
+    base_svg_angle: f32,
+    dir_rad: f32,
+) -> TimedTransformation {
+    match mode {
+        PlugCursorMode::PullIdle => TimedTransformation::new(Duration::from_millis(1100))
+            .from(Transformation::scale(size(0.86, 0.86)).with_rotation(radians(-0.08)))
+            .to(Transformation::scale(size(0.86, 0.86)).with_rotation(radians(0.08)))
+            .with_easing(Easing::EaseInOut)
+            .alternate()
+            .with_max_fps(30.0),
+        PlugCursorMode::PullReady => TimedTransformation::new(Duration::from_millis(650))
+            .from(Transformation::scale(size(0.84, 0.84)).with_rotation(radians(-0.06)))
+            .to(Transformation::scale(size(1.0, 1.0)).with_rotation(radians(0.06)))
+            .with_easing(Easing::EaseInOut)
+            .alternate()
+            .with_max_fps(60.0),
+        PlugCursorMode::Carrying => TimedTransformation::new(Duration::from_millis(900))
+            .from(
+                Transformation::scale(size(0.88, 0.88))
+                    .with_rotation(radians(base_svg_angle - 0.05)),
+            )
+            .to(
+                Transformation::scale(size(0.88, 0.88))
+                    .with_rotation(radians(base_svg_angle + 0.05)),
+            )
+            .with_easing(Easing::EaseInOut)
+            .alternate()
+            .with_max_fps(30.0),
+        PlugCursorMode::PutReady => TimedTransformation::new(Duration::from_millis(900))
+            .from(Transformation::scale(size(0.82, 0.82)).with_rotation(radians(base_svg_angle)))
+            .to(
+                Transformation::scale(size(1.0, 1.0))
+                    .with_rotation(radians(base_svg_angle))
+                    .with_translation(point(px(dir_rad.cos() * 2.0), px(dir_rad.sin() * 2.0))),
+            )
+            .with_easing(Easing::Heartbeat)
+            .with_max_fps(60.0),
+        PlugCursorMode::PutBlocked => TimedTransformation::new(Duration::from_millis(280))
+            .from(
+                Transformation::scale(size(0.88, 0.88))
+                    .with_rotation(radians(base_svg_angle - 0.14)),
+            )
+            .to(
+                Transformation::scale(size(0.88, 0.88))
+                    .with_rotation(radians(base_svg_angle + 0.14)),
+            )
+            .with_easing(Easing::EaseInOut)
+            .alternate()
+            .with_max_fps(60.0),
+    }
 }
 
 fn paint_hover_quad(
@@ -625,5 +967,57 @@ mod tests {
             closest_wire_within_tolerance(&wires, point(px(200.0), px(106.0)), px(8.0)),
             Some(106)
         );
+    }
+
+    #[test]
+    fn plug_tangent_angle_follows_wire_tip_and_handles_zero_length() {
+        let horiz = plug_tangent_angle(point(px(0.0), px(0.0)), point(px(200.0), px(0.0)), true);
+        assert!(horiz.abs() < 0.05, "horiz={horiz}");
+
+        let down = plug_tangent_angle(point(px(0.0), px(0.0)), point(px(100.0), px(200.0)), true);
+        assert!(down > 0.2, "down={down}");
+
+        let up = plug_tangent_angle(point(px(0.0), px(200.0)), point(px(100.0), px(0.0)), true);
+        assert!(up < -0.2, "up={up}");
+
+        let from_tip =
+            plug_tangent_angle(point(px(0.0), px(0.0)), point(px(200.0), px(0.0)), false);
+        assert!(
+            (from_tip.abs() - std::f32::consts::PI).abs() < 0.05,
+            "from_tip={from_tip}"
+        );
+
+        let zero = plug_tangent_angle(point(px(10.0), px(10.0)), point(px(10.0), px(10.0)), true);
+        assert_eq!(zero, 0.0);
+    }
+
+    #[test]
+    fn plug_svg_rotation_offsets_tabler_diagonal_prongs() {
+        assert!((plug_svg_rotation(0.0) - FRAC_PI_4).abs() < 1e-6);
+        assert!(plug_svg_rotation(-FRAC_PI_4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plug_timed_transformation_is_distinct_for_each_mode() {
+        let modes = [
+            PlugCursorMode::PullIdle,
+            PlugCursorMode::PullReady,
+            PlugCursorMode::Carrying,
+            PlugCursorMode::PutReady,
+            PlugCursorMode::PutBlocked,
+        ];
+        let transforms: Vec<_> = modes
+            .iter()
+            .map(|&mode| plug_timed_transformation(mode, FRAC_PI_4, 0.0))
+            .collect();
+        for i in 0..transforms.len() {
+            for j in (i + 1)..transforms.len() {
+                assert_ne!(
+                    transforms[i], transforms[j],
+                    "modes {:?} and {:?} must have distinct animations",
+                    modes[i], modes[j]
+                );
+            }
+        }
     }
 }

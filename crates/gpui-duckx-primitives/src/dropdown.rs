@@ -971,7 +971,10 @@ impl RenderOnce for Dropdown {
                     .overflow_y_scroll()
                     .track_scroll(&scroll_handle)
                     // Scroll first (GPUI runs listeners in reverse registration order), then stop propagation so the canvas behind doesn't zoom.
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    })
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
 
                 let mut direct_child_ix = 0usize;
@@ -1267,7 +1270,19 @@ impl RenderOnce for Dropdown {
                         .child(Divider::horizontal().theme(theme.clone()));
                 }
 
-                panel = panel.child(list_container);
+                let list_wrap = div()
+                    .relative()
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded(px(theme.frame.radius(FrameTier::Medium)))
+                    .child(list_container)
+                    .child(
+                        crate::scroll_edge_fade::ScrollEdgeFade::vertical(&scroll_handle)
+                            .surface(crate::panel::SurfaceKind::Floating)
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                panel = panel.child(list_wrap);
 
                 let ctx_out = select_ctx.clone();
                 let bounds_out = bounds_cell.clone();

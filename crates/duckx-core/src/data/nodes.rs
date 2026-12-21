@@ -65,6 +65,10 @@ impl SocketKey {
     pub const MIN: Self = Self("min");
     pub const MAX: Self = Self("max");
     pub const RESULT: Self = Self("result");
+    pub const CONDITION: Self = Self("condition");
+    pub const TRUE: Self = Self("true");
+    pub const FALSE: Self = Self("false");
+    pub const EPSILON: Self = Self("epsilon");
     pub const R: Self = Self("r");
     pub const G: Self = Self("g");
     pub const BL: Self = Self("bl");
@@ -253,6 +257,10 @@ impl SocketKey {
             "min" => "Min",
             "max" => "Max",
             "result" => "Result",
+            "condition" => "Condition",
+            "true" => "True",
+            "false" => "False",
+            "epsilon" => "Epsilon",
             "r" => "R",
             "g" => "G",
             "bl" => "B",
@@ -365,6 +373,10 @@ impl SocketKey {
             "min" => Some(Self::MIN),
             "max" => Some(Self::MAX),
             "result" => Some(Self::RESULT),
+            "condition" => Some(Self::CONDITION),
+            "true" => Some(Self::TRUE),
+            "false" => Some(Self::FALSE),
+            "epsilon" => Some(Self::EPSILON),
             "r" => Some(Self::R),
             "g" => Some(Self::G),
             "bl" => Some(Self::BL),
@@ -737,13 +749,6 @@ const NODE_BLANK: &[SocketDef] = &[
     s_out(SocketKey::PIXELS, SocketType::Vec2),
 ];
 
-const NODE_RGB_COLOR: &[SocketDef] = &[
-    s_in(SocketKey::R, SocketType::Number),
-    s_in(SocketKey::G, SocketType::Number),
-    s_in(SocketKey::BL, SocketType::Number),
-    s_out(SocketKey::IMAGE, SocketType::Image),
-];
-
 const NODE_COLOR: &[SocketDef] = &[
     s_out(SocketKey::COLOR, SocketType::Color),
     s_out(SocketKey::IMAGE, SocketType::Image),
@@ -997,9 +1002,16 @@ const NODE_SUM: &[SocketDef] = &[
     s_out(SocketKey::SUM, SocketType::Number),
 ];
 
+const NODE_BOOLEAN: &[SocketDef] = &[s_out(SocketKey::VALUE, SocketType::Bool)];
+
 const NODE_LOGIC: &[SocketDef] = &[
     s_in(SocketKey::A, SocketType::Bool),
     s_in(SocketKey::B, SocketType::Bool),
+    s_out(SocketKey::RESULT, SocketType::Bool),
+];
+
+const NODE_LOGIC_UNARY: &[SocketDef] = &[
+    s_in(SocketKey::A, SocketType::Bool),
     s_out(SocketKey::RESULT, SocketType::Bool),
 ];
 
@@ -1056,7 +1068,6 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::Output => Cow::Borrowed(NODE_OUTPUT),
         NodeParams::ImageInput { .. } => Cow::Borrowed(NODE_IMAGE_INPUT),
         NodeParams::Blank { .. } => Cow::Borrowed(NODE_BLANK),
-        NodeParams::RgbColor { .. } => Cow::Borrowed(NODE_RGB_COLOR),
         NodeParams::Color { .. } => Cow::Borrowed(NODE_COLOR),
         NodeParams::ColorRamp(_) => Cow::Borrowed(NODE_COLOR_RAMP),
         NodeParams::Channels {
@@ -1113,7 +1124,35 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
             VectorXyMode::Combine => NODE_VECTOR_COMBINE,
         }),
         NodeParams::Sum => Cow::Borrowed(NODE_SUM),
-        NodeParams::Logic { .. } => Cow::Borrowed(NODE_LOGIC),
+        NodeParams::Boolean { .. } => Cow::Borrowed(NODE_BOOLEAN),
+        NodeParams::Logic { op, .. } => Cow::Borrowed(if op.arity() == 1 {
+            NODE_LOGIC_UNARY
+        } else {
+            NODE_LOGIC
+        }),
+        NodeParams::Compare { data_type, op, .. } => {
+            let ty = data_type.socket_type();
+            if op.uses_epsilon(*data_type) {
+                Cow::Owned(vec![
+                    s_in(SocketKey::A, ty),
+                    s_in(SocketKey::B, ty),
+                    s_in(SocketKey::EPSILON, SocketType::Number),
+                    s_out(SocketKey::RESULT, SocketType::Bool),
+                ])
+            } else {
+                Cow::Owned(vec![
+                    s_in(SocketKey::A, ty),
+                    s_in(SocketKey::B, ty),
+                    s_out(SocketKey::RESULT, SocketType::Bool),
+                ])
+            }
+        }
+        NodeParams::IfElse { data_type, .. } => Cow::Owned(vec![
+            s_in(SocketKey::CONDITION, SocketType::Bool),
+            s_in(SocketKey::TRUE, *data_type),
+            s_in(SocketKey::FALSE, *data_type),
+            s_out(SocketKey::RESULT, *data_type),
+        ]),
         NodeParams::GroupInput | NodeParams::GroupOutput => Cow::Borrowed(&[]),
         NodeParams::NodeGroup(group) => {
             let defs = group

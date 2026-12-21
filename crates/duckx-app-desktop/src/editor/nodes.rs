@@ -297,20 +297,23 @@ pub(crate) struct NodeParamContextMenu {
 pub(crate) struct NodeRuntimeState {
     pub(crate) tool_mode: NodeToolMode,
     pub(crate) open_category: Option<NodeCategory>,
+    pub(crate) open_subcategory: Option<SharedString>,
     pub(crate) engine: NodeEvalEngine,
     pub(crate) sinks: HashMap<ObjectId, SinkRuntimeState>,
     pub(crate) output_popover: Option<(ObjectId, OutputPopoverKind)>,
     pub(crate) color_ramp_selected_stop: HashMap<ObjectId, usize>,
     pub(crate) color_ramp_tools_popover: Option<ObjectId>,
     pub(crate) output_place: Option<OutputImagePlace>,
-    /// Selected node armed for Duplicate with Wire. The ghost follows the cursor
-    /// until a click places the copy and reconnects its incoming wires.
-    pub(crate) wire_duplicate: Option<ObjectId>,
+    /// Selected node(s) armed for Duplicate with Wire. The ghosts follow the
+    /// cursor until a click places the copies and reconnects their wires.
+    pub(crate) wire_duplicate: Option<Vec<ObjectId>>,
     pub(crate) flow: NodeConnectFlow<ObjectId>,
     /// Stage-local point where the socket menu was opened.
     pub(crate) picker_cursor: Option<Point<Pixels>>,
     /// Front-most object under the pointer during Pull Socket or a carried wire.
     pub(crate) hover_target: Option<ObjectId>,
+    /// Stage-local cursor position tracked during Pull Socket mode.
+    pub(crate) socket_cursor: Option<Point<Pixels>>,
     /// Search panel opened by clicking empty canvas while carrying a wire.
     pub(crate) place_picker: Option<WirePlacePicker>,
     pub(crate) place_generation: u64,
@@ -377,6 +380,7 @@ impl NodeRuntimeState {
         Self {
             tool_mode: NodeToolMode::default(),
             open_category: None,
+            open_subcategory: None,
             engine: NodeEvalEngine::new(),
             sinks: HashMap::new(),
             output_popover: None,
@@ -387,6 +391,7 @@ impl NodeRuntimeState {
             flow: NodeConnectFlow::Idle,
             picker_cursor: None,
             hover_target: None,
+            socket_cursor: None,
             place_picker: None,
             place_generation: 0,
             wire_cut: None,
@@ -410,11 +415,13 @@ impl NodeRuntimeState {
 
     pub(crate) fn close_popovers(&mut self) {
         self.open_category = None;
+        self.open_subcategory = None;
         self.output_popover = None;
         self.color_ramp_tools_popover = None;
         self.flow.cancel();
         self.picker_cursor = None;
         self.hover_target = None;
+        self.socket_cursor = None;
         self.place_picker = None;
         self.wire_move_picker = None;
         self.param_context_menu = None;
@@ -425,6 +432,7 @@ impl NodeRuntimeState {
         self.engine.invalidate_cache();
         self.sinks.clear();
         self.open_category = None;
+        self.open_subcategory = None;
         self.output_popover = None;
         self.color_ramp_selected_stop.clear();
         self.color_ramp_tools_popover = None;
@@ -433,6 +441,7 @@ impl NodeRuntimeState {
         self.flow.cancel();
         self.picker_cursor = None;
         self.hover_target = None;
+        self.socket_cursor = None;
         self.place_picker = None;
         self.wire_cut = None;
         self.hovered_wire = None;
@@ -866,11 +875,22 @@ fn hash_fill_stroke_chain(
                 SocketKey::STROKE,
                 SocketKey::WIDTH,
             ] {
+                if let Some((_, conn)) = doc.connection_to_input(id, key) {
+                    hash_fill_stroke_chain(doc, conn.from_object, hasher, seen);
+                }
                 if let Some((from_object, _)) = doc.effective_input(id, key) {
                     hash_fill_stroke_chain(doc, from_object, hasher, seen);
                 }
             }
             let _ = node;
+        }
+        Payload::Node(node) if matches!(node.params, NodeParams::IfElse { .. }) => {
+            node.params.eval_hash(hasher);
+            for key in [SocketKey::CONDITION, SocketKey::TRUE, SocketKey::FALSE] {
+                if let Some((_, conn)) = doc.connection_to_input(id, key) {
+                    hash_fill_stroke_chain(doc, conn.from_object, hasher, seen);
+                }
+            }
         }
         Payload::Node(node) if matches!(node.params, NodeParams::ColorRamp(_)) => {
             if let Some((from_object, _)) = doc.effective_input(id, SocketKey::FACTOR) {
@@ -879,6 +899,9 @@ fn hash_fill_stroke_chain(
             let _ = node;
         }
         Payload::Node(node) if matches!(node.params, NodeParams::CreateOutline { .. }) => {
+            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::TEXT) {
+                hash_fill_stroke_chain(doc, conn.from_object, hasher, seen);
+            }
             if let Some((text_id, text)) = doc.connected_text_source(id) {
                 hash_fill_stroke_chain(doc, text_id, hasher, seen);
                 text.content.hash(hasher);
@@ -1936,6 +1959,18 @@ impl Editor {
             node_id.hash(&mut hasher);
             split_by_color.hash(&mut hasher);
             targets.hash(&mut hasher);
+            if let Some((_, conn)) = self
+                .session
+                .document()
+                .connection_to_input(node_id, SocketKey::TEXT)
+            {
+                hash_fill_stroke_chain(
+                    self.session.document(),
+                    conn.from_object,
+                    &mut hasher,
+                    &mut HashSet::new(),
+                );
+            }
             if let Some((src_id, ref src_text)) = source {
                 true.hash(&mut hasher);
                 src_id.hash(&mut hasher);
@@ -2506,6 +2541,7 @@ impl Editor {
         // Return Node tool to Idle (keep ToolKind::Node active) so user can pick another node or wire.
         self.nodes.tool_mode = NodeToolMode::Idle;
         self.nodes.open_category = None;
+        self.nodes.open_subcategory = None;
         cx.notify();
         Some(id)
     }
@@ -2522,11 +2558,13 @@ impl Editor {
         match self.nodes.tool_mode {
             NodeToolMode::Idle => {
                 self.nodes.open_category = None;
+        self.nodes.open_subcategory = None;
                 // Left click selects or marquees. Slash-cutting wires is a right-drag.
                 self.begin_select(pointer, window, cx);
             }
             NodeToolMode::GetSocket => {
                 self.nodes.open_category = None;
+        self.nodes.open_subcategory = None;
                 if let Some(id) = hit_id {
                     self.open_output_picker(id, Some(pointer.position), cx);
                 } else {
@@ -2536,6 +2574,7 @@ impl Editor {
             }
             NodeToolMode::Place(kind) => {
                 self.nodes.open_category = None;
+        self.nodes.open_subcategory = None;
                 if let Some(id) = hit_id {
                     self.nodes.tool_mode = NodeToolMode::Idle;
                     self.session.select_only(id);

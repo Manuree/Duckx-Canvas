@@ -264,6 +264,12 @@ impl RenderOnce for UpdateModal {
                 Scrollbar::vertical("update-notes-scrollbar", &scroll_handle)
                     .theme(theme.clone())
                     .density(density),
+            )
+            .child(
+                gpui_duckx_primitives::ScrollEdgeFade::vertical(&scroll_handle)
+                    .surface(SurfaceKind::Field)
+                    .theme(theme.clone())
+                    .density(density),
             );
 
         let notes = Frame::medium()
