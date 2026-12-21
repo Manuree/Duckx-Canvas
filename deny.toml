@@ -39,6 +39,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+  "https://github.com/zed-industries/gpui",
   "https://github.com/zed-industries/zed",
   # wgpu/naga pinned by zed (and used by duckx-dof); pulled from the gfx-rs/wgpu git repo.
   "https://github.com/gfx-rs/wgpu",
