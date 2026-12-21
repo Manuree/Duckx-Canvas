@@ -11,9 +11,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Divider, Frame, Icon, ProgressBar, Row, SurfaceKind, Text, resolve_theme,
+    Badge, Button, Divider, Frame, Icon, ProgressBar, Row, SlideDirection, SurfaceKind, Text,
+    motion_duration, resolve_theme, use_presence, with_presence_motion,
 };
-use gpui_duckx_theme::{Density, Elevation, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Density, Elevation, FrameTier, MotionDuration, Theme, layout};
 
 const PANEL_WIDTH: f32 = 320.0;
 const LIST_MAX_HEIGHT: f32 = 260.0;
@@ -209,7 +210,14 @@ impl RenderOnce for ProcessManager {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
-        if self.expanded {
+        let panel_presence = use_presence(
+            "process-manager-panel-presence",
+            self.expanded,
+            motion_duration(&theme, MotionDuration::Fast),
+            window,
+            cx,
+        );
+        if panel_presence.is_visible() {
             let mut header_left = Frame::small()
                 .transparent()
                 .row()
@@ -450,7 +458,8 @@ impl RenderOnce for ProcessManager {
 
                 if item.status == ProcessStatus::Running {
                     let bar = match item.progress {
-                        Some(p) => ProgressBar::new(p),
+                        Some(p) => ProgressBar::new(p)
+                            .id(SharedString::from(format!("proc-pb-{}", item.id))),
                         None => ProgressBar::indeterminate(phase),
                     }
                     .color(theme.accent)
@@ -484,7 +493,15 @@ impl RenderOnce for ProcessManager {
                 .child(Divider::horizontal().theme(theme.clone()))
                 .child(list_wrap);
 
-            container = container.child(panel);
+            container = container.child(with_presence_motion(
+                panel,
+                "process-manager-panel-motion",
+                panel_presence,
+                &theme,
+                MotionDuration::Base,
+                MotionDuration::Fast,
+                SlideDirection::Up,
+            ));
         }
 
         let (pill_icon, pill_icon_color, pill_label) = if running_count > 0 {
@@ -571,7 +588,7 @@ impl RenderOnce for ProcessManager {
 
         if running_count > 0 {
             let bar = match overall_progress {
-                Some(p) => ProgressBar::new(p),
+                Some(p) => ProgressBar::new(p).id("proc-pill-pb"),
                 None => ProgressBar::indeterminate(phase),
             }
             .width(px(PILL_MINI_BAR_WIDTH))

@@ -30,7 +30,8 @@ pub use gpui_duckx_theme::{
     ACCENT_PALETTE, AppConfig, Appearance, CatalogIssue, Color, ColorFill, ColorParseError,
     ControlSizes, Density, Elevation, FrameRuleInputs, FrameSpec, FrameTier, FrameTokens,
     FrameViolation, GradientStop, LinearGradient, LoadWarning, MAX_GRADIENT_STOPS,
-    MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, NodeTokens, ShadowSpec, SocketColors, SocketStackTokens,
+    MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, Motion, MotionDuration, MotionPreference, NodeTokens,
+    ShadowSpec, SocketColors, SocketStackTokens,
     TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeOverride, ThemeOverrides,
     ThemeSource, ThemeSwatches, TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, UserColorPalette,
     VectorAxisColors, accent_palette, builtin_presets, builtin_themes_dir, is_builtin_gradient,
@@ -44,21 +45,27 @@ pub use gpui_duckx_primitives::begin_activatable_frame;
 pub use gpui_duckx_primitives::{
     Axis, Badge, Button, ButtonLayout, ButtonSize, ButtonVariant, Checkbox, ColorPicker, Column,
     Combobox, ComboboxCancelCallback, ComboboxDynamicItemsCallback, ComboboxFavoriteCallback,
-    ComboboxOpenCallback, ComboboxSelectCallback, Dialog, DialogButton, DialogButtonRole,
+    ComboboxOpenCallback, ComboboxSelectCallback, DEFAULT_SLIDE_DISTANCE_PX, Dialog, DialogButton,
+    DialogButtonRole,
     DialogFooterLayout, DialogIndexCallback, DialogKeyAction, DialogLevel, Divider,
     DividerOrientation, Dropdown, DropdownItem, DropdownOption, FilesystemAssets, FillPreview,
     Frame, Icon, IconSize, IconVariant, InteractionState, Island, MONO_FONT_DIR, Modal,
     ModalBackdrop, ModalDrag, ModalDragKind, ModalGeometry, NumberInput, PALETTE_NEUTRALS,
-    PALETTE_PASTELS, PALETTE_VIVID, Popover, PopoverPlacement, ProgressBar, Row, ScrollEdgeFade,
+    PALETTE_PASTELS, PALETTE_VIVID, Popover, PopoverPlacement, PresencePhase, ProgressBar, Row,
+    ScrollEdgeFade,
     Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics, ScrollbarVisibility, SegmentedControl,
-    SegmentedOption, SegmentedOrientation, Slider, Snackbar, SnackbarKind, Submenu, SubmenuAction,
+    SegmentedOption, SegmentedOrientation, SlideDirection, Slider, Snackbar, SnackbarKind,
+    SpringPreset, Submenu, SubmenuAction,
     SubmenuChangeCallback, SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
     Text, TextInput, TextTone, ToggleButton, Tooltip, TooltipPlacement, TooltipView, UI_FONT_DIR,
-    UiTheme, VectorInput, VectorOrientation, compute_popover_origin, compute_scrollbar_thumb,
-    cycle_focus, dialog_key_action, elevation_shadows, load_ui_fonts, paint_color_fill,
-    paint_linear_gradient, resolve_cancel_button, resolve_default_button, resolve_theme,
-    scroll_edge_fade_strengths, scroll_offset_for_thumb_position, set_ui_theme, shadow_from_spec,
-    to_hsla, to_rgba, ui_theme,
+    UiTheme, VectorInput, VectorOrientation, apply_motion_preference, compute_popover_origin,
+    compute_scrollbar_thumb, cycle_focus, dialog_key_action, ease_in_cubic, ease_in_out_cubic,
+    ease_out_cubic, ease_out_quart, elevation_shadows, enter_animation, enter_slide_offset,
+    exit_animation, load_ui_fonts, motion_duration, paint_color_fill, paint_linear_gradient,
+    resolve_cancel_button, resolve_default_button, resolve_theme, scroll_edge_fade_strengths,
+    scroll_offset_for_thumb_position, set_ui_theme, shadow_from_spec, step_presence_phase,
+    sync_system_motion_preference, synced_loop_animation, system_prefers_reduced_motion, to_hsla,
+    to_rgba, ui_theme, use_presence, with_enter_motion, with_exit_motion, with_presence_motion,
 };
 
 // Desktop Canvas & Floating Island chrome (`gpui-duckx-desktop`)
@@ -121,6 +128,7 @@ pub fn init_with(cx: &mut gpui::App, theme: Theme, density: Density) {
     if let Err(err) = load_ui_fonts(cx) {
         log::warn!("gpui-duckx: failed to load bundled UI fonts: {err:#}");
     }
+    sync_system_motion_preference(cx);
     set_ui_theme(cx, theme, density);
 }
 
@@ -128,27 +136,34 @@ pub fn init_with(cx: &mut gpui::App, theme: Theme, density: Density) {
 pub mod prelude {
     pub use crate::{
         AppConfig, Appearance, Axis, Badge, Button, ButtonLayout, ButtonSize, ButtonVariant,
-        Checkbox, Color, ColorFill, ColorPicker, Column, Combobox, ControlSizes, Density, Dialog,
+        Checkbox, Color, ColorFill, ColorPicker, Column, Combobox, ControlSizes,
+        DEFAULT_SLIDE_DISTANCE_PX, Density, Dialog,
         DialogButton, DialogButtonRole, DialogLevel, Divider, DividerOrientation, Dropdown,
         DropdownItem, DropdownOption, Elevation, FilesystemAssets, FillPreview, Frame,
         FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, GradientStop, Icon, IconSize,
         IconVariant, InteractionState, Island, LinearGradient, MAX_GRADIENT_STOPS,
         MIN_GRADIENT_STOPS, MONO_FONT_DIR, MONO_FONT_FAMILY, Modal, ModalBackdrop, ModalDrag,
-        ModalDragKind, ModalGeometry, NodeTokens, NumberInput, Popover, PopoverPlacement,
+        ModalDragKind, ModalGeometry, Motion, MotionDuration, MotionPreference, NodeTokens,
+        NumberInput, Popover, PopoverPlacement, PresencePhase,
         ProgressBar, Row, ScrollEdgeFade, Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics,
-        ScrollbarVisibility, SegmentedControl, SegmentedOption, SegmentedOrientation, Slider,
-        Snackbar, SnackbarKind, SocketColors, SocketStackTokens, Submenu, SubmenuAction,
+        ScrollbarVisibility, SegmentedControl, SegmentedOption, SegmentedOrientation,
+        SlideDirection, Slider, Snackbar, SnackbarKind, SocketColors, SocketStackTokens,
+        SpringPreset, Submenu, SubmenuAction,
         SubmenuChangeCallback, SubmenuCloseCallback, SubmenuItem, SubmenuSelectCallback, SurfaceKind, SwatchGrid, Switch,
         Text, TextInput, TextSize, TextTone, Theme, ThemeCatalog, ThemeEntry, ThemeOverride,
         ThemeOverrides, ThemeSource, ThemeSwatches, ToggleButton, Tooltip, TooltipPlacement,
         TooltipView, UI_FONT_FAMILY, UiTheme, UserColorPalette, VectorAxisColors, VectorInput,
-        VectorOrientation, builtin_presets, builtin_themes_dir, chrome_layout,
-        compute_popover_origin, compute_scrollbar_thumb, elevation_shadows, is_builtin_gradient,
-        is_builtin_palette_color, load_ui_fonts, normalize_palette_color, paint_color_fill,
+        VectorOrientation, apply_motion_preference, builtin_presets, builtin_themes_dir,
+        chrome_layout, compute_popover_origin, compute_scrollbar_thumb, ease_in_cubic,
+        ease_in_out_cubic, ease_out_cubic, ease_out_quart, elevation_shadows, enter_animation,
+        enter_slide_offset, exit_animation, is_builtin_gradient, is_builtin_palette_color,
+        load_ui_fonts, motion_duration, normalize_palette_color, paint_color_fill,
         paint_linear_gradient, preset_gradients, resolve_theme, same_palette_color,
         sanitize_custom_colors, sanitize_custom_gradients, scroll_edge_fade_strengths,
-        scroll_offset_for_thumb_position, set_ui_theme, shadow_from_spec, to_hsla, to_rgba,
-        ui_theme,
+        scroll_offset_for_thumb_position, set_ui_theme, shadow_from_spec, step_presence_phase,
+        sync_system_motion_preference, synced_loop_animation, system_prefers_reduced_motion,
+        to_hsla, to_rgba, ui_theme, use_presence, with_enter_motion, with_exit_motion,
+        with_presence_motion,
     };
 
     #[cfg(feature = "desktop")]
@@ -255,6 +270,16 @@ mod tests {
         let frame = prelude::FrameTokens::from_rules(rules);
         assert!(frame.is_valid());
         assert_eq!(frame.large.radius, 24.0);
+    }
+
+    #[test]
+    fn prelude_exposes_motion_foundation() {
+        assert_eq!(prelude::MotionDuration::Base.label(), "Base");
+        assert_eq!(prelude::MotionPreference::System.label(), "System");
+        assert_eq!(prelude::SpringPreset::Snappy.label(), "Snappy");
+        assert_eq!(prelude::SlideDirection::Up.label(), "Up");
+        assert_eq!(prelude::ease_out_cubic(0.0), 0.0);
+        assert_eq!(prelude::ease_out_cubic(1.0), 1.0);
     }
 
     #[test]

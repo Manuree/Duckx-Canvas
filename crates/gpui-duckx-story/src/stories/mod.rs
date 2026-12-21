@@ -6,6 +6,7 @@ pub mod desktop_extras;
 pub mod dialogs;
 pub mod islands;
 pub mod modals;
+pub mod motion;
 pub mod typography;
 pub mod widget_gallery;
 

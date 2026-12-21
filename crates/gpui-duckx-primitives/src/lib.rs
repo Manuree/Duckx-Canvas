@@ -13,6 +13,7 @@ pub mod feedback;
 pub mod icon;
 pub mod inputs;
 pub mod layout;
+pub mod motion;
 mod number_scrub;
 pub mod panel;
 pub mod popover;
@@ -52,6 +53,13 @@ pub use inputs::{
     TextInput, ToggleButton, VectorInput, VectorOrientation,
 };
 pub use layout::{Column, Divider, DividerOrientation, Row};
+pub use motion::{
+    DEFAULT_SLIDE_DISTANCE_PX, PresencePhase, SlideDirection, SpringPreset, apply_motion_preference,
+    ease_in_cubic, ease_in_out_cubic, ease_out_cubic, ease_out_quart, enter_animation,
+    enter_slide_offset, exit_animation, motion_duration, step_presence_phase,
+    sync_system_motion_preference, synced_loop_animation, system_prefers_reduced_motion,
+    use_presence, with_enter_motion, with_exit_motion, with_presence_motion,
+};
 pub use panel::{Axis, Frame, Island, SurfaceKind};
 pub use popover::{Popover, PopoverPlacement, compute_popover_origin};
 pub use scroll_edge_fade::{ScrollEdgeFade, scroll_edge_fade_strengths};

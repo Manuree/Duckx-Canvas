@@ -12,7 +12,7 @@ use gpui_duckx_primitives::{
     Scrollbar, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput,
     resolve_theme, to_hsla,
 };
-use gpui_duckx_theme::{Color, Density, FrameTier, Theme, TokenValue, layout};
+use gpui_duckx_theme::{Color, Density, FrameTier, MotionPreference, Theme, TokenValue, layout};
 
 use crate::ai_providers::{
     AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps,
@@ -105,6 +105,7 @@ pub struct SettingsModalProps {
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
+    pub motion_preference: MotionPreference,
     pub ai_providers: AiProvidersProps,
     pub accent_picker_open: bool,
     pub theme_editor: ThemeEditorProps,
@@ -120,6 +121,7 @@ impl Default for SettingsModalProps {
             topbar_recent_enabled: false,
             panel_opacity: 0.85,
             bento_gap: layout::CANVAS_BENTO_GAP,
+            motion_preference: MotionPreference::System,
             ai_providers: AiProvidersProps::default(),
             accent_picker_open: false,
             theme_editor: ThemeEditorProps::default(),
@@ -132,6 +134,7 @@ type SettingsTabCallback = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
 type AssetsTabCallback = Rc<dyn Fn(AssetsTab, &mut Window, &mut App)>;
 type BoolCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type FloatCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
+type MotionPreferenceCallback = Rc<dyn Fn(MotionPreference, &mut Window, &mut App)>;
 type ColorCallback = Rc<dyn Fn(Color, &mut Window, &mut App)>;
 type StringCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type SharedStringCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
@@ -152,6 +155,7 @@ pub struct SettingsModal {
     on_toggle_topbar_recent: Option<BoolCallback>,
     on_panel_opacity: Option<FloatCallback>,
     on_bento_gap: Option<FloatCallback>,
+    on_motion_preference: Option<MotionPreferenceCallback>,
     on_accent_change: Option<ColorCallback>,
     on_toggle_accent_picker: Option<ActionCallback>,
     on_theme_event: Option<ThemeEventCallback>,
@@ -186,6 +190,7 @@ impl SettingsModal {
             on_toggle_topbar_recent: None,
             on_panel_opacity: None,
             on_bento_gap: None,
+            on_motion_preference: None,
             on_accent_change: None,
             on_toggle_accent_picker: None,
             on_theme_event: None,
@@ -257,6 +262,14 @@ impl SettingsModal {
 
     pub fn on_bento_gap(mut self, cb: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
         self.on_bento_gap = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_motion_preference(
+        mut self,
+        cb: impl Fn(MotionPreference, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_motion_preference = Some(Rc::new(cb));
         self
     }
 
@@ -627,6 +640,24 @@ impl RenderOnce for SettingsModal {
                             gap_input = gap_input.on_change(move |v, w, cx| cb(v, w, cx));
                         }
 
+                        let mut motion_control = SegmentedControl::new(
+                            "set-motion-pref",
+                            MotionPreference::ALL
+                                .iter()
+                                .map(|p| SegmentedOption::new(p.label()))
+                                .collect(),
+                            props.motion_preference.index(),
+                        )
+                        .theme(theme.clone())
+                        .density(density);
+                        if let Some(cb) = self.on_motion_preference {
+                            motion_control = motion_control.on_select(move |ix, w, cx| {
+                                if let Some(pref) = MotionPreference::from_index(ix) {
+                                    cb(pref, w, cx);
+                                }
+                            });
+                        }
+
                         Frame::medium()
                             .surface(SurfaceKind::Field)
                             .bordered(true)
@@ -647,6 +678,18 @@ impl RenderOnce for SettingsModal {
                                             .theme(theme.clone()),
                                     )
                                     .child(gap_input),
+                            )
+                            .child(
+                                Row::new()
+                                    .fill()
+                                    .justify_between()
+                                    .child(
+                                        Text::new("UI Motion")
+                                            .md()
+                                            .primary()
+                                            .theme(theme.clone()),
+                                    )
+                                    .child(motion_control),
                             )
                             .into_any_element()
                     }

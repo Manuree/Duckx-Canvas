@@ -3460,6 +3460,7 @@ pub fn render_progress_bar(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
         )
         .child(
             ProgressBar::new(app.state.ctrl_progress)
+                .id("story-pb-linked")
                 .label("Accent Progress (linked)")
                 .theme(theme.clone())
                 .density(density),
@@ -3487,6 +3488,13 @@ pub fn render_progress_bar(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
         .child(
             ProgressBar::indeterminate(0.42)
                 .label("Saving document… (Indeterminate)")
+                .width(px(260.0))
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            ProgressBar::indeterminate_auto("story-pb-auto")
+                .label("Auto-animated Indeterminate (synced 60 FPS)")
                 .width(px(260.0))
                 .theme(theme.clone())
                 .density(density),

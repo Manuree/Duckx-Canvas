@@ -715,6 +715,7 @@ struct EditorToast {
     id: u64,
     kind: SnackbarKind,
     message: String,
+    exiting: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1218,6 +1219,7 @@ impl Editor {
     pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let themes = ThemeHost::load();
         gpui_duckx::init_with(cx, themes.theme.clone(), Density::Desktop);
+        gpui_duckx::apply_motion_preference(cx, themes.motion_preference);
         let mut editor = Self {
             session: Session::new(Vec2::new(1.0, 1.0)),
             drag: None,

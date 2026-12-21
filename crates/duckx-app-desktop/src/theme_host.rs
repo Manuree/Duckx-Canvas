@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use gpui::SharedString;
 use gpui_duckx::{
-    AppConfig, Color, FrameTokens, LinearGradient, SettingsModalProps, SettingsTab, Theme,
-    ThemeCatalog, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus,
-    ThemeEntry, ThemeListItem, ThemeOverride, ThemeOverrides, UserColorPalette, save_theme_file,
-    slugify_theme_name,
+    AppConfig, Color, FrameTokens, LinearGradient, MotionPreference, SettingsModalProps,
+    SettingsTab, Theme, ThemeCatalog, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection,
+    ThemeEditorStatus, ThemeEntry, ThemeListItem, ThemeOverride, ThemeOverrides, UserColorPalette,
+    save_theme_file, slugify_theme_name,
 };
 
 const OVERRIDE_FLUSH_DELAY: Duration = Duration::from_millis(250);
@@ -48,6 +48,7 @@ pub struct ThemeHost {
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
+    pub motion_preference: MotionPreference,
     pub color_palette: UserColorPalette,
 }
 
@@ -97,6 +98,7 @@ impl ThemeHost {
             topbar_recent_enabled: config.topbar_recent_enabled,
             panel_opacity: 0.85,
             bento_gap: config.bento_gap,
+            motion_preference: config.motion_preference,
             color_palette,
         };
         if !host.select_theme(&config.active_theme_id) {
@@ -113,6 +115,7 @@ impl ThemeHost {
             topbar_recent_enabled: self.topbar_recent_enabled,
             panel_opacity: self.panel_opacity,
             bento_gap: self.bento_gap,
+            motion_preference: self.motion_preference,
             ai_providers: Default::default(),
             accent_picker_open: false,
             theme_editor: self.editor_props(),
@@ -152,6 +155,11 @@ impl ThemeHost {
 
     pub fn set_bento_gap(&mut self, gap: f32) {
         self.bento_gap = gap.clamp(0.0, 512.0);
+        self.remember();
+    }
+
+    pub fn set_motion_preference(&mut self, preference: MotionPreference) {
+        self.motion_preference = preference;
         self.remember();
     }
 
@@ -467,6 +475,7 @@ impl ThemeHost {
             snap_to_point: self.snap_to_point,
             snap_to_grid: self.snap_to_grid,
             bento_gap: self.bento_gap,
+            motion_preference: self.motion_preference,
         };
         if let Err(err) = config.save(&self.config_path) {
             log::warn!("could not remember the active theme: {err:#}");

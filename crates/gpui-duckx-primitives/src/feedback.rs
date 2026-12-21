@@ -2,18 +2,25 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Context, CursorStyle, DispatchPhase, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderOnce,
-    SharedString, Size, Styled, Window, canvas, div, point, px, size,
+    AnimationExt as _, AnyElement, AnyView, App, Context, CursorStyle, DispatchPhase, ElementId,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, RenderOnce, SharedString, Size, Styled, Window, canvas, div, point, px, size,
 };
-use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, TextSize, Theme, layout};
+use gpui_duckx_theme::{
+    Color, Density, Elevation, FrameTier, MotionDuration, TextSize, Theme, layout,
+};
 
 use crate::button::{Button, ButtonSize};
 use crate::icon::{Icon, IconVariant};
 use crate::layout::Divider;
+use crate::motion::{
+    DEFAULT_SLIDE_DISTANCE_PX, SlideDirection, SpringPreset, enter_animation, enter_slide_offset,
+    synced_loop_animation, with_enter_motion, with_exit_motion,
+};
 use crate::panel::{Frame, SurfaceKind};
 use crate::text::Text;
 use crate::theme_ext::{resolve_theme, to_hsla};
@@ -97,6 +104,7 @@ impl RenderOnce for Tooltip {
         let sizes = theme.control_sizes(density);
         let has_desc = self.description.is_some();
 
+        let enter_id: SharedString = format!("tooltip-enter-{}", self.title).into();
         let title_text = Text::new(self.title)
             .md()
             .medium()
@@ -104,7 +112,12 @@ impl RenderOnce for Tooltip {
             .nowrap()
             .theme(theme.clone());
 
-        match self.frame_tier {
+        let slide = match self.placement {
+            TooltipPlacement::Right => SlideDirection::Right,
+            TooltipPlacement::Bottom => SlideDirection::Down,
+        };
+        let frame_theme = theme.clone();
+        let tooltip_frame = match self.frame_tier {
             FrameTier::Medium => {
                 let title_slot = div()
                     .h(px(sizes.chip))
@@ -187,7 +200,14 @@ impl RenderOnce for Tooltip {
                     .density(density)
                     .child(row)
             }
-        }
+        };
+        with_enter_motion(
+            tooltip_frame,
+            enter_id,
+            &frame_theme,
+            MotionDuration::Fast,
+            slide,
+        )
     }
 }
 
@@ -239,6 +259,8 @@ impl SnackbarKind {
 /// Floating toast notification (`Success | Warning | Error | Info`, DESIGN.md §9.1).
 #[derive(IntoElement)]
 pub struct Snackbar {
+    id: Option<ElementId>,
+    exiting: bool,
     kind: SnackbarKind,
     message: SharedString,
     action_label: Option<SharedString>,
@@ -251,6 +273,8 @@ pub struct Snackbar {
 impl Snackbar {
     pub fn new(kind: SnackbarKind, message: impl Into<SharedString>) -> Self {
         Self {
+            id: None,
+            exiting: false,
             kind,
             message: message.into(),
             action_label: None,
@@ -259,6 +283,17 @@ impl Snackbar {
             theme: None,
             density: None,
         }
+    }
+
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Plays the subtle fade + slide exit transition instead of the enter transition.
+    pub fn exiting(mut self, exiting: bool) -> Self {
+        self.exiting = exiting;
+        self
     }
 
     pub fn action(
@@ -292,6 +327,12 @@ impl RenderOnce for Snackbar {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let sizes = theme.control_sizes(density);
         let accent = self.kind.accent(&theme);
+        let enter_id = self.id.unwrap_or_else(|| {
+            ElementId::Name(SharedString::from(format!(
+                "snackbar-{:?}-{}",
+                self.kind, self.message
+            )))
+        });
 
         let mut row = Frame::medium()
             .transparent()
@@ -349,20 +390,33 @@ impl RenderOnce for Snackbar {
             );
         }
 
-        Frame::large()
+        let frame = Frame::large()
             .surface(SurfaceKind::Snackbar)
             .elevation(Elevation::Floating)
-            .theme(theme)
+            .theme(theme.clone())
             .density(density)
-            .child(row)
+            .child(row);
+        if self.exiting {
+            with_exit_motion(
+                frame,
+                SharedString::from(format!("{enter_id}-exit")),
+                &theme,
+                MotionDuration::Fast,
+                SlideDirection::Up,
+            )
+        } else {
+            with_enter_motion(frame, enter_id, &theme, MotionDuration::Base, SlideDirection::Up)
+        }
     }
 }
 
 /// Progress bar using `frame.radius_min` (`2px`, DESIGN.md §3.3).
 #[derive(IntoElement)]
 pub struct ProgressBar {
+    id: Option<ElementId>,
     progress: f32,
     indeterminate_phase: Option<f32>,
+    indeterminate_auto: bool,
     label: Option<SharedString>,
     show_percent: bool,
     width: Option<gpui::Pixels>,
@@ -374,8 +428,10 @@ pub struct ProgressBar {
 impl ProgressBar {
     pub fn new(progress: f32) -> Self {
         Self {
+            id: None,
             progress: progress.clamp(0.0, 1.0),
             indeterminate_phase: None,
+            indeterminate_auto: false,
             label: None,
             show_percent: true,
             width: None,
@@ -388,8 +444,10 @@ impl ProgressBar {
     /// Indeterminate sliding progress bar driven by a normalized animation phase (`0.0..1.0`).
     pub fn indeterminate(phase: f32) -> Self {
         Self {
+            id: None,
             progress: 0.0,
             indeterminate_phase: Some(phase),
+            indeterminate_auto: false,
             label: None,
             show_percent: false,
             width: None,
@@ -399,9 +457,41 @@ impl ProgressBar {
         }
     }
 
+    /// Indeterminate sliding progress bar driven by a phase-locked 60 FPS GPUI animation.
+    pub fn indeterminate_auto(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: Some(id.into()),
+            progress: 0.0,
+            indeterminate_phase: None,
+            indeterminate_auto: true,
+            label: None,
+            show_percent: false,
+            width: None,
+            color: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    /// Assigns an element ID, enabling smooth spring transitions for determinate progress updates.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Switches this bar into self-animated indeterminate mode keyed by `id`.
+    pub fn with_indeterminate_auto(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self.indeterminate_phase = None;
+        self.indeterminate_auto = true;
+        self.show_percent = false;
+        self
+    }
+
     pub fn with_indeterminate(mut self, phase: Option<f32>) -> Self {
         self.indeterminate_phase = phase;
         if phase.is_some() {
+            self.indeterminate_auto = false;
             self.show_percent = false;
         }
         self
@@ -453,7 +543,8 @@ impl RenderOnce for ProgressBar {
             root = root.w_full();
         }
 
-        let show_percent = self.show_percent && self.indeterminate_phase.is_none();
+        let show_percent =
+            self.show_percent && self.indeterminate_phase.is_none() && !self.indeterminate_auto;
         if self.label.is_some() || show_percent {
             let mut header = div()
                 .w_full()
@@ -478,7 +569,32 @@ impl RenderOnce for ProgressBar {
             root = root.child(header);
         }
 
-        let track = if let Some(phase) = self.indeterminate_phase {
+        let track = if self.indeterminate_auto {
+            let anim_id = self
+                .id
+                .unwrap_or_else(|| ElementId::Name("progress-indet-auto".into()));
+            div()
+                .relative()
+                .w_full()
+                .h(px(sizes.slider_rail))
+                .rounded(radius)
+                .bg(to_hsla(theme.scrollbar.track))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(gpui::relative(0.35))
+                        .rounded(radius)
+                        .bg(to_hsla(fill_color))
+                        .with_animation(
+                            anim_id,
+                            synced_loop_animation(Duration::from_millis(1400)),
+                            |el, phase| el.left(gpui::relative(-0.35 + phase * 1.35)),
+                        ),
+                )
+        } else if let Some(phase) = self.indeterminate_phase {
             let phase = if phase.is_finite() {
                 phase.rem_euclid(1.0)
             } else {
@@ -500,6 +616,25 @@ impl RenderOnce for ProgressBar {
                         .w(gpui::relative(0.35))
                         .rounded(radius)
                         .bg(to_hsla(fill_color)),
+                )
+        } else if let Some(id) = self.id {
+            let fill_id: SharedString = format!("{id}-fill").into();
+            div()
+                .w_full()
+                .h(px(sizes.slider_rail))
+                .rounded(radius)
+                .bg(to_hsla(theme.scrollbar.track))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .rounded(radius)
+                        .bg(to_hsla(fill_color))
+                        .with_spring(
+                            fill_id,
+                            SpringPreset::Smooth.animation(self.progress),
+                            |el, v: f32| el.w(gpui::relative(v.clamp(0.0, 1.0))),
+                        ),
                 )
         } else {
             div()
@@ -1435,10 +1570,13 @@ impl RenderOnce for Modal {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .child(Divider::horizontal().theme(theme)),
+                        .child(Divider::horizontal().theme(theme.clone())),
                 )
                 .child(div().w_full().flex_shrink_0().child(footer));
         }
+
+        let modal_id = self.id.clone().unwrap_or_else(|| self.title.clone());
+        let enter_id: SharedString = format!("{modal_id}-enter").into();
 
         if let Some(geometry) = self.geometry {
             let is_dragging = geometry.is_dragging();
@@ -1535,7 +1673,24 @@ impl RenderOnce for Modal {
                     .on_mouse_move(|_, _, cx| cx.stop_propagation());
             }
 
-            shell_box = shell_box.child(shell);
+            let animated_shell = div()
+                .relative()
+                .size_full()
+                .child(shell)
+                .with_animation(
+                    enter_id,
+                    enter_animation(&theme, MotionDuration::Slow),
+                    |el, t| {
+                        let (_, dy) =
+                            enter_slide_offset(SlideDirection::Up, DEFAULT_SLIDE_DISTANCE_PX, t);
+                        let mut el = el.opacity(t.clamp(0.0, 1.0));
+                        if dy != 0.0 {
+                            el = el.top(px(dy));
+                        }
+                        el
+                    },
+                );
+            shell_box = shell_box.child(animated_shell);
 
             if self.resizable
                 && let Some(ref on_change) = on_geometry_change
@@ -1560,7 +1715,14 @@ impl RenderOnce for Modal {
                 }
                 None => wrap.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
             };
-            wrap.child(shell).into_any_element()
+            wrap.child(with_enter_motion(
+                shell,
+                enter_id,
+                &theme,
+                MotionDuration::Slow,
+                SlideDirection::Up,
+            ))
+            .into_any_element()
         }
     }
 }
@@ -1570,7 +1732,7 @@ mod tests {
     use gpui::{point, px, size};
     use gpui_duckx_theme::{FrameTier, layout};
 
-    use super::{ModalDragKind, ModalGeometry, Tooltip, TooltipPlacement};
+    use super::{ModalDragKind, ModalGeometry, ProgressBar, Snackbar, SnackbarKind, Tooltip, TooltipPlacement};
 
     #[test]
     fn tooltip_defaults_to_medium_frame_and_supports_overrides() {
@@ -1737,5 +1899,25 @@ mod tests {
         geom.clamp_to_viewport(size(px(800.0), px(600.0)));
         assert_eq!(geom.size, size(px(450.0), px(350.0)));
         assert_eq!(geom.position, point(px(350.0), px(250.0)));
+    }
+
+    #[test]
+    fn progress_bar_indeterminate_auto_and_snackbar_id() {
+        let auto = ProgressBar::indeterminate_auto("pb-auto");
+        assert!(auto.indeterminate_auto);
+        assert!(auto.indeterminate_phase.is_none());
+        assert!(!auto.show_percent);
+        assert!(auto.id.is_some());
+
+        let det = ProgressBar::new(0.5).id("pb-det").with_indeterminate_auto("pb-switch");
+        assert!(det.indeterminate_auto);
+        assert!(det.indeterminate_phase.is_none());
+        assert!(!det.show_percent);
+
+        let sb = Snackbar::new(SnackbarKind::Success, "Saved")
+            .id("sb-save")
+            .exiting(true);
+        assert!(sb.id.is_some());
+        assert!(sb.exiting);
     }
 }

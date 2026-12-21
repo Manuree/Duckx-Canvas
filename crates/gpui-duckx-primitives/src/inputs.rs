@@ -6,15 +6,17 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, DragMoveEvent, ElementId, Entity,
-    FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Render, RenderOnce, SharedString, Styled, Window, canvas, div, px, relative,
+    AnimationExt as _, AnimationPhase, App, Bounds, ClipboardItem, Context, CursorStyle,
+    DragMoveEvent, ElementId, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Render, RenderOnce, SharedString, Styled, Window,
+    canvas, div, px, relative,
 };
 use gpui_duckx_theme::{Color, Density, FrameTier, TextSize, Theme};
 
 use crate::button::{Button, ButtonSize};
 use crate::feedback::Tooltip;
 use crate::icon::Icon;
+use crate::motion::SpringPreset;
 use crate::number_scrub::{self, scrub_delta, scrub_multiplier};
 use crate::panel::Frame;
 use crate::text::Text;
@@ -147,6 +149,7 @@ impl RenderOnce for Switch {
             theme.field.border
         };
 
+        let spring_id: SharedString = format!("{}-spring", self.id).into();
         let next_state = !self.checked;
         let mut row = div()
             .id(self.id)
@@ -156,27 +159,65 @@ impl RenderOnce for Switch {
             .gap(px(theme.frame.gap(FrameTier::Small)))
             .when(is_disabled, |d| d.opacity(0.42));
 
-        let track = div()
-            .w(px(track_w))
-            .h(px(track_h))
-            .p(px(inner_pad))
-            .rounded_full()
-            .bg(to_hsla(track_bg))
-            .border_1()
-            .border_color(to_hsla(track_border))
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .when(is_active, |d| d.justify_end())
-            .child(
-                div()
-                    .w(px(knob))
-                    .h(px(knob))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(to_hsla(theme.slider.thumb_bg)),
-            );
+        let track = if self.force_state.is_none() && !is_driven {
+            let knob_travel = (track_w - (inner_pad + TRACK_BORDER) * 2.0 - knob).max(0.0);
+            let idle_bg = theme.field.bg;
+            let active_bg = theme.switch_active_bg;
+            let idle_border = theme.field.border;
+            let active_border = theme.switch_active_bg;
+            let thumb_bg = theme.slider.thumb_bg;
+            div()
+                .relative()
+                .w(px(track_w))
+                .h(px(track_h))
+                .rounded_full()
+                .border_1()
+                .flex_shrink_0()
+                .with_spring(
+                    spring_id,
+                    SpringPreset::Snappy.animation(is_active),
+                    move |el, phase: AnimationPhase| {
+                        let t = phase.clamp(0.0..=1.0).0;
+                        let bg = idle_bg.mix(active_bg, t);
+                        let border = idle_border.mix(active_border, t);
+                        let knob_x = inner_pad + knob_travel * t;
+                        el.bg(to_hsla(bg)).border_color(to_hsla(border)).child(
+                            div()
+                                .absolute()
+                                .top(px(inner_pad))
+                                .left(px(knob_x))
+                                .w(px(knob))
+                                .h(px(knob))
+                                .rounded_full()
+                                .bg(to_hsla(thumb_bg)),
+                        )
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(track_w))
+                .h(px(track_h))
+                .p(px(inner_pad))
+                .rounded_full()
+                .bg(to_hsla(track_bg))
+                .border_1()
+                .border_color(to_hsla(track_border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .when(is_active, |d| d.justify_end())
+                .child(
+                    div()
+                        .w(px(knob))
+                        .h(px(knob))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(to_hsla(theme.slider.thumb_bg)),
+                )
+                .into_any_element()
+        };
 
         row = row.child(track);
 
@@ -329,6 +370,7 @@ impl RenderOnce for Checkbox {
         };
 
         let hover_border = to_hsla(theme.button.border_hover);
+        let spring_id: SharedString = format!("{}-spring", self.id).into();
         let next_state = !self.checked;
         let mut row = div()
             .id(self.id)
@@ -338,30 +380,72 @@ impl RenderOnce for Checkbox {
             .gap(px(theme.frame.gap(FrameTier::Small)))
             .when(is_disabled, |d| d.opacity(0.42));
 
-        let mut check_box = div()
-            .w(px(box_side))
-            .h(px(box_side))
-            .flex_shrink_0()
-            .rounded(radius)
-            .bg(to_hsla(box_bg))
-            .border_1()
-            .border_color(to_hsla(box_border))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(interactive && !is_active, |d| {
-                d.hover(move |s| s.border_color(hover_border))
-            });
-
-        if is_active {
+        let check_box = if self.force_state.is_none() && !is_driven {
+            let idle_bg = theme.field.bg;
+            let active_bg = theme.switch_active_bg;
+            let idle_border = theme.field.border;
+            let active_border = theme.switch_active_bg;
             let icon_name = if self.indeterminate { "minus" } else { "check" };
-            check_box = check_box.child(
-                Icon::new(icon_name)
-                    .size(px(icon_side))
-                    .color(icon_color)
-                    .theme(theme.clone()),
-            );
-        }
+            let icon_theme = theme.clone();
+            div()
+                .w(px(box_side))
+                .h(px(box_side))
+                .flex_shrink_0()
+                .rounded(radius)
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(interactive && !is_active, |d| {
+                    d.hover(move |s| s.border_color(hover_border))
+                })
+                .with_spring(
+                    spring_id,
+                    SpringPreset::Snappy.animation(is_active),
+                    move |el, phase: AnimationPhase| {
+                        let t = phase.clamp(0.0..=1.0).0;
+                        let bg = idle_bg.mix(active_bg, t);
+                        let border = idle_border.mix(active_border, t);
+                        let mut el = el.bg(to_hsla(bg)).border_color(to_hsla(border));
+                        if t > 0.02 {
+                            el = el.child(
+                                Icon::new(icon_name)
+                                    .size(px(icon_side))
+                                    .color(icon_color.opacity(t))
+                                    .theme(icon_theme.clone()),
+                            );
+                        }
+                        el
+                    },
+                )
+                .into_any_element()
+        } else {
+            let mut static_box = div()
+                .w(px(box_side))
+                .h(px(box_side))
+                .flex_shrink_0()
+                .rounded(radius)
+                .bg(to_hsla(box_bg))
+                .border_1()
+                .border_color(to_hsla(box_border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(interactive && !is_active, |d| {
+                    d.hover(move |s| s.border_color(hover_border))
+                });
+
+            if is_active {
+                let icon_name = if self.indeterminate { "minus" } else { "check" };
+                static_box = static_box.child(
+                    Icon::new(icon_name)
+                        .size(px(icon_side))
+                        .color(icon_color)
+                        .theme(theme.clone()),
+                );
+            }
+            static_box.into_any_element()
+        };
 
         row = row.child(check_box);
 

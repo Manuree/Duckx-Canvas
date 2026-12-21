@@ -11,10 +11,10 @@ use gpui::{
     Window, div, point, px, size,
 };
 use gpui_duckx_primitives::{
-    Divider, Frame, Icon, Row, SurfaceKind, Text, outside_press_hits_activatable, resolve_theme,
-    should_consume_outside_press, to_hsla,
+    Divider, Frame, Icon, Row, SlideDirection, SurfaceKind, Text, outside_press_hits_activatable,
+    resolve_theme, should_consume_outside_press, to_hsla, with_enter_motion,
 };
-use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, MotionDuration, Theme, layout};
 
 pub type MenuSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub type SubmenuChangeCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
@@ -642,6 +642,18 @@ impl ContextMenu {
                         theme,
                         density,
                     );
+                    let flyout_slide = if submenu_on_left {
+                        SlideDirection::Left
+                    } else {
+                        SlideDirection::Right
+                    };
+                    let flyout_panel = with_enter_motion(
+                        flyout_panel,
+                        SharedString::from(format!("{flyout_prefix}-enter")),
+                        theme,
+                        MotionDuration::Fast,
+                        flyout_slide,
+                    );
                     let flyout = div()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -728,7 +740,13 @@ impl RenderOnce for ContextMenu {
                     dismiss_f(window, cx);
                 }
             })
-            .child(panel)
+            .child(with_enter_motion(
+                panel,
+                SharedString::from("ctx-enter"),
+                &theme,
+                MotionDuration::Base,
+                SlideDirection::Down,
+            ))
     }
 }
 

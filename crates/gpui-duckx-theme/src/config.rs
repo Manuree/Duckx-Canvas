@@ -29,6 +29,56 @@ fn sanitize_bento_gap(gap: f32) -> f32 {
     }
 }
 
+/// User preference for UI animations (DESIGN.md §10, §11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPreference {
+    /// Follow the operating system's reduced-motion setting.
+    #[default]
+    System,
+    /// Always play UI animations regardless of OS setting.
+    Full,
+    /// Always reduce motion (instant / crossfade alternatives).
+    Reduced,
+}
+
+impl MotionPreference {
+    pub const ALL: [MotionPreference; 3] = [
+        MotionPreference::System,
+        MotionPreference::Full,
+        MotionPreference::Reduced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MotionPreference::System => "System",
+            MotionPreference::Full => "Full",
+            MotionPreference::Reduced => "Reduced",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            MotionPreference::System => 0,
+            MotionPreference::Full => 1,
+            MotionPreference::Reduced => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    /// Returns `true` when reduced motion should be active.
+    pub fn resolve(self, os_prefers_reduced: bool) -> bool {
+        match self {
+            MotionPreference::System => os_prefers_reduced,
+            MotionPreference::Full => false,
+            MotionPreference::Reduced => true,
+        }
+    }
+}
+
 /// App-level preferences that are not part of a theme file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -48,6 +98,8 @@ pub struct AppConfig {
     pub snap_to_grid: bool,
     #[serde(default = "default_bento_gap")]
     pub bento_gap: f32,
+    #[serde(default)]
+    pub motion_preference: MotionPreference,
 }
 
 impl Default for AppConfig {
@@ -61,6 +113,7 @@ impl Default for AppConfig {
             snap_to_point: true,
             snap_to_grid: false,
             bento_gap: default_bento_gap(),
+            motion_preference: MotionPreference::System,
         }
     }
 }
@@ -118,6 +171,21 @@ mod tests {
         assert!(cfg.snap_to_point);
         assert!(!cfg.snap_to_grid);
         assert_eq!(cfg.bento_gap, crate::scale::layout::CANVAS_BENTO_GAP);
+        assert_eq!(cfg.motion_preference, MotionPreference::System);
+    }
+
+    #[test]
+    fn motion_preference_resolve_and_index() {
+        assert!(!MotionPreference::System.resolve(false));
+        assert!(MotionPreference::System.resolve(true));
+        assert!(!MotionPreference::Full.resolve(true));
+        assert!(MotionPreference::Reduced.resolve(false));
+
+        for (i, pref) in MotionPreference::ALL.iter().copied().enumerate() {
+            assert_eq!(pref.index(), i);
+            assert_eq!(MotionPreference::from_index(i), Some(pref));
+        }
+        assert_eq!(MotionPreference::from_index(99), None);
     }
 
     #[test]
@@ -134,6 +202,7 @@ mod tests {
             snap_to_point: false,
             snap_to_grid: true,
             bento_gap: 24.0,
+            motion_preference: MotionPreference::Reduced,
         };
         config.save(&path).unwrap();
         let loaded = AppConfig::load(&path);
@@ -153,6 +222,7 @@ mod tests {
             legacy_loaded.bento_gap,
             crate::scale::layout::CANVAS_BENTO_GAP
         );
+        assert_eq!(legacy_loaded.motion_preference, MotionPreference::System);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

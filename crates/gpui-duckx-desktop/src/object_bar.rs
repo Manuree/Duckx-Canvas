@@ -5,14 +5,15 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Edges, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, Length, MouseButton, ParentElement, Pixels, Point, Position,
-    RenderOnce, SharedString, Size, Style, Styled, Window, div, point, px, size,
+    AnimationExt as _, AnyElement, App, AvailableSpace, Bounds, Edges, Element, ElementId,
+    GlobalElementId, InspectorElementId, IntoElement, Length, MouseButton, ParentElement, Pixels,
+    Point, Position, RenderOnce, SharedString, Size, Style, Styled, Window, div, point, px, size,
 };
 use gpui_duckx_primitives::{
-    Button, ColorPicker, Divider, Frame, Slider, SurfaceKind, Text, resolve_theme,
+    Button, ColorPicker, DEFAULT_SLIDE_DISTANCE_PX, Divider, Frame, SlideDirection, Slider,
+    SurfaceKind, Text, enter_animation, enter_slide_offset, resolve_theme,
 };
-use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, MotionDuration, Theme, layout};
 
 use crate::nodes::DrivenBadge;
 use crate::object_bar_items::{ObjectBarGroup, ObjectBarItem};
@@ -907,6 +908,16 @@ impl RenderOnce for ObjectBar {
             bar.max_w_full()
         };
 
+        let enter_id: SharedString = format!("{}-enter", self.id).into();
+        let enter_theme = theme.clone();
+        let enter_slide = match follow.as_ref().map(|f| f.placement) {
+            Some(
+                ObjectBarPlacement::TopLeft
+                | ObjectBarPlacement::TopCenter
+                | ObjectBarPlacement::TopRight,
+            ) => SlideDirection::Up,
+            _ => SlideDirection::Down,
+        };
         if has_main {
             let scroll_handle = window
                 .use_keyed_state(
@@ -973,6 +984,7 @@ impl RenderOnce for ObjectBar {
         }
 
         let root = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_shrink_1()
@@ -980,7 +992,19 @@ impl RenderOnce for ObjectBar {
             .min_w_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(bar);
+            .child(bar)
+            .with_animation(
+                enter_id,
+                enter_animation(&enter_theme, MotionDuration::Fast),
+                move |el, t| {
+                    let (_, dy) = enter_slide_offset(enter_slide, DEFAULT_SLIDE_DISTANCE_PX, t);
+                    let mut el = el.opacity(t.clamp(0.0, 1.0));
+                    if dy != 0.0 {
+                        el = el.top(px(dy));
+                    }
+                    el
+                },
+            );
 
         if let Some(follow) = follow {
             let bottom_gap = follow

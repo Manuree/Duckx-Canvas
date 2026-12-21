@@ -9,16 +9,20 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Edges, Entity, FocusHandle, Font, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, RenderOnce, SharedString, Size, StatefulInteractiveElement,
-    Styled, TextRun, Window, canvas, div, point, px, relative, size,
+    AnimationExt as _, AnyElement, App, Bounds, Edges, Entity, FocusHandle, Font, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, RenderOnce, SharedString, Size,
+    StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, point, px, relative, size,
 };
 use gpui_duckx_primitives::{
-    Button, Frame, IconVariant, PopoverPlacement, Submenu, SubmenuAction, SubmenuItem, Text,
-    Tooltip, resolve_theme, to_hsla,
+    Button, DEFAULT_SLIDE_DISTANCE_PX, Frame, IconVariant, PopoverPlacement, SlideDirection,
+    Submenu, SubmenuAction, SubmenuItem, Text, Tooltip, enter_animation, enter_slide_offset,
+    motion_duration, resolve_theme, to_hsla, use_presence, with_enter_motion,
+    with_presence_motion,
 };
-use gpui_duckx_theme::{Density, FrameTier, TextSize, Theme, UI_FONT_FAMILY, layout};
+use gpui_duckx_theme::{
+    Density, FrameTier, MotionDuration, TextSize, Theme, UI_FONT_FAMILY, layout,
+};
 
 use crate::canvas::{
     CanvasGrid, CanvasPointer, CanvasShape, CanvasStage, PointerButton, pointer_at,
@@ -1029,6 +1033,7 @@ impl RenderOnce for CanvasWorkspace {
                 px(dock_w + layout::CHROME_GAP),
                 theme.clone(),
                 density,
+                window,
                 cx,
             ))
             .interactive_window_controls(self.interactive_window_controls)
@@ -1483,6 +1488,23 @@ impl RenderOnce for CanvasWorkspace {
             layout::CHROME_GAP
         };
         if let Some(panel) = self.assets {
+            let animated_assets = div()
+                .relative()
+                .size_full()
+                .child(panel)
+                .with_animation(
+                    "ws-assets-enter",
+                    enter_animation(&theme, MotionDuration::Base),
+                    |el, t| {
+                        let (dx, _) =
+                            enter_slide_offset(SlideDirection::Left, DEFAULT_SLIDE_DISTANCE_PX, t);
+                        let mut el = el.opacity(t.clamp(0.0, 1.0));
+                        if dx != 0.0 {
+                            el = el.left(px(dx));
+                        }
+                        el
+                    },
+                );
             page = page.child(
                 div()
                     .absolute()
@@ -1490,7 +1512,7 @@ impl RenderOnce for CanvasWorkspace {
                     .top(px(title_h))
                     .bottom(px(assets_bottom))
                     .w(px(layout::ASSETS_PANEL_WIDTH))
-                    .child(panel),
+                    .child(animated_assets),
             );
         } else if let Some(on_open) = self.on_open_assets {
             page = page.child(assets_reopen(on_open, title_h, theme.clone(), density));
@@ -1586,12 +1608,16 @@ fn assets_reopen(
         .bottom(px(layout::CHROME_GAP))
         .flex()
         .items_center()
-        .child(
+        .child(with_enter_motion(
             AssetsReopenButton::new()
                 .on_click(move |window, cx| on_open(window, cx))
-                .theme(theme)
+                .theme(theme.clone())
                 .density(density),
-        )
+            "ws-assets-reopen-enter",
+            &theme,
+            MotionDuration::Fast,
+            SlideDirection::Left,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1705,7 +1731,8 @@ fn title_bar_leading(
     dock_offset: Pixels,
     theme: Theme,
     density: Density,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let mut cluster = Frame::medium()
         .transparent()
@@ -1714,7 +1741,14 @@ fn title_bar_leading(
         .theme(theme.clone())
         .density(density);
 
-    if expanded {
+    let drawer_presence = use_presence(
+        "ws-file-drawer-presence",
+        expanded,
+        motion_duration(&theme, MotionDuration::Fast),
+        window,
+        cx,
+    );
+    if drawer_presence.is_visible() {
         let mut new_btn = Button::icon_square("file")
             .id("canvas-new")
             .small()
@@ -1748,7 +1782,24 @@ fn title_bar_leading(
         if let Some(cb) = on_save {
             save_btn = save_btn.on_click(move |w, cx| cb(w, cx));
         }
-        cluster = cluster.child(new_btn).child(open_btn).child(save_btn);
+        let buttons = Frame::small()
+            .transparent()
+            .row()
+            .align_center()
+            .theme(theme.clone())
+            .density(density)
+            .child(new_btn)
+            .child(open_btn)
+            .child(save_btn);
+        cluster = cluster.child(with_presence_motion(
+            buttons,
+            "ws-file-drawer-motion",
+            drawer_presence,
+            &theme,
+            MotionDuration::Fast,
+            MotionDuration::Fast,
+            SlideDirection::Right,
+        ));
     }
 
     let toggle = drawer.clone();

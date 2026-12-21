@@ -131,22 +131,50 @@ impl Editor {
             id,
             kind,
             message: message.into(),
+            exiting: false,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(2500))
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .chrome
-                    .toast
-                    .as_ref()
-                    .is_some_and(|toast| toast.id == id)
-                {
-                    this.chrome.toast = None;
+            let exit_dur = this
+                .update(cx, |this, cx| {
+                    if !this
+                        .chrome
+                        .toast
+                        .as_ref()
+                        .is_some_and(|toast| toast.id == id)
+                    {
+                        return None;
+                    }
+                    let dur = this.themes.theme.motion.fast_duration();
+                    if cx.reduce_motion() || dur.is_zero() {
+                        this.chrome.toast = None;
+                        cx.notify();
+                        return None;
+                    }
+                    if let Some(toast) = this.chrome.toast.as_mut() {
+                        toast.exiting = true;
+                    }
                     cx.notify();
-                }
-            });
+                    Some(dur)
+                })
+                .ok()
+                .flatten();
+            if let Some(dur) = exit_dur {
+                cx.background_executor().timer(dur).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .chrome
+                        .toast
+                        .as_ref()
+                        .is_some_and(|toast| toast.id == id)
+                    {
+                        this.chrome.toast = None;
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();

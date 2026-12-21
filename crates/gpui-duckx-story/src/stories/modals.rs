@@ -189,6 +189,12 @@ pub fn build_settings_modal_widget(
             this.state.settings_props.bento_gap = v.round();
             cx.notify();
         }))
+        .on_motion_preference(bind(cx, |this, pref, _, cx| {
+            this.state.motion_preference = pref;
+            this.state.settings_props.motion_preference = pref;
+            gpui_duckx::apply_motion_preference(cx, pref);
+            cx.notify();
+        }))
         .on_theme_event(bind(cx, |this, ev, w, cx| {
             this.handle_theme_editor_event(ev, w, cx);
         }))

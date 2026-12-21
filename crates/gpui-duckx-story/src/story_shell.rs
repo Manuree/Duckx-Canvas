@@ -18,7 +18,7 @@ use crate::device_frame::DeviceFrame;
 use crate::state::{DeviceMode, FloatingOverlayKind, StoryCategory, StoryId, StoryState};
 use crate::stories::{
     bind, bind0, buttons, controls, copy_to_clipboard, desktop_extras, dialogs, islands, modals,
-    typography, widget_gallery,
+    motion, typography, widget_gallery,
 };
 use crate::theme_inspector::render_theme_inspector;
 
@@ -30,6 +30,7 @@ impl StoryApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let state = StoryState::new(cx);
         init_with(cx, state.theme.clone(), state.effective_density());
+        gpui_duckx::apply_motion_preference(cx, state.motion_preference);
         Self { state }
     }
 
@@ -825,6 +826,7 @@ impl Render for StoryApp {
             StoryId::ProgressBar => controls::render_progress_bar(self, cx),
             StoryId::Modal => controls::render_modal(self, cx),
             StoryId::Dialog => dialogs::render(self, cx),
+            StoryId::Motion => motion::render(self, window, cx),
             StoryId::WindowTitleBar => islands::render_title_bar(self, cx),
             StoryId::ToolDock => islands::render_tool_dock(self, cx),
             StoryId::ObjectBar => islands::render_object_bar(self, cx),

@@ -10,12 +10,13 @@ use gpui::{
     Pixels, RenderOnce, ScrollHandle, SharedString, Styled, Window, anchored, canvas, deferred,
     div, point, px,
 };
-use gpui_duckx_theme::{Color, Density, FrameTier, TextSize, Theme, layout};
+use gpui_duckx_theme::{Color, Density, FrameTier, MotionDuration, TextSize, Theme, layout};
 
 use crate::activatable_press::{remember_activatable_hitbox, stop_outside_press};
 use crate::icon::{Icon, IconVariant};
 use crate::inputs::TextInput;
 use crate::layout::{Divider, Row};
+use crate::motion::{SlideDirection, motion_duration, use_presence, with_presence_motion};
 use crate::panel::Frame;
 use crate::text::Text;
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla, transparent_hsla};
@@ -658,6 +659,13 @@ impl RenderOnce for Dropdown {
         } else {
             false
         };
+        let presence = use_presence(
+            SharedString::from(format!("{}-dd-presence", self.id)),
+            is_open,
+            motion_duration(&theme, MotionDuration::Fast),
+            window,
+            cx,
+        );
 
         let just_opened = if let Some(ref st) = state {
             let prev_open = st.read(cx).was_open;
@@ -675,7 +683,7 @@ impl RenderOnce for Dropdown {
                         s.is_open = false;
                     }
                 });
-                if is_open {
+                if presence.is_visible() {
                     st.read(cx)
                         .scroll_handle
                         .set_offset(point(px(0.0), px(0.0)));
@@ -923,7 +931,7 @@ impl RenderOnce for Dropdown {
                 }
             }
 
-            if is_open {
+            if presence.is_visible() {
                 let current_hl = st.read(cx).highlighted_idx;
                 let valid_hl = current_hl
                     .filter(|&ix| enabled_flags.get(ix).copied() == Some(true))
@@ -1297,71 +1305,78 @@ impl RenderOnce for Dropdown {
                 let trigger_focus_esc = active_focus.clone();
                 let query_empty = search_query.is_empty();
 
-                let popover_wrapper = div()
-                    .relative()
-                    .occlude()
-                    .child(
-                        canvas(
-                            |bounds, window, cx| {
-                                remember_activatable_hitbox(bounds, window, cx);
-                                bounds
-                            },
-                            |_, _, _, _| {},
+                let mut popover_wrapper = div().relative();
+                if presence.is_entering() {
+                    popover_wrapper = popover_wrapper
+                        .occlude()
+                        .child(
+                            canvas(
+                                |bounds, window, cx| {
+                                    remember_activatable_hitbox(bounds, window, cx);
+                                    bounds
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
                         )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                        cx.stop_propagation();
-                        if is_searchable {
-                            w.focus(&search_focus_down, cx);
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(move |ev, w, cx| {
-                        if bounds_out
-                            .as_ref()
-                            .and_then(|c| c.get())
-                            .is_some_and(|b| b.contains(&ev.position))
-                        {
-                            return;
-                        }
-                        // A left press on another activatable control is delivered.
-                        // A press on empty canvas is consumed so it does not also select.
-                        stop_outside_press(ev.button, true, w, cx);
-                        ctx_out.close(w, cx);
-                    })
-                    .on_key_down(move |ev: &KeyDownEvent, w, cx| {
-                        let key = ev.keystroke.key.as_str();
-                        if navigate_highlight(
-                            key,
-                            is_searchable,
-                            query_empty,
-                            &enabled_key,
-                            &child_ix_key,
-                            &st_key,
-                            cx,
-                        ) {
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                             cx.stop_propagation();
-                            return;
-                        }
-                        if key == "enter" {
-                            cx.stop_propagation();
-                            choose_highlighted(&st_key, &enabled_key, &values_key, &ctx_key, w, cx);
-                            return;
-                        }
-                        if key == "escape" {
-                            cx.stop_propagation();
-                            ctx_key.close(w, cx);
-                            if let Some(ref tf) = trigger_focus_esc {
-                                w.focus(tf, cx);
+                            if is_searchable {
+                                w.focus(&search_focus_down, cx);
                             }
-                        }
-                    })
-                    .child(panel);
-
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(move |ev, w, cx| {
+                            if bounds_out
+                                .as_ref()
+                                .and_then(|c| c.get())
+                                .is_some_and(|b| b.contains(&ev.position))
+                            {
+                                return;
+                            }
+                            // A left press on another activatable control is delivered.
+                            // A press on empty canvas is consumed so it does not also select.
+                            stop_outside_press(ev.button, true, w, cx);
+                            ctx_out.close(w, cx);
+                        })
+                        .on_key_down(move |ev: &KeyDownEvent, w, cx| {
+                            let key = ev.keystroke.key.as_str();
+                            if navigate_highlight(
+                                key,
+                                is_searchable,
+                                query_empty,
+                                &enabled_key,
+                                &child_ix_key,
+                                &st_key,
+                                cx,
+                            ) {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if key == "enter" {
+                                cx.stop_propagation();
+                                choose_highlighted(
+                                    &st_key,
+                                    &enabled_key,
+                                    &values_key,
+                                    &ctx_key,
+                                    w,
+                                    cx,
+                                );
+                                return;
+                            }
+                            if key == "escape" {
+                                cx.stop_propagation();
+                                ctx_key.close(w, cx);
+                                if let Some(ref tf) = trigger_focus_esc {
+                                    w.focus(tf, cx);
+                                }
+                            }
+                        });
+                }
                 let est_h = estimate_menu_height(
                     &filtered_items,
                     row_h,
@@ -1372,8 +1387,29 @@ impl RenderOnce for Dropdown {
                 );
                 let gap = px(theme.frame.medium.padding);
                 let margin = px(layout::CHROME_GAP);
+                let open_upward = bounds_cell
+                    .as_ref()
+                    .and_then(|c| c.get())
+                    .is_some_and(|tb| {
+                        should_open_upward(tb, window.viewport_size().height, est_h, margin, gap)
+                    });
+                let slide = if open_upward {
+                    SlideDirection::Up
+                } else {
+                    SlideDirection::Down
+                };
+                popover_wrapper = popover_wrapper.child(with_presence_motion(
+                    panel,
+                    SharedString::from(format!("{}-dropdown-motion", self.id)),
+                    presence,
+                    &theme,
+                    MotionDuration::Base,
+                    MotionDuration::Fast,
+                    slide,
+                ));
+
                 let anchor_el = if let Some(tb) = bounds_cell.as_ref().and_then(|c| c.get()) {
-                    if should_open_upward(tb, window.viewport_size().height, est_h, margin, gap) {
+                    if open_upward {
                         anchored()
                             .anchor(Anchor::BottomLeft)
                             .position(point(tb.left(), tb.top() - gap))

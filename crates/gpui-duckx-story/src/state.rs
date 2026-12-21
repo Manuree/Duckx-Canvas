@@ -5,10 +5,11 @@
 use gpui::{App, FocusHandle, Pixels, Point, SharedString, point, px, size};
 use gpui_duckx::{
     AssetsTab, Color, ColorFill, Density, FrameTier, GradientStop, LinearGradient, ModalGeometry,
-    NodeConnectFlow, NodeWireCut, ObjectBarPlacement, ObjectBarProps, PopoverPlacement,
-    SelectionHandle, SettingsModalProps, SocketDirectionUi, SocketTypeUi, Theme, ThemeCatalog,
-    ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeEntry, ThemeListItem,
-    is_builtin_gradient, is_builtin_palette_color, normalize_palette_color, same_palette_color,
+    MotionPreference, NodeConnectFlow, NodeWireCut, ObjectBarPlacement, ObjectBarProps,
+    PopoverPlacement, SelectionHandle, SettingsModalProps, SlideDirection, SocketDirectionUi,
+    SocketTypeUi, Theme, ThemeCatalog, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus,
+    ThemeEntry, ThemeListItem, is_builtin_gradient, is_builtin_palette_color,
+    normalize_palette_color, same_palette_color,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub enum StoryId {
     ProgressBar,
     Modal,
     Dialog,
+    Motion,
     // gpui-duckx-desktop
     WindowTitleBar,
     ToolDock,
@@ -81,7 +83,7 @@ pub enum StoryId {
 }
 
 impl StoryId {
-    pub const ALL: [StoryId; 39] = [
+    pub const ALL: [StoryId; 40] = [
         StoryId::WidgetGallery,
         // Primitives
         StoryId::Frame,
@@ -108,6 +110,7 @@ impl StoryId {
         StoryId::ProgressBar,
         StoryId::Modal,
         StoryId::Dialog,
+        StoryId::Motion,
         // Desktop
         StoryId::WindowTitleBar,
         StoryId::ToolDock,
@@ -151,7 +154,8 @@ impl StoryId {
             | StoryId::Snackbar
             | StoryId::ProgressBar
             | StoryId::Modal
-            | StoryId::Dialog => StoryCategory::Primitives,
+            | StoryId::Dialog
+            | StoryId::Motion => StoryCategory::Primitives,
             StoryId::WindowTitleBar
             | StoryId::ToolDock
             | StoryId::ObjectBar
@@ -196,6 +200,7 @@ impl StoryId {
             StoryId::ProgressBar => "ProgressBar",
             StoryId::Modal => "Modal",
             StoryId::Dialog => "Dialog",
+            StoryId::Motion => "Motion",
             StoryId::WindowTitleBar => "WindowTitleBar",
             StoryId::ToolDock => "ToolDock",
             StoryId::ObjectBar => "ObjectBar",
@@ -248,6 +253,7 @@ impl StoryId {
             | StoryId::ProgressBar
             | StoryId::Modal => "crates/gpui-duckx-primitives/src/feedback.rs",
             StoryId::Dialog => "crates/gpui-duckx-primitives/src/dialog.rs",
+            StoryId::Motion => "crates/gpui-duckx-primitives/src/motion.rs",
             StoryId::WindowTitleBar => "crates/gpui-duckx-desktop/src/title_bar.rs",
             StoryId::ToolDock => "crates/gpui-duckx-desktop/src/tool_dock.rs",
             StoryId::ObjectBar => "crates/gpui-duckx-desktop/src/object_bar.rs",
@@ -292,6 +298,7 @@ impl StoryId {
             | StoryId::ProgressBar
             | StoryId::Modal => "feedback.rs",
             StoryId::Dialog => "dialog.rs",
+            StoryId::Motion => "motion.rs",
             StoryId::WindowTitleBar => "title_bar.rs",
             StoryId::ToolDock => "tool_dock.rs",
             StoryId::ObjectBar => "object_bar.rs",
@@ -334,6 +341,7 @@ impl StoryId {
             StoryId::ProgressBar => "progress",
             StoryId::Modal => "app-window",
             StoryId::Dialog => "message-question",
+            StoryId::Motion => "wave-sine",
             StoryId::WindowTitleBar => "app-window",
             StoryId::ToolDock => "tool",
             StoryId::ObjectBar => "layout-bottombar",
@@ -423,6 +431,9 @@ impl StoryId {
             }
             StoryId::Modal => {
                 "Floating Modal shell (Large Frame, Elevation::Modal) with title-drag move, edge/corner resize, body & footer"
+            }
+            StoryId::Motion => {
+                "Motion tokens (fast/base/slow), easing curves, critically-damped springs, enter surface helper & OS reduced motion"
             }
             StoryId::WindowTitleBar => {
                 "Floating-chrome custom window title bar with dirty indicator & custom slots"
@@ -539,6 +550,9 @@ impl StoryId {
             }
             StoryId::Modal => {
                 "Modal::new(title).icon(ic).floating(geom).draggable(b).resizable(b).on_geometry_change(cb).on_close(cb)"
+            }
+            StoryId::Motion => {
+                "enter_animation(theme, MotionDuration) | SpringPreset::{Snappy,Smooth,Gentle} | with_enter_motion(el, id, theme, tier, SlideDirection) | apply_motion_preference(cx, pref)"
             }
             StoryId::WindowTitleBar => {
                 "WindowTitleBar::new(title).subtitle(s).dirty(b).center_slot(el).right_slot(el)"
@@ -743,6 +757,12 @@ pub struct StoryState {
     pub dialog_demo: Option<(gpui_duckx::DialogLevel, usize)>,
     pub dialog_focused: Option<usize>,
     pub dialog_last_answer: Option<String>,
+    pub motion_preference: MotionPreference,
+    pub motion_replay_epoch: usize,
+    pub motion_spring_toggled: bool,
+    pub motion_surface_epoch: usize,
+    pub motion_slide_direction: SlideDirection,
+    pub motion_presence_open: bool,
     pub modal_demo_count: u32,
     pub modal_demo_open: bool,
     pub modal_demo_draggable: bool,
@@ -976,6 +996,12 @@ impl StoryState {
             dialog_demo: None,
             dialog_focused: None,
             dialog_last_answer: None,
+            motion_preference: MotionPreference::System,
+            motion_replay_epoch: 0,
+            motion_spring_toggled: false,
+            motion_surface_epoch: 0,
+            motion_slide_direction: SlideDirection::Up,
+            motion_presence_open: true,
             modal_demo_count: 0,
             modal_demo_open: true,
             modal_demo_draggable: true,
@@ -1199,6 +1225,7 @@ impl StoryState {
 
     pub fn settings_modal_props(&self) -> SettingsModalProps {
         let mut props = self.settings_props.clone();
+        props.motion_preference = self.motion_preference;
         props.theme_editor = self.theme_editor_props();
         props
     }

@@ -16,7 +16,7 @@ use gpui::{
 };
 use gpui_duckx_theme::{
     ACCENT_PALETTE, Color, ColorFill, Density, Elevation, FrameTier, LinearGradient,
-    MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS, TextSize, Theme, is_builtin_gradient,
+    MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS, MotionDuration, TextSize, Theme, is_builtin_gradient,
     is_builtin_palette_color, layout, normalize_palette_color, preset_gradients,
     same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
 };
@@ -28,6 +28,7 @@ use crate::button::Button;
 use crate::feedback::Tooltip;
 use crate::icon::Icon;
 use crate::inputs::{SegmentedControl, SegmentedOption, TextInput};
+use crate::motion::{SlideDirection, motion_duration, use_presence, with_presence_motion};
 use crate::layout::{Column, Divider, Row};
 use crate::panel::{Frame, SurfaceKind};
 use crate::text::Text;
@@ -3722,9 +3723,18 @@ impl RenderOnce for ColorPicker {
             });
         }
 
-        if is_open && interactive {
+        let presence = use_presence(
+            SharedString::from(format!("{}-cp-presence", self.id)),
+            is_open && interactive,
+            motion_duration(&theme, MotionDuration::Fast),
+            window,
+            cx,
+        );
+        if presence.is_visible() {
             let user_close = self.on_close.or(self.on_toggle_open);
-            let close_cb: Option<ActionCallback> = if controlled_open.is_none() {
+            let close_cb: Option<ActionCallback> = if presence.is_exiting() {
+                None
+            } else if controlled_open.is_none() {
                 let st_close = open_state.clone();
                 Some(Rc::new(move |w: &mut Window, cx: &mut App| {
                     if let Some(ref st) = st_close {
@@ -3763,6 +3773,15 @@ impl RenderOnce for ColorPicker {
                 density,
                 window,
                 cx,
+            );
+            let popover = with_presence_motion(
+                popover,
+                SharedString::from(format!("{}-colorpicker-motion", self.id)),
+                presence,
+                &theme,
+                MotionDuration::Base,
+                MotionDuration::Fast,
+                SlideDirection::Down,
             );
             trigger = trigger.child(
                 deferred(

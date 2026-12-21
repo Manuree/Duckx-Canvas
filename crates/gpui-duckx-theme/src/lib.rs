@@ -24,7 +24,7 @@ pub mod tokens;
 
 pub use catalog::{CatalogIssue, ThemeCatalog, ThemeEntry, ThemeSource, slugify_theme_name};
 pub use color::{Color, ColorParseError};
-pub use config::AppConfig;
+pub use config::{AppConfig, MotionPreference};
 pub use frame::{FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, FrameViolation};
 pub use gradient::{
     ColorFill, GradientStop, LinearGradient, MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS,
@@ -41,8 +41,9 @@ pub use palette::{
 pub use presets::{ACCENT_PALETTE, accent_palette, builtin_presets, builtin_themes_dir};
 pub use scale::{ControlSizes, Density, layout};
 pub use tokens::{
-    Appearance, Elevation, NodeTokens, ShadowSpec, SocketColors, SocketStackTokens, TOKENS,
-    TextSize, Theme, ThemeSwatches, TokenInfo, TokenKind, TokenValue, VectorAxisColors, token_info,
+    Appearance, Elevation, Motion, MotionDuration, NodeTokens, ShadowSpec, SocketColors,
+    SocketStackTokens, TOKENS, TextSize, Theme, ThemeSwatches, TokenInfo, TokenKind, TokenValue,
+    VectorAxisColors, token_info,
 };
 
 /// Default UI sans-serif family (DESIGN.md §5).

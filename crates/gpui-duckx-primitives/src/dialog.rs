@@ -12,13 +12,14 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    RenderOnce, SharedString, Styled, Window, div, px,
+    AnimationExt as _, AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, RenderOnce, SharedString, Styled, Window, div, px,
 };
-use gpui_duckx_theme::{Color, Density, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Color, Density, FrameTier, MotionDuration, Theme, layout};
 
 use crate::button::Button;
 use crate::icon::Icon;
+use crate::motion::{SlideDirection, enter_animation, with_enter_motion};
 use crate::panel::{Frame, SurfaceKind};
 use crate::text::Text;
 use crate::theme_ext::{resolve_theme, to_hsla};
@@ -275,6 +276,13 @@ impl ModalBackdrop {
 impl RenderOnce for ModalBackdrop {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, _) = resolve_theme(cx, self.theme, None);
+        let scrim_id = SharedString::from(format!("{}-scrim", self.id));
+        let backdrop_color = theme.backdrop();
+        let scrim = div().absolute().inset_0().with_animation(
+            scrim_id,
+            enter_animation(&theme, MotionDuration::Slow),
+            move |el, t| el.bg(to_hsla(backdrop_color.opacity(t.clamp(0.0, 1.0)))),
+        );
         let mut backdrop = div()
             .id(self.id)
             .absolute()
@@ -282,7 +290,6 @@ impl RenderOnce for ModalBackdrop {
             .flex()
             .items_center()
             .justify_center()
-            .bg(to_hsla(theme.backdrop()))
             .occlude()
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -294,7 +301,7 @@ impl RenderOnce for ModalBackdrop {
             }),
             None => backdrop.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
         };
-        backdrop.children(self.child)
+        backdrop.child(scrim).children(self.child)
     }
 }
 
@@ -531,7 +538,13 @@ impl RenderOnce for Dialog {
                     cx.stop_propagation();
                 }
             })
-            .child(shell);
+            .child(with_enter_motion(
+                shell,
+                SharedString::from(format!("{}-enter", self.id)),
+                &theme,
+                MotionDuration::Slow,
+                SlideDirection::Up,
+            ));
 
         if let Some(handle) = &self.focus_handle {
             let on_choose = self.on_choose.clone();

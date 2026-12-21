@@ -4,7 +4,8 @@ use gpui::prelude::*;
 use gpui::{Context, IntoElement, ParentElement, SharedString, Styled, div, px};
 use gpui_duckx::{
     Badge, Button, Color, ColorPicker, Column, Density, Divider, Elevation, Frame, FrameTier, Icon,
-    Row, Slider, SurfaceKind, SwatchGrid, Switch, Text, ThemeEditorEvent, TokenValue, to_hsla,
+    MotionPreference, Row, Slider, SurfaceKind, SwatchGrid, Switch, Text, ThemeEditorEvent,
+    TokenValue, apply_motion_preference, to_hsla,
 };
 
 use crate::state::StoryId;
@@ -383,6 +384,105 @@ pub fn render_theme_inspector(app: &StoryApp, cx: &mut Context<StoryApp>) -> imp
                 ),
         );
 
+    let motion_section = Frame::medium()
+        .surface(SurfaceKind::Field)
+        .bordered(true)
+        .fill_width()
+        .theme(theme.clone())
+        .density(density)
+        .child(
+            Text::new("Motion Tokens")
+                .sm()
+                .semibold()
+                .secondary()
+                .theme(theme.clone()),
+        )
+        .child(
+            Slider::new("insp-motion-fast", theme.motion.fast, 0.0..=400.0)
+                .label("motion.fast")
+                .unit("ms")
+                .precision(0)
+                .on_change(bind(cx, |this, v: f32, w, cx| {
+                    this.handle_theme_editor_event(
+                        ThemeEditorEvent::SetToken {
+                            path: "motion.fast".into(),
+                            value: TokenValue::Number(v.round()),
+                        },
+                        w,
+                        cx,
+                    );
+                }))
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            Slider::new("insp-motion-base", theme.motion.base, 0.0..=600.0)
+                .label("motion.base")
+                .unit("ms")
+                .precision(0)
+                .on_change(bind(cx, |this, v: f32, w, cx| {
+                    this.handle_theme_editor_event(
+                        ThemeEditorEvent::SetToken {
+                            path: "motion.base".into(),
+                            value: TokenValue::Number(v.round()),
+                        },
+                        w,
+                        cx,
+                    );
+                }))
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            Slider::new("insp-motion-slow", theme.motion.slow, 0.0..=800.0)
+                .label("motion.slow")
+                .unit("ms")
+                .precision(0)
+                .on_change(bind(cx, |this, v: f32, w, cx| {
+                    this.handle_theme_editor_event(
+                        ThemeEditorEvent::SetToken {
+                            path: "motion.slow".into(),
+                            value: TokenValue::Number(v.round()),
+                        },
+                        w,
+                        cx,
+                    );
+                }))
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            Row::new()
+                .fill()
+                .justify_between()
+                .theme(theme.clone())
+                .child(
+                    Text::new("Reduce Motion")
+                        .sm()
+                        .primary()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Switch::new(
+                        "insp-reduce-motion",
+                        app.state.motion_preference == MotionPreference::Reduced,
+                    )
+                    .on_toggle(bind(cx, |this, on, _, cx| {
+                        let pref = if on {
+                            MotionPreference::Reduced
+                        } else {
+                            MotionPreference::System
+                        };
+                        this.state.motion_preference = pref;
+                        this.state.settings_props.motion_preference = pref;
+                        apply_motion_preference(cx, pref);
+                        cx.notify();
+                    }))
+                    .theme(theme.clone())
+                    .density(density),
+                ),
+        );
+
     let header = Frame::medium()
         .transparent()
         .row()
@@ -499,7 +599,8 @@ pub fn render_theme_inspector(app: &StoryApp, cx: &mut Context<StoryApp>) -> imp
                 .child(accent_row),
         )
         .child(frame_section)
-        .child(surface_section);
+        .child(surface_section)
+        .child(motion_section);
 
     Frame::large()
         .surface(SurfaceKind::Panel)

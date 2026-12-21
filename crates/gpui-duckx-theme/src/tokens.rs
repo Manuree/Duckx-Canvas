@@ -260,12 +260,72 @@ impl Typography {
     }
 }
 
-/// Motion durations in milliseconds (DESIGN.md §11, proposal).
+/// Named duration tier referencing [`Motion`] tokens (DESIGN.md §11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MotionDuration {
+    Fast,
+    #[default]
+    Base,
+    Slow,
+}
+
+impl MotionDuration {
+    pub const ALL: [MotionDuration; 3] = [
+        MotionDuration::Fast,
+        MotionDuration::Base,
+        MotionDuration::Slow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MotionDuration::Fast => "Fast",
+            MotionDuration::Base => "Base",
+            MotionDuration::Slow => "Slow",
+        }
+    }
+}
+
+/// Motion durations in milliseconds (DESIGN.md §11).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Motion {
     pub fast: f32,
     pub base: f32,
     pub slow: f32,
+}
+
+impl Motion {
+    /// Returns the sanitized duration in milliseconds for `tier`, clamped to `0.0..=5000.0`.
+    /// Non-finite values fall back to the default token duration (`120` / `180` / `240`).
+    pub fn ms(self, tier: MotionDuration) -> f32 {
+        let (raw, fallback) = match tier {
+            MotionDuration::Fast => (self.fast, MOTION.fast),
+            MotionDuration::Base => (self.base, MOTION.base),
+            MotionDuration::Slow => (self.slow, MOTION.slow),
+        };
+        if raw.is_finite() {
+            raw.clamp(0.0, 5000.0)
+        } else {
+            fallback
+        }
+    }
+
+    /// Converts `tier` into a [`std::time::Duration`] (rounded to the nearest microsecond).
+    pub fn duration(self, tier: MotionDuration) -> std::time::Duration {
+        let micros = (f64::from(self.ms(tier)) * 1000.0).round() as u64;
+        std::time::Duration::from_micros(micros)
+    }
+
+    pub fn fast_duration(self) -> std::time::Duration {
+        self.duration(MotionDuration::Fast)
+    }
+
+    pub fn base_duration(self) -> std::time::Duration {
+        self.duration(MotionDuration::Base)
+    }
+
+    pub fn slow_duration(self) -> std::time::Duration {
+        self.duration(MotionDuration::Slow)
+    }
 }
 
 /// Five canonical theme preview swatches (canvas, panel, text primary, text secondary, accent).
@@ -1214,5 +1274,31 @@ mod tests {
             base.control_sizes(crate::scale::Density::Desktop).button_sm * 1.5
         );
         assert!(scaled.frame.is_valid());
+    }
+
+    #[test]
+    fn motion_duration_helpers_sanitize_and_convert() {
+        let m = Motion {
+            fast: 120.0,
+            base: 180.0,
+            slow: 240.0,
+        };
+        assert_eq!(m.ms(MotionDuration::Fast), 120.0);
+        assert_eq!(m.ms(MotionDuration::Base), 180.0);
+        assert_eq!(m.ms(MotionDuration::Slow), 240.0);
+        assert_eq!(m.fast_duration(), std::time::Duration::from_millis(120));
+        assert_eq!(m.base_duration(), std::time::Duration::from_millis(180));
+        assert_eq!(m.slow_duration(), std::time::Duration::from_millis(240));
+
+        let edge = Motion {
+            fast: -50.0,
+            base: f32::NAN,
+            slow: 99_999.0,
+        };
+        assert_eq!(edge.ms(MotionDuration::Fast), 0.0);
+        assert_eq!(edge.fast_duration(), std::time::Duration::ZERO);
+        assert_eq!(edge.ms(MotionDuration::Base), 180.0);
+        assert_eq!(edge.ms(MotionDuration::Slow), 5000.0);
+        assert_eq!(edge.slow_duration(), std::time::Duration::from_secs(5));
     }
 }

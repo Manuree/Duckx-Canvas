@@ -1055,6 +1055,8 @@ impl Render for Editor {
         if let Some(toast) = &self.chrome.toast {
             workspace = workspace.snackbar(
                 Snackbar::new(toast.kind, toast.message.clone())
+                    .id(SharedString::from(format!("editor-toast-{}", toast.id)))
+                    .exiting(toast.exiting)
                     .theme(theme.clone())
                     .density(density),
             );
@@ -1286,6 +1288,16 @@ impl Render for Editor {
                         move |value, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.themes.set_bento_gap(value);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_motion_preference({
+                        let view = cx.entity();
+                        move |pref, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.set_motion_preference(pref);
+                                gpui_duckx::apply_motion_preference(cx, pref);
                                 cx.notify();
                             });
                         }

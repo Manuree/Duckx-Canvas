@@ -16,7 +16,7 @@ use gpui::{
     ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, anchored, canvas,
     deferred, div, point, px, uniform_list,
 };
-use gpui_duckx_theme::{ControlSizes, Density, FrameTier, Theme, layout};
+use gpui_duckx_theme::{ControlSizes, Density, FrameTier, MotionDuration, Theme, layout};
 
 use crate::activatable_press::{remember_activatable_hitbox, stop_outside_press};
 use crate::dropdown::{
@@ -26,6 +26,9 @@ use crate::dropdown::{
 use crate::icon::{Icon, IconVariant};
 use crate::inputs::TextInput;
 use crate::layout::Divider;
+use crate::motion::{
+    PresencePhase, SlideDirection, motion_duration, use_presence, with_presence_motion,
+};
 use crate::panel::Frame;
 use crate::text::Text;
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla, transparent_hsla};
@@ -712,6 +715,17 @@ impl RenderOnce for Combobox {
             .map(|st| st.read(cx).query.clone())
             .unwrap_or_default();
         let is_open = self.expanded || state.as_ref().is_some_and(|st| st.read(cx).open);
+        let presence = if self.expanded {
+            PresencePhase::Entering { epoch: 1 }
+        } else {
+            use_presence(
+                SharedString::from(format!("{}-cb-presence", self.id)),
+                is_open && interactive,
+                motion_duration(&theme, MotionDuration::Fast),
+                window,
+                cx,
+            )
+        };
         let selected_label = self
             .selected
             .as_ref()
@@ -869,7 +883,9 @@ impl RenderOnce for Combobox {
             .as_ref()
             .map(|st| st.read(cx).scroll_handle.clone())
             .unwrap_or_else(UniformListScrollHandle::new);
-        let list = (is_open && interactive).then(|| {
+        let list = ((self.expanded && is_open && interactive)
+            || (!self.expanded && presence.is_visible()))
+        .then(|| {
             render_list(
                 &self,
                 &ComboboxListCtx {
@@ -981,60 +997,79 @@ impl RenderOnce for Combobox {
             let on_open_out = self.on_open_change.clone();
             let close_state = state.clone();
             let search_focus_down = search_focus.clone();
-            let wrapper = div()
-                .relative()
-                .child(
-                    canvas(
-                        |bounds, window, cx| {
-                            remember_activatable_hitbox(bounds, window, cx);
-                            bounds
-                        },
-                        |_, _, _, _| {},
+            let mut wrapper = div().relative();
+            if presence.is_entering() {
+                wrapper = wrapper
+                    .child(
+                        canvas(
+                            |bounds, window, cx| {
+                                remember_activatable_hitbox(bounds, window, cx);
+                                bounds
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
-                    .absolute()
-                    .inset_0(),
-                )
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    if let Some(handle) = &search_focus_down {
-                        window.focus(handle, cx);
-                    }
-                })
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(move |ev, window, cx| {
-                    if bounds_out
-                        .get()
-                        .is_some_and(|bounds| bounds.contains(&ev.position))
-                    {
-                        return;
-                    }
-                    stop_outside_press(ev.button, true, window, cx);
-                    if let Some(st) = &close_state {
-                        st.update(cx, |s, cx| {
-                            s.open = false;
-                            s.query.clear();
-                            s.highlighted_idx = None;
-                            cx.notify();
-                        });
-                    }
-                    if let Some(cb) = &on_open_out {
-                        cb(false, window, cx);
-                    }
-                })
-                .child(
-                    Frame::floating()
-                        .width(menu_w)
-                        .theme(theme.clone())
-                        .density(density)
-                        .child(list),
-                );
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(handle) = &search_focus_down {
+                            window.focus(handle, cx);
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(move |ev, window, cx| {
+                        if bounds_out
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&ev.position))
+                        {
+                            return;
+                        }
+                        stop_outside_press(ev.button, true, window, cx);
+                        if let Some(st) = &close_state {
+                            st.update(cx, |s, cx| {
+                                s.open = false;
+                                s.query.clear();
+                                s.highlighted_idx = None;
+                                cx.notify();
+                            });
+                        }
+                        if let Some(cb) = &on_open_out {
+                            cb(false, window, cx);
+                        }
+                    });
+            }
             let gap = px(theme.frame.medium.padding);
             let margin = px(layout::CHROME_GAP);
+            let est_h = chrome.max_menu_h + px(theme.frame.padding(FrameTier::Large) * 2.0);
+            let open_upward = bounds_cell
+                .get()
+                .is_some_and(|tb| {
+                    should_open_upward(tb, window.viewport_size().height, est_h, margin, gap)
+                });
+            let slide = if open_upward {
+                SlideDirection::Up
+            } else {
+                SlideDirection::Down
+            };
+            let menu_frame = Frame::floating()
+                .width(menu_w)
+                .theme(theme.clone())
+                .density(density)
+                .child(list);
+            let wrapper = wrapper.child(with_presence_motion(
+                menu_frame,
+                SharedString::from(format!("{}-combobox-motion", self.id)),
+                presence,
+                &theme,
+                MotionDuration::Base,
+                MotionDuration::Fast,
+                slide,
+            ));
             let anchor_el = if let Some(tb) = bounds_cell.get() {
-                let est_h = chrome.max_menu_h + px(theme.frame.padding(FrameTier::Large) * 2.0);
-                if should_open_upward(tb, window.viewport_size().height, est_h, margin, gap) {
+                if open_upward {
                     anchored()
                         .anchor(Anchor::BottomLeft)
                         .position(point(tb.left(), tb.top() - gap))

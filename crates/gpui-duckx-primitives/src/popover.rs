@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -13,9 +14,12 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Position, RenderOnce,
     SharedString, Size, Style, Styled, Window, div, point, px, size,
 };
-use gpui_duckx_theme::{Density, Elevation, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Density, Elevation, FrameTier, MotionDuration, Theme, layout};
 
 use crate::activatable_press::{remember_activatable_hitbox, stop_outside_press};
+use crate::motion::{
+    SlideDirection, motion_duration, use_presence, with_presence_motion,
+};
 use crate::panel::{Axis, Frame, SurfaceKind};
 use crate::theme_ext::resolve_theme;
 
@@ -102,6 +106,24 @@ impl PopoverPlacement {
                 | PopoverPlacement::BottomCenter
                 | PopoverPlacement::BottomRight
         )
+    }
+
+    /// Returns the subtle enter slide direction matching this placement side.
+    pub fn enter_slide_direction(self) -> SlideDirection {
+        match self {
+            PopoverPlacement::TopLeft
+            | PopoverPlacement::TopCenter
+            | PopoverPlacement::TopRight => SlideDirection::Up,
+            PopoverPlacement::BottomLeft
+            | PopoverPlacement::BottomCenter
+            | PopoverPlacement::BottomRight => SlideDirection::Down,
+            PopoverPlacement::LeftTop
+            | PopoverPlacement::LeftCenter
+            | PopoverPlacement::LeftBottom => SlideDirection::Left,
+            PopoverPlacement::RightTop
+            | PopoverPlacement::RightCenter
+            | PopoverPlacement::RightBottom => SlideDirection::Right,
+        }
     }
 }
 
@@ -541,7 +563,21 @@ impl Popover {
 
 impl RenderOnce for Popover {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        if !self.open {
+        let (theme, density) = resolve_theme(cx, self.theme.take(), self.density.take());
+        let can_exit = !self.children.is_empty();
+        let exit_dur = if can_exit {
+            motion_duration(&theme, MotionDuration::Fast)
+        } else {
+            Duration::ZERO
+        };
+        let presence = use_presence(
+            SharedString::from(format!("{}-presence", self.id)),
+            self.open,
+            exit_dur,
+            window,
+            cx,
+        );
+        if !presence.is_visible() {
             let trigger = self.trigger.take();
             if trigger.is_none() {
                 return div().into_any_element();
@@ -563,7 +599,6 @@ impl RenderOnce for Popover {
             .into_any_element();
         }
 
-        let (theme, density) = resolve_theme(cx, self.theme.take(), self.density.take());
         let trigger = self.trigger.take();
         let explicit_anchor = self.anchor_bounds;
         let id = self.id.clone();
@@ -593,46 +628,58 @@ impl RenderOnce for Popover {
             .id(SharedString::from(format!("{id}-popover")))
             .flex()
             .flex_col()
-            .max_w(max_vp_w)
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation());
+            .max_w(max_vp_w);
 
-        if let Some(close) = on_close {
-            if dismiss_on_outside_click {
-                let trigger_bounds_out = trigger_bounds_cell.clone();
-                let extra_bounds_out = extra_inside_bounds;
-                let close_out = close.clone();
-                popup_wrap = popup_wrap.on_mouse_down_out(move |ev, w, cx| {
-                    if trigger_bounds_out
-                        .get()
-                        .is_some_and(|b| b.contains(&ev.position))
-                    {
-                        return;
+        if presence.is_entering() {
+            popup_wrap = popup_wrap
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation());
+
+            if let Some(close) = on_close {
+                if dismiss_on_outside_click {
+                    let trigger_bounds_out = trigger_bounds_cell.clone();
+                    let extra_bounds_out = extra_inside_bounds;
+                    let close_out = close.clone();
+                    popup_wrap = popup_wrap.on_mouse_down_out(move |ev, w, cx| {
+                        if trigger_bounds_out
+                            .get()
+                            .is_some_and(|b| b.contains(&ev.position))
+                        {
+                            return;
+                        }
+                        if extra_bounds_out
+                            .as_ref()
+                            .and_then(|c| c.get())
+                            .is_some_and(|b| b.contains(&ev.position))
+                        {
+                            return;
+                        }
+                        stop_outside_press(ev.button, consume_outside_press, w, cx);
+                        close_out(w, cx);
+                    });
+                }
+
+                popup_wrap = popup_wrap.on_key_down(move |ev: &KeyDownEvent, w, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        cx.stop_propagation();
+                        close(w, cx);
                     }
-                    if extra_bounds_out
-                        .as_ref()
-                        .and_then(|c| c.get())
-                        .is_some_and(|b| b.contains(&ev.position))
-                    {
-                        return;
-                    }
-                    stop_outside_press(ev.button, consume_outside_press, w, cx);
-                    close_out(w, cx);
                 });
             }
-
-            popup_wrap = popup_wrap.on_key_down(move |ev: &KeyDownEvent, w, cx| {
-                if ev.keystroke.key.as_str() == "escape" {
-                    cx.stop_propagation();
-                    close(w, cx);
-                }
-            });
         }
 
-        popup_wrap = popup_wrap.child(frame);
+        popup_wrap = popup_wrap.child(with_presence_motion(
+            frame,
+            SharedString::from(format!("{id}-popover-motion")),
+            presence,
+            &theme,
+            MotionDuration::Base,
+            MotionDuration::Fast,
+            placement.enter_slide_direction(),
+        ));
 
         PopoverAnchorElement {
             trigger,
@@ -991,5 +1038,39 @@ mod tests {
                 size(px(0.0), px(0.0))
             ))
         );
+    }
+
+    #[test]
+    fn placement_enter_slide_direction_covers_all_twelve_placements() {
+        use crate::motion::SlideDirection;
+
+        for p in [
+            PopoverPlacement::TopLeft,
+            PopoverPlacement::TopCenter,
+            PopoverPlacement::TopRight,
+        ] {
+            assert_eq!(p.enter_slide_direction(), SlideDirection::Up);
+        }
+        for p in [
+            PopoverPlacement::BottomLeft,
+            PopoverPlacement::BottomCenter,
+            PopoverPlacement::BottomRight,
+        ] {
+            assert_eq!(p.enter_slide_direction(), SlideDirection::Down);
+        }
+        for p in [
+            PopoverPlacement::LeftTop,
+            PopoverPlacement::LeftCenter,
+            PopoverPlacement::LeftBottom,
+        ] {
+            assert_eq!(p.enter_slide_direction(), SlideDirection::Left);
+        }
+        for p in [
+            PopoverPlacement::RightTop,
+            PopoverPlacement::RightCenter,
+            PopoverPlacement::RightBottom,
+        ] {
+            assert_eq!(p.enter_slide_direction(), SlideDirection::Right);
+        }
     }
 }

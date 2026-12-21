@@ -318,9 +318,14 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 - **Reduced motion:** honor OS setting; crossfade/instant alternatives.
 - **Keyboard:** menus, dialogs, settings, and tool selection reachable by keyboard; tooltips show shortcuts. A `Dialog` traps focus while open: Enter / Space choose the focused (else default) button, Escape chooses cancel, Tab / Shift-Tab / arrows move focus, and the focused button shows the focus ring (`accent` at 60%, `2px` spread).
 
-## 11. Motion *(TBD)*
+## 11. Motion
 
-Legacy has no defined motion tokens. Proposal: `motion.fast 120ms` (hover, press), `motion.base 180ms` (popover, menu), `motion.slow 240ms` (modal); ease-out for enter, ease-in for exit.
+- **Duration tokens (`theme.motion` / `MotionDuration`):** `motion.fast 120ms` (hover, press, micro-interactions), `motion.base 180ms` (popover, menu, snackbar), `motion.slow 240ms` (modal, large panels). Values are sanitized to `0..=5000ms` (non-finite falls back to defaults).
+- **Easing curves (`gpui-duckx-primitives::motion`):** `ease_out_cubic` for enter (`enter_animation`), `ease_in_cubic` for exit (`exit_animation`), `ease_in_out_cubic` for symmetric transitions, and `ease_out_quart` for brisk deceleration.
+- **Spring presets (`SpringPreset`):** near-critically damped ($\zeta \approx 0.95\text{–}0.97$) so controls feel crisp and quiet without toy-like bounce — `Snappy` (`k=520, c=44`), `Smooth` (`k=320, c=34`), `Gentle` (`k=200, c=27`).
+- **Surface enter/exit helpers (`with_enter_motion` / `with_exit_motion` / `with_presence_motion`):** fades `opacity` and shifts a subtle `6px` (`DEFAULT_SLIDE_DISTANCE_PX`) relative offset (`SlideDirection::{None, Up, Down, Left, Right}`) without disturbing sibling flex layout (GPUI `Div` has no GPU scale transform). `use_presence` keeps overlays mounted during their exit animation (default `motion.fast` `120ms` with `ease_in_cubic`) and skips exit immediately when reduced motion is active; exiting overlays stop occluding or capturing pointer input.
+- **Synced ambient loops:** `synced_loop_animation(duration)` phase-locks repeating progress/spinner motion across the app with a 60 FPS cap.
+- **Reduced motion (`MotionPreference`):** `System` (default; follows Windows `SPI_GETCLIENTAREAANIMATION` via `system_prefers_reduced_motion()`), `Full`, or `Reduced`, persisted in `AppConfig` and synced to GPUI's `App::set_reduce_motion(...)` via `apply_motion_preference(cx, pref)`.
 
 ## 12. Component Rules
 
@@ -341,4 +346,4 @@ Legacy has no defined motion tokens. Proposal: `motion.fast 120ms` (hover, press
 - ~~Ship a bundled UI font (Google Sans / Kanit) vs. system default?~~ *(Settled: bundled `Google Sans` static OFL weights as `UI_FONT_FAMILY` — includes Thai glyph coverage; `Kanit` remains optional if an alternate Thai display face is desired later.)*
 - ~~Keep Impeccable Light/Dark presets?~~ *(Settled: promoted as the official Duckx Light, Duckx Dark, and Duckx Dark Deep presets.)*
 - ~~Node socket/wire colors and per-type palette.~~ *(Settled in §6.4: `node.socket.<type>` and `node.wire*` tokens.)*
-- Motion tokens (§11).
+- ~~Motion tokens (§11).~~ *(Settled: `motion.fast 120ms`, `motion.base 180ms`, `motion.slow 240ms`, cubic easing curves, near-critically-damped `SpringPreset`s, `with_enter_motion`, and `MotionPreference` synced to OS reduced motion via `App::set_reduce_motion`.)*
