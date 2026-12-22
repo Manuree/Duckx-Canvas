@@ -97,10 +97,16 @@ impl Editor {
                 && self.session.document().connection_count() > 0
                 && self.session.context().mode() == EditorMode::Object
             {
+                let mode = if pointer.shift || window.modifiers().shift {
+                    super::nodes::WireSlashMode::Reroute
+                } else {
+                    super::nodes::WireSlashMode::Cut
+                };
                 self.nodes.wire_cut = Some(gpui_duckx::NodeWireCut::new(pointer.position));
                 self.nodes.hovered_wire = None;
                 self.drag = Some(Drag::WireCut {
                     button: PointerButton::Secondary,
+                    mode,
                     start_pointer: pointer,
                 });
                 self.ensure_drag_poll(window, cx);
@@ -291,6 +297,15 @@ impl Editor {
             return;
         }
         if let Some(wire_id) = self.hit_test_wire(screen) {
+            if pointer.shift {
+                let world = self.session.context().viewport().screen_to_world(screen);
+                if self
+                    .place_node_on_wire(duckx_core::NodeKind::Reroute, world, wire_id, cx)
+                    .is_some()
+                {
+                    return;
+                }
+            }
             self.cut_wire(wire_id, cx);
             return;
         }
@@ -676,6 +691,7 @@ impl Editor {
             self.drag,
             Some(Drag::BoxDraft(_))
                 | Some(Drag::Point(_))
+                | Some(Drag::PointTransform(_))
                 | Some(Drag::PointMarquee { .. })
                 | Some(Drag::Round { .. })
                 | Some(Drag::Ink(_))
@@ -928,6 +944,10 @@ impl Editor {
                 return;
             }
         }
+        if self.update_point_transform_drag(screen, world, keys) {
+            cx.notify();
+            return;
+        }
         if let Some((id, indexes, primary, start_local)) = match &self.drag {
             Some(Drag::Round {
                 id,
@@ -958,6 +978,7 @@ impl Editor {
                 draft.from_center = keys.alt;
             }
             Some(Drag::Point(_)) => {}
+            Some(Drag::PointTransform(_)) => {}
             Some(Drag::PointMarquee { current, .. }) => *current = screen,
             Some(Drag::Ink(draft)) => {
                 let min_d2 = INK_DECIMATE_MIN_DIST_CANVAS * INK_DECIMATE_MIN_DIST_CANVAS;
@@ -1263,6 +1284,9 @@ impl Editor {
             }) => {
                 self.apply_point_marquee(anchor, current, mode, previous);
             }
+            Some(Drag::PointTransform(drag)) => {
+                self.finish_point_transform_drag(drag);
+            }
             Some(Drag::Round { .. }) => {
                 let keep = self.path_edit.round.is_some();
                 self.path_edit.round_open = keep;
@@ -1308,10 +1332,11 @@ impl Editor {
             }
             Some(Drag::WireCut {
                 button,
+                mode,
                 start_pointer,
             }) => {
                 let menu_ptr = (button == PointerButton::Secondary).then_some(start_pointer);
-                self.finish_wire_cut(screen, menu_ptr, window, cx);
+                self.finish_wire_cut(screen, mode, button, menu_ptr, window, cx);
             }
             Some(Drag::WireSocket(drag)) => self.finish_wire_socket_drag(drag, screen, cx),
             _ => {}

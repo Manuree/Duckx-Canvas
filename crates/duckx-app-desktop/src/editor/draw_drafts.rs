@@ -632,6 +632,20 @@ impl Editor {
                 ));
             }
         }
+        if let Some(Drag::PointTransform(drag)) = &self.drag {
+            let key = object_key(drag.id);
+            shapes.retain(|shape| shape.id != key);
+            if let Some(object) = self.session.document().object(drag.id) {
+                shapes.push(styled_path_shape(
+                    key.as_ref(),
+                    object.transform(),
+                    &drag.preview_path,
+                    drag.pivot,
+                    viewport,
+                    fill,
+                ));
+            }
+        }
         if let Some(Drag::Ink(draft)) = &self.drag {
             let zoom = viewport.zoom();
             let points: Vec<Point<Pixels>> = draft

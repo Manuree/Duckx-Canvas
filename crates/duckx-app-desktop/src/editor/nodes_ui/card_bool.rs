@@ -190,7 +190,11 @@ fn port_value_field(
                 })
                 .into()
         }
-        SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+        SocketType::Image
+        | SocketType::Path
+        | SocketType::Style
+        | SocketType::Object
+        | SocketType::Any => {
             let status = match (driven, active) {
                 (true, true) => "Connected · Active",
                 (true, false) => "Connected · Skipped",
@@ -763,7 +767,11 @@ impl Editor {
                     "—".to_string()
                 }
             }
-            SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+            SocketType::Image
+        | SocketType::Path
+        | SocketType::Style
+        | SocketType::Object
+        | SocketType::Any => {
                 if eff_cond { "True" } else { "False" }.to_string()
             }
         };

@@ -17,7 +17,7 @@ use gpui_duckx::{
 
 use crate::copy_files::{
     COPY_FILES_MODAL_MIN_HEIGHT, COPY_FILES_MODAL_MIN_WIDTH, CopyFilesModalState, CopyFilesNode,
-    CopyFilesSide, dominant_from_summary_status, summary_to_canvas,
+    CopyFilesSide,
 };
 use crate::editor::Editor;
 use crate::tortoise_svn::TORTOISE_SVN_COMMANDS;
@@ -64,7 +64,6 @@ impl Editor {
         let is_scanning = state.scanning;
         let is_copying = state.copying;
         let mode = state.mode;
-        let from_summary_status = dominant_from_summary_status(&state.from_nodes);
         let from_modified_count = CopyFilesModalState::leaf_status_count(
             &state.from_nodes,
             CopyFilesNodeStatus::Modified,
@@ -433,61 +432,96 @@ impl Editor {
                 .child(content)
         };
 
-        let from_header = {
-            let mut header = div()
-                .h(px(sizes.button_sm))
-                .flex()
-                .items_center()
-                .gap(small_gap)
-                .child(
-                    UiText::new("FROM")
-                        .xs()
-                        .semibold()
-                        .muted()
-                        .theme(theme.clone()),
-                );
-            if let Some(summary) = from_summary_status {
-                let canvas_summary = summary_to_canvas(summary);
-                header = header.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(small_gap)
-                        .child(
-                            div()
-                                .w(dot_side)
-                                .h(dot_side)
-                                .rounded_full()
-                                .bg(to_hsla(canvas_summary.dot_color())),
-                        )
-                        .child(
-                            UiText::new(canvas_summary.label())
-                                .xs()
-                                .muted()
-                                .theme(theme.clone()),
-                        ),
-                );
-            }
-            header
-        };
-
-        let mode_pill = |label: &'static str, this_mode: CopyFilesMode, cx: &mut Context<Self>| {
+        let mode_pill = |label: &'static str,
+                         status_color: Option<Color>,
+                         this_mode: CopyFilesMode,
+                         cx: &mut Context<Self>| {
             let selected = mode == this_mode;
-            Button::new(label)
-                .id(SharedString::from(format!("copy-files-mode-{label}")))
-                .compact()
-                .selected(selected)
-                .on_click({
-                    let view = cx.entity();
-                    move |_, cx| {
-                        view.update(cx, |this, cx| {
-                            this.copy_files_modal_set_mode(this_mode);
-                            cx.notify();
-                        });
-                    }
+            let id = SharedString::from(format!("copy-files-mode-{label}"));
+            let group_name = SharedString::from(format!("copy-files-mode-grp-{label}"));
+            let (bg, hover_bg_c, active_bg_c, border, border_hover, border_active, fg, hover_fg, active_fg) =
+                if selected {
+                    let active_bg = theme.button_active_bg();
+                    (
+                        active_bg,
+                        active_bg,
+                        active_bg,
+                        theme.button.border_active,
+                        theme.button.border_active,
+                        theme.button.border_active,
+                        theme.button.active_fg,
+                        theme.button.active_fg,
+                        theme.button.active_fg,
+                    )
+                } else {
+                    (
+                        theme.button_bg(),
+                        theme.button_hover_bg(),
+                        theme.button_active_bg(),
+                        theme.button.border_idle,
+                        theme.button.border_hover,
+                        theme.button.border_active,
+                        theme.button.idle_fg,
+                        theme.text.primary,
+                        theme.button.active_fg,
+                    )
+                };
+            let lbl_el = UiText::new(label)
+                .xs()
+                .medium()
+                .color(fg)
+                .nowrap()
+                .group_hover_color(group_name.clone(), hover_fg)
+                .group_active_color(
+                    SharedString::from(format!("{id}-lbl")),
+                    group_name.clone(),
+                    active_fg,
+                )
+                .theme(theme.clone());
+            div()
+                .id(id)
+                .h(px(sizes.button_sm))
+                .px(px(sizes.inset_x_compact))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(small_gap)
+                .rounded(px(theme.frame.radius(FrameTier::Small)))
+                .border_1()
+                .border_color(to_hsla(border))
+                .bg(to_hsla(bg))
+                .when_some(Button::chrome_shadow(theme), |el, s| el.shadow(s))
+                .cursor_pointer()
+                .group(group_name)
+                .hover(move |s| {
+                    s.bg(to_hsla(hover_bg_c))
+                        .border_color(to_hsla(border_hover))
                 })
-                .theme(theme.clone())
-                .density(density)
+                .active(move |s| {
+                    s.bg(to_hsla(active_bg_c))
+                        .border_color(to_hsla(border_active))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_files_modal_set_mode(this_mode);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .when_some(status_color, |row, color| {
+                    row.child(
+                        div()
+                            .w(dot_side)
+                            .h(dot_side)
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(to_hsla(color)),
+                    )
+                })
+                .child(lbl_el)
         };
 
         let from_rows_elements = visible_nodes
@@ -811,7 +845,6 @@ impl Editor {
             .flex_col()
             .gap(large_gap)
             .pr(large_gap)
-            .child(from_header)
             .child(div().pr(px(sizes.inset_x_medium)).child(path_field(
                 CopyFilesSide::From,
                 state.from_path.clone(),
@@ -977,14 +1010,6 @@ impl Editor {
                                 .theme(theme.clone())
                                 .density(density),
                             ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        UiText::new(summary_label)
-                            .xs()
-                            .muted()
-                            .nowrap()
-                            .theme(theme.clone()),
                     ),
             )
             .child(
@@ -1003,7 +1028,10 @@ impl Editor {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.copy_files.from_scroll_handle)
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, window, cx| {
+                                cx.stop_propagation();
+                                window.refresh();
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1126,6 +1154,12 @@ impl Editor {
                                 },
                             ),
                     )
+                    .child(
+                        gpui_duckx::ScrollEdgeFade::vertical(&self.copy_files.from_scroll_handle)
+                            .surface(gpui_duckx::SurfaceKind::Field)
+                            .theme(theme.clone())
+                            .density(density),
+                    )
                     .when_some(from_tree_scrollbar, |el, sb| el.child(sb))
                     .child(
                         div()
@@ -1181,10 +1215,30 @@ impl Editor {
                     .flex()
                     .items_center()
                     .gap(small_gap)
-                    .child(UiText::new("Copy").xs().muted().theme(theme.clone()))
-                    .child(mode_pill("Modified", CopyFilesMode::Modified, cx))
-                    .child(mode_pill("All", CopyFilesMode::All, cx))
-                    .child(mode_pill("New Only", CopyFilesMode::NewOnly, cx)),
+                    .child(UiText::new("Copy").xs().muted().nowrap().theme(theme.clone()))
+                    .child(mode_pill(
+                        "Modified",
+                        Some(theme.status.success),
+                        CopyFilesMode::Modified,
+                        cx,
+                    ))
+                    .child(mode_pill(
+                        "New",
+                        Some(theme.status.info),
+                        CopyFilesMode::NewOnly,
+                        cx,
+                    ))
+                    .child(mode_pill("All", None, CopyFilesMode::All, cx))
+                    .child(
+                        div().flex_1().min_w_0().ml(small_gap).child(
+                            UiText::new(summary_label)
+                                .xs()
+                                .muted()
+                                .nowrap()
+                                .truncate()
+                                .theme(theme.clone()),
+                        ),
+                    ),
             );
 
         let to_column = div()
@@ -1194,15 +1248,6 @@ impl Editor {
             .flex_col()
             .gap(large_gap)
             .pl(large_gap)
-            .child(
-                div().h(px(sizes.button_sm)).flex().items_center().child(
-                    UiText::new("TO")
-                        .xs()
-                        .semibold()
-                        .muted()
-                        .theme(theme.clone()),
-                ),
-            )
             .child(div().pl(px(sizes.inset_x_medium)).child(path_field(
                 CopyFilesSide::To,
                 state.to_path.clone(),
@@ -1242,7 +1287,10 @@ impl Editor {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.copy_files.to_scroll_handle)
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, window, cx| {
+                                cx.stop_propagation();
+                                window.refresh();
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1372,6 +1420,12 @@ impl Editor {
                                 },
                             ),
                     )
+                    .child(
+                        gpui_duckx::ScrollEdgeFade::vertical(&self.copy_files.to_scroll_handle)
+                            .surface(gpui_duckx::SurfaceKind::Field)
+                            .theme(theme.clone())
+                            .density(density),
+                    )
                     .when_some(to_tree_scrollbar, |el, sb| el.child(sb)),
             )
             .when(state.to_truncated, |col| {
@@ -1469,9 +1523,9 @@ impl Editor {
                     .child(
                         div()
                             .absolute()
-                            .top(px(27.0))
+                            .top(px((sizes.field_row - sizes.button_md) * 0.5))
                             .left(relative(0.5))
-                            .ml(px(-14.0))
+                            .ml(px(-sizes.button_md * 0.5))
                             .child(
                                 Button::icon_square("arrows-exchange")
                                     .id("copy-files-swap-paths")

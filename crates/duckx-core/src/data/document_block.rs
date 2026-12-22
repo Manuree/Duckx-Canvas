@@ -120,44 +120,204 @@ impl DocumentTheme {
     }
 }
 
-/// Canonical file extension for a code language name.
-pub fn code_extension_for_language(language: &str) -> &'static str {
+/// Metadata for a supported code block language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeLanguageInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub default_ext: &'static str,
+}
+
+/// Ordered catalog of supported syntax-highlighting languages (modeled on `duckx-code`).
+pub const CODE_LANGUAGES: &[CodeLanguageInfo] = &[
+    CodeLanguageInfo { id: "rust", label: "Rust", default_ext: "rs" },
+    CodeLanguageInfo { id: "python", label: "Python", default_ext: "py" },
+    CodeLanguageInfo { id: "js", label: "JavaScript", default_ext: "js" },
+    CodeLanguageInfo { id: "ts", label: "TypeScript", default_ext: "ts" },
+    CodeLanguageInfo { id: "json", label: "JSON", default_ext: "json" },
+    CodeLanguageInfo { id: "toml", label: "TOML", default_ext: "toml" },
+    CodeLanguageInfo { id: "yaml", label: "YAML", default_ext: "yaml" },
+    CodeLanguageInfo { id: "html", label: "HTML", default_ext: "html" },
+    CodeLanguageInfo { id: "css", label: "CSS", default_ext: "css" },
+    CodeLanguageInfo { id: "xml", label: "XML", default_ext: "xml" },
+    CodeLanguageInfo { id: "bash", label: "Bash / Shell", default_ext: "sh" },
+    CodeLanguageInfo { id: "powershell", label: "PowerShell", default_ext: "ps1" },
+    CodeLanguageInfo { id: "c", label: "C", default_ext: "c" },
+    CodeLanguageInfo { id: "cpp", label: "C++", default_ext: "cpp" },
+    CodeLanguageInfo { id: "csharp", label: "C#", default_ext: "cs" },
+    CodeLanguageInfo { id: "go", label: "Go", default_ext: "go" },
+    CodeLanguageInfo { id: "java", label: "Java", default_ext: "java" },
+    CodeLanguageInfo { id: "kotlin", label: "Kotlin", default_ext: "kt" },
+    CodeLanguageInfo { id: "swift", label: "Swift", default_ext: "swift" },
+    CodeLanguageInfo { id: "zig", label: "Zig", default_ext: "zig" },
+    CodeLanguageInfo { id: "lua", label: "Lua", default_ext: "lua" },
+    CodeLanguageInfo { id: "php", label: "PHP", default_ext: "php" },
+    CodeLanguageInfo { id: "ruby", label: "Ruby", default_ext: "rb" },
+    CodeLanguageInfo { id: "sql", label: "SQL", default_ext: "sql" },
+    CodeLanguageInfo { id: "elixir", label: "Elixir", default_ext: "ex" },
+    CodeLanguageInfo { id: "graphql", label: "GraphQL", default_ext: "graphql" },
+    CodeLanguageInfo { id: "scala", label: "Scala", default_ext: "scala" },
+    CodeLanguageInfo { id: "haskell", label: "Haskell", default_ext: "hs" },
+    CodeLanguageInfo { id: "hcl", label: "HCL / Terraform", default_ext: "tf" },
+    CodeLanguageInfo { id: "make", label: "Makefile", default_ext: "mk" },
+    CodeLanguageInfo { id: "cmake", label: "CMake", default_ext: "cmake" },
+    CodeLanguageInfo { id: "dockerfile", label: "Dockerfile", default_ext: "dockerfile" },
+    CodeLanguageInfo { id: "wgsl", label: "WGSL / Shader", default_ext: "wgsl" },
+    CodeLanguageInfo { id: "ini", label: "INI / Config", default_ext: "ini" },
+    CodeLanguageInfo { id: "plain", label: "Plain Text", default_ext: "txt" },
+];
+
+/// Normalizes a language identifier or alias to its canonical [`CODE_LANGUAGES`] id.
+pub fn normalize_code_language(language: &str) -> &'static str {
     match language.trim().to_ascii_lowercase().as_str() {
-        "rust" | "rs" => "rs",
-        "javascript" | "js" | "jsx" => "js",
-        "typescript" | "ts" | "tsx" => "ts",
-        "python" | "py" => "py",
-        "json" => "json",
-        _ => "txt",
+        "rust" | "rs" => "rust",
+        "python" | "py" | "pyi" => "python",
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" => "js",
+        "typescript" | "ts" | "tsx" | "mts" | "cts" => "ts",
+        "json" | "jsonc" | "json5" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "html" | "htm" => "html",
+        "css" | "scss" | "sass" | "less" => "css",
+        "xml" | "xsd" | "plist" | "xsl" => "xml",
+        "bash" | "sh" | "shell" | "zsh" | "fish" => "bash",
+        "powershell" | "ps1" | "psm1" | "psd1" | "pwsh" => "powershell",
+        "c" | "h" => "c",
+        "cpp" | "c++" | "cxx" | "cc" | "hh" | "hpp" | "hxx" | "h++" => "cpp",
+        "csharp" | "cs" | "c#" => "csharp",
+        "go" | "golang" => "go",
+        "java" => "java",
+        "kotlin" | "kt" | "kts" => "kotlin",
+        "swift" => "swift",
+        "zig" => "zig",
+        "lua" => "lua",
+        "php" | "phtml" => "php",
+        "ruby" | "rb" | "rake" | "gemspec" => "ruby",
+        "sql" => "sql",
+        "elixir" | "ex" | "exs" => "elixir",
+        "graphql" | "gql" => "graphql",
+        "scala" | "sc" => "scala",
+        "haskell" | "hs" | "lhs" => "haskell",
+        "hcl" | "terraform" | "tf" | "tfvars" => "hcl",
+        "make" | "makefile" | "mk" => "make",
+        "cmake" => "cmake",
+        "dockerfile" | "docker" | "containerfile" => "dockerfile",
+        "wgsl" | "glsl" | "hlsl" | "shader" | "vert" | "frag" => "wgsl",
+        "ini" | "cfg" | "conf" | "dotenv" | "env" | "properties" => "ini",
+        _ => "plain",
     }
 }
 
-/// Infers a syntax-highlighting language from a filename extension.
+/// Canonical file extension for a code language name.
+pub fn code_extension_for_language(language: &str) -> &'static str {
+    let id = normalize_code_language(language);
+    CODE_LANGUAGES
+        .iter()
+        .find(|info| info.id == id)
+        .map(|info| info.default_ext)
+        .unwrap_or("txt")
+}
+
+/// Infers a syntax-highlighting language from a filename (special basenames + extensions).
 pub fn code_language_from_filename(filename: &str) -> Option<&'static str> {
-    let ext = Path::new(filename)
+    let basename = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim()
+        .to_ascii_lowercase();
+    match basename.as_str() {
+        "makefile" | "gnumakefile" => return Some("make"),
+        "cmakelists.txt" => return Some("cmake"),
+        "rakefile" | "gemfile" => return Some("ruby"),
+        "dockerfile" | "containerfile" => return Some("dockerfile"),
+        ".bashrc" | ".zshrc" | ".bash_profile" | ".profile" => return Some("bash"),
+        ".gitignore" | ".gitattributes" | ".editorconfig" | ".env" => return Some("ini"),
+        _ => {}
+    }
+    let ext = Path::new(&basename)
         .extension()
         .and_then(|ext| ext.to_str())?
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => Some("rust"),
-        "js" | "jsx" => Some("js"),
-        "ts" | "tsx" => Some("ts"),
-        "py" => Some("python"),
-        "json" => Some("json"),
-        _ => None,
-    }
+    let lang = code_language_from_extension(&ext);
+    (lang != "plain").then_some(lang)
 }
 
 /// Maps a dropped file extension to a code block language label.
 pub fn code_language_from_extension(ext: &str) -> &'static str {
-    match ext.trim().to_ascii_lowercase().as_str() {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
         "rs" => "rust",
-        "js" | "jsx" => "js",
-        "ts" | "tsx" => "ts",
-        "py" => "python",
-        "json" => "json",
+        "py" | "pyi" => "python",
+        "js" | "jsx" | "mjs" | "cjs" => "js",
+        "ts" | "tsx" | "mts" | "cts" => "ts",
+        "json" | "jsonc" | "json5" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "html" | "htm" => "html",
+        "css" | "scss" | "sass" | "less" => "css",
+        "xml" | "xsd" | "plist" | "xsl" => "xml",
+        "sh" | "bash" | "zsh" | "fish" => "bash",
+        "ps1" | "psm1" | "psd1" => "powershell",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" => "cpp",
+        "cs" => "csharp",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "swift" => "swift",
+        "zig" => "zig",
+        "lua" => "lua",
+        "php" | "phtml" => "php",
+        "rb" | "rake" | "gemspec" => "ruby",
+        "sql" => "sql",
+        "ex" | "exs" => "elixir",
+        "graphql" | "gql" => "graphql",
+        "scala" | "sc" => "scala",
+        "hs" | "lhs" => "haskell",
+        "hcl" | "tf" | "tfvars" => "hcl",
+        "mk" => "make",
+        "cmake" => "cmake",
+        "dockerfile" => "dockerfile",
+        "wgsl" | "glsl" | "hlsl" | "vert" | "frag" => "wgsl",
+        "ini" | "cfg" | "conf" | "env" | "properties" => "ini",
         _ => "plain",
     }
+}
+
+/// Returns `true` if `filename` is recognized as a supported code or plain-text file.
+pub fn is_supported_code_filename(filename: &str) -> bool {
+    if code_language_from_filename(filename).is_some() {
+        return true;
+    }
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "txt"
+                    | "log"
+                    | "csv"
+                    | "tsv"
+                    | "env"
+                    | "conf"
+                    | "cfg"
+                    | "ini"
+                    | "properties"
+                    | "lock"
+                    | "diff"
+                    | "patch"
+                    | "gitignore"
+                    | "editorconfig"
+            )
+        })
+}
+
+/// Returns `true` if `path` is recognized as a supported code or plain-text file.
+pub fn is_supported_code_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_supported_code_filename)
 }
 
 fn sanitize_basename(filename: &str) -> String {
@@ -801,6 +961,28 @@ mod tests {
         assert_eq!(code_language_from_filename("app.tsx"), Some("ts"));
         assert_eq!(code_language_from_filename("script.py"), Some("python"));
         assert_eq!(code_language_from_filename("notes.txt"), None);
+        assert_eq!(code_language_from_filename("Makefile"), Some("make"));
+        assert_eq!(code_language_from_filename("dir/CMakeLists.txt"), Some("cmake"));
+        assert_eq!(code_language_from_filename("Dockerfile"), Some("dockerfile"));
+        assert_eq!(code_language_from_filename("Gemfile"), Some("ruby"));
+        assert_eq!(code_language_from_filename(".env"), Some("ini"));
+        assert_eq!(code_language_from_filename("main.zig"), Some("zig"));
+        assert_eq!(code_language_from_filename("build.ps1"), Some("powershell"));
+        assert_eq!(code_language_from_filename("infra.tf"), Some("hcl"));
+        assert_eq!(code_language_from_filename("Lib.hs"), Some("haskell"));
+        assert_eq!(code_language_from_filename("blur.wgsl"), Some("wgsl"));
+        assert_eq!(code_language_from_filename("App.kt"), Some("kotlin"));
+        assert_eq!(code_language_from_filename("mix.exs"), Some("elixir"));
+        assert_eq!(code_language_from_filename("schema.gql"), Some("graphql"));
+        assert!(is_supported_code_filename("Makefile"));
+        assert!(is_supported_code_filename("notes.txt"));
+        assert!(is_supported_code_filename("app.diff"));
+        assert!(!is_supported_code_filename("photo.png"));
+        assert_eq!(normalize_code_language("pyi"), "python");
+        assert_eq!(normalize_code_language("c#"), "csharp");
+        assert_eq!(normalize_code_language("terraform"), "hcl");
+        assert_eq!(code_extension_for_language("zig"), "zig");
+        assert_eq!(code_extension_for_language("powershell"), "ps1");
 
         assert_eq!(sanitize_markdown_filename("notes", 3), "notes.md");
         assert_eq!(

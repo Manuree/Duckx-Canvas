@@ -179,13 +179,38 @@ impl Editor {
                         }
                     }
                 }
-                EditTarget::FrameName(id) | EditTarget::NodeName(id) => {
+                EditTarget::FrameName(id) => {
                     let trimmed = draft.trim();
                     if !trimmed.is_empty() {
                         let _ = self.session.exec(RenameObject {
                             id,
                             name: trimmed.to_string(),
                         });
+                    }
+                }
+                EditTarget::NodeName(id) => {
+                    let trimmed = draft.trim();
+                    if !trimmed.is_empty() {
+                        let _ = self.session.exec(RenameObject {
+                            id,
+                            name: trimmed.to_string(),
+                        });
+                    } else if self.session.document().is_reroute(id) {
+                        let had_custom_name = self
+                            .session
+                            .document()
+                            .object(id)
+                            .map(|obj| {
+                                let cur = obj.name().trim();
+                                !cur.is_empty() && !cur.eq_ignore_ascii_case("Reroute")
+                            })
+                            .unwrap_or(false);
+                        if had_custom_name {
+                            let _ = self.session.exec(RenameObject {
+                                id,
+                                name: String::new(),
+                            });
+                        }
                     }
                 }
                 EditTarget::Text(_)
@@ -528,7 +553,14 @@ impl Editor {
         let Some(object) = self.session.document().object(id) else {
             return;
         };
-        let content = if object.name().trim().is_empty() {
+        let content = if node.kind() == duckx_core::NodeKind::Reroute {
+            let cur = object.name().trim();
+            if cur.is_empty() || cur.eq_ignore_ascii_case("Reroute") {
+                String::new()
+            } else {
+                object.name().to_string()
+            }
+        } else if object.name().trim().is_empty() {
             match &node.params {
                 duckx_core::NodeParams::Custom(custom) if !custom.title.trim().is_empty() => {
                     custom.title.clone()

@@ -82,8 +82,10 @@ impl Editor {
                 .to_string();
             if matches!(ext.as_str(), "md" | "markdown") {
                 doc_items.push((true, filename, String::new(), content));
-            } else if is_dropped_text_extension(&ext) {
-                let lang = code_language_from_extension(&ext).to_string();
+            } else if duckx_core::is_supported_code_path(path) {
+                let lang = duckx_core::code_language_from_filename(&filename)
+                    .unwrap_or("plain")
+                    .to_string();
                 doc_items.push((false, filename, lang, content));
             } else {
                 skipped += 1;

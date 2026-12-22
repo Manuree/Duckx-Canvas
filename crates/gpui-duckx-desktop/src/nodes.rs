@@ -15,13 +15,14 @@ pub use crate::node_fields::{
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Point, RenderOnce,
-    SharedString, Size, Styled, Window, canvas, div, point, px, size,
+    App, Bounds, ElementId, IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Point,
+    RenderOnce, SharedString, Size, Styled, Window, canvas, div, point, px, size,
 };
 use gpui_duckx_primitives::{
-    Badge, Frame, Icon, Row, SurfaceKind, Text, Tooltip, resolve_theme, to_hsla,
+    Badge, Frame, Icon, Row, SlideDirection, SurfaceKind, Text, Tooltip, resolve_theme, to_hsla,
+    with_enter_motion,
 };
-use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
+use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, MotionDuration, Theme, layout};
 
 /// Zoom threshold below which [`NodeCard`](crate::node_card::NodeCard) collapses its body
 /// to keep dense zoomed-out graphs readable while preserving socket connectors.
@@ -265,6 +266,16 @@ impl NodeWireCut {
         self.preview_segment()
             .is_some_and(|(cs, ce)| wire_intersects_segment(from, to, cs, ce))
     }
+
+    /// Returns the intersection point when the active slash segment crosses `(from -> to)`.
+    pub fn intersection_with_wire(
+        &self,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+    ) -> Option<Point<Pixels>> {
+        let (cs, ce) = self.preview_segment()?;
+        wire_segment_intersection(from, to, cs, ce)
+    }
 }
 
 /// Computes stage-local origin `(left, top)` for a [`SocketPicker`] anchored beside `obj_bounds`,
@@ -321,6 +332,68 @@ pub fn socket_picker_height(row_count: usize, theme: &Theme, density: Density) -
     px(pad * 2.0 + rows * sizes.list_row + gaps)
 }
 
+/// Horizontal anchor side for a cursor-following [`WireTooltip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WireTooltipHorizontal {
+    /// Offset from the left edge of the stage.
+    Left(Pixels),
+    /// Offset from the right edge of the stage (flipped left of the cursor to prevent overflow).
+    Right(Pixels),
+}
+
+/// Computed stage-local placement for a [`WireTooltip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireTooltipPlacement {
+    pub horizontal: WireTooltipHorizontal,
+    pub top: Pixels,
+}
+
+/// Estimated outer height of a [`WireTooltip`] frame (`Medium` padding + chip slot + 1px borders).
+pub fn wire_tooltip_height(theme: &Theme, density: Density) -> Pixels {
+    let pad = theme.frame.padding(FrameTier::Medium);
+    let chip = theme.control_sizes(density).chip;
+    px(pad * 2.0 + chip + 2.0)
+}
+
+/// Computes stage-local placement for a cursor-following [`WireTooltip`] inside `safe_bounds`.
+///
+/// Prefers placing the tooltip below-right of `cursor`. Flips to the left (anchored by `Right`)
+/// when near the right edge so dynamic-width content cannot overflow past `safe_bounds.right()`,
+/// and flips above `cursor` when near the bottom edge.
+pub fn wire_tooltip_placement(
+    cursor: Point<Pixels>,
+    stage_size: Size<Pixels>,
+    safe_bounds: Bounds<Pixels>,
+    tooltip_height: Pixels,
+) -> WireTooltipPlacement {
+    const OFFSET_X: f32 = 14.0;
+    const OFFSET_Y: f32 = 16.0;
+    const RIGHT_FLIP_MARGIN: f32 = 280.0;
+
+    let horizontal = if safe_bounds.right() - cursor.x >= px(RIGHT_FLIP_MARGIN) {
+        WireTooltipHorizontal::Left((cursor.x + px(OFFSET_X)).max(safe_bounds.left()).round())
+    } else {
+        WireTooltipHorizontal::Right(
+            (stage_size.width - (cursor.x - px(OFFSET_X)))
+                .max(stage_size.width - safe_bounds.right())
+                .max(px(0.0))
+                .round(),
+        )
+    };
+
+    let min_top = safe_bounds.top();
+    let max_top = (safe_bounds.bottom() - tooltip_height).max(min_top);
+    let below_top = cursor.y + px(OFFSET_Y);
+    let raw_top = if below_top + tooltip_height > safe_bounds.bottom() {
+        cursor.y - px(OFFSET_Y) - tooltip_height
+    } else {
+        below_top
+    };
+    let top = raw_top.clamp(min_top, max_top).round();
+
+    WireTooltipPlacement { horizontal, top }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SocketTypeUi {
     Number,
@@ -332,6 +405,7 @@ pub enum SocketTypeUi {
     Path,
     Style,
     Object,
+    Any,
 }
 
 impl SocketTypeUi {
@@ -358,6 +432,7 @@ impl SocketTypeUi {
             SocketTypeUi::Path => "Path",
             SocketTypeUi::Style => "Style",
             SocketTypeUi::Object => "Object",
+            SocketTypeUi::Any => "Any",
         }
     }
 
@@ -371,6 +446,7 @@ impl SocketTypeUi {
             SocketTypeUi::Bool => theme.node.socket.bool,
             SocketTypeUi::Path | SocketTypeUi::Object => theme.node.socket.path,
             SocketTypeUi::Style => theme.node.socket.style,
+            SocketTypeUi::Any => theme.wire(),
         }
     }
 }
@@ -451,7 +527,10 @@ impl SocketDefUi {
     }
 
     pub fn accepts(&self, ty: SocketTypeUi) -> bool {
-        self.ty == ty || self.also_accepts == Some(ty)
+        self.ty == SocketTypeUi::Any
+            || ty == SocketTypeUi::Any
+            || self.ty == ty
+            || self.also_accepts == Some(ty)
     }
 
     pub fn type_label(&self) -> String {
@@ -699,6 +778,70 @@ pub fn wire_hit_test(
     false
 }
 
+fn segment_intersection_2d(
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    d: (f32, f32),
+) -> Option<(f32, f32)> {
+    let (ax, ay) = a;
+    let (bx, by) = b;
+    let (cx, cy) = c;
+    let (dx, dy) = d;
+    let r_x = bx - ax;
+    let r_y = by - ay;
+    let s_x = dx - cx;
+    let s_y = dy - cy;
+    let denom = r_x * s_y - r_y * s_x;
+    if denom.abs() > 1e-6 {
+        let qpx = cx - ax;
+        let qpy = cy - ay;
+        let t = (qpx * s_y - qpy * s_x) / denom;
+        let u = (qpx * r_y - qpy * r_x) / denom;
+        if (-1e-4..=1.0 + 1e-4).contains(&t) && (-1e-4..=1.0 + 1e-4).contains(&u) {
+            let tc = t.clamp(0.0, 1.0);
+            return Some((ax + tc * r_x, ay + tc * r_y));
+        }
+        return None;
+    }
+    if segments_intersect_2d(a, b, c, d) {
+        Some(((ax + bx) * 0.5, (ay + by) * 0.5))
+    } else {
+        None
+    }
+}
+
+/// Returns the first crossing point where `(cut_start -> cut_end)` intersects the cubic Bézier wire `(from -> to)`.
+pub fn wire_segment_intersection(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    cut_start: Point<Pixels>,
+    cut_end: Point<Pixels>,
+) -> Option<Point<Pixels>> {
+    let cx = cut_start.x.as_f32();
+    let cy = cut_start.y.as_f32();
+    let dx = cut_end.x.as_f32();
+    let dy = cut_end.y.as_f32();
+    let seg_len_sq = (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy);
+    if seg_len_sq < 1e-3 {
+        return None;
+    }
+    let mut prev = wire_bezier_point(from, to, 0.0);
+    for i in 1..=WIRE_SAMPLE_STEPS {
+        let next = wire_bezier_point(from, to, i as f32 / WIRE_SAMPLE_STEPS as f32);
+        if let Some((ix, iy)) = segment_intersection_2d(
+            (prev.x.as_f32(), prev.y.as_f32()),
+            (next.x.as_f32(), next.y.as_f32()),
+            (cx, cy),
+            (dx, dy),
+        ) {
+            return Some(point(px(ix), px(iy)));
+        }
+        prev = next;
+    }
+    None
+}
+
 /// Returns `true` when the line segment `(cut_start -> cut_end)` intersects the cubic Bézier wire `(from -> to)`.
 pub fn wire_intersects_segment(
     from: Point<Pixels>,
@@ -706,28 +849,7 @@ pub fn wire_intersects_segment(
     cut_start: Point<Pixels>,
     cut_end: Point<Pixels>,
 ) -> bool {
-    let cx = cut_start.x.as_f32();
-    let cy = cut_start.y.as_f32();
-    let dx = cut_end.x.as_f32();
-    let dy = cut_end.y.as_f32();
-    let seg_len_sq = (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy);
-    if seg_len_sq < 1e-3 {
-        return false;
-    }
-    let mut prev = wire_bezier_point(from, to, 0.0);
-    for i in 1..=WIRE_SAMPLE_STEPS {
-        let next = wire_bezier_point(from, to, i as f32 / WIRE_SAMPLE_STEPS as f32);
-        if segments_intersect_2d(
-            (prev.x.as_f32(), prev.y.as_f32()),
-            (next.x.as_f32(), next.y.as_f32()),
-            (cx, cy),
-            (dx, dy),
-        ) {
-            return true;
-        }
-        prev = next;
-    }
-    false
+    wire_segment_intersection(from, to, cut_start, cut_end).is_some()
 }
 
 type PickSocketCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
@@ -1700,11 +1822,14 @@ impl RenderOnce for WirePreview {
     }
 }
 
-/// Red dashed wire-cutting slash line + trailing `×` indicator rendered above the stage.
+/// Dashed wire-slash line + trailing icon indicator rendered above the stage.
+/// Defaults to error-red + `"x"` (wire cut); override with `.color(...)` and `.icon(...)` for Reroute bundling.
 #[derive(IntoElement)]
 pub struct WireCutOverlay {
     start: Point<Pixels>,
     end: Point<Pixels>,
+    color: Option<Color>,
+    icon: Option<SharedString>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -1714,9 +1839,21 @@ impl WireCutOverlay {
         Self {
             start,
             end,
+            color: None,
+            icon: None,
             theme: None,
             density: None,
         }
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
     }
 
     pub fn theme(mut self, theme: Theme) -> Self {
@@ -1733,7 +1870,9 @@ impl WireCutOverlay {
 impl RenderOnce for WireCutOverlay {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let cut_color = to_hsla(theme.status.error);
+        let accent = self.color.unwrap_or(theme.status.error);
+        let cut_color = to_hsla(accent);
+        let icon_name = self.icon.unwrap_or_else(|| SharedString::from("x"));
         let cut_start = self.start;
         let cut_end = self.end;
         let slash = canvas(
@@ -1759,13 +1898,160 @@ impl RenderOnce for WireCutOverlay {
                 .left(cut_end.x + px(6.0))
                 .top(cut_end.y - px(half))
                 .child(
-                    Icon::new("x")
+                    Icon::new(icon_name)
                         .size(px(icon_xs))
-                        .color(theme.status.error)
+                        .color(accent)
                         .theme(theme.clone())
                         .density(density),
                 ),
         )
+    }
+}
+
+/// Compact floating tooltip displaying the source and target sockets of a hovered wire.
+#[derive(Clone, IntoElement)]
+pub struct WireTooltip {
+    id: ElementId,
+    from_socket: SharedString,
+    to_socket: SharedString,
+    from_node: Option<SharedString>,
+    to_node: Option<SharedString>,
+    from_color: Option<Color>,
+    to_color: Option<Color>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl WireTooltip {
+    pub fn new(
+        id: impl Into<ElementId>,
+        from_socket: impl Into<SharedString>,
+        to_socket: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            from_socket: from_socket.into(),
+            to_socket: to_socket.into(),
+            from_node: None,
+            to_node: None,
+            from_color: None,
+            to_color: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn from_node(mut self, node: impl Into<SharedString>) -> Self {
+        self.from_node = Some(node.into());
+        self
+    }
+
+    pub fn to_node(mut self, node: impl Into<SharedString>) -> Self {
+        self.to_node = Some(node.into());
+        self
+    }
+
+    pub fn from_color(mut self, color: Color) -> Self {
+        self.from_color = Some(color);
+        self
+    }
+
+    pub fn to_color(mut self, color: Color) -> Self {
+        self.to_color = Some(color);
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl RenderOnce for WireTooltip {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let sizes = theme.control_sizes(density);
+        let dot_d = (sizes.icon_xs * 0.75).round().max(6.0);
+        let endpoint = |node: Option<SharedString>, socket: SharedString, color: Option<Color>| {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme.frame.gap(FrameTier::Small)));
+            if let Some(c) = color {
+                row = row.child(
+                    div()
+                        .w(px(dot_d))
+                        .h(px(dot_d))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(to_hsla(c))
+                        .border_1()
+                        .border_color(to_hsla(theme.panel.bg)),
+                );
+            }
+            if let Some(n) = node
+                && !n.is_empty()
+            {
+                row = row
+                    .child(
+                        Text::new(n)
+                            .sm()
+                            .muted()
+                            .nowrap()
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        Text::new("·")
+                            .sm()
+                            .muted()
+                            .nowrap()
+                            .theme(theme.clone()),
+                    );
+            }
+            row.child(
+                Text::new(socket)
+                    .md()
+                    .medium()
+                    .primary()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+        };
+
+        let content = div()
+            .h(px(sizes.chip))
+            .px(px(sizes.inset_x_compact))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme.frame.gap(FrameTier::Small)))
+            .child(endpoint(self.from_node, self.from_socket, self.from_color))
+            .child(
+                Icon::new("arrow-right")
+                    .size(px(sizes.icon_xs))
+                    .color(theme.text.muted)
+                    .theme(theme.clone())
+                    .density(density),
+            )
+            .child(endpoint(self.to_node, self.to_socket, self.to_color));
+
+        let frame = Frame::medium()
+            .surface(SurfaceKind::Floating)
+            .bordered(true)
+            .elevation(Elevation::Floating)
+            .row()
+            .align_center()
+            .theme(theme.clone())
+            .density(density)
+            .child(content);
+
+        with_enter_motion(frame, self.id, &theme, MotionDuration::Fast, SlideDirection::Down)
     }
 }
 
@@ -2130,5 +2416,71 @@ mod tests {
             socket_picker_at_cursor(point(px(0.0), px(0.0)), menu, safe),
             point(px(40.0), px(56.0))
         );
+    }
+
+    #[test]
+    fn wire_tooltip_height_matches_frame_tokens() {
+        let theme = Theme::duckx_light();
+        let desktop = wire_tooltip_height(&theme, Density::Desktop);
+        let touch = wire_tooltip_height(&theme, Density::Touch);
+        assert_eq!(
+            desktop,
+            px(theme.frame.padding(FrameTier::Medium) * 2.0
+                + theme.control_sizes(Density::Desktop).chip
+                + 2.0)
+        );
+        assert_eq!(
+            touch,
+            px(theme.frame.padding(FrameTier::Medium) * 2.0
+                + theme.control_sizes(Density::Touch).chip
+                + 2.0)
+        );
+        assert!(touch > desktop);
+    }
+
+    #[test]
+    fn wire_tooltip_placement_offsets_and_flips_inside_safe_bounds() {
+        let stage = size(px(1000.0), px(600.0));
+        let safe = Bounds::new(point(px(60.0), px(50.0)), size(px(900.0), px(500.0)));
+        let h = px(32.0);
+
+        // Default: below-right of cursor.
+        let p = wire_tooltip_placement(point(px(200.0), px(150.0)), stage, safe, h);
+        assert_eq!(p.horizontal, WireTooltipHorizontal::Left(px(214.0)));
+        assert_eq!(p.top, px(166.0));
+
+        // Near right edge: flips left using Right offset relative to stage width.
+        let p_right = wire_tooltip_placement(point(px(900.0), px(150.0)), stage, safe, h);
+        assert_eq!(p_right.horizontal, WireTooltipHorizontal::Right(px(114.0)));
+        assert_eq!(p_right.top, px(166.0));
+
+        // Past safe right edge: Right offset clamps to safe right inset.
+        let p_far_right = wire_tooltip_placement(point(px(995.0), px(150.0)), stage, safe, h);
+        assert_eq!(
+            p_far_right.horizontal,
+            WireTooltipHorizontal::Right(px(40.0))
+        );
+
+        // Near bottom edge: flips above cursor.
+        let p_bottom = wire_tooltip_placement(point(px(200.0), px(520.0)), stage, safe, h);
+        assert_eq!(p_bottom.horizontal, WireTooltipHorizontal::Left(px(214.0)));
+        assert_eq!(p_bottom.top, px(472.0));
+
+        // Above safe top / left edge: clamps to safe origin.
+        let p_top_left = wire_tooltip_placement(point(px(0.0), px(0.0)), stage, safe, h);
+        assert_eq!(p_top_left.horizontal, WireTooltipHorizontal::Left(px(60.0)));
+        assert_eq!(p_top_left.top, px(50.0));
+    }
+
+    #[test]
+    fn wire_segment_intersection_returns_crossing_point_or_none() {
+        let from = point(px(0.0), px(100.0));
+        let to = point(px(200.0), px(100.0));
+        let hit = wire_segment_intersection(from, to, point(px(100.0), px(50.0)), point(px(100.0), px(150.0)))
+            .expect("expected crossing");
+        assert!((hit.x.as_f32() - 100.0).abs() < 1.0, "hit.x={}", hit.x.as_f32());
+        assert!((hit.y.as_f32() - 100.0).abs() < 1.0, "hit.y={}", hit.y.as_f32());
+
+        assert!(wire_segment_intersection(from, to, point(px(100.0), px(10.0)), point(px(100.0), px(40.0))).is_none());
     }
 }

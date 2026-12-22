@@ -16,12 +16,13 @@ use gpui::{
 use gpui_duckx::{
     Combobox, Density, DropdownItem, DropdownOption, Elevation, Icon, NodeConnectFlow,
     SocketDirectionUi, Theme, WIRE_HIT_TOLERANCE_PX, canvas_safe_insets, elevation_shadows,
-    socket_picker_at_cursor, socket_wire_anchor_by_key_with_width, to_hsla, wire_bezier_point,
+    socket_picker_at_cursor, to_hsla, wire_bezier_point,
 };
 
 use super::Editor;
 use super::nodes::{
-    NodeToolMode, WirePlacePicker, object_screen_bounds, object_sockets_ui, socket_type_to_ui,
+    NodeToolMode, WirePlacePicker, node_wire_anchor, object_screen_bounds, object_sockets_ui,
+    socket_type_to_ui,
 };
 
 const PLACE_MENU_W: f32 = 280.0;
@@ -177,8 +178,10 @@ impl Editor {
             {
                 let from_pt = object_screen_bounds(doc, viewport, *source).map_or(*cursor, |b| {
                     let from_sockets = object_sockets_ui(doc, *source);
-                    socket_wire_anchor_by_key_with_width(
+                    node_wire_anchor(
+                        doc,
                         b,
+                        *source,
                         SocketDirectionUi::Output,
                         &from_sockets,
                         out_key.as_ref(),
@@ -586,10 +589,14 @@ fn socket_ui_to_core(ty: gpui_duckx::SocketTypeUi) -> SocketType {
         gpui_duckx::SocketTypeUi::Path => SocketType::Path,
         gpui_duckx::SocketTypeUi::Style => SocketType::Style,
         gpui_duckx::SocketTypeUi::Object => SocketType::Object,
+        gpui_duckx::SocketTypeUi::Any => SocketType::Any,
     }
 }
 
 fn kind_accepts(kind: NodeKind, ty: SocketType) -> bool {
+    if kind == NodeKind::Reroute {
+        return true;
+    }
     if kind == NodeKind::IfElse {
         return SocketType::ALL_USER_TYPES.contains(&ty);
     }

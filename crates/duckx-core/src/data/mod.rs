@@ -51,9 +51,11 @@ pub use comic_grid::{
 pub use copy_files::{CopyFiles, CopyFilesMode, CopyFilesNodeStatus, CopyFilesSummaryStatus};
 pub use document::{Document, DocumentError, MAX_RASTER_EDGE, raster_pixel_size};
 pub use document_block::{
-    CodeBlock, DocumentTheme, Markdown, MarkdownFormat, code_extension_for_language,
-    code_language_from_extension, code_language_from_filename, default_code_filename,
-    default_markdown_filename, sanitize_code_filename, sanitize_markdown_filename,
+    CODE_LANGUAGES, CodeBlock, CodeLanguageInfo, DocumentTheme, Markdown, MarkdownFormat,
+    code_extension_for_language, code_language_from_extension, code_language_from_filename,
+    default_code_filename, default_markdown_filename, is_supported_code_filename,
+    is_supported_code_path, normalize_code_language, sanitize_code_filename,
+    sanitize_markdown_filename,
 };
 pub use flow::{
     Compass4, Compass8, FLOW_HIT_TOLERANCE, Flow, FlowAnchor, FlowAnchorMode, FlowEnd,

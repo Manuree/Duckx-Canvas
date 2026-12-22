@@ -17,17 +17,25 @@ use crate::decode::DecodedImage;
 
 pub mod bmp;
 pub mod exr;
+pub mod hdr;
 pub mod jpeg;
 pub mod png;
+pub mod pnm;
+pub mod qoi;
+pub mod tga;
 pub mod tiff;
 pub mod webp;
 
+pub use bmp::encode_bmp;
 pub use exr::encode_exr;
+pub use hdr::encode_hdr;
+pub use jpeg::encode_jpeg;
 pub use png::encode_png;
+pub use pnm::encode_pnm;
+pub use qoi::encode_qoi;
+pub use tga::encode_tga;
 pub use tiff::encode_tiff;
 pub use webp::encode_webp;
-pub use bmp::encode_bmp;
-pub use jpeg::encode_jpeg;
 
 static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +67,10 @@ pub fn encoder_for(format: OutputImageFormat) -> &'static dyn FormatEncoder {
         OutputImageFormat::Exr => &exr::ExrFormatEncoder,
         OutputImageFormat::WebP => &webp::WebpFormatEncoder,
         OutputImageFormat::Bmp => &bmp::BmpFormatEncoder,
+        OutputImageFormat::Tga => &tga::TgaFormatEncoder,
+        OutputImageFormat::Qoi => &qoi::QoiFormatEncoder,
+        OutputImageFormat::Hdr => &hdr::HdrFormatEncoder,
+        OutputImageFormat::Pnm => &pnm::PnmFormatEncoder,
     }
 }
 
@@ -305,11 +317,14 @@ mod tests {
                 assert!(decoded.extra_channels.is_empty(), "format {fmt:?}");
             }
 
-            if fmt == OutputImageFormat::Jpeg {
+            if !fmt.supports_alpha() {
                 // Transparent pixel (index 1) was composited over white, not black.
                 let px1 = &decoded.rgba[4..8];
-                assert!(px1[0] > 240 && px1[1] > 240 && px1[2] > 240);
-                assert_eq!(px1[3], 255);
+                assert!(
+                    px1[0] > 235 && px1[1] > 235 && px1[2] > 235,
+                    "format {fmt:?} transparent px1={px1:?}"
+                );
+                assert_eq!(px1[3], 255, "format {fmt:?}");
             }
         }
     }

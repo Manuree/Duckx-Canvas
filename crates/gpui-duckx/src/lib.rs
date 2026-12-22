@@ -105,7 +105,8 @@ pub use gpui_duckx_desktop::{
     ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeListItem, TodoHitZone,
     TodoListLayout, TodoTaskRowLayout, ToolDock, ToolGroup, ToolItem, UpdateModal,
     UpdateModalPhase, UpdateStatusTone, WIRE_CUT_MIN_SLASH_PX, WIRE_HIT_TOLERANCE_PX,
-    WindowTitleBar, WireCutOverlay, WirePreview, canvas_safe_insets, clamp_range_max,
+    WindowTitleBar, WireCutOverlay, WirePreview, WireTooltip, WireTooltipHorizontal,
+    WireTooltipPlacement, canvas_safe_insets, clamp_range_max,
     clamp_range_min, clamped_content_size, clamped_image_bounds, compute_object_bar_follow_layout,
     copy_files_list_window, dialog_buttons_for_prompt, dialog_level_for_prompt, flow_pin_origin,
     highlight_code_line, hit_test_shapes, install_dialog_prompts, markdown_blocks,
@@ -113,7 +114,9 @@ pub use gpui_duckx_desktop::{
     socket_picker_position, socket_stack_bounds, socket_stack_bounds_with_width, socket_stack_size,
     socket_stack_size_with_width, socket_wire_anchor, socket_wire_anchor_by_key,
     socket_wire_anchor_by_key_with_width, socket_wire_anchor_with_width, wire_bezier_controls,
-    wire_bezier_point, wire_hit_test, wire_intersects_segment,
+    wire_bezier_point, wire_hit_test, wire_intersects_segment, wire_segment_intersection,
+    wire_tooltip_height,
+    wire_tooltip_placement,
 };
 
 /// Initializes `gpui-duckx` with the default theme (`Duckx Light`) and [`Density::Desktop`].
@@ -203,7 +206,8 @@ pub mod prelude {
         ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus, ThemeListItem,
         TodoHitZone, TodoListLayout, TodoTaskRowLayout, ToolDock, ToolGroup, ToolItem, UpdateModal,
         UpdateModalPhase, UpdateStatusTone, WIRE_CUT_MIN_SLASH_PX, WIRE_HIT_TOLERANCE_PX,
-        WindowTitleBar, WireCutOverlay, WirePreview, canvas_safe_insets, clamp_range_max,
+        WindowTitleBar, WireCutOverlay, WirePreview, WireTooltip, WireTooltipHorizontal,
+        WireTooltipPlacement, canvas_safe_insets, clamp_range_max,
         clamp_range_min, clamped_content_size, clamped_image_bounds,
         compute_object_bar_follow_layout, copy_files_list_window, flow_pin_origin,
         highlight_code_line, hit_test_shapes, install_dialog_prompts, markdown_blocks,
@@ -212,7 +216,8 @@ pub mod prelude {
         socket_stack_bounds_with_width, socket_stack_size, socket_stack_size_with_width,
         socket_wire_anchor, socket_wire_anchor_by_key, socket_wire_anchor_by_key_with_width,
         socket_wire_anchor_with_width, wire_bezier_controls, wire_bezier_point, wire_hit_test,
-        wire_intersects_segment,
+        wire_intersects_segment, wire_segment_intersection, wire_tooltip_height,
+        wire_tooltip_placement,
     };
 }
 

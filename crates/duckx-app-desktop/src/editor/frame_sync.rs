@@ -792,6 +792,10 @@ impl Editor {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&pending.scroll_handle)
+            .on_scroll(|_, window, cx| {
+                cx.stop_propagation();
+                window.refresh();
+            })
             .flex()
             .flex_col();
 
@@ -873,7 +877,19 @@ impl Editor {
             .fill_width()
             .theme(theme.clone())
             .density(density)
-            .child(list_scroll);
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(list_scroll)
+                    .child(
+                        gpui_duckx::ScrollEdgeFade::vertical(&pending.scroll_handle)
+                            .surface(gpui_duckx::SurfaceKind::Field)
+                            .theme(theme.clone())
+                            .density(density),
+                    ),
+            );
 
         let body = Column::new()
             .fill()

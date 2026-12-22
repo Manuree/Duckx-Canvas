@@ -30,7 +30,8 @@ impl OneShot for RenameObject {
             return OpResult::Rejected(OpReject::PollFailed);
         };
         let trimmed = self.name.trim();
-        if trimmed.is_empty() || trimmed == before {
+        let allow_empty = session.document.is_reroute(self.id);
+        if (trimmed.is_empty() && !allow_empty) || trimmed == before {
             return OpResult::Done(false);
         }
         let after = trimmed.to_string();
@@ -124,5 +125,54 @@ mod tests {
             }),
             OpResult::Rejected(OpReject::PollFailed)
         );
+    }
+
+    #[test]
+    fn rename_object_allows_clearing_reroute_name_to_empty() {
+        use crate::data::{NodeKind, NodePayload};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Reroute".to_string(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Reroute)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add reroute failed");
+        };
+
+        assert_eq!(
+            session.exec(RenameObject {
+                id,
+                name: "Image".to_string(),
+            }),
+            OpResult::Done(true)
+        );
+        assert_eq!(session.document().object(id).unwrap().name(), "Image");
+
+        assert_eq!(
+            session.exec(RenameObject {
+                id,
+                name: "   ".to_string(),
+            }),
+            OpResult::Done(true)
+        );
+        assert_eq!(session.document().object(id).unwrap().name(), "");
+
+        let depth_before = session.history().len();
+        assert_eq!(
+            session.exec(RenameObject {
+                id,
+                name: String::new(),
+            }),
+            OpResult::Done(false)
+        );
+        assert_eq!(session.history().len(), depth_before);
+
+        assert!(session.undo());
+        assert_eq!(session.document().object(id).unwrap().name(), "Image");
+
+        assert!(session.redo());
+        assert_eq!(session.document().object(id).unwrap().name(), "");
     }
 }

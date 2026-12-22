@@ -177,6 +177,7 @@ impl Editor {
     pub(super) fn handle_path_edit_shortcuts(
         &mut self,
         ev: &KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.session.context().mode() != EditorMode::EditPath {
@@ -196,6 +197,15 @@ impl Editor {
             && ev.keystroke.key.eq_ignore_ascii_case("j")
         {
             let _ = self.merge_selected_path_points(cx);
+            return true;
+        }
+        if !mods.control
+            && !mods.platform
+            && !mods.alt
+            && !mods.shift
+            && ev.keystroke.key.eq_ignore_ascii_case("s")
+        {
+            self.toggle_path_transform_handles(window, cx);
             return true;
         }
         false

@@ -162,6 +162,8 @@ pub struct DocumentViewState<'a> {
     pub image_loading_border: Color,
     /// Clip Group bakes keyed by content [`ObjectId`].
     pub clipped_images: Option<&'a HashMap<ObjectId, BakedClipContent>>,
+    /// Local-space 1-bit alpha hit masks for decoded `Payload::Image` assets.
+    pub image_hit_masks: Option<&'a HashMap<AssetId, CanvasHitMask>>,
     /// Live path of the mask being dragged, used in place of the committed geometry.
     pub clip_mask_preview: Option<(ObjectId, &'a VectorPath)>,
     /// When `true`, avoids initializing the system font database on the UI thread on cache miss.
@@ -197,6 +199,7 @@ impl Default for DocumentViewState<'_> {
             image_loading_fill: Color::TRANSPARENT,
             image_loading_border: Color::TRANSPARENT,
             clipped_images: None,
+            image_hit_masks: None,
             clip_mask_preview: None,
             defer_text_engine_init: false,
         }
@@ -388,6 +391,12 @@ pub fn project_with_documents(
             ),
             Payload::Image(image) => {
                 let tex = image_frame(image.asset, object.transform().rotation.to_degrees());
+                if tex.is_some() {
+                    hit_mask = docs
+                        .image_hit_masks
+                        .and_then(|map| map.get(&image.asset))
+                        .cloned();
+                }
                 let (placeholder_stroke, placeholder_stroke_w) = if tex.is_none() {
                     (docs.image_loading_border, 1.0)
                 } else {

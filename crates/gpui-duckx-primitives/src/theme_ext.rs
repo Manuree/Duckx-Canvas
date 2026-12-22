@@ -133,10 +133,12 @@ pub fn transparent_hsla() -> Hsla {
 /// Searches the working directory, ancestor directories, and the executable directory
 /// so binaries run via `cargo run` from any folder can locate `assets/` without
 /// embedding third-party SVGs in the repository.
+type AssetBytesCache = Arc<RwLock<HashMap<String, Option<Arc<[u8]>>>>>;
+
 #[derive(Clone, Debug)]
 pub struct FilesystemAssets {
     roots: Vec<PathBuf>,
-    cache: Arc<RwLock<HashMap<String, Option<Arc<[u8]>>>>>,
+    cache: AssetBytesCache,
 }
 
 impl Default for FilesystemAssets {

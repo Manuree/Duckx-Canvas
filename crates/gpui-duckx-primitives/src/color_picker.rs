@@ -557,12 +557,12 @@ fn sanitize_hex_edit(prev: &str, raw_next: &str) -> Option<String> {
     if raw_next.is_empty() {
         return Some(String::new());
     }
-    if raw_next.len() < prev.len() && prev.starts_with(raw_next) {
+    if raw_next.len() < prev.len() && (prev.starts_with(raw_next) || prev.strip_prefix('#') == Some(raw_next)) {
         return Some(raw_next.to_string());
     }
 
-    // When pasting into a non-selected field, TextInput appends the pasted snippet to `prev`.
-    // If the pasted snippet itself parses as a hex color, replace rather than concatenate.
+    // When pasting into a non-selected field, TextInput inserts the pasted snippet into `prev`.
+    // If the inserted snippet itself parses as a hex color, replace rather than concatenate.
     if let Some(suffix) = raw_next.strip_prefix(prev)
         && suffix.chars().count() > 1
     {
@@ -589,6 +589,34 @@ fn sanitize_hex_edit(prev: &str, raw_next: &str) -> Option<String> {
             format!("{prev}{pasted}")
         };
         return is_valid_hex_prefix(&combined).then_some(combined);
+    }
+
+    // Handle mid-string paste/insert when the common prefix + suffix isolates a valid hex color.
+    if raw_next.len() > prev.len() + 1 && !is_valid_hex_prefix(raw_next.trim().trim_end_matches(';')) {
+        let prefix_len = prev
+            .char_indices()
+            .zip(raw_next.char_indices())
+            .take_while(|((_, a), (_, b))| a == b)
+            .last()
+            .map_or(0, |((i, a), _)| i + a.len_utf8());
+        let suffix_len = prev[prefix_len..]
+            .chars()
+            .rev()
+            .zip(raw_next[prefix_len..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum::<usize>();
+        let ins_end = raw_next.len().saturating_sub(suffix_len);
+        if ins_end > prefix_len {
+            let pasted = raw_next[prefix_len..ins_end].trim().trim_end_matches(';');
+            if pasted.chars().count() > 1 && Color::from_hex(pasted).is_ok() {
+                return Some(if pasted.starts_with('#') {
+                    pasted.to_string()
+                } else {
+                    format!("#{pasted}")
+                });
+            }
+        }
     }
 
     let cleaned = raw_next.trim().trim_end_matches(';');

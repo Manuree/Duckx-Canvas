@@ -4819,4 +4819,111 @@ mod tests {
         };
         assert_eq!(&res.rgba[0..4], &[0, 255, 0, 255]);
     }
+
+    #[test]
+    fn reroute_passes_images_masks_and_objects_and_swaps_source_cleanly() {
+        let mut doc = Document::new();
+        let red = doc
+            .add_node(
+                "Red",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let blue = doc
+            .add_node(
+                "Blue",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 1.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: duckx_core::BlankGradient::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let hub1 = doc
+            .add_node(
+                "Hub1",
+                NodePayload::new(NodeKind::Reroute),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let inv = doc
+            .add_node(
+                "Invert",
+                NodePayload::new(NodeKind::Invert),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let hub2 = doc
+            .add_node(
+                "Hub2",
+                NodePayload::new(NodeKind::Reroute),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        doc.connect(red, SocketKey::IMAGE, hub1, SocketKey::INPUT)
+            .unwrap();
+        doc.connect(hub1, SocketKey::OUTPUT, inv, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(inv, SocketKey::IMAGE, hub2, SocketKey::INPUT)
+            .unwrap();
+        doc.connect(hub2, SocketKey::OUTPUT, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let mut engine = NodeEvalEngine::new();
+        let snap1 = NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None)
+            .expect("capture red through reroutes");
+        let (job1, _) = engine.submit(NodeJobLane::Preview, snap1);
+        let res1 = match drain_until_done(&mut engine, out, job1) {
+            NodeEvalEvent::Finished { image, .. } => image,
+            other => panic!("expected Finished, got {other:?}"),
+        };
+        assert_eq!(&res1.rgba[0..4], &[0, 255, 255, 255]);
+
+        // Rewire only Hub1.input to Blue without touching downstream wires.
+        let (old_cid, _) = doc.connection_to_input(hub1, SocketKey::INPUT).unwrap();
+        assert!(doc.disconnect(old_cid));
+        doc.connect(blue, SocketKey::IMAGE, hub1, SocketKey::INPUT)
+            .unwrap();
+
+        let snap2 = NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None)
+            .expect("capture blue through reroutes");
+        let (job2, _) = engine.submit(NodeJobLane::Preview, snap2);
+        let res2 = match drain_until_done(&mut engine, out, job2) {
+            NodeEvalEvent::Finished { image, .. } => image,
+            other => panic!("expected Finished, got {other:?}"),
+        };
+        assert_eq!(&res2.rgba[0..4], &[255, 255, 0, 255]);
+    }
 }

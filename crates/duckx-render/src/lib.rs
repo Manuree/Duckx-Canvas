@@ -12,6 +12,7 @@ mod decode;
 mod depth_of_field;
 mod document_raster;
 mod fill_stroke;
+mod formats;
 pub mod image_export;
 mod image_ops;
 mod masked_image;
@@ -32,7 +33,9 @@ pub use alpha::{
     pad_bgra_edge_clamp, resize_rgba_premultiplied, rgba_to_gpu_bgra, rgba_to_gpu_bgra_cancellable,
 };
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
-pub use decode::{DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel};
+pub use decode::{
+    AlphaHitMask, DecodeCache, DecodeCounts, DecodeState, DecodedImage, ExtraChannel,
+};
 pub use document_raster::{
     CollectedRasterItems, DocumentRasterOptions, clipped_image_raster_item,
     collect_document_raster_items, discover_bundled_fonts_in, is_exportable, is_rasterizable,
@@ -43,8 +46,9 @@ pub use fill_stroke::{
     FillStrokePaint, fill_stroke_paint, fill_stroke_source_stamp, styled_path_from_fill_stroke,
 };
 pub use image_export::{
-    FormatEncoder, ImageEncodeOptions, encode_bmp, encode_exr, encode_image, encode_jpeg,
-    encode_png, encode_tiff, encode_webp, save_image_atomic_no_mkdir, save_image_to_path,
+    FormatEncoder, ImageEncodeOptions, encode_bmp, encode_exr, encode_hdr, encode_image,
+    encode_jpeg, encode_png, encode_pnm, encode_qoi, encode_tga, encode_tiff, encode_webp,
+    save_image_atomic_no_mkdir, save_image_to_path,
 };
 pub use image_ops::{FlipAxis, crop_image_bytes, flip_image_bytes};
 pub use masked_image::{

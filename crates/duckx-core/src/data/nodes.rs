@@ -89,6 +89,7 @@ impl SocketKey {
     pub const VALUES: Self = Self("values");
     pub const SUM: Self = Self("sum");
     pub const INPUT: Self = Self("input");
+    pub const OUTPUT: Self = Self("output");
     pub const ROTATION: Self = Self("rotation");
     pub const SCALE: Self = Self("scale");
     pub const COLUMNS: Self = Self("columns");
@@ -281,6 +282,7 @@ impl SocketKey {
             "values" => "Values",
             "sum" => "Sum",
             "input" => "Input",
+            "output" => "Output",
             "rotation" => "Rotation",
             "scale" => "Scale",
             "columns" => "Columns",
@@ -397,6 +399,7 @@ impl SocketKey {
             "values" => Some(Self::VALUES),
             "sum" => Some(Self::SUM),
             "input" => Some(Self::INPUT),
+            "output" => Some(Self::OUTPUT),
             "rotation" => Some(Self::ROTATION),
             "scale" => Some(Self::SCALE),
             "columns" => Some(Self::COLUMNS),
@@ -510,6 +513,8 @@ pub enum SocketType {
     Style,
     /// A canvas object. Accepts only another Object socket. Image stays pixels.
     Object,
+    /// Dynamic untyped socket (used by unwired [`NodeKind::Reroute`] hubs).
+    Any,
 }
 
 impl SocketType {
@@ -535,6 +540,7 @@ impl SocketType {
             Self::Path => "path",
             Self::Style => "style",
             Self::Object => "object",
+            Self::Any => "any",
         }
     }
 
@@ -549,6 +555,7 @@ impl SocketType {
             Self::Path => "Path",
             Self::Style => "Style",
             Self::Object => "Object",
+            Self::Any => "Any",
         }
     }
 
@@ -563,6 +570,7 @@ impl SocketType {
             "path" => Some(Self::Path),
             "style" => Some(Self::Style),
             "object" => Some(Self::Object),
+            "any" => Some(Self::Any),
             _ => None,
         }
     }
@@ -1002,6 +1010,11 @@ const NODE_SUM: &[SocketDef] = &[
     s_out(SocketKey::SUM, SocketType::Number),
 ];
 
+const NODE_REROUTE: &[SocketDef] = &[
+    s_in(SocketKey::INPUT, SocketType::Any),
+    s_out(SocketKey::OUTPUT, SocketType::Any),
+];
+
 const NODE_BOOLEAN: &[SocketDef] = &[s_out(SocketKey::VALUE, SocketType::Bool)];
 
 const NODE_LOGIC: &[SocketDef] = &[
@@ -1124,6 +1137,7 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
             VectorXyMode::Combine => NODE_VECTOR_COMBINE,
         }),
         NodeParams::Sum => Cow::Borrowed(NODE_SUM),
+        NodeParams::Reroute => Cow::Borrowed(NODE_REROUTE),
         NodeParams::Boolean { .. } => Cow::Borrowed(NODE_BOOLEAN),
         NodeParams::Logic { op, .. } => Cow::Borrowed(if op.arity() == 1 {
             NODE_LOGIC_UNARY
@@ -1180,7 +1194,7 @@ pub(crate) fn find_socket(payload: &Payload, key: SocketKey, dir: SocketDir) -> 
 ///
 /// Mask inputs are the exception: see [`input_accepts`].
 pub fn types_compatible(from: SocketType, to: SocketType) -> bool {
-    from == to
+    from == to || from == SocketType::Any || to == SocketType::Any
 }
 
 /// True when an output of type `from` may drive `to`.
@@ -1188,7 +1202,7 @@ pub fn types_compatible(from: SocketType, to: SocketType) -> bool {
 /// A mask input stays a number for sliders and value wires, and also accepts
 /// an image used as a per-pixel mask.
 pub fn input_accepts(from: SocketType, to: &SocketDef) -> bool {
-    if from == to.ty {
+    if from == SocketType::Any || to.ty == SocketType::Any || from == to.ty {
         return true;
     }
     to.mask && from == SocketType::Image && matches!(to.ty, SocketType::Number | SocketType::Vec2)

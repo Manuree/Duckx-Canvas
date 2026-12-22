@@ -85,9 +85,87 @@ pub struct DecodeCounts {
     pub failed: usize,
 }
 
+pub const IMAGE_HIT_MASK_MAX_EDGE: u32 = 256;
+pub const IMAGE_HIT_MASK_ALPHA_THRESHOLD: u8 = 8;
+
+/// Compact 1-bit alpha hit mask (row-major, LSB-first bit-packed) computed once
+/// per decoded asset. Returns `None` for fully opaque or fully transparent images.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlphaHitMask {
+    pub width: u32,
+    pub height: u32,
+    pub bits: Arc<[u8]>,
+}
+
+impl AlphaHitMask {
+    /// Builds a downsampled 1-bit alpha hit mask from straight RGBA pixel data,
+    /// using OR-pooling so thin strokes survive downsampling up to `max_edge`.
+    pub fn from_rgba(
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+        max_edge: u32,
+        alpha_threshold: u8,
+    ) -> Option<Self> {
+        if src_w == 0 || src_h == 0 || max_edge == 0 {
+            return None;
+        }
+        let expected_len = (src_w as usize)
+            .checked_mul(src_h as usize)?
+            .checked_mul(4)?;
+        if rgba.len() < expected_len {
+            return None;
+        }
+        let long = src_w.max(src_h);
+        let (dst_w, dst_h) = if long <= max_edge {
+            (src_w, src_h)
+        } else {
+            let scale = max_edge as f32 / long as f32;
+            (
+                ((src_w as f32 * scale).round() as u32).clamp(1, max_edge),
+                ((src_h as f32 * scale).round() as u32).clamp(1, max_edge),
+            )
+        };
+        let total_bits = (dst_w as usize).checked_mul(dst_h as usize)?;
+        let mut bits = vec![0u8; total_bits.div_ceil(8)];
+        let src_w_usize = src_w as usize;
+        let dst_w_u64 = dst_w as u64;
+        let dst_h_u64 = dst_h as u64;
+        let src_w_u64 = src_w as u64;
+        let src_h_u64 = src_h as u64;
+        let mut any_solid = false;
+        let mut any_transparent = false;
+        for sy in 0..src_h as usize {
+            let dy = (((sy as u64 * dst_h_u64) / src_h_u64).min(dst_h_u64 - 1)) as usize;
+            let row_off = sy * src_w_usize;
+            let dst_row = dy * dst_w as usize;
+            for sx in 0..src_w_usize {
+                let a = rgba[(row_off + sx) * 4 + 3];
+                if a > alpha_threshold {
+                    any_solid = true;
+                    let dx = (((sx as u64 * dst_w_u64) / src_w_u64).min(dst_w_u64 - 1)) as usize;
+                    let idx = dst_row + dx;
+                    bits[idx >> 3] |= 1 << (idx & 7);
+                } else {
+                    any_transparent = true;
+                }
+            }
+        }
+        if !any_transparent || !any_solid {
+            return None;
+        }
+        Some(Self {
+            width: dst_w,
+            height: dst_h,
+            bits: Arc::from(bits),
+        })
+    }
+}
+
 struct DecodedPayload {
     decoded: DecodedImage,
     bgra: Vec<u8>,
+    alpha_mask: Option<AlphaHitMask>,
 }
 
 enum Slot {
@@ -100,6 +178,7 @@ enum Slot {
     Ready {
         decoded: DecodedImage,
         bgra: Option<Vec<u8>>,
+        alpha_mask: Option<AlphaHitMask>,
     },
     Failed(String),
 }
@@ -283,6 +362,7 @@ impl DecodeCache {
                             Slot::Ready {
                                 decoded: payload.decoded,
                                 bgra: Some(payload.bgra),
+                                alpha_mask: payload.alpha_mask,
                             }
                         }
                         Err(err) => Slot::Failed(err),
@@ -304,10 +384,17 @@ impl DecodeCache {
         }
     }
 
+    pub fn alpha_mask(&self, id: AssetId) -> Option<&AlphaHitMask> {
+        match self.slots.get(&id) {
+            Some(Slot::Ready { alpha_mask, .. }) => alpha_mask.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Moves the pre-swizzled BGRA byte buffer out of a `Ready` slot for zero-copy GPU upload.
     pub fn take_bgra(&mut self, id: AssetId) -> Option<(u32, u32, Vec<u8>)> {
         match self.slots.get_mut(&id) {
-            Some(Slot::Ready { decoded, bgra }) => {
+            Some(Slot::Ready { decoded, bgra, .. }) => {
                 let bytes = bgra.take()?;
                 Some((decoded.width, decoded.height, bytes))
             }
@@ -406,12 +493,20 @@ impl DecodeCache {
     /// Stores an already-decoded image under `id`, replacing any pending or stale slot.
     pub fn insert_ready(&mut self, id: AssetId, decoded: DecodedImage) {
         let _ = self.cancel(id);
+        let alpha_mask = AlphaHitMask::from_rgba(
+            decoded.width,
+            decoded.height,
+            &decoded.rgba,
+            IMAGE_HIT_MASK_MAX_EDGE,
+            IMAGE_HIT_MASK_ALPHA_THRESHOLD,
+        );
         self.ready_revision = self.ready_revision.wrapping_add(1);
         self.slots.insert(
             id,
             Slot::Ready {
                 decoded,
                 bgra: None,
+                alpha_mask,
             },
         );
     }
@@ -491,7 +586,18 @@ fn decode_and_prepare(bytes: &[u8]) -> Result<DecodedPayload, String> {
     let decoded = crate::multichannel::decode_image_bytes(bytes)?;
     let bgra = crate::alpha::rgba_to_gpu_bgra(decoded.width, decoded.height, &decoded.rgba)
         .ok_or_else(|| "Invalid decoded RGBA buffer".to_string())?;
-    Ok(DecodedPayload { decoded, bgra })
+    let alpha_mask = AlphaHitMask::from_rgba(
+        decoded.width,
+        decoded.height,
+        &decoded.rgba,
+        IMAGE_HIT_MASK_MAX_EDGE,
+        IMAGE_HIT_MASK_ALPHA_THRESHOLD,
+    );
+    Ok(DecodedPayload {
+        decoded,
+        bgra,
+        alpha_mask,
+    })
 }
 
 #[cfg(test)]

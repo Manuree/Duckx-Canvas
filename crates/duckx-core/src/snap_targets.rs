@@ -165,6 +165,38 @@ impl SnapTargets {
         finish(x_lines, y_lines, anchors)
     }
 
+    /// Appends additional world-space snap geometries (e.g., unselected sibling contours of
+    /// an edited compound path) up to `budget` total entries and re-sorts the index.
+    pub fn extend_with_geometries(
+        &mut self,
+        geometries: impl IntoIterator<Item = ObjectSnapGeometry>,
+        budget: usize,
+    ) {
+        let mut count = self.target_count();
+        if count >= budget {
+            return;
+        }
+        let mut x_lines = std::mem::take(&mut self.x_lines);
+        let mut y_lines = std::mem::take(&mut self.y_lines);
+        let mut anchors = std::mem::take(&mut self.anchors);
+        let segments = std::mem::take(&mut self.segments);
+        for geom in geometries {
+            if count >= budget {
+                break;
+            }
+            push_geometry(
+                &geom,
+                budget,
+                &mut count,
+                &mut x_lines,
+                &mut y_lines,
+                &mut anchors,
+            );
+        }
+        *self = finish(x_lines, y_lines, anchors);
+        self.segments = segments;
+    }
+
     pub fn target_count(&self) -> usize {
         self.x_lines.len() + self.y_lines.len() + self.anchors.len() + self.segments.len()
     }
@@ -903,5 +935,48 @@ mod tests {
                 .iter()
                 .any(|g| matches!(g, SnapGuideOverlay::TargetPoint { .. }))
         );
+    }
+
+    #[test]
+    fn extend_with_geometries_adds_sorted_lines_and_anchors() {
+        let mut targets = SnapTargets::from_geometries(
+            [ObjectSnapGeometry {
+                id: ObjectId::from_parts(1, 1).unwrap(),
+                tight_aabb: Aabb {
+                    min: Vec2::new(200.0, 0.0),
+                    max: Vec2::new(240.0, 40.0),
+                },
+                anchors: vec![Point::new(200.0, 0.0), Point::new(240.0, 40.0)],
+                edge_centers: vec![Point::new(220.0, 0.0)],
+                segments: Vec::new(),
+            }],
+            SNAP_TARGET_BUDGET,
+        );
+        targets.extend_with_geometries(
+            [ObjectSnapGeometry {
+                id: ObjectId::from_parts(2, 1).unwrap(),
+                tight_aabb: Aabb {
+                    min: Vec2::new(10.0, 20.0),
+                    max: Vec2::new(60.0, 80.0),
+                },
+                anchors: vec![Point::new(10.0, 20.0), Point::new(60.0, 80.0)],
+                edge_centers: vec![Point::new(35.0, 20.0)],
+                segments: Vec::new(),
+            }],
+            SNAP_TARGET_BUDGET,
+        );
+        assert!(targets.x_lines.windows(2).all(|w| w[0].coord <= w[1].coord));
+        assert!(targets.y_lines.windows(2).all(|w| w[0].coord <= w[1].coord));
+        assert!(targets.anchors.windows(2).all(|w| w[0].at.x <= w[1].at.x));
+
+        // Bounds snap to the extended sibling edge at x = 60.
+        let bounds_hit =
+            SnapQuery::resolve_bounds(Rect::new(62.0, 20.0, 102.0, 80.0), &targets, &cfg(4.0, None));
+        assert!((bounds_hit.snapped_delta.x - -2.0).abs() < 1e-9);
+        // Point snaps to the extended sibling edge center at (35, 20).
+        let pt_hit = SnapQuery::resolve_point(Point::new(36.0, 21.0), &targets, &cfg(4.0, None));
+        assert!((pt_hit.snapped_delta.x - -1.0).abs() < 1e-9);
+        assert!((pt_hit.snapped_delta.y - -1.0).abs() < 1e-9);
+        assert_eq!(x_kind(&pt_hit), Some(SnapKind::Center));
     }
 }

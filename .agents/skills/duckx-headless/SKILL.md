@@ -32,8 +32,8 @@ Exposed tools (6 tools total):
 - `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
 - `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, text?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
-- `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP files and/or an inline MCP image block.
-- `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph, including a `noise` node, and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`).
+- `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP/TGA/QOI/TIFF files and/or an inline MCP image block.
+- `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph, including a `noise` node, and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`, `tga`, `qoi`, `hdr`, `pnm`).
 
 ### Option B — CLI
 
@@ -44,8 +44,8 @@ duckx-cli lint board.duckx --strict --json
 duckx-cli inspect board.duckx --full --json
 duckx-cli flows board.duckx --text
 duckx-cli query board.duckx --kind frame --json
-duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp
-duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff] [--json]
+duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp --out card.tga
+duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--json]
 duckx-cli share encode board.duckx [--keys k1,k2 | --all] [--keep-local-paths] [--json]
 duckx-cli share decode "https://duckx.app/#<code>" [--json]
 duckx-cli share import board.duckx <code> [--x 200 --y 150] [--out updated.duckx] [--json]
@@ -106,6 +106,11 @@ All four live under category `math` (`"Math & Logic"`), subcategory `boolean_log
 - `kind: "logic"` — `{ "op": "and"|"or"|"not"|"nand"|"nor"|"xnor"|"xor"|"imply"|"nimply", "a": bool, "b": bool }`. Unary `not` exposes only `a` and `result`.
 - `kind: "compare"` — `{ "data_type": "number"|"vec2"|"color"|"text", "op": "less_than"|"less_equal"|"greater_than"|"greater_equal"|"equal"|"not_equal", "vec_mode": "element_wise"|"length"|"average", "epsilon": f32, "a_num", "b_num", "a_vec", "b_vec", "a_color", "b_color", "a_text", "b_text" }`. Outputs `result` (`Bool`). Exposes `epsilon` socket when `op` is `equal`/`not_equal` on `number`/`vec2`/`color`.
 - `kind: "if_else"` — `{ "data_type": "image"|"number"|"bool"|"text"|"color"|"vec2"|"path"|"object", "condition": bool, "true_value", "false_value" }`. Routes `condition` (`Bool`) between `true` and `false` onto `result`. Only the active branch is collected and evaluated during `render_node`.
+
+### Reroute Wire Hub (`reroute` + `dissolve_reroute`)
+
+- `kind: "reroute"` (category `utilities`, aliases `"junction"` / `"hub"`) — compact auto-typed pass-through hub with `input` and `output` sockets (`SocketType::Any` until wired; automatically inherits upstream or downstream type constraints, including `Image` + mask sockets). Swap its single `input` wire to redirect all downstream connections without rewiring every consumer.
+- `place_node_on_wire` can splice a `reroute` onto an existing wire, `{ "cmd": "bundle_wires_with_reroute", "from_key": "$src", "from_socket": "image", "targets": [...], "name": "Bus", "x": 120, "y": 40, "as": "hub" }` bundles outgoing wires from one output socket through a new reroute hub, and `{ "cmd": "dissolve_reroute", "key": "$hub" }` removes the hub while reconnecting its incoming wire directly to every outgoing target in one undo step.
 
 ### Color & Color Ramp nodes (`color`, `color_ramp`)
 

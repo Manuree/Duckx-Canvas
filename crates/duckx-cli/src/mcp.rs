@@ -970,7 +970,19 @@ impl McpServer {
             }
             std::fs::write(&safe, &output.encoded_bytes).map_err(|e| e.to_string())?;
             if inline_image && first_image.is_none() {
-                first_image = Some((mime_for_format(fmt).to_string(), output.encoded_bytes.clone()));
+                if matches!(
+                    fmt,
+                    duckx_render::RasterFormat::Png
+                        | duckx_render::RasterFormat::Jpeg
+                        | duckx_render::RasterFormat::WebP
+                ) {
+                    first_image =
+                        Some((mime_for_format(fmt).to_string(), output.encoded_bytes.clone()));
+                } else if let Ok(decoded) = duckx_render::decode_image_bytes(&output.encoded_bytes)
+                    && let Ok(png) = duckx_render::encode_png(&decoded)
+                {
+                    first_image = Some(("image/png".to_string(), png));
+                }
             }
             written.push(json!({
                 "width": output.pixel_width,
@@ -1022,7 +1034,7 @@ impl McpServer {
                 Some(f) => Some(f),
                 None => {
                     return ToolCallResult::err(format!(
-                        "Unsupported format `{raw}` (expected png, jpeg, tiff, exr, webp, or bmp)"
+                        "Unsupported format `{raw}` (expected png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, or pnm)"
                     ));
                 }
             },
@@ -1136,6 +1148,9 @@ fn mime_for_format(format: duckx_render::RasterFormat) -> &'static str {
         duckx_render::RasterFormat::Jpeg => "image/jpeg",
         duckx_render::RasterFormat::WebP => "image/webp",
         duckx_render::RasterFormat::Bmp => "image/bmp",
+        duckx_render::RasterFormat::Tga => "image/x-targa",
+        duckx_render::RasterFormat::Qoi => "image/qoi",
+        duckx_render::RasterFormat::Tiff => "image/tiff",
     }
 }
 
@@ -1214,7 +1229,7 @@ fn tool_definitions() -> Vec<Value> {
     {
         tools.push(json!({
             "name": "export",
-            "description": "Render canvas/Frame to PNG/JPG/WebP/BMP file(s) and/or inline base64 image block. A Noise node in the document does not block this. Render the noise image with render_node.",
+            "description": "Render canvas/Frame to PNG/JPG/WebP/BMP/TGA/QOI/TIFF file(s) and/or inline base64 image block. A Noise node in the document does not block this. Render the noise image with render_node.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1231,13 +1246,13 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "render_node",
-            "description": "Evaluate an ImageOutput sink, including a Noise node (kind noise), and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp).",
+            "description": "Evaluate an ImageOutput sink, including a Noise node (kind noise), and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, pnm).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sink": { "type": "string" },
                     "out": { "type": "string" },
-                    "format": { "type": "string", "enum": ["png", "jpeg", "tiff", "exr", "webp", "bmp"] },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "tiff", "exr", "webp", "bmp", "tga", "qoi", "hdr", "pnm"] },
                     "inline_image": { "type": "boolean" }
                 }
             }

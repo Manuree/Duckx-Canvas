@@ -242,8 +242,147 @@ impl Document {
             .any(|(_, connection)| connection.from_object == id && connection.from_socket == socket)
     }
 
+    /// True when `id` is a [`NodeKind::Reroute`] hub node.
+    pub fn is_reroute(&self, id: ObjectId) -> bool {
+        matches!(
+            self.object_payload(id),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::Reroute)
+        )
+    }
+
+    fn reroute_upstream_type(&self, id: ObjectId) -> Option<crate::SocketType> {
+        let mut curr = id;
+        let mut visited = HashSet::new();
+        for _ in 0..64 {
+            if !visited.insert(curr) {
+                return None;
+            }
+            let (_, conn) = self.connection_to_input(curr, SocketKey::INPUT)?;
+            if self.is_reroute(conn.from_object) {
+                curr = conn.from_object;
+                continue;
+            }
+            let def = self.get_socket(conn.from_object, conn.from_socket, SocketDir::Out)?;
+            return (def.ty != crate::SocketType::Any).then_some(def.ty);
+        }
+        None
+    }
+
+    fn reroute_downstream_targets(&self, id: ObjectId) -> Vec<SocketDef> {
+        let mut targets = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(id);
+        while let Some(curr) = queue.pop_front() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            for (_, conn) in self.connections_from(curr) {
+                if conn.from_socket != SocketKey::OUTPUT {
+                    continue;
+                }
+                if self.is_reroute(conn.to_object) {
+                    queue.push_back(conn.to_object);
+                    continue;
+                }
+                if let Some(def) = self.get_socket(conn.to_object, conn.to_socket, SocketDir::In)
+                    && def.ty != crate::SocketType::Any
+                {
+                    targets.push(def);
+                }
+            }
+        }
+        targets
+    }
+
+    fn reroute_infer_downstream_type(&self, id: ObjectId) -> (crate::SocketType, bool) {
+        let targets = self.reroute_downstream_targets(id);
+        if targets.is_empty() {
+            return (crate::SocketType::Any, false);
+        }
+        if targets.iter().any(|d| d.ty == crate::SocketType::Image) {
+            return (crate::SocketType::Image, false);
+        }
+        let ty = targets[0].ty;
+        let mask = matches!(ty, crate::SocketType::Number | crate::SocketType::Vec2)
+            && targets.iter().all(|d| d.mask);
+        (ty, mask)
+    }
+
+    fn reroute_resolved_sockets(&self, id: ObjectId) -> [SocketDef; 2] {
+        let (ty, mask) = match self.reroute_upstream_type(id) {
+            Some(t) => (t, false),
+            None => self.reroute_infer_downstream_type(id),
+        };
+        [
+            SocketDef {
+                key: SocketKey::INPUT,
+                ty,
+                dir: SocketDir::In,
+                multi: false,
+                mask,
+            },
+            SocketDef {
+                key: SocketKey::OUTPUT,
+                ty,
+                dir: SocketDir::Out,
+                multi: false,
+                mask: false,
+            },
+        ]
+    }
+
+    /// Checks whether linking `(from_object, from_socket) -> (to_object, to_socket)` is type-valid,
+    /// propagating constraints across any connected [`NodeKind::Reroute`] chains.
+    pub(crate) fn sockets_compatible_for_link(
+        &self,
+        from_object: ObjectId,
+        from_socket: SocketKey,
+        to_object: ObjectId,
+        to_socket: SocketKey,
+    ) -> bool {
+        let Some(from_def) = self.get_socket(from_object, from_socket, SocketDir::Out) else {
+            return false;
+        };
+        let Some(to_def) = self.get_socket(to_object, to_socket, SocketDir::In) else {
+            return false;
+        };
+        let from_is_reroute = self.is_reroute(from_object);
+        let to_is_reroute = self.is_reroute(to_object);
+        if !from_is_reroute && !to_is_reroute {
+            return input_accepts(from_def.ty, &to_def);
+        }
+        let src_ty = if from_is_reroute {
+            self.reroute_upstream_type(from_object)
+        } else {
+            (from_def.ty != crate::SocketType::Any).then_some(from_def.ty)
+        };
+        let mut targets = Vec::new();
+        if to_is_reroute {
+            targets.extend(self.reroute_downstream_targets(to_object));
+        } else if to_def.ty != crate::SocketType::Any {
+            targets.push(to_def);
+        }
+        if from_is_reroute && src_ty.is_none() {
+            targets.extend(self.reroute_downstream_targets(from_object));
+        }
+        if targets.is_empty() {
+            return true;
+        }
+        if let Some(concrete) = src_ty {
+            targets.iter().all(|d| input_accepts(concrete, d))
+        } else {
+            crate::SocketType::ALL_USER_TYPES
+                .iter()
+                .any(|&t| targets.iter().all(|d| input_accepts(t, d)))
+        }
+    }
+
     /// Returns the socket schema for `id`, or an empty slice if missing.
     pub fn object_sockets(&self, id: ObjectId) -> Cow<'static, [SocketDef]> {
+        if self.is_reroute(id) {
+            return Cow::Owned(self.reroute_resolved_sockets(id).to_vec());
+        }
         if let Some(defs) = self.interface_sockets(id) {
             return Cow::Owned(defs);
         }
@@ -255,6 +394,12 @@ impl Document {
 
     /// Looks up one socket definition on `id` by key and direction (`get_socket()`).
     pub fn get_socket(&self, id: ObjectId, key: SocketKey, dir: SocketDir) -> Option<SocketDef> {
+        if self.is_reroute(id) {
+            return self
+                .reroute_resolved_sockets(id)
+                .into_iter()
+                .find(|def| def.key == key && def.dir == dir);
+        }
         if let Some(defs) = self.interface_sockets(id) {
             return defs
                 .into_iter()
@@ -284,16 +429,19 @@ impl Document {
         if from_object == to_object {
             return Vec::new();
         }
-        let Some(from_def) = self.get_socket(from_object, from_socket, SocketDir::Out) else {
+        if self.get_socket(from_object, from_socket, SocketDir::Out).is_none() {
             return Vec::new();
-        };
+        }
         if self.reaches(to_object, from_object) {
             return Vec::new();
         }
         self.object_sockets(to_object)
             .iter()
             .copied()
-            .filter(|def| def.dir == SocketDir::In && input_accepts(from_def.ty, def))
+            .filter(|def| {
+                def.dir == SocketDir::In
+                    && self.sockets_compatible_for_link(from_object, from_socket, to_object, def.key)
+            })
             .collect()
     }
 
@@ -309,16 +457,19 @@ impl Document {
         if from_object == to_object {
             return Vec::new();
         }
-        let Some(to_def) = self.get_socket(to_object, to_socket, SocketDir::In) else {
+        if self.get_socket(to_object, to_socket, SocketDir::In).is_none() {
             return Vec::new();
-        };
+        }
         if self.reaches(to_object, from_object) {
             return Vec::new();
         }
         self.object_sockets(from_object)
             .iter()
             .copied()
-            .filter(|def| def.dir == SocketDir::Out && input_accepts(def.ty, &to_def))
+            .filter(|def| {
+                def.dir == SocketDir::Out
+                    && self.sockets_compatible_for_link(from_object, def.key, to_object, to_socket)
+            })
             .collect()
     }
 
@@ -575,6 +726,12 @@ impl Document {
                     };
                     if conn.to_socket == active_branch {
                         queue.push_back((conn.to_object, SocketKey::RESULT));
+                    }
+                    continue;
+                }
+                if matches!(&payload, Payload::Node(n) if matches!(n.params, NodeParams::Reroute)) {
+                    if conn.to_socket == SocketKey::INPUT {
+                        queue.push_back((conn.to_object, SocketKey::OUTPUT));
                     }
                     continue;
                 }
@@ -1056,6 +1213,11 @@ impl Document {
                             self.effective_input(id, SocketKey::INPUT)?;
                         self.eval_lightweight_inner(from_object, from_socket, stack)
                     }
+                    (NodeParams::Reroute, key) if key == SocketKey::OUTPUT => {
+                        let (from_object, from_socket) =
+                            self.effective_input(id, SocketKey::INPUT)?;
+                        self.eval_lightweight_inner(from_object, from_socket, stack)
+                    }
                     (NodeParams::NodeGroup(data), key) => {
                         let port = data.port(key)?;
                         if port.dir == SocketDir::Out {
@@ -1219,11 +1381,7 @@ impl Document {
     /// Pixel size of an encoded asset. This ignores the object's canvas frame.
     fn asset_pixel_size(&self, asset: AssetId) -> Option<(u32, u32)> {
         let bytes = self.asset_bytes(asset)?;
-        image::ImageReader::new(std::io::Cursor::new(bytes.as_ref()))
-            .with_guessed_format()
-            .ok()?
-            .into_dimensions()
-            .ok()
+        crate::image_format::image_dimensions_from_bytes(bytes.as_ref())
     }
 
     /// Blank page after width, height, unit, resolution, and background wires.
@@ -1620,6 +1778,9 @@ impl Document {
                             Some((noise.width, noise.height))
                         }
                     }
+                    NodeParams::Reroute => {
+                        self.eval_wired_image_full_dims(id, SocketKey::INPUT, stack)
+                    }
                     NodeParams::ImageOutput(_)
                     | NodeParams::Invert { .. }
                     | NodeParams::Levels { .. }
@@ -1761,13 +1922,13 @@ impl Document {
         to_object: ObjectId,
         to_socket: SocketKey,
     ) -> DocumentError {
-        let Some(from_def) = self.get_socket(from_object, from_socket, SocketDir::Out) else {
+        let Some(_from_def) = self.get_socket(from_object, from_socket, SocketDir::Out) else {
             return DocumentError::UnknownSocket;
         };
         let Some(to_def) = self.get_socket(to_object, to_socket, SocketDir::In) else {
             return DocumentError::UnknownSocket;
         };
-        if !input_accepts(from_def.ty, &to_def) {
+        if !self.sockets_compatible_for_link(from_object, from_socket, to_object, to_socket) {
             return DocumentError::IncompatibleSockets;
         }
         if !to_def.multi && self.is_driven(to_object, to_socket) {
@@ -1786,7 +1947,7 @@ impl Document {
         if self.object_payload(connection.to_object).is_none() {
             return Err(DocumentError::MissingObject(connection.to_object));
         }
-        let from_def = self
+        let _from_def = self
             .get_socket(
                 connection.from_object,
                 connection.from_socket,
@@ -1796,7 +1957,12 @@ impl Document {
         let to_def = self
             .get_socket(connection.to_object, connection.to_socket, SocketDir::In)
             .ok_or(DocumentError::UnknownSocket)?;
-        if !input_accepts(from_def.ty, &to_def) {
+        if !self.sockets_compatible_for_link(
+            connection.from_object,
+            connection.from_socket,
+            connection.to_object,
+            connection.to_socket,
+        ) {
             return Err(DocumentError::IncompatibleSockets);
         }
         if !to_def.multi && self.is_driven(connection.to_object, connection.to_socket) {
@@ -2506,7 +2672,7 @@ use crate::data::node_payload::{ImageInputSource, VectorXyMode};
 
     #[test]
     fn blank_parameter_sockets_drive_the_page_and_read_back() {
-use crate::data::node_payload::{BlankBackground, BlankGradient, BlankUnit};
+use crate::data::node_payload::{BlankBackground, BlankUnit};
         use crate::data::payload::Text;
 
         let mut doc = Document::new();
@@ -3384,6 +3550,123 @@ use crate::data::node_payload::{BlankBackground, BlankGradient, BlankUnit};
         assert_eq!(
             doc.eval_color_output(if_col, SocketKey::RESULT),
             Some(crate::Rgba::new(0.0, 0.0, 1.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn reroute_auto_type_mask_chain_and_dissolve() {
+        use crate::ops::{ConnectSockets, DissolveReroute, OpResult};
+        use crate::session::Session;
+
+        let mut doc = Document::new();
+        let img = image(&mut doc, "img", &png(8, 6));
+        let txt = doc
+            .add_text("txt", crate::Text::new("hi"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let r1 = node(&mut doc, NodeKind::Reroute);
+        let r2 = node(&mut doc, NodeKind::Reroute);
+        let mix = node(&mut doc, NodeKind::Mix);
+        let inv = node(&mut doc, NodeKind::Invert);
+        let levels = node(&mut doc, NodeKind::Levels);
+
+        // Fresh reroute is untyped `Any` and stays 24x24 even when collapsed.
+        assert_eq!(
+            doc.get_socket(r1, SocketKey::INPUT, SocketDir::In).map(|d| d.ty),
+            Some(SocketType::Any)
+        );
+        assert_eq!(NodePayload::computed_height(&NodeParams::Reroute, true), 24.0);
+
+        // Mask-first ordering: connecting Mix.factor (Number, mask) then Invert.image (Image)
+        // must succeed and infer `Image` across chained reroutes.
+        doc.connect(r1, SocketKey::OUTPUT, r2, SocketKey::INPUT)
+            .unwrap();
+        doc.connect(r2, SocketKey::OUTPUT, mix, SocketKey::FACTOR)
+            .unwrap();
+        assert_eq!(
+            doc.get_socket(r1, SocketKey::INPUT, SocketDir::In)
+                .map(|d| (d.ty, d.mask)),
+            Some((SocketType::Number, true))
+        );
+        doc.connect(r2, SocketKey::OUTPUT, inv, SocketKey::IMAGE)
+            .unwrap();
+        assert_eq!(
+            doc.get_socket(r1, SocketKey::INPUT, SocketDir::In).map(|d| d.ty),
+            Some(SocketType::Image)
+        );
+        // Non-mask Number socket must now be rejected.
+        assert_eq!(
+            doc.connect(r2, SocketKey::OUTPUT, levels, SocketKey::GAMMA),
+            Err(DocumentError::IncompatibleSockets)
+        );
+        // Text cannot feed an Image-constrained reroute.
+        assert_eq!(
+            doc.connect(txt, SocketKey::TEXT, r1, SocketKey::INPUT),
+            Err(DocumentError::IncompatibleSockets)
+        );
+        // Image feeds both downstream targets and resolves pixel dims.
+        doc.connect(img, SocketKey::IMAGE, r1, SocketKey::INPUT)
+            .unwrap();
+        assert_eq!(doc.wired_image_pixel_size(inv, SocketKey::IMAGE), Some((8, 6)));
+
+        // DissolveReroute reconnects input to all outputs in one undo step.
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let s_img = session
+            .document_mut()
+            .add_image("src", 8.0, 8.0, &png(8, 8), Transform2D::IDENTITY, None)
+            .unwrap();
+        let s_hub = node(session.document_mut(), NodeKind::Reroute);
+        let s_inv = node(session.document_mut(), NodeKind::Invert);
+        let s_out = node(session.document_mut(), NodeKind::ImageOutput);
+        session
+            .exec(ConnectSockets {
+                from_object: s_img,
+                from_socket: SocketKey::IMAGE,
+                to_object: s_hub,
+                to_socket: SocketKey::INPUT,
+            })
+            .is_done();
+        session
+            .exec(ConnectSockets {
+                from_object: s_hub,
+                from_socket: SocketKey::OUTPUT,
+                to_object: s_inv,
+                to_socket: SocketKey::IMAGE,
+            })
+            .is_done();
+        session
+            .exec(ConnectSockets {
+                from_object: s_hub,
+                from_socket: SocketKey::OUTPUT,
+                to_object: s_out,
+                to_socket: SocketKey::IMAGE,
+            })
+            .is_done();
+        let OpResult::Done(()) = session.exec(DissolveReroute { id: s_hub }) else {
+            panic!("dissolve failed");
+        };
+        assert!(session.document().object(s_hub).is_none());
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(s_inv, SocketKey::IMAGE)
+                .map(|(_, c)| c.from_object),
+            Some(s_img)
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(s_out, SocketKey::IMAGE)
+                .map(|(_, c)| c.from_object),
+            Some(s_img)
+        );
+        assert!(session.undo());
+        assert!(session.document().object(s_hub).is_some());
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(s_inv, SocketKey::IMAGE)
+                .map(|(_, c)| c.from_object),
+            Some(s_hub)
         );
     }
 

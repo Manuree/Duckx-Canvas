@@ -865,11 +865,28 @@ impl Editor {
         }
 
         let scroll_body = div()
-            .id("ascii-char-picker-scroll")
-            .max_h(px(340.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.ascii.char_picker_scroll)
-            .child(sections);
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("ascii-char-picker-scroll")
+                    .w_full()
+                    .max_h(px(340.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.ascii.char_picker_scroll)
+                    .on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    })
+                    .child(sections),
+            )
+            .child(
+                gpui_duckx::ScrollEdgeFade::vertical(&self.ascii.char_picker_scroll)
+                    .surface(gpui_duckx::SurfaceKind::Modal)
+                    .theme(theme.clone())
+                    .density(density),
+            );
 
         Some(
             Modal::new("Character Picker")

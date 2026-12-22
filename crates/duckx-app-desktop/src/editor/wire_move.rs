@@ -173,12 +173,17 @@ impl Editor {
             self.show_toast(SnackbarKind::Warning, message, cx);
             return;
         }
-        if self.retarget_sockets(&conn, drag.end, object).is_empty() {
+        let allowed = self.retarget_sockets(&conn, drag.end, object);
+        if allowed.is_empty() {
             self.show_toast(
                 SnackbarKind::Warning,
                 "Incompatible socket type or cycle.",
                 cx,
             );
+            return;
+        }
+        if self.session.document().is_reroute(object) && allowed.len() == 1 {
+            self.commit_wire_move(drag.connection, drag.end, object, allowed[0].key, cx);
             return;
         }
         self.nodes.wire_move_picker = Some(WireMovePicker {

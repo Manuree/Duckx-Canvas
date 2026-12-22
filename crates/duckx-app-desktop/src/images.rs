@@ -44,6 +44,8 @@ const MAX_CACHED_COMIC_BAKES: usize = 128;
 const MAX_CLIP_UPLOADS_PER_FRAME: usize = 2;
 /// Soft LRU cap on cached Clip Group textures kept in GPU memory.
 const MAX_CACHED_CLIP_BAKES: usize = 64;
+/// Screen-pixel hit tolerance for alpha-channel `Payload::Image` hit masks.
+const IMAGE_HIT_MASK_TOLERANCE_PX: u8 = 1;
 
 #[derive(Clone, Debug)]
 pub struct BakedPanelImage {
@@ -90,6 +92,9 @@ pub struct ImageGallery {
     metadata: HashMap<AssetId, Option<ImageMetadata>>,
     path_metadata: HashMap<String, Option<ImageMetadata>>,
     gpu: HashMap<AssetId, Arc<RenderImage>>,
+    hit_masks: HashMap<AssetId, CanvasHitMask>,
+    hit_mask_snapshot: Arc<HashMap<AssetId, CanvasHitMask>>,
+    hit_mask_snapshot_dirty: bool,
     spun: HashMap<(AssetId, i32), Arc<RenderImage>>,
     spin_order: Vec<(AssetId, i32)>,
     comic_panels: HashMap<ComicPanelKey, ComicPanelBakeEntry>,
@@ -121,6 +126,9 @@ impl ImageGallery {
             metadata: HashMap::new(),
             path_metadata: HashMap::new(),
             gpu: HashMap::new(),
+            hit_masks: HashMap::new(),
+            hit_mask_snapshot: Arc::new(HashMap::new()),
+            hit_mask_snapshot_dirty: false,
             spun: HashMap::new(),
             spin_order: Vec::new(),
             comic_panels: HashMap::new(),
@@ -202,9 +210,36 @@ impl ImageGallery {
         gpu_image: Arc<RenderImage>,
     ) {
         self.decode.insert_ready(id, decoded);
+        self.cache_hit_mask_for(id);
         self.gpu.entry(id).or_insert(gpu_image);
         self.live_assets.insert(id);
         self.invalidate_sync_cache();
+    }
+
+    fn cache_hit_mask_for(&mut self, id: AssetId) {
+        let Some(alpha) = self.decode.alpha_mask(id) else {
+            if self.hit_masks.remove(&id).is_some() {
+                self.hit_mask_snapshot_dirty = true;
+            }
+            return;
+        };
+        if let Some(mask) = CanvasHitMask::from_packed_local(
+            alpha.width,
+            alpha.height,
+            Arc::clone(&alpha.bits),
+            IMAGE_HIT_MASK_TOLERANCE_PX,
+        ) {
+            self.hit_masks.insert(id, mask);
+            self.hit_mask_snapshot_dirty = true;
+        }
+    }
+
+    pub fn hit_mask_map(&mut self) -> Arc<HashMap<AssetId, CanvasHitMask>> {
+        if self.hit_mask_snapshot_dirty {
+            self.hit_mask_snapshot = Arc::new(self.hit_masks.clone());
+            self.hit_mask_snapshot_dirty = false;
+        }
+        Arc::clone(&self.hit_mask_snapshot)
     }
 
     /// Returns `Some(progress)` while an image is queued, decoding, or waiting for GPU upload,
@@ -314,6 +349,7 @@ impl ImageGallery {
             };
             if let Some(image) = image {
                 self.gpu.insert(id, image);
+                self.cache_hit_mask_for(id);
                 uploads_left -= 1;
             }
         }
@@ -993,6 +1029,11 @@ impl ImageGallery {
             }
         }
         self.metadata.retain(|id, _| live.contains(id));
+        let prev_masks = self.hit_masks.len();
+        self.hit_masks.retain(|id, _| live.contains(id));
+        if self.hit_masks.len() != prev_masks {
+            self.hit_mask_snapshot_dirty = true;
+        }
         self.decode.retain_live(live);
     }
 
@@ -1015,14 +1056,7 @@ impl Default for ImageGallery {
 }
 
 pub fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "exr"
-            )
-        })
+    duckx_core::is_supported_image_path(path)
 }
 
 pub fn image_label(path: &Path) -> String {

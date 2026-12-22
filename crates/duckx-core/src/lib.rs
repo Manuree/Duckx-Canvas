@@ -18,6 +18,7 @@ pub mod draw_ink;
 pub mod events;
 pub mod host;
 pub mod id;
+pub mod image_format;
 pub mod io;
 mod io_flow;
 mod io_v2;
@@ -87,6 +88,8 @@ pub use data::{
     VectorPath, VectorSpace, VectorXyMode, WireSplice, assign_bar_lanes, can_clip_members,
     clamp_content_offset, clip_content_ids, clip_mask_id, clip_poly_halfplane,
     code_extension_for_language, code_language_from_extension, code_language_from_filename,
+    CODE_LANGUAGES, CodeLanguageInfo, is_supported_code_filename, is_supported_code_path,
+    normalize_code_language,
     column_group_label, column_tick_label, compute_columns, content_digest,
     current_local_timestamp, default_blend_layer_name, default_code_filename,
     default_custom_channel_name, default_markdown_filename, default_view_range, draw_filled_rect,
@@ -115,6 +118,12 @@ pub use data::{
 pub use events::SessionEvent;
 pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
 pub use id::{Arena, AssetId, ConnectionId, GenerationalId, LinkId, ObjectId, PayloadId};
+pub use image_format::{
+    SUPPORTED_IMAGE_EXTENSIONS, detect_image_asset_extension, image_dimensions_from_bytes,
+    is_cineon_bytes, is_dds_bytes, is_dpx_bytes, is_exr_bytes, is_pfm_bytes, is_psd_bytes,
+    is_sgi_bytes, is_supported_image_extension, is_supported_image_path, is_tga_bytes,
+    is_tiff_bytes, parse_pfm_header,
+};
 pub use io::{
     DocumentMeta, DuckxSaveSnapshot, IoError, LegacyReport, LoadedPackage, LoadedView,
     PackageOrigin, SaveOptions, SavedView, load_duckx, load_duckx_package, load_duckx_path,
@@ -128,23 +137,28 @@ pub use ops::{
     AddFlow, AddObject, AddObjectsBatch, AlignKind, AlignObjectIds, AlignObjects, AlignPathPoints,
     AlignTarget, ApplyPayloads, ApplyTransforms, AssignComicPanelImages, Cardinal, CommittedEdit,
     ConnectSockets, ConvertSvgToPaths, ConvertTextToPaths, CopyFilesRuntimePatch, DeleteObjectIds,
-    DeleteObjects, DisconnectSockets, DistributeKind, DistributeObjectIds, DistributeObjects,
+    DeleteObjects, DeletePathPoints, DeletePathPointsResult, DeletePointsOutcome,
+    DisconnectSockets, DissolveReroute, DistributeKind, DistributeObjectIds, DistributeObjects,
     DistributePathPoints, DuplicateNodeWithWires, DuplicateNodesWithWires, DuplicateObjectIds,
     DuplicateObjects,
     EnsureGroupInterface, FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire,
     GroupNodes, GroupObjects, HandleKeys, History, ImportFrames, ImportSharedNodes, LineEndpoint,
     MakeClippingMask, MakeCompoundPath, MergeFrameFrom, MergePathPoints, ModalKind, MoveConnection,
     MoveConnectionSource, NewObject, NudgeDistance, NudgeObjectIds, NudgeSelection, OneShot,
-    OpReject, OpResult, OutlineStroke, PasteObjects, PathfinderApply, PathfinderOp,
-    PlaceNodeOnWire, ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer,
+    OpReject, OpResult, OutlineStroke, PasteObjects, PastePathSubpaths, PathfinderApply,
+    PathfinderOp, PlaceNodeOnWire, ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer,
     RemoveCustomChannel, RenameObject, ReorderBlendLayer, ReorderObjectIds, ReorderSelection,
-    ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, ResizeHandle, RewireSocket,
+    ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, RerouteBundleSpec,
+    ResizeHandle, RewireSocket, SpliceReroutesOnWires,
     SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid, SetCopyFiles,
     SetDocumentMeta, SetDraw, SetFlow, SetFlowEnd, SetFrameSource, SetLine, SetMarkdown, SetNode,
     SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPath, SetPathFillRule,
     SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, TextPathReplacement,
-    UngroupObjects, append_frame_snapshot, can_align_selection, can_distribute_selection,
-    common_parent_frame, merge_frame_into_document,
+    TransformPathPoints, UngroupObjects, append_frame_snapshot, can_align_selection,
+    can_distribute_selection, common_parent_frame, delete_path_points_from,
+    extract_path_subpaths_world, extract_sibling_path_snap_geometries, hit_path_fill_contours,
+    merge_frame_into_document, path_contours_fill_contains, path_points_world_aabb,
+    transform_path_points, world_subpath_to_local,
 };
 pub use paths::AppPaths;
 pub use schema::{

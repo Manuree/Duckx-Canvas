@@ -1807,7 +1807,10 @@ impl Payload {
 
     /// Whether this object kind exposes interactive corner/edge resize handles.
     pub fn supports_resize(&self) -> bool {
-        !matches!(self, Payload::Bookmark(_) | Payload::Flow(_))
+        !matches!(
+            self,
+            Payload::Bookmark(_) | Payload::Flow(_)
+        ) && !matches!(self, Payload::Node(node) if node.kind() == super::NodeKind::Reroute)
     }
 
     /// Axes a `[W] lock [H]` field can change.
@@ -1821,6 +1824,7 @@ impl Payload {
     pub fn dimension_axes(&self) -> Option<DimensionAxes> {
         match self {
             Payload::Bookmark(_) | Payload::Line(_) | Payload::Group(_) | Payload::Flow(_) => None,
+            Payload::Node(node) if node.kind() == super::NodeKind::Reroute => None,
             Payload::Node(node) => Some(DimensionAxes {
                 width: true,
                 height: node.kind() == super::NodeKind::ImageOutput,

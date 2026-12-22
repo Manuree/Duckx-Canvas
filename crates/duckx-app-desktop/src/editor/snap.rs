@@ -4,11 +4,11 @@
 
 use duckx_core::SnapKind;
 use duckx_core::{
-    Axis, SNAP_TARGET_BUDGET, SnapConfig, SnapGuideOverlay, SnapPoint, SnapQuery, SnapRect,
-    SnapTargets,
+    AnchorRef, Axis, SNAP_TARGET_BUDGET, SnapConfig, SnapGuideOverlay, SnapPoint, SnapQuery,
+    SnapRect, SnapTargets, extract_sibling_path_snap_geometries,
 };
 use gpui::Hsla;
-use gpui_duckx::{Column, Popover, PopoverPlacement, Switch};
+use gpui_duckx::{Column, Popover, PopoverPlacement, ScaleHandle, Switch};
 
 use super::*;
 
@@ -54,6 +54,192 @@ impl Editor {
         self.snap.last_guides.clear();
         self.snap.bypass = false;
         self.snap.translate_rect_cache = None;
+    }
+
+    pub(super) fn begin_path_transform_snap(
+        &mut self,
+        id: ObjectId,
+        path: &VectorPath,
+        transform: Transform2D,
+        moving: &[AnchorRef],
+    ) {
+        let mut targets = self.build_targets(&[id]);
+        let siblings = extract_sibling_path_snap_geometries(id, path, transform, moving);
+        targets.extend_with_geometries(siblings, SNAP_TARGET_BUDGET);
+        self.snap.targets = Some(targets);
+        self.snap.last_guides.clear();
+        self.snap.bypass = false;
+        self.snap.translate_rect_cache = None;
+    }
+
+    pub(super) fn snap_point_transform_move(
+        &mut self,
+        start_aabb: Aabb,
+        raw_delta: Vec2,
+        shift: bool,
+        alt: bool,
+    ) -> Vec2 {
+        let (base_delta, lock_axis) = if shift {
+            if raw_delta.x.abs() >= raw_delta.y.abs() {
+                (Vec2::new(raw_delta.x, 0.0), Some(Axis::X))
+            } else {
+                (Vec2::new(0.0, raw_delta.y), Some(Axis::Y))
+            }
+        } else {
+            (raw_delta, None)
+        };
+        self.snap.bypass = alt;
+        let cfg = self.snap_config();
+        if alt || !cfg.enabled {
+            self.snap.last_guides.clear();
+            return base_delta;
+        }
+        let Some(targets) = self.snap.targets.as_ref() else {
+            return base_delta;
+        };
+        let cand = SnapRect::new(
+            f64::from(start_aabb.min.x + base_delta.x),
+            f64::from(start_aabb.min.y + base_delta.y),
+            f64::from(start_aabb.max.x + base_delta.x),
+            f64::from(start_aabb.max.y + base_delta.y),
+        );
+        let result = SnapQuery::resolve_bounds(cand, targets, &cfg);
+        let (snap_dx, snap_dy) = match lock_axis {
+            Some(Axis::X) => (result.snapped_delta.x as f32, 0.0),
+            Some(Axis::Y) => (0.0, result.snapped_delta.y as f32),
+            None => (
+                result.snapped_delta.x as f32,
+                result.snapped_delta.y as f32,
+            ),
+        };
+        self.snap.last_guides = match lock_axis {
+            Some(ax) => result
+                .guides
+                .into_iter()
+                .filter(|g| match g {
+                    SnapGuideOverlay::AlignmentLine { axis, .. } => *axis == ax,
+                    SnapGuideOverlay::TargetPoint { .. } => true,
+                })
+                .collect(),
+            None => result.guides,
+        };
+        Vec2::new(base_delta.x + snap_dx, base_delta.y + snap_dy)
+    }
+
+    pub(super) fn snap_point_transform_scale(
+        &mut self,
+        start_aabb: Aabb,
+        handle: ScaleHandle,
+        raw_delta: Vec2,
+        shift: bool,
+        alt: bool,
+    ) -> (Vec2, Option<Axis>) {
+        self.snap.bypass = alt;
+        let cfg = self.snap_config();
+        if alt || !cfg.enabled {
+            self.snap.last_guides.clear();
+            return (raw_delta, None);
+        }
+        let Some(targets) = self.snap.targets.as_ref() else {
+            return (raw_delta, None);
+        };
+        let (sign_x, sign_y): (i8, i8) = match handle {
+            ScaleHandle::North => (0, -1),
+            ScaleHandle::East => (1, 0),
+            ScaleHandle::South => (0, 1),
+            ScaleHandle::West => (-1, 0),
+            ScaleHandle::NorthWest => (-1, -1),
+            ScaleHandle::NorthEast => (1, -1),
+            ScaleHandle::SouthEast => (1, 1),
+            ScaleHandle::SouthWest => (-1, 1),
+        };
+        let base_w = start_aabb.width();
+        let base_h = start_aabb.height();
+        let center = Vec2::new(
+            (start_aabb.min.x + start_aabb.max.x) * 0.5,
+            (start_aabb.min.y + start_aabb.max.y) * 0.5,
+        );
+        let edge_x = if sign_x > 0 {
+            start_aabb.max.x
+        } else if sign_x < 0 {
+            start_aabb.min.x
+        } else {
+            center.x
+        };
+        let edge_y = if sign_y > 0 {
+            start_aabb.max.y
+        } else if sign_y < 0 {
+            start_aabb.min.y
+        } else {
+            center.y
+        };
+        let allow_x = sign_x != 0 && base_w > 1e-3;
+        let allow_y = sign_y != 0 && base_h > 1e-3;
+        let lock_aspect = allow_x && allow_y && !shift;
+        let (cand_x, cand_y) = if lock_aspect {
+            let next_w = (base_w + f32::from(sign_x) * raw_delta.x).max(1.0);
+            let next_h = (base_h + f32::from(sign_y) * raw_delta.y).max(1.0);
+            let fx = next_w / base_w;
+            let fy = next_h / base_h;
+            let chosen = if (fx - 1.0).abs() >= (fy - 1.0).abs() {
+                fx
+            } else {
+                fy
+            };
+            let f0 = chosen.max(1.0 / base_w.max(base_h));
+            let piv_x = if sign_x > 0 {
+                start_aabb.min.x
+            } else {
+                start_aabb.max.x
+            };
+            let piv_y = if sign_y > 0 {
+                start_aabb.min.y
+            } else {
+                start_aabb.max.y
+            };
+            (piv_x + (edge_x - piv_x) * f0, piv_y + (edge_y - piv_y) * f0)
+        } else {
+            (
+                edge_x + if allow_x { raw_delta.x } else { 0.0 },
+                edge_y + if allow_y { raw_delta.y } else { 0.0 },
+            )
+        };
+        let result = SnapQuery::resolve_point_with_centers(
+            SnapPoint::new(f64::from(cand_x), f64::from(cand_y)),
+            targets,
+            &[],
+            &[],
+            &cfg,
+            allow_x,
+            allow_y,
+            lock_aspect,
+        );
+        self.snap.last_guides = result.guides.clone();
+        if lock_aspect {
+            let snapped_axis = result.guides.iter().find_map(|g| match g {
+                SnapGuideOverlay::AlignmentLine { axis, .. } => Some(*axis),
+                _ => None,
+            });
+            match snapped_axis {
+                Some(Axis::X) => {
+                    let snapped_x = cand_x + result.snapped_delta.x as f32;
+                    (Vec2::new(snapped_x - edge_x, raw_delta.y), Some(Axis::X))
+                }
+                Some(Axis::Y) => {
+                    let snapped_y = cand_y + result.snapped_delta.y as f32;
+                    (Vec2::new(raw_delta.x, snapped_y - edge_y), Some(Axis::Y))
+                }
+                None => (raw_delta, None),
+            }
+        } else {
+            (
+                Vec2::new(
+                    raw_delta.x + result.snapped_delta.x as f32,
+                    raw_delta.y + result.snapped_delta.y as f32,
+                ),
+                None,
+            )
+        }
     }
 
     pub(crate) fn end_snap(&mut self) {

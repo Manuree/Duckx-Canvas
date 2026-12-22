@@ -7,7 +7,6 @@
 //! `"$alias[0]"` for multi-object results).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 
 use duckx_geom::{AnchorRef, FillRule, StrokeAlign};
@@ -21,15 +20,15 @@ use crate::data::{
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::ops::{
     AddFlow, AddObject, AlignKind, AlignObjectIds, AlignPathPoints, AlignTarget, ApplyPayloads,
-    ApplyTransforms, ConnectSockets, DeleteObjectIds, DisconnectSockets, DistributeKind,
-    DistributeObjectIds, DistributePathPoints, DuplicateNodesWithWires, DuplicateObjectIds,
-    GroupNodes, GroupObjects,
-    ImportSharedNodes, MakeClippingMask, MakeCompoundPath, MergePathPoints, NewObject,
-    NudgeObjectIds, OpResult, OutlineStroke, PathfinderApply, PathfinderOp, PlaceNodeOnWire,
-    ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer,
-    ReorderObjectIds, ReplaceImageBytes, ReplaceImageItem, RewireSocket, SetDocumentMeta,
+    ApplyTransforms, ConnectSockets, DeleteObjectIds, DeletePathPoints, DisconnectSockets,
+    DissolveReroute, DistributeKind, DistributeObjectIds, DistributePathPoints, DuplicateNodesWithWires,
+    DuplicateObjectIds, GroupNodes, GroupObjects, ImportSharedNodes, MakeClippingMask,
+    MakeCompoundPath, MergePathPoints, NewObject, NudgeObjectIds, OpResult, OutlineStroke,
+    PastePathSubpaths, PathfinderApply, PathfinderOp, PlaceNodeOnWire, ReleaseClippingMask,
+    ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer, ReorderObjectIds,
+    ReplaceImageBytes, ReplaceImageItem, RerouteBundleSpec, RewireSocket, SetDocumentMeta,
     SetFlowEnd, SetNode, SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPathFillRule,
-    StackMove, UngroupObjects,
+    SpliceReroutesOnWires, StackMove, TransformPathPoints, UngroupObjects,
 };
 use crate::schema::{
     decode_base64, node_from_json, patch_existing_payload, payload_from_kind_and_json,
@@ -247,6 +246,12 @@ fn resolve_flow_end(
 }
 
 /// Serializable high-level edit command executable against a [`Session`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTargetRef {
+    pub to_key: String,
+    pub to_socket: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
@@ -637,6 +642,26 @@ pub enum Command {
         points: Vec<AnchorRef>,
         kind: DistributeKindParam,
     },
+    TransformPathPoints {
+        key: String,
+        points: Vec<AnchorRef>,
+        #[serde(default)]
+        pivot: Option<[f32; 2]>,
+        #[serde(default = "default_unit_scale")]
+        scale: [f32; 2],
+        #[serde(default)]
+        rotation: f32,
+        #[serde(default)]
+        translation: [f32; 2],
+    },
+    DeletePathPoints {
+        key: String,
+        points: Vec<AnchorRef>,
+    },
+    PastePathSubpaths {
+        key: String,
+        subpaths: Vec<duckx_geom::SubPath>,
+    },
     MoveByKey {
         key: String,
         x: f32,
@@ -693,6 +718,23 @@ pub enum Command {
         from_key: Option<String>,
         #[serde(default)]
         from_socket: Option<String>,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    DissolveReroute {
+        key: String,
+    },
+    BundleWiresWithReroute {
+        from_key: String,
+        from_socket: String,
+        #[serde(default)]
+        targets: Vec<WireTargetRef>,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         x: f32,
         #[serde(default)]
@@ -909,6 +951,10 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_unit_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
 fn default_text_width() -> f32 {
     240.0
 }
@@ -1103,12 +1149,8 @@ fn resolve_image_dimensions(
     match (width, height) {
         (Some(w), Some(h)) => Ok((validate(w, "width")?, validate(h, "height")?)),
         _ => {
-            let reader = image::ImageReader::new(Cursor::new(bytes))
-                .with_guessed_format()
-                .map_err(|e| format!("failed to read image format: {e}"))?;
-            let (iw, ih) = reader
-                .into_dimensions()
-                .map_err(|e| format!("failed to decode image dimensions: {e}"))?;
+            let (iw, ih) = crate::image_format::image_dimensions_from_bytes(bytes)
+                .ok_or_else(|| "failed to decode image dimensions".to_string())?;
             if iw == 0 || ih == 0 {
                 return Err("image has zero dimensions".to_string());
             }
@@ -2245,6 +2287,46 @@ impl Session {
                     OpResult::Rejected(r) => Err(format!("distribute_path_points rejected: {r:?}")),
                 }
             }
+            Command::TransformPathPoints {
+                key,
+                points,
+                pivot,
+                scale,
+                rotation,
+                translation,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(TransformPathPoints {
+                    id,
+                    points,
+                    pivot_world: pivot.map(|[x, y]| Vec2::new(x, y)),
+                    scale: Vec2::new(scale[0], scale[1]),
+                    rotation,
+                    translation: Vec2::new(translation[0], translation[1]),
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("transform_path_points rejected: {r:?}")),
+                }
+            }
+            Command::DeletePathPoints { key, points } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(DeletePathPoints { id, points }) {
+                    OpResult::Done(_) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("delete_path_points rejected: {r:?}")),
+                }
+            }
+            Command::PastePathSubpaths { key, subpaths } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(PastePathSubpaths {
+                    id,
+                    subpaths_world: subpaths,
+                }) {
+                    OpResult::Done(created) => Ok(CommandResult::Affected {
+                        count: created.len(),
+                    }),
+                    OpResult::Rejected(r) => Err(format!("paste_path_subpaths rejected: {r:?}")),
+                }
+            }
             Command::MoveByKey { key, x, y } => {
                 let id = require_object(self, &key, aliases)?;
                 let Some(mut transform) = self.document().object(id).map(|o| o.transform()) else {
@@ -2416,6 +2498,78 @@ impl Session {
                         return Err(format!("place_node_on_wire rejected: {r:?}"));
                     }
                 };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::DissolveReroute { key } => {
+                let id = require_object(self, &key, aliases)?;
+                match self.exec(DissolveReroute { id }) {
+                    OpResult::Done(()) => Ok(CommandResult::Affected { count: 1 }),
+                    OpResult::Rejected(r) => Err(format!("dissolve_reroute rejected: {r:?}")),
+                }
+            }
+            Command::BundleWiresWithReroute {
+                from_key,
+                from_socket,
+                targets,
+                name,
+                x,
+                y,
+                as_ref,
+            } => {
+                let from_object = require_object(self, &from_key, aliases)?;
+                let from_socket_key = SocketKey::intern(&from_socket)
+                    .ok_or_else(|| format!("unknown socket `{from_socket}`"))?;
+                let filter_targets: Vec<(ObjectId, SocketKey)> = targets
+                    .iter()
+                    .map(|t| {
+                        Ok((
+                            require_object(self, &t.to_key, aliases)?,
+                            SocketKey::intern(&t.to_socket)
+                                .ok_or_else(|| format!("unknown socket `{}`", t.to_socket))?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let connections: Vec<_> = self
+                    .document()
+                    .connections_from(from_object)
+                    .into_iter()
+                    .filter(|(_, conn)| {
+                        conn.from_socket == from_socket_key
+                            && (filter_targets.is_empty()
+                                || filter_targets.contains(&(conn.to_object, conn.to_socket)))
+                    })
+                    .map(|(cid, _)| cid)
+                    .collect();
+                if connections.is_empty() {
+                    return Err(format!(
+                        "no matching outgoing wires from `{from_key}.{from_socket}`"
+                    ));
+                }
+                let created = match self.exec(SpliceReroutesOnWires {
+                    bundles: vec![RerouteBundleSpec {
+                        connections,
+                        position: Vec2::new(x, y),
+                        parent: None,
+                    }],
+                }) {
+                    OpResult::Done(ids) => ids,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("bundle_wires_with_reroute rejected: {r:?}"));
+                    }
+                };
+                let id = created[0];
+                if let Some(custom_name) = name
+                    && !custom_name.trim().is_empty()
+                {
+                    let _ = self.exec(RenameObject {
+                        id,
+                        name: custom_name,
+                    });
+                }
                 let res = CommandResult::ObjectCreated {
                     key: key_for_id(self, id),
                 };
@@ -3482,5 +3636,52 @@ mod tests {
                 .iter()
                 .any(|(_, c)| c.to_object == c_out)
         );
+    }
+
+    #[test]
+    fn path_point_commands_round_trip_via_json_and_aliases() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "R", "width": 100.0, "height": 100.0, "as": "rect" },
+            {
+                "cmd": "transform_path_points",
+                "key": "$rect",
+                "points": [{ "contour": 0, "anchor": 0 }, { "contour": 0, "anchor": 1 }],
+                "scale": [2.0, 1.0]
+            },
+            {
+                "cmd": "paste_path_subpaths",
+                "key": "$rect",
+                "subpaths": [{
+                    "points": [
+                        { "anchor": [10.0, 10.0] },
+                        { "anchor": [30.0, 20.0] }
+                    ],
+                    "closed": false
+                }]
+            },
+            {
+                "cmd": "delete_path_points",
+                "key": "$rect",
+                "points": [{ "contour": 0, "anchor": 0 }, { "contour": 0, "anchor": 1 }]
+            }
+        ]))
+        .expect("parse batch");
+
+        let results = session.dispatch_batch(batch).expect("exec batch");
+        assert_eq!(results.len(), 4);
+        let CommandResult::ObjectCreated { key } = &results[0] else {
+            panic!("expected ObjectCreated");
+        };
+        assert!(matches!(results[1], CommandResult::Ok));
+        assert!(matches!(results[2], CommandResult::Affected { count: 2 }));
+        assert!(matches!(results[3], CommandResult::Ok));
+        let id = session.document().object_by_key(key).expect("rect id");
+        let Payload::Path(path) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(path.contour_count(), 2);
+        assert!(!path.contour_closed(0));
+        assert_eq!(path.contour_points(0).len(), 2);
     }
 }

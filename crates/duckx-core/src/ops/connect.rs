@@ -3,9 +3,7 @@
 //! History stores the wires themselves. Evaluated image values are not recorded.
 
 use crate::context::Context;
-use crate::data::{
-    Document, NodePayload, Payload, SocketDir, SocketKey, WireSplice, input_accepts,
-};
+use crate::data::{Document, NodePayload, Payload, SocketDir, SocketKey, WireSplice};
 use crate::math::Transform2D;
 use crate::ops::history::ObjectDelta;
 use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
@@ -99,16 +97,24 @@ impl OneShot for RewireSocket {
     type Output = ConnectionId;
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        let Some(from_def) =
-            document.get_socket(self.from_object, self.from_socket, SocketDir::Out)
-        else {
+        if document
+            .get_socket(self.from_object, self.from_socket, SocketDir::Out)
+            .is_none()
+        {
             return false;
-        };
-        let Some(to_def) = document.get_socket(self.to_object, self.to_socket, SocketDir::In)
-        else {
+        }
+        if document
+            .get_socket(self.to_object, self.to_socket, SocketDir::In)
+            .is_none()
+        {
             return false;
-        };
-        if !input_accepts(from_def.ty, &to_def) {
+        }
+        if !document.sockets_compatible_for_link(
+            self.from_object,
+            self.from_socket,
+            self.to_object,
+            self.to_socket,
+        ) {
             return false;
         }
         if self.from_object == self.to_object {
@@ -203,13 +209,13 @@ impl OneShot for MoveConnection {
         if grabbed.to_object == self.to_object && grabbed.to_socket == self.to_socket {
             return OpResult::Done(self.connection);
         }
-        let Some(from_def) =
-            session
-                .document
-                .get_socket(grabbed.from_object, grabbed.from_socket, SocketDir::Out)
-        else {
+        if session
+            .document
+            .get_socket(grabbed.from_object, grabbed.from_socket, SocketDir::Out)
+            .is_none()
+        {
             return OpResult::Rejected(OpReject::PollFailed);
-        };
+        }
         let Some(to_def) =
             session
                 .document
@@ -217,7 +223,12 @@ impl OneShot for MoveConnection {
         else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
-        if !input_accepts(from_def.ty, &to_def) {
+        if !session.document.sockets_compatible_for_link(
+            grabbed.from_object,
+            grabbed.from_socket,
+            self.to_object,
+            self.to_socket,
+        ) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
 
@@ -296,21 +307,26 @@ impl OneShot for MoveConnectionSource {
         if grabbed.from_object == self.from_object && grabbed.from_socket == self.from_socket {
             return OpResult::Done(self.connection);
         }
-        let Some(from_def) =
-            session
-                .document
-                .get_socket(self.from_object, self.from_socket, SocketDir::Out)
-        else {
+        if session
+            .document
+            .get_socket(self.from_object, self.from_socket, SocketDir::Out)
+            .is_none()
+        {
             return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let Some(to_def) =
-            session
-                .document
-                .get_socket(grabbed.to_object, grabbed.to_socket, SocketDir::In)
-        else {
+        }
+        if session
+            .document
+            .get_socket(grabbed.to_object, grabbed.to_socket, SocketDir::In)
+            .is_none()
+        {
             return OpResult::Rejected(OpReject::PollFailed);
-        };
-        if !input_accepts(from_def.ty, &to_def) {
+        }
+        if !session.document.sockets_compatible_for_link(
+            self.from_object,
+            self.from_socket,
+            grabbed.to_object,
+            grabbed.to_socket,
+        ) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
         if !session.document.disconnect(self.connection) {
@@ -478,6 +494,244 @@ impl OneShot for DisconnectSockets {
             vec![ObjectDelta::Disconnect { id, connection }],
         );
         OpResult::Done(())
+    }
+}
+
+/// Removes a [`crate::data::NodeKind::Reroute`] hub and reconnects its single
+/// incoming wire directly to every outgoing target in one atomic undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DissolveReroute {
+    pub id: ObjectId,
+}
+
+impl OneShot for DissolveReroute {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        document.is_reroute(self.id)
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        if !session.document.is_reroute(self.id) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let in_conn = session
+            .document
+            .connection_to_input(self.id, SocketKey::INPUT);
+        let out_conns = session.document.connections_from(self.id);
+        let Some(state) = session.document.snapshot(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let mut deltas = Vec::new();
+        if let Some((cid, connection)) = in_conn {
+            if session.document.disconnect(cid) {
+                deltas.push(ObjectDelta::Disconnect { id: cid, connection });
+            }
+        }
+        for (cid, connection) in &out_conns {
+            if session.document.disconnect(*cid) {
+                deltas.push(ObjectDelta::Disconnect {
+                    id: *cid,
+                    connection: *connection,
+                });
+            }
+        }
+        deltas.push(ObjectDelta::Remove { id: self.id, state });
+        session.document.remove_object(self.id);
+        session.context.selection_mut().deselect(self.id);
+
+        if let Some((_, incoming)) = in_conn {
+            for (_, outgoing) in &out_conns {
+                if session.document.can_connect(
+                    incoming.from_object,
+                    incoming.from_socket,
+                    outgoing.to_object,
+                    outgoing.to_socket,
+                ) && let Ok(new_cid) = session.document.connect(
+                    incoming.from_object,
+                    incoming.from_socket,
+                    outgoing.to_object,
+                    outgoing.to_socket,
+                ) && let Some(new_conn) = session.document.connection(new_cid)
+                {
+                    deltas.push(ObjectDelta::Connect {
+                        id: new_cid,
+                        connection: new_conn,
+                    });
+                }
+            }
+        }
+        session.commit(CommittedEdit::ObjectDelete, deltas);
+        OpResult::Done(())
+    }
+}
+
+/// One group of wires sharing the same `(from_object, from_socket)` to bundle through a new Reroute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RerouteBundleSpec {
+    pub connections: Vec<ConnectionId>,
+    /// World-space center point for the created Reroute dot.
+    pub position: crate::math::Vec2,
+    pub parent: Option<ObjectId>,
+}
+
+/// Creates one [`crate::data::NodeKind::Reroute`] per bundle, disconnecting every wire in the
+/// bundle and routing `(from_object, from_socket) -> Reroute.input` and
+/// `Reroute.output -> each target` in a single atomic undo step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpliceReroutesOnWires {
+    pub bundles: Vec<RerouteBundleSpec>,
+}
+
+impl SpliceReroutesOnWires {
+    fn collect_live_bundles(
+        &self,
+        document: &Document,
+    ) -> Vec<(
+        ObjectId,
+        SocketKey,
+        Vec<(ConnectionId, crate::data::Connection)>,
+        crate::math::Vec2,
+        Option<ObjectId>,
+    )> {
+        let mut seen = std::collections::HashSet::new();
+        let mut resolved = Vec::new();
+        for bundle in &self.bundles {
+            let mut wires = Vec::new();
+            let mut source: Option<(ObjectId, SocketKey)> = None;
+            let mut valid = true;
+            for &cid in &bundle.connections {
+                if !seen.insert(cid) {
+                    continue;
+                }
+                let Some(conn) = document.connection(cid) else {
+                    continue;
+                };
+                match source {
+                    None => source = Some((conn.from_object, conn.from_socket)),
+                    Some(expected) if expected == (conn.from_object, conn.from_socket) => {}
+                    Some(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+                wires.push((cid, conn));
+            }
+            if !valid {
+                return Vec::new();
+            }
+            if let Some((from_object, from_socket)) = source
+                && !wires.is_empty()
+            {
+                resolved.push((from_object, from_socket, wires, bundle.position, bundle.parent));
+            }
+        }
+        resolved
+    }
+}
+
+impl OneShot for SpliceReroutesOnWires {
+    type Output = Vec<ObjectId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        !self.bundles.is_empty() && !self.collect_live_bundles(document).is_empty()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
+        let live_bundles = self.collect_live_bundles(&session.document);
+        if live_bundles.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let mut deltas = Vec::new();
+        let mut created = Vec::with_capacity(live_bundles.len());
+        for (from_object, from_socket, wires, pos, parent) in live_bundles {
+            for &(cid, connection) in &wires {
+                if session.document.disconnect(cid) {
+                    deltas.push(ObjectDelta::Disconnect {
+                        id: cid,
+                        connection,
+                    });
+                }
+            }
+            let node = NodePayload::new(crate::data::NodeKind::Reroute);
+            let translation = crate::math::Vec2::new(pos.x - node.width * 0.5, pos.y - node.height * 0.5);
+            let Ok(id) = session.document.add_node(
+                crate::data::NodeKind::Reroute.default_title(),
+                node,
+                Transform2D {
+                    translation,
+                    ..Transform2D::IDENTITY
+                },
+                parent,
+            ) else {
+                continue;
+            };
+            let Some(state) = session.document.snapshot(id) else {
+                session.document.remove_object(id);
+                continue;
+            };
+            deltas.push(ObjectDelta::Add { id, state });
+
+            let before_in = group_before_connect(&session.document, from_object, id);
+            if session
+                .document
+                .can_connect(from_object, from_socket, id, SocketKey::INPUT)
+                && let Ok(cid) =
+                    session
+                        .document
+                        .connect(from_object, from_socket, id, SocketKey::INPUT)
+                && let Some(connection) = session.document.connection(cid)
+            {
+                let group = before_in.as_ref().map(|(g, _)| *g);
+                note_group_edit(&session.document, before_in, &mut deltas);
+                deltas.push(ObjectDelta::Connect {
+                    id: cid,
+                    connection,
+                });
+                if let Some(group) = group {
+                    deltas.extend(crate::ops::group::install_group_interface(
+                        &mut session.document,
+                        group,
+                    ));
+                }
+            }
+
+            for &(_, old_conn) in &wires {
+                let before_out = group_before_connect(&session.document, id, old_conn.to_object);
+                if session.document.can_connect(
+                    id,
+                    SocketKey::OUTPUT,
+                    old_conn.to_object,
+                    old_conn.to_socket,
+                ) && let Ok(cid) = session.document.connect(
+                    id,
+                    SocketKey::OUTPUT,
+                    old_conn.to_object,
+                    old_conn.to_socket,
+                ) && let Some(connection) = session.document.connection(cid)
+                {
+                    let group = before_out.as_ref().map(|(g, _)| *g);
+                    note_group_edit(&session.document, before_out, &mut deltas);
+                    deltas.push(ObjectDelta::Connect {
+                        id: cid,
+                        connection,
+                    });
+                    if let Some(group) = group {
+                        deltas.extend(crate::ops::group::install_group_interface(
+                            &mut session.document,
+                            group,
+                        ));
+                    }
+                }
+            }
+            created.push(id);
+        }
+        if created.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        session.select_set(created.iter().copied());
+        session.commit(CommittedEdit::ObjectAdd, deltas);
+        OpResult::Done(created)
     }
 }
 
@@ -1557,5 +1811,124 @@ mod tests {
         assert!(vec_splice.connects());
         assert_eq!(vec_splice.input, Some(SocketKey::VECTOR_A));
         assert_eq!(vec_splice.output, Some(SocketKey::VECTOR));
+    }
+
+    #[test]
+    fn splice_reroutes_on_wires_bundles_by_output_socket_in_one_undo_step() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let img = add_image(&mut session, "hero", b"hero-bytes");
+        let inv = add_node(&mut session, NodeKind::Invert);
+        let untouched_out = add_node(&mut session, NodeKind::ImageOutput);
+        let math_a = add_node(&mut session, NodeKind::Math);
+        let math_b = add_node(&mut session, NodeKind::Math);
+
+        let w_img = connect(&mut session, img, inv);
+        let w_untouched = connect(&mut session, img, untouched_out);
+        let OpResult::Done(w_w1) = session.exec(ConnectSockets {
+            from_object: img,
+            from_socket: SocketKey::WIDTH,
+            to_object: math_a,
+            to_socket: SocketKey::A,
+        }) else {
+            panic!("connect w1");
+        };
+        let OpResult::Done(w_w2) = session.exec(ConnectSockets {
+            from_object: img,
+            from_socket: SocketKey::WIDTH,
+            to_object: math_b,
+            to_socket: SocketKey::A,
+        }) else {
+            panic!("connect w2");
+        };
+        let OpResult::Done(w_h1) = session.exec(ConnectSockets {
+            from_object: img,
+            from_socket: SocketKey::HEIGHT,
+            to_object: math_a,
+            to_socket: SocketKey::B,
+        }) else {
+            panic!("connect h1");
+        };
+        let OpResult::Done(w_h2) = session.exec(ConnectSockets {
+            from_object: img,
+            from_socket: SocketKey::HEIGHT,
+            to_object: math_b,
+            to_socket: SocketKey::B,
+        }) else {
+            panic!("connect h2");
+        };
+
+        let steps = session.history().len();
+        let OpResult::Done(created) = session.exec(SpliceReroutesOnWires {
+            bundles: vec![
+                RerouteBundleSpec {
+                    connections: vec![w_img],
+                    position: crate::math::Vec2::new(200.0, 100.0),
+                    parent: None,
+                },
+                RerouteBundleSpec {
+                    connections: vec![w_w1, w_w2],
+                    position: crate::math::Vec2::new(200.0, 136.0),
+                    parent: None,
+                },
+                RerouteBundleSpec {
+                    connections: vec![w_h1, w_h2],
+                    position: crate::math::Vec2::new(200.0, 172.0),
+                    parent: None,
+                },
+            ],
+        }) else {
+            panic!("splice reroutes failed");
+        };
+        assert_eq!(created.len(), 3);
+        assert_eq!(session.history().len(), steps + 1);
+        // 3 incoming + 5 outgoing + 1 untouched = 9 wires
+        assert_eq!(session.document().connection_count(), 9);
+        assert!(session.document().connection(w_untouched).is_some());
+        assert!(session.document().connection(w_img).is_none());
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(math_a, SocketKey::A)
+                .map(|(_, c)| c.from_object),
+            Some(created[1])
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(math_b, SocketKey::A)
+                .map(|(_, c)| c.from_object),
+            Some(created[1])
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(math_a, SocketKey::B)
+                .map(|(_, c)| c.from_object),
+            Some(created[2])
+        );
+        assert_eq!(
+            session
+                .document()
+                .connection_to_input(math_b, SocketKey::B)
+                .map(|(_, c)| c.from_object),
+            Some(created[2])
+        );
+
+        assert!(session.undo());
+        assert_eq!(session.document().connection_count(), 6);
+        for id in &created {
+            assert!(session.document().object(*id).is_none());
+        }
+        assert!(session.document().connection(w_img).is_some());
+        assert!(session.document().connection(w_w1).is_some());
+        assert!(session.document().connection(w_w2).is_some());
+        assert!(session.document().connection(w_h1).is_some());
+        assert!(session.document().connection(w_h2).is_some());
+
+        assert!(session.redo());
+        assert_eq!(session.document().connection_count(), 9);
+        for id in &created {
+            assert!(session.document().object(*id).is_some());
+        }
     }
 }

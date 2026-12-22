@@ -23,6 +23,21 @@ impl Editor {
         let doc = self.session.document();
         let obj = doc.object(obj_id)?;
         let pinned = matches!(surface, NodeCardSurface::Pinned);
+        if node.kind() == NodeKind::Reroute {
+            if pinned {
+                return None;
+            }
+            return self.build_reroute_node(
+                obj_id,
+                node,
+                selected,
+                zoom,
+                stage_bounds,
+                theme,
+                density,
+                cx,
+            );
+        }
         let is_renaming =
             !pinned && self.inline_edit.target == Some(super::super::EditTarget::NodeName(obj_id));
         let title = if is_renaming {
@@ -691,6 +706,46 @@ pub(crate) fn node_name_edit_spec(
     density: Density,
     zoom: f32,
 ) -> Option<(Bounds<Pixels>, crate::project::TextPaint)> {
+    if node.kind() == NodeKind::Reroute {
+        let z = if zoom.is_finite() {
+            zoom.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let scaled = theme.scaled(z);
+        let sizes = scaled.control_sizes(density);
+        let med_pad = scaled.frame.padding(gpui_duckx::FrameTier::Medium);
+        let font_size = scaled.typography.size(gpui_duckx::TextSize::Sm);
+        let line_height = (font_size * 1.38).max(1.0);
+        let title_bar_h = (sizes.button_sm + med_pad * 2.0)
+            .max(sizes.button_md)
+            .max(line_height);
+        let edit_w = (140.0 * z).max(80.0);
+        let edit_h = title_bar_h;
+        let center_x = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
+        let gap = (4.0 * z).clamp(2.5, 6.0) + (6.0 * z).max(4.0) + med_pad + 1.0;
+        let inner = Bounds {
+            origin: point(
+                px(center_x - edit_w * 0.5),
+                px(bounds.origin.y.as_f32() - edit_h - gap),
+            ),
+            size: size(px(edit_w), px(edit_h)),
+        };
+        let paint = crate::project::TextPaint {
+            font_family: super::super::UI_FONT_FAMILY.into(),
+            font_size: px(font_size),
+            line_height: px(line_height),
+            color: gpui_duckx::to_hsla(scaled.text.primary),
+            weight: 600.0,
+            italic: false,
+            strikethrough: false,
+            align: gpui::TextAlign::Center,
+            padding_x: px(sizes.inset_x_compact),
+            padding_y: px(((edit_h - line_height) * 0.5).max(0.0)),
+            spans: Vec::new(),
+        };
+        return Some((inner, paint));
+    }
     let theme_scale = (zoom * node.content_scale).max(0.05);
     let scaled = theme.scaled(theme_scale);
     let sizes = scaled.control_sizes(density);

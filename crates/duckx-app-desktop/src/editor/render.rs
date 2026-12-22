@@ -17,6 +17,11 @@ impl Render for Editor {
                 self.focus.focus(window, cx);
             }
         }
+        if self.session.context().mode() == EditorMode::EditPath
+            && self.selected_path().is_none()
+        {
+            self.exit_path_edit();
+        }
         if self.session.context().mode() == EditorMode::EditAscii
             && self.active_ascii_id().is_none()
         {
@@ -154,6 +159,7 @@ impl Render for Editor {
         );
         let clip_mask_preview_path = match &self.drag {
             Some(Drag::Point(drag)) => Some((drag.id, drag.path.clone())),
+            Some(Drag::PointTransform(drag)) => Some((drag.id, drag.preview_path.clone())),
             _ => None,
         };
         let fallback_fill = self.fallback_path_fill();
@@ -183,6 +189,7 @@ impl Render for Editor {
         self.tasks.prune_expired(Instant::now());
         let comic_panels = self.images.comic_panel_map();
         let clipped_objects = self.images.clipped_object_map();
+        let image_hit_masks = self.images.hit_mask_map();
         let placeholder_fill = theme.canvas.bg.mix(theme.text.muted, 0.14);
         let placeholder_border = theme.border;
         let placeholder_track = theme.scrollbar.track;
@@ -252,6 +259,7 @@ impl Render for Editor {
             image_loading_fill: placeholder_bar_fill,
             image_loading_border: placeholder_border,
             clipped_images: Some(&clipped_objects),
+            image_hit_masks: Some(&image_hit_masks),
             clip_mask_preview: clip_mask_preview_path
                 .as_ref()
                 .map(|(id, path)| (*id, path)),
@@ -624,6 +632,8 @@ impl Render for Editor {
                         {
                             return;
                         }
+                        this.nodes.hovered_wire = None;
+                        this.nodes.hovered_wire_cursor = None;
                         let zoom = this.session.context().viewport().zoom();
                         let factor = if delta > 0.0 { 1.1 } else { 0.9 };
                         this.session
@@ -648,6 +658,8 @@ impl Render for Editor {
                         if this.update_middle_timeline_pan(delta, cx) {
                             return;
                         }
+                        this.nodes.hovered_wire = None;
+                        this.nodes.hovered_wire_cursor = None;
                         this.session
                             .context_mut()
                             .viewport_mut()

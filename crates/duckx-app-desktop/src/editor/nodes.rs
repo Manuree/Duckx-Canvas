@@ -181,6 +181,40 @@ fn select_next_hydration_sink(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WireSlashMode {
+    #[default]
+    Cut,
+    Reroute,
+}
+
+pub(crate) const MIN_REROUTE_BUNDLE_SPACING: f32 = 36.0;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RerouteSlashPreview {
+    pub(crate) connections: Vec<ConnectionId>,
+    pub(crate) world_center: Vec2,
+    pub(crate) screen_center: Point<Pixels>,
+    pub(crate) ty: SocketType,
+}
+
+fn relax_bundle_positions(raw: &mut [f32], min_spacing: f32) {
+    if raw.len() <= 1 {
+        return;
+    }
+    let orig_mean: f32 = raw.iter().sum::<f32>() / raw.len() as f32;
+    for i in 1..raw.len() {
+        if raw[i] < raw[i - 1] + min_spacing {
+            raw[i] = raw[i - 1] + min_spacing;
+        }
+    }
+    let new_mean: f32 = raw.iter().sum::<f32>() / raw.len() as f32;
+    let shift = orig_mean - new_mean;
+    for s in raw.iter_mut() {
+        *s += shift;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum NodeToolMode {
     /// Node tool is active with no pending placement; user browses categories or clicks objects.
     #[default]
@@ -319,6 +353,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) place_generation: u64,
     pub(crate) wire_cut: Option<NodeWireCut>,
     pub(crate) hovered_wire: Option<ConnectionId>,
+    pub(crate) hovered_wire_cursor: Option<Point<Pixels>>,
     /// Socket list opened when a moved wire is released on an object with several compatible sockets.
     pub(crate) wire_move_picker: Option<WireMovePicker>,
     pub(crate) param_context_menu: Option<NodeParamContextMenu>,
@@ -396,6 +431,7 @@ impl NodeRuntimeState {
             place_generation: 0,
             wire_cut: None,
             hovered_wire: None,
+            hovered_wire_cursor: None,
             wire_move_picker: None,
             param_context_menu: None,
             pump_scheduled: false,
@@ -445,6 +481,7 @@ impl NodeRuntimeState {
         self.place_picker = None;
         self.wire_cut = None;
         self.hovered_wire = None;
+        self.hovered_wire_cursor = None;
         self.wire_move_picker = None;
         self.param_context_menu = None;
         self.pump_scheduled = false;
@@ -587,6 +624,8 @@ fn object_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
                 NodeParams::CreateOutline { .. }
                 | NodeParams::FillStroke { .. }
                 | NodeParams::NodeGroup(_)
+                | NodeParams::Reroute
+                | NodeParams::IfElse { .. }
                 | NodeParams::GroupInput
                 | NodeParams::GroupOutput => {
                     for (_, conn) in doc.connections_from(curr) {
@@ -681,7 +720,30 @@ pub(crate) fn socket_type_to_ui(ty: SocketType) -> SocketTypeUi {
         SocketType::Path => SocketTypeUi::Path,
         SocketType::Style => SocketTypeUi::Style,
         SocketType::Object => SocketTypeUi::Object,
+        SocketType::Any => SocketTypeUi::Any,
     }
+}
+
+/// Wire endpoint anchor for `id`. Compact [`NodeKind::Reroute`] dots anchor directly
+/// on their circular left/right rim; all other objects use their `SocketStack` slot.
+pub(crate) fn node_wire_anchor(
+    doc: &Document,
+    bounds: Bounds<Pixels>,
+    id: ObjectId,
+    side: SocketDirectionUi,
+    sockets: &[SocketDefUi],
+    key: &str,
+    stack_width: f32,
+) -> Option<Point<Pixels>> {
+    if doc.is_reroute(id) {
+        let x = match side {
+            SocketDirectionUi::Input => bounds.left(),
+            SocketDirectionUi::Output => bounds.right(),
+        };
+        let y = bounds.top() + bounds.size.height * 0.5;
+        return Some(point(x, y));
+    }
+    gpui_duckx::socket_wire_anchor_by_key_with_width(bounds, side, sockets, key, stack_width)
 }
 
 pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey) -> String {
@@ -883,6 +945,11 @@ fn hash_fill_stroke_chain(
                 }
             }
             let _ = node;
+        }
+        Payload::Node(node) if matches!(node.params, NodeParams::Reroute) => {
+            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::INPUT) {
+                hash_fill_stroke_chain(doc, conn.from_object, hasher, seen);
+            }
         }
         Payload::Node(node) if matches!(node.params, NodeParams::IfElse { .. }) => {
             node.params.eval_hash(hasher);
@@ -1290,6 +1357,7 @@ impl Editor {
             && self.session.document().connection(hovered).is_none()
         {
             self.nodes.hovered_wire = None;
+            self.nodes.hovered_wire_cursor = None;
         }
         let doc_ref = self.session.document();
         self.nodes
@@ -2574,10 +2642,21 @@ impl Editor {
             }
             NodeToolMode::Place(kind) => {
                 self.nodes.open_category = None;
-        self.nodes.open_subcategory = None;
+                self.nodes.open_subcategory = None;
                 if let Some(id) = hit_id {
                     self.nodes.tool_mode = NodeToolMode::Idle;
                     self.session.select_only(id);
+                    cx.notify();
+                } else if kind == NodeKind::Reroute && self.session.document().connection_count() > 0
+                {
+                    self.nodes.wire_cut = Some(gpui_duckx::NodeWireCut::new(pointer.position));
+                    self.nodes.hovered_wire = None;
+                    self.drag = Some(Drag::WireCut {
+                        button: gpui_duckx::PointerButton::Primary,
+                        mode: WireSlashMode::Reroute,
+                        start_pointer: pointer,
+                    });
+                    self.ensure_drag_poll(window, cx);
                     cx.notify();
                 } else if let Some(cid) = self.hit_test_wire(screen) {
                     // Drop the armed node onto the wire. Compatible sockets
@@ -2602,6 +2681,27 @@ impl Editor {
         cursor: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
+        if self.session.document().is_reroute(object_id) {
+            let start_pt = cursor
+                .map(|p| Vec2::new(p.x.as_f32(), p.y.as_f32()))
+                .or(self.last_cursor_screen)
+                .or_else(|| {
+                    object_screen_bounds(
+                        self.session.document(),
+                        self.session.context().viewport(),
+                        object_id,
+                    )
+                    .map(|b| {
+                        Vec2::new(
+                            b.right().as_f32(),
+                            (b.top() + b.size.height * 0.5).as_f32(),
+                        )
+                    })
+                })
+                .unwrap_or(Vec2::ZERO);
+            self.start_carrying_wire(object_id, SocketKey::OUTPUT, start_pt, cx);
+            return;
+        }
         let has_outputs = self
             .session
             .document()
@@ -2660,6 +2760,22 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         self.nodes.place_picker = None;
+        if self.session.document().is_reroute(target_obj) {
+            if let Some((source, _, _)) = self.nodes.flow.pending_source() {
+                if source == target_obj {
+                    self.nodes.flow.cancel();
+                    self.nodes.wire_cut = None;
+                    self.nodes.hovered_wire = None;
+                    cx.notify();
+                    return true;
+                }
+                self.nodes.wire_cut = None;
+                self.nodes.hovered_wire = None;
+                self.connect_carrying_to_input(target_obj, SocketKey::INPUT, cx);
+                return true;
+            }
+            return false;
+        }
         let has_inputs = self
             .session
             .document()
@@ -2838,15 +2954,19 @@ impl Editor {
         let to_bounds = object_screen_bounds(doc, viewport, conn.to_object)?;
         let from_sockets = object_sockets_ui(doc, conn.from_object);
         let to_sockets = object_sockets_ui(doc, conn.to_object);
-        let from_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+        let from_pt = node_wire_anchor(
+            doc,
             from_bounds,
+            conn.from_object,
             SocketDirectionUi::Output,
             &from_sockets,
             conn.from_socket.as_str(),
             stack_width,
         )?;
-        let to_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+        let to_pt = node_wire_anchor(
+            doc,
             to_bounds,
+            conn.to_object,
             SocketDirectionUi::Input,
             &to_sockets,
             conn.to_socket.as_str(),
@@ -2896,29 +3016,67 @@ impl Editor {
 
     pub(crate) fn update_hovered_wire(&mut self, screen: Vec2, cx: &mut Context<Self>) {
         let doc = self.session.document();
-        if !self.nodes.flow.is_idle()
+        let blocked = !self.nodes.flow.is_idle()
             || self.nodes.wire_cut.is_some()
             || self.drag.is_some()
+            || self.menu.is_some()
+            || self.nodes.param_context_menu.is_some()
+            || self.nodes.output_popover.is_some()
+            || self.nodes.color_ramp_tools_popover.is_some()
+            || self.nodes.place_picker.is_some()
+            || self.nodes.wire_move_picker.is_some()
+            || self.chrome.settings_open
+            || self.chrome.new_doc_modal_open
+            || self.chrome.open_doc_modal_open
             || doc.connection_count() == 0
-        {
-            if self.nodes.hovered_wire.take().is_some() {
+            || screen.x < 0.0
+            || screen.y < 0.0;
+        if blocked {
+            let changed = self.nodes.hovered_wire.take().is_some()
+                | self.nodes.hovered_wire_cursor.take().is_some();
+            if changed {
                 cx.notify();
             }
             return;
         }
         let viewport = self.session.context().viewport();
+        let isolated = self.session.isolated_group();
         let pt = point(px(screen.x), px(screen.y));
         let over_object = doc
             .iter_objects()
+            .filter(|(id, _)| endpoint_visible(doc, *id, isolated))
             .filter_map(|(id, _)| object_screen_bounds(doc, viewport, id))
             .any(|b| b.contains(&pt));
         let next = if over_object {
             None
         } else {
-            self.hit_test_wire(screen)
+            self.hit_test_wire(screen).filter(|cid| {
+                let Some(conn) = doc.connection(*cid) else {
+                    return false;
+                };
+                let stack_width =
+                    (self.themes.theme.node.socket_stack.width * viewport.zoom()).max(3.0);
+                let over_socket_stack = |obj_id: ObjectId, side: SocketDirectionUi| {
+                    let count = object_sockets_ui(doc, obj_id)
+                        .into_iter()
+                        .filter(|s| s.dir == side && s.connected)
+                        .count();
+                    let Some(bounds) = object_screen_bounds(doc, viewport, obj_id) else {
+                        return false;
+                    };
+                    gpui_duckx::socket_stack_bounds_with_width(bounds, side, count, stack_width)
+                        .is_some_and(|sb| sb.contains(&pt))
+                };
+                !over_socket_stack(conn.from_object, SocketDirectionUi::Output)
+                    && !over_socket_stack(conn.to_object, SocketDirectionUi::Input)
+            })
         };
-        if next != self.nodes.hovered_wire {
+        let next_cursor = next.map(|_| pt);
+        if next != self.nodes.hovered_wire
+            || (next.is_some() && next_cursor != self.nodes.hovered_wire_cursor)
+        {
             self.nodes.hovered_wire = next;
+            self.nodes.hovered_wire_cursor = next_cursor;
             cx.notify();
         }
     }
@@ -2937,9 +3095,99 @@ impl Editor {
         }
     }
 
+    pub(crate) fn active_wire_slash_mode(&self) -> Option<WireSlashMode> {
+        match &self.drag {
+            Some(Drag::WireCut { mode, .. }) if self.nodes.wire_cut.is_some() => Some(*mode),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn compute_reroute_slash_bundles(
+        &self,
+        start: Vec2,
+        end: Vec2,
+    ) -> Vec<RerouteSlashPreview> {
+        let doc = self.session.document();
+        let viewport = self.session.context().viewport();
+        let cs = point(px(start.x), px(start.y));
+        let ce = point(px(end.x), px(end.y));
+        let mut groups: HashMap<(ObjectId, SocketKey), (Vec<ConnectionId>, Vec<Vec2>)> =
+            HashMap::new();
+        for (cid, conn) in doc.iter_connections() {
+            if !endpoint_editable(doc, conn.from_object, self.session.isolated_group())
+                || !endpoint_editable(doc, conn.to_object, self.session.isolated_group())
+            {
+                continue;
+            }
+            if let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn)
+                && let Some(hit_pt) =
+                    gpui_duckx::wire_segment_intersection(from_pt, to_pt, cs, ce)
+            {
+                let world_hit = viewport
+                    .screen_to_world(Vec2::new(hit_pt.x.as_f32(), hit_pt.y.as_f32()));
+                let entry = groups
+                    .entry((conn.from_object, conn.from_socket))
+                    .or_default();
+                entry.0.push(cid);
+                entry.1.push(world_hit);
+            }
+        }
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let start_w = viewport.screen_to_world(start);
+        let end_w = viewport.screen_to_world(end);
+        let dx = end_w.x - start_w.x;
+        let dy = end_w.y - start_w.y;
+        let len = dx.hypot(dy);
+        let (ux, uy) = if len >= 1e-3 {
+            (dx / len, dy / len)
+        } else {
+            (0.0, 1.0)
+        };
+        let mut items: Vec<(f32, ObjectId, SocketKey, Vec<ConnectionId>)> = groups
+            .into_iter()
+            .map(|((from_object, from_socket), (mut conns, hits))| {
+                conns.sort_by_key(|c| (c.index(), c.generation()));
+                let n = hits.len().max(1) as f32;
+                let mx: f32 = hits.iter().map(|p| p.x).sum::<f32>() / n;
+                let my: f32 = hits.iter().map(|p| p.y).sum::<f32>() / n;
+                let proj = (mx - start_w.x) * ux + (my - start_w.y) * uy;
+                (proj, from_object, from_socket, conns)
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.index().cmp(&b.1.index()))
+                .then_with(|| a.2.as_str().cmp(b.2.as_str()))
+        });
+        let mut projections: Vec<f32> = items.iter().map(|i| i.0).collect();
+        relax_bundle_positions(&mut projections, MIN_REROUTE_BUNDLE_SPACING);
+        items
+            .into_iter()
+            .zip(projections)
+            .map(|((_, from_object, from_socket, connections), s)| {
+                let world_center = Vec2::new(start_w.x + ux * s, start_w.y + uy * s);
+                let screen_vec = viewport.world_to_screen(world_center);
+                let ty = doc
+                    .get_socket(from_object, from_socket, SocketDir::Out)
+                    .map(|d| d.ty)
+                    .unwrap_or(SocketType::Any);
+                RerouteSlashPreview {
+                    connections,
+                    world_center,
+                    screen_center: point(px(screen_vec.x), px(screen_vec.y)),
+                    ty,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn finish_wire_cut(
         &mut self,
         end: Vec2,
+        mode: WireSlashMode,
+        button: gpui_duckx::PointerButton,
         start_pointer: Option<CanvasPointer>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2948,23 +3196,66 @@ impl Editor {
             return;
         };
         cut.update(point(px(end.x), px(end.y)));
-        if cut.is_slash() {
-            let start = Vec2::new(cut.start.x.as_f32(), cut.start.y.as_f32());
-            let to_remove = self.wires_intersecting_segment(start, end);
-            for cid in to_remove {
-                let _ = self.session.exec(DisconnectSockets { connection: cid });
+        let start = Vec2::new(cut.start.x.as_f32(), cut.start.y.as_f32());
+        match mode {
+            WireSlashMode::Cut => {
+                if cut.is_slash() {
+                    let to_remove = self.wires_intersecting_segment(start, end);
+                    for cid in to_remove {
+                        let _ = self.session.exec(DisconnectSockets { connection: cid });
+                    }
+                    self.nodes.hovered_wire = None;
+                    cx.notify();
+                } else if let Some(cid) = self.hit_test_wire(start) {
+                    self.cut_wire(cid, cx);
+                } else if let Some(ptr) = start_pointer {
+                    self.open_menu(ptr, window, cx);
+                } else {
+                    self.session.clear_selection();
+                    cx.notify();
+                }
             }
-            self.nodes.hovered_wire = None;
-            cx.notify();
-        } else if let Some(cid) =
-            self.hit_test_wire(Vec2::new(cut.start.x.as_f32(), cut.start.y.as_f32()))
-        {
-            self.cut_wire(cid, cx);
-        } else if let Some(ptr) = start_pointer {
-            self.open_menu(ptr, window, cx);
-        } else {
-            self.session.clear_selection();
-            cx.notify();
+            WireSlashMode::Reroute => {
+                if cut.is_slash() {
+                    let previews = self.compute_reroute_slash_bundles(start, end);
+                    if !previews.is_empty() {
+                        let parent = self.isolated_node_group();
+                        let bundles = previews
+                            .into_iter()
+                            .map(|p| duckx_core::RerouteBundleSpec {
+                                connections: p.connections,
+                                position: p.world_center,
+                                parent,
+                            })
+                            .collect();
+                        let _ = self
+                            .session
+                            .exec(duckx_core::SpliceReroutesOnWires { bundles });
+                        if button == gpui_duckx::PointerButton::Primary {
+                            self.nodes.tool_mode = NodeToolMode::Idle;
+                        }
+                    }
+                    self.nodes.hovered_wire = None;
+                    cx.notify();
+                } else if let Some(cid) = self.hit_test_wire(start) {
+                    let world = self.session.context().viewport().screen_to_world(start);
+                    if self
+                        .place_node_on_wire(NodeKind::Reroute, world, cid, cx)
+                        .is_none()
+                        && button == gpui_duckx::PointerButton::Primary
+                    {
+                        self.place_node_at(NodeKind::Reroute, world, window, cx);
+                    }
+                } else if button == gpui_duckx::PointerButton::Primary {
+                    let world = self.session.context().viewport().screen_to_world(start);
+                    self.place_node_at(NodeKind::Reroute, world, window, cx);
+                } else if let Some(ptr) = start_pointer {
+                    self.open_menu(ptr, window, cx);
+                } else {
+                    self.session.clear_selection();
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -3685,5 +3976,14 @@ mod tests {
             vp_bounds,
         );
         assert_eq!(picked3, None);
+    }
+
+    #[test]
+    fn reroute_slash_spacing_separates_close_groups_and_preserves_center() {
+        let mut s = vec![100.0, 110.0, 120.0];
+        relax_bundle_positions(&mut s, MIN_REROUTE_BUNDLE_SPACING);
+        assert!((s[0] - 74.0).abs() < 1e-4, "s[0]={}", s[0]);
+        assert!((s[1] - 110.0).abs() < 1e-4, "s[1]={}", s[1]);
+        assert!((s[2] - 146.0).abs() < 1e-4, "s[2]={}", s[2]);
     }
 }

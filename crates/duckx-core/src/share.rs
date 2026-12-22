@@ -998,6 +998,7 @@ enum WireSocketTypeV1 {
     Path,
     Style,
     Object,
+    Any,
 }
 
 impl From<SocketType> for WireSocketTypeV1 {
@@ -1012,6 +1013,7 @@ impl From<SocketType> for WireSocketTypeV1 {
             SocketType::Path => Self::Path,
             SocketType::Style => Self::Style,
             SocketType::Object => Self::Object,
+            SocketType::Any => Self::Any,
         }
     }
 }
@@ -1028,6 +1030,7 @@ impl From<WireSocketTypeV1> for SocketType {
             WireSocketTypeV1::Path => Self::Path,
             WireSocketTypeV1::Style => Self::Style,
             WireSocketTypeV1::Object => Self::Object,
+            WireSocketTypeV1::Any => Self::Any,
         }
     }
 }
@@ -1102,6 +1105,10 @@ enum WireOutputImageFormatV1 {
     Exr,
     WebP,
     Bmp,
+    Tga,
+    Qoi,
+    Hdr,
+    Pnm,
 }
 
 impl From<OutputImageFormat> for WireOutputImageFormatV1 {
@@ -1113,6 +1120,10 @@ impl From<OutputImageFormat> for WireOutputImageFormatV1 {
             OutputImageFormat::Exr => Self::Exr,
             OutputImageFormat::WebP => Self::WebP,
             OutputImageFormat::Bmp => Self::Bmp,
+            OutputImageFormat::Tga => Self::Tga,
+            OutputImageFormat::Qoi => Self::Qoi,
+            OutputImageFormat::Hdr => Self::Hdr,
+            OutputImageFormat::Pnm => Self::Pnm,
         }
     }
 }
@@ -1126,6 +1137,10 @@ impl From<WireOutputImageFormatV1> for OutputImageFormat {
             WireOutputImageFormatV1::Exr => Self::Exr,
             WireOutputImageFormatV1::WebP => Self::WebP,
             WireOutputImageFormatV1::Bmp => Self::Bmp,
+            WireOutputImageFormatV1::Tga => Self::Tga,
+            WireOutputImageFormatV1::Qoi => Self::Qoi,
+            WireOutputImageFormatV1::Hdr => Self::Hdr,
+            WireOutputImageFormatV1::Pnm => Self::Pnm,
         }
     }
 }
@@ -1964,6 +1979,7 @@ enum WireNodeParamsV1 {
         true_value: WireGroupPortValueV1,
         false_value: WireGroupPortValueV1,
     },
+    Reroute,
 }
 
 fn wire_params_from_node(
@@ -2283,6 +2299,7 @@ fn wire_params_from_node(
             y: *y,
         },
         NodeParams::Sum => WireNodeParamsV1::Sum,
+        NodeParams::Reroute => WireNodeParamsV1::Reroute,
         NodeParams::Boolean { value } => WireNodeParamsV1::Boolean { value: *value },
         NodeParams::Logic { op, a, b } => WireNodeParamsV1::Logic {
             op: (*op).into(),
@@ -2769,6 +2786,7 @@ fn wire_params_into_node(
             y,
         },
         WireNodeParamsV1::Sum => NodeParams::Sum,
+        WireNodeParamsV1::Reroute => NodeParams::Reroute,
         WireNodeParamsV1::Boolean { value } => NodeParams::Boolean { value },
         WireNodeParamsV1::Logic { op, a, b } => NodeParams::Logic {
             op: op.into(),
@@ -3226,6 +3244,7 @@ mod tests {
                 },
             ),
             ("Sum", NodeParams::Sum),
+            ("Reroute", NodeParams::Reroute),
             (
                 "Logic",
                 NodeParams::Logic {
@@ -3341,7 +3360,7 @@ mod tests {
                 }),
             ),
         ];
-        assert_eq!(all_params.len(), 30);
+        assert_eq!(all_params.len(), 31);
 
         let mut ids = Vec::new();
         for (i, (title, params)) in all_params.into_iter().enumerate() {
@@ -3370,14 +3389,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(encoded.node_count, 30);
+        assert_eq!(encoded.node_count, 31);
         assert!(
             encoded.code.chars().all(|c| c.is_ascii_alphanumeric()),
             "Base58 output must be strictly alphanumeric"
         );
 
         let decoded = decode_node_share_code(&encoded.code).unwrap();
-        assert_eq!(decoded.nodes.len(), 30);
+        assert_eq!(decoded.nodes.len(), 31);
 
         for (i, &orig_id) in ids.iter().enumerate() {
             let mut expected = match session.document().object_payload(orig_id).unwrap() {

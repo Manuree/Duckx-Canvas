@@ -1118,6 +1118,17 @@ impl Editor {
                 }
                 return;
             }
+            "dissolve_reroute" => {
+                if let Some(target) = self.menu.take().and_then(|menu| menu.target)
+                    && self
+                        .session
+                        .exec(duckx_core::DissolveReroute { id: target })
+                        .is_done()
+                {
+                    cx.notify();
+                }
+                return;
+            }
             "copy_data" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target)
                     && let Some(Payload::TodoList(todo)) =
@@ -1176,6 +1187,8 @@ impl Editor {
             let can_continue = self.selected_open_endpoint().is_some();
             let can_merge = self.can_merge_selected_path_points();
             let has_points = !self.path_edit.points.is_empty();
+            let can_copy_points = self.path_edit.points.len() >= 2;
+            let can_paste_path = clipboard::can_paste_path_from_clipboard(cx);
             return vec![
                 ContextMenuItem::action("path_continue", "Continue Path")
                     .with_icon("pencil-plus")
@@ -1186,6 +1199,23 @@ impl Editor {
                     .with_shortcut("Ctrl+J")
                     .disabled(!can_merge),
                 ContextMenuItem::Separator,
+                ContextMenuItem::action("copy", "Copy")
+                    .with_icon("copy")
+                    .with_shortcut("Ctrl+C")
+                    .disabled(!can_copy_points),
+                ContextMenuItem::action("cut", "Cut")
+                    .with_icon("scissors")
+                    .with_shortcut("Ctrl+X")
+                    .disabled(!can_copy_points),
+                ContextMenuItem::action("paste", "Paste")
+                    .with_icon("clipboard")
+                    .with_shortcut("Ctrl+V")
+                    .disabled(!can_paste_path),
+                ContextMenuItem::action("paste_in_place", "Paste in Place")
+                    .with_icon("clipboard")
+                    .with_shortcut("Ctrl+Shift+V")
+                    .disabled(!can_paste_path),
+                ContextMenuItem::Separator,
                 ContextMenuItem::action("path_corner_points", "Corner Point")
                     .with_icon("stroke-dynamic")
                     .disabled(!has_points),
@@ -1195,7 +1225,7 @@ impl Editor {
                 ContextMenuItem::Separator,
                 ContextMenuItem::action("path_delete_points", "Delete Point")
                     .with_icon("pointer-minus")
-                    .with_shortcut("Del")
+                    .with_shortcut("Del / X")
                     .disabled(!has_points),
                 ContextMenuItem::action("path_exit_edit", "Done Editing")
                     .with_icon("check")
@@ -1305,6 +1335,24 @@ impl Editor {
                 ContextMenuItem::action("copy_files_start", "Start Copy")
                     .with_icon("player-play")
                     .disabled(cf.from_path.is_empty() || cf.to_path.is_empty()),
+            );
+            items.push(ContextMenuItem::Separator);
+        }
+        if !multi
+            && let Some(Payload::Node(node)) = &payload
+            && node.kind() == duckx_core::NodeKind::Reroute
+        {
+            let has_in = document
+                .connection_to_input(target, duckx_core::SocketKey::INPUT)
+                .is_some();
+            let has_out = document
+                .connections_from(target)
+                .iter()
+                .any(|(_, conn)| conn.from_socket == duckx_core::SocketKey::OUTPUT);
+            items.push(
+                ContextMenuItem::action("dissolve_reroute", "Dissolve Reroute")
+                    .with_icon("arrows-join-2")
+                    .disabled(!has_in || !has_out),
             );
             items.push(ContextMenuItem::Separator);
         }

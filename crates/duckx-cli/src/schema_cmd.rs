@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use duckx_core::{
-    BlendMode, Image, NodeKind, Payload, Rgba, SocketInfo, Svg, canonical_kind_name, content_digest,
+    BlendMode, CODE_LANGUAGES, Image, NodeKind, OutputImageFormat, Payload, Rgba,
+    SUPPORTED_IMAGE_EXTENSIONS, SocketInfo, Svg, canonical_kind_name, content_digest,
     default_payload_for_kind, inspect_object, node_catalog, payload_to_json, socket_defs,
     supported_payload_kinds,
 };
@@ -344,6 +345,24 @@ fn command_catalog() -> Vec<CommandDoc> {
             optional: &[],
         },
         CommandDoc {
+            cmd: "transform_path_points",
+            summary: "Scale, rotate, and translate selected path anchors (and their handles) in world space.",
+            required: &["key", "points"],
+            optional: &["pivot", "scale", "rotation", "translation"],
+        },
+        CommandDoc {
+            cmd: "delete_path_points",
+            summary: "Delete selected anchors from a path (drops empty contours or removes the path object if empty).",
+            required: &["key", "points"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "paste_path_subpaths",
+            summary: "Append one or more world-space subpaths into an existing path object.",
+            required: &["key", "subpaths"],
+            optional: &[],
+        },
+        CommandDoc {
             cmd: "move_by_key",
             summary: "Set object translation (x, y).",
             required: &["key", "x", "y"],
@@ -396,6 +415,18 @@ fn command_catalog() -> Vec<CommandDoc> {
             summary: "Splice a new node onto an existing connection.",
             required: &["name", "kind", "to_key", "to_socket"],
             optional: &["params", "from_key", "from_socket", "x", "y", "as"],
+        },
+        CommandDoc {
+            cmd: "dissolve_reroute",
+            summary: "Remove a reroute hub and reconnect its input directly to every outgoing target.",
+            required: &["key"],
+            optional: &[],
+        },
+        CommandDoc {
+            cmd: "bundle_wires_with_reroute",
+            summary: "Bundle outgoing wires from one output socket through a new reroute hub.",
+            required: &["from_key", "from_socket"],
+            optional: &["targets", "name", "x", "y", "as"],
         },
         CommandDoc {
             cmd: "select_by_keys",
@@ -660,7 +691,8 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
                     "patchable_fields": {
                         "opacity": 1.0,
                         "url": null
-                    }
+                    },
+                    "supported_extensions": SUPPORTED_IMAGE_EXTENSIONS
                 }),
             ),
             "svg" => (
@@ -700,6 +732,27 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
                 map.insert("subcategory".to_string(), serde_json::json!(sub.as_str()));
             }
         }
+        if canonical == "code_block" {
+            let langs: Vec<serde_json::Value> = CODE_LANGUAGES
+                .iter()
+                .map(|l| serde_json::json!({ "id": l.id, "label": l.label, "default_ext": l.default_ext }))
+                .collect();
+            value
+                .as_object_mut()
+                .expect("schema object")
+                .insert("code_languages".to_string(), serde_json::json!(langs));
+        }
+        if matches!(
+            payload,
+            Payload::Node(ref node) if node.kind() == NodeKind::ImageOutput
+        ) {
+            let formats: Vec<&'static str> =
+                OutputImageFormat::ALL.iter().map(|f| f.as_str()).collect();
+            value
+                .as_object_mut()
+                .expect("schema object")
+                .insert("output_formats".to_string(), serde_json::json!(formats));
+        }
         if matches!(
             payload,
             Payload::Node(ref node) if node.kind() == NodeKind::BlendingEffect
@@ -714,12 +767,21 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
     }
 
     let blend_modes: Vec<&'static str> = BlendMode::ALL.iter().map(|m| m.as_str()).collect();
+    let output_image_formats: Vec<&'static str> =
+        OutputImageFormat::ALL.iter().map(|f| f.as_str()).collect();
+    let code_languages: Vec<serde_json::Value> = CODE_LANGUAGES
+        .iter()
+        .map(|l| serde_json::json!({ "id": l.id, "label": l.label, "default_ext": l.default_ext }))
+        .collect();
     let value = serde_json::json!({
         "payload_kinds": supported_payload_kinds(),
         "batch_ref_syntax": "Use `\"as\": \"alias\"` on any creation/group/duplicate/pathfinder command and reference `\"$alias\"` or `\"$alias[0]\"` in subsequent commands.",
         "commands": command_catalog(),
         "nodes": node_catalog(),
         "blend_modes": blend_modes,
+        "supported_image_extensions": SUPPORTED_IMAGE_EXTENSIONS,
+        "output_image_formats": output_image_formats,
+        "code_languages": code_languages,
     });
     serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()))
 }

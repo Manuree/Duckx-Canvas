@@ -77,6 +77,9 @@ impl Editor {
         if !self.can_dispatch_canvas_clipboard() {
             return false;
         }
+        if self.session.context().mode() == EditorMode::EditPath {
+            return self.copy_selected_path_points(cx);
+        }
         // In Comic edit mode, Copy extracts the selected panel image so it can
         // be pasted back as a free Image (Ctrl+Shift+V keeps its world position).
         if self.copy_selected_comic_panel_image(cx) {
@@ -157,6 +160,9 @@ impl Editor {
         if !self.can_dispatch_canvas_clipboard() {
             return false;
         }
+        if self.session.context().mode() == EditorMode::EditPath {
+            return self.cut_selected_path_points(cx);
+        }
         match self
             .session
             .copy_selection_to_host(&mut GpuiClipboardHost(&mut *cx))
@@ -204,6 +210,9 @@ impl Editor {
     ) -> bool {
         if !self.can_dispatch_canvas_clipboard() {
             return false;
+        }
+        if self.session.context().mode() == EditorMode::EditPath {
+            return self.paste_into_active_path(placement, window, cx);
         }
         let viewport = self.session.context().viewport();
         let cursor_or_pan = self
@@ -371,6 +380,134 @@ impl Editor {
             }
             ClipboardPasteAction::Empty => {
                 self.show_toast(SnackbarKind::Info, "Nothing to paste", cx);
+                false
+            }
+        }
+    }
+
+    fn copy_selected_path_points(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((_, path, transform)) = self.selected_path() else {
+            self.show_toast(SnackbarKind::Info, "Nothing to copy", cx);
+            return false;
+        };
+        let Some(bundle) = super::path_transform::build_path_points_clipboard_bundle(
+            &path,
+            transform,
+            &self.path_edit.points,
+        ) else {
+            self.show_toast(SnackbarKind::Info, "Select at least 2 points to copy", cx);
+            return false;
+        };
+        match clipboard::write_objects_to_clipboard(bundle, cx) {
+            Ok(_) => {
+                self.show_toast(SnackbarKind::Info, "Copied", cx);
+                true
+            }
+            Err(err) => {
+                log::warn!("Clipboard copy failed: {err}");
+                self.show_toast(SnackbarKind::Error, "Failed to copy to clipboard", cx);
+                false
+            }
+        }
+    }
+
+    fn cut_selected_path_points(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((_, path, transform)) = self.selected_path() else {
+            self.show_toast(SnackbarKind::Info, "Nothing to cut", cx);
+            return false;
+        };
+        let Some(bundle) = super::path_transform::build_path_points_clipboard_bundle(
+            &path,
+            transform,
+            &self.path_edit.points,
+        ) else {
+            self.show_toast(SnackbarKind::Info, "Select at least 2 points to cut", cx);
+            return false;
+        };
+        match clipboard::write_objects_to_clipboard(bundle, cx) {
+            Ok(_) => {
+                let _ = self.delete_path_point();
+                self.show_toast(SnackbarKind::Info, "Cut", cx);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                log::warn!("Clipboard cut failed: {err}");
+                self.show_toast(SnackbarKind::Error, "Failed to cut to clipboard", cx);
+                false
+            }
+        }
+    }
+
+    fn paste_into_active_path(
+        &mut self,
+        placement: PastePlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((id, _, _)) = self.selected_path() else {
+            return false;
+        };
+        let viewport = self.session.context().viewport();
+        let cursor_or_pan = self
+            .last_cursor_screen
+            .map(|screen| viewport.screen_to_world(screen))
+            .unwrap_or_else(|| viewport.pan());
+
+        let ClipboardPasteAction::Bundle { token, bundle } = clipboard::read_clipboard_action(cx)
+        else {
+            self.show_toast(SnackbarKind::Info, "Nothing to paste into path", cx);
+            return false;
+        };
+        let Some((mut subpaths, aabb)) =
+            super::path_transform::extract_world_subpaths_from_bundle(&bundle)
+        else {
+            self.show_toast(SnackbarKind::Info, "Nothing to paste into path", cx);
+            return false;
+        };
+        let delta = match placement {
+            PastePlacement::InPlace => {
+                self.last_paste = None;
+                Vec2::ZERO
+            }
+            PastePlacement::At(anchor_world) => {
+                let base_anchor = anchor_world.unwrap_or(cursor_or_pan);
+                let target_center = self.resolve_paste_anchor(&token, base_anchor);
+                let src_center = Vec2::new(
+                    (aabb.min.x + aabb.max.x) * 0.5,
+                    (aabb.min.y + aabb.max.y) * 0.5,
+                );
+                Vec2::new(target_center.x - src_center.x, target_center.y - src_center.y)
+            }
+        };
+        super::path_transform::translate_world_subpaths(&mut subpaths, delta);
+        match self.session.exec(duckx_core::PastePathSubpaths {
+            id,
+            subpaths_world: subpaths,
+        }) {
+            OpResult::Done(new_anchors) => {
+                self.path_edit.points = new_anchors
+                    .iter()
+                    .map(|a| PathPointRef {
+                        contour: a.contour,
+                        index: a.anchor,
+                    })
+                    .collect();
+                if let Some(last) = new_anchors.last() {
+                    self.path_edit.active_contour = last.contour;
+                }
+                self.path_edit.sync_key_point();
+                self.path_edit.round = None;
+                self.path_edit.round_open = false;
+                self.path_edit.hover_insert = None;
+                self.path_edit.hover_continue_cursor = None;
+                self.path_edit.tool = PathEditTool::Select;
+                self.focus.focus(window, cx);
+                cx.notify();
+                true
+            }
+            OpResult::Rejected(_) => {
+                self.show_toast(SnackbarKind::Info, "Nothing to paste into path", cx);
                 false
             }
         }

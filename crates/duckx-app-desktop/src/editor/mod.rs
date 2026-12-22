@@ -31,6 +31,7 @@ mod nudge;
 mod output_place;
 mod path_edit;
 mod path_points;
+mod path_transform;
 mod pip;
 mod place_search;
 pub(crate) mod rasterize;
@@ -72,7 +73,7 @@ use duckx_core::{
     StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D,
     UngroupObjects, Vec2, VectorPath, apply_preset_to_payload, apply_style_from_payload,
     bento_transform_for_box, capture_preset_from_payload, clip_mask_id,
-    code_language_from_extension, compute_bento_layout_with, copy_style_from,
+    compute_bento_layout_with, copy_style_from,
     default_code_filename, default_markdown_filename, draw_filled_rect,
     draw_ink::{
         INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
@@ -151,6 +152,8 @@ pub(crate) enum Drag {
     Marquee(MarqueeDrag),
     BoxDraft(BoxDraft),
     Point(PointDrag),
+    /// Scaling or rotating selected anchors via the Edit Path transform handles.
+    PointTransform(path_transform::PointTransformDrag),
     /// Rubber-band that selects anchors of the path open in edit mode.
     PointMarquee {
         anchor: Vec2,
@@ -191,9 +194,10 @@ pub(crate) enum Drag {
     ComicSeam(ComicSeamDrag),
     /// Panning the image inside a Comic Grid panel.
     ComicContent(ComicContentDrag),
-    /// Active wire-cutting slash drag (right-drag over empty canvas when wires exist).
+    /// Active wire-slash drag (cut wires on right-drag, or bundle into Reroutes on Shift+right-drag / Place Reroute).
     WireCut {
         button: PointerButton,
+        mode: nodes::WireSlashMode,
         start_pointer: CanvasPointer,
     },
     /// Press-drag from a connected socket to land that wire on another socket.
@@ -939,6 +943,8 @@ pub(crate) struct PathEditState {
     pub(crate) key_point: Option<PathPointRef>,
     pub(crate) active_contour: usize,
     pub(crate) tool: PathEditTool,
+    /// When `true` in `EditPath` + `Select`, shows bounding-box scale/rotate handles around selected points.
+    pub(crate) show_transform_handles: bool,
     /// Last-used point tool (Add point / Delete point / Merge points), remembered across switches.
     pub(crate) last_point_tool: PathPointTool,
     /// Last-used reshape tool (Corner / Curve / Round corner), remembered across switches.
@@ -976,6 +982,7 @@ impl Default for PathEditState {
             key_point: None,
             active_contour: 0,
             tool: PathEditTool::Select,
+            show_transform_handles: false,
             last_point_tool: PathPointTool::default(),
             last_reshape_tool: PathReshapeTool::default(),
             round_radius: 0.0,
@@ -1029,6 +1036,7 @@ impl PathEditState {
         self.key_point = None;
         self.active_contour = 0;
         self.tool = PathEditTool::Select;
+        self.show_transform_handles = false;
         self.round = None;
         self.round_radius = 0.0;
         self.hover_insert = None;
@@ -1602,6 +1610,9 @@ impl Editor {
             return;
         }
         if self.undo_pen_point() || self.session.undo() {
+            if self.session.context().mode() == EditorMode::EditPath {
+                self.sync_path_edit_after_history();
+            }
             if self.session.context().mode() == EditorMode::EditAscii
                 && self.active_ascii_id().is_none()
             {
@@ -1633,6 +1644,9 @@ impl Editor {
             return;
         }
         if self.redo_pen_point() || self.session.redo() {
+            if self.session.context().mode() == EditorMode::EditPath {
+                self.sync_path_edit_after_history();
+            }
             if self.session.context().mode() == EditorMode::EditAscii
                 && self.active_ascii_id().is_none()
             {

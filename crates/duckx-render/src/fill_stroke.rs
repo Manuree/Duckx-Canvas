@@ -121,6 +121,11 @@ fn hash_chain(
             }
             let _ = node;
         }
+        Payload::Node(node) if matches!(node.params, NodeParams::Reroute) => {
+            if let Some((_, conn)) = doc.connection_to_input(id, SocketKey::INPUT) {
+                hash_chain(doc, conn.from_object, seen, hasher);
+            }
+        }
         Payload::Node(node) if matches!(node.params, NodeParams::IfElse { .. }) => {
             node.params.eval_hash(hasher);
             for key in [SocketKey::CONDITION, SocketKey::TRUE, SocketKey::FALSE] {

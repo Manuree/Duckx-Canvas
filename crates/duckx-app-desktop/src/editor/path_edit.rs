@@ -614,6 +614,7 @@ impl Editor {
             .collect();
         self.path_edit.sync_key_point();
         self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.show_transform_handles = false;
         self.path_edit.round = None;
         self.path_edit.round_open = false;
         self.path_edit.pen = None;
@@ -674,6 +675,7 @@ impl Editor {
         self.path_edit.key_point = None;
         self.path_edit.active_contour = 0;
         self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.show_transform_handles = false;
         self.path_edit.round = None;
         self.path_edit.hover_insert = None;
         self.path_edit.hover_continue_cursor = None;
@@ -699,6 +701,7 @@ impl Editor {
         self.path_edit.key_point = None;
         self.path_edit.active_contour = 0;
         self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.show_transform_handles = false;
         self.path_edit.round = None;
         self.path_edit.hover_insert = None;
         self.path_edit.hover_continue_cursor = None;
@@ -717,6 +720,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus.focus(window, cx);
         let world = self.session.context().viewport().screen_to_world(Vec2::new(
             pointer.position.x.as_f32(),
             pointer.position.y.as_f32(),
@@ -731,6 +735,9 @@ impl Editor {
             return;
         };
         let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
+        if self.try_begin_point_transform_drag(screen, world, window, cx) {
+            return;
+        }
         let viewport = self.session.context().viewport();
         let outline = path_outline(viewport, transform, &path, path.size());
         let prefer = self.active_contour_for(&path);
@@ -811,6 +818,20 @@ impl Editor {
                 window,
                 cx,
             );
+            return;
+        }
+        if self.try_begin_point_transform_fill_drag(
+            id,
+            &path,
+            transform,
+            &outline,
+            prefer,
+            screen,
+            world,
+            pointer.shift,
+            window,
+            cx,
+        ) {
             return;
         }
         let ctrl = window.modifiers().control || window.modifiers().platform;
@@ -1000,7 +1021,7 @@ impl Editor {
     }
 
     pub(super) fn delete_point_at(&mut self, screen: Vec2, cx: &mut Context<Self>) {
-        let Some((id, mut path, transform)) = self.selected_path() else {
+        let Some((id, path, transform)) = self.selected_path() else {
             return;
         };
         let prefer = self.active_contour_for(&path);
@@ -1017,17 +1038,16 @@ impl Editor {
         } else {
             vec![hit]
         };
-        if !delete_selected_path_points(&mut path, &selected) {
-            return;
+        let refs = selected
+            .into_iter()
+            .map(|p| duckx_core::AnchorRef {
+                contour: p.contour,
+                anchor: p.index,
+            })
+            .collect();
+        if self.delete_selected_path_points_exec(id, refs) {
+            cx.notify();
         }
-        self.path_edit.points.clear();
-        self.path_edit.sync_key_point();
-        let _ = self.session.exec(SetPath {
-            id,
-            path,
-            coalesce: false,
-        });
-        cx.notify();
     }
 
     pub(super) fn confirm_pen(&mut self, cx: &mut Context<Self>) {
@@ -1052,21 +1072,8 @@ impl Editor {
         if self.path_edit.points.is_empty() {
             return false;
         }
-        let Some(Payload::Path(mut path)) = self.session.document().object_payload(id) else {
-            return false;
-        };
-        let selected = self.path_edit.points.clone();
-        if !delete_selected_path_points(&mut path, &selected) {
-            return true;
-        }
-        self.path_edit.points.clear();
-        self.path_edit.sync_key_point();
-        let _ = self.session.exec(SetPath {
-            id,
-            path,
-            coalesce: false,
-        });
-        true
+        let refs = self.selected_anchor_refs();
+        self.delete_selected_path_points_exec(id, refs)
     }
 
     pub(super) fn begin_point_drag(
@@ -1108,37 +1115,6 @@ pub(super) struct PointDragSpec {
     pub(super) cancel_selection: Option<Vec<PathPointRef>>,
 }
 
-/// Deletes selected anchors across every contour that still has enough points left.
-fn delete_selected_path_points(path: &mut VectorPath, selected: &[PathPointRef]) -> bool {
-    let mut by_contour: std::collections::BTreeMap<usize, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for point in selected {
-        by_contour
-            .entry(point.contour)
-            .or_default()
-            .push(point.index);
-    }
-    let mut changed = false;
-    for (contour, mut indexes) in by_contour {
-        indexes.sort_unstable();
-        indexes.dedup();
-        let closed = path.contour_closed(contour);
-        let mut pts = path.contour_points(contour);
-        let minimum = if closed { 3 } else { 2 };
-        if pts.len().saturating_sub(indexes.len()) < minimum {
-            continue;
-        }
-        for index in indexes.into_iter().rev() {
-            if index < pts.len() {
-                pts.remove(index);
-            }
-        }
-        path.set_contour_points(contour, pts, closed);
-        changed = true;
-    }
-    changed
-}
-
 impl Editor {
     pub(super) fn path_edit_overlay(
         &self,
@@ -1156,6 +1132,13 @@ impl Editor {
             }
             let transform = self.session.document().object(id)?.transform();
             (drag.path.clone(), transform, drag.pivot, drag.contour)
+        } else if let Some(Drag::PointTransform(drag)) = &self.drag {
+            if drag.id != id {
+                return None;
+            }
+            let transform = self.session.document().object(id)?.transform();
+            let c = self.active_contour_for(&drag.preview_path);
+            (drag.preview_path.clone(), transform, drag.pivot, c)
         } else {
             let Payload::Path(path) = self.session.document().object_payload(id)? else {
                 return None;
@@ -1295,22 +1278,24 @@ impl Editor {
         if let Some(at) = key_point_screen {
             layer = layer.child(key_point_knob(at, theme));
         }
+        if let Some(tbox) = self.point_transform_overlay(theme, density) {
+            layer = layer.child(tbox);
+        }
         Some(layer.into_any_element())
     }
 
     pub(crate) fn active_point_drag_bounds(&self, id: ObjectId) -> Option<Bounds<Pixels>> {
-        let Some(Drag::Point(drag)) = &self.drag else {
-            return None;
+        let (path, pivot) = match &self.drag {
+            Some(Drag::Point(drag)) if drag.id == id => (&drag.path, drag.pivot),
+            Some(Drag::PointTransform(drag)) if drag.id == id => (&drag.preview_path, drag.pivot),
+            _ => return None,
         };
-        if drag.id != id {
-            return None;
-        }
         let transform = self.session.document().object(id)?.transform();
         let outline = path_outline(
             self.session.context().viewport(),
             transform,
-            &drag.path,
-            drag.pivot,
+            path,
+            pivot,
         );
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -1541,6 +1526,7 @@ impl Editor {
         let points = self.path_edit.points.clone();
         self.apply_reshape_points(id, path, &points, curve);
         self.path_edit.tool = PathEditTool::Select;
+        self.path_edit.show_transform_handles = false;
         self.path_edit.round = None;
         cx.notify();
     }
@@ -1926,17 +1912,34 @@ impl Editor {
         }
 
         let scroll_body = div()
-            .id("path-layer-scroll")
-            .max_h(px(280.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.path_edit.layer_scroll)
+            .relative()
+            .w_full()
+            .overflow_hidden()
             .child(
-                Column::new()
-                    .fill()
-                    .gap_small()
+                div()
+                    .id("path-layer-scroll")
+                    .w_full()
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.path_edit.layer_scroll)
+                    .on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    })
+                    .child(
+                        Column::new()
+                            .fill()
+                            .gap_small()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(rows),
+                    ),
+            )
+            .child(
+                gpui_duckx::ScrollEdgeFade::vertical(&self.path_edit.layer_scroll)
+                    .surface(gpui_duckx::SurfaceKind::Modal)
                     .theme(theme.clone())
-                    .density(density)
-                    .child(rows),
+                    .density(density),
             );
 
         Some(

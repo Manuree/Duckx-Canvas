@@ -1536,7 +1536,8 @@ impl Editor {
                             SocketType::Image
                             | SocketType::Path
                             | SocketType::Object
-                            | SocketType::Style => {
+                            | SocketType::Style
+                            | SocketType::Any => {
                                 card = card.child(
                                     NodeField::display(key_str, port.ty.label())
                                         .label(label)

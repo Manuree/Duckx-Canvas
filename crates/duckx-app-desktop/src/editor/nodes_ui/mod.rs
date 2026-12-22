@@ -35,14 +35,15 @@ use gpui_duckx::{
     NodeFileFilter, NodeFloat, NodeFlowState, NodeSocketOverlay, NodeStatusKind, NodeWireCut,
     NumberInput, ObjectBar, ObjectBarItem, Popover, PopoverPlacement, SegmentedOption,
     SocketDirectionUi, SocketPicker, SocketTypeUi, Submenu, SubmenuItem, Switch, Text as UiText,
-    Theme, WireCutOverlay,
-    WirePreview, canvas_safe_insets, socket_picker_at_cursor, socket_picker_height,
-    socket_picker_position, wire_bezier_point,
+    Theme, WireCutOverlay, WirePreview, WireTooltip, WireTooltipHorizontal, canvas_safe_insets,
+    socket_picker_at_cursor, socket_picker_height, socket_picker_position, wire_bezier_point,
+    wire_tooltip_height, wire_tooltip_placement,
 };
 
 use super::nodes::{
     NodeToolMode, OutputPopoverKind, SinkEvalUiState, driven_sources_ui, effective_scalar_input,
-    object_screen_bounds, object_sockets_ui, resolve_auto_save_path, socket_type_to_ui,
+    node_wire_anchor, object_screen_bounds, object_sockets_ui, resolve_auto_save_path,
+    socket_display_label, socket_type_to_ui,
 };
 use super::{Editor, core_rgba, ui_color};
 use gpui_duckx::desktop::node_card::NodeFrameResize;
@@ -56,6 +57,7 @@ mod card_color_ramp;
 mod card_math;
 mod card_params_a;
 mod card_params_b;
+mod card_reroute;
 mod card_tile;
 mod pin;
 mod popovers;

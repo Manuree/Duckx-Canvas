@@ -268,9 +268,11 @@ fn group_port_value_from_v2(ty: SocketType, value: Option<serde_json::Value>) ->
                 GroupPortValue::default_for(ty)
             }
         }
-        SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
-            GroupPortValue::None
-        }
+        SocketType::Image
+        | SocketType::Path
+        | SocketType::Style
+        | SocketType::Object
+        | SocketType::Any => GroupPortValue::None,
     }
 }
 
@@ -1002,26 +1004,8 @@ pub(crate) struct V2SnapshotData {
 }
 
 pub(crate) fn asset_extension(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "jpg"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "gif"
-    } else if bytes.starts_with(b"BM") {
-        "bmp"
-    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
-        "ico"
-    } else if bytes.starts_with(b"II\x2A\x00")
-        || bytes.starts_with(b"MM\x00\x2A")
-        || bytes.starts_with(b"II\x2B\x00")
-        || bytes.starts_with(b"MM\x00\x2B")
-    {
-        "tif"
-    } else if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
-        "exr"
+    if let Some(ext) = crate::image_format::detect_image_asset_extension(bytes) {
+        ext
     } else if is_svg_bytes(bytes) {
         "svg"
     } else {
@@ -1177,9 +1161,11 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize clamp"),
             None,
         ),
-        NodeParams::Output | NodeParams::Sum | NodeParams::GroupInput | NodeParams::GroupOutput => {
-            (serde_json::json!({}), None)
-        }
+        NodeParams::Output
+        | NodeParams::Sum
+        | NodeParams::Reroute
+        | NodeParams::GroupInput
+        | NodeParams::GroupOutput => (serde_json::json!({}), None),
         NodeParams::NodeGroup(data) => {
             let num_def = GroupPortNumberConfig::default();
             (
@@ -2049,6 +2035,10 @@ pub(crate) fn node_from_serde_parts(
         NodeKind::Sum => {
             let _: V2EmptyParams = serde_json::from_value(params_val)?;
             NodeParams::Sum
+        }
+        NodeKind::Reroute => {
+            let _: V2EmptyParams = serde_json::from_value(params_val).unwrap_or(V2EmptyParams {});
+            NodeParams::Reroute
         }
         NodeKind::GroupInput => {
             let _: V2EmptyParams = serde_json::from_value(params_val).unwrap_or(V2EmptyParams {});

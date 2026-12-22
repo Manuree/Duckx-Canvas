@@ -162,8 +162,8 @@ USAGE:
   duckx-cli schema [--kind <kind>] [--json]
   duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--render <path.png>] [--no-fs | --allow-dir <dir>] [--json]
   duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
-  duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
-  duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp> [--format <png|jpeg|tiff|exr|webp|bmp>] [--json]
+  duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp|tga|qoi|tif> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
+  duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp|tga|qoi|hdr|pnm> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--json]
     A Noise node is add_node kind \"noise\". render-node evaluates it through an ImageOutput sink.
   duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
   duckx-cli share decode <code> [--json]
@@ -237,7 +237,7 @@ pub(crate) fn output_format_from_path(path: &Path) -> Result<OutputImageFormat, 
         return Ok(fmt);
     }
     Err(CliError::usage(format!(
-        "Unsupported output image format `{}` (expected png, jpg, tif/tiff, exr, webp, or bmp)",
+        "Unsupported output image format `{}` (expected png, jpg, tif/tiff, exr, webp, bmp, tga, qoi, hdr, or pnm)",
         path.display()
     )))
 }
@@ -254,8 +254,11 @@ pub(crate) fn format_from_path(path: &Path) -> Result<RasterFormat, CliError> {
         "jpg" | "jpeg" => Ok(RasterFormat::Jpeg),
         "webp" => Ok(RasterFormat::WebP),
         "bmp" => Ok(RasterFormat::Bmp),
+        "tga" => Ok(RasterFormat::Tga),
+        "qoi" => Ok(RasterFormat::Qoi),
+        "tif" | "tiff" => Ok(RasterFormat::Tiff),
         _ => Err(CliError::usage(format!(
-            "Unsupported output image format `{}` (expected png, jpg, webp, or bmp)",
+            "Unsupported output image format `{}` (expected png, jpg, webp, bmp, tga, qoi, or tif/tiff)",
             path.display()
         ))),
     }
@@ -1119,7 +1122,7 @@ fn cmd_render_node(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing value after `--format`"))?;
                 format_override = Some(OutputImageFormat::parse(v).ok_or_else(|| {
                     CliError::usage(format!(
-                        "Unsupported `--format` `{v}` (expected png, jpeg, tiff, exr, webp, or bmp)"
+                        "Unsupported `--format` `{v}` (expected png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, or pnm)"
                     ))
                 })?);
             }
@@ -3252,6 +3255,160 @@ mod tests {
             ])
             .unwrap();
             assert!(out_png.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_reroute_node_parity() {
+        let dir = temp_dir("reroute_node");
+        let doc_path = dir.join("reroute.duckx");
+        run_args(&["init".into(), doc_path.display().to_string(), "--json".into()]).unwrap();
+
+        let schema_json = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:reroute".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let parsed_schema: serde_json::Value = serde_json::from_str(&schema_json).unwrap();
+        assert_eq!(parsed_schema["category"], "utilities");
+
+        let sockets_json = run_args(&[
+            "sockets".into(),
+            "--kind".into(),
+            "node:reroute".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(sockets_json.contains("input") && sockets_json.contains("output"));
+
+        let cmds = serde_json::json!([
+            { "cmd": "add_node", "name": "Red", "kind": "color", "params": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }, "as": "red" },
+            { "cmd": "add_node", "name": "Blue", "kind": "color", "params": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 }, "as": "blue" },
+            { "cmd": "add_node", "name": "Hub", "kind": "reroute", "as": "hub" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$red", "from_socket": "image", "to_key": "$hub", "to_socket": "input" },
+            { "cmd": "connect_by_keys", "from_key": "$hub", "from_socket": "output", "to_key": "$out", "to_socket": "image" },
+            { "cmd": "disconnect_by_keys", "to_key": "$hub", "to_socket": "input" },
+            { "cmd": "connect_by_keys", "from_key": "$blue", "from_socket": "image", "to_key": "$hub", "to_socket": "input" },
+            { "cmd": "place_node_on_wire", "name": "Hub2", "kind": "reroute", "to_key": "$out", "to_socket": "image", "as": "hub2" },
+            { "cmd": "dissolve_reroute", "key": "$hub2" },
+            { "cmd": "add_node", "name": "InvA", "kind": "invert", "as": "inv_a" },
+            { "cmd": "add_node", "name": "InvB", "kind": "invert", "as": "inv_b" },
+            { "cmd": "connect_by_keys", "from_key": "$blue", "from_socket": "image", "to_key": "$inv_a", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$blue", "from_socket": "image", "to_key": "$inv_b", "to_socket": "image" },
+            { "cmd": "bundle_wires_with_reroute", "from_key": "$blue", "from_socket": "image", "name": "BlueBus", "x": 120, "y": 40, "as": "bus" }
+        ]);
+        let cmds_path = dir.join("cmds.json");
+        std::fs::write(&cmds_path, serde_json::to_vec(&cmds).unwrap()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--out".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+
+        #[cfg(feature = "render")]
+        {
+            let out_png = dir.join("out.png");
+            run_args(&[
+                "render-node".into(),
+                doc_path.display().to_string(),
+                "--sink".into(),
+                "Out".into(),
+                "--out".into(),
+                out_png.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let decoded =
+                duckx_render::decode_image_bytes(&std::fs::read(&out_png).unwrap()).unwrap();
+            assert_eq!(&decoded.rgba[0..4], &[0, 0, 255, 255]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_reports_expanded_image_and_code_formats() {
+        let out = run_args(&["schema".into(), "--json".into()]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let exts = v["supported_image_extensions"].as_array().unwrap();
+        assert!(exts.iter().any(|e| e == "tga"));
+        assert!(exts.iter().any(|e| e == "psd"));
+        assert!(exts.iter().any(|e| e == "dpx"));
+        assert!(exts.iter().any(|e| e == "pfm"));
+        let fmts = v["output_image_formats"].as_array().unwrap();
+        for f in ["png", "jpeg", "tiff", "exr", "webp", "bmp", "tga", "qoi", "hdr", "pnm"] {
+            assert!(fmts.iter().any(|e| e == f), "missing output format {f}");
+        }
+        let langs = v["code_languages"].as_array().unwrap();
+        assert!(langs.len() >= 30);
+        assert!(langs.iter().any(|l| l["id"] == "zig"));
+        assert!(langs.iter().any(|l| l["id"] == "powershell"));
+        assert!(langs.iter().any(|l| l["id"] == "dockerfile"));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_export_and_render_node_support_extended_formats() {
+        let dir = temp_dir("extended_formats");
+        let doc_path = dir.join("doc.duckx");
+        run_args(&["init".into(), doc_path.display().to_string(), "--force".into()]).unwrap();
+
+        let cmds = serde_json::json!([
+            { "cmd": "add_rect", "name": "Card", "width": 64, "height": 64, "fill": { "r": 0.2, "g": 0.6, "b": 0.9, "a": 1.0 } },
+            { "cmd": "add_node", "name": "Color", "kind": "color", "params": { "r": 0.9, "g": 0.3, "b": 0.2, "a": 1.0 }, "as": "src" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "image", "to_key": "$out", "to_socket": "image" }
+        ]);
+        let cmds_path = dir.join("cmds.json");
+        std::fs::write(&cmds_path, serde_json::to_vec(&cmds).unwrap()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+
+        for ext in ["tga", "qoi", "tif"] {
+            let out_file = dir.join(format!("export.{ext}"));
+            run_args(&[
+                "export".into(),
+                doc_path.display().to_string(),
+                "--out".into(),
+                out_file.display().to_string(),
+            ])
+            .unwrap();
+            let dec = duckx_render::decode_image_bytes(&std::fs::read(&out_file).unwrap()).unwrap();
+            assert!(dec.width > 0 && dec.height > 0);
+        }
+
+        for ext in ["tga", "qoi", "hdr", "pnm"] {
+            let out_file = dir.join(format!("node.{ext}"));
+            run_args(&[
+                "render-node".into(),
+                doc_path.display().to_string(),
+                "--sink".into(),
+                "Out".into(),
+                "--out".into(),
+                out_file.display().to_string(),
+            ])
+            .unwrap();
+            let dec = duckx_render::decode_image_bytes(&std::fs::read(&out_file).unwrap()).unwrap();
+            assert!(dec.width > 0 && dec.height > 0);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

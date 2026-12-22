@@ -321,12 +321,17 @@ pub struct CanvasPointer {
 }
 
 /// Compact 1-bit alpha hit mask (row-major, LSB-first bit-packed) for shapes
-/// with transparent regions such as rasterized SVGs.
+/// with transparent regions such as rasterized SVGs and alpha-channel images.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanvasHitMask {
     pub width: u32,
     pub height: u32,
     pub bits: Arc<[u8]>,
+    /// When `false`, maps against pre-rotated `image_paint_bounds` (SVGs, Clip Groups).
+    /// When `true`, maps against unrotated shape local bounds with inverse rotation.
+    pub local_space: bool,
+    /// Screen-pixel hit tolerance around solid texels.
+    pub tolerance_px: u8,
 }
 
 impl CanvasHitMask {
@@ -383,6 +388,32 @@ impl CanvasHitMask {
             width: dst_w,
             height: dst_h,
             bits: Arc::from(bits),
+            local_space: false,
+            tolerance_px: 4,
+        })
+    }
+
+    /// Wraps a pre-packed row-major LSB-first 1-bit alpha mask evaluated in the
+    /// shape's unrotated local bounds (applying inverse rotation at hit-test time).
+    pub fn from_packed_local(
+        width: u32,
+        height: u32,
+        bits: Arc<[u8]>,
+        tolerance_px: u8,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let total_bits = (width as usize).checked_mul(height as usize)?;
+        if bits.len() < total_bits.div_ceil(8) {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            bits,
+            local_space: true,
+            tolerance_px,
         })
     }
 
@@ -814,32 +845,51 @@ fn hit_test_outline(x: f32, y: f32, shape: &CanvasShape, outline: &CanvasOutline
 }
 
 fn hit_test_mask(x: f32, y: f32, shape: &CanvasShape, mask: &CanvasHitMask) -> bool {
-    const SVG_HIT_TOLERANCE_PX: f32 = 4.0;
     if mask.width == 0 || mask.height == 0 {
         return false;
     }
-    let bounds = image_paint_bounds(Bounds::default(), shape);
-    let bx = bounds.origin.x.as_f32();
-    let by = bounds.origin.y.as_f32();
-    let bw = bounds.size.width.as_f32();
-    let bh = bounds.size.height.as_f32();
-    if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
-        return false;
-    }
-    if x < bx - SVG_HIT_TOLERANCE_PX
-        || x > bx + bw + SVG_HIT_TOLERANCE_PX
-        || y < by - SVG_HIT_TOLERANCE_PX
-        || y > by + bh + SVG_HIT_TOLERANCE_PX
-    {
+    let tol = f32::from(mask.tolerance_px);
+    let (bx, by, bw, bh, px, py) = if mask.local_space {
+        let bx = shape.origin.x.as_f32();
+        let by = shape.origin.y.as_f32();
+        let bw = shape.size.width.as_f32();
+        let bh = shape.size.height.as_f32();
+        if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+            return false;
+        }
+        let (px, py) = if shape.rotation_degrees.is_finite() && shape.rotation_degrees.abs() >= 1e-5
+        {
+            let cx = bx + bw * 0.5;
+            let cy = by + bh * 0.5;
+            let dx = x - cx;
+            let dy = y - cy;
+            let (sin, cos) = shape.rotation_degrees.to_radians().sin_cos();
+            (dx * cos + dy * sin + cx, -dx * sin + dy * cos + cy)
+        } else {
+            (x, y)
+        };
+        (bx, by, bw, bh, px, py)
+    } else {
+        let bounds = image_paint_bounds(Bounds::default(), shape);
+        let bx = bounds.origin.x.as_f32();
+        let by = bounds.origin.y.as_f32();
+        let bw = bounds.size.width.as_f32();
+        let bh = bounds.size.height.as_f32();
+        if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+            return false;
+        }
+        (bx, by, bw, bh, x, y)
+    };
+    if px < bx - tol || px > bx + bw + tol || py < by - tol || py > by + bh + tol {
         return false;
     }
 
     let mw = mask.width as f32;
     let mh = mask.height as f32;
-    let mx = (x - bx) * mw / bw;
-    let my = (y - by) * mh / bh;
-    let rx = (SVG_HIT_TOLERANCE_PX * mw / bw).clamp(0.0, 6.0);
-    let ry = (SVG_HIT_TOLERANCE_PX * mh / bh).clamp(0.0, 6.0);
+    let mx = (px - bx) * mw / bw;
+    let my = (py - by) * mh / bh;
+    let rx = (tol * mw / bw).clamp(0.0, 6.0);
+    let ry = (tol * mh / bh).clamp(0.0, 6.0);
     let x0 = ((mx - rx).floor().max(0.0) as u32).min(mask.width - 1);
     let x1 = ((mx + rx).floor().max(0.0) as u32).min(mask.width - 1);
     let y0 = ((my - ry).floor().max(0.0) as u32).min(mask.height - 1);
@@ -847,11 +897,11 @@ fn hit_test_mask(x: f32, y: f32, shape: &CanvasShape, mask: &CanvasHitMask) -> b
 
     let cell_w = bw / mw;
     let cell_h = bh / mh;
-    let tol_sq = SVG_HIT_TOLERANCE_PX * SVG_HIT_TOLERANCE_PX;
+    let tol_sq = tol * tol;
     for iy in y0..=y1 {
         let ty0 = by + iy as f32 * cell_h;
         let ty1 = ty0 + cell_h;
-        let dy = (ty0 - y).max(0.0).max(y - ty1);
+        let dy = (ty0 - py).max(0.0).max(py - ty1);
         let dy_sq = dy * dy;
         if dy_sq > tol_sq {
             continue;
@@ -862,7 +912,7 @@ fn hit_test_mask(x: f32, y: f32, shape: &CanvasShape, mask: &CanvasHitMask) -> b
             }
             let tx0 = bx + ix as f32 * cell_w;
             let tx1 = tx0 + cell_w;
-            let dx = (tx0 - x).max(0.0).max(x - tx1);
+            let dx = (tx0 - px).max(0.0).max(px - tx1);
             if dx * dx + dy_sq <= tol_sq {
                 return true;
             }

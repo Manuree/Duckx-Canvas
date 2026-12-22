@@ -22,6 +22,7 @@ pub mod scroll_edge_fade;
 pub mod scrollbar;
 pub mod submenu;
 pub mod text;
+mod text_edit_line;
 pub mod theme_ext;
 
 pub use activatable_press::{

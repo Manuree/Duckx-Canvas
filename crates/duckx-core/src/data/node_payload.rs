@@ -1044,6 +1044,8 @@ pub enum NodeKind {
     IfElse,
     // Utilities
     NodeGroup,
+    /// Compact auto-typed wire hub (1 input -> N outputs).
+    Reroute,
     /// Outputs inside a node group. Sockets mirror the group's inputs.
     GroupInput,
     /// Inputs inside a node group. Sockets mirror the group's outputs.
@@ -1053,7 +1055,7 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 35] = [
+    pub const ALL: [NodeKind; 36] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
@@ -1089,6 +1091,7 @@ impl NodeKind {
         NodeKind::Compare,
         NodeKind::IfElse,
         NodeKind::NodeGroup,
+        NodeKind::Reroute,
     ];
 
     pub fn in_category(cat: NodeCategory) -> impl Iterator<Item = NodeKind> {
@@ -1149,7 +1152,7 @@ impl NodeKind {
             | Self::Logic
             | Self::Compare
             | Self::IfElse => NodeCategory::Math,
-            Self::NodeGroup | Self::Custom => NodeCategory::Utilities,
+            Self::NodeGroup | Self::Reroute | Self::Custom => NodeCategory::Utilities,
             Self::GroupInput | Self::GroupOutput => NodeCategory::InputOutput,
         }
     }
@@ -1189,6 +1192,7 @@ impl NodeKind {
             Self::Compare => "compare",
             Self::IfElse => "if_else",
             Self::NodeGroup => "node_group",
+            Self::Reroute => "reroute",
             Self::GroupInput => "group_input",
             Self::GroupOutput => "group_output",
             Self::CreateOutline => "create_outline",
@@ -1232,6 +1236,7 @@ impl NodeKind {
             "compare" => Some(Self::Compare),
             "if_else" => Some(Self::IfElse),
             "node_group" => Some(Self::NodeGroup),
+            "reroute" | "junction" | "hub" => Some(Self::Reroute),
             "group_input" => Some(Self::GroupInput),
             "group_output" => Some(Self::GroupOutput),
             "create_outline" => Some(Self::CreateOutline),
@@ -1276,6 +1281,7 @@ impl NodeKind {
             Self::Compare => "Compare",
             Self::IfElse => "If...Else",
             Self::NodeGroup => "Node Group",
+            Self::Reroute => "Reroute",
             Self::GroupInput => "Group Input",
             Self::GroupOutput => "Group Output",
             Self::CreateOutline => "Create Outline",
@@ -1319,6 +1325,7 @@ impl NodeKind {
             Self::Compare => "scale",
             Self::IfElse => "git-branch",
             Self::NodeGroup => "box",
+            Self::Reroute => "circle-dot",
             Self::GroupInput => "login-2",
             Self::GroupOutput => "logout-2",
             Self::CreateOutline => "vector-bezier",
@@ -1404,6 +1411,9 @@ impl NodeKind {
             Self::NodeGroup => {
                 "Groups inner nodes. Pin a parameter to expose an input. Publish an output for a socket that leaves the group."
             }
+            Self::Reroute => {
+                "Compact wire hub that auto-adapts to any socket type. Swap its single input wire to redirect all downstream connections."
+            }
             Self::GroupInput => "Outputs of this node are the inputs of the group.",
             Self::GroupOutput => "Inputs of this node are the outputs of the group.",
             Self::CreateOutline => {
@@ -1434,6 +1444,7 @@ impl NodeKind {
                 | Self::Compare
                 | Self::IfElse
                 | Self::NodeGroup
+                | Self::Reroute
                 | Self::GroupInput
                 | Self::GroupOutput
         )
@@ -1446,6 +1457,7 @@ impl NodeKind {
 
     pub const fn default_width(self) -> f32 {
         match self {
+            Self::Reroute => 24.0,
             Self::Value
             | Self::Output
             | Self::Sum
@@ -1543,16 +1555,24 @@ pub enum OutputImageFormat {
     Exr,
     WebP,
     Bmp,
+    Tga,
+    Qoi,
+    Hdr,
+    Pnm,
 }
 
 impl OutputImageFormat {
-    pub const ALL: [OutputImageFormat; 6] = [
+    pub const ALL: [OutputImageFormat; 10] = [
         OutputImageFormat::Png,
         OutputImageFormat::Jpeg,
         OutputImageFormat::Tiff,
         OutputImageFormat::Exr,
         OutputImageFormat::WebP,
         OutputImageFormat::Bmp,
+        OutputImageFormat::Tga,
+        OutputImageFormat::Qoi,
+        OutputImageFormat::Hdr,
+        OutputImageFormat::Pnm,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1563,6 +1583,10 @@ impl OutputImageFormat {
             Self::Exr => "exr",
             Self::WebP => "webp",
             Self::Bmp => "bmp",
+            Self::Tga => "tga",
+            Self::Qoi => "qoi",
+            Self::Hdr => "hdr",
+            Self::Pnm => "pnm",
         }
     }
 
@@ -1575,6 +1599,10 @@ impl OutputImageFormat {
             "exr" => Some(Self::Exr),
             "webp" => Some(Self::WebP),
             "bmp" => Some(Self::Bmp),
+            "tga" | "targa" => Some(Self::Tga),
+            "qoi" => Some(Self::Qoi),
+            "hdr" | "pic" | "rgbe" => Some(Self::Hdr),
+            "pnm" | "ppm" | "pgm" | "pbm" | "pam" => Some(Self::Pnm),
             _ => None,
         }
     }
@@ -1597,6 +1625,10 @@ impl OutputImageFormat {
             Self::Exr => "exr",
             Self::WebP => "webp",
             Self::Bmp => "bmp",
+            Self::Tga => "tga",
+            Self::Qoi => "qoi",
+            Self::Hdr => "hdr",
+            Self::Pnm => "pnm",
         }
     }
 
@@ -1608,6 +1640,10 @@ impl OutputImageFormat {
             Self::Exr => "EXR",
             Self::WebP => "WebP",
             Self::Bmp => "BMP",
+            Self::Tga => "TGA",
+            Self::Qoi => "QOI",
+            Self::Hdr => "HDR",
+            Self::Pnm => "PNM",
         }
     }
 
@@ -1619,6 +1655,10 @@ impl OutputImageFormat {
             Self::Exr => "image/x-exr",
             Self::WebP => "image/webp",
             Self::Bmp => "image/bmp",
+            Self::Tga => "image/x-targa",
+            Self::Qoi => "image/qoi",
+            Self::Hdr => "image/vnd.radiance",
+            Self::Pnm => "image/x-portable-anymap",
         }
     }
 
@@ -1630,11 +1670,15 @@ impl OutputImageFormat {
             Self::Exr => "hdr",
             Self::WebP => "photo",
             Self::Bmp => "file-type-bmp",
+            Self::Tga => "photo",
+            Self::Qoi => "photo",
+            Self::Hdr => "hdr",
+            Self::Pnm => "photo",
         }
     }
 
     pub const fn supports_alpha(self) -> bool {
-        !matches!(self, Self::Jpeg)
+        !matches!(self, Self::Jpeg | Self::Hdr)
     }
 
     pub const fn supports_custom_channels(self) -> bool {
@@ -2281,9 +2325,11 @@ impl GroupPortValue {
             SocketType::Text => Self::Text(String::new()),
             SocketType::Color => Self::Color([1.0, 1.0, 1.0, 1.0]),
             SocketType::Vec2 => Self::Vec2([0.0, 0.0]),
-            SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
-                Self::None
-            }
+            SocketType::Image
+            | SocketType::Path
+            | SocketType::Style
+            | SocketType::Object
+            | SocketType::Any => Self::None,
         }
     }
 
@@ -2349,7 +2395,11 @@ pub(crate) fn sanitize_group_port_value_for_type(ty: SocketType, value: &mut Gro
                 if y.is_finite() { y } else { 0.0 },
             ]);
         }
-        SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+        SocketType::Image
+        | SocketType::Path
+        | SocketType::Style
+        | SocketType::Object
+        | SocketType::Any => {
             *value = GroupPortValue::None;
         }
     }
@@ -2601,7 +2651,11 @@ impl GroupPort {
                     clamp_finite(y, self.number.min, self.number.max, 0.0),
                 ]);
             }
-            SocketType::Image | SocketType::Path | SocketType::Style | SocketType::Object => {
+            SocketType::Image
+            | SocketType::Path
+            | SocketType::Style
+            | SocketType::Object
+            | SocketType::Any => {
                 self.default_value = GroupPortValue::None;
             }
         }
@@ -2922,6 +2976,7 @@ pub enum NodeParams {
         false_value: GroupPortValue,
     },
     NodeGroup(NodeGroupData),
+    Reroute,
     GroupInput,
     GroupOutput,
     CreateOutline {
@@ -3118,6 +3173,7 @@ impl NodeParams {
                 false_value: GroupPortValue::default_for(SocketType::Image),
             },
             NodeKind::NodeGroup => Self::NodeGroup(NodeGroupData::default()),
+            NodeKind::Reroute => Self::Reroute,
             NodeKind::GroupInput => Self::GroupInput,
             NodeKind::GroupOutput => Self::GroupOutput,
             NodeKind::CreateOutline => Self::CreateOutline {
@@ -3211,6 +3267,7 @@ impl NodeParams {
             Self::Compare { .. } => NodeKind::Compare,
             Self::IfElse { .. } => NodeKind::IfElse,
             Self::NodeGroup(_) => NodeKind::NodeGroup,
+            Self::Reroute => NodeKind::Reroute,
             Self::GroupInput => NodeKind::GroupInput,
             Self::GroupOutput => NodeKind::GroupOutput,
             Self::CreateOutline { .. } => NodeKind::CreateOutline,
@@ -3542,6 +3599,7 @@ impl NodeParams {
             | Self::GroupOutput
             | Self::ImageInput { .. }
             | Self::Sum
+            | Self::Reroute
             | Self::Logic { .. }
             | Self::CreateOutline { .. } => {}
             Self::NodeGroup(data) => {
@@ -3700,7 +3758,11 @@ impl NodeParams {
                 min.to_bits().hash(state);
                 max.to_bits().hash(state);
             }
-            Self::Output | Self::Sum | Self::GroupInput | Self::GroupOutput => {}
+            Self::Output
+            | Self::Sum
+            | Self::Reroute
+            | Self::GroupInput
+            | Self::GroupOutput => {}
             Self::Boolean { value } => value.hash(state),
             Self::Compare {
                 data_type,
@@ -3976,6 +4038,7 @@ impl NodeParams {
         match self {
             Self::Output
             | Self::Sum
+            | Self::Reroute
             | Self::NodeGroup(_)
             | Self::GroupInput
             | Self::GroupOutput
@@ -4103,6 +4166,7 @@ impl NodeParams {
             Self::Custom(custom) => custom.param_defs.iter().any(|d| d.key == key),
             Self::Output
             | Self::Sum
+            | Self::Reroute
             | Self::NodeGroup(_)
             | Self::GroupInput
             | Self::GroupOutput
@@ -6011,6 +6075,7 @@ impl NodeParams {
             (
                 Self::Output
                 | Self::Sum
+                | Self::Reroute
                 | Self::NodeGroup(_)
                 | Self::GroupInput
                 | Self::GroupOutput
@@ -6144,10 +6209,14 @@ impl NodePayload {
     /// Initial world-unit card height matching `NodeCard` content layout at `1.0x`.
     /// Refined at runtime via `Session::set_node_measured_height`.
     pub fn computed_height(params: &NodeParams, collapsed: bool) -> f32 {
+        if params.kind() == NodeKind::Reroute {
+            return 24.0;
+        }
         if collapsed {
             return 38.0;
         }
         match params.kind() {
+            NodeKind::Reroute => 24.0,
             NodeKind::Value
             | NodeKind::Output
             | NodeKind::Sum
@@ -6264,6 +6333,11 @@ impl NodePayload {
     /// Image Output also clamps and locks height. Other kinds ignore `height`.
     /// Does not change `content_scale` or `params`.
     pub fn set_frame_size(&mut self, width: f32, height: f32) {
+        if self.kind() == NodeKind::Reroute {
+            self.width = 24.0;
+            self.height = 24.0;
+            return;
+        }
         let min_width = self.kind().default_width();
         self.width = clamp_finite(width, min_width, Self::MAX_WIDTH, min_width);
         self.width_locked = true;

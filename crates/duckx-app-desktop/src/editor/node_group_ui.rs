@@ -1348,7 +1348,11 @@ impl Editor {
                     theme,
                 ));
             }
-            SocketType::Image | SocketType::Path | SocketType::Object | SocketType::Style => {
+            SocketType::Image
+            | SocketType::Path
+            | SocketType::Object
+            | SocketType::Style
+            | SocketType::Any => {
                 col = col.child(
                     div().pt(px(2.0)).child(
                         UiText::new("Connected via socket wire on the node card.")

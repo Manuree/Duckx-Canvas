@@ -52,6 +52,62 @@ impl Editor {
         self.open_output_picker(id, None, cx);
     }
 
+    /// Compact follow [`ObjectBar`] for a single selected [`NodeKind::Reroute`] hub.
+    pub(crate) fn reroute_bar(
+        &self,
+        id: ObjectId,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let doc = self.session.document();
+        let has_input = doc.connection_to_input(id, SocketKey::INPUT).is_some();
+        let has_outputs = doc
+            .connections_from(id)
+            .iter()
+            .any(|(_, conn)| conn.from_socket == SocketKey::OUTPUT);
+        let view_rename = cx.entity();
+        let view_disc = cx.entity();
+        let view_dissolve = cx.entity();
+        ObjectBar::empty()
+            .id("reroute-object-bar")
+            .theme(theme.clone())
+            .density(density)
+            .section([
+                ObjectBarItem::icon_button("reroute-rename", "pencil")
+                    .tooltip("Rename Reroute")
+                    .on_click(move |window, cx| {
+                        view_rename.update(cx, |this, cx| {
+                            this.begin_node_name_edit(id, window, cx);
+                        });
+                    }),
+                ObjectBarItem::icon_button("reroute-disconnect-in", "plug-x")
+                    .disabled(!has_input)
+                    .tooltip("Disconnect Input")
+                    .tooltip_description("Detach input wire while keeping all outgoing wires")
+                    .on_click(move |_, cx| {
+                        view_disc.update(cx, |this, cx| {
+                            this.disconnect_socket_wires(id, SocketDir::In, SocketKey::INPUT, cx);
+                        });
+                    }),
+                ObjectBarItem::icon_button("reroute-dissolve", "arrows-join-2")
+                    .disabled(!has_input || !has_outputs)
+                    .tooltip("Dissolve Reroute")
+                    .tooltip_description("Remove hub and reconnect wires directly")
+                    .on_click(move |_, cx| {
+                        view_dissolve.update(cx, |this, cx| {
+                            if this
+                                .session
+                                .exec(duckx_core::DissolveReroute { id })
+                                .is_done()
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }),
+            ])
+    }
+
     /// Fixed top-docked `ObjectBar` when the Node tool (`O`) is active.
     pub(crate) fn node_tool_bar(
         &self,

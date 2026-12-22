@@ -115,6 +115,15 @@ pub(super) fn object_info_details(
                 rows.push(("Size".into(), format!("{width} × {height}").into()));
             }
         }
+        Some(Payload::CodeBlock(code)) => {
+            let lang_id = duckx_core::normalize_code_language(code.language.as_ref());
+            let label = duckx_core::CODE_LANGUAGES
+                .iter()
+                .find(|info| info.id == lang_id)
+                .map(|info| info.label)
+                .unwrap_or(code.language.as_ref());
+            rows.push(("Language".into(), label.to_string().into()));
+        }
         Some(Payload::Svg(svg)) => {
             rows.push((
                 "Size".into(),
@@ -203,38 +212,6 @@ fn payload_display_name(payload: Option<&Payload>) -> Option<String> {
     };
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-pub(super) fn is_dropped_text_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "rs" | "js"
-            | "jsx"
-            | "ts"
-            | "tsx"
-            | "py"
-            | "json"
-            | "toml"
-            | "yaml"
-            | "yml"
-            | "html"
-            | "css"
-            | "scss"
-            | "sql"
-            | "sh"
-            | "txt"
-            | "c"
-            | "cpp"
-            | "h"
-            | "hpp"
-            | "java"
-            | "go"
-            | "rb"
-            | "php"
-            | "xml"
-            | "kt"
-            | "swift"
-    )
 }
 
 pub(super) fn placed_box(
@@ -445,6 +422,8 @@ pub(super) fn cancel_pending_draft(
     if matches!(
         drag,
         Some(Drag::BoxDraft(_))
+            | Some(Drag::Point(_))
+            | Some(Drag::PointTransform(_))
             | Some(Drag::Ink(_))
             | Some(Drag::InkErase)
             | Some(Drag::LineDraft(_))

@@ -33,6 +33,7 @@ fn format_for_path(path: &Path) -> Result<ImageFormat, String> {
     match ext.to_ascii_lowercase().as_str() {
         "gif" => Ok(ImageFormat::Gif),
         "ico" => Ok(ImageFormat::Ico),
+        "ff" => Ok(ImageFormat::Farbfeld),
         _ => Err(format!("Unsupported image format .{ext}")),
     }
 }
@@ -141,6 +142,12 @@ impl Editor {
             "exr"
         } else if has_extra || duckx_render::is_tiff_bytes(&bytes) {
             "tif"
+        } else if duckx_core::is_tga_bytes(&bytes) {
+            "tga"
+        } else if bytes.starts_with(b"qoif") {
+            "qoi"
+        } else if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+            "hdr"
         } else {
             "png"
         };

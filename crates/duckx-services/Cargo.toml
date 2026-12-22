@@ -21,7 +21,7 @@ serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
 ocrs = { version = "0.14", optional = true }
 rten = { version = "0.28", features = ["rten_format"], optional = true }
-image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"], optional = true }
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr", "tga", "hdr", "qoi", "pnm", "ff", "dds"], optional = true }
 
 [lints]
 workspace = true

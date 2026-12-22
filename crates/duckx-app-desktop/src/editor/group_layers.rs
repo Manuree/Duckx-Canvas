@@ -519,14 +519,35 @@ impl Editor {
 
         let scroll_max_h = (geometry.size.height - px(110.0)).max(px(140.0));
         let scroll_body = div()
-            .id("group-layers-scroll")
+            .relative()
             .w_full()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .max_h(scroll_max_h)
-            .overflow_y_scroll()
-            .track_scroll(&self.group_layers.scroll)
-            .child(tree_col);
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("group-layers-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .max_h(scroll_max_h)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.group_layers.scroll)
+                    .on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    })
+                    .child(tree_col),
+            )
+            .child(
+                gpui_duckx::ScrollEdgeFade::vertical(&self.group_layers.scroll)
+                    .surface(gpui_duckx::SurfaceKind::Modal)
+                    .theme(theme.clone())
+                    .density(density),
+            );
 
         let body = Column::new()
             .fill()

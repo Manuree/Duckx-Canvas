@@ -1292,13 +1292,13 @@ impl RenderOnce for AssetsPanel {
                         .child(body),
                 )
                 .child(
-                    Scrollbar::vertical("assets-panel-body-scrollbar", &body_scroll)
+                    gpui_duckx_primitives::ScrollEdgeFade::vertical(&body_scroll)
+                        .surface(SurfaceKind::Floating)
                         .theme(theme.clone())
                         .density(density),
                 )
                 .child(
-                    gpui_duckx_primitives::ScrollEdgeFade::vertical(&body_scroll)
-                        .surface(SurfaceKind::Panel)
+                    Scrollbar::vertical("assets-panel-body-scrollbar", &body_scroll)
                         .theme(theme.clone())
                         .density(density),
                 )
@@ -1685,7 +1685,11 @@ struct RecentDocsSpec<'a> {
     density: Density,
 }
 
-fn render_recent_documents_body(spec: RecentDocsSpec<'_>) -> AnyElement {
+fn render_recent_documents_body(
+    spec: RecentDocsSpec<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let RecentDocsSpec {
         scroll_id,
         row_id_prefix,
@@ -1715,17 +1719,29 @@ fn render_recent_documents_body(spec: RecentDocsSpec<'_>) -> AnyElement {
             .into_any_element();
     }
 
+    let handle = scroll_handle.unwrap_or_else(|| {
+        window
+            .use_keyed_state(
+                SharedString::from(format!("{scroll_id}-handle")),
+                cx,
+                |_, _| ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone()
+    });
     let mut list_scroll = div()
         .id(scroll_id)
         .w_full()
         .max_h(px(220.0))
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&handle)
+        .on_scroll(|_, window, cx| {
+            cx.stop_propagation();
+            window.refresh();
+        })
         .flex()
         .flex_col();
-    if let Some(handle) = scroll_handle {
-        list_scroll = list_scroll.track_scroll(&handle);
-    }
     list_scroll = list_scroll.children(recent.into_iter().enumerate().map(|(ix, entry)| {
         let missing = entry.missing;
         let id = entry.id;
@@ -1821,25 +1837,41 @@ fn render_recent_documents_body(spec: RecentDocsSpec<'_>) -> AnyElement {
                 .fill_width()
                 .theme(theme.clone())
                 .density(density)
-                .child(list_scroll),
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(list_scroll)
+                        .child(
+                            gpui_duckx_primitives::ScrollEdgeFade::vertical(&handle)
+                                .surface(SurfaceKind::Field)
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                ),
         )
         .into_any_element()
 }
 
 impl RenderOnce for NewDocumentModal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let body = render_recent_documents_body(RecentDocsSpec {
-            scroll_id: "new-document-recent-scroll",
-            row_id_prefix: "new-doc-recent",
-            heading: "OPEN RECENT",
-            empty_text: "No recent files. Start a new blank document or open an existing .duckx file.",
-            recent: self.recent,
-            scroll_handle: self.scroll_handle,
-            on_open_recent: self.on_open_recent,
-            theme: &theme,
-            density,
-        });
+        let body = render_recent_documents_body(
+            RecentDocsSpec {
+                scroll_id: "new-document-recent-scroll",
+                row_id_prefix: "new-doc-recent",
+                heading: "OPEN RECENT",
+                empty_text: "No recent files. Start a new blank document or open an existing .duckx file.",
+                recent: self.recent,
+                scroll_handle: self.scroll_handle,
+                on_open_recent: self.on_open_recent,
+                theme: &theme,
+                density,
+            },
+            window,
+            cx,
+        );
 
         let mut cancel_btn = Button::new("Cancel")
             .id("new-doc-cancel")
@@ -1971,19 +2003,23 @@ impl Default for OpenDocumentModal {
 }
 
 impl RenderOnce for OpenDocumentModal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let body = render_recent_documents_body(RecentDocsSpec {
-            scroll_id: "open-document-recent-scroll",
-            row_id_prefix: "open-doc-recent",
-            heading: "RECENT FILES",
-            empty_text: "No recent files. Open an existing .duckx file from disk.",
-            recent: self.recent,
-            scroll_handle: self.scroll_handle,
-            on_open_recent: self.on_open_recent,
-            theme: &theme,
-            density,
-        });
+        let body = render_recent_documents_body(
+            RecentDocsSpec {
+                scroll_id: "open-document-recent-scroll",
+                row_id_prefix: "open-doc-recent",
+                heading: "RECENT FILES",
+                empty_text: "No recent files. Open an existing .duckx file from disk.",
+                recent: self.recent,
+                scroll_handle: self.scroll_handle,
+                on_open_recent: self.on_open_recent,
+                theme: &theme,
+                density,
+            },
+            window,
+            cx,
+        );
 
         let mut cancel_btn = Button::new("Cancel")
             .id("open-doc-cancel")

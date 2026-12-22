@@ -42,9 +42,7 @@ pub fn is_exr_bytes(bytes: &[u8]) -> bool {
 
 /// Reads pixel `(width, height)` from any supported image format including multi-channel TIFF/EXR.
 pub fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
-    if let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()
-        && let Ok(dims) = reader.into_dimensions()
-    {
+    if let Some(dims) = duckx_core::image_dimensions_from_bytes(bytes) {
         return Some(dims);
     }
     if is_tiff_bytes(bytes)
@@ -62,7 +60,7 @@ pub fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Decodes any supported image format, preserving extra channels on TIFF and EXR files.
+/// Decodes any supported image format, preserving extra channels on TIFF, EXR, and PSD/PSB files.
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     if is_tiff_bytes(bytes) {
         return decode_tiff(bytes);
@@ -70,20 +68,54 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     if is_exr_bytes(bytes) {
         return decode_exr(bytes);
     }
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-    let rgba_img = img.to_rgba8();
-    Ok(DecodedImage::new_rgba(
-        rgba_img.width(),
-        rgba_img.height(),
-        Arc::<[u8]>::from(rgba_img.into_raw()),
-    ))
+    if duckx_core::is_psd_bytes(bytes) {
+        return crate::formats::psd::decode_psd(bytes);
+    }
+    if duckx_core::is_sgi_bytes(bytes) {
+        return crate::formats::sgi::decode_sgi(bytes);
+    }
+    if duckx_core::is_dpx_bytes(bytes) {
+        return crate::formats::dpx::decode_dpx(bytes);
+    }
+    if duckx_core::is_cineon_bytes(bytes) {
+        return crate::formats::dpx::decode_cineon(bytes);
+    }
+    if duckx_core::is_pfm_bytes(bytes) {
+        return crate::formats::pfm::decode_pfm(bytes);
+    }
+    if duckx_core::is_dds_bytes(bytes) {
+        return crate::formats::dds::decode_dds(bytes);
+    }
+    match image::load_from_memory(bytes) {
+        Ok(img) => {
+            let rgba_img = img.to_rgba8();
+            Ok(DecodedImage::new_rgba(
+                rgba_img.width(),
+                rgba_img.height(),
+                Arc::<[u8]>::from(rgba_img.into_raw()),
+            ))
+        }
+        Err(first_err) => {
+            if duckx_core::is_tga_bytes(bytes) {
+                let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Tga)
+                    .map_err(|e| format!("TGA decode failed: {e}"))?;
+                let rgba_img = img.to_rgba8();
+                return Ok(DecodedImage::new_rgba(
+                    rgba_img.width(),
+                    rgba_img.height(),
+                    Arc::<[u8]>::from(rgba_img.into_raw()),
+                ));
+            }
+            Err(first_err.to_string())
+        }
+    }
 }
 
 // ============================================================================
 // Photoshop Image Resource Block (TIFF Tag 34377) parsing for custom channel names
 // ============================================================================
 
-fn parse_photoshop_channel_irb(data: &[u8]) -> Vec<String> {
+pub(crate) fn parse_photoshop_channel_irb(data: &[u8]) -> Vec<String> {
     let mut ascii_names: Option<Vec<String>> = None;
     let mut unicode_names: Option<Vec<String>> = None;
     let mut pos = 0usize;
@@ -450,7 +482,7 @@ fn decompress_tiff_chunk(data: &[u8], compression: u16, expected: usize) -> Opti
     }
 }
 
-fn decode_packbits(src: &[u8], expected: usize) -> Option<Vec<u8>> {
+pub(crate) fn decode_packbits(src: &[u8], expected: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(expected);
     let mut i = 0usize;
     while i < src.len() && out.len() < expected {
@@ -1113,14 +1145,7 @@ fn inspect_exr_reader<R: Read + std::io::Seek>(reader: R) -> Option<ImageMetadat
     })
 }
 
-fn inspect_standard_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Option<ImageMetadata> {
-    use image::ImageDecoder;
-    let reader = image::ImageReader::new(reader).with_guessed_format().ok()?;
-    let format = reader.format()?;
-    let decoder = reader.into_decoder().ok()?;
-    let dimensions = decoder.dimensions();
-    let color = decoder.color_type();
-
+fn metadata_from_color_type(format: &'static str, dimensions: (u32, u32), color: image::ColorType) -> ImageMetadata {
     let (base_channels, base_channel_count, has_alpha, bits_per_channel, is_float) = match color {
         image::ColorType::L8 => ("Gray", 1, false, Some(8), false),
         image::ColorType::L16 => ("Gray", 1, false, Some(16), false),
@@ -1140,9 +1165,8 @@ fn inspect_standard_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Op
             false,
         ),
     };
-
-    Some(ImageMetadata {
-        format: image_format_label(format),
+    ImageMetadata {
+        format,
         dimensions,
         base_channels,
         base_channel_count,
@@ -1150,7 +1174,29 @@ fn inspect_standard_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Op
         bits_per_channel,
         is_float,
         extra_channels: Vec::new(),
-    })
+    }
+}
+
+fn inspect_standard_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Option<ImageMetadata> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(reader).with_guessed_format().ok()?;
+    let format = reader.format()?;
+    let decoder = reader.into_decoder().ok()?;
+    Some(metadata_from_color_type(
+        image_format_label(format),
+        decoder.dimensions(),
+        decoder.color_type(),
+    ))
+}
+
+fn inspect_tga_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Option<ImageMetadata> {
+    use image::ImageDecoder;
+    let decoder = image::codecs::tga::TgaDecoder::new(reader).ok()?;
+    Some(metadata_from_color_type(
+        "TGA",
+        decoder.dimensions(),
+        decoder.color_type(),
+    ))
 }
 
 /// Inspects image format, dimensions, bit depth, and channels from headers only.
@@ -1165,27 +1211,91 @@ pub fn inspect_image_metadata(bytes: &[u8]) -> Option<ImageMetadata> {
     {
         return Some(meta);
     }
-    inspect_standard_reader(Cursor::new(bytes))
+    if duckx_core::is_psd_bytes(bytes)
+        && let Some(meta) = crate::formats::psd::inspect_psd_bytes(bytes)
+    {
+        return Some(meta);
+    }
+    if duckx_core::is_sgi_bytes(bytes)
+        && let Some(meta) = crate::formats::sgi::inspect_sgi_bytes(bytes)
+    {
+        return Some(meta);
+    }
+    if duckx_core::is_dpx_bytes(bytes)
+        && let Some(meta) = crate::formats::dpx::inspect_dpx_bytes(bytes)
+    {
+        return Some(meta);
+    }
+    if duckx_core::is_cineon_bytes(bytes)
+        && let Some(meta) = crate::formats::dpx::inspect_cineon_bytes(bytes)
+    {
+        return Some(meta);
+    }
+    if duckx_core::is_pfm_bytes(bytes)
+        && let Some(meta) = crate::formats::pfm::inspect_pfm_bytes(bytes)
+    {
+        return Some(meta);
+    }
+    if duckx_core::is_dds_bytes(bytes)
+        && let Some(meta) = crate::formats::dds::inspect_dds_bytes(bytes)
+    {
+        return Some(meta);
+    }
+    if let Some(meta) = inspect_standard_reader(Cursor::new(bytes)) {
+        return Some(meta);
+    }
+    if duckx_core::is_tga_bytes(bytes) {
+        return inspect_tga_reader(Cursor::new(bytes));
+    }
+    None
 }
 
 /// Inspects image format, dimensions, bit depth, and channels from a file path
 /// using buffered header reads without loading pixel data into memory.
 pub fn inspect_image_metadata_from_path(path: &std::path::Path) -> Option<ImageMetadata> {
-    use std::io::BufReader;
+    use std::io::{BufReader, Seek};
     let mut file = std::fs::File::open(path).ok()?;
-    let mut magic = [0u8; 4];
-    let read_len = file.read(&mut magic).ok()?;
-    let magic = &magic[..read_len];
-    use std::io::Seek;
+    let mut header = [0u8; 2048];
+    let read_len = file.read(&mut header).ok()?;
+    let header = &header[..read_len];
     file.seek(std::io::SeekFrom::Start(0)).ok()?;
 
-    if is_tiff_bytes(magic) {
+    if is_tiff_bytes(header) {
         return inspect_tiff_reader(BufReader::new(file));
     }
-    if is_exr_bytes(magic) {
+    if is_exr_bytes(header) {
         return inspect_exr_reader(BufReader::new(file));
     }
-    inspect_standard_reader(BufReader::new(file))
+    if duckx_core::is_psd_bytes(header) {
+        return crate::formats::psd::inspect_psd_bytes(header);
+    }
+    if duckx_core::is_sgi_bytes(header) {
+        return crate::formats::sgi::inspect_sgi_bytes(header);
+    }
+    if duckx_core::is_dpx_bytes(header) {
+        return crate::formats::dpx::inspect_dpx_bytes(header);
+    }
+    if duckx_core::is_cineon_bytes(header) {
+        return crate::formats::dpx::inspect_cineon_bytes(header);
+    }
+    if duckx_core::is_pfm_bytes(header) {
+        return crate::formats::pfm::inspect_pfm_bytes(header);
+    }
+    if duckx_core::is_dds_bytes(header) {
+        return crate::formats::dds::inspect_dds_bytes(header);
+    }
+    if let Some(meta) = inspect_standard_reader(BufReader::new(file)) {
+        return Some(meta);
+    }
+    let is_tga_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tga"));
+    if is_tga_ext || duckx_core::is_tga_bytes(header) {
+        let file = std::fs::File::open(path).ok()?;
+        return inspect_tga_reader(BufReader::new(file));
+    }
+    None
 }
 
 #[cfg(test)]

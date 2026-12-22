@@ -235,6 +235,7 @@ impl Editor {
         // 1. Committed Bezier wires (painted behind cards; red on hover or slash intersection).
         let moving_wire = self.wire_move_band();
         let drag_insert_wire = self.drag_splice_wire();
+        let slash_mode = self.active_wire_slash_mode();
         let mut insert_marker: Option<(Point<Pixels>, Point<Pixels>)> = None;
         for pass_front in [false, true] {
             for (cid, conn) in doc.iter_connections() {
@@ -264,6 +265,7 @@ impl Editor {
                     sock_color.opacity(0.35)
                 };
                 let is_cut_hit = front
+                    && slash_mode == Some(super::super::nodes::WireSlashMode::Cut)
                     && self
                         .nodes
                         .wire_cut
@@ -316,8 +318,10 @@ impl Editor {
             } => {
                 if let Some(from_bounds) = object_screen_bounds(doc, viewport, *source) {
                     let from_sockets = object_sockets_ui(doc, *source);
-                    let from_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                    let from_pt = node_wire_anchor(
+                        doc,
                         from_bounds,
+                        *source,
                         SocketDirectionUi::Output,
                         &from_sockets,
                         out_key.as_ref(),
@@ -352,8 +356,10 @@ impl Editor {
                     object_screen_bounds(doc, viewport, *target),
                 ) {
                     let from_sockets = object_sockets_ui(doc, *source);
-                    let from_pt = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                    let from_pt = node_wire_anchor(
+                        doc,
                         from_bounds,
+                        *source,
                         SocketDirectionUi::Output,
                         &from_sockets,
                         out_key.as_ref(),
@@ -432,8 +438,10 @@ impl Editor {
                         continue;
                     };
                     let from_sockets = object_sockets_ui(doc, conn.from_object);
-                    let Some(from_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                    let Some(from_pt) = node_wire_anchor(
+                        doc,
                         from_bounds,
+                        conn.from_object,
                         SocketDirectionUi::Output,
                         &from_sockets,
                         conn.from_socket.as_str(),
@@ -441,8 +449,10 @@ impl Editor {
                     ) else {
                         continue;
                     };
-                    let Some(to_pt) = gpui_duckx::socket_wire_anchor_by_key_with_width(
+                    let Some(to_pt) = node_wire_anchor(
+                        doc,
                         ghost,
+                        source,
                         SocketDirectionUi::Input,
                         &ghost_sockets,
                         conn.to_socket.as_str(),
@@ -865,22 +875,175 @@ impl Editor {
             layer = layer.child(menu);
         }
 
-        // 6. Red dashed wire-cutting slash line + `x` indicator.
+        // 6. Wire-slash overlay (red cut line + `×`, or accent Reroute bundle line + live dot previews).
         if let Some((cut_start, cut_end)) = self
             .nodes
             .wire_cut
             .as_ref()
             .and_then(NodeWireCut::preview_segment)
         {
-            layer = layer.child(
-                WireCutOverlay::new(cut_start, cut_end)
-                    .theme(theme.clone())
-                    .density(density),
-            );
+            if slash_mode == Some(super::super::nodes::WireSlashMode::Reroute) {
+                layer = layer.child(
+                    WireCutOverlay::new(cut_start, cut_end)
+                        .color(theme.accent)
+                        .icon("circle-dot")
+                        .theme(theme.clone())
+                        .density(density),
+                );
+                let start_v = Vec2::new(cut_start.x.as_f32(), cut_start.y.as_f32());
+                let end_v = Vec2::new(cut_end.x.as_f32(), cut_end.y.as_f32());
+                let scaled = if (zoom - 1.0).abs() > 1e-4 {
+                    theme.scaled(zoom)
+                } else {
+                    theme.clone()
+                };
+                let dot_d = (24.0 * zoom).max(10.0);
+                let core_d = (dot_d * 0.5).max(5.0);
+                let border_w = (1.5 * zoom).clamp(1.0, 2.5);
+                let sizes = theme.control_sizes(density);
+                let med_pad = theme.frame.padding(gpui_duckx::FrameTier::Medium);
+                let med_radius = theme.frame.radius(gpui_duckx::FrameTier::Medium);
+                let badge_gap = theme.frame.gap(gpui_duckx::FrameTier::Large);
+                let badge_outer_h = sizes.chip + med_pad * 2.0 + 2.0;
+                for preview in self.compute_reroute_slash_bundles(start_v, end_v) {
+                    let dot_color = socket_type_to_ui(preview.ty).color(theme);
+                    let marker = div()
+                        .absolute()
+                        .left(preview.screen_center.x - px(dot_d * 0.5))
+                        .top(preview.screen_center.y - px(dot_d * 0.5))
+                        .size(px(dot_d))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui_duckx::to_hsla(scaled.panel.bg))
+                        .border(px(border_w))
+                        .border_color(gpui_duckx::to_hsla(dot_color))
+                        .shadow(gpui_duckx::elevation_shadows(
+                            &scaled,
+                            gpui_duckx::Elevation::Dock,
+                        ))
+                        .child(
+                            div()
+                                .size(px(core_d))
+                                .rounded_full()
+                                .bg(gpui_duckx::to_hsla(dot_color)),
+                        );
+                    layer = layer.child(marker);
+                    if preview.connections.len() > 1 {
+                        let count_label = format!("{}", preview.connections.len());
+                        layer = layer.child(
+                            div()
+                                .absolute()
+                                .left(preview.screen_center.x + px(dot_d * 0.5 + badge_gap))
+                                .top(preview.screen_center.y - px(badge_outer_h * 0.5))
+                                .flex()
+                                .flex_none()
+                                .p(px(med_pad))
+                                .rounded(px(med_radius))
+                                .bg(gpui_duckx::to_hsla(theme.panel.bg))
+                                .border_1()
+                                .border_color(gpui_duckx::to_hsla(dot_color))
+                                .shadow(gpui_duckx::elevation_shadows(
+                                    theme,
+                                    gpui_duckx::Elevation::Dock,
+                                ))
+                                .child(
+                                    gpui_duckx::Badge::new(count_label)
+                                        .color(dot_color)
+                                        .filled(true)
+                                        .mono()
+                                        .theme(theme.clone())
+                                        .density(density),
+                                ),
+                        );
+                    }
+                }
+            } else {
+                layer = layer.child(
+                    WireCutOverlay::new(cut_start, cut_end)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
         }
 
         if let Some(plug) = self.socket_plug_overlay(theme) {
             layer = layer.child(plug);
+        }
+
+        if is_hover_wire
+            && self.drag.is_none()
+            && self.inline_edit.target.is_none()
+            && self.session.context().mode() == duckx_core::EditorMode::Object
+            && self.menu.is_none()
+            && self.nodes.param_context_menu.is_none()
+            && self.nodes.output_popover.is_none()
+            && self.nodes.color_ramp_tools_popover.is_none()
+            && self.nodes.place_picker.is_none()
+            && self.nodes.wire_move_picker.is_none()
+            && !self.chrome.settings_open
+            && !self.chrome.new_doc_modal_open
+            && !self.chrome.open_doc_modal_open
+            && let Some(cid) = self.nodes.hovered_wire
+            && let Some(conn) = doc.connection(cid)
+            && in_isolation_scope(conn.from_object)
+            && in_isolation_scope(conn.to_object)
+            && in_front(conn.from_object)
+            && in_front(conn.to_object)
+            && let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn)
+        {
+            let from_socket = socket_display_label(doc, conn.from_object, conn.from_socket);
+            let to_socket = socket_display_label(doc, conn.to_object, conn.to_socket);
+            let from_color = doc
+                .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                .map(|d| socket_type_to_ui(d.ty).color(theme))
+                .unwrap_or_else(|| theme.wire());
+            let to_color = doc
+                .get_socket(conn.to_object, conn.to_socket, SocketDir::In)
+                .map(|d| socket_type_to_ui(d.ty).color(theme))
+                .unwrap_or(from_color);
+            let insets =
+                canvas_safe_insets(theme, density, docked_bar, assets_open, !assets_open, true);
+            let safe = Bounds::new(
+                point(insets.left, insets.top),
+                size(
+                    (stage_size.width - insets.left - insets.right).max(px(0.0)),
+                    (stage_size.height - insets.top - insets.bottom).max(px(0.0)),
+                ),
+            );
+            let cursor = self
+                .nodes
+                .hovered_wire_cursor
+                .unwrap_or_else(|| wire_bezier_point(from_pt, to_pt, 0.5));
+            let placement = wire_tooltip_placement(
+                cursor,
+                stage_size,
+                safe,
+                wire_tooltip_height(theme, density),
+            );
+            let mut tip_wrap = div().absolute().top(placement.top);
+            tip_wrap = match placement.horizontal {
+                WireTooltipHorizontal::Left(x) => tip_wrap.left(x),
+                WireTooltipHorizontal::Right(r) => tip_wrap.right(r),
+            };
+            layer = layer.child(
+                tip_wrap.child(
+                    WireTooltip::new(
+                        SharedString::from(format!(
+                            "wire-tooltip-{}-{}",
+                            cid.index(),
+                            cid.generation()
+                        )),
+                        from_socket,
+                        to_socket,
+                    )
+                    .from_color(from_color)
+                    .to_color(to_color)
+                    .theme(theme.clone())
+                    .density(density),
+                ),
+            );
         }
 
         Some(layer.into_any_element())

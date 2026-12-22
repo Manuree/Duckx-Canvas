@@ -14,7 +14,7 @@ gpui-duckx.workspace = true
 duckx-core.workspace = true
 duckx-render.workspace = true
 duckx-services.workspace = true
-image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr"] }
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr", "tga", "hdr", "qoi", "pnm", "ff", "dds"] }
 smallvec.workspace = true
 log.workspace = true
 env_logger.workspace = true

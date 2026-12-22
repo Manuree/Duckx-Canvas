@@ -1306,13 +1306,13 @@ pub(super) fn library_scrollable_body(
                         .child(content),
                 )
                 .child(
-                    Scrollbar::vertical(scrollbar_id, handle)
+                    gpui_duckx::ScrollEdgeFade::vertical(handle)
+                        .surface(SurfaceKind::Floating)
                         .theme(theme.clone())
                         .density(density),
                 )
                 .child(
-                    gpui_duckx::ScrollEdgeFade::vertical(handle)
-                        .surface(SurfaceKind::Field)
+                    Scrollbar::vertical(scrollbar_id, handle)
                         .theme(theme.clone())
                         .density(density),
                 ),

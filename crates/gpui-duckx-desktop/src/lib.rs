@@ -13,6 +13,7 @@ pub mod canvas_document;
 pub mod canvas_scheduled_tasks;
 pub mod canvas_todo;
 pub mod clamped_image;
+mod code_highlight;
 pub mod context_menu;
 pub mod dialog_host;
 pub mod flow;
@@ -86,11 +87,12 @@ pub use nodes::{
     DrivenBadge, NODE_COLLAPSED_ZOOM_THRESHOLD, NodeConnectFlow, NodeFlowTargetAction,
     NodeSocketOverlay, NodeWireCut, SocketDefUi, SocketDirectionUi, SocketPicker, SocketStack,
     SocketTypeUi, WIRE_CUT_MIN_SLASH_PX, WIRE_HIT_TOLERANCE_PX, WireCutOverlay, WirePreview,
-    socket_picker_at_cursor, socket_picker_height, socket_picker_position, socket_stack_bounds,
+    WireTooltip, WireTooltipHorizontal, WireTooltipPlacement, socket_picker_at_cursor,
+    socket_picker_height, socket_picker_position, socket_stack_bounds,
     socket_stack_bounds_with_width, socket_stack_size, socket_stack_size_with_width,
     socket_wire_anchor, socket_wire_anchor_by_key, socket_wire_anchor_by_key_with_width,
     socket_wire_anchor_with_width, wire_bezier_controls, wire_bezier_point, wire_hit_test,
-    wire_intersects_segment,
+    wire_intersects_segment, wire_segment_intersection, wire_tooltip_height, wire_tooltip_placement,
 };
 pub use object_bar::{
     ObjectBar, ObjectBarFollow, ObjectBarFollowLayout, ObjectBarPlacement, ObjectBarProps,

@@ -69,7 +69,7 @@ impl OneShot for SetPathFromBase {
     }
 }
 
-fn execute_set_path(
+pub(super) fn execute_set_path(
     session: &mut Session,
     id: ObjectId,
     path: VectorPath,
@@ -856,7 +856,7 @@ fn valid_anchor(path: &VectorPath, anchor: AnchorRef) -> bool {
         .is_some_and(|sp| anchor.anchor < sp.points.len())
 }
 
-fn unique_valid_anchors(path: &VectorPath, points: &[AnchorRef]) -> Vec<AnchorRef> {
+pub(super) fn unique_valid_anchors(path: &VectorPath, points: &[AnchorRef]) -> Vec<AnchorRef> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for &p in points {

@@ -44,11 +44,22 @@ pub enum RasterFormat {
     Jpeg,
     WebP,
     Bmp,
+    Tga,
+    Qoi,
+    Tiff,
 }
 
 impl RasterFormat {
     /// Display order for menus and pickers.
-    pub const ALL: [Self; 4] = [Self::Png, Self::Jpeg, Self::WebP, Self::Bmp];
+    pub const ALL: [Self; 7] = [
+        Self::Png,
+        Self::Jpeg,
+        Self::WebP,
+        Self::Bmp,
+        Self::Tga,
+        Self::Qoi,
+        Self::Tiff,
+    ];
 
     /// Human-readable label shown in the context submenu and status toasts.
     pub fn label(self) -> &'static str {
@@ -57,6 +68,9 @@ impl RasterFormat {
             Self::Jpeg => "JPEG",
             Self::WebP => "WebP",
             Self::Bmp => "BMP",
+            Self::Tga => "TGA",
+            Self::Qoi => "QOI",
+            Self::Tiff => "TIFF",
         }
     }
 
@@ -67,6 +81,9 @@ impl RasterFormat {
             Self::Jpeg => "jpg",
             Self::WebP => "webp",
             Self::Bmp => "bmp",
+            Self::Tga => "tga",
+            Self::Qoi => "qoi",
+            Self::Tiff => "tif",
         }
     }
 
@@ -77,6 +94,9 @@ impl RasterFormat {
             Self::Jpeg => "rasterize:jpg",
             Self::WebP => "rasterize:webp",
             Self::Bmp => "rasterize:bmp",
+            Self::Tga => "rasterize:tga",
+            Self::Qoi => "rasterize:qoi",
+            Self::Tiff => "rasterize:tif",
         }
     }
 
@@ -87,6 +107,9 @@ impl RasterFormat {
             "rasterize:jpg" => Some(Self::Jpeg),
             "rasterize:webp" => Some(Self::WebP),
             "rasterize:bmp" => Some(Self::Bmp),
+            "rasterize:tga" => Some(Self::Tga),
+            "rasterize:qoi" => Some(Self::Qoi),
+            "rasterize:tif" | "rasterize:tiff" => Some(Self::Tiff),
             _ => None,
         }
     }
@@ -98,6 +121,9 @@ impl RasterFormat {
             Self::Jpeg => "file-type-jpg",
             Self::WebP => "photo",
             Self::Bmp => "file-type-bmp",
+            Self::Tga => "photo",
+            Self::Qoi => "photo",
+            Self::Tiff => "layers-subtract",
         }
     }
 
@@ -114,6 +140,9 @@ impl RasterFormat {
             Self::Jpeg => OutputImageFormat::Jpeg,
             Self::WebP => OutputImageFormat::WebP,
             Self::Bmp => OutputImageFormat::Bmp,
+            Self::Tga => OutputImageFormat::Tga,
+            Self::Qoi => OutputImageFormat::Qoi,
+            Self::Tiff => OutputImageFormat::Tiff,
         };
         crate::image_export::encode_image(
             &decoded,
@@ -2376,13 +2405,12 @@ mod tests {
 
         for format in RasterFormat::ALL {
             let out = rasterize_items(std::slice::from_ref(&item), format, &[]).unwrap();
-            let decoded = image::load_from_memory(&out.encoded_bytes)
-                .unwrap_or_else(|err| panic!("failed decoding {format:?}: {err}"))
-                .to_rgba8();
-            assert_eq!(decoded.dimensions(), (out.pixel_width, out.pixel_height));
+            let decoded = crate::decode_image_bytes(&out.encoded_bytes)
+                .unwrap_or_else(|err| panic!("failed decoding {format:?}: {err}"));
+            assert_eq!((decoded.width, decoded.height), (out.pixel_width, out.pixel_height));
 
             // Top-left pixel `(0, 0)` is outside the triangle.
-            let corner = decoded.get_pixel(0, 0).0;
+            let corner = &decoded.rgba[0..4];
             if format == RasterFormat::Jpeg {
                 assert!(
                     corner[0] > 245 && corner[1] > 245 && corner[2] > 245,

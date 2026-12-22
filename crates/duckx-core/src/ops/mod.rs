@@ -23,6 +23,7 @@ mod node;
 mod nudge;
 mod paste;
 mod path;
+mod path_points;
 mod rename;
 mod reorder;
 mod result;
@@ -46,8 +47,8 @@ pub use bento::ApplyTransforms;
 pub use bookmark::SetBookmark;
 pub use comic_grid::{AssignComicPanelImages, SetComicGrid};
 pub use connect::{
-    ConnectSockets, DisconnectSockets, MoveConnection, MoveConnectionSource, PlaceNodeOnWire,
-    RewireSocket,
+    ConnectSockets, DisconnectSockets, DissolveReroute, MoveConnection, MoveConnectionSource,
+    PlaceNodeOnWire, RerouteBundleSpec, RewireSocket, SpliceReroutesOnWires,
 };
 pub use copy_files::SetCopyFiles;
 pub use delete::{DeleteObjectIds, DeleteObjects};
@@ -77,6 +78,12 @@ pub use path::{
     AlignPathPoints, ConvertSvgToPaths, ConvertTextToPaths, DistributePathPoints, MakeCompoundPath,
     MergePathPoints, OutlineStroke, PathfinderApply, PathfinderOp, ReleaseCompoundPath, SetPath,
     SetPathFillRule, SetPathFromBase, TextPathReplacement,
+};
+pub use path_points::{
+    DeletePathPoints, DeletePathPointsResult, DeletePointsOutcome, PastePathSubpaths,
+    TransformPathPoints, delete_path_points_from, extract_path_subpaths_world,
+    extract_sibling_path_snap_geometries, hit_path_fill_contours, path_contours_fill_contains,
+    path_points_world_aabb, transform_path_points, world_subpath_to_local,
 };
 pub use rename::RenameObject;
 pub use reorder::{ReorderObjectIds, ReorderSelection, StackMove};

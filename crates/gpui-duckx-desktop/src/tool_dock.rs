@@ -636,15 +636,15 @@ impl RenderOnce for ToolDock {
                 .w_full()
                 .gap(px(theme.frame.gap(FrameTier::Large)))
                 .when(self.fill_height, |d| {
-                    d.flex_1()
-                        .min_h(px(0.0))
-                        .overflow_y_scroll()
-                        .on_scroll(|_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                    d.flex_1().min_h(px(0.0)).overflow_y_scroll()
                 })
                 .when_some(self.max_height, |d, mh| d.max_h(mh).overflow_y_scroll())
-                .when_some(scroll_handle.as_ref(), |d, handle| d.track_scroll(handle));
+                .when_some(scroll_handle.as_ref(), |d, handle| {
+                    d.track_scroll(handle).on_scroll(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.refresh();
+                    })
+                });
 
             let last_ix = self.groups.len().saturating_sub(1);
             for (ix, grp) in self.groups.into_iter().enumerate() {

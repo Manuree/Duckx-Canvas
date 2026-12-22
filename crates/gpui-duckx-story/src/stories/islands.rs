@@ -20,9 +20,10 @@ use gpui_duckx::{
     RecentDocumentEntry, Row, ScaleHandle, SegmentedControl, SegmentedOption, SelectionHandle,
     SelectionMarquee, SelectionOverlay, Slider, SocketDefUi, SocketDirectionUi, SocketPicker,
     SocketTypeUi, SurfaceKind, Switch, Text, ToggleButton, ToolDock, WIRE_HIT_TOLERANCE_PX,
-    WindowTitleBar, WireCutOverlay, WirePreview, chrome_layout as layout,
-    desktop::selection::box_corners, hit_test_shapes, socket_picker_position,
-    socket_wire_anchor_by_key_with_width, to_hsla, wire_hit_test,
+    WindowTitleBar, WireCutOverlay, WirePreview, WireTooltip, WireTooltipHorizontal,
+    chrome_layout as layout, desktop::selection::box_corners, hit_test_shapes,
+    socket_picker_position, socket_wire_anchor_by_key_with_width, to_hsla, wire_bezier_point,
+    wire_hit_test, wire_tooltip_height, wire_tooltip_placement,
 };
 
 use crate::state::{NodeDemoWire, NodeObjDrag, StoryId};
@@ -681,6 +682,7 @@ pub fn render_object_bar(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyE
     )
     .icon("line")
     .integer()
+    .active(app.state.objbar_dash_open)
     .tooltip("Stroke width")
     .on_change(bind(cx, |this, v, _, cx| {
         this.state.island_object_bar.stroke_width = v;
@@ -1937,8 +1939,13 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
                     .map(|(ix, _, _, _)| *ix)
             };
             v_hover.update(cx, |this, cx| {
-                if this.state.node_demo_hovered_wire != next_hovered {
+                let next_cursor = next_hovered.map(|_| local);
+                if this.state.node_demo_hovered_wire != next_hovered
+                    || (next_hovered.is_some()
+                        && this.state.node_demo_hovered_wire_cursor != next_cursor)
+                {
                     this.state.node_demo_hovered_wire = next_hovered;
+                    this.state.node_demo_hovered_wire_cursor = next_cursor;
                     cx.notify();
                 }
             });
@@ -1946,8 +1953,11 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
         .on_hover(move |hovered, _, cx| {
             if !*hovered {
                 v_leave.update(cx, |this, cx| {
-                    if this.state.node_demo_hovered_wire.is_some() {
+                    if this.state.node_demo_hovered_wire.is_some()
+                        || this.state.node_demo_hovered_wire_cursor.is_some()
+                    {
                         this.state.node_demo_hovered_wire = None;
+                        this.state.node_demo_hovered_wire_cursor = None;
                         cx.notify();
                     }
                 });
@@ -2552,6 +2562,63 @@ pub fn render_nodes(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElemen
             WireCutOverlay::new(cut_start, cut_end)
                 .theme(theme.clone())
                 .density(density),
+        );
+    }
+
+    if is_idle
+        && !is_cutting
+        && !is_moving_node
+        && let Some(hovered_ix) = app.state.node_demo_hovered_wire
+        && let Some((_, w, from, to)) = rendered_wires.iter().find(|(ix, _, _, _)| *ix == hovered_ix)
+    {
+        let from_socket = OBJ_SPECS[w.source_obj]
+            .outputs
+            .iter()
+            .find(|(k, _, _, _)| *k == w.out_key.as_ref())
+            .map(|(_, label, _, _)| *label)
+            .unwrap_or(w.out_key.as_ref());
+        let to_socket = OBJ_SPECS[w.target_obj]
+            .inputs
+            .iter()
+            .find(|(k, _, _, _)| *k == w.in_key.as_ref())
+            .map(|(_, label, _, _)| *label)
+            .unwrap_or(w.in_key.as_ref());
+        let wire_color = w.ty.color(theme);
+        let stage_size = stage_bounds_cell
+            .get()
+            .map(|b| b.size)
+            .unwrap_or_else(|| size(px(800.0), px(stage_h)));
+        let safe = Bounds::new(point(px(8.0), px(8.0)), size(
+            (stage_size.width - px(16.0)).max(px(0.0)),
+            (stage_size.height - px(16.0)).max(px(0.0)),
+        ));
+        let cursor = app
+            .state
+            .node_demo_hovered_wire_cursor
+            .unwrap_or_else(|| wire_bezier_point(*from, *to, 0.5));
+        let placement = wire_tooltip_placement(
+            cursor,
+            stage_size,
+            safe,
+            wire_tooltip_height(theme, density),
+        );
+        let mut tip_wrap = div().absolute().top(placement.top);
+        tip_wrap = match placement.horizontal {
+            WireTooltipHorizontal::Left(x) => tip_wrap.left(x),
+            WireTooltipHorizontal::Right(r) => tip_wrap.right(r),
+        };
+        unified_stage = unified_stage.child(
+            tip_wrap.child(
+                WireTooltip::new(
+                    SharedString::from(format!("story-wire-tooltip-{hovered_ix}")),
+                    from_socket,
+                    to_socket,
+                )
+                .from_color(wire_color)
+                .to_color(wire_color)
+                .theme(theme.clone())
+                .density(density),
+            ),
         );
     }
 

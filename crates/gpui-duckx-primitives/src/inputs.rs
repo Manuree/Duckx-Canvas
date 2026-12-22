@@ -1,17 +1,19 @@
 //! Input primitives: Switch, Checkbox, ToggleButton, SegmentedControl, Slider, NumberInput, VectorInput, TextInput (DESIGN.md §9.1).
 
-use std::cell::Cell;
-use std::ops::RangeInclusive;
+use std::cell::{Cell, RefCell};
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
     AnimationExt as _, AnimationPhase, App, Bounds, ClipboardItem, Context, CursorStyle,
-    DragMoveEvent, ElementId, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    DragMoveEvent, ElementId, Entity, FocusHandle, Font, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Render, RenderOnce, SharedString, Styled, Window,
     canvas, div, px, relative,
 };
-use gpui_duckx_theme::{Color, Density, FrameTier, TextSize, Theme};
+use gpui_duckx_theme::{
+    Color, Density, FrameTier, MONO_FONT_FAMILY, TextSize, Theme, UI_FONT_FAMILY,
+};
 
 use crate::button::{Button, ButtonSize};
 use crate::feedback::Tooltip;
@@ -20,6 +22,10 @@ use crate::motion::SpringPreset;
 use crate::number_scrub::{self, scrub_delta, scrub_multiplier};
 use crate::panel::Frame;
 use crate::text::Text;
+use crate::text_edit_line::{
+    EditableLine, LineAlign, LineDragHandler, LineEditSelection, LineLayoutCache,
+    clamp_char_boundary, word_range_at,
+};
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla};
 
 #[derive(Clone)]
@@ -1125,8 +1131,8 @@ struct NumberInputState {
     fallback_focus: FocusHandle,
     editing: bool,
     draft: String,
-    cursor: usize,
-    selected_all: bool,
+    selection: LineEditSelection,
+    layout: Rc<RefCell<LineLayoutCache>>,
     invalid: bool,
     dirty: bool,
 }
@@ -1137,26 +1143,26 @@ impl NumberInputState {
             fallback_focus: cx.focus_handle(),
             editing: false,
             draft: String::new(),
-            cursor: 0,
-            selected_all: false,
+            selection: LineEditSelection::default(),
+            layout: Rc::new(RefCell::new(LineLayoutCache::new())),
             invalid: false,
             dirty: false,
         }
     }
 
     fn begin(&mut self, initial: String) {
-        let len = initial.len();
         self.editing = true;
         self.draft = initial;
-        self.cursor = len;
-        self.selected_all = len > 0;
+        self.selection.select_all(&self.draft);
+        self.selection.is_selecting = false;
+        self.selection.scroll_x = 0.0;
         self.invalid = false;
         self.dirty = false;
     }
 
     fn reset(&mut self) {
         self.editing = false;
-        self.selected_all = false;
+        self.selection = LineEditSelection::default();
         self.invalid = false;
         self.dirty = false;
     }
@@ -1233,29 +1239,17 @@ fn parse_number_draft(raw: &str, unit: &str, min: f32, max: f32) -> Option<f32> 
     val.is_finite().then(|| val.clamp(min, max))
 }
 
-fn clamp_char_boundary(s: &str, idx: usize) -> usize {
-    let mut pos = idx.min(s.len());
-    while pos > 0 && !s.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    pos
-}
-
-fn insert_number_text(
+fn insert_number_text_range(
     draft: &str,
-    cursor: usize,
-    selected_all: bool,
+    range: Range<usize>,
     incoming: &str,
     unit: &str,
     allow_negative: bool,
     allow_decimal: bool,
 ) -> Option<(String, usize)> {
-    let (base, idx) = if selected_all {
-        ("", 0)
-    } else {
-        (draft, clamp_char_boundary(draft, cursor))
-    };
-    let (prefix, suffix) = (&base[..idx], &base[idx..]);
+    let start = clamp_char_boundary(draft, range.start.min(range.end));
+    let end = clamp_char_boundary(draft, range.start.max(range.end));
+    let (prefix, suffix) = (&draft[..start], &draft[end..]);
     let source = if incoming.len() > 1 {
         strip_trailing_unit(incoming, unit)
     } else {
@@ -1290,6 +1284,25 @@ fn insert_number_text(
     let next = format!("{prefix}{inserted}{suffix}");
     let next_cursor = prefix.len() + inserted.len();
     Some((next, next_cursor))
+}
+
+#[cfg(test)]
+fn insert_number_text(
+    draft: &str,
+    cursor: usize,
+    selected_all: bool,
+    incoming: &str,
+    unit: &str,
+    allow_negative: bool,
+    allow_decimal: bool,
+) -> Option<(String, usize)> {
+    let range = if selected_all {
+        0..draft.len()
+    } else {
+        let idx = clamp_char_boundary(draft, cursor);
+        idx..idx
+    };
+    insert_number_text_range(draft, range, incoming, unit, allow_negative, allow_decimal)
 }
 
 fn commit_and_exit_number_edit(ctx: &NumberKeyContext, window: &mut Window, cx: &mut App) {
@@ -1428,9 +1441,9 @@ fn handle_number_key_down(
                 .unwrap_or(ctx.fallback_val);
             let next = normalize_number_value(base + delta, ctx.min, ctx.max, ctx.allow_decimal);
             let formatted = format_number_draft(next, ctx.precision);
-            s.cursor = formatted.len();
+            let len = formatted.len();
             s.draft = formatted;
-            s.selected_all = false;
+            s.selection.move_to(len, &s.draft);
             s.invalid = false;
             s.dirty = false;
             cx.notify();
@@ -1445,8 +1458,8 @@ fn handle_number_key_down(
     if primary_mod && key.eq_ignore_ascii_case("a") {
         cx.stop_propagation();
         ctx.state.update(cx, |s, cx| {
-            if !s.draft.is_empty() && !s.selected_all {
-                s.selected_all = true;
+            if !s.draft.is_empty() {
+                s.selection.select_all(&s.draft);
                 cx.notify();
             }
         });
@@ -1454,7 +1467,14 @@ fn handle_number_key_down(
     }
 
     if primary_mod && key.eq_ignore_ascii_case("c") {
-        let text = ctx.state.read(cx).draft.clone();
+        let text = {
+            let s = ctx.state.read(cx);
+            if !s.selection.is_empty() {
+                s.selection.selected_text(&s.draft).to_string()
+            } else {
+                s.draft.clone()
+            }
+        };
         if !text.is_empty() {
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1464,10 +1484,9 @@ fn handle_number_key_down(
 
     if primary_mod && key.eq_ignore_ascii_case("x") {
         let cut = ctx.state.update(cx, |s, cx| {
-            if s.selected_all && !s.draft.is_empty() {
-                let text = std::mem::take(&mut s.draft);
-                s.cursor = 0;
-                s.selected_all = false;
+            if !s.selection.is_empty() {
+                let text = s.selection.selected_text(&s.draft).to_string();
+                s.draft = s.selection.replace_selection(&s.draft, "");
                 s.invalid = false;
                 s.dirty = true;
                 cx.notify();
@@ -1487,18 +1506,17 @@ fn handle_number_key_down(
         cx.stop_propagation();
         if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
             ctx.state.update(cx, |s, cx| {
-                if let Some((next, cur)) = insert_number_text(
+                s.selection.clamp(&s.draft);
+                if let Some((next, cur)) = insert_number_text_range(
                     &s.draft,
-                    s.cursor,
-                    s.selected_all,
+                    s.selection.range.clone(),
                     &clip,
                     &ctx.unit,
                     allow_negative,
                     ctx.allow_decimal,
                 ) {
                     s.draft = next;
-                    s.cursor = cur;
-                    s.selected_all = false;
+                    s.selection.move_to(cur, &s.draft);
                     s.invalid = false;
                     s.dirty = true;
                     cx.notify();
@@ -1511,31 +1529,13 @@ fn handle_number_key_down(
     if key == "backspace" || key == "delete" {
         cx.stop_propagation();
         ctx.state.update(cx, |s, cx| {
-            if s.selected_all {
-                s.draft.clear();
-                s.cursor = 0;
-                s.selected_all = false;
-                s.invalid = false;
-                s.dirty = true;
-                cx.notify();
-                return;
-            }
-            let cur = clamp_char_boundary(&s.draft, s.cursor);
-            if key == "backspace" {
-                if primary_mod {
-                    if cur > 0 {
-                        s.draft.drain(..cur);
-                        s.cursor = 0;
-                        s.dirty = true;
-                    }
-                } else if let Some((prev, _)) = s.draft[..cur].char_indices().next_back() {
-                    s.draft.remove(prev);
-                    s.cursor = prev;
-                    s.dirty = true;
-                }
-            } else if cur < s.draft.len() {
-                s.draft.remove(cur);
-                s.cursor = cur;
+            let next = if key == "backspace" {
+                s.selection.delete_backward(&s.draft, primary_mod)
+            } else {
+                s.selection.delete_forward(&s.draft, primary_mod)
+            };
+            if let Some(next_draft) = next {
+                s.draft = next_draft;
                 s.dirty = true;
             }
             s.invalid = false;
@@ -1547,40 +1547,8 @@ fn handle_number_key_down(
     if matches!(key, "left" | "right" | "home" | "end") {
         cx.stop_propagation();
         ctx.state.update(cx, |s, cx| {
-            let cur = clamp_char_boundary(&s.draft, s.cursor);
-            match key {
-                "left" => {
-                    if s.selected_all {
-                        s.selected_all = false;
-                        s.cursor = 0;
-                    } else {
-                        s.cursor = s.draft[..cur]
-                            .char_indices()
-                            .next_back()
-                            .map_or(0, |(i, _)| i);
-                    }
-                }
-                "right" => {
-                    if s.selected_all {
-                        s.selected_all = false;
-                        s.cursor = s.draft.len();
-                    } else {
-                        s.cursor = s.draft[cur..]
-                            .chars()
-                            .next()
-                            .map_or(s.draft.len(), |c| cur + c.len_utf8());
-                    }
-                }
-                "home" => {
-                    s.selected_all = false;
-                    s.cursor = 0;
-                }
-                "end" => {
-                    s.selected_all = false;
-                    s.cursor = s.draft.len();
-                }
-                _ => {}
-            }
+            s.selection
+                .handle_nav_key(key, mods.shift, primary_mod, &s.draft);
             cx.notify();
         });
         return;
@@ -1594,18 +1562,17 @@ fn handle_number_key_down(
     {
         cx.stop_propagation();
         ctx.state.update(cx, |s, cx| {
-            if let Some((next, cur)) = insert_number_text(
+            s.selection.clamp(&s.draft);
+            if let Some((next, cur)) = insert_number_text_range(
                 &s.draft,
-                s.cursor,
-                s.selected_all,
+                s.selection.range.clone(),
                 ch,
                 &ctx.unit,
                 allow_negative,
                 ctx.allow_decimal,
             ) {
                 s.draft = next;
-                s.cursor = cur;
-                s.selected_all = false;
+                s.selection.move_to(cur, &s.draft);
                 s.invalid = false;
                 s.dirty = true;
                 cx.notify();
@@ -1877,20 +1844,30 @@ impl RenderOnce for NumberInput {
             }
         }
 
-        let (is_editing, draft, cursor, selected_all, is_invalid) = edit_state
+        let (is_editing, draft, selection, layout_cache, is_invalid) = edit_state
             .as_ref()
             .filter(|_| can_edit)
             .map(|st| {
                 let s = st.read(cx);
+                let mut sel = s.selection.clone();
+                sel.clamp(&s.draft);
                 (
                     s.editing,
                     s.draft.clone(),
-                    s.cursor,
-                    s.selected_all,
+                    sel,
+                    s.layout.clone(),
                     s.invalid,
                 )
             })
-            .unwrap_or((false, String::new(), 0, false, false));
+            .unwrap_or_else(|| {
+                (
+                    false,
+                    String::new(),
+                    LineEditSelection::default(),
+                    Rc::new(RefCell::new(LineLayoutCache::new())),
+                    false,
+                )
+            });
 
         let border = if is_driven {
             theme.node.driven_fg.opacity(0.6)
@@ -1958,64 +1935,61 @@ impl RenderOnce for NumberInput {
                 field = field.child(Text::new(lbl).xs().muted().nowrap().theme(theme.clone()));
             }
 
-            let caret = || {
-                div()
-                    .w(px(1.5))
-                    .h(caret_h)
-                    .flex_shrink_0()
-                    .bg(to_hsla(theme.accent))
+            let drag_handler = edit_state.as_ref().map(|st| {
+                let st_check = st.clone();
+                let st_sel = st.clone();
+                let st_end = st.clone();
+                LineDragHandler {
+                    is_selecting: Rc::new(move |cx| st_check.read(cx).selection.is_selecting),
+                    on_select_index: Rc::new(move |idx, _, cx| {
+                        st_sel.update(cx, |s, cx| {
+                            s.selection.select_to(idx, &s.draft);
+                            cx.notify();
+                        });
+                    }),
+                    on_end_select: Rc::new(move |_, cx| {
+                        st_end.update(cx, |s, _| s.selection.is_selecting = false);
+                    }),
+                }
+            });
+            let on_scroll_change = edit_state.as_ref().map(|st| {
+                let st_scroll = st.clone();
+                Rc::new(move |sx: f32, cx: &mut App| {
+                    st_scroll.update(cx, |s, _| s.selection.scroll_x = sx);
+                }) as Rc<dyn Fn(f32, &mut App)>
+            });
+
+            let draft_shared: SharedString = draft.into();
+            let line = EditableLine {
+                logical: draft_shared.clone(),
+                display: draft_shared,
+                placeholder: SharedString::default(),
+                masked: false,
+                font: Font {
+                    family: MONO_FONT_FAMILY.into(),
+                    ..Default::default()
+                },
+                font_size: px(theme.typography.size(TextSize::Md)),
+                text_color: to_hsla(theme.text.primary),
+                placeholder_color: to_hsla(theme.text.muted),
+                selection_bg: to_hsla(theme.accent.opacity(0.24)),
+                selection_radius: px(theme.frame.radius_min),
+                caret_color: to_hsla(theme.accent),
+                caret_height: caret_h,
+                align: LineAlign::Center,
+                focused: true,
+                selection,
+                layout_cache: layout_cache.clone(),
+                on_scroll_change,
+                drag_handler,
             };
 
-            let mut value_row = div()
+            let value_row = div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .overflow_hidden();
-
-            if draft.is_empty() {
-                value_row = value_row.child(caret());
-            } else if selected_all {
-                value_row = value_row.child(
-                    div()
-                        .rounded(px(theme.frame.radius_min))
-                        .bg(to_hsla(theme.accent.opacity(0.24)))
-                        .child(
-                            Text::new(draft)
-                                .md()
-                                .mono()
-                                .primary()
-                                .nowrap()
-                                .theme(theme.clone()),
-                        ),
-                );
-            } else {
-                let pos = clamp_char_boundary(&draft, cursor);
-                let (before, after) = draft.split_at(pos);
-                if !before.is_empty() {
-                    value_row = value_row.child(
-                        Text::new(before.to_string())
-                            .md()
-                            .mono()
-                            .primary()
-                            .nowrap()
-                            .theme(theme.clone()),
-                    );
-                }
-                value_row = value_row.child(caret());
-                if !after.is_empty() {
-                    value_row = value_row.child(
-                        Text::new(after.to_string())
-                            .md()
-                            .mono()
-                            .primary()
-                            .nowrap()
-                            .theme(theme.clone()),
-                    );
-                }
-            }
+                .h_full()
+                .overflow_hidden()
+                .child(line);
 
             field = field.child(value_row);
 
@@ -2026,6 +2000,7 @@ impl RenderOnce for NumberInput {
             if let (Some(handle), Some(st)) = (active_focus, edit_state) {
                 let focus_target = handle.clone();
                 let mouse_state = st.clone();
+                let hit_cache = layout_cache;
                 let key_ctx = NumberKeyContext {
                     state: st,
                     focus_handle: handle.clone(),
@@ -2046,8 +2021,17 @@ impl RenderOnce for NumberInput {
                         cx.stop_propagation();
                         window.focus(&focus_target, cx);
                         mouse_state.update(cx, |s, cx| {
-                            s.selected_all = ev.click_count >= 2 && !s.draft.is_empty();
-                            s.cursor = s.draft.len();
+                            let idx = hit_cache.borrow().hit_test_x(ev.position.x, &s.draft, false);
+                            if ev.click_count >= 2 {
+                                s.selection.select_all(&s.draft);
+                                s.selection.is_selecting = false;
+                            } else if ev.modifiers.shift {
+                                s.selection.select_to(idx, &s.draft);
+                                s.selection.is_selecting = true;
+                            } else {
+                                s.selection.move_to(idx, &s.draft);
+                                s.selection.is_selecting = true;
+                            }
                             cx.notify();
                         });
                     })
@@ -2812,15 +2796,29 @@ type VoidCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 struct TextInputState {
     fallback_focus: FocusHandle,
-    selected_all: bool,
+    was_focused: bool,
+    selection: LineEditSelection,
+    layout: Rc<RefCell<LineLayoutCache>>,
+    pending_edit: Option<(String, String, LineEditSelection)>,
 }
 
 impl TextInputState {
     fn new(cx: &mut Context<Self>) -> Self {
         Self {
             fallback_focus: cx.focus_handle(),
-            selected_all: false,
+            was_focused: false,
+            selection: LineEditSelection::default(),
+            layout: Rc::new(RefCell::new(LineLayoutCache::new())),
+            pending_edit: None,
         }
+    }
+
+    fn reset_selection(&mut self) {
+        self.was_focused = false;
+        self.selection.is_selecting = false;
+        self.selection.move_to(0, "");
+        self.selection.scroll_x = 0.0;
+        self.pending_edit = None;
     }
 }
 
@@ -3000,19 +2998,42 @@ impl RenderOnce for TextInput {
         let is_focused = active_focus.as_ref().is_some_and(|h| h.is_focused(window))
             || self.force_state == Some(InteractionState::Active);
 
-        if let Some(ref st) = edit_state
-            && (!is_focused || !interactive)
-            && st.read(cx).selected_all
-        {
-            st.update(cx, |s, _| s.selected_all = false);
+        if let Some(ref st) = edit_state {
+            st.update(cx, |s, _| {
+                if let Some((prev_val, expected_val, prev_sel)) = s.pending_edit.take()
+                    && self.value.as_ref() != expected_val
+                    && self.value.as_ref() == prev_val
+                {
+                    s.selection = prev_sel;
+                }
+                if is_focused && interactive && !s.was_focused {
+                    s.was_focused = true;
+                    if self.select_all_on_focus && !self.value.is_empty() {
+                        s.selection.select_all(&self.value);
+                    } else {
+                        s.selection.move_to(self.value.len(), &self.value);
+                    }
+                } else if (!is_focused || !interactive)
+                    && (s.was_focused || !s.selection.is_empty() || s.selection.is_selecting)
+                {
+                    s.reset_selection();
+                }
+                s.selection.clamp(&self.value);
+            });
         }
 
-        let selected_all = interactive
-            && is_focused
-            && !self.value.is_empty()
-            && edit_state
-                .as_ref()
-                .is_some_and(|st| st.read(cx).selected_all);
+        let (selection, layout_cache) = edit_state
+            .as_ref()
+            .map(|st| {
+                let s = st.read(cx);
+                (s.selection.clone(), s.layout.clone())
+            })
+            .unwrap_or_else(|| {
+                (
+                    LineEditSelection::default(),
+                    Rc::new(RefCell::new(LineLayoutCache::new())),
+                )
+            });
 
         let border = if is_driven {
             theme.node.driven_fg.opacity(0.6)
@@ -3086,65 +3107,81 @@ impl RenderOnce for TextInput {
             );
         }
 
-        let text_el = if self.value.is_empty() {
-            let mut t = Text::new(self.placeholder)
-                .size(text_size)
-                .muted()
-                .truncate()
-                .theme(theme.clone());
-            if self.mono {
-                t = t.mono();
-            }
-            t.into_any_element()
+        let display_value: SharedString = if self.masked {
+            SharedString::from("•".repeat(self.value.chars().count()))
         } else {
-            let display_value: SharedString = if self.masked {
-                SharedString::from("•".repeat(self.value.chars().count()))
+            self.value.clone()
+        };
+        let line_font = Font {
+            family: if self.mono {
+                MONO_FONT_FAMILY.into()
             } else {
-                self.value.clone()
-            };
-            let mut t = Text::new(display_value)
-                .size(text_size)
-                .color(if is_driven {
-                    theme.node.driven_fg
-                } else {
-                    theme.text.primary
-                })
-                .truncate()
-                .theme(theme.clone());
-            if self.mono {
-                t = t.mono();
-            }
-            if selected_all {
-                div()
-                    .rounded(px(theme.frame.radius_min))
-                    .bg(to_hsla(theme.accent.opacity(0.24)))
-                    .child(t)
-                    .into_any_element()
-            } else {
-                t.into_any_element()
-            }
+                UI_FONT_FAMILY.into()
+            },
+            ..Default::default()
+        };
+        let line_text_color = to_hsla(if is_driven {
+            theme.node.driven_fg
+        } else {
+            theme.text.primary
+        });
+        let show_editing = is_focused && !is_disabled && !is_driven;
+        let drag_handler = if interactive {
+            edit_state.as_ref().map(|st| {
+                let current_drag = current.clone();
+                let st_check = st.clone();
+                let st_sel = st.clone();
+                let st_end = st.clone();
+                LineDragHandler {
+                    is_selecting: Rc::new(move |cx| st_check.read(cx).selection.is_selecting),
+                    on_select_index: Rc::new(move |idx, _, cx| {
+                        st_sel.update(cx, |s, cx| {
+                            s.selection.select_to(idx, &current_drag);
+                            cx.notify();
+                        });
+                    }),
+                    on_end_select: Rc::new(move |_, cx| {
+                        st_end.update(cx, |s, _| s.selection.is_selecting = false);
+                    }),
+                }
+            })
+        } else {
+            None
+        };
+        let on_scroll_change = edit_state.as_ref().map(|st| {
+            let st_scroll = st.clone();
+            Rc::new(move |sx: f32, cx: &mut App| {
+                st_scroll.update(cx, |s, _| s.selection.scroll_x = sx);
+            }) as Rc<dyn Fn(f32, &mut App)>
+        });
+
+        let line = EditableLine {
+            logical: self.value.clone(),
+            display: display_value,
+            placeholder: self.placeholder,
+            masked: self.masked,
+            font: line_font,
+            font_size: px(theme.typography.size(text_size)),
+            text_color: line_text_color,
+            placeholder_color: to_hsla(theme.text.muted),
+            selection_bg: to_hsla(theme.accent.opacity(0.24)),
+            selection_radius: px(theme.frame.radius_min),
+            caret_color: to_hsla(theme.accent),
+            caret_height: caret_h,
+            align: LineAlign::Left,
+            focused: show_editing,
+            selection,
+            layout_cache: layout_cache.clone(),
+            on_scroll_change,
+            drag_handler,
         };
 
         let content_row = div()
             .flex_1()
             .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
+            .h_full()
             .overflow_hidden()
-            .child(text_el)
-            .when(
-                is_focused && !selected_all && !is_disabled && !is_driven,
-                |el| {
-                    el.child(
-                        div()
-                            .ml(px(1.0))
-                            .w(px(1.5))
-                            .h(caret_h)
-                            .bg(to_hsla(theme.accent)),
-                    )
-                },
-            );
+            .child(line);
 
         d = d.child(content_row);
 
@@ -3176,7 +3213,12 @@ impl RenderOnce for TextInput {
                         el.on_mouse_down(MouseButton::Left, move |_, w, cx| {
                             cx.stop_propagation();
                             if let Some(ref st) = clear_state {
-                                st.update(cx, |s, _| s.selected_all = false);
+                                st.update(cx, |s, _| {
+                                    s.selection.is_selecting = false;
+                                    s.selection.move_to(0, "");
+                                    s.selection.scroll_x = 0.0;
+                                    s.pending_edit = None;
+                                });
                             }
                             cb(String::new(), w, cx);
                         })
@@ -3201,7 +3243,9 @@ impl RenderOnce for TextInput {
                 let mouse_state = edit_state.clone();
                 let blur_state = edit_state.clone();
                 let select_on_focus = self.select_all_on_focus;
-                let value_empty = current.is_empty();
+                let current_for_mouse = current.clone();
+                let is_masked_mouse = self.masked;
+                let hit_cache = layout_cache;
                 let on_blur = self.on_blur;
                 let current_for_blur = current.clone();
 
@@ -3211,14 +3255,35 @@ impl RenderOnce for TextInput {
                         cx.stop_propagation();
                         let was_focused = focus_target.is_focused(window);
                         window.focus(&focus_target, cx);
-                        let should_select = !value_empty
-                            && (ev.click_count >= 2 || (!was_focused && select_on_focus));
                         if let Some(ref st) = mouse_state {
                             st.update(cx, |s, cx| {
-                                if s.selected_all != should_select {
-                                    s.selected_all = should_select;
-                                    cx.notify();
+                                s.was_focused = true;
+                                let idx = hit_cache.borrow().hit_test_x(
+                                    ev.position.x,
+                                    &current_for_mouse,
+                                    is_masked_mouse,
+                                );
+                                if (!was_focused && select_on_focus && !current_for_mouse.is_empty())
+                                    || ev.click_count >= 3
+                                {
+                                    s.selection.select_all(&current_for_mouse);
+                                    s.selection.is_selecting = false;
+                                } else if ev.click_count == 2 {
+                                    if is_masked_mouse {
+                                        s.selection.select_all(&current_for_mouse);
+                                    } else {
+                                        let range = word_range_at(&current_for_mouse, idx);
+                                        s.selection.select_range(range, &current_for_mouse);
+                                    }
+                                    s.selection.is_selecting = false;
+                                } else if ev.modifiers.shift && was_focused {
+                                    s.selection.select_to(idx, &current_for_mouse);
+                                    s.selection.is_selecting = true;
+                                } else {
+                                    s.selection.move_to(idx, &current_for_mouse);
+                                    s.selection.is_selecting = true;
                                 }
+                                cx.notify();
                             });
                         }
                     })
@@ -3226,10 +3291,8 @@ impl RenderOnce for TextInput {
                         if focus_out_handle.is_focused(window) {
                             if let Some(ref st) = blur_state {
                                 st.update(cx, |s, cx| {
-                                    if s.selected_all {
-                                        s.selected_all = false;
-                                        cx.notify();
-                                    }
+                                    s.reset_selection();
+                                    cx.notify();
                                 });
                             }
                             window.blur(cx);
@@ -3249,26 +3312,23 @@ impl RenderOnce for TextInput {
                 let key = ev.keystroke.key.as_str();
                 let mods = ev.keystroke.modifiers;
                 let primary_mod = mods.control || mods.platform;
-                let is_selected_all = key_state
-                    .as_ref()
-                    .is_some_and(|st| st.read(cx).selected_all);
 
-                let clear_selected_all = |notify: bool, cx: &mut App| {
+                let commit_edit = |next: String, prev_sel: LineEditSelection, window: &mut Window, cx: &mut App| {
                     if let Some(ref st) = key_state {
-                        st.update(cx, |s, cx| {
-                            if s.selected_all {
-                                s.selected_all = false;
-                                if notify {
-                                    cx.notify();
-                                }
-                            }
+                        st.update(cx, |s, _| {
+                            s.pending_edit = Some((current.clone(), next.clone(), prev_sel));
                         });
+                    }
+                    if let Some(ref cb) = on_change {
+                        cb(next, window, cx);
                     }
                 };
 
                 if key == "enter" {
                     cx.stop_propagation();
-                    clear_selected_all(false, cx);
+                    if let Some(ref st) = key_state {
+                        st.update(cx, |s, _| s.selection.is_selecting = false);
+                    }
                     if let Some(ref submit) = on_submit {
                         submit(current.clone(), window, cx);
                     }
@@ -3277,7 +3337,13 @@ impl RenderOnce for TextInput {
 
                 if key == "escape" {
                     cx.stop_propagation();
-                    clear_selected_all(false, cx);
+                    if let Some(ref st) = key_state {
+                        st.update(cx, |s, _| {
+                            s.selection.is_selecting = false;
+                            let cur = s.selection.cursor();
+                            s.selection.move_to(cur, &current);
+                        });
+                    }
                     if let Some(ref esc) = on_escape {
                         esc(window, cx);
                     } else {
@@ -3292,88 +3358,124 @@ impl RenderOnce for TextInput {
                         && let Some(ref st) = key_state
                     {
                         st.update(cx, |s, cx| {
-                            if !s.selected_all {
-                                s.selected_all = true;
-                                cx.notify();
-                            }
+                            s.selection.select_all(&current);
+                            cx.notify();
                         });
                     }
                     return;
                 }
 
                 if primary_mod && key.eq_ignore_ascii_case("c") {
-                    if !is_masked && is_selected_all && !current.is_empty() {
-                        cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(current.clone()));
+                    if !is_masked
+                        && let Some(ref st) = key_state
+                    {
+                        let selected = {
+                            let s = st.read(cx);
+                            (!s.selection.is_empty())
+                                .then(|| s.selection.selected_text(&current).to_string())
+                        };
+                        if let Some(selected) = selected {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        }
                     }
                     return;
                 }
 
                 if primary_mod && key.eq_ignore_ascii_case("x") {
-                    if is_selected_all && !current.is_empty() {
-                        cx.stop_propagation();
-                        if !is_masked {
-                            cx.write_to_clipboard(ClipboardItem::new_string(current.clone()));
-                        }
-                        clear_selected_all(false, cx);
-                        if let Some(ref cb) = on_change {
-                            cb(String::new(), window, cx);
+                    if let Some(ref st) = key_state {
+                        let cut = st.update(cx, |s, _| {
+                            s.selection.clamp(&current);
+                            if s.selection.is_empty() {
+                                return None;
+                            }
+                            let prev_sel = s.selection.clone();
+                            let selected = s.selection.selected_text(&current).to_string();
+                            let next = s.selection.replace_selection(&current, "");
+                            Some((selected, next, prev_sel))
+                        });
+                        if let Some((selected, next, prev_sel)) = cut {
+                            cx.stop_propagation();
+                            if !is_masked {
+                                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                            }
+                            commit_edit(next, prev_sel, window, cx);
                         }
                     }
                     return;
                 }
 
                 if primary_mod && key.eq_ignore_ascii_case("v") {
-                    let Some(ref cb) = on_change else {
+                    if on_change.is_none() {
                         return;
-                    };
+                    }
                     if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
                         cx.stop_propagation();
                         let sanitized = clip.replace("\r\n", " ").replace(['\r', '\n'], " ");
-                        let next = if is_selected_all {
-                            sanitized
+                        let (next, prev_sel) = if let Some(ref st) = key_state {
+                            st.update(cx, |s, _| {
+                                s.selection.clamp(&current);
+                                let prev = s.selection.clone();
+                                let next = s.selection.replace_selection(&current, &sanitized);
+                                (next, prev)
+                            })
                         } else {
                             let mut next = current.clone();
                             next.push_str(&sanitized);
-                            next
+                            (next, LineEditSelection::default())
                         };
-                        clear_selected_all(false, cx);
-                        cb(next, window, cx);
+                        commit_edit(next, prev_sel, window, cx);
                     }
                     return;
                 }
 
                 if key == "backspace" || key == "delete" {
-                    let Some(ref cb) = on_change else {
+                    if on_change.is_none() {
                         return;
-                    };
+                    }
                     cx.stop_propagation();
-                    if is_selected_all {
-                        clear_selected_all(false, cx);
-                        cb(String::new(), window, cx);
+                    let edit = if let Some(ref st) = key_state {
+                        st.update(cx, |s, _| {
+                            s.selection.clamp(&current);
+                            let prev = s.selection.clone();
+                            let next = if key == "backspace" {
+                                s.selection.delete_backward(&current, primary_mod)
+                            } else {
+                                s.selection.delete_forward(&current, primary_mod)
+                            };
+                            next.map(|n| (n, prev))
+                        })
                     } else if key == "backspace" {
-                        if primary_mod {
-                            cb(String::new(), window, cx);
-                        } else {
-                            let mut next = current.clone();
-                            next.pop();
-                            cb(next, window, cx);
-                        }
+                        let mut next = current.clone();
+                        next.pop();
+                        Some((next, LineEditSelection::default()))
+                    } else {
+                        None
+                    };
+                    if let Some((next, prev_sel)) = edit {
+                        commit_edit(next, prev_sel, window, cx);
                     }
                     return;
                 }
 
                 if matches!(key, "left" | "right" | "home" | "end") {
-                    if is_selected_all {
-                        cx.stop_propagation();
-                        clear_selected_all(true, cx);
+                    if matches!(key, "home" | "end") && current.is_empty() && !mods.shift {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if let Some(ref st) = key_state {
+                        st.update(cx, |s, cx| {
+                            s.selection
+                                .handle_nav_key(key, mods.shift, primary_mod, &current);
+                            cx.notify();
+                        });
                     }
                     return;
                 }
 
-                let Some(ref cb) = on_change else {
+                if on_change.is_none() {
                     return;
-                };
+                }
                 if !mods.control
                     && !mods.platform
                     && !mods.alt
@@ -3381,15 +3483,19 @@ impl RenderOnce for TextInput {
                     && !ch.chars().any(|c| c.is_control())
                 {
                     cx.stop_propagation();
-                    let next = if is_selected_all {
-                        ch.clone()
+                    let (next, prev_sel) = if let Some(ref st) = key_state {
+                        st.update(cx, |s, _| {
+                            s.selection.clamp(&current);
+                            let prev = s.selection.clone();
+                            let next = s.selection.replace_selection(&current, ch);
+                            (next, prev)
+                        })
                     } else {
                         let mut next = current.clone();
                         next.push_str(ch);
-                        next
+                        (next, LineEditSelection::default())
                     };
-                    clear_selected_all(false, cx);
-                    cb(next, window, cx);
+                    commit_edit(next, prev_sel, window, cx);
                 }
             });
         }

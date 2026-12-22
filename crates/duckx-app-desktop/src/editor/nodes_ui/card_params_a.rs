@@ -614,10 +614,26 @@ impl Editor {
                         let mut opt = DropdownOption::new(fmt.as_str(), fmt.label())
                             .icon(fmt.icon())
                             .trailing(format!(".{}", fmt.extension()));
-                        if fmt == OutputImageFormat::Tiff {
-                            opt = opt.description("Multi-channel · Custom alpha");
-                        } else if fmt == OutputImageFormat::Exr {
-                            opt = opt.description("HDR · Custom channels");
+                        match fmt {
+                            OutputImageFormat::Tiff => {
+                                opt = opt.description("Multi-channel · Custom alpha");
+                            }
+                            OutputImageFormat::Exr => {
+                                opt = opt.description("HDR · Custom channels");
+                            }
+                            OutputImageFormat::Tga => {
+                                opt = opt.description("Targa · Game textures");
+                            }
+                            OutputImageFormat::Qoi => {
+                                opt = opt.description("Fast lossless RGBA");
+                            }
+                            OutputImageFormat::Hdr => {
+                                opt = opt.description("Radiance RGBE · HDRI");
+                            }
+                            OutputImageFormat::Pnm => {
+                                opt = opt.description("Netpbm · PPM / PAM");
+                            }
+                            _ => {}
                         }
                         opt
                     })

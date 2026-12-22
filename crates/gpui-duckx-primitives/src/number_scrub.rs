@@ -241,9 +241,7 @@ mod windows {
     pub(super) fn flush_warp() {
         let point = SESSION.with(|slot| {
             let mut guard = slot.borrow_mut();
-            let Some(session) = guard.as_mut() else {
-                return None;
-            };
+            let session = guard.as_mut()?;
             session.flush_queued = false;
             session.pending_warp.take()
         });

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, IntoElement, MouseButton, Pixels, Point, SharedString,
+    AnyElement, App, ElementId, FocusHandle, IntoElement, Pixels, Point, SharedString,
     Window, div, px,
 };
 use gpui_duckx_primitives::{
@@ -778,47 +778,57 @@ impl ObjectBarNumber {
                 .density(density);
 
             if let Some(ic) = leading_icon {
-                let icon_color = if self.active && !self.disabled {
-                    theme.accent
+                if let Some(cb) = icon_click {
+                    let mut icon_btn = Button::icon_square(ic)
+                        .id(ElementId::Name(icon_id))
+                        .small()
+                        .selected(self.active)
+                        .disabled(self.disabled)
+                        .driven(is_driven)
+                        .on_click(move |w, cx| cb(w, cx))
+                        .theme(theme.clone())
+                        .density(density);
+                    if let Some(tip_title) = tooltip_title {
+                        icon_btn = icon_btn.tooltip(tip_title);
+                    }
+                    if let Some(tip_desc) = tooltip_description {
+                        icon_btn = icon_btn.tooltip_description(tip_desc);
+                    }
+                    row = row.child(icon_btn);
                 } else {
-                    theme.text.secondary
-                };
-                let mut icon_wrap = div()
-                    .id(icon_id)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(self.disabled, |d| d.opacity(0.42))
-                    .when(!self.disabled && !is_driven, |d| {
-                        d.when_some(icon_click, |el, cb| {
-                            el.cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    cb(w, cx);
-                                })
-                        })
-                    })
-                    .child(
-                        Icon::new(ic)
-                            .size(px(density.sizes().icon_small))
-                            .color(icon_color)
-                            .theme(theme.clone()),
-                    );
-                if let Some(tip_title) = tooltip_title {
-                    let tip_desc = tooltip_description;
-                    let tip_theme = theme.clone();
-                    icon_wrap = icon_wrap.tooltip(move |_, cx| {
-                        let mut t = Tooltip::new(tip_title.clone())
-                            .theme(tip_theme.clone())
-                            .density(density);
-                        if let Some(ref d) = tip_desc {
-                            t = t.description(d.clone());
-                        }
-                        t.into_view(cx)
-                    });
+                    let icon_color = if self.active && !self.disabled {
+                        theme.accent
+                    } else {
+                        theme.text.secondary
+                    };
+                    let mut icon_wrap = div()
+                        .id(icon_id)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(self.disabled, |d| d.opacity(0.42))
+                        .child(
+                            Icon::new(ic)
+                                .size(px(density.sizes().icon_small))
+                                .color(icon_color)
+                                .theme(theme.clone()),
+                        );
+                    if let Some(tip_title) = tooltip_title {
+                        let tip_desc = tooltip_description;
+                        let tip_theme = theme.clone();
+                        icon_wrap = icon_wrap.tooltip(move |_, cx| {
+                            let mut t = Tooltip::new(tip_title.clone())
+                                .theme(tip_theme.clone())
+                                .density(density);
+                            if let Some(ref d) = tip_desc {
+                                t = t.description(d.clone());
+                            }
+                            t.into_view(cx)
+                        });
+                    }
+                    row = row.child(icon_wrap);
                 }
-                row = row.child(icon_wrap);
             }
 
             row = row.child(input);

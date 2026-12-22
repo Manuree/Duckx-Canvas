@@ -291,6 +291,13 @@ impl Editor {
             Payload::AsciiArtboard(ascii) => self.ascii_bar(&ascii, theme, density, cx),
             Payload::ComicGrid(grid) => self.comic_grid_bar(&grid, theme, density, cx),
             Payload::Group(_) if select_like => self.group_bar(id, theme, density, cx),
+            Payload::Node(node)
+                if node.kind() == duckx_core::NodeKind::Reroute
+                    && select_like
+                    && self.session.selection().len() == 1 =>
+            {
+                self.reroute_bar(id, theme, density, cx)
+            }
             _ => return None,
         };
         if let Some(pull) = self.pull_socket_button(id, cx) {
@@ -1197,19 +1204,39 @@ impl Editor {
 
         if editing {
             let select_point = ObjectBarItem::icon_button("path-select-point", "click")
-                .selected(self.path_edit.tool == PathEditTool::Select)
+                .selected(
+                    self.path_edit.tool == PathEditTool::Select
+                        && !self.path_edit.show_transform_handles,
+                )
                 .tooltip("Select points")
                 .tooltip_shortcut("A")
                 .on_click({
                     let view = view.clone();
                     move |_, cx| {
                         view.update(cx, |this, cx| {
+                            this.path_edit.show_transform_handles = false;
                             this.activate_path_select_tool(cx);
+                        });
+                    }
+                });
+            let transform_points = ObjectBarItem::icon_button("path-transform-points", "transform-point")
+                .selected(
+                    self.path_edit.tool == PathEditTool::Select
+                        && self.path_edit.show_transform_handles,
+                )
+                .tooltip("Transform handles")
+                .tooltip_shortcut("S")
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.toggle_path_transform_handles(window, cx);
                         });
                     }
                 });
             let mut edit_items = vec![
                 ObjectBarItem::from(select_point),
+                ObjectBarItem::from(transform_points),
                 ObjectBarItem::from(self.path_point_tools_item(cx)),
                 ObjectBarItem::from(self.path_reshape_tools_item(cx)),
             ];
@@ -4224,14 +4251,13 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> ObjectBar {
         let view = cx.entity();
-        let languages = vec![
-            DropdownOption::new("rust", "Rust"),
-            DropdownOption::new("js", "JavaScript"),
-            DropdownOption::new("ts", "TypeScript"),
-            DropdownOption::new("python", "Python"),
-            DropdownOption::new("json", "JSON"),
-            DropdownOption::new("plain", "Plain"),
-        ];
+        let languages: Vec<DropdownOption> = duckx_core::CODE_LANGUAGES
+            .iter()
+            .map(|lang| {
+                DropdownOption::new(lang.id, lang.label).trailing(format!(".{}", lang.default_ext))
+            })
+            .collect();
+        let selected_lang = duckx_core::normalize_code_language(code.language.as_ref());
         ObjectBar::empty()
             .id("canvas-code-bar")
             .section_with(|g| {
@@ -4239,10 +4265,13 @@ impl Editor {
                     ObjectBarItem::dropdown(
                         "code-language",
                         languages,
-                        Some(SharedString::from(code.language.to_string())),
+                        Some(SharedString::from(selected_lang)),
                     )
                     .icon("code")
-                    .width(px(110.0))
+                    .width(px(124.0))
+                    .menu_width(px(210.0))
+                    .max_menu_height(px(280.0))
+                    .searchable(true)
                     .on_select({
                         let view = view.clone();
                         move |lang, _, cx| {
@@ -4737,19 +4766,35 @@ impl Editor {
                         .iter()
                         .map(|preset| style_preset_swatch(preset, theme, &view))
                         .collect();
+                    let max_strip_w = px(
+                        STYLE_PRESET_VISIBLE_SWATCHES * (STYLE_PRESET_SWATCH_SIZE + gap)
+                    );
                     div()
-                        .id("style-presets-scroll")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(gap))
-                        .max_w(px(
-                            STYLE_PRESET_VISIBLE_SWATCHES * (STYLE_PRESET_SWATCH_SIZE + gap)
-                        ))
-                        .overflow_x_scroll()
-                        .track_scroll(&scroll_handle)
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .children(swatches)
+                        .relative()
+                        .max_w(max_strip_w)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("style-presets-scroll")
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(gap))
+                                .overflow_x_scroll()
+                                .track_scroll(&scroll_handle)
+                                .on_scroll(|_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.refresh();
+                                })
+                                .children(swatches),
+                        )
+                        .child(
+                            gpui_duckx::ScrollEdgeFade::horizontal(&scroll_handle)
+                                .surface(gpui_duckx::SurfaceKind::Floating)
+                                .theme(theme.clone())
+                                .density(density),
+                        )
                         .into_any_element()
                 };
 

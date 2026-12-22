@@ -287,6 +287,12 @@ impl Document {
                         socket = conn.from_socket;
                         continue;
                     }
+                    NodeParams::Reroute if socket == SocketKey::OUTPUT => {
+                        let (_, conn) = self.connection_to_input(object, SocketKey::INPUT)?;
+                        object = conn.from_object;
+                        socket = conn.from_socket;
+                        continue;
+                    }
                     NodeParams::IfElse {
                         data_type,
                         condition,
@@ -393,9 +399,22 @@ impl Document {
         for (_, conn) in self.connections_to(id) {
             if matches!(
                 self.object_payload(conn.from_object),
-                Some(Payload::Node(node)) if matches!(node.params, NodeParams::IfElse { .. })
+                Some(Payload::Node(node))
+                    if matches!(node.params, NodeParams::IfElse { .. } | NodeParams::Reroute)
             ) {
                 sources.push(conn.from_object);
+            }
+        }
+        if matches!(
+            self.object_payload(id),
+            Some(Payload::Node(node)) if matches!(node.params, NodeParams::Reroute)
+        ) && let Some((_, conn)) = self.connection_to_input(id, SocketKey::INPUT)
+        {
+            sources.push(conn.from_object);
+            if let Some((resolved, _)) =
+                self.resolve_output_portal(conn.from_object, conn.from_socket)
+            {
+                sources.push(resolved);
             }
         }
         if let Some(Payload::Node(node)) = self.object_payload(id)
@@ -635,13 +654,13 @@ impl Document {
         to: ObjectId,
         to_socket: SocketKey,
     ) -> bool {
-        let Some(from_def) = self.get_socket(from, from_socket, SocketDir::Out) else {
+        let Some(_from_def) = self.get_socket(from, from_socket, SocketDir::Out) else {
             return false;
         };
         let Some(to_def) = self.get_socket(to, to_socket, SocketDir::In) else {
             return false;
         };
-        if !crate::data::input_accepts(from_def.ty, &to_def) {
+        if !self.sockets_compatible_for_link(from, from_socket, to, to_socket) {
             return false;
         }
         if !to_def.multi && self.is_driven(to, to_socket) {

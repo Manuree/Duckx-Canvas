@@ -349,6 +349,18 @@ pub fn can_paste_from_clipboard(cx: &App) -> bool {
     false
 }
 
+/// Fast check used by Edit Path context menus to enable/disable "Paste".
+pub fn can_paste_path_from_clipboard(cx: &App) -> bool {
+    matches!(
+        read_clipboard_action(cx),
+        ClipboardPasteAction::Bundle { bundle, .. }
+            if bundle
+                .objects
+                .iter()
+                .any(|obj| matches!(obj.payload, duckx_core::Payload::Path(_)))
+    )
+}
+
 /// Saves copied style both in-process and on disk so `duck(a)` -> `duck(b)` works across windows/processes.
 pub fn write_style_clipboard(style: StyleClipboard, cx: &mut App) {
     ensure_shared_clipboard(cx);
@@ -489,8 +501,15 @@ pub fn copy_image_bytes_to_system_clipboard(bytes: &[u8], cx: &mut App) -> Resul
     #[cfg(windows)]
     {
         let _ = cx;
-        let decoded = image::load_from_memory(bytes)
+        let decoded_rgba = duckx_render::decode_image_bytes(bytes)
             .map_err(|err| format!("Failed to decode image: {err}"))?;
+        let rgba_img = image::RgbaImage::from_raw(
+            decoded_rgba.width,
+            decoded_rgba.height,
+            decoded_rgba.rgba.to_vec(),
+        )
+        .ok_or_else(|| "Invalid decoded image buffer".to_string())?;
+        let decoded = image::DynamicImage::ImageRgba8(rgba_img);
         let png_bytes: Arc<[u8]> =
             if image::guess_format(bytes).ok() == Some(image::ImageFormat::Png) {
                 Arc::from(bytes)
@@ -517,9 +536,16 @@ pub fn copy_image_bytes_to_system_clipboard(bytes: &[u8], cx: &mut App) -> Resul
     }
     #[cfg(not(windows))]
     {
-        let format = guess_gpui_image_format(bytes)
-            .ok_or_else(|| "Unsupported image format for clipboard".to_string())?;
-        let item = ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes.to_vec()));
+        let (format, payload_bytes) = if let Some(format) = guess_gpui_image_format(bytes) {
+            (format, bytes.to_vec())
+        } else {
+            let decoded_rgba = duckx_render::decode_image_bytes(bytes)
+                .map_err(|err| format!("Failed to decode image: {err}"))?;
+            let png = duckx_render::encode_png(&decoded_rgba)
+                .map_err(|err| format!("Failed to encode PNG: {err}"))?;
+            (ImageFormat::PNG, png)
+        };
+        let item = ClipboardItem::new_image(&gpui::Image::from_bytes(format, payload_bytes));
         cx.write_to_clipboard(item);
         Ok(())
     }

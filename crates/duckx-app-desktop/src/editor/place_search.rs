@@ -43,6 +43,8 @@ const COMPARE_SEARCH_TEXT: &str =
     "compare, less than, greater than, equal, not equal, epsilon, number, vector, color, text, bool";
 const IF_ELSE_SEARCH_TEXT: &str =
     "if, else, switch, branch, condition, ternary, select, route, true, false";
+const REROUTE_SEARCH_TEXT: &str =
+    "reroute, hub, junction, relay, dot, pass, wire, split, merge, route, switch";
 
 /// What choosing a search row arms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +306,8 @@ fn placeable_node_item(kind: NodeKind) -> DropdownItem {
         option = option.description(COMPARE_SEARCH_TEXT);
     } else if kind == NodeKind::IfElse {
         option = option.description(IF_ELSE_SEARCH_TEXT);
+    } else if kind == NodeKind::Reroute {
+        option = option.description(REROUTE_SEARCH_TEXT);
     }
     DropdownItem::from(option)
 }
@@ -416,7 +420,7 @@ impl Editor {
         if self.handle_path_select_shortcut(ev, cx) {
             return true;
         }
-        if self.handle_path_edit_shortcuts(ev, cx) {
+        if self.handle_path_edit_shortcuts(ev, window, cx) {
             return true;
         }
         if self.handle_ascii_edit_key(ev, cx) {

@@ -29,7 +29,8 @@ use crate::layout::Divider;
 use crate::motion::{
     PresencePhase, SlideDirection, motion_duration, use_presence, with_presence_motion,
 };
-use crate::panel::Frame;
+use crate::panel::{Frame, SurfaceKind};
+use crate::scroll_edge_fade::ScrollEdgeFade;
 use crate::text::Text;
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla, transparent_hsla};
 
@@ -356,6 +357,7 @@ fn flatten_rows(items: &[DropdownItem]) -> (Arc<[FlatRow]>, Vec<usize>, bool) {
 
 fn navigate(
     key: &str,
+    query_empty: bool,
     flags: &[bool],
     child_indices: &[usize],
     state: &gpui::Entity<ComboboxState>,
@@ -365,8 +367,8 @@ fn navigate(
     let next = match key {
         "down" => step_enabled_index(flags, current, 1),
         "up" => step_enabled_index(flags, current, -1),
-        "home" => first_enabled_index(flags),
-        "end" => last_enabled_index(flags),
+        "home" if query_empty => first_enabled_index(flags),
+        "end" if query_empty => last_enabled_index(flags),
         _ => return false,
     };
     if let Some(ix) = next {
@@ -398,6 +400,7 @@ fn render_list(
     ctx: &ComboboxListCtx<'_>,
     theme: &Theme,
     sizes: &ControlSizes,
+    density: Density,
 ) -> AnyElement {
     let flags: Arc<[bool]> = Arc::from(ctx.flags);
     let values: Arc<[SharedString]> = Arc::from(ctx.values);
@@ -418,7 +421,10 @@ fn render_list(
         .p(px(chrome.med_pad))
         // The list scrolls itself, then stops the wheel. A canvas behind this
         // menu is a sibling hitbox and would zoom on the same event.
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, window, cx| {
+            cx.stop_propagation();
+            window.refresh();
+        })
         .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
 
     if values.is_empty() {
@@ -674,7 +680,22 @@ fn render_list(
     .with_sizing_behavior(ListSizingBehavior::Infer)
     .track_scroll(&scroll);
 
-    outer.child(ulist).into_any_element()
+    let base_handle = scroll.0.borrow().base_handle.clone();
+    let list_wrap = div()
+        .relative()
+        .w_full()
+        .h(inner_h)
+        .overflow_hidden()
+        .rounded(px(theme.frame.radius(FrameTier::Small)))
+        .child(ulist)
+        .child(
+            ScrollEdgeFade::vertical(&base_handle)
+                .surface(SurfaceKind::Floating)
+                .theme(theme.clone())
+                .density(density),
+        );
+
+    outer.child(list_wrap).into_any_element()
 }
 
 impl RenderOnce for Combobox {
@@ -900,15 +921,24 @@ impl RenderOnce for Combobox {
                 },
                 &theme,
                 &sizes,
+                density,
             )
         });
 
         let st_keys = state.clone();
         let flags_keys = flags.clone();
         let child_keys = child_indices.clone();
+        let query_empty = query.is_empty();
         let key_nav = move |ev: &KeyDownEvent, _: &mut Window, cx: &mut App| {
             if let Some(st) = &st_keys
-                && navigate(ev.keystroke.key.as_str(), &flags_keys, &child_keys, st, cx)
+                && navigate(
+                    ev.keystroke.key.as_str(),
+                    query_empty,
+                    &flags_keys,
+                    &child_keys,
+                    st,
+                    cx,
+                )
             {
                 cx.stop_propagation();
             }
