@@ -343,6 +343,7 @@ pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
             _ => return Err(IoError::Invalid("unsupported version")),
         };
         fill_missing_original_names(&mut document);
+        crate::io_v3::resolve_image_input_sources(&mut document);
         return Ok(LoadedPackage {
             document,
             view: view.map(LoadedView::WorldCenter),
@@ -2242,8 +2243,8 @@ impl From<Rgba> for FileRgba {
 mod tests {
     use super::*;
     use crate::data::{
-        MathOp, NodeKind, NodeParams, NodePayload, OutputSettings, PreviewResolution, Rgba,
-        SocketKey, Text, TextAlign, VectorPath,
+        ImageInputSource, MathOp, NodeKind, NodeParams, NodePayload, OutputSettings,
+        PreviewResolution, Rgba, SocketKey, Text, TextAlign, VectorPath,
     };
     use crate::io_v2::{
         CANVAS_PATH, MANIFEST_PATH, NODES_PATH, WIRES_PATH, build_v2_snapshot, write_v2_to,
@@ -4893,5 +4894,142 @@ mod tests {
         assert!(!connected_names.iter().any(|n| n.starts_with("cache/")));
         let loaded_connected = load_duckx(&saved_connected).unwrap();
         assert_eq!(loaded_connected.connection_count(), 1);
+    }
+
+    #[test]
+    fn v3_canvas_order_controls_top_level_stacking_without_z() {
+        let mut doc = Document::new();
+        let back = doc
+            .add_path(
+                "Back",
+                VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let front = doc
+            .add_path(
+                "Front",
+                VectorPath::rectangle(12.0, 12.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let back_key = doc.object(back).unwrap().key().to_string();
+        let front_key = doc.object(front).unwrap().key().to_string();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, CANVAS_PATH, |value| {
+            value["order"] = serde_json::json!([front_key, back_key]);
+        });
+        let loaded = load_duckx(&edited).unwrap();
+        let names: Vec<_> = loaded
+            .stack_order()
+            .into_iter()
+            .map(|id| loaded.object(id).unwrap().name().to_string())
+            .collect();
+        assert_eq!(names, vec!["Front".to_string(), "Back".to_string()]);
+        let loaded_front = find_by_name(&loaded, "Front");
+        let loaded_back = find_by_name(&loaded, "Back");
+        assert!(
+            loaded.object(loaded_front).unwrap().z_index()
+                < loaded.object(loaded_back).unwrap().z_index()
+        );
+    }
+
+    #[test]
+    fn image_input_canvas_source_round_trips_through_stable_key() {
+        let mut doc = Document::new();
+        let photo = doc
+            .add_image("Hero", 8.0, 4.0, b"hero-bytes", Transform2D::IDENTITY, None)
+            .unwrap();
+        let photo_key = doc.object(photo).unwrap().key().to_string();
+        doc.add_node(
+            "Input",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: ImageInputSource::format_canvas(photo.index(), photo.generation()),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+
+        let saved = save_duckx(&doc).unwrap();
+        let (_, files) = split_v2_package(&saved);
+        let nodes_json =
+            String::from_utf8_lossy(&files.iter().find(|(name, _)| name == NODES_PATH).unwrap().1)
+                .into_owned();
+        assert!(nodes_json.contains(&photo_key));
+        assert!(!nodes_json.contains("canvas:"));
+
+        let loaded = load_duckx(&saved).unwrap();
+        let loaded_photo = find_by_name(&loaded, "Hero");
+        let loaded_input = find_by_name(&loaded, "Input");
+        let Some(Payload::Node(node)) = loaded.object_payload(loaded_input) else {
+            panic!("expected image input");
+        };
+        let NodeParams::ImageInput { source } = node.params else {
+            panic!("expected image input params");
+        };
+        assert_eq!(
+            source,
+            ImageInputSource::format_canvas(loaded_photo.index(), loaded_photo.generation())
+        );
+
+        let v2 = encode_v2_fixture(&doc);
+        let loaded_v2 = load_duckx_package(&v2).unwrap();
+        assert_eq!(loaded_v2.origin, PackageOrigin::V2);
+        let v2_photo = find_by_name(&loaded_v2.document, "Hero");
+        let v2_input = find_by_name(&loaded_v2.document, "Input");
+        let Some(Payload::Node(v2_node)) = loaded_v2.document.object_payload(v2_input) else {
+            panic!("expected v2 image input");
+        };
+        let NodeParams::ImageInput { source: v2_source } = v2_node.params else {
+            panic!("expected v2 image input params");
+        };
+        assert_eq!(
+            v2_source,
+            ImageInputSource::format_canvas(v2_photo.index(), v2_photo.generation())
+        );
+        let resaved = save_duckx(&loaded_v2.document).unwrap();
+        let reloaded = load_duckx(&resaved).unwrap();
+        let re_photo = find_by_name(&reloaded, "Hero");
+        let re_input = find_by_name(&reloaded, "Input");
+        let Some(Payload::Node(re_node)) = reloaded.object_payload(re_input) else {
+            panic!("expected resaved image input");
+        };
+        let NodeParams::ImageInput { source: re_source } = re_node.params else {
+            panic!("expected resaved image input params");
+        };
+        assert_eq!(
+            re_source,
+            ImageInputSource::format_canvas(re_photo.index(), re_photo.generation())
+        );
+    }
+
+    #[test]
+    fn malformed_multibyte_asset_name_is_rejected_without_panic() {
+        let mut doc = Document::new();
+        doc.add_image(
+            "ภาพปก.png",
+            8.0,
+            4.0,
+            b"thai-bytes",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        for (name, _) in &mut files {
+            if name.starts_with("assets/") {
+                *name = "assets/ภาพปก_not_a_hash_xx.png".to_string();
+            }
+        }
+        let edited = pack_v2_package(&files);
+        let err = load_duckx(&edited).unwrap_err();
+        assert_eq!(err.to_string(), "bad asset name");
     }
 }

@@ -19,7 +19,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
-    Document, NodeKind, NodeParams, Payload, SocketKey, is_clip_group, is_frame, is_group,
+    Document, ImageInputSource, NodeKind, NodeParams, Payload, SocketKey, is_clip_group, is_frame,
+    is_group,
 };
 use crate::io::{
     DocumentMeta, FilePayload, IoError, SaveOptions, SavedView, file_payload_into_payload,
@@ -213,6 +214,38 @@ pub(crate) fn object_filename(kind: &str, slug: &str, key: &str) -> String {
     }
 }
 
+fn unique_blob_filename(
+    slug: &str,
+    id: AssetId,
+    ext: &str,
+    used: &mut HashSet<String>,
+) -> Result<String, IoError> {
+    let hex = id.to_string();
+    let mut len = SHA256_16_LEN;
+    loop {
+        if len > hex.len() {
+            return Err(IoError::Invalid("could not allocate unique asset name"));
+        }
+        let name = if len == SHA256_16_LEN {
+            stored_blob_filename(slug, id, ext)
+        } else {
+            let short = &hex[..len];
+            if slug.is_empty() {
+                format!("{short}.{ext}")
+            } else {
+                format!("{slug}_{short}.{ext}")
+            }
+        };
+        if used.insert(name.clone()) {
+            return Ok(name);
+        }
+        if len == hex.len() {
+            return Err(IoError::Invalid("could not allocate unique asset name"));
+        }
+        len = len.saturating_add(16).min(hex.len());
+    }
+}
+
 fn parse_stored_blob_filename(filename: &str) -> Result<(String, String), IoError> {
     if filename.contains('/') || filename.contains('\\') || filename.is_empty() {
         return Err(IoError::Invalid("bad asset name"));
@@ -223,20 +256,193 @@ fn parse_stored_blob_filename(filename: &str) -> Result<(String, String), IoErro
     if ext.is_empty() || ext.len() > 8 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(IoError::Invalid("bad asset name"));
     }
-    let short = if stem.len() >= SHA256_16_LEN {
-        let candidate = &stem[stem.len() - SHA256_16_LEN..];
-        if candidate.chars().all(|c| c.is_ascii_hexdigit())
-            && (stem.len() == SHA256_16_LEN
-                || stem.as_bytes().get(stem.len() - SHA256_16_LEN - 1) == Some(&b'_'))
-        {
-            candidate.to_ascii_lowercase()
-        } else {
-            return Err(IoError::Invalid("bad asset name"));
-        }
+    let short = if let Some((_, suffix)) = stem.rsplit_once('_') {
+        suffix
     } else {
-        return Err(IoError::Invalid("bad asset name"));
+        stem
     };
-    Ok((short, ext.to_string()))
+    if short.len() < SHA256_16_LEN || !short.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(IoError::Invalid("bad asset name"));
+    }
+    Ok((short.to_ascii_lowercase(), ext.to_string()))
+}
+
+struct PendingRecord {
+    key: String,
+    name: String,
+    original_name: String,
+    parent: Option<String>,
+    z: i32,
+    transform: Transform2D,
+    payload: Payload,
+    preview_cache: Option<AssetId>,
+    meta: BTreeMap<String, serde_json::Value>,
+}
+
+fn rewrite_image_input_source_to_key(
+    document: &Document,
+    node: &crate::data::NodePayload,
+    params: &mut serde_json::Value,
+) {
+    let NodeParams::ImageInput { source } = &node.params else {
+        return;
+    };
+    let ImageInputSource::Canvas { index, generation } = ImageInputSource::parse(source) else {
+        return;
+    };
+    let Some(id) = ObjectId::from_parts(index, generation) else {
+        return;
+    };
+    let Some(object) = document.object(id) else {
+        return;
+    };
+    if let Some(map) = params.as_object_mut() {
+        map.insert(
+            "source".to_string(),
+            serde_json::Value::String(object.key().to_string()),
+        );
+    }
+}
+
+pub(crate) fn resolve_image_input_sources(document: &mut Document) {
+    let ids: Vec<ObjectId> = document.iter_objects().map(|(id, _)| id).collect();
+    for id in ids {
+        let Some(Payload::Node(mut node)) = document.object_payload(id) else {
+            continue;
+        };
+        let NodeParams::ImageInput { source } = &node.params else {
+            continue;
+        };
+        let resolved = match ImageInputSource::parse(source) {
+            ImageInputSource::Canvas { index, generation } => {
+                ObjectId::from_parts(index, generation).filter(|&target| {
+                    matches!(document.object_payload(target), Some(Payload::Image(_)))
+                })
+            }
+            ImageInputSource::Path(key) => document.object_by_key(&key).filter(|&target| {
+                matches!(document.object_payload(target), Some(Payload::Image(_)))
+            }),
+            ImageInputSource::Empty => None,
+        };
+        let Some(target) = resolved else {
+            continue;
+        };
+        node.params = NodeParams::ImageInput {
+            source: ImageInputSource::format_canvas(target.index(), target.generation()),
+        };
+        document.replace_payload(id, Payload::Node(node));
+    }
+}
+
+fn is_pack_payload(payload: &Payload) -> bool {
+    matches!(payload, Payload::Group(_) | Payload::Frame(_))
+}
+
+fn is_top_level_record(
+    key: &str,
+    rec: &PendingRecord,
+    records: &HashMap<String, PendingRecord>,
+) -> bool {
+    if matches!(rec.payload, Payload::Node(_)) {
+        return rec.parent.is_none();
+    }
+    let mut parent = rec.parent.clone();
+    let mut guard = 0usize;
+    while let Some(parent_key) = parent {
+        if parent_key == key || guard > records.len() {
+            return false;
+        }
+        let Some(parent_rec) = records.get(&parent_key) else {
+            return rec.parent.is_none();
+        };
+        if is_pack_payload(&parent_rec.payload) {
+            return false;
+        }
+        parent = parent_rec.parent.clone();
+        guard += 1;
+    }
+    true
+}
+
+fn stacking_order(
+    canvas_order: &[String],
+    records: &HashMap<String, PendingRecord>,
+    children_of: &HashMap<String, Vec<String>>,
+) -> Result<Vec<String>, IoError> {
+    let top_level: HashSet<&str> = records
+        .iter()
+        .filter(|(key, rec)| is_top_level_record(key, rec, records))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if canvas_order.len() != top_level.len() {
+        return Err(IoError::Invalid("canvas order length mismatch"));
+    }
+    let mut seen = HashSet::new();
+    for key in canvas_order {
+        if !top_level.contains(key.as_str()) || !seen.insert(key.as_str()) {
+            return Err(IoError::Invalid("invalid canvas order entry"));
+        }
+    }
+
+    let mut node_children: HashMap<String, Vec<(i32, String)>> = HashMap::new();
+    for (key, rec) in records {
+        if matches!(rec.payload, Payload::Node(_))
+            && let Some(parent) = &rec.parent
+        {
+            node_children
+                .entry(parent.clone())
+                .or_default()
+                .push((rec.z, key.clone()));
+        }
+    }
+    for kids in node_children.values_mut() {
+        kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    fn emit(
+        key: &str,
+        records: &HashMap<String, PendingRecord>,
+        children_of: &HashMap<String, Vec<String>>,
+        node_children: &HashMap<String, Vec<(i32, String)>>,
+        order: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) -> Result<(), IoError> {
+        if !records.contains_key(key) {
+            return Err(IoError::Invalid("missing stacked object"));
+        }
+        if !seen.insert(key.to_string()) {
+            return Ok(());
+        }
+        order.push(key.to_string());
+        if let Some(children) = children_of.get(key) {
+            for child in children {
+                emit(child, records, children_of, node_children, order, seen)?;
+            }
+        }
+        if let Some(children) = node_children.get(key) {
+            for (_, child) in children {
+                emit(child, records, children_of, node_children, order, seen)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut order = Vec::with_capacity(records.len());
+    let mut placed = HashSet::new();
+    for key in canvas_order {
+        emit(
+            key,
+            records,
+            children_of,
+            &node_children,
+            &mut order,
+            &mut placed,
+        )?;
+    }
+    if order.len() != records.len() {
+        return Err(IoError::Invalid("canvas order does not cover every object"));
+    }
+    Ok(order)
 }
 
 fn is_pack_container(document: &Document, id: ObjectId) -> bool {
@@ -340,29 +546,35 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
     // A preview that is also a live canvas asset stays in assets/.
     cache_only.retain(|id| !live_assets.contains(id));
 
-    let mut assets_vec: Vec<(AssetId, String, Arc<[u8]>)> = document
+    let mut used_asset_names = HashSet::new();
+    let mut assets_vec: Vec<(AssetId, String, Arc<[u8]>)> = Vec::new();
+    let mut live_sorted: Vec<_> = document
         .assets()
         .iter()
         .filter(|(id, _)| live_assets.contains(id))
-        .map(|(id, bytes)| {
-            let slug = slug_for.get(&id).cloned().unwrap_or_default();
-            let name = stored_blob_filename(&slug, id, asset_extension(bytes));
-            (id, name, Arc::clone(bytes))
-        })
         .collect();
-    assets_vec.sort_by_key(|(id, _, _)| id.as_bytes());
+    live_sorted.sort_by_key(|(id, _)| id.as_bytes());
+    for (id, bytes) in live_sorted {
+        let slug = slug_for.get(&id).cloned().unwrap_or_default();
+        let name = unique_blob_filename(&slug, id, asset_extension(bytes), &mut used_asset_names)
+            .expect("asset digest is unique");
+        assets_vec.push((id, name, Arc::clone(bytes)));
+    }
 
-    let mut cache_vec: Vec<(AssetId, String, Arc<[u8]>)> = document
+    let mut used_cache_names = HashSet::new();
+    let mut cache_vec: Vec<(AssetId, String, Arc<[u8]>)> = Vec::new();
+    let mut cache_sorted: Vec<_> = document
         .assets()
         .iter()
         .filter(|(id, _)| cache_only.contains(id))
-        .map(|(id, bytes)| {
-            let slug = slug_for.get(&id).cloned().unwrap_or_default();
-            let name = stored_blob_filename(&slug, id, asset_extension(bytes));
-            (id, name, Arc::clone(bytes))
-        })
         .collect();
-    cache_vec.sort_by_key(|(id, _, _)| id.as_bytes());
+    cache_sorted.sort_by_key(|(id, _)| id.as_bytes());
+    for (id, bytes) in cache_sorted {
+        let slug = slug_for.get(&id).cloned().unwrap_or_default();
+        let name = unique_blob_filename(&slug, id, asset_extension(bytes), &mut used_cache_names)
+            .expect("cache digest is unique");
+        cache_vec.push((id, name, Arc::clone(bytes)));
+    }
 
     let mut filenames = HashMap::new();
     for (id, name, _) in assets_vec.iter().chain(cache_vec.iter()) {
@@ -477,7 +689,8 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
         };
         match payload {
             Payload::Node(node) => {
-                let (kind, collapsed, params, output) = node_to_serde_parts(&node);
+                let (kind, collapsed, mut params, output) = node_to_serde_parts(&node);
+                rewrite_image_input_source_to_key(document, &node, &mut params);
                 let parent = object
                     .parent()
                     .and_then(|p| document.object(p).map(|o| o.key().to_string()));
@@ -798,34 +1011,31 @@ pub(crate) fn read_v3_archive(
         blobs_by_id.entry(id).or_insert(bytes);
     }
 
-    struct PendingRecord {
-        key: String,
-        name: String,
-        original_name: String,
-        parent: Option<String>,
-        z: i32,
-        transform: Transform2D,
-        payload: Payload,
-        preview_cache: Option<AssetId>,
-        meta: BTreeMap<String, serde_json::Value>,
-    }
-
     let mut records: HashMap<String, PendingRecord> = HashMap::new();
     let mut used_assets: HashSet<AssetId> = HashSet::new();
     let mut pending_flows = Vec::new();
 
-    fn flatten_objects(object: V3Object, out: &mut Vec<V3Object>) {
+    fn flatten_objects(
+        object: V3Object,
+        out: &mut Vec<V3Object>,
+        children_of: &mut HashMap<String, Vec<String>>,
+    ) {
         let mut object = object;
         let children = std::mem::take(&mut object.children);
+        children_of.insert(
+            object.key.clone(),
+            children.iter().map(|child| child.key.clone()).collect(),
+        );
         out.push(object);
         for child in children {
-            flatten_objects(child, out);
+            flatten_objects(child, out, children_of);
         }
     }
 
     let mut flat_objects = Vec::new();
+    let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
     for object in packed_objects {
-        flatten_objects(object, &mut flat_objects);
+        flatten_objects(object, &mut flat_objects, &mut children_of);
     }
     if manifest.counts.objects != flat_objects.len() {
         return Err(IoError::Invalid("manifest counts mismatch"));
@@ -989,16 +1199,11 @@ pub(crate) fn read_v3_archive(
         }
     }
 
-    let mut insert_order: Vec<String> = records.keys().cloned().collect();
-    insert_order.sort_by(|a, b| {
-        let za = records.get(a).map(|r| r.z).unwrap_or(0);
-        let zb = records.get(b).map(|r| r.z).unwrap_or(0);
-        za.cmp(&zb).then_with(|| a.cmp(b))
-    });
+    let insert_order = stacking_order(&canvas.order, &records, &children_of)?;
 
     let mut key_to_obj: HashMap<String, ObjectId> = HashMap::with_capacity(records.len());
     let mut pending_parents: Vec<(ObjectId, String)> = Vec::new();
-    for key in insert_order {
+    for (z, key) in insert_order.into_iter().enumerate() {
         let rec = records.remove(&key).expect("record");
         let obj_id = document
             .objects_insert_loaded_v3(
@@ -1006,7 +1211,7 @@ pub(crate) fn read_v3_archive(
                 rec.key.clone(),
                 rec.original_name,
                 rec.transform,
-                rec.z,
+                z as i32,
                 rec.payload,
             )
             .ok_or(IoError::Invalid("could not insert v3 object"))?;
@@ -1030,6 +1235,8 @@ pub(crate) fn read_v3_archive(
             .set_parent(child, Some(parent_id))
             .map_err(|_| IoError::Invalid("bad parent"))?;
     }
+
+    resolve_image_input_sources(&mut document);
 
     for (key, start, end) in pending_flows {
         let id = key_to_obj[&key];
