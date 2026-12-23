@@ -93,6 +93,7 @@ pub struct McpServer {
     rec_seq: u64,
     last_rendered_epoch: Option<u64>,
     checkpoints: BTreeMap<String, Vec<u8>>,
+    last_recovery: duckx_core::RecoveryReport,
 }
 
 impl Default for McpServer {
@@ -116,6 +117,7 @@ impl McpServer {
             rec_seq: 0,
             last_rendered_epoch: None,
             checkpoints: BTreeMap::new(),
+            last_recovery: duckx_core::RecoveryReport::default(),
         }
     }
 
@@ -175,6 +177,7 @@ impl McpServer {
         self.file_path = Some(safe_path);
         self.last_rendered_epoch = None;
         self.checkpoints.clear();
+        self.last_recovery = loaded.recovery;
         Ok(())
     }
 
@@ -359,6 +362,7 @@ impl McpServer {
                     "objects": self.session.document().object_count(),
                     "connections": self.session.document().connection_count(),
                     "sync": self.sync_status_json(),
+                    "recovery": self.last_recovery,
                 }))
             }
             "save" => {

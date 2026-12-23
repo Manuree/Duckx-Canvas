@@ -83,6 +83,7 @@ pub(crate) struct V2Canvas {
     pub(crate) view: Option<SavedView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) selection: Vec<String>,
+    #[serde(default)]
     pub(crate) order: Vec<String>,
 }
 
@@ -1037,6 +1038,10 @@ fn is_svg_bytes(bytes: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) fn v2_asset_filename(id: AssetId, bytes: &[u8]) -> String {
     format!("{id}.{}", asset_extension(bytes))
+}
+
+pub(crate) fn parse_v2_asset_filename_pub(filename: &str) -> Result<AssetId, IoError> {
+    parse_v2_asset_filename(filename)
 }
 
 fn parse_v2_asset_filename(filename: &str) -> Result<AssetId, IoError> {
@@ -2522,6 +2527,14 @@ pub(crate) type V2ArchiveData = (
 );
 
 pub(crate) fn read_v2_archive(
+    scanned: &crate::recovery::ScannedPackage,
+    report: &mut crate::recovery::RecoveryReport,
+) -> Result<V2ArchiveData, IoError> {
+    crate::io_recover::load_v2_recovered(scanned, report)
+}
+
+#[allow(dead_code)]
+fn read_v2_archive_strict(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
 ) -> Result<V2ArchiveData, IoError> {
     let mut manifest_bytes = None;

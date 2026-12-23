@@ -531,6 +531,7 @@ pub fn render_canvas_cards(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
                 ],
                 corner_radius: px(8.0),
                 image: None,
+                broken: false,
             },
             CanvasComicPanel {
                 vertices: vec![
@@ -541,6 +542,7 @@ pub fn render_canvas_cards(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
                 ],
                 corner_radius: px(8.0),
                 image: None,
+                broken: false,
             },
         ],
         fill: theme.field.bg,

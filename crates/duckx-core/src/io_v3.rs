@@ -246,6 +246,10 @@ fn unique_blob_filename(
     }
 }
 
+pub(crate) fn parse_stored_blob_filename_pub(filename: &str) -> Result<(String, String), IoError> {
+    parse_stored_blob_filename(filename)
+}
+
 fn parse_stored_blob_filename(filename: &str) -> Result<(String, String), IoError> {
     if filename.contains('/') || filename.contains('\\') || filename.is_empty() {
         return Err(IoError::Invalid("bad asset name"));
@@ -564,6 +568,13 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
         }
     }
 
+    for (id, name) in document.pinned_assets() {
+        live_assets.insert(*id);
+        slug_for
+            .entry(*id)
+            .or_insert_with(|| sanitize_slug(name));
+    }
+
     // A preview that is also a live canvas asset stays in assets/.
     cache_only.retain(|id| !live_assets.contains(id));
 
@@ -615,6 +626,23 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
     }
 }
 
+fn restore_missing_comic_asset_names(node: &mut crate::io::FileComicNode, document: &Document) {
+    match node {
+        crate::io::FileComicNode::Leaf { image_asset, .. } => {
+            if let Some(hex) = image_asset.as_mut()
+                && let Ok(id) = crate::io::parse_asset_name(hex)
+                && let Some(name) = document.missing_asset_alias(id)
+            {
+                *hex = name.to_string();
+            }
+        }
+        crate::io::FileComicNode::Cut { left, right, .. } => {
+            restore_missing_comic_asset_names(left, document);
+            restore_missing_comic_asset_names(right, document);
+        }
+    }
+}
+
 fn serialize_object(
     document: &Document,
     id: ObjectId,
@@ -634,10 +662,17 @@ fn serialize_object(
                 && let Some(filename) = asset_filenames.get(&aid)
             {
                 *asset = filename.clone();
+            } else if let Some(missing) = document.missing_asset_name(id) {
+                *asset = missing.to_string();
+            } else if let Ok(aid) = crate::io::parse_asset_name(asset)
+                && let Some(missing) = document.missing_asset_alias(aid)
+            {
+                *asset = missing.to_string();
             }
         }
         FilePayload::ComicGrid { root, .. } => {
             rewrite_comic_node_assets_for_v2(root, asset_filenames);
+            restore_missing_comic_asset_names(root, document);
         }
         FilePayload::Flow { start, end, .. } => {
             for target in [start.target_mut(), end.target_mut()].into_iter().flatten() {
@@ -822,11 +857,14 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
         selection,
         order: top_level_order,
     };
-    let extra_entries = document
+    let mut extra_entries: Vec<(String, Arc<[u8]>)> = document
         .extra_archive_entries()
         .iter()
         .map(|(k, v)| (k.clone(), Arc::clone(v)))
         .collect();
+    for (path, bytes) in document.recovery_entries() {
+        extra_entries.push((path.clone(), Arc::clone(bytes)));
+    }
 
     V3SnapshotData {
         manifest,
@@ -907,6 +945,65 @@ pub(crate) type V3ArchiveData = (
     Option<DocumentMeta>,
 );
 
+pub(crate) fn resolve_image_input_sources_with_report(
+    document: &mut Document,
+    report: &mut crate::recovery::RecoveryReport,
+) {
+    let ids: Vec<ObjectId> = document.iter_objects().map(|(id, _)| id).collect();
+    for id in ids {
+        let Some(Payload::Node(node)) = document.object_payload(id) else {
+            continue;
+        };
+        let NodeParams::ImageInput { source } = &node.params else {
+            continue;
+        };
+        let original = source.clone();
+        let parsed = ImageInputSource::parse(&original);
+        let canvas_ref = match &parsed {
+            ImageInputSource::Canvas { .. } => true,
+            ImageInputSource::Path(value) => value
+                .strip_prefix("key:")
+                .is_some_and(is_stable_object_key),
+            ImageInputSource::Empty => false,
+        };
+        let resolved = match parsed {
+            ImageInputSource::Canvas { index, generation } => {
+                ObjectId::from_parts(index, generation).filter(|&target| {
+                    matches!(
+                        document.object_payload(target),
+                        Some(Payload::Image(_) | Payload::Placeholder(_))
+                    )
+                })
+            }
+            ImageInputSource::Path(value) => value
+                .strip_prefix("key:")
+                .filter(|key| is_stable_object_key(key))
+                .and_then(|key| document.object_by_key(key))
+                .filter(|&target| {
+                    matches!(
+                        document.object_payload(target),
+                        Some(Payload::Image(_) | Payload::Placeholder(_))
+                    )
+                }),
+            ImageInputSource::Empty => None,
+        };
+        if canvas_ref && resolved.is_none() {
+            let key = document
+                .object(id)
+                .map(|object| object.key().to_string())
+                .unwrap_or_default();
+            report.push(
+                crate::recovery::RecoveryIssue::new(
+                    "image_input_missing",
+                    "Image Input points at a canvas image that is gone",
+                )
+                .with_key(key),
+            );
+        }
+    }
+    resolve_image_input_sources(document);
+}
+
 fn is_object_entry(name: &str) -> bool {
     name.starts_with("objects/")
         && name.ends_with(".json")
@@ -914,6 +1011,7 @@ fn is_object_entry(name: &str) -> bool {
         && !name["objects/".len()..].contains('/')
 }
 
+#[allow(dead_code)]
 pub(crate) fn read_manifest_version(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
 ) -> Result<u32, IoError> {
@@ -931,6 +1029,14 @@ pub(crate) fn read_manifest_version(
 }
 
 pub(crate) fn read_v3_archive(
+    scanned: &crate::recovery::ScannedPackage,
+    report: &mut crate::recovery::RecoveryReport,
+) -> Result<V3ArchiveData, IoError> {
+    crate::io_recover::load_v3_recovered(scanned, report)
+}
+
+#[allow(dead_code)]
+fn read_v3_archive_strict(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
 ) -> Result<V3ArchiveData, IoError> {
     let mut manifest_bytes = None;

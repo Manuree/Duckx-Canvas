@@ -31,6 +31,8 @@ pub struct CanvasComicPanel {
     pub vertices: Vec<Point<Pixels>>,
     pub corner_radius: Pixels,
     pub image: Option<CanvasComicPanelImage>,
+    /// True when the panel references an image that is missing or cannot be decoded.
+    pub broken: bool,
 }
 
 /// Core-agnostic view model for a Comic Grid object on [`CanvasStage`](crate::canvas::CanvasStage).
@@ -157,11 +159,18 @@ pub(crate) fn paint_canvas_comic_grid(
         if panel.vertices.len() < 3 {
             continue;
         }
-        if draw_fill {
+        if draw_fill || panel.broken {
             let mut fill_path = PathBuilder::fill();
             build_rounded_polygon_path(&mut fill_path, stage, &panel.vertices, panel.corner_radius);
             if let Ok(path) = fill_path.build() {
-                window.paint_path(path, fill);
+                let panel_fill = if panel.broken {
+                    let mut broken = comic.stroke;
+                    broken.a = 0.28;
+                    to_hsla(broken)
+                } else {
+                    fill
+                };
+                window.paint_path(path, panel_fill);
             }
         }
         if let Some(img) = &panel.image {

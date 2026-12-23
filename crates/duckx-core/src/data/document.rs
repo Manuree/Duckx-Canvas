@@ -131,6 +131,10 @@ pub struct Document {
     pub(in crate::data) connections: Arena<ConnectionId, Connection>,
     meta: BTreeMap<String, serde_json::Value>,
     extra_archive_entries: BTreeMap<String, Arc<[u8]>>,
+    recovery_entries: BTreeMap<String, Arc<[u8]>>,
+    pinned_assets: HashMap<AssetId, String>,
+    missing_asset_names: HashMap<ObjectId, String>,
+    missing_asset_aliases: HashMap<AssetId, String>,
     output_previews: HashMap<ObjectId, AssetId>,
     output_preview_generation: u64,
 }
@@ -204,6 +208,73 @@ impl Document {
                 true
             }
             None => self.extra_archive_entries.remove(&path).is_some(),
+        }
+    }
+
+    /// Raw damaged package data preserved under `recovery/` until the next save.
+    pub fn recovery_entries(&self) -> &BTreeMap<String, Arc<[u8]>> {
+        &self.recovery_entries
+    }
+
+    pub fn set_recovery_entry(&mut self, path: impl Into<String>, bytes: Option<Arc<[u8]>>) -> bool {
+        let path = path.into();
+        match bytes {
+            Some(data) => {
+                self.recovery_entries.insert(path, data);
+                true
+            }
+            None => self.recovery_entries.remove(&path).is_some(),
+        }
+    }
+
+    /// Assets kept in the package even when no object currently references them.
+    pub fn pinned_assets(&self) -> &HashMap<AssetId, String> {
+        &self.pinned_assets
+    }
+
+    pub fn pin_asset(&mut self, id: AssetId, original_name: impl Into<String>) {
+        if self.assets.get(id).is_none() {
+            return;
+        }
+        if !self.pinned_assets.contains_key(&id) {
+            let _ = self.assets.retain(id);
+        }
+        self.pinned_assets.insert(id, original_name.into());
+    }
+
+    pub fn unpin_asset(&mut self, id: AssetId) {
+        if self.pinned_assets.remove(&id).is_some() {
+            self.assets.release(id);
+        }
+    }
+
+    pub fn missing_asset_name(&self, id: ObjectId) -> Option<&str> {
+        self.missing_asset_names.get(&id).map(String::as_str)
+    }
+
+    pub fn set_missing_asset_name(&mut self, id: ObjectId, name: Option<String>) {
+        match name {
+            Some(name) if !name.is_empty() => {
+                self.missing_asset_names.insert(id, name);
+            }
+            _ => {
+                self.missing_asset_names.remove(&id);
+            }
+        }
+    }
+
+    pub fn missing_asset_names(&self) -> &HashMap<ObjectId, String> {
+        &self.missing_asset_names
+    }
+
+    pub fn missing_asset_alias(&self, id: AssetId) -> Option<&str> {
+        self.missing_asset_aliases.get(&id).map(String::as_str)
+    }
+
+    pub fn set_missing_asset_alias(&mut self, id: AssetId, name: impl Into<String>) {
+        let name = name.into();
+        if !name.is_empty() {
+            self.missing_asset_aliases.insert(id, name);
         }
     }
 
@@ -1227,6 +1298,8 @@ impl Document {
             }
             if self.assets.retain(asset) {
                 retained.push(asset);
+            } else if self.assets.get(asset).is_none() {
+                // Recovered objects may keep a missing asset id and still load.
             } else {
                 missing = true;
             }

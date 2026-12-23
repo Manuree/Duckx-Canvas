@@ -380,7 +380,14 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
     let loaded = load_package_from_path(&path)?;
     let report = inspect_document(&loaded.document, full);
     if as_json {
-        serde_json::to_string_pretty(&report).map_err(|e| CliError::parse(e.to_string()))
+        let mut value = serde_json::to_value(&report).map_err(|e| CliError::parse(e.to_string()))?;
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "recovery".into(),
+                serde_json::to_value(&loaded.recovery).map_err(|e| CliError::parse(e.to_string()))?,
+            );
+        }
+        serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()))
     } else {
         let mut out = format!(
             "objects: {}, nodes: {}, wires: {}, assets: {}\n",
@@ -395,6 +402,9 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
                 "  [{}] {} ({}) @ ({:.0}, {:.0}){dims}\n",
                 item.key, item.name, item.kind, item.transform.position[0], item.transform.position[1]
             ));
+        }
+        if let Some(summary) = loaded.recovery.summary() {
+            out.push_str(&format!("recovery: {summary}\n"));
         }
         Ok(out)
     }
@@ -2410,7 +2420,7 @@ mod tests {
 
         let full_schema = run_args(&["schema".into()]).unwrap();
         let schema_val: serde_json::Value = serde_json::from_str(&full_schema).unwrap();
-        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 18);
+        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 19);
         assert!(schema_val["commands"].as_array().unwrap().len() >= 45);
 
         let kind_schema = run_args(&["schema".into(), "--kind".into(), "node:levels".into()]).unwrap();
