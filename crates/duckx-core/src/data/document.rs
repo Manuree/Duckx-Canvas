@@ -249,7 +249,8 @@ impl Document {
             payload_id,
         )
         .with_key(state.key)
-        .with_meta(state.meta);
+        .with_meta(state.meta)
+        .with_original_name(state.original_name);
         object.set_generation(state.generation);
         let obj_key = object.key().to_string();
         if !self.objects.insert_at(id, object) {
@@ -665,7 +666,13 @@ impl Document {
             opacity: 1.0,
         });
         match self.insert_object(name.into(), payload, transform, parent) {
-            Ok(id) => Ok(id),
+            Ok(id) => {
+                if let Some(object) = self.object(id) {
+                    let original = object.name().to_string();
+                    let _ = self.set_original_name(id, original);
+                }
+                Ok(id)
+            }
             Err(err) => {
                 self.assets.release(asset);
                 Err(err)
@@ -697,7 +704,13 @@ impl Document {
             url: None,
         });
         match self.insert_object(name.into(), payload, transform, parent) {
-            Ok(id) => Ok(id),
+            Ok(id) => {
+                if let Some(object) = self.object(id) {
+                    let original = object.name().to_string();
+                    let _ = self.set_original_name(id, original);
+                }
+                Ok(id)
+            }
             Err(err) => {
                 self.assets.release(asset);
                 Err(err)
@@ -1039,7 +1052,8 @@ impl Document {
             z_index,
             payload_id,
         )
-        .with_meta(object.meta().clone());
+        .with_meta(object.meta().clone())
+        .with_original_name(object.original_name().to_string());
         let obj_key = clone.key().to_string();
         let id = self.objects.insert(clone);
         self.key_index.insert(obj_key, id);
@@ -1152,6 +1166,7 @@ impl Document {
             payload,
             key: object.key().to_string(),
             meta: object.meta().clone(),
+            original_name: object.original_name().to_string(),
         })
     }
 
@@ -1186,7 +1201,8 @@ impl Document {
             state.payload_id,
         )
         .with_key(state.key.clone())
-        .with_meta(state.meta.clone());
+        .with_meta(state.meta.clone())
+        .with_original_name(state.original_name.clone());
         object.set_generation(state.generation);
         let obj_key = object.key().to_string();
         if !self.objects.restore(id, object) {
@@ -1277,6 +1293,12 @@ impl Document {
         self.objects
             .get_mut(id)
             .is_some_and(|object| object.set_name(name))
+    }
+
+    pub(crate) fn set_original_name(&mut self, id: ObjectId, original_name: String) -> bool {
+        self.objects
+            .get_mut(id)
+            .is_some_and(|object| object.set_original_name(original_name))
     }
 
     pub fn set_parent(

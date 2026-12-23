@@ -1,11 +1,11 @@
 ---
 name: duckx-headless
-description: Create, edit, lay out, lint, render, and export Duckx Canvas (.duckx v2) documents and image-processing node graphs headlessly via the `duckx-cli` CLI and stdio MCP server. Use whenever automating diagrams, UI cards/frames, image pipelines, or `.duckx` packages without opening the desktop GUI.
+description: Create, edit, lay out, lint, render, and export Duckx Canvas (.duckx v3) documents and image-processing node graphs headlessly via the `duckx-cli` CLI and stdio MCP server. Use whenever automating diagrams, UI cards/frames, image pipelines, or `.duckx` packages without opening the desktop GUI.
 ---
 
 # Duckx Headless — CLI & MCP Workflow
 
-`duckx-cli` manipulates `.duckx` v2 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency.
+`duckx-cli` manipulates `.duckx` v3 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency. Version-2 files still open; saving writes v3.
 
 ## 1. Interfaces
 
@@ -28,7 +28,7 @@ Use `--no-fs` instead of `--allow-dir` to run strictly in-memory without host fi
 
 Exposed tools (6 tools total):
 
-- `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v2 package.
+- `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v3 package.
 - `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
 - `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, text?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.

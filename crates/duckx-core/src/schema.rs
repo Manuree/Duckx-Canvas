@@ -1,6 +1,6 @@
 //! Public JSON payload codec, merge-patching, and document introspection for CLI and AI agents.
 //!
-//! Reuses the `.duckx` v2 JSON codecs in [`crate::io`] and [`crate::io_v2`] as the
+//! Reuses the `.duckx` JSON codecs in [`crate::io`] and [`crate::io_v2`] as the
 //! single source of truth so scripts, CLI commands, and saved `.duckx` packages
 //! share identical field names and validation rules.
 

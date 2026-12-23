@@ -2,7 +2,7 @@
 
 > Looking for the desktop application guide? See the **[Desktop (GUI) User Guide](GUI.md)**.
 
-`duckx-cli` is the headless command-line tool and stdio Model Context Protocol (MCP) server for **Duckx Canvas**. It creates, inspects, queries, lints, edits, lays out, rasterizes, exports, and evaluates `.duckx` v2 packages and image-processing node graphs directly via `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU window or GUI dependency.
+`duckx-cli` is the headless command-line tool and stdio Model Context Protocol (MCP) server for **Duckx Canvas**. It creates, inspects, queries, lints, edits, lays out, rasterizes, exports, and evaluates `.duckx` v3 packages (and still opens v2 files) and image-processing node graphs directly via `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU window or GUI dependency. Saving writes v3.
 
 ---
 
@@ -98,13 +98,13 @@ Control host filesystem access during untrusted batch execution or AI agent sess
 
 Run `duckx-cli --help` (or `-h` / `help`) for built-in usage text.
 
-### `init` — Create a Blank `.duckx` v2 Package
+### `init` — Create a Blank `.duckx` v3 Package
 
 ```bash
 duckx-cli init <file.duckx> [--force | -f] [--json]
 ```
 
-Creates an empty `.duckx` v2 archive. Fails with `exists` (exit `1`) if `<file.duckx>` already exists unless `--force` (`-f`) is passed.
+Creates an empty `.duckx` v3 archive. Fails with `exists` (exit `1`) if `<file.duckx>` already exists unless `--force` (`-f`) is passed. Opening a v2 file loads it without rewriting; the next save writes v3.
 
 ### `inspect` — Summarize Document Contents
 
@@ -392,7 +392,7 @@ duckx-cli mcp [--file|-f <file.duckx> | <file.duckx>] [--log <path.jsonl>] [--no
 
 | Tool | Feature Gate | Arguments & Purpose |
 |---|---|---|
-| `document` | Core | `{ action: "new" \| "open" \| "save", path? }` — Create, load, or save a `.duckx` v2 package and return sync state (`epoch`, `dirty`, `stale_render`). |
+| `document` | Core | `{ action: "new" \| "open" \| "save", path? }` — Create, load, or save a `.duckx` v3 package (v2 files still open) and return sync state (`epoch`, `dirty`, `stale_render`). |
 | `exec` | Core (`preview`, `sync_metrics` require `render`) | `{ commands, atomic? (default true), sync_metrics?, lint?, save?, preview? }` — Run a JSON command batch (with `"as"`/`"$alias"`), optionally sync text metrics, lint, save, and return an inline rendered PNG preview + `created_bounds` in **one turn**. |
 | `inspect` | Core | `{ mode?: "summary" \| "full" \| "get" \| "query" \| "lint" \| "schema" \| "sockets", keys?, kind?, name?, parent?, in_rect?, full?, check_overlap?, check_overflow? }` — Inspect document state, run lint, or read schemas/sockets. |
 | `tx` | Core | `{ action: "undo" \| "redo" \| "checkpoint" \| "rollback" \| "list_checkpoints", tag? }` — Instant undo/redo or named in-memory `.duckx` snapshots before exploratory edits. |

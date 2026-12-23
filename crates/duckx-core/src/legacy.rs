@@ -261,6 +261,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
                 payload,
                 key: format!("{key_prefix}-{legacy_id}"),
                 meta: Default::default(),
+                original_name: String::new(),
             },
         );
         if !placed {
@@ -292,6 +293,7 @@ pub fn load_legacy_v4(bytes: &[u8]) -> Result<LegacyImport, IoError> {
                 payload,
                 key: format!("{key_prefix}-{legacy_id}"),
                 meta: Default::default(),
+                original_name: String::new(),
             },
         );
         if !placed {

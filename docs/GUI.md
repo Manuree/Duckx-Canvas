@@ -108,9 +108,10 @@ User preferences, custom themes, color palettes, AI provider configs, style pres
 
 ### Working with `.duckx` Files & Imports
 
-- **Portable `.duckx` v2 format:** Stores canvas objects, node graphs, embedded images, local fonts, and metadata in one compressed zip package.
+- **Portable `.duckx` v3 format:** Stores canvas objects, node graphs, embedded images, local fonts, and metadata in one zip package. Version-2 files still open; saving writes v3.
 - **New / Open / Save:** Use the top bar or `Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`. The New and Open modals include your Recent Files list.
-- **Legacy v4 import:** Opening a legacy `.duckx` file loads it as `<name> (Legacy)` and prompts you to save it in v2 format.
+- **Legacy v4 import:** Opening a legacy `.duckx` file loads it as `<name> (Legacy)` and prompts you to save it in v3 format.
+- **Version-2 files:** Opening a v2 `.duckx` loads it without changing the file on disk. Save writes v3 over that path; use Save As to keep the original v2 file.
 - **Crash-recovery autosave:** Saves recovery state in the background every **30 seconds**. Pending recovery files appear in the New Document modal if the app exits unexpectedly.
 - **Drag-and-drop onto canvas:**
   - `.duckx` — opens the document (prompting if you have unsaved changes).

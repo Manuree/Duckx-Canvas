@@ -1,6 +1,6 @@
 //! Headless CLI library for Duckx Canvas.
 //!
-//! Operates strictly on `.duckx` v2 packages via [`duckx_core`], [`duckx_render`],
+//! Operates on `.duckx` v3 packages (v2 files still open) via [`duckx_core`], [`duckx_render`],
 //! and [`duckx_services`] without any GUI/GPUI runtime dependency.
 
 #[cfg(feature = "render")]
@@ -149,7 +149,7 @@ pub struct InspectReport {
 }
 
 pub fn usage() -> &'static str {
-    "duckx-cli — headless Duckx Canvas tool (.duckx v2)
+    "duckx-cli — headless Duckx Canvas tool (.duckx v3)
 
 USAGE:
   duckx-cli init <file.duckx> [--force] [--json]
