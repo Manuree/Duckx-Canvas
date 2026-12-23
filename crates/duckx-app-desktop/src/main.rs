@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod animated_images;
 mod clip_mask;
 mod clipboard;
 mod comic;

@@ -381,6 +381,14 @@ impl TodoList {
     pub fn task(&self, task_id: u64) -> Option<&TodoTask> {
         self.tasks.iter().find(|t| t.id == task_id)
     }
+
+    pub fn completed_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.completed).count()
+    }
+
+    pub fn progress_label(&self) -> String {
+        format!("{} of {}", self.completed_count(), self.tasks.len())
+    }
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {
@@ -486,5 +494,26 @@ mod tests {
         assert!((list.font_size - 21.0).abs() < 1e-4);
         assert!((list.padding - 12.0).abs() < 1e-4);
         assert!(list.height >= list.needed_height());
+    }
+
+    #[test]
+    fn progress_label_tracks_completed_and_total_tasks() {
+        let empty = TodoList::empty("Empty");
+        assert_eq!(empty.completed_count(), 0);
+        assert_eq!(empty.progress_label(), "0 of 0");
+
+        let mut list = TodoList::new();
+        assert_eq!(list.completed_count(), 0);
+        assert_eq!(list.progress_label(), "0 of 2");
+
+        let first_id = list.tasks[0].id;
+        assert!(list.toggle_task_completed(first_id));
+        assert_eq!(list.completed_count(), 1);
+        assert_eq!(list.progress_label(), "1 of 2");
+
+        let second_id = list.tasks[1].id;
+        assert!(list.toggle_task_completed(second_id));
+        assert_eq!(list.completed_count(), 2);
+        assert_eq!(list.progress_label(), "2 of 2");
     }
 }

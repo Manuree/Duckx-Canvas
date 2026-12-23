@@ -29,6 +29,7 @@ pub fn is_rasterizable(payload: &Payload) -> bool {
     matches!(
         payload,
         Payload::Image(_)
+            | Payload::AnimatedImage(_)
             | Payload::Path(_)
             | Payload::Svg(_)
             | Payload::Text(_)
@@ -399,7 +400,7 @@ fn card_or_frame_raster_item(
         }
         Payload::TodoList(todo) => {
             *has_text = true;
-            let mut lines = vec![todo.title.to_string()];
+            let mut lines = vec![format!("{}  {}", todo.title, todo.progress_label())];
             for task in &todo.tasks {
                 let box_mark = if task.completed { "[x]" } else { "[ ]" };
                 lines.push(format!("{box_mark} {}", task.label));
@@ -483,6 +484,21 @@ fn raster_item_kind_for_payload(
                 bytes,
                 decoded,
                 opacity: duckx_core::Image::clamp_opacity(image.opacity),
+            }
+        }
+        Payload::AnimatedImage(anim) => {
+            let Some(bytes) = document.asset_bytes(anim.asset) else {
+                return Err("Rasterize failed: animated image data missing".into());
+            };
+            let decoded =
+                crate::animation::decode_animation_frame_rgba(&bytes, anim.current_frame as usize)
+                    .ok();
+            RasterItemKind::Image {
+                width: anim.width,
+                height: anim.height,
+                bytes,
+                decoded,
+                opacity: duckx_core::AnimatedImage::clamp_opacity(anim.opacity),
             }
         }
         Payload::Path(path) => RasterItemKind::Path {

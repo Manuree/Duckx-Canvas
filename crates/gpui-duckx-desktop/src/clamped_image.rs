@@ -61,7 +61,22 @@ pub fn clamped_image_bounds(
     }
 }
 
-/// Paints a `RenderImage` into `bounds` using [`clamped_image_bounds`] so
+/// Paints a specific `frame_index` of a `RenderImage` into `bounds` using
+/// [`clamped_image_bounds`] so edge-padded textures sample only inside their duplicated border.
+pub fn paint_clamped_image_frame(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radii: Corners<Pixels>,
+    image: Arc<RenderImage>,
+    frame_index: usize,
+    edge_pad: u32,
+) {
+    let frame = frame_index.min(image.frame_count().saturating_sub(1));
+    let image_bounds = clamped_image_bounds(bounds, image.size(frame), edge_pad);
+    let _ = window.paint_image(bounds, image_bounds, corner_radii, image, frame, false);
+}
+
+/// Paints frame `0` of a `RenderImage` into `bounds` using [`clamped_image_bounds`] so
 /// edge-padded textures sample only inside their duplicated border.
 pub fn paint_clamped_image(
     window: &mut Window,
@@ -70,15 +85,15 @@ pub fn paint_clamped_image(
     image: Arc<RenderImage>,
     edge_pad: u32,
 ) {
-    let image_bounds = clamped_image_bounds(bounds, image.size(0), edge_pad);
-    let _ = window.paint_image(bounds, image_bounds, corner_radii, image, 0, false);
+    paint_clamped_image_frame(window, bounds, corner_radii, image, 0, edge_pad);
 }
 
 /// Element wrapper for painting an edge-clamped `RenderImage` with [`ObjectFit`],
-/// opacity, and optional corner radii.
+/// opacity, optional corner radii, and multi-frame index selection.
 #[derive(IntoElement)]
 pub struct ClampedImage {
     image: Arc<RenderImage>,
+    frame_index: usize,
     edge_pad: u32,
     object_fit: ObjectFit,
     opacity: f32,
@@ -89,11 +104,17 @@ impl ClampedImage {
     pub fn new(image: Arc<RenderImage>) -> Self {
         Self {
             image,
+            frame_index: 0,
             edge_pad: 0,
             object_fit: ObjectFit::Contain,
             opacity: 1.0,
             corner_radii: Corners::all(px(0.0)),
         }
+    }
+
+    pub fn frame_index(mut self, frame_index: usize) -> Self {
+        self.frame_index = frame_index;
+        self
     }
 
     pub fn edge_pad(mut self, edge_pad: u32) -> Self {
@@ -121,6 +142,7 @@ impl RenderOnce for ClampedImage {
     fn render(self, _window: &mut Window, _cx: &mut gpui::App) -> impl IntoElement {
         let opacity = self.opacity.clamp(0.0, 1.0);
         let image = self.image;
+        let frame_index = self.frame_index.min(image.frame_count().saturating_sub(1));
         let edge_pad = self.edge_pad;
         let object_fit = self.object_fit;
         let corner_radii = self.corner_radii;
@@ -138,7 +160,7 @@ impl RenderOnce for ClampedImage {
                         {
                             return;
                         }
-                        let frame_size = image.size(0);
+                        let frame_size = image.size(frame_index);
                         let content_size = clamped_content_size(frame_size, edge_pad);
                         if content_size.width.0 <= 0 || content_size.height.0 <= 0 {
                             return;
@@ -154,7 +176,7 @@ impl RenderOnce for ClampedImage {
                             image_bounds,
                             corner_radii,
                             Arc::clone(&image),
-                            0,
+                            frame_index,
                             false,
                         );
                     },

@@ -667,6 +667,7 @@ impl Editor {
                     dash_length: px(0.0),
                     dash_gap: px(0.0),
                     image: None,
+                    image_frame_index: 0,
                     image_edge_pad: 0,
                     opacity: 1.0,
                     label: None,
@@ -740,6 +741,7 @@ impl Editor {
                     dash_length: px(6.0),
                     dash_gap: px(4.0),
                     image: None,
+                    image_frame_index: 0,
                     image_edge_pad: 0,
                     opacity: 1.0,
                     label: None,
@@ -891,6 +893,7 @@ impl Editor {
                 dash_length: px(6.0),
                 dash_gap: px(4.0),
                 image: None,
+                image_frame_index: 0,
                 image_edge_pad: 0,
                 opacity: 1.0,
                 label: Some(CanvasLabel {

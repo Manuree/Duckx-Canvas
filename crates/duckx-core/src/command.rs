@@ -475,6 +475,29 @@ pub enum Command {
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
     },
+    AddAnimatedImage {
+        name: String,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        bytes_base64: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        height: Option<f32>,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default = "default_true")]
+        playing: bool,
+        #[serde(default)]
+        current_frame: u32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
     AddSvg {
         name: String,
         #[serde(default)]
@@ -1220,6 +1243,26 @@ fn insert_payload_object(
                 bytes,
             }
         }
+        Payload::AnimatedImage(anim) => {
+            let bytes = session
+                .document()
+                .asset_bytes(anim.asset)
+                .ok_or_else(|| format!("missing animated_image asset `{}`", anim.asset))?
+                .to_vec();
+            let preserve = Payload::AnimatedImage(anim.clone());
+            if anim.url.is_some()
+                || (anim.opacity - 1.0).abs() > 1e-6
+                || !anim.playing
+                || anim.current_frame != 0
+            {
+                post_patch = Some(preserve);
+            }
+            NewObject::AnimatedImage {
+                width: anim.width,
+                height: anim.height,
+                bytes,
+            }
+        }
         Payload::Svg(svg) => {
             let bytes = session
                 .document()
@@ -1821,6 +1864,54 @@ impl Session {
                     OpResult::Done(id) => id,
                     OpResult::Rejected(r) => return Err(format!("add_image rejected: {r:?}")),
                 };
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddAnimatedImage {
+                name,
+                file_path,
+                bytes_base64,
+                width,
+                height,
+                x,
+                y,
+                playing,
+                current_frame,
+                parent_key,
+                as_ref,
+            } => {
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let bytes = load_binary_input(
+                    file_path.as_deref(),
+                    bytes_base64.as_deref(),
+                    "animated_image",
+                    fs_policy,
+                )?;
+                let (width, height) = resolve_image_dimensions(&bytes, width, height)?;
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::AnimatedImage {
+                        width,
+                        height,
+                        bytes,
+                    },
+                    transform: Transform2D {
+                        translation: Vec2::new(x, y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => {
+                        return Err(format!("add_animated_image rejected: {r:?}"));
+                    }
+                };
+                if !playing || current_frame != 0 {
+                    let _ = self.set_animated_image_playback(id, playing, current_frame);
+                }
                 let res = CommandResult::ObjectCreated {
                     key: key_for_id(self, id),
                 };

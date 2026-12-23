@@ -64,6 +64,8 @@ pub struct CanvasShape {
     /// A rotated shape expects this texture already baked into the axis-aligned
     /// bounds of the rotated box, with transparent corners.
     pub image: Option<Arc<RenderImage>>,
+    /// Active frame index for multi-frame `RenderImage`s (`0` for static images).
+    pub image_frame_index: usize,
     /// Duplicated edge-clamp border padding (in texels per side) baked into `image`
     /// so GPUI's shared-atlas sampler never leaks transparent black at borders.
     pub image_edge_pad: u32,
@@ -1869,11 +1871,12 @@ fn paint_canvas_shape(
             return;
         }
         let img_bounds = image_paint_bounds(bounds, shape);
-        crate::clamped_image::paint_clamped_image(
+        crate::clamped_image::paint_clamped_image_frame(
             window,
             img_bounds,
             Corners::all(px(0.0)),
             Arc::clone(image),
+            shape.image_frame_index,
             shape.image_edge_pad,
         );
         return;
@@ -2689,6 +2692,7 @@ mod tests {
             dash_length: px(0.0),
             dash_gap: px(0.0),
             image: None,
+            image_frame_index: 0,
             image_edge_pad: 0,
             opacity: 1.0,
             loading: None,

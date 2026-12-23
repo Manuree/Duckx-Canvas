@@ -11,14 +11,58 @@ use gpui::{
     Window, div, point, px, size,
 };
 use gpui_duckx_primitives::{
-    Divider, Frame, Icon, Row, SlideDirection, SurfaceKind, Text, outside_press_hits_activatable,
-    resolve_theme, should_consume_outside_press, to_hsla, with_enter_motion,
+    Divider, Frame, Icon, Row, SlideDirection, SurfaceKind, Text, Tooltip,
+    outside_press_hits_activatable, resolve_theme, should_consume_outside_press, to_hsla,
+    with_enter_motion,
 };
 use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, MotionDuration, Theme, layout};
 
 pub type MenuSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub type SubmenuChangeCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 pub type MenuDismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Compact icon-only action rendered inside a [`ContextMenuItem::IconRow`] quick-action strip.
+#[derive(Clone, Debug)]
+pub struct ContextMenuIconAction {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub icon: SharedString,
+    pub shortcut: Option<SharedString>,
+    pub disabled: bool,
+    pub danger: bool,
+}
+
+impl ContextMenuIconAction {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        icon: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: icon.into(),
+            shortcut: None,
+            disabled: false,
+            danger: false,
+        }
+    }
+
+    pub fn with_shortcut(mut self, sc: impl Into<SharedString>) -> Self {
+        self.shortcut = Some(sc.into());
+        self
+    }
+
+    pub fn disabled(mut self, is_disabled: bool) -> Self {
+        self.disabled = is_disabled;
+        self
+    }
+
+    pub fn danger(mut self, is_danger: bool) -> Self {
+        self.danger = is_danger;
+        self
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuItem {
@@ -32,6 +76,8 @@ pub enum ContextMenuItem {
         disabled: bool,
         danger: bool,
     },
+    /// Horizontal strip of compact icon-only quick actions (each with tooltip + optional shortcut).
+    IconRow(Vec<ContextMenuIconAction>),
     /// Non-interactive muted helper row (e.g. a modifier hint at the bottom of a submenu).
     Hint {
         text: SharedString,
@@ -54,6 +100,10 @@ impl ContextMenuItem {
         }
     }
 
+    pub fn icon_row(actions: impl IntoIterator<Item = ContextMenuIconAction>) -> Self {
+        Self::IconRow(actions.into_iter().collect())
+    }
+
     pub fn hint(text: impl Into<SharedString>) -> Self {
         Self::Hint {
             text: text.into(),
@@ -66,7 +116,7 @@ impl ContextMenuItem {
             Self::Action { icon, .. } | Self::Hint { icon, .. } => {
                 *icon = Some(name.into());
             }
-            Self::Separator => {}
+            Self::IconRow(_) | Self::Separator => {}
         }
         self
     }
@@ -193,22 +243,28 @@ impl ContextMenu {
         self
     }
 
-    /// Standard object right-click menu including the redesigned `Connect Output…` flow and submenus.
+    /// Standard object right-click menu including a quick-action icon strip and submenus.
     pub fn sample_object_menu() -> Self {
         Self::new(vec![
+            ContextMenuItem::icon_row([
+                ContextMenuIconAction::new("copy", "Copy", "copy").with_shortcut("Ctrl+C"),
+                ContextMenuIconAction::new("cut", "Cut", "scissors").with_shortcut("Ctrl+X"),
+                ContextMenuIconAction::new("paste", "Paste", "clipboard")
+                    .with_shortcut("Ctrl+V")
+                    .disabled(true),
+                ContextMenuIconAction::new("duplicate", "Duplicate", "copy-plus")
+                    .with_shortcut("Ctrl+D"),
+                ContextMenuIconAction::new("delete", "Delete", "trash")
+                    .with_shortcut("Del")
+                    .danger(true),
+            ]),
+            ContextMenuItem::Separator,
             ContextMenuItem::action("connect_output", "Connect Output…")
                 .with_icon("plug-connected")
                 .with_shortcut("K"),
-            ContextMenuItem::action("duplicate", "Duplicate")
-                .with_icon("copy")
-                .with_shortcut("Ctrl+D"),
             ContextMenuItem::action("copy_style", "Copy Style")
                 .with_icon("palette")
                 .with_shortcut("Ctrl+Alt+C"),
-            ContextMenuItem::action("paste_style", "Paste Style")
-                .with_icon("clipboard")
-                .with_shortcut("Ctrl+Alt+V")
-                .disabled(true),
             ContextMenuItem::action("same_style", "Select Same Style")
                 .with_icon("color-swatch")
                 .with_submenu(vec![
@@ -257,14 +313,6 @@ impl ContextMenu {
                     ContextMenuItem::Separator,
                     ContextMenuItem::hint("Hold Shift to replace").with_icon("info-circle"),
                 ]),
-            ContextMenuItem::action("lock", "Lock Position")
-                .with_icon("lock")
-                .disabled(true),
-            ContextMenuItem::Separator,
-            ContextMenuItem::action("delete", "Delete")
-                .with_icon("trash")
-                .with_shortcut("Del")
-                .danger(true),
         ])
     }
 
@@ -402,6 +450,114 @@ impl ContextMenu {
                 let (id, label, icon, color_swatch, shortcut, submenu, disabled, danger) =
                     match item {
                         ContextMenuItem::Separator => continue,
+                        ContextMenuItem::IconRow(actions) => {
+                            if actions.is_empty() {
+                                continue;
+                            }
+                            let mut strip = div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme.frame.gap(FrameTier::Small)));
+                            for action in actions {
+                                let act_id = format!("{id_prefix}-ic-{}", action.id);
+                                let act_group: SharedString = format!("{act_id}-grp").into();
+                                let icon_color = if action.danger {
+                                    theme.button.danger_fg
+                                } else {
+                                    theme.text.secondary
+                                };
+                                let mut icon_el = Icon::new(action.icon)
+                                    .fill_height()
+                                    .color(icon_color)
+                                    .theme(theme.clone());
+                                if !action.disabled {
+                                    if action.danger {
+                                        icon_el = icon_el
+                                            .group_hover_color(
+                                                act_group.clone(),
+                                                theme.button.danger_hover_fg,
+                                            )
+                                            .group_active_color(
+                                                SharedString::from(format!("{act_id}-ic")),
+                                                act_group.clone(),
+                                                theme.button.danger_active_fg,
+                                            );
+                                    } else {
+                                        icon_el = icon_el.group_hover_color(
+                                            act_group.clone(),
+                                            theme.text.primary,
+                                        );
+                                    }
+                                }
+
+                                let cb = on_select.clone();
+                                let sub_cb = on_submenu_change.clone();
+                                let id_cb = action.id.clone();
+                                let was_open = open_submenu.is_some();
+                                let tip_title = action.label;
+                                let tip_sc = action.shortcut;
+                                let tip_theme = theme.clone();
+
+                                let btn = div()
+                                    .id(SharedString::from(act_id))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(sizes.list_row))
+                                    .py(px(sizes.inset_icon))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(small_r)
+                                    .when(action.disabled, |d| d.opacity(0.42))
+                                    .when(!action.disabled, |d| {
+                                        let bg = if action.danger {
+                                            danger_hover
+                                        } else {
+                                            hover_bg
+                                        };
+                                        let mut d = d
+                                            .group(act_group)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(bg));
+                                        if action.danger {
+                                            d = d.active(move |s| s.bg(danger_active));
+                                        }
+                                        if let Some(sub_f) = sub_cb.clone() {
+                                            d = d.on_mouse_move(move |_, w, cx| {
+                                                if was_open {
+                                                    sub_f(None, w, cx);
+                                                }
+                                            });
+                                        }
+                                        if let Some(f) = cb {
+                                            let close_sub = sub_cb;
+                                            d = d.on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(ref sub_f) = close_sub {
+                                                    sub_f(None, w, cx);
+                                                }
+                                                f(id_cb.clone(), w, cx);
+                                            });
+                                        }
+                                        d
+                                    })
+                                    .tooltip(move |_, cx| {
+                                        let mut t = Tooltip::new(tip_title.clone())
+                                            .theme(tip_theme.clone())
+                                            .density(density);
+                                        if let Some(ref sc) = tip_sc {
+                                            t = t.description(sc.clone());
+                                        }
+                                        t.into_view(cx)
+                                    })
+                                    .child(icon_el);
+                                strip = strip.child(btn);
+                            }
+                            group = group.child(strip);
+                            continue;
+                        }
                         ContextMenuItem::Hint { text, icon } => {
                             let hint_row = div()
                                 .w_full()
@@ -892,6 +1048,30 @@ mod tests {
                 assert_eq!(icon.as_deref(), Some("info-circle"));
             }
             _ => panic!("expected ContextMenuItem::Hint"),
+        }
+    }
+
+    #[test]
+    fn context_menu_icon_row_builds_actions_with_flags() {
+        let row = super::ContextMenuItem::icon_row([
+            super::ContextMenuIconAction::new("copy", "Copy", "copy").with_shortcut("Ctrl+C"),
+            super::ContextMenuIconAction::new("paste", "Paste", "clipboard")
+                .with_shortcut("Ctrl+V")
+                .disabled(true),
+            super::ContextMenuIconAction::new("delete", "Delete", "trash")
+                .with_shortcut("Del")
+                .danger(true),
+        ]);
+        match row {
+            super::ContextMenuItem::IconRow(actions) => {
+                assert_eq!(actions.len(), 3);
+                assert_eq!(actions[0].id.as_ref(), "copy");
+                assert_eq!(actions[0].shortcut.as_deref(), Some("Ctrl+C"));
+                assert!(!actions[0].disabled);
+                assert!(actions[1].disabled);
+                assert!(actions[2].danger);
+            }
+            _ => panic!("expected ContextMenuItem::IconRow"),
         }
     }
 

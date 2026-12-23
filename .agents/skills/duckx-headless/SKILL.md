@@ -45,6 +45,7 @@ duckx-cli inspect board.duckx --full --json
 duckx-cli flows board.duckx --text
 duckx-cli query board.duckx --kind frame --json
 duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp --out card.tga
+duckx-cli image extract-frame board.duckx --key <anim-key> [--frame 0] [--out updated.duckx] [--json]
 duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--json]
 duckx-cli share encode board.duckx [--keys k1,k2 | --all] [--keep-local-paths] [--json]
 duckx-cli share decode "https://duckx.app/#<code>" [--json]

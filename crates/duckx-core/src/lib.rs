@@ -62,7 +62,7 @@ pub use command::{
 };
 pub use context::{Context, EditorMode, Selection, ToolKind, Viewport};
 pub use data::{
-    ALL_COMIC_LAYOUT_PRESETS, ALL_TIME_GRANULARITIES, AsciiArtboard, AsciiBoxStyle, AssetStore,
+    ALL_COMIC_LAYOUT_PRESETS, ALL_TIME_GRANULARITIES, AnimatedImage, AsciiArtboard, AsciiBoxStyle, AssetStore,
     AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
     BlendLayer, BlendMode, BokehShape, Bookmark, ChannelMode, CodeBlock, ColorRampColorMode,
     ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams, ColorRampStop,
@@ -123,6 +123,7 @@ pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
 pub use id::{Arena, AssetId, ConnectionId, GenerationalId, LinkId, ObjectId, PayloadId};
 pub use image_format::{
     SUPPORTED_IMAGE_EXTENSIONS, detect_image_asset_extension, image_dimensions_from_bytes,
+    is_animated_gif_bytes, is_animated_image_bytes, is_animated_webp_bytes, is_apng_bytes,
     is_cineon_bytes, is_dds_bytes, is_dpx_bytes, is_exr_bytes, is_pfm_bytes, is_psd_bytes,
     is_sgi_bytes, is_supported_image_extension, is_supported_image_path, is_tga_bytes,
     is_tiff_bytes, parse_pfm_header,

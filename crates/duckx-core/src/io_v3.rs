@@ -654,10 +654,15 @@ fn serialize_object(
     if matches!(payload, Payload::Node(_)) {
         return None;
     }
-    let is_image_or_svg = matches!(payload, Payload::Image(_) | Payload::Svg(_));
+    let is_image_or_svg = matches!(
+        payload,
+        Payload::Image(_) | Payload::AnimatedImage(_) | Payload::Svg(_)
+    );
     let mut fp = FilePayload::from(payload);
     match &mut fp {
-        FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
+        FilePayload::Image { asset, .. }
+        | FilePayload::AnimatedImage { asset, .. }
+        | FilePayload::Svg { asset, .. } => {
             if let Ok(aid) = crate::io::parse_asset_name(asset)
                 && let Some(filename) = asset_filenames.get(&aid)
             {
@@ -1187,7 +1192,9 @@ fn read_v3_archive_strict(
         map.insert("type".to_string(), serde_json::Value::String(kind));
         let mut fp: FilePayload = serde_json::from_value(serde_json::Value::Object(map))?;
         match &mut fp {
-            FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
+            FilePayload::Image { asset, .. }
+            | FilePayload::AnimatedImage { asset, .. }
+            | FilePayload::Svg { asset, .. } => {
                 let id = blobs_by_filename
                     .get(asset.as_str())
                     .copied()
@@ -1483,5 +1490,92 @@ impl Document {
             self.set_original_name(id, original_name);
         }
         Some(id)
+    }
+}
+
+#[cfg(test)]
+mod animated_image_tests {
+    use crate::{
+        AddObject, Document, NewObject, OpResult, Payload, Session, Transform2D, Vec2,
+        can_clip_members, load_duckx, save_duckx, socket_defs,
+    };
+
+    #[test]
+    fn animated_image_v3_round_trip_and_constraints() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let fake_gif = b"GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x00\x05\x00\x00\x00,\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x44\x01\x00!\xf9\x04\x00\x05\x00\x00\x00,\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x44\x01\x00;";
+        let anim_id = match session.exec(AddObject {
+            name: "Spinner".into(),
+            object: NewObject::AnimatedImage {
+                width: 120.0,
+                height: 80.0,
+                bytes: fake_gif.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+
+        let payload = session.document().object_payload(anim_id).unwrap();
+        assert!(!payload.supports_rotation());
+        assert!(payload.supports_resize());
+        assert!(socket_defs(&payload).is_empty());
+
+        // Non-history playback state setter should not push an undo entry.
+        let history_before = session.history().can_undo();
+        assert!(session.set_animated_image_playback(anim_id, false, 3));
+        assert_eq!(session.history().can_undo(), history_before);
+        let Some(Payload::AnimatedImage(anim)) = session.document().object_payload(anim_id) else {
+            panic!("expected AnimatedImage");
+        };
+        assert!(!anim.playing);
+        assert_eq!(anim.current_frame, 3);
+
+        // Clipping masks must reject any selection containing an AnimatedImage.
+        let mask_id = match session.exec(AddObject {
+            name: "Mask".into(),
+            object: NewObject::Path(crate::VectorPath::rectangle(64.0, 64.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) {
+            OpResult::Done(id) => id,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        assert!(!can_clip_members(session.document(), &[anim_id, mask_id]));
+
+        // Save and reload via v3 .duckx package.
+        let mut doc = Document::new();
+        let saved_id = doc
+            .add_animated_image(
+                "Spinner",
+                120.0,
+                80.0,
+                fake_gif,
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let mut s2 = Session::new(Vec2::new(1280.0, 720.0));
+        s2.replace_document(doc);
+        assert!(s2.set_animated_image_playback(saved_id, false, 2));
+        let bytes = save_duckx(s2.document()).expect("save v3");
+        let loaded = load_duckx(&bytes).expect("load v3");
+        let (reloaded_id, _) = loaded
+            .iter_objects()
+            .next()
+            .expect("reloaded object");
+        let Some(Payload::AnimatedImage(reloaded)) = loaded.object_payload(reloaded_id) else {
+            panic!("expected AnimatedImage after reload");
+        };
+        assert_eq!(reloaded.width, 120.0);
+        assert_eq!(reloaded.height, 80.0);
+        assert!(!reloaded.playing);
+        assert_eq!(reloaded.current_frame, 2);
+        assert_eq!(
+            loaded.asset_bytes(reloaded.asset).as_deref(),
+            Some(fake_gif.as_slice())
+        );
     }
 }

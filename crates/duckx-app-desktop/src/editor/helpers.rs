@@ -63,6 +63,7 @@ fn push_image_metadata(
 pub(super) fn object_info_details(
     session: &Session,
     images: &mut ImageGallery,
+    animated: Option<&crate::animated_images::AnimatedImageGallery>,
     sinks: &HashMap<ObjectId, super::nodes::SinkRuntimeState>,
 ) -> ObjectInfoDetails {
     let Some(id) = session.context().selection().active() else {
@@ -75,6 +76,7 @@ pub(super) fn object_info_details(
     let kind = match payload {
         Some(Payload::Path(_)) => "Path",
         Some(Payload::Image(_)) => "Image",
+        Some(Payload::AnimatedImage(_)) => "Animation",
         Some(Payload::Svg(_)) => "SVG",
         Some(Payload::Text(_)) => "Text",
         Some(Payload::Draw(_)) => "Draw",
@@ -114,6 +116,37 @@ pub(super) fn object_info_details(
                 push_image_metadata(&mut rows, &mut tags, meta);
             } else if let Some((width, height)) = session.document().image_pixel_size(id) {
                 rows.push(("Size".into(), format!("{width} × {height}").into()));
+            }
+        }
+        Some(Payload::AnimatedImage(anim)) => {
+            if let Some(bytes) = session.document().asset_bytes(anim.asset) {
+                if let Some(meta) = images.image_metadata(anim.asset, &bytes) {
+                    push_image_metadata(&mut rows, &mut tags, meta);
+                } else if let Some((w, h)) = animated.and_then(|g| g.source_dimensions(anim.asset))
+                {
+                    rows.push(("Size".into(), format!("{w} × {h}").into()));
+                } else {
+                    rows.push((
+                        "Size".into(),
+                        format!(
+                            "{} × {}",
+                            anim.width.round() as i32,
+                            anim.height.round() as i32
+                        )
+                        .into(),
+                    ));
+                }
+                let frames = animated
+                    .and_then(|g| g.frame_count(anim.asset))
+                    .or_else(|| {
+                        duckx_render::inspect_animation_frame_count(&bytes).map(|n| n as usize)
+                    });
+                if let Some(frames) = frames {
+                    rows.push(("Frames".into(), format!("{frames}").into()));
+                }
+                if animated.is_some_and(|g| g.is_downsampled(anim.asset)) {
+                    tags.push("Downsampled".into());
+                }
             }
         }
         Some(Payload::CodeBlock(code)) => {
@@ -946,6 +979,7 @@ pub(super) fn placed_outline_shape(
         dash_length: px(0.0),
         dash_gap: px(0.0),
         image: None,
+        image_frame_index: 0,
         image_edge_pad: 0,
         opacity: 1.0,
         label: None,
@@ -1172,7 +1206,7 @@ mod tests {
             other => panic!("expected Done, got {other:?}"),
         };
         session.select_only(png_id);
-        let info = object_info_details(&session, &mut images, &sinks);
+        let info = object_info_details(&session, &mut images, None, &sinks);
         assert_eq!(row_value(&info, "Format"), Some("PNG · 8-bit"));
         assert_eq!(row_value(&info, "Size"), Some("4 × 3"));
         assert_eq!(row_value(&info, "Channels"), Some("4 ch (RGBA)"));
@@ -1194,7 +1228,7 @@ mod tests {
             other => panic!("expected Done, got {other:?}"),
         };
         session.select_only(jpg_id);
-        let info = object_info_details(&session, &mut images, &sinks);
+        let info = object_info_details(&session, &mut images, None, &sinks);
         assert_eq!(row_value(&info, "Format"), Some("JPEG · 8-bit"));
         assert_eq!(row_value(&info, "Size"), Some("5 × 2"));
         assert_eq!(row_value(&info, "Channels"), Some("3 ch (RGB)"));
@@ -1231,7 +1265,7 @@ mod tests {
             other => panic!("expected Done, got {other:?}"),
         };
         session.select_only(tiff_id);
-        let info = object_info_details(&session, &mut images, &sinks);
+        let info = object_info_details(&session, &mut images, None, &sinks);
         assert_eq!(row_value(&info, "Format"), Some("TIFF · 8-bit"));
         assert_eq!(row_value(&info, "Size"), Some("2 × 2"));
         assert_eq!(row_value(&info, "Channels"), Some("5 ch (RGB + 2)"));
@@ -1256,7 +1290,7 @@ mod tests {
             other => panic!("expected Done, got {other:?}"),
         };
         session.select_only(exr_id);
-        let info = object_info_details(&session, &mut images, &sinks);
+        let info = object_info_details(&session, &mut images, None, &sinks);
         assert_eq!(row_value(&info, "Format"), Some("EXR · 16-bit float"));
         assert_eq!(row_value(&info, "Size"), Some("2 × 2"));
         assert_eq!(row_value(&info, "Channels"), Some("6 ch (RGBA + 2)"));
@@ -1280,7 +1314,7 @@ mod tests {
             other => panic!("expected Done, got {other:?}"),
         };
         session.select_only(input_id);
-        let info = object_info_details(&session, &mut images, &sinks);
+        let info = object_info_details(&session, &mut images, None, &sinks);
         assert_eq!(row_value(&info, "Format"), Some("TIFF · 8-bit"));
         assert_eq!(row_value(&info, "Channels"), Some("5 ch (RGB + 2)"));
         assert_eq!(
@@ -1313,7 +1347,7 @@ mod tests {
         sinks.insert(out_id, sink);
 
         session.select_only(out_id);
-        let info = object_info_details(&session, &mut images, &sinks);
+        let info = object_info_details(&session, &mut images, None, &sinks);
         assert_eq!(row_value(&info, "Format"), Some("PNG"));
         assert_eq!(row_value(&info, "Size"), Some("4096 × 4096"));
         assert_eq!(row_value(&info, "Channels"), Some("6 ch (RGBA + 2)"));

@@ -282,7 +282,7 @@ impl ImageGallery {
             let mut live: HashSet<AssetId> = HashSet::new();
             for (_, object) in document.iter_objects() {
                 if let Some(payload) = document.payload_ref(object.payload())
-                    && !matches!(payload, Payload::Svg(_))
+                    && !matches!(payload, Payload::Svg(_) | Payload::AnimatedImage(_))
                 {
                     payload.for_each_asset(&mut |asset| {
                         live.insert(asset);

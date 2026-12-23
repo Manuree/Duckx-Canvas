@@ -751,6 +751,43 @@ impl Document {
         }
     }
 
+    /// Stores raw multi-frame animation `bytes` in the asset store and creates an
+    /// [`crate::AnimatedImage`] object.
+    pub fn add_animated_image(
+        &mut self,
+        name: impl Into<String>,
+        width: f32,
+        height: f32,
+        bytes: &[u8],
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.require_parent(parent)?;
+        let asset = self.assets.insert(bytes);
+        let payload = Payload::AnimatedImage(crate::AnimatedImage {
+            asset,
+            width,
+            height,
+            url: None,
+            opacity: 1.0,
+            playing: true,
+            current_frame: 0,
+        });
+        match self.insert_object(name.into(), payload, transform, parent) {
+            Ok(id) => {
+                if let Some(object) = self.object(id) {
+                    let original = object.name().to_string();
+                    let _ = self.set_original_name(id, original);
+                }
+                Ok(id)
+            }
+            Err(err) => {
+                self.assets.release(asset);
+                Err(err)
+            }
+        }
+    }
+
     /// Stores `bytes` in the asset store and creates an embedded SVG object.
     #[allow(clippy::too_many_arguments)]
     pub fn add_svg(

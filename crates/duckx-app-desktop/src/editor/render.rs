@@ -70,6 +70,8 @@ impl Render for Editor {
             .flatten();
         let mut needed_output_previews: HashSet<AssetId> = HashSet::new();
         let mut visible_assets: HashSet<AssetId> = HashSet::new();
+        let mut visible_animated_assets: HashSet<AssetId> = HashSet::new();
+        let mut visible_animated_objects: Vec<(ObjectId, AssetId, bool, u32)> = Vec::new();
         {
             let doc = self.session.document();
             for (id, object) in doc.iter_objects() {
@@ -87,17 +89,20 @@ impl Render for Editor {
             }
             let viewport = self.session.context().viewport();
             for id in doc.query_viewport(viewport.world_bounds()) {
-                if let Some(payload) = doc.object_payload_ref(id)
-                    && !matches!(payload, Payload::Svg(_))
-                {
-                    payload.for_each_asset(&mut |asset| {
-                        visible_assets.insert(asset);
-                    });
-                    if matches!(payload, Payload::Node(n) if n.kind() == duckx_core::NodeKind::ImageOutput)
-                        && let Some(asset) = doc.output_preview(id)
-                        && needed_output_previews.contains(&asset)
-                    {
-                        visible_assets.insert(asset);
+                if let Some(payload) = doc.object_payload_ref(id) {
+                    if let Payload::AnimatedImage(anim) = payload {
+                        visible_animated_assets.insert(anim.asset);
+                        visible_animated_objects.push((id, anim.asset, anim.playing, anim.current_frame));
+                    } else if !matches!(payload, Payload::Svg(_)) {
+                        payload.for_each_asset(&mut |asset| {
+                            visible_assets.insert(asset);
+                        });
+                        if matches!(payload, Payload::Node(n) if n.kind() == duckx_core::NodeKind::ImageOutput)
+                            && let Some(asset) = doc.output_preview(id)
+                            && needed_output_previews.contains(&asset)
+                        {
+                            visible_assets.insert(asset);
+                        }
                     }
                 }
             }
@@ -110,7 +115,17 @@ impl Render for Editor {
             }
         }
         if let Some(asset) = self.quick_look_asset() {
-            visible_assets.insert(asset);
+            if let Some(ql_id) = self.quick_look
+                && let Some(Payload::AnimatedImage(anim)) =
+                    self.session.document().object_payload(ql_id)
+            {
+                visible_animated_assets.insert(asset);
+                if !visible_animated_objects.iter().any(|(oid, ..)| *oid == ql_id) {
+                    visible_animated_objects.push((ql_id, anim.asset, anim.playing, anim.current_frame));
+                }
+            } else {
+                visible_assets.insert(asset);
+            }
         }
         if let Some(asset) = self.crop_asset() {
             visible_assets.insert(asset);
@@ -140,6 +155,17 @@ impl Render for Editor {
             &visible_assets,
             &needed_output_previews,
         );
+        let decoding_anim = self.animated.gallery.sync(
+            window,
+            self.session.document(),
+            doc_epoch,
+            modal_structure_dirty,
+            &visible_animated_assets,
+        );
+        let next_anim_wake = self
+            .animated
+            .gallery
+            .advance_visible(std::time::Instant::now(), &visible_animated_objects);
         self.sync_pip_window_textures(window, cx);
         let viewport = self.session.context().viewport();
         let viewport_bounds = viewport.world_bounds();
@@ -195,7 +221,7 @@ impl Render for Editor {
         let placeholder_track = theme.scrollbar.track;
         let placeholder_bar_fill = theme.accent;
         let loading_phase = self.task_ui.anim_phase;
-        let image_loading_map: HashMap<AssetId, Option<f32>> = visible_assets
+        let mut image_loading_map: HashMap<AssetId, Option<f32>> = visible_assets
             .iter()
             .filter_map(|&asset| {
                 self.images
@@ -203,6 +229,11 @@ impl Render for Editor {
                     .map(|progress| (asset, progress))
             })
             .collect();
+        for &asset in &visible_animated_assets {
+            if let Some(progress) = self.animated.gallery.asset_loading_progress(asset) {
+                image_loading_map.insert(asset, progress);
+            }
+        }
         let doc_view = DocumentViewState {
             editing_body: self.inline_edit.target.and_then(EditTarget::body_object_id),
             editing_filename: self
@@ -260,6 +291,7 @@ impl Render for Editor {
             image_loading_border: placeholder_border,
             clipped_images: Some(&clipped_objects),
             image_hit_masks: Some(&image_hit_masks),
+            animated_images: Some(&self.animated.gallery),
             clip_mask_preview: clip_mask_preview_path
                 .as_ref()
                 .map(|(id, path)| (*id, path)),
@@ -307,7 +339,15 @@ impl Render for Editor {
         if baking_panels || baking_clips {
             self.request_bake_pump(cx);
         }
-        if decoding || has_deferred_svg || self.tasks.has_running() || self.tasks.has_expiring() {
+        if let Some(delay) = next_anim_wake {
+            self.request_animation_pump(delay, cx);
+        }
+        if decoding
+            || decoding_anim
+            || has_deferred_svg
+            || self.tasks.has_running()
+            || self.tasks.has_expiring()
+        {
             self.request_task_pump(cx);
         }
         let screen = self.session.context().viewport().screen_size();
@@ -1000,7 +1040,12 @@ impl Render for Editor {
         }
         workspace = if self.chrome.assets_open {
             let tab = self.chrome.assets_tab;
-            let info = object_info_details(&self.session, &mut self.images, &self.nodes.sinks);
+            let info = object_info_details(
+                &self.session,
+                &mut self.images,
+                Some(&self.animated.gallery),
+                &self.nodes.sinks,
+            );
             let items = asset_entries(&self.session);
             let selected = selected_asset_entry_id(&self.session);
             let mut panel = AssetsPanel::new(tab)

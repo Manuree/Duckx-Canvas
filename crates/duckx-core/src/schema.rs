@@ -20,9 +20,10 @@ use crate::io_v2::{
 use crate::math::Vec2;
 use crate::{ObjectId, PayloadId};
 
-const SUPPORTED_PAYLOAD_KINDS: [&str; 19] = [
+const SUPPORTED_PAYLOAD_KINDS: [&str; 20] = [
     "path",
     "image",
+    "animated_image",
     "svg",
     "text",
     "code_block",
@@ -52,6 +53,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
     match payload {
         Payload::Path(_) => "path",
         Payload::Image(_) => "image",
+        Payload::AnimatedImage(_) => "animated_image",
         Payload::Svg(_) => "svg",
         Payload::Text(_) => "text",
         Payload::CodeBlock(_) => "code_block",
@@ -295,7 +297,7 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
             default_dash_length: 6.0,
             default_dash_gap: 6.0,
         })),
-        "image" | "svg" => Err(format!(
+        "image" | "animated_image" | "svg" => Err(format!(
             "kind `{canonical}` requires asset bytes; use `add_{canonical}` or supply an existing `asset` sha256"
         )),
         "node" => Err("kind `node` requires `data.kind` (or use `node:<node_kind>`)".to_string()),
@@ -330,12 +332,20 @@ pub fn payload_from_kind_and_json(
         return node_from_json(data).map(Payload::Node);
     }
 
-    if matches!(canonical, "image" | "svg") {
+    if matches!(canonical, "image" | "animated_image" | "svg") {
         let mut base = if canonical == "image" {
             serde_json::json!({
                 "width": 100.0,
                 "height": 100.0,
                 "opacity": 1.0
+            })
+        } else if canonical == "animated_image" {
+            serde_json::json!({
+                "width": 100.0,
+                "height": 100.0,
+                "opacity": 1.0,
+                "playing": true,
+                "current_frame": 0
             })
         } else {
             serde_json::json!({

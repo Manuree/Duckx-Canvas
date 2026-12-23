@@ -44,6 +44,14 @@ fn format_for_path(path: &Path) -> Result<ImageFormat, String> {
 /// to `duckx_render::image_export`. The parent folder must already exist. An existing file at
 /// `path` is replaced.
 pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> {
+    if duckx_core::is_animated_image_bytes(bytes)
+        && let Some(src_ext) = duckx_core::detect_image_asset_extension(bytes)
+        && let Some(dst_ext) = path.extension().and_then(|e| e.to_str())
+        && (dst_ext.eq_ignore_ascii_case(src_ext)
+            || (src_ext == "png" && dst_ext.eq_ignore_ascii_case("apng")))
+    {
+        return write_raw_animation_file(bytes, path);
+    }
     if let Some(output_fmt) = duckx_core::OutputImageFormat::from_path(path) {
         let decoded = duckx_render::decode_image_bytes(bytes)
             .map_err(|_| "Image could not be opened".to_string())?;
@@ -74,6 +82,20 @@ pub(super) fn save_image_bytes(bytes: &[u8], path: &Path) -> Result<(), String> 
         .write_to(&mut encoded, format)
         .map_err(|err| format!("Encode failed: {err}"))?;
     write_replacing(path, &encoded.into_inner())
+}
+
+fn write_raw_animation_file(bytes: &[u8], path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "Output folder does not exist: {}",
+            parent.display()
+        ));
+    }
+    write_replacing(path, bytes)
 }
 
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -187,6 +209,71 @@ impl Editor {
             });
         })
         .detach();
+    }
+
+    /// Opens a save dialog and writes the original raw animated image bytes without flattening.
+    pub(crate) fn save_animated_image_object(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Payload::AnimatedImage(anim)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let Some(bytes) = self.session.document().asset_bytes(anim.asset) else {
+            self.show_toast(SnackbarKind::Error, "Animation data missing", cx);
+            return;
+        };
+        let default_ext = duckx_core::detect_image_asset_extension(&bytes).unwrap_or("gif");
+        let suggested = default_save_file_name_with_ext(
+            self.session
+                .document()
+                .object(id)
+                .map(|object| object.name())
+                .unwrap_or(""),
+            default_ext,
+        );
+        let start_dir = self
+            .doc_io
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&start_dir, Some(&suggested)))
+            else {
+                return;
+            };
+            let mut chosen = match picker_outcome(rx.await) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
+            };
+            if chosen.extension().is_none() {
+                chosen.set_extension(default_ext);
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.start_raw_animation_save(bytes, chosen, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_raw_animation_save(&mut self, bytes: Arc<[u8]>, path: PathBuf, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel();
+        let write_path = path.clone();
+        thread::spawn(move || {
+            let _ = tx.send(write_raw_animation_file(bytes.as_ref(), &write_path));
+        });
+        self.image_saves
+            .jobs
+            .push(PendingImageSave { path, receiver: rx });
+        self.ensure_image_save_pump(cx);
     }
 
     fn start_image_save(&mut self, bytes: Arc<[u8]>, path: PathBuf, cx: &mut Context<Self>) {

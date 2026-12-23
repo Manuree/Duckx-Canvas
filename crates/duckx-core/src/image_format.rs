@@ -9,9 +9,9 @@ use std::path::Path;
 
 /// All lowercase image file extensions recognized by Duckx Canvas (without leading dots).
 pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tif", "tiff", "exr", "tga", "hdr", "pic",
-    "qoi", "pnm", "ppm", "pgm", "pbm", "pam", "pfm", "ff", "dds", "psd", "psb", "sgi", "rgb",
-    "rgba", "bw", "int", "inta", "dpx", "cin",
+    "png", "apng", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tif", "tiff", "exr", "tga", "hdr",
+    "pic", "qoi", "pnm", "ppm", "pgm", "pbm", "pam", "pfm", "ff", "dds", "psd", "psb", "sgi",
+    "rgb", "rgba", "bw", "int", "inta", "dpx", "cin",
 ];
 
 /// Returns `true` if `ext` (case-insensitive, optional leading `.`) is a supported image extension.
@@ -376,6 +376,166 @@ pub fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Fast header/chunk check for multi-frame GIF (`GIF87a`/`GIF89a` with ≥ 2 image descriptors).
+pub fn is_animated_gif_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 14 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return false;
+    }
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_size = 3usize << ((packed & 0x07) as usize + 1);
+        pos = match pos.checked_add(gct_size) {
+            Some(p) if p <= bytes.len() => p,
+            _ => return false,
+        };
+    }
+
+    let mut image_count = 0u32;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x2C => {
+                // Image Descriptor: 10 bytes + optional Local Color Table + LZW min code size + sub-blocks.
+                image_count += 1;
+                if image_count >= 2 {
+                    return true;
+                }
+                if pos + 10 > bytes.len() {
+                    return false;
+                }
+                let local_packed = bytes[pos + 9];
+                pos += 10;
+                if (local_packed & 0x80) != 0 {
+                    let lct_size = 3usize << ((local_packed & 0x07) as usize + 1);
+                    pos = match pos.checked_add(lct_size) {
+                        Some(p) if p <= bytes.len() => p,
+                        _ => return false,
+                    };
+                }
+                // LZW minimum code size byte
+                if pos >= bytes.len() {
+                    return false;
+                }
+                pos += 1;
+                // Skip data sub-blocks
+                while pos < bytes.len() {
+                    let block_len = bytes[pos] as usize;
+                    pos += 1;
+                    if block_len == 0 {
+                        break;
+                    }
+                    pos = match pos.checked_add(block_len) {
+                        Some(p) if p <= bytes.len() => p,
+                        _ => return false,
+                    };
+                }
+            }
+            0x21 => {
+                // Extension introducer + label + sub-blocks
+                if pos + 2 > bytes.len() {
+                    return false;
+                }
+                pos += 2;
+                while pos < bytes.len() {
+                    let block_len = bytes[pos] as usize;
+                    pos += 1;
+                    if block_len == 0 {
+                        break;
+                    }
+                    pos = match pos.checked_add(block_len) {
+                        Some(p) if p <= bytes.len() => p,
+                        _ => return false,
+                    };
+                }
+            }
+            0x3B => break, // GIF trailer
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Fast chunk check for APNG (PNG containing an `acTL` chunk with `num_frames > 1` before `IDAT`).
+pub fn is_apng_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let chunk_len =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(next_pos) = data_start
+            .checked_add(chunk_len)
+            .and_then(|end| end.checked_add(4))
+        else {
+            return false;
+        };
+        if next_pos > bytes.len() {
+            return false;
+        }
+        if chunk_type == b"acTL" && chunk_len >= 8 {
+            let num_frames = u32::from_be_bytes([
+                bytes[data_start],
+                bytes[data_start + 1],
+                bytes[data_start + 2],
+                bytes[data_start + 3],
+            ]);
+            return num_frames > 1;
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return false;
+        }
+        pos = next_pos;
+    }
+    false
+}
+
+/// Fast RIFF chunk check for animated WebP (`VP8X` animation flag or ≥ 2 `ANMF` chunks).
+pub fn is_animated_webp_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    let mut has_anim_flag = false;
+    let mut anmf_count = 0u32;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let padded_len = chunk_len.saturating_add(chunk_len & 1);
+        let Some(next_pos) = data_start.checked_add(padded_len) else {
+            break;
+        };
+        if data_start + chunk_len > bytes.len() {
+            break;
+        }
+        if fourcc == b"VP8X" && chunk_len >= 10 {
+            has_anim_flag = (bytes[data_start] & 0x02) != 0;
+        } else if fourcc == b"ANMF" {
+            anmf_count += 1;
+            if anmf_count >= 2 {
+                return true;
+            }
+        }
+        pos = next_pos;
+    }
+    has_anim_flag && anmf_count > 1
+}
+
+/// Returns `true` when `bytes` encodes a supported multi-frame animated image
+/// (GIF, Animated WebP, or APNG with more than 1 frame).
+pub fn is_animated_image_bytes(bytes: &[u8]) -> bool {
+    is_animated_gif_bytes(bytes) || is_apng_bytes(bytes) || is_animated_webp_bytes(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +627,71 @@ mod tests {
         // Non-image random bytes must not false-positive as TGA.
         assert!(!is_tga_bytes(b"hello world, this is plain text!"));
         assert_eq!(detect_image_asset_extension(b"hello world"), None);
+    }
+
+    #[test]
+    fn detects_animated_gif_apng_and_webp_headers() {
+        assert!(is_supported_image_extension("apng"));
+
+        // Minimal 1-frame GIF vs 2-frame GIF.
+        let mut gif1 = Vec::new();
+        gif1.extend_from_slice(b"GIF89a");
+        gif1.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]); // LSD without GCT
+        gif1.push(0x2C); // Image Descriptor #1
+        gif1.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        gif1.push(2); // LZW min code size
+        gif1.extend_from_slice(&[2, 0x4C, 0x01, 0]); // sub-block + terminator
+        let mut gif2 = gif1.clone();
+        gif1.push(0x3B);
+        gif2.push(0x2C); // Image Descriptor #2
+        gif2.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        gif2.push(2);
+        gif2.extend_from_slice(&[2, 0x4C, 0x01, 0, 0x3B]);
+        assert!(!is_animated_gif_bytes(&gif1));
+        assert!(!is_animated_image_bytes(&gif1));
+        assert!(is_animated_gif_bytes(&gif2));
+        assert!(is_animated_image_bytes(&gif2));
+
+        // APNG chunk check: acTL with num_frames = 1 vs 3 before IDAT.
+        let build_png = |actl_frames: Option<u32>| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            // Dummy IHDR (13 bytes)
+            buf.extend_from_slice(&13u32.to_be_bytes());
+            buf.extend_from_slice(b"IHDR");
+            buf.extend_from_slice(&[0u8; 13]);
+            buf.extend_from_slice(&[0u8; 4]);
+            if let Some(frames) = actl_frames {
+                buf.extend_from_slice(&8u32.to_be_bytes());
+                buf.extend_from_slice(b"acTL");
+                buf.extend_from_slice(&frames.to_be_bytes());
+                buf.extend_from_slice(&0u32.to_be_bytes());
+                buf.extend_from_slice(&[0u8; 4]);
+            }
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(b"IDAT");
+            buf.extend_from_slice(&[0u8; 4]);
+            buf
+        };
+        assert!(!is_apng_bytes(&build_png(None)));
+        assert!(!is_apng_bytes(&build_png(Some(1))));
+        assert!(is_apng_bytes(&build_png(Some(3))));
+        assert!(is_animated_image_bytes(&build_png(Some(3))));
+
+        // Animated WebP: VP8X animation flag + 2 ANMF chunks.
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&0u32.to_le_bytes()); // placeholder size
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for _ in 0..2 {
+            webp.extend_from_slice(b"ANMF");
+            webp.extend_from_slice(&4u32.to_le_bytes());
+            webp.extend_from_slice(&[0u8; 4]);
+        }
+        assert!(is_animated_webp_bytes(&webp));
+        assert!(is_animated_image_bytes(&webp));
     }
 }

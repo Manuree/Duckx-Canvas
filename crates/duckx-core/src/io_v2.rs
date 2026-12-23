@@ -2360,7 +2360,9 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
             other => {
                 let mut fp = FilePayload::from(other);
                 match &mut fp {
-                    FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
+                    FilePayload::Image { asset, .. }
+                    | FilePayload::AnimatedImage { asset, .. }
+                    | FilePayload::Svg { asset, .. } => {
                         if let Ok(aid) = parse_asset_name(asset)
                             && let Some(filename) = asset_filenames.get(&aid)
                         {
@@ -2660,7 +2662,9 @@ fn read_v2_archive_strict(
         map.insert("type".to_string(), serde_json::Value::String(obj.kind));
         let mut fp: FilePayload = serde_json::from_value(serde_json::Value::Object(map))?;
         match &mut fp {
-            FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
+            FilePayload::Image { asset, .. }
+            | FilePayload::AnimatedImage { asset, .. }
+            | FilePayload::Svg { asset, .. } => {
                 let id = blobs_by_filename
                     .get(asset.as_str())
                     .copied()

@@ -436,20 +436,12 @@ impl ScheduledTasks {
         let task_id = self.next_task_id.max(1);
         self.next_task_id = task_id + 1;
         let task_index = self.tasks.len();
-        let step = self.granularity.step_secs();
-        let start = snap_to_nearest_boundary(self.granularity, self.view_start);
-        let end = start + step;
         self.tasks.push(ScheduledTask {
             id: task_id,
             name: Arc::from(format!("Task {}", task_index + 1)),
             color: Self::row_palette_color(task_index),
-            bars: vec![ScheduledBar {
-                id: 1,
-                name: Arc::from("New bar"),
-                start,
-                end,
-            }],
-            next_bar_id: 2,
+            bars: Vec::new(),
+            next_bar_id: 1,
         });
         self.adjust_height_preserving_extra(old_needed);
         task_id
@@ -1064,11 +1056,28 @@ mod tests {
         assert_eq!(grid.tasks.len(), 2);
         assert_eq!(grid.tasks[0].name.as_ref(), "Task 1");
         assert_eq!(grid.tasks[1].name.as_ref(), "Task 2");
-        assert_eq!(grid.tasks[0].bars.len(), 1);
-        assert_eq!(grid.tasks[0].bars[0].name.as_ref(), "New bar");
+        assert!(grid.tasks[0].bars.is_empty());
+        assert!(grid.tasks[1].bars.is_empty());
+        assert_eq!(grid.tasks[0].next_bar_id, 1);
         assert_eq!(grid.width, 640.0);
         assert_eq!(grid.height, ScheduledTasks::default_height());
         assert_eq!(grid.height, 178.0);
+    }
+
+    #[test]
+    fn add_default_task_starts_without_bars() {
+        let mut grid = ScheduledTasks::new();
+        let task_id = grid.add_default_task();
+        let task = grid.task(task_id).expect("new task exists");
+        assert_eq!(task.name.as_ref(), "Task 3");
+        assert!(task.bars.is_empty());
+        assert_eq!(task.next_bar_id, 1);
+
+        let bar_id = grid
+            .add_bar(task_id, grid.view_start, grid.view_start + SECS_PER_DAY)
+            .expect("add bar");
+        assert_eq!(bar_id, 1);
+        assert_eq!(grid.task(task_id).unwrap().bars.len(), 1);
     }
 
     #[test]

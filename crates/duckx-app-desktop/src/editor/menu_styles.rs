@@ -999,6 +999,24 @@ impl Editor {
                 }
                 return;
             }
+            "save_animated_image" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.save_animated_image_object(target, window, cx);
+                }
+                return;
+            }
+            "anim_toggle_play" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.toggle_animated_image_playback(target, cx);
+                }
+                return;
+            }
+            "anim_extract_frame" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.extract_animated_image_frame(target, cx);
+                }
+                return;
+            }
             "extract_text" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.start_text_extraction(target, window, cx);
@@ -1183,78 +1201,112 @@ impl Editor {
     }
 
     pub(super) fn menu_items(&self, menu: &OpenMenu, cx: &gpui::App) -> Vec<ContextMenuItem> {
+        fn push_section(items: &mut Vec<ContextMenuItem>, section: Vec<ContextMenuItem>) {
+            if section.is_empty() {
+                return;
+            }
+            if !items.is_empty() {
+                items.push(ContextMenuItem::Separator);
+            }
+            items.extend(section);
+        }
+
         if self.session.context().mode() == EditorMode::EditPath && self.selected_path().is_some() {
             let can_continue = self.selected_open_endpoint().is_some();
             let can_merge = self.can_merge_selected_path_points();
             let has_points = !self.path_edit.points.is_empty();
             let can_copy_points = self.path_edit.points.len() >= 2;
             let can_paste_path = clipboard::can_paste_path_from_clipboard(cx);
-            return vec![
-                ContextMenuItem::action("path_continue", "Continue Path")
-                    .with_icon("pencil-plus")
-                    .with_shortcut("P")
-                    .disabled(!can_continue),
-                ContextMenuItem::action("path_merge_points", "Merge Points")
-                    .with_icon("arrows-join-2")
-                    .with_shortcut("Ctrl+J")
-                    .disabled(!can_merge),
-                ContextMenuItem::Separator,
-                ContextMenuItem::action("copy", "Copy")
-                    .with_icon("copy")
+
+            let mut items = Vec::new();
+            let mut quick = vec![ContextMenuItem::icon_row([
+                ContextMenuIconAction::new("copy", "Copy", "copy")
                     .with_shortcut("Ctrl+C")
                     .disabled(!can_copy_points),
-                ContextMenuItem::action("cut", "Cut")
-                    .with_icon("scissors")
+                ContextMenuIconAction::new("cut", "Cut", "scissors")
                     .with_shortcut("Ctrl+X")
                     .disabled(!can_copy_points),
-                ContextMenuItem::action("paste", "Paste")
-                    .with_icon("clipboard")
+                ContextMenuIconAction::new("paste", "Paste", "clipboard")
                     .with_shortcut("Ctrl+V")
                     .disabled(!can_paste_path),
-                ContextMenuItem::action("paste_in_place", "Paste in Place")
-                    .with_icon("clipboard")
-                    .with_shortcut("Ctrl+Shift+V")
-                    .disabled(!can_paste_path),
-                ContextMenuItem::Separator,
-                ContextMenuItem::action("path_corner_points", "Corner Point")
-                    .with_icon("stroke-dynamic")
-                    .disabled(!has_points),
-                ContextMenuItem::action("path_curve_points", "Curved Point")
-                    .with_icon("stroke-curved")
-                    .disabled(!has_points),
-                ContextMenuItem::Separator,
-                ContextMenuItem::action("path_delete_points", "Delete Point")
-                    .with_icon("pointer-minus")
+                ContextMenuIconAction::new("path_delete_points", "Delete Point", "pointer-minus")
                     .with_shortcut("Del / X")
-                    .disabled(!has_points),
-                ContextMenuItem::action("path_exit_edit", "Done Editing")
-                    .with_icon("check")
-                    .with_shortcut("Tab"),
-            ];
+                    .disabled(!has_points)
+                    .danger(true),
+            ])];
+            if can_paste_path {
+                quick.push(
+                    ContextMenuItem::action("paste_in_place", "Paste in Place")
+                        .with_icon("clipboard")
+                        .with_shortcut("Ctrl+Shift+V"),
+                );
+            }
+            push_section(&mut items, quick);
+
+            let mut path_ops = Vec::new();
+            if can_continue {
+                path_ops.push(
+                    ContextMenuItem::action("path_continue", "Continue Path")
+                        .with_icon("pencil-plus")
+                        .with_shortcut("P"),
+                );
+            }
+            if can_merge {
+                path_ops.push(
+                    ContextMenuItem::action("path_merge_points", "Merge Points")
+                        .with_icon("arrows-join-2")
+                        .with_shortcut("Ctrl+J"),
+                );
+            }
+            if has_points {
+                path_ops.push(
+                    ContextMenuItem::action("path_corner_points", "Corner Point")
+                        .with_icon("stroke-dynamic"),
+                );
+                path_ops.push(
+                    ContextMenuItem::action("path_curve_points", "Curved Point")
+                        .with_icon("stroke-curved"),
+                );
+            }
+            push_section(&mut items, path_ops);
+            push_section(
+                &mut items,
+                vec![
+                    ContextMenuItem::action("path_exit_edit", "Done Editing")
+                        .with_icon("check")
+                        .with_shortcut("Tab"),
+                ],
+            );
+            return items;
         }
         let can_paste = clipboard::can_paste_from_clipboard(cx);
         let Some(target) = menu.target else {
             let mut empty_items = Vec::new();
             if self.session.isolated_group().is_some() {
-                empty_items.push(
-                    ContextMenuItem::action("group_exit_level", "Exit Group Level")
-                        .with_icon("corner-left-up")
-                        .with_shortcut("Esc"),
+                push_section(
+                    &mut empty_items,
+                    vec![
+                        ContextMenuItem::action("group_exit_level", "Exit Group Level")
+                            .with_icon("corner-left-up")
+                            .with_shortcut("Esc"),
+                        ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"),
+                    ],
                 );
-                empty_items
-                    .push(ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"));
-                empty_items.push(ContextMenuItem::Separator);
             }
-            empty_items.extend([
+            let mut paste_sec = vec![
                 ContextMenuItem::action("paste", "Paste")
                     .with_icon("clipboard")
                     .with_shortcut("Ctrl+V")
                     .disabled(!can_paste),
-                ContextMenuItem::action("paste_in_place", "Paste in Place")
-                    .with_icon("clipboard")
-                    .with_shortcut("Ctrl+Shift+V")
-                    .disabled(!can_paste),
-            ]);
+            ];
+            if can_paste {
+                paste_sec.push(
+                    ContextMenuItem::action("paste_in_place", "Paste in Place")
+                        .with_icon("clipboard")
+                        .with_shortcut("Ctrl+Shift+V"),
+                );
+            }
+            push_section(&mut empty_items, paste_sec);
             return empty_items;
         };
 
@@ -1280,6 +1332,7 @@ impl Editor {
             && active_has_style;
         let multi = self.session.selection().len() > 1;
         let is_single_image = !multi && matches!(payload, Some(Payload::Image(_)));
+        let is_single_animated = !multi && matches!(payload, Some(Payload::AnimatedImage(_)));
         let image_count = self.selected_image_ids_for_bento().len();
         let bento_image_count = image_count;
         let rasterize_count = self.selected_rasterizable_ids().len();
@@ -1293,13 +1346,37 @@ impl Editor {
             });
 
         let mut items = Vec::new();
+
+        // 1. Compact quick-action icon strip (Copy / Cut / Paste / Duplicate / Delete)
+        let mut quick_sec = vec![ContextMenuItem::icon_row([
+            ContextMenuIconAction::new("copy", "Copy", "copy").with_shortcut("Ctrl+C"),
+            ContextMenuIconAction::new("cut", "Cut", "scissors").with_shortcut("Ctrl+X"),
+            ContextMenuIconAction::new("paste", "Paste", "clipboard")
+                .with_shortcut("Ctrl+V")
+                .disabled(!can_paste),
+            ContextMenuIconAction::new("duplicate", "Duplicate", "copy-plus")
+                .with_shortcut("Ctrl+D"),
+            ContextMenuIconAction::new("delete", "Delete", "trash")
+                .with_shortcut("Del")
+                .danger(true),
+        ])];
+        if can_paste {
+            quick_sec.push(
+                ContextMenuItem::action("paste_in_place", "Paste in Place")
+                    .with_icon("clipboard")
+                    .with_shortcut("Ctrl+Shift+V"),
+            );
+        }
+        push_section(&mut items, quick_sec);
+
+        // 2. Primary object-specific actions (shown only when applicable)
+        let mut primary_sec = Vec::new();
         if !multi && matches!(payload, Some(Payload::Frame(_))) {
-            items.push(
+            primary_sec.push(
                 ContextMenuItem::action("rename_frame", "Rename Frame")
                     .with_icon("pencil")
                     .with_shortcut("F2"),
             );
-            items.push(ContextMenuItem::Separator);
         }
         if !multi
             && let Some(Payload::Node(node)) = &payload
@@ -1313,30 +1390,17 @@ impl Editor {
             } else {
                 "Rename Node"
             };
-            items.push(
+            primary_sec.push(
                 ContextMenuItem::action("rename_node", rename_label)
                     .with_icon("pencil")
                     .with_shortcut("F2"),
             );
             if node.kind() == duckx_core::NodeKind::NodeGroup {
-                items.push(
+                primary_sec.push(
                     ContextMenuItem::action("configure_node_group", "Group Interface…")
                         .with_icon("adjustments"),
                 );
             }
-            items.push(ContextMenuItem::Separator);
-        }
-        if !multi && let Some(Payload::CopyFiles(cf)) = &payload {
-            items.push(
-                ContextMenuItem::action("copy_files_open", "Open Copy Files…")
-                    .with_icon("arrows-maximize"),
-            );
-            items.push(
-                ContextMenuItem::action("copy_files_start", "Start Copy")
-                    .with_icon("player-play")
-                    .disabled(cf.from_path.is_empty() || cf.to_path.is_empty()),
-            );
-            items.push(ContextMenuItem::Separator);
         }
         if !multi
             && let Some(Payload::Node(node)) = &payload
@@ -1349,12 +1413,12 @@ impl Editor {
                 .connections_from(target)
                 .iter()
                 .any(|(_, conn)| conn.from_socket == duckx_core::SocketKey::OUTPUT);
-            items.push(
-                ContextMenuItem::action("dissolve_reroute", "Dissolve Reroute")
-                    .with_icon("arrows-join-2")
-                    .disabled(!has_in || !has_out),
-            );
-            items.push(ContextMenuItem::Separator);
+            if has_in && has_out {
+                primary_sec.push(
+                    ContextMenuItem::action("dissolve_reroute", "Dissolve Reroute")
+                        .with_icon("arrows-join-2"),
+                );
+            }
         }
         if !multi
             && let Some(Payload::Node(node)) = &payload
@@ -1363,285 +1427,331 @@ impl Editor {
             let can_reset = node.params.has_non_default_undriven_params(|sk| {
                 document.connection_to_input(target, sk).is_some()
             });
-            items.push(
-                ContextMenuItem::action("reset_node_params", "Reset All Parameters")
-                    .with_icon("arrow-back-up")
-                    .disabled(!can_reset),
-            );
-            items.push(ContextMenuItem::Separator);
+            if can_reset {
+                primary_sec.push(
+                    ContextMenuItem::action("reset_node_params", "Reset All Parameters")
+                        .with_icon("arrow-back-up"),
+                );
+            }
         }
-        items.extend([
-            ContextMenuItem::action("z_order", "Z-Order")
-                .with_icon("layers-subtract")
-                .with_submenu(vec![
-                    ContextMenuItem::action("bring_to_front", "Bring to Front")
-                        .with_icon("arrow-up-right")
-                        .disabled(!can_raise),
-                    ContextMenuItem::action("bring_forward", "Bring Forward")
-                        .with_icon("chevron-up")
-                        .disabled(!can_raise),
-                    ContextMenuItem::action("send_backward", "Send Backward")
-                        .with_icon("chevron-down")
-                        .disabled(!can_lower),
-                    ContextMenuItem::action("send_to_back", "Send to Back")
-                        .with_icon("arrow-back-up")
-                        .disabled(!can_lower),
-                ]),
-            ContextMenuItem::Separator,
-            ContextMenuItem::action("copy", "Copy")
-                .with_icon("copy")
-                .with_shortcut("Ctrl+C"),
-            ContextMenuItem::action("cut", "Cut")
-                .with_icon("scissors")
-                .with_shortcut("Ctrl+X"),
-            ContextMenuItem::action("paste", "Paste")
-                .with_icon("clipboard")
-                .with_shortcut("Ctrl+V")
-                .disabled(!can_paste),
-            ContextMenuItem::action("paste_in_place", "Paste in Place")
-                .with_icon("clipboard")
-                .with_shortcut("Ctrl+Shift+V")
-                .disabled(!can_paste),
-            ContextMenuItem::action("duplicate", "Duplicate")
-                .with_icon("copy-plus")
-                .with_shortcut("Ctrl+D"),
-        ]);
         let selection_has_nodes = self.session.selection().iter().any(|id| {
             matches!(document.object_payload(id), Some(Payload::Node(_)))
         });
         if selection_has_nodes {
-            items.push(
+            primary_sec.push(
                 ContextMenuItem::action("copy_share_code", "Copy Share Code")
                     .with_icon("share"),
             );
         }
         if selection_has_nodes || matches!(payload, Some(Payload::Node(_))) {
-            items.push(
+            primary_sec.push(
                 ContextMenuItem::action("duplicate_with_wires", "Duplicate with Wire")
                     .with_icon("git-branch")
                     .with_shortcut("Ctrl+Shift+D"),
             );
         }
-        items.push(ContextMenuItem::Separator);
+        if !multi && let Some(Payload::CopyFiles(cf)) = &payload {
+            primary_sec.push(
+                ContextMenuItem::action("copy_files_open", "Open Copy Files…")
+                    .with_icon("arrows-maximize"),
+            );
+            if !cf.from_path.is_empty() && !cf.to_path.is_empty() {
+                primary_sec.push(
+                    ContextMenuItem::action("copy_files_start", "Start Copy")
+                        .with_icon("player-play"),
+                );
+            }
+        }
+        if can_copy_comic_panel {
+            primary_sec.push(
+                ContextMenuItem::action("copy_comic_panel_image", "Copy Panel Image")
+                    .with_icon(COPY_IMAGE_ICON)
+                    .with_shortcut("Ctrl+C"),
+            );
+        }
+        if matches!(payload, Some(Payload::TodoList(_))) && !multi {
+            let can_paste_data = self
+                .data_clipboard
+                .as_ref()
+                .is_some_and(|seeds| !seeds.is_empty())
+                || clipboard::read_todo_data_clipboard(cx).is_some_and(|seeds| !seeds.is_empty());
+            primary_sec.push(ContextMenuItem::action("copy_data", "Copy Data").with_icon("copy"));
+            if can_paste_data {
+                primary_sec.push(
+                    ContextMenuItem::action("paste_data", "Paste Data").with_icon("clipboard"),
+                );
+            }
+        }
+        push_section(&mut items, primary_sec);
 
+        // 3. Arrange, grouping, masking, vector & layout structure
+        let mut structure_sec = Vec::new();
+        if can_raise || can_lower {
+            structure_sec.push(
+                ContextMenuItem::action("z_order", "Z-Order")
+                    .with_icon("layers-subtract")
+                    .with_submenu(vec![
+                        ContextMenuItem::action("bring_to_front", "Bring to Front")
+                            .with_icon("arrow-up-right")
+                            .disabled(!can_raise),
+                        ContextMenuItem::action("bring_forward", "Bring Forward")
+                            .with_icon("chevron-up")
+                            .disabled(!can_raise),
+                        ContextMenuItem::action("send_backward", "Send Backward")
+                            .with_icon("chevron-down")
+                            .disabled(!can_lower),
+                        ContextMenuItem::action("send_to_back", "Send to Back")
+                            .with_icon("arrow-back-up")
+                            .disabled(!can_lower),
+                    ]),
+            );
+        }
         if let Some(item) = self.group_menu_item() {
             if !multi && (is_group(document, target) || is_node_group(document, target)) {
-                items.push(
+                structure_sec.push(
                     ContextMenuItem::action("group_enter", "Edit Group")
                         .with_icon("layers-intersect")
                         .with_shortcut("Double-click"),
                 );
             }
             if !multi && is_group(document, target) {
-                items.push(ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"));
+                structure_sec
+                    .push(ContextMenuItem::action("group_layers", "Layers").with_icon("stack-2"));
             }
-            items.push(item);
-            items.push(ContextMenuItem::Separator);
+            structure_sec.push(item);
         }
         if let Some(item) = self.clipping_mask_menu_item() {
-            items.push(item);
-            items.push(ContextMenuItem::Separator);
+            structure_sec.push(item);
         }
-
         if let Some(item) = self.pathfinder_menu_item() {
-            items.push(item);
-            items.push(ContextMenuItem::Separator);
+            structure_sec.push(item);
         }
-
         if bento_image_count >= 2 {
-            items
+            structure_sec
                 .push(ContextMenuItem::action("bento_grid", "Bento Grid").with_icon("layout-grid"));
-            items.push(ContextMenuItem::Separator);
         }
-        if can_copy_comic_panel {
-            items.push(
-                ContextMenuItem::action("copy_comic_panel_image", "Copy Panel Image")
-                    .with_icon(COPY_IMAGE_ICON)
-                    .with_shortcut("Ctrl+C"),
-            );
-            items.push(ContextMenuItem::Separator);
-        }
-        if is_single_image {
-            items.push(ContextMenuItem::action("crop_image", "Crop Image").with_icon("crop"));
-            items.push(
-                ContextMenuItem::action("copy_image", "Copy Image").with_icon(COPY_IMAGE_ICON),
-            );
-            items
-                .push(ContextMenuItem::action("save_image", "Save To…").with_icon("device-floppy"));
-            items.push(
-                ContextMenuItem::action("extract_text", "Extract Text")
-                    .with_icon("text-scan-2")
-                    .disabled(self.text_extract_busy(target)),
-            );
-            items.push(
-                ContextMenuItem::action("rectangle_from_bounds", "Rectangle from Bounds")
-                    .with_icon("rectangle"),
-            );
-            let pip_active = self.pip_is_active(target);
-            let pip_locked = pip_active && self.pip_is_locked(target, cx);
-            let mut pip_sub = vec![
-                ContextMenuItem::action(
-                    "pip_toggle",
-                    if pip_active { "Hide PIP" } else { "Show PIP" },
-                )
-                .with_icon(if pip_active {
-                    "picture-in-picture-off"
-                } else {
-                    "picture-in-picture-on"
-                }),
-                ContextMenuItem::action("pip_lock", if pip_locked { "Unlock" } else { "Lock" })
-                    .with_icon(if pip_locked { "lock-open" } else { "lock" })
-                    .disabled(!pip_active),
-                ContextMenuItem::action("pip_reset", "Reset")
-                    .with_icon("refresh")
-                    .disabled(!pip_active),
-            ];
-            let pip_count = self.pip_count();
-            if pip_count > 1 || (pip_count > 0 && !pip_active) {
-                pip_sub.push(ContextMenuItem::Separator);
-                pip_sub.push(
-                    ContextMenuItem::action(
-                        "pip_close_all",
-                        format!("Close All PIPs ({pip_count})"),
-                    )
-                    .with_icon("x"),
-                );
-            }
-            items.push(
-                ContextMenuItem::action("pip_menu", "PIP")
-                    .with_icon("picture-in-picture")
-                    .with_submenu(pip_sub),
-            );
-        }
+        push_section(&mut items, structure_sec);
+
+        // 4. Object-type tool submenus (Image / Text / Export & Rasterize)
+        let mut tools_sec = Vec::new();
         if image_count > 0 {
-            items.push(
+            let mut image_sub = Vec::new();
+            if is_single_image {
+                image_sub.push(ContextMenuItem::action("crop_image", "Crop Image").with_icon("crop"));
+                image_sub.push(
+                    ContextMenuItem::action("extract_text", "Extract Text")
+                        .with_icon("text-scan-2")
+                        .disabled(self.text_extract_busy(target)),
+                );
+                image_sub.push(
+                    ContextMenuItem::action("rectangle_from_bounds", "Rectangle from Bounds")
+                        .with_icon("rectangle"),
+                );
+                image_sub.push(ContextMenuItem::Separator);
+            }
+            image_sub.push(
                 ContextMenuItem::action("flip_horizontal", "Flip Horizontal")
                     .with_icon("flip-horizontal"),
             );
-            items.push(
+            image_sub.push(
                 ContextMenuItem::action("flip_vertical", "Flip Vertical")
                     .with_icon("flip-vertical"),
             );
-        }
-        if rasterize_count > 0 {
-            let mut rasterize_items: Vec<ContextMenuItem> = duckx_render::RasterFormat::ALL
-                .into_iter()
-                .map(|format| {
-                    ContextMenuItem::action(format.menu_id(), format.label())
-                        .with_icon(format.icon())
-                })
-                .collect();
-            rasterize_items.push(ContextMenuItem::Separator);
-            rasterize_items
-                .push(ContextMenuItem::hint("Hold Shift to replace").with_icon("info-circle"));
-            items.push(
-                ContextMenuItem::action("rasterize", "Rasterize")
-                    .with_icon("texture")
-                    .with_submenu(rasterize_items),
-            );
-        }
-        if image_count > 0 || rasterize_count > 0 {
-            items.push(ContextMenuItem::Separator);
-        }
-
-        items.extend([
-            ContextMenuItem::action("copy_style", "Copy Style")
-                .with_icon("palette")
-                .with_shortcut("Ctrl+Alt+C")
-                .disabled(!active_has_style),
-            ContextMenuItem::action("paste_style", "Paste Style")
-                .with_icon("clipboard")
-                .with_shortcut("Ctrl+Alt+V")
-                .disabled(!can_paste_style),
-        ]);
-
-        if !multi && active_has_style {
-            let matches = objects_sharing_style(document, target, fallback);
-            let sub_items = if matches.is_empty() {
-                vec![
-                    ContextMenuItem::action("same_style_empty", "No matching objects")
-                        .disabled(true),
-                ]
-            } else {
-                let mut rows = Vec::with_capacity(matches.len() + 2);
-                rows.push(
+            if is_single_image {
+                let pip_active = self.pip_is_active(target);
+                let pip_locked = pip_active && self.pip_is_locked(target, cx);
+                let pip_count = self.pip_count();
+                image_sub.push(ContextMenuItem::Separator);
+                image_sub.push(
                     ContextMenuItem::action(
-                        "same_style_all",
-                        format!("Select all ({})", matches.len()),
+                        "pip_toggle",
+                        if pip_active { "Hide PIP" } else { "Show PIP" },
                     )
-                    .with_icon("select-all"),
-                );
-                rows.push(ContextMenuItem::Separator);
-                for match_id in matches {
-                    let Some(object) = document.object(match_id) else {
-                        continue;
-                    };
-                    let Some(payload) = document.object_payload(match_id) else {
-                        continue;
-                    };
-                    let name = if object.name().trim().is_empty() {
-                        "Object".to_string()
+                    .with_icon(if pip_active {
+                        "picture-in-picture-off"
                     } else {
-                        object.name().to_string()
-                    };
-                    let swatch = ui_color(primary_style_fill(&payload, fallback));
-                    rows.push(
+                        "picture-in-picture-on"
+                    }),
+                );
+                if pip_active {
+                    image_sub.push(
                         ContextMenuItem::action(
-                            format!("same_style_focus:{}", object_key(match_id)),
-                            name,
+                            "pip_lock",
+                            if pip_locked { "Unlock PIP" } else { "Lock PIP" },
                         )
-                        .with_color_swatch(swatch),
+                        .with_icon(if pip_locked { "lock-open" } else { "lock" }),
+                    );
+                    image_sub.push(
+                        ContextMenuItem::action("pip_reset", "Reset PIP").with_icon("refresh"),
                     );
                 }
-                rows
-            };
-            items.push(
-                ContextMenuItem::action("same_style", "Select Same Style")
-                    .with_icon("color-swatch")
-                    .with_submenu(sub_items),
+                if pip_count > 1 || (pip_count > 0 && !pip_active) {
+                    image_sub.push(
+                        ContextMenuItem::action(
+                            "pip_close_all",
+                            format!("Close All PIPs ({pip_count})"),
+                        )
+                        .with_icon("x"),
+                    );
+                }
+            }
+            tools_sec.push(
+                ContextMenuItem::action("image_menu", "Image")
+                    .with_icon("photo")
+                    .with_submenu(image_sub),
             );
         }
 
-        items.push(ContextMenuItem::Separator);
         let is_text = !multi && matches!(payload, Some(Payload::Text(_)));
         let all_text = is_text
             || self
                 .uniform_selected_ids(|p| matches!(p, Payload::Text(_)))
                 .is_some();
-        if is_text {
-            items.push(
-                ContextMenuItem::action("bounding_fit", "Bounding Fit").with_icon("text-resize"),
-            );
-        }
         if all_text {
-            items.push(
+            let mut text_sub = Vec::new();
+            if is_text {
+                text_sub.push(
+                    ContextMenuItem::action("bounding_fit", "Bounding Fit")
+                        .with_icon("text-resize"),
+                );
+            }
+            text_sub.push(
                 ContextMenuItem::action("create_outline", "Create Outline")
                     .with_icon("vector-bezier"),
             );
-            items.push(
+            text_sub.push(
                 ContextMenuItem::action("translate_text", "Translate Text…").with_icon("language"),
             );
-        }
-        let is_todo_list = matches!(payload, Some(Payload::TodoList(_)));
-        if is_todo_list && !multi {
-            let can_paste_data = self
-                .data_clipboard
-                .as_ref()
-                .is_some_and(|seeds| !seeds.is_empty())
-                || clipboard::read_todo_data_clipboard(cx).is_some_and(|seeds| !seeds.is_empty());
-            items.push(ContextMenuItem::action("copy_data", "Copy Data").with_icon("copy"));
-            items.push(
-                ContextMenuItem::action("paste_data", "Paste Data")
-                    .with_icon("clipboard")
-                    .disabled(!can_paste_data),
+            tools_sec.push(
+                ContextMenuItem::action("text_menu", "Text")
+                    .with_icon("typography")
+                    .with_submenu(text_sub),
             );
-            items.push(ContextMenuItem::Separator);
         }
-        items.push(
-            ContextMenuItem::action("delete", "Delete")
-                .with_icon("trash")
-                .danger(true),
-        );
+
+        if let Some(Payload::AnimatedImage(anim)) = &payload
+            && is_single_animated
+        {
+            let anim_sub = vec![
+                ContextMenuItem::action(
+                    "anim_toggle_play",
+                    if anim.playing { "Pause" } else { "Play" },
+                )
+                .with_icon(if anim.playing {
+                    "player-pause"
+                } else {
+                    "player-play"
+                }),
+                ContextMenuItem::action("anim_extract_frame", "Extract Frame as Image")
+                    .with_icon("photo-plus"),
+                ContextMenuItem::Separator,
+                ContextMenuItem::action("save_animated_image", "Save To…")
+                    .with_icon("device-floppy"),
+            ];
+            tools_sec.push(
+                ContextMenuItem::action("animation_menu", "Animation")
+                    .with_icon("gif")
+                    .with_submenu(anim_sub),
+            );
+        }
+
+        if is_single_image || rasterize_count > 0 {
+            let mut rasterize_items: Vec<ContextMenuItem> = if rasterize_count > 0 {
+                let mut rows: Vec<ContextMenuItem> = duckx_render::RasterFormat::ALL
+                    .into_iter()
+                    .map(|format| {
+                        ContextMenuItem::action(format.menu_id(), format.label())
+                            .with_icon(format.icon())
+                    })
+                    .collect();
+                rows.push(ContextMenuItem::Separator);
+                rows.push(ContextMenuItem::hint("Hold Shift to replace").with_icon("info-circle"));
+                rows
+            } else {
+                Vec::new()
+            };
+
+            if is_single_image {
+                let mut export_sub = vec![
+                    ContextMenuItem::action("copy_image", "Copy Image").with_icon(COPY_IMAGE_ICON),
+                    ContextMenuItem::action("save_image", "Save To…").with_icon("device-floppy"),
+                ];
+                if !rasterize_items.is_empty() {
+                    export_sub.push(ContextMenuItem::Separator);
+                    export_sub.append(&mut rasterize_items);
+                }
+                tools_sec.push(
+                    ContextMenuItem::action("export_menu", "Export")
+                        .with_icon("file-export")
+                        .with_submenu(export_sub),
+                );
+            } else {
+                tools_sec.push(
+                    ContextMenuItem::action("rasterize", "Rasterize")
+                        .with_icon("texture")
+                        .with_submenu(rasterize_items),
+                );
+            }
+        }
+        push_section(&mut items, tools_sec);
+
+        // 5. Style actions (only shown on objects that actually carry a style)
+        if active_has_style {
+            let mut style_sec = vec![
+                ContextMenuItem::action("copy_style", "Copy Style")
+                    .with_icon("palette")
+                    .with_shortcut("Ctrl+Alt+C"),
+            ];
+            if can_paste_style {
+                style_sec.push(
+                    ContextMenuItem::action("paste_style", "Paste Style")
+                        .with_icon("clipboard")
+                        .with_shortcut("Ctrl+Alt+V"),
+                );
+            }
+            if !multi {
+                let matches = objects_sharing_style(document, target, fallback);
+                if !matches.is_empty() {
+                    let mut rows = Vec::with_capacity(matches.len() + 2);
+                    rows.push(
+                        ContextMenuItem::action(
+                            "same_style_all",
+                            format!("Select all ({})", matches.len()),
+                        )
+                        .with_icon("select-all"),
+                    );
+                    rows.push(ContextMenuItem::Separator);
+                    for match_id in matches {
+                        let Some(object) = document.object(match_id) else {
+                            continue;
+                        };
+                        let Some(payload) = document.object_payload(match_id) else {
+                            continue;
+                        };
+                        let name = if object.name().trim().is_empty() {
+                            "Object".to_string()
+                        } else {
+                            object.name().to_string()
+                        };
+                        let swatch = ui_color(primary_style_fill(&payload, fallback));
+                        rows.push(
+                            ContextMenuItem::action(
+                                format!("same_style_focus:{}", object_key(match_id)),
+                                name,
+                            )
+                            .with_color_swatch(swatch),
+                        );
+                    }
+                    style_sec.push(
+                        ContextMenuItem::action("same_style", "Select Same Style")
+                            .with_icon("color-swatch")
+                            .with_submenu(rows),
+                    );
+                }
+            }
+            push_section(&mut items, style_sec);
+        }
+
         items
     }
 

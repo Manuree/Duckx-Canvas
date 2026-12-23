@@ -2,6 +2,7 @@
 
 mod ai_providers;
 mod align;
+mod animated_image;
 mod ascii;
 mod bento_clipboard;
 mod crop;
@@ -94,7 +95,7 @@ use gpui_duckx::{
     AsciiHitZone, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture, CanvasHandle,
     CanvasLabel, CanvasLine, CanvasLineEndpoint, CanvasOutline, CanvasPointer, CanvasShape,
     CanvasStroke, CanvasTextAlign, CanvasWorkspace, Color, ColorPicker, ContextMenu,
-    ContextMenuItem, CopyFilesHitZone, Density, DialogButton, DialogLevel, DocumentHeaderAction,
+    ContextMenuIconAction, ContextMenuItem, CopyFilesHitZone, Density, DialogButton, DialogLevel, DocumentHeaderAction,
     DocumentHeaderLayout, Elevation, Frame, FrameTier, GestureKeys, Icon, MONO_FONT_FAMILY, Modal,
     ModalGeometry, NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton, ProcessManager,
     RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal, Snackbar, SnackbarKind,
@@ -1175,6 +1176,7 @@ pub struct Editor {
     pub(crate) themes: ThemeHost,
     pub(crate) chrome: ChromeModalsState,
     pub(crate) images: ImageGallery,
+    pub(crate) animated: animated_image::AnimationUiState,
     pub(crate) tasks: TaskManager,
     task_ui: TaskUiState,
     polygon_pending: Option<PolygonPending>,
@@ -1256,6 +1258,7 @@ impl Editor {
             themes,
             chrome: ChromeModalsState::load(),
             images: ImageGallery::new(),
+            animated: animated_image::AnimationUiState::new(),
             tasks: TaskManager::new(),
             task_ui: TaskUiState::default(),
             polygon_pending: None,
@@ -1571,6 +1574,7 @@ impl Editor {
         self.frame_sync.reset();
         self.render_sync.reset();
         self.images.invalidate_sync_cache();
+        self.animated.reset();
         self.custom_svg.reset_transient();
         self.custom_png.reset_transient();
         self.emoji.reset_transient();
@@ -1792,6 +1796,14 @@ impl Editor {
                 && self.images.asset_loading_progress(img.asset).is_some()
             {
                 remaining_assets.insert(img.asset);
+            } else if let Some(Payload::AnimatedImage(anim)) = doc.payload(object.payload())
+                && self
+                    .animated
+                    .gallery
+                    .asset_loading_progress(anim.asset)
+                    .is_some()
+            {
+                remaining_assets.insert(anim.asset);
             }
         }
         let remaining = remaining_assets.len();

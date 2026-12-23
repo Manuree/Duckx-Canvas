@@ -258,6 +258,18 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                     ),
                 });
             }
+            Payload::AnimatedImage(anim) if doc.asset_bytes(anim.asset).is_none() => {
+                findings.push(LintFinding {
+                    code: LintCode::MissingAsset,
+                    severity: LintSeverity::Error,
+                    keys: vec![key.clone()],
+                    message: format!(
+                        "Animated image `{}` references missing asset `{}`",
+                        obj.name(),
+                        anim.asset
+                    ),
+                });
+            }
             Payload::Svg(svg) if doc.asset_bytes(svg.asset).is_none() => {
                 findings.push(LintFinding {
                     code: LintCode::MissingAsset,

@@ -118,6 +118,29 @@ impl Session {
         self.document.replace_payload(id, Payload::Node(node))
     }
 
+    /// Updates playback state (`playing` and `current_frame`) on an [`crate::AnimatedImage`]
+    /// without pushing an undo history entry or advancing [`Session::epoch`].
+    pub fn set_animated_image_playback(
+        &mut self,
+        id: ObjectId,
+        playing: bool,
+        current_frame: u32,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) {
+            return false;
+        }
+        let Some(Payload::AnimatedImage(mut anim)) = self.document.object_payload(id) else {
+            return false;
+        };
+        if anim.playing == playing && anim.current_frame == current_frame {
+            return false;
+        }
+        anim.playing = playing;
+        anim.current_frame = current_frame;
+        self.document
+            .replace_payload(id, Payload::AnimatedImage(anim))
+    }
+
     /// Toggles the collapse state of one blend layer on a [`crate::data::NodeKind::BlendingEffect`]
     /// ("Layers") node without recording an undo entry or advancing `epoch`.
     pub fn set_blend_layer_collapsed(

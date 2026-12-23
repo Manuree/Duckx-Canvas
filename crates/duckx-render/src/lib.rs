@@ -6,6 +6,7 @@
 
 pub mod algorithms;
 mod alpha;
+mod animation;
 mod blend;
 mod comic;
 mod decode;
@@ -31,6 +32,12 @@ mod tile;
 pub use alpha::{
     GPU_IMAGE_EDGE_PAD, MAX_PADDED_GPU_EDGE, bleed_bgra_transparent_rgb, fit_thumbnail_dimensions,
     pad_bgra_edge_clamp, resize_rgba_premultiplied, rgba_to_gpu_bgra, rgba_to_gpu_bgra_cancellable,
+};
+pub use animation::{
+    AnimationDecodeCache, DEFAULT_FALLBACK_DELAY_MS, DecodedAnimation, DecodedAnimationFrame,
+    MAX_ANIMATION_DECODED_BYTES, MAX_ANIMATION_FRAMES, MIN_FRAME_DELAY_MS, PreparedAnimation,
+    PreparedAnimationFrame, decode_animation_bytes, decode_animation_frame_rgba,
+    encode_animation_frame_png, inspect_animation_frame_count, normalize_frame_delay_ms,
 };
 pub use comic::{BakedComicPanel, rasterize_comic_panel_image};
 pub use decode::{

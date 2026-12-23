@@ -271,17 +271,31 @@ impl Editor {
                 let anchor = self.resolve_paste_anchor(&hash_token, base_anchor);
                 let (w, h) = fit_edge(width, height, IMAGE_MAX);
                 let translation = Vec2::new(anchor.x - w * 0.5, anchor.y - h * 0.5);
-                let name = format!("Image {}", self.session.document().object_count() + 1);
+                let is_animated = duckx_core::is_animated_image_bytes(&bytes);
+                let name = format!(
+                    "{} {}",
+                    if is_animated { "Animation" } else { "Image" },
+                    self.session.document().object_count() + 1
+                );
                 let parent = self.session.isolated_group();
+                let object = if is_animated {
+                    NewObject::AnimatedImage {
+                        width: w,
+                        height: h,
+                        bytes,
+                    }
+                } else {
+                    NewObject::Image {
+                        width: w,
+                        height: h,
+                        bytes,
+                    }
+                };
                 if self
                     .session
                     .exec(AddObject {
                         name,
-                        object: NewObject::Image {
-                            width: w,
-                            height: h,
-                            bytes,
-                        },
+                        object,
                         transform: Transform2D {
                             translation,
                             ..Transform2D::IDENTITY

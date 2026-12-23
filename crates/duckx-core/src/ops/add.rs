@@ -20,6 +20,11 @@ pub enum NewObject {
         height: f32,
         bytes: Vec<u8>,
     },
+    AnimatedImage {
+        width: f32,
+        height: f32,
+        bytes: Vec<u8>,
+    },
     Svg {
         width: f32,
         height: f32,
@@ -62,6 +67,18 @@ fn insert_new_object(document: &mut Document, item: AddObject) -> Result<ObjectI
             height,
             bytes,
         } => document.add_image(
+            item.name,
+            width,
+            height,
+            &bytes,
+            item.transform,
+            item.parent,
+        ),
+        NewObject::AnimatedImage {
+            width,
+            height,
+            bytes,
+        } => document.add_animated_image(
             item.name,
             width,
             height,

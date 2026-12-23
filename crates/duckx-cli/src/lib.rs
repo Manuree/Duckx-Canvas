@@ -2420,7 +2420,7 @@ mod tests {
 
         let full_schema = run_args(&["schema".into()]).unwrap();
         let schema_val: serde_json::Value = serde_json::from_str(&full_schema).unwrap();
-        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 19);
+        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 20);
         assert!(schema_val["commands"].as_array().unwrap().len() >= 45);
 
         let kind_schema = run_args(&["schema".into(), "--kind".into(), "node:levels".into()]).unwrap();
@@ -3419,6 +3419,91 @@ mod tests {
             .unwrap();
             let dec = duckx_render::decode_image_bytes(&std::fs::read(&out_file).unwrap()).unwrap();
             assert!(dec.width > 0 && dec.height > 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_animated_image_schema_sockets_and_add_command() {
+        let dir = temp_dir("anim_cli");
+        let doc_path = dir.join("anim.duckx");
+        let gif_path = dir.join("sample.gif");
+        let cmds_path = dir.join("cmds.json");
+
+        // Minimal valid 2-frame 2x2 GIF89a (frame 0 red, frame 1 blue).
+        let gif_bytes = b"GIF89a\x02\x00\x02\x00\x80\x00\x00\xff\x00\x00\x00\x00\xff\
+!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00\
+!\xf9\x04\x04\x06\x00\x00\x00,\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x84\x51\x00\
+!\xf9\x04\x04\x08\x00\x00\x00,\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x8c\x53\x00;";
+        std::fs::write(&gif_path, gif_bytes).unwrap();
+
+        run_args(&["init".into(), doc_path.display().to_string(), "--force".into()]).unwrap();
+
+        let kind_schema =
+            run_args(&["schema".into(), "--kind".into(), "animated_image".into()]).unwrap();
+        let ks_val: serde_json::Value = serde_json::from_str(&kind_schema).unwrap();
+        assert_eq!(ks_val["kind"], "animated_image");
+
+        let socks = run_args(&[
+            "sockets".into(),
+            "--kind".into(),
+            "animated_image".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(serde_json::from_str::<Vec<serde_json::Value>>(&socks).unwrap().is_empty());
+
+        let cmds = serde_json::json!([
+            {
+                "cmd": "add_animated_image",
+                "name": "Loop",
+                "file_path": gif_path.display().to_string(),
+                "width": 64.0,
+                "height": 64.0,
+                "as": "anim"
+            }
+        ]);
+        std::fs::write(&cmds_path, serde_json::to_vec(&cmds).unwrap()).unwrap();
+
+        let exec_out = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--allow-dir".into(),
+            dir.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let exec_val: serde_json::Value = serde_json::from_str(&exec_out).unwrap();
+        let anim_key = exec_val[0]["key"]
+            .as_str()
+            .expect("created key")
+            .to_string();
+        assert!(!anim_key.is_empty());
+
+        #[cfg(feature = "render")]
+        {
+            let extract_out = run_args(&[
+                "image".into(),
+                "extract-frame".into(),
+                doc_path.display().to_string(),
+                "--key".into(),
+                anim_key,
+                "--frame".into(),
+                "1".into(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let ev: serde_json::Value = serde_json::from_str(&extract_out).unwrap();
+            assert_eq!(ev["ok"], true);
+            assert_eq!(ev["frame"], 1);
+            assert_eq!(ev["pixel_width"], 2);
+            assert_eq!(ev["pixel_height"], 2);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -946,12 +946,25 @@ impl Editor {
         };
 
         let mut decoded_files = Vec::new();
+        let mut skipped_animated = false;
         for path in image_paths {
             if let Some((bytes, _, _)) = read_image(path) {
+                if duckx_core::is_animated_image_bytes(&bytes) {
+                    skipped_animated = true;
+                    continue;
+                }
                 decoded_files.push(bytes);
             }
         }
         if decoded_files.is_empty() {
+            if skipped_animated {
+                self.show_toast(
+                    SnackbarKind::Warning,
+                    "Animated images cannot be placed in Comic Grid panels — extract a still frame first",
+                    cx,
+                );
+                return false;
+            }
             self.show_toast(SnackbarKind::Warning, "Could not read dropped image", cx);
             return true;
         }

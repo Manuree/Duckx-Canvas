@@ -13,6 +13,14 @@ use crate::canvas::CanvasShape;
 
 pub const TODO_COLLAPSED_ZOOM_THRESHOLD: f32 = 0.3;
 pub const TODO_DETAIL_PLACEHOLDER: &str = "Add details…";
+const TODO_PROGRESS_FONT_SIZE: f32 = 12.0;
+
+fn progress_label_width_local(total_tasks: usize) -> f32 {
+    let digits = total_tasks.to_string().len() as f32;
+    // Upper bound for "{completed} of {total}" where completed <= total.
+    let chars = digits * 2.0 + 4.0;
+    chars * TODO_PROGRESS_FONT_SIZE * 0.62 + 4.0
+}
 
 /// One task row view model inside [`CanvasTodoList`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +51,16 @@ pub struct CanvasTodoList {
     pub editing_task_label: Option<u64>,
     pub editing_task_detail: Option<u64>,
     pub dragging_task_id: Option<u64>,
+}
+
+impl CanvasTodoList {
+    pub fn completed_count(&self) -> usize {
+        self.tasks.iter().filter(|task| task.completed).count()
+    }
+
+    pub fn progress_label(&self) -> String {
+        format!("{} of {}", self.completed_count(), self.tasks.len())
+    }
 }
 
 /// Stage-local hit-test rects for one task row inside [`TodoListLayout`].
@@ -150,12 +168,13 @@ impl TodoListLayout {
             origin: point(inner_x, inner_y),
             size: size(inner_w, header_h),
         };
+        let header_gap = px(8.0 * z);
+        let available_header_w = (inner_w - pad_x * 2.0).max(px(0.0));
+        let progress_w = px(progress_label_width_local(tasks.len()) * z).min(available_header_w);
+        let title_w = (available_header_w - progress_w - header_gap).max(px(0.0));
         let title_bounds = Bounds {
             origin: point(inner_x + pad_x, inner_y),
-            size: size(
-                (inner_w - pad_x * 2.0).max(px(0.0)),
-                (header_h - border).max(px(0.0)),
-            ),
+            size: size(title_w, (header_h - border).max(px(0.0))),
         };
 
         let footer_bounds = Bounds {
@@ -420,6 +439,9 @@ pub(crate) fn render_canvas_todo_list(
     let footer_gap = px(6.0 * z);
     let collapsed_h = px(todo.task_collapsed_height * z);
     let detail_h = px(todo.task_detail_height * z);
+    let header_gap = px(8.0 * z);
+    let progress_font = px(TODO_PROGRESS_FONT_SIZE * z).max(px(4.0));
+    let progress_text = SharedString::from(todo.progress_label());
 
     let header = div()
         .flex_shrink_0()
@@ -428,6 +450,7 @@ pub(crate) fn render_canvas_todo_list(
         .px(pad_x)
         .flex()
         .items_center()
+        .gap(header_gap)
         .border_b_1()
         .border_color(outer_border)
         .child(if todo.editing_title {
@@ -444,7 +467,16 @@ pub(crate) fn render_canvas_todo_list(
                 .whitespace_nowrap()
                 .child(title_text)
                 .into_any_element()
-        });
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_size(progress_font)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(text_secondary)
+                .whitespace_nowrap()
+                .child(progress_text),
+        );
 
     let task_rows = todo.tasks.iter().map(|task| {
         let is_dragging = todo.dragging_task_id == Some(task.id);
@@ -741,5 +773,51 @@ mod tests {
             layout.hit_test(point(px(200.0), px(120.0))),
             Some(TodoHitZone::Header)
         );
+    }
+
+    #[test]
+    fn progress_label_formats_checked_of_total_and_title_bounds_reserves_space() {
+        let todo = CanvasTodoList {
+            title: "Todo List".into(),
+            tasks: vec![
+                CanvasTodoTask {
+                    id: 1,
+                    label: "Task 1".into(),
+                    detail: "".into(),
+                    completed: true,
+                    expanded: false,
+                },
+                CanvasTodoTask {
+                    id: 2,
+                    label: "Task 2".into(),
+                    detail: "".into(),
+                    completed: false,
+                    expanded: false,
+                },
+            ],
+            zoom: 1.0,
+            padding: 8.0,
+            row_gap: 8.0,
+            header_height: 40.0,
+            footer_height: 40.0,
+            task_corner_radius: 6.0,
+            font_size: 14.0,
+            line_height: 18.0,
+            task_collapsed_height: 36.0,
+            task_detail_height: 56.0,
+            editing_title: false,
+            editing_task_label: None,
+            editing_task_detail: None,
+            dragging_task_id: None,
+        };
+        assert_eq!(todo.completed_count(), 1);
+        assert_eq!(todo.progress_label(), "1 of 2");
+
+        let layout = TodoListLayout::from_view(sample_bounds(), &todo);
+        let title_right = layout.title_bounds.origin.x + layout.title_bounds.size.width;
+        let header_inner_right =
+            layout.header_bounds.origin.x + layout.header_bounds.size.width - px(8.0);
+        assert!(title_right < header_inner_right);
+        assert!(layout.title_bounds.size.width > px(180.0));
     }
 }

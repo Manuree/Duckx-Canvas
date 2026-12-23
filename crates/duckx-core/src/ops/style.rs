@@ -34,6 +34,7 @@ fn valid_payload_for(document: &Document, existing: &Payload, next: &Payload) ->
         (Payload::AsciiArtboard(_), Payload::AsciiArtboard(_)) => true,
         (Payload::ComicGrid(_), Payload::ComicGrid(_)) => true,
         (Payload::Image(_), Payload::Image(_)) => true,
+        (Payload::AnimatedImage(_), Payload::AnimatedImage(_)) => true,
         (Payload::Svg(_), Payload::Svg(_)) => true,
         (Payload::Draw(_), Payload::Draw(draw)) => {
             !draw.strokes.is_empty() && draw.strokes.iter().all(|s| !s.points.is_empty())

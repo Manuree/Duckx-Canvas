@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use duckx_core::{
-    BlendMode, CODE_LANGUAGES, Image, NodeKind, OutputImageFormat, Payload, Rgba,
+    AnimatedImage, BlendMode, CODE_LANGUAGES, Image, NodeKind, OutputImageFormat, Payload, Rgba,
     SUPPORTED_IMAGE_EXTENSIONS, SocketInfo, Svg, canonical_kind_name, content_digest,
     default_payload_for_kind, inspect_object, node_catalog, payload_to_json, socket_defs,
     supported_payload_kinds,
@@ -172,6 +172,23 @@ fn command_catalog() -> Vec<CommandDoc> {
                 "height",
                 "x",
                 "y",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
+            cmd: "add_animated_image",
+            summary: "Import a multi-frame animated image (GIF, Animated WebP, APNG) from file_path or bytes_base64.",
+            required: &["name"],
+            optional: &[
+                "file_path",
+                "bytes_base64",
+                "width",
+                "height",
+                "x",
+                "y",
+                "playing",
+                "current_frame",
                 "parent_key",
                 "as",
             ],
@@ -509,6 +526,15 @@ fn resolve_kind_payload(kind: &str) -> Result<Payload, CliError> {
             url: None,
             opacity: 1.0,
         })),
+        "animated_image" => Ok(Payload::AnimatedImage(AnimatedImage {
+            asset: content_digest(b""),
+            width: 100.0,
+            height: 100.0,
+            url: None,
+            opacity: 1.0,
+            playing: true,
+            current_frame: 0,
+        })),
         "svg" => Ok(Payload::Svg(Svg {
             asset: content_digest(b""),
             width: 100.0,
@@ -693,6 +719,27 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
                         "url": null
                     },
                     "supported_extensions": SUPPORTED_IMAGE_EXTENSIONS
+                }),
+            ),
+            "animated_image" => (
+                "animated_image".to_string(),
+                serde_json::json!({
+                    "create_via": "add_animated_image",
+                    "fields": {
+                        "file_path": "string (optional, mutually exclusive with bytes_base64)",
+                        "bytes_base64": "string (optional, mutually exclusive with file_path)",
+                        "width": "number (optional, auto-detected)",
+                        "height": "number (optional, auto-detected)",
+                        "playing": true,
+                        "current_frame": 0
+                    },
+                    "patchable_fields": {
+                        "opacity": 1.0,
+                        "url": null,
+                        "playing": true,
+                        "current_frame": 0
+                    },
+                    "supported_formats": ["gif", "webp", "apng", "png"]
                 }),
             ),
             "svg" => (

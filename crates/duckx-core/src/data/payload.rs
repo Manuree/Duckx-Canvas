@@ -728,6 +728,36 @@ impl Image {
     }
 }
 
+/// Animated raster image placement data (GIF, Animated WebP, APNG).
+///
+/// Raw multi-frame encoded bytes live in [`crate::AssetStore`] under `asset`.
+/// Rotation, flip, crop, PiP, Comic Grid, Clipping Masks, and alpha hit-testing
+/// are intentionally disabled on animated objects until a still frame is extracted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatedImage {
+    pub asset: AssetId,
+    pub width: f32,
+    pub height: f32,
+    /// Optional embedded hyperlink attached to this animated image.
+    pub url: Option<Arc<str>>,
+    /// Display opacity in `0..=1` (canvas paint and rasterize). Defaults to `1.0`.
+    pub opacity: f32,
+    /// Whether the animation is actively playing on the canvas (defaults to `true`).
+    pub playing: bool,
+    /// Currently selected / paused 0-based frame index (also used by headless export).
+    pub current_frame: u32,
+}
+
+impl AnimatedImage {
+    pub const MIN_OPACITY: f32 = Image::MIN_OPACITY;
+    pub const MAX_OPACITY: f32 = Image::MAX_OPACITY;
+
+    /// Clamps a raw opacity value into the valid finite range.
+    pub fn clamp_opacity(value: f32) -> f32 {
+        Image::clamp_opacity(value)
+    }
+}
+
 /// Embedded SVG vector graphic. Raw UTF-8 SVG bytes live in [`crate::AssetStore`] under `asset`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Svg {
@@ -1717,6 +1747,7 @@ impl Placeholder {
 pub enum Payload {
     Path(VectorPath),
     Image(Image),
+    AnimatedImage(AnimatedImage),
     Svg(Svg),
     Text(Text),
     CodeBlock(crate::data::CodeBlock),
@@ -1741,6 +1772,7 @@ impl Payload {
         match self {
             Payload::Path(path) => path.size(),
             Payload::Image(image) => Vec2::new(image.width, image.height),
+            Payload::AnimatedImage(anim) => Vec2::new(anim.width, anim.height),
             Payload::Svg(svg) => Vec2::new(svg.width, svg.height),
             Payload::Text(text) => Vec2::new(text.width, text.height),
             Payload::CodeBlock(code) => Vec2::new(code.width, code.height),
@@ -1781,6 +1813,7 @@ impl Payload {
             | Payload::Flow(_)
             | Payload::Placeholder(_) => None,
             Payload::Image(image) => Some(image.asset),
+            Payload::AnimatedImage(anim) => Some(anim.asset),
             Payload::Svg(svg) => Some(svg.asset),
         }
     }
@@ -1789,6 +1822,7 @@ impl Payload {
     pub fn for_each_asset(&self, f: &mut impl FnMut(AssetId)) {
         match self {
             Payload::Image(image) => f(image.asset),
+            Payload::AnimatedImage(anim) => f(anim.asset),
             Payload::Svg(svg) => f(svg.asset),
             Payload::ComicGrid(grid) => grid.for_each_asset(f),
             Payload::Frame(_)
@@ -1815,6 +1849,7 @@ impl Payload {
         match self {
             Payload::Path(_)
             | Payload::Image(_)
+            | Payload::AnimatedImage(_)
             | Payload::Svg(_)
             | Payload::Draw(_)
             | Payload::Line(_)
@@ -1861,6 +1896,7 @@ impl Payload {
             }),
             Payload::Path(_)
             | Payload::Image(_)
+            | Payload::AnimatedImage(_)
             | Payload::Svg(_)
             | Payload::Draw(_)
             | Payload::Text(_)
@@ -1896,7 +1932,8 @@ impl Payload {
             | Payload::Svg(_)
             | Payload::Draw(_)
             | Payload::Line(_) => true,
-            Payload::Text(_)
+            Payload::AnimatedImage(_)
+            | Payload::Text(_)
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
@@ -1946,6 +1983,7 @@ impl Payload {
             }
             Payload::Path(_)
             | Payload::Image(_)
+            | Payload::AnimatedImage(_)
             | Payload::Svg(_)
             | Payload::Draw(_)
             | Payload::Line(_)
@@ -2032,7 +2070,11 @@ impl Payload {
                 );
             }
             Payload::Flow(flow) => flow.scale_parameters(factor),
-            Payload::Image(_) | Payload::Svg(_) | Payload::Group(_) | Payload::Placeholder(_) => {}
+            Payload::Image(_)
+            | Payload::AnimatedImage(_)
+            | Payload::Svg(_)
+            | Payload::Group(_)
+            | Payload::Placeholder(_) => {}
         }
     }
 
@@ -2040,7 +2082,11 @@ impl Payload {
     pub fn supports_url(&self) -> bool {
         matches!(
             self,
-            Payload::Path(_) | Payload::Image(_) | Payload::Svg(_) | Payload::Text(_)
+            Payload::Path(_)
+                | Payload::Image(_)
+                | Payload::AnimatedImage(_)
+                | Payload::Svg(_)
+                | Payload::Text(_)
         )
     }
 
@@ -2049,6 +2095,7 @@ impl Payload {
         match self {
             Payload::Path(path) => path.url.as_deref(),
             Payload::Image(image) => image.url.as_deref(),
+            Payload::AnimatedImage(anim) => anim.url.as_deref(),
             Payload::Svg(svg) => svg.url.as_deref(),
             Payload::Text(text) => text.url.as_deref(),
             _ => None,
@@ -2060,6 +2107,7 @@ impl Payload {
         let slot = match self {
             Payload::Path(path) => &mut path.url,
             Payload::Image(image) => &mut image.url,
+            Payload::AnimatedImage(anim) => &mut anim.url,
             Payload::Svg(svg) => &mut svg.url,
             Payload::Text(text) => &mut text.url,
             _ => return false,

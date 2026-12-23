@@ -67,6 +67,7 @@ fn project_flow(
         dash_length: px(0.0),
         dash_gap: px(0.0),
         image: None,
+        image_frame_index: 0,
         image_edge_pad: 0,
         opacity: 1.0,
         loading: None,
@@ -165,6 +166,8 @@ pub struct DocumentViewState<'a> {
     pub clipped_images: Option<&'a HashMap<ObjectId, BakedClipContent>>,
     /// Local-space 1-bit alpha hit masks for decoded `Payload::Image` assets.
     pub image_hit_masks: Option<&'a HashMap<AssetId, CanvasHitMask>>,
+    /// Uploaded multi-frame animated textures & playback clocks for `Payload::AnimatedImage`.
+    pub animated_images: Option<&'a crate::animated_images::AnimatedImageGallery>,
     /// Live path of the mask being dragged, used in place of the committed geometry.
     pub clip_mask_preview: Option<(ObjectId, &'a VectorPath)>,
     /// When `true`, avoids initializing the system font database on the UI thread on cache miss.
@@ -201,6 +204,7 @@ impl Default for DocumentViewState<'_> {
             image_loading_border: Color::TRANSPARENT,
             clipped_images: None,
             image_hit_masks: None,
+            animated_images: None,
             clip_mask_preview: None,
             defer_text_engine_init: false,
         }
@@ -321,6 +325,7 @@ pub fn project_with_documents(
                         dash_length: px(0.0),
                         dash_gap: px(0.0),
                         image: Some(Arc::clone(texture)),
+                        image_frame_index: 0,
                         image_edge_pad,
                         opacity,
                         loading: None,
@@ -352,6 +357,8 @@ pub fn project_with_documents(
             continue;
         }
         let mut hit_mask: Option<CanvasHitMask> = None;
+        let mut image_frame_index: usize = 0;
+        let mut image_edge_pad_override: Option<u32> = None;
         let (
             fill,
             radius,
@@ -400,6 +407,48 @@ pub fn project_with_documents(
                 }
                 let broken = tex.is_none()
                     && canvas_asset_is_broken(session.document(), id, image.asset);
+                let (placeholder_stroke, placeholder_stroke_w, dashed) = if tex.is_none() {
+                    if broken {
+                        (docs.image_loading_border, 2.5, true)
+                    } else {
+                        (docs.image_loading_border, 1.0, false)
+                    }
+                } else {
+                    (Color::TRANSPARENT, 0.0, false)
+                };
+                (
+                    image_fill,
+                    0.0,
+                    placeholder_stroke,
+                    placeholder_stroke_w,
+                    dashed,
+                    if dashed { 8.0 } else { 0.0 },
+                    if dashed { 6.0 } else { 0.0 },
+                    tex,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            Payload::AnimatedImage(anim) => {
+                let (tex, frame_idx, pad) = docs
+                    .animated_images
+                    .and_then(|gallery| {
+                        gallery.frame_for_object(id, anim.asset, anim.current_frame)
+                    })
+                    .map_or((None, 0, None), |(tex, frame_idx, pad)| {
+                        (Some(tex), frame_idx, Some(pad))
+                    });
+                image_frame_index = frame_idx;
+                image_edge_pad_override = pad;
+                let broken = tex.is_none()
+                    && canvas_asset_is_broken(session.document(), id, anim.asset);
                 let (placeholder_stroke, placeholder_stroke_w, dashed) = if tex.is_none() {
                     if broken {
                         (docs.image_loading_border, 2.5, true)
@@ -1104,6 +1153,7 @@ pub fn project_with_documents(
                 ))
             }
             Payload::Image(_)
+            | Payload::AnimatedImage(_)
             | Payload::Svg(_)
             | Payload::Text(_)
             | Payload::Draw(_)
@@ -1122,9 +1172,14 @@ pub fn project_with_documents(
             | Payload::Flow(_)
             | Payload::Placeholder(_) => None,
         };
+        let loading_asset = match &payload {
+            Payload::Image(img) => Some(img.asset),
+            Payload::AnimatedImage(anim) => Some(anim.asset),
+            _ => None,
+        };
         let loading = if image.is_none()
-            && let Payload::Image(img) = &payload
-            && let Some(progress) = image_loading(img.asset)
+            && let Some(asset) = loading_asset
+            && let Some(progress) = image_loading(asset)
         {
             Some(CanvasImageLoading {
                 progress,
@@ -1137,11 +1192,14 @@ pub fn project_with_documents(
         };
         let opacity = match &payload {
             Payload::Image(img) => duckx_core::Image::clamp_opacity(img.opacity),
+            Payload::AnimatedImage(anim) => duckx_core::AnimatedImage::clamp_opacity(anim.opacity),
             _ => 1.0,
         };
-        let image_edge_pad = image
-            .as_ref()
-            .map_or(0, |img| crate::images::gpu_image_edge_pad(img));
+        let image_edge_pad = image_edge_pad_override.unwrap_or_else(|| {
+            image
+                .as_ref()
+                .map_or(0, |img| crate::images::gpu_image_edge_pad(img))
+        });
         shapes.push(CanvasShape {
             id: object_key(id.index(), id.generation()).into(),
             origin: placed.origin,
@@ -1155,6 +1213,7 @@ pub fn project_with_documents(
             dash_length: px(dash_length.max(0.0)),
             dash_gap: px(dash_gap.max(0.0)),
             image,
+            image_frame_index,
             image_edge_pad,
             opacity,
             loading,
@@ -3660,11 +3719,13 @@ mod tests {
         let mut grid = ScheduledTasks::new();
         grid.set_title("Optimized Roadmap");
         let task_id = grid.tasks[0].id;
-        // Put two overlapping bars far right beyond the initial visible timeline width
-        // and keep the default bar on screen so lane_count must reflect all bars while
-        // off-screen bars are culled from the projected bar list.
+        // Put one bar on screen and two overlapping bars far right beyond the initial
+        // visible timeline width so lane_count must reflect all bars while off-screen
+        // bars are culled from the projected bar list.
         let step = grid.granularity.step_secs();
         let cols = grid.columns();
+        let near_start = cols.first().expect("columns non-empty").start;
+        assert!(grid.add_bar(task_id, near_start, near_start + step).is_some());
         let far_start = cols.last().expect("columns non-empty").start - step;
         let far_end = far_start + step;
         assert!(grid.add_bar(task_id, far_start, far_end).is_some());

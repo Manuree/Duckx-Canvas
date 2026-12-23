@@ -91,12 +91,14 @@ pub fn clip_content_ids(document: &Document, group_id: ObjectId) -> Vec<ObjectId
         .collect()
 }
 
-/// Whether this group (or these members) can become a Clip Group: ≥1 valid Path and ≥1 other.
+/// Whether this group (or these members) can become a Clip Group: ≥1 valid Path and ≥1 other,
+/// with no [`Payload::AnimatedImage`] member (animated objects must be extracted to a still image first).
 pub fn can_clip_members(document: &Document, member_ids: &[ObjectId]) -> bool {
     let mut has_path = false;
     let mut has_content = false;
     for &id in member_ids {
         match document.object_payload(id) {
+            Some(Payload::AnimatedImage(_)) => return false,
             Some(Payload::Path(path)) if path.is_valid() => {
                 if has_path {
                     has_content = true;
@@ -104,13 +106,18 @@ pub fn can_clip_members(document: &Document, member_ids: &[ObjectId]) -> bool {
                     has_path = true;
                 }
             }
+            Some(Payload::Group(_)) => {
+                if group_contains_animated_image(document, id) {
+                    return false;
+                }
+                has_content = true;
+            }
             Some(
                 Payload::Image(_)
                 | Payload::Svg(_)
                 | Payload::Path(_)
                 | Payload::Text(_)
-                | Payload::Draw(_)
-                | Payload::Group(_),
+                | Payload::Draw(_),
             ) => {
                 has_content = true;
             }
@@ -118,6 +125,18 @@ pub fn can_clip_members(document: &Document, member_ids: &[ObjectId]) -> bool {
         }
     }
     has_path && has_content
+}
+
+fn group_contains_animated_image(document: &Document, group_id: ObjectId) -> bool {
+    let mut stack = group_members(document, group_id);
+    while let Some(id) = stack.pop() {
+        match document.object_payload(id) {
+            Some(Payload::AnimatedImage(_)) => return true,
+            Some(Payload::Group(_)) => stack.extend(group_members(document, id)),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `ids` plus every descendant of a group in that list.

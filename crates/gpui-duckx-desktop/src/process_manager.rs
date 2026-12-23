@@ -276,7 +276,6 @@ impl RenderOnce for ProcessManager {
                 let mut clear_btn = Button::new("Clear")
                     .id("process-manager-clear")
                     .small()
-                    .ghost()
                     .tooltip("Clear finished processes")
                     .theme(theme.clone())
                     .density(density);

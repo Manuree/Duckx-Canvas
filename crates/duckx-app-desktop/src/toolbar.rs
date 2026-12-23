@@ -283,6 +283,9 @@ impl Editor {
             Payload::Image(_) if select_like => {
                 self.image_bar(id, bento_image_count, theme, density, cx)?
             }
+            Payload::AnimatedImage(anim) if select_like => {
+                self.animated_image_bar(id, &anim, theme, density, cx)?
+            }
             Payload::Svg(svg) if select_like => self.svg_bar(id, &svg, theme, density, cx),
             Payload::CodeBlock(code) => self.code_bar(&code, theme, density, cx),
             Payload::Markdown(md) => self.markdown_bar(id, &md, theme, density, cx),
@@ -3870,6 +3873,154 @@ impl Editor {
                 })
                 .into(),
         ]
+    }
+
+    fn animated_image_bar(
+        &self,
+        id: ObjectId,
+        anim: &duckx_core::AnimatedImage,
+        _theme: &Theme,
+        _density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<ObjectBar> {
+        if self.session.selection().len() != 1 {
+            return None;
+        }
+        let view = cx.entity();
+        let frame_count = self
+            .animated
+            .gallery
+            .frame_count(anim.asset)
+            .unwrap_or(1)
+            .max(1);
+        let active_frame = self
+            .animated
+            .gallery
+            .active_frame_index(id, anim.asset, anim.current_frame);
+        let opacity = duckx_core::AnimatedImage::clamp_opacity(anim.opacity);
+
+        let playback_sec: Vec<ObjectBarItem> = vec![
+            ObjectBarItem::icon_button(
+                "anim-play-pause",
+                if anim.playing {
+                    "player-pause"
+                } else {
+                    "player-play"
+                },
+            )
+            .selected(!anim.playing)
+            .tooltip(if anim.playing { "Pause" } else { "Play" })
+            .tooltip_description("Toggle animation playback")
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.toggle_animated_image_playback(id, cx);
+                    });
+                }
+            })
+            .into(),
+            ObjectBarItem::icon_button("anim-prev-frame", "player-skip-back")
+                .tooltip("Previous Frame")
+                .tooltip_description("Pause and step backward one frame")
+                .disabled(frame_count <= 1)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.step_animated_image_frame(id, -1, cx);
+                        });
+                    }
+                })
+                .into(),
+            ObjectBarItem::number(
+                "anim-frame",
+                (active_frame + 1) as f32,
+                1.0..=(frame_count as f32),
+            )
+            .integer()
+            .icon("keyframes")
+            .tooltip("Frame")
+            .tooltip_description(format!(
+                "Frame {} of {frame_count} · Drag or type to jump",
+                active_frame + 1
+            ))
+            .on_change({
+                let view = view.clone();
+                move |value, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.set_animated_image_frame_1based(id, value, cx);
+                    });
+                }
+            })
+            .into(),
+            ObjectBarItem::icon_button("anim-next-frame", "player-skip-forward")
+                .tooltip("Next Frame")
+                .tooltip_description("Pause and step forward one frame")
+                .disabled(frame_count <= 1)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.step_animated_image_frame(id, 1, cx);
+                        });
+                    }
+                })
+                .into(),
+        ];
+
+        let actions_sec: Vec<ObjectBarItem> = vec![
+            ObjectBarItem::icon_button("anim-extract-frame", "photo-plus")
+                .tooltip("Extract Frame")
+                .tooltip_description(
+                    "Extract the current frame as a static image for cropping, flipping, or masking",
+                )
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.extract_animated_image_frame(id, cx);
+                        });
+                    }
+                })
+                .into(),
+            ObjectBarItem::number("anim-opacity", (opacity * 100.0).round(), 0.0..=100.0)
+                .integer()
+                .icon("opacity")
+                .tooltip("Opacity")
+                .tooltip_description("Animation opacity (0–100%)")
+                .on_change({
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_active_animated_image(true, cx, |item| {
+                                item.opacity = (value / 100.0).clamp(0.0, 1.0);
+                            });
+                        });
+                    }
+                })
+                .into(),
+            ObjectBarItem::icon_button("anim-save", "device-floppy")
+                .tooltip("Save To…")
+                .tooltip_description("Save the original animated image file")
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.save_animated_image_object(id, window, cx);
+                        });
+                    }
+                })
+                .into(),
+            self.embed_link_item(id, cx).into(),
+        ];
+
+        Some(
+            ObjectBar::empty()
+                .id("canvas-animated-image-bar")
+                .section(playback_sec)
+                .section(actions_sec),
+        )
     }
 
     fn image_bar(

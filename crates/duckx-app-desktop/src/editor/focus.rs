@@ -76,6 +76,14 @@ pub(super) fn asset_entries(session: &Session) -> Vec<AssetEntry> {
                 let label = if label.is_empty() { "Image" } else { label };
                 rows.push(AssetEntry::new(asset_row_key(image.asset), label).icon("photo"));
             }
+            Payload::AnimatedImage(anim) => {
+                if !seen_assets.insert(anim.asset) {
+                    continue;
+                }
+                let label = object.name().trim();
+                let label = if label.is_empty() { "Animation" } else { label };
+                rows.push(AssetEntry::new(asset_row_key(anim.asset), label).icon("gif"));
+            }
             Payload::Svg(svg) => {
                 if !seen_assets.insert(svg.asset) {
                     continue;
@@ -127,6 +135,7 @@ pub(super) fn selected_asset_entry_id(session: &Session) -> Option<SharedString>
     let id = session.selection().active()?;
     match session.document().object_payload(id)? {
         Payload::Image(image) => Some(asset_row_key(image.asset)),
+        Payload::AnimatedImage(anim) => Some(asset_row_key(anim.asset)),
         Payload::Svg(svg) => Some(asset_row_key(svg.asset)),
         Payload::CodeBlock(_) | Payload::Markdown(_) => Some(super::object_key(id)),
         _ => None,
@@ -141,6 +150,7 @@ fn object_ids_for_row(session: &Session, key: &AssetRowKey) -> Vec<ObjectId> {
             .filter_map(
                 |(id, object)| match session.document().payload(object.payload())? {
                     Payload::Image(image) => (image.asset == *asset).then_some(id),
+                    Payload::AnimatedImage(anim) => (anim.asset == *asset).then_some(id),
                     Payload::Svg(svg) => (svg.asset == *asset).then_some(id),
                     _ => None,
                 },
@@ -320,7 +330,7 @@ impl Editor {
         let id = self.session.selection().active()?;
         matches!(
             self.session.document().object_payload(id),
-            Some(Payload::Image(_))
+            Some(Payload::Image(_) | Payload::AnimatedImage(_))
         )
         .then_some(id)
     }
@@ -329,6 +339,7 @@ impl Editor {
         let id = self.quick_look?;
         match self.session.document().object_payload(id)? {
             Payload::Image(image) => Some(image.asset),
+            Payload::AnimatedImage(anim) => Some(anim.asset),
             _ => None,
         }
     }
@@ -339,8 +350,20 @@ impl Editor {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let asset = self.quick_look_asset()?;
-        let image = self.images.frame(window, asset, 0.0);
+        let ql_id = self.quick_look?;
+        let payload = self.session.document().object_payload(ql_id)?;
+        let (image, frame_index) = match payload {
+            Payload::Image(img) => (self.images.frame(window, img.asset, 0.0), 0usize),
+            Payload::AnimatedImage(anim) => {
+                let image = self.animated.gallery.render_image(anim.asset);
+                let frame = self
+                    .animated
+                    .gallery
+                    .active_frame_index(ql_id, anim.asset, anim.current_frame);
+                (image, frame)
+            }
+            _ => return None,
+        };
         let inset = px(theme.frame.padding(FrameTier::Large) * QUICK_LOOK_INSET_STEPS);
         let view = cx.entity();
         let mut layer = ModalBackdrop::new("quick-look-backdrop")
@@ -359,16 +382,17 @@ impl Editor {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(quick_look_image(image)),
+                    .child(quick_look_image(image, frame_index)),
             );
         }
         Some(layer.into_any_element())
     }
 }
 
-fn quick_look_image(image: Arc<RenderImage>) -> impl IntoElement {
+fn quick_look_image(image: Arc<RenderImage>, frame_index: usize) -> impl IntoElement {
     let edge_pad = crate::images::gpu_image_edge_pad(&image);
     ClampedImage::new(image)
+        .frame_index(frame_index)
         .edge_pad(edge_pad)
         .object_fit(ObjectFit::Contain)
 }

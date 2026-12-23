@@ -987,7 +987,9 @@ fn payload_from_kind_data(
     let mut fp: FilePayload = serde_json::from_value(serde_json::Value::Object(map))?;
     let mut missing = None;
     match &mut fp {
-        FilePayload::Image { asset, .. } | FilePayload::Svg { asset, .. } => {
+        FilePayload::Image { asset, .. }
+        | FilePayload::AnimatedImage { asset, .. }
+        | FilePayload::Svg { asset, .. } => {
             missing = remap_asset_ref(asset, blobs_by_filename);
         }
         FilePayload::ComicGrid { root, .. } => {

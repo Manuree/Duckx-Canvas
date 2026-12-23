@@ -6,7 +6,9 @@ use duckx_core::{
     AddObject, NewObject, ObjectId, OpResult, Payload, ReplaceImageBytes, ReplaceImageItem,
     SaveOptions, Session, Transform2D, Vec2, save_duckx_to_path,
 };
-use duckx_render::{FlipAxis, crop_image_bytes, decode_image_bytes, flip_image_bytes};
+use duckx_render::{
+    FlipAxis, crop_image_bytes, decode_image_bytes, encode_animation_frame_png, flip_image_bytes,
+};
 
 use crate::{CliError, load_package_from_path};
 
@@ -62,14 +64,15 @@ fn resolve_image_object(
 pub(crate) fn cmd_image(args: &[String]) -> Result<String, CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(CliError::usage(
-            "Missing `image` subcommand (expected `flip` or `crop`)",
+            "Missing `image` subcommand (expected `flip`, `crop`, or `extract-frame`)",
         ));
     };
     match sub {
         "flip" => cmd_image_flip(&args[1..]),
         "crop" => cmd_image_crop(&args[1..]),
+        "extract-frame" => cmd_image_extract_frame(&args[1..]),
         other => Err(CliError::usage(format!(
-            "Unknown `image` subcommand `{other}` (expected `flip` or `crop`)"
+            "Unknown `image` subcommand `{other}` (expected `flip`, `crop`, or `extract-frame`)"
         ))),
     }
 }
@@ -340,6 +343,154 @@ fn cmd_image_crop(args: &[String]) -> Result<String, CliError> {
             "Cropped to {}x{} (key `{result_key}`) and saved to {}",
             x2 - x1,
             y2 - y1,
+            out_path.display()
+        ))
+    }
+}
+
+fn cmd_image_extract_frame(args: &[String]) -> Result<String, CliError> {
+    let mut input: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut key: Option<String> = None;
+    let mut frame_override: Option<u32> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--key`"))?;
+                key = Some(v.clone());
+            }
+            "--frame" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--frame`"))?;
+                let parsed: u32 = v
+                    .parse()
+                    .map_err(|_| CliError::usage(format!("Invalid frame index `{v}`")))?;
+                frame_override = Some(parsed);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing path after `--out`"))?;
+                out_path = Some(PathBuf::from(v));
+            }
+            "--json" => as_json = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{arg}` for `image extract-frame`"
+                )));
+            }
+            arg => {
+                if input.is_some() {
+                    return Err(CliError::usage(format!("Unexpected argument `{arg}`")));
+                }
+                input = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or_else(|| CliError::usage("Missing input `.duckx` path"))?;
+    let out_path = out_path.unwrap_or_else(|| input.clone());
+    let key_str = key.ok_or_else(|| CliError::usage("Missing `--key <object-key>`"))?;
+
+    let loaded = load_package_from_path(&input)?;
+    let mut session = Session::new(Vec2::new(1280.0, 720.0));
+    session.replace_document(loaded.document);
+    session.select_set(loaded.selection);
+
+    let id = session
+        .document()
+        .object_by_key(&key_str)
+        .ok_or_else(|| CliError::not_found(format!("Object key `{key_str}` not found")))?;
+    let Some(Payload::AnimatedImage(anim)) = session.document().object_payload(id) else {
+        return Err(CliError::usage(format!(
+            "Object `{key_str}` is not an AnimatedImage"
+        )));
+    };
+    let bytes = session
+        .document()
+        .asset_bytes(anim.asset)
+        .ok_or_else(|| CliError::not_found(format!("Missing asset bytes for `{key_str}`")))?;
+    let target_frame = frame_override.unwrap_or(anim.current_frame) as usize;
+    let (png_bytes, px_w, px_h) =
+        encode_animation_frame_png(&bytes, target_frame).map_err(CliError::render)?;
+
+    let obj = session
+        .document()
+        .object(id)
+        .ok_or_else(|| CliError::not_found("Source object missing"))?;
+    let base_name = obj.name().trim();
+    let new_name = if base_name.is_empty() {
+        format!("Frame {}", target_frame + 1)
+    } else {
+        format!("{base_name} (Frame {})", target_frame + 1)
+    };
+    let parent = obj.parent();
+    let src_transform = obj.transform();
+    let src_aabb = session
+        .document()
+        .world_aabb(id)
+        .unwrap_or_else(|| src_transform.world_aabb(Vec2::new(anim.width, anim.height)));
+    let new_id = match session.exec(AddObject {
+        name: new_name,
+        object: NewObject::Image {
+            width: anim.width,
+            height: anim.height,
+            bytes: png_bytes,
+        },
+        transform: Transform2D {
+            translation: Vec2::new(src_aabb.max.x + 24.0, src_aabb.min.y),
+            rotation: 0.0,
+            scale: src_transform.scale,
+        },
+        parent,
+    }) {
+        OpResult::Done(new_id) => new_id,
+        OpResult::Rejected(r) => {
+            return Err(CliError::exec(format!("extract-frame rejected: {r:?}")));
+        }
+    };
+    let result_key = session
+        .document()
+        .object(new_id)
+        .map(|o| o.key().to_string())
+        .unwrap_or_default();
+
+    let options = SaveOptions {
+        view: loaded.view.and_then(|v| match v {
+            duckx_core::LoadedView::WorldCenter(sv) => Some(sv),
+            _ => None,
+        }),
+        selection: session.selection().iter().collect(),
+        app_name: Some("duckx-cli".to_string()),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    save_duckx_to_path(&out_path, session.document(), options)
+        .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", out_path.display())))?;
+
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "key": result_key,
+            "frame": target_frame,
+            "pixel_width": px_w,
+            "pixel_height": px_h,
+            "out": out_path.display().to_string(),
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(format!(
+            "Extracted frame {} ({px_w}x{px_h}, key `{result_key}`) and saved to {}",
+            target_frame + 1,
             out_path.display()
         ))
     }

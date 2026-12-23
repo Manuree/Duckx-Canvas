@@ -526,6 +526,22 @@ pub(crate) enum FilePayload {
         )]
         opacity: f32,
     },
+    AnimatedImage {
+        asset: String,
+        width: f32,
+        height: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(
+            default = "default_opacity",
+            skip_serializing_if = "is_default_opacity"
+        )]
+        opacity: f32,
+        #[serde(default = "default_true")]
+        playing: bool,
+        #[serde(default)]
+        current_frame: u32,
+    },
     Svg {
         asset: String,
         width: f32,
@@ -1263,6 +1279,29 @@ where
                 opacity: crate::Image::clamp_opacity(opacity),
             })
         }
+        FilePayload::AnimatedImage {
+            asset,
+            width,
+            height,
+            url,
+            opacity,
+            playing,
+            current_frame,
+        } => {
+            let asset = parse_asset_name(&asset)?;
+            if has_asset(asset) {
+                used_assets.insert(asset);
+            }
+            Payload::AnimatedImage(crate::AnimatedImage {
+                asset,
+                width,
+                height,
+                url: url.as_deref().and_then(sanitize_embedded_url),
+                opacity: crate::AnimatedImage::clamp_opacity(opacity),
+                playing,
+                current_frame,
+            })
+        }
         FilePayload::Svg {
             asset,
             width,
@@ -1955,6 +1994,15 @@ impl From<Payload> for FilePayload {
                 pip_state: image.pip_state.map(FilePipState::from),
                 url: image.url.as_deref().map(str::to_string),
                 opacity: crate::Image::clamp_opacity(image.opacity),
+            },
+            Payload::AnimatedImage(anim) => FilePayload::AnimatedImage {
+                asset: anim.asset.to_string(),
+                width: anim.width,
+                height: anim.height,
+                url: anim.url.as_deref().map(str::to_string),
+                opacity: crate::AnimatedImage::clamp_opacity(anim.opacity),
+                playing: anim.playing,
+                current_frame: anim.current_frame,
             },
             Payload::Svg(svg) => FilePayload::Svg {
                 asset: svg.asset.to_string(),

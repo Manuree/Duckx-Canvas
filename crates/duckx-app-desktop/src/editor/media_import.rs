@@ -420,13 +420,22 @@ impl Editor {
             let (name, bytes, raw_w, raw_h) = loaded_images.into_iter().next().unwrap();
             let (w, h) = fit_edge(raw_w, raw_h, IMAGE_MAX);
             let origin = Vec2::new(world.x - w * 0.5, world.y - h * 0.5);
-            batch_items.push(AddObject {
-                name,
-                object: NewObject::Image {
+            let object = if duckx_core::is_animated_image_bytes(&bytes) {
+                NewObject::AnimatedImage {
                     width: w,
                     height: h,
                     bytes,
-                },
+                }
+            } else {
+                NewObject::Image {
+                    width: w,
+                    height: h,
+                    bytes,
+                }
+            };
+            batch_items.push(AddObject {
+                name,
+                object,
                 transform: Transform2D {
                     translation: origin,
                     ..Transform2D::IDENTITY
@@ -464,13 +473,22 @@ impl Editor {
             for ((name, bytes, _, _), placement) in
                 loaded_images.into_iter().zip(placements.into_iter())
             {
-                batch_items.push(AddObject {
-                    name,
-                    object: NewObject::Image {
+                let object = if duckx_core::is_animated_image_bytes(&bytes) {
+                    NewObject::AnimatedImage {
                         width: placement.size.x,
                         height: placement.size.y,
                         bytes,
-                    },
+                    }
+                } else {
+                    NewObject::Image {
+                        width: placement.size.x,
+                        height: placement.size.y,
+                        bytes,
+                    }
+                };
+                batch_items.push(AddObject {
+                    name,
+                    object,
                     transform: Transform2D {
                         translation: Vec2::new(
                             collage_origin.x + placement.origin.x,

@@ -64,8 +64,9 @@ pub use canvas_todo::{
 };
 pub use clamped_image::{
     ClampedImage, clamped_content_size, clamped_image_bounds, paint_clamped_image,
+    paint_clamped_image_frame,
 };
-pub use context_menu::{ContextMenu, ContextMenuItem};
+pub use context_menu::{ContextMenu, ContextMenuIconAction, ContextMenuItem};
 pub use dialog_host::{
     DuckxPromptView, dialog_buttons_for_prompt, dialog_level_for_prompt, install_dialog_prompts,
 };

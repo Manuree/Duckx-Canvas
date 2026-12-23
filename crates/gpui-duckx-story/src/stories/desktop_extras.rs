@@ -242,6 +242,7 @@ fn blank_shape(id: &'static str, x: f32, y: f32, w: f32, h: f32) -> CanvasShape 
         dash_length: px(0.0),
         dash_gap: px(0.0),
         image: None,
+        image_frame_index: 0,
         image_edge_pad: 0,
         opacity: 1.0,
         loading: None,
