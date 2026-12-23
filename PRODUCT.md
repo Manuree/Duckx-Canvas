@@ -66,7 +66,7 @@ Settled for the data model:
 
 ### System
 - **`.duckx` format** — zip package containing canvas, assets, and fonts
-- **`duckx-cli`** — headless CLI for `.duckx` v2 inspection, export, node-graph evaluation, command batches, and OCR
+- **`duckx-cli`** — headless CLI for `.duckx` v3 inspection, export, node-graph evaluation, command batches, and OCR
 - **Global Eyedropper**, **Undo/Redo**, **Find**, **Style Clipboard**
 
 ## 5. Platforms

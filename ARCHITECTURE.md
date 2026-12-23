@@ -284,7 +284,8 @@ duckx-canvas/
 │   │       ├── ops/               #    Operator trait, One-shot ops, Modal ops (incl. PayloadEdit),
 │   │       │                      #    view_state.rs (non-history setters), History, node connect/disconnect
 │   │       ├── io.rs              #    Unified .duckx loader + shared save/snapshot pipeline
-│   │       ├── io_v2.rs           #    .duckx v2 split-JSON zip archive reader/writer
+│   │       ├── io_v2.rs           #    .duckx v2 split-JSON zip archive reader (save writes v3)
+│   │       ├── io_v3.rs           #    .duckx v3 AI-friendly zip archive reader/writer
 │   │       └── legacy.rs          #    Read-only legacy v4 import
 │   │
 │   ├── duckx-dof/                 # 🔍 Clean-room Depth of Field engine (thin-lens CoC, layered disc blur; rayon CPU + wgpu GPU backend)
@@ -302,7 +303,7 @@ duckx-canvas/
 │   │       ├── ocr.rs             #    On-device OCR (ocrs / rten)
 │   │       └── copy_files_scan.rs #    Background file-sync directory scanner
 │   │
-│   ├── duckx-cli/                 # ⌨️ Headless CLI & MCP stdio server (.duckx v2 inspect, lint, export, node eval, batch commands, OCR; parity with non-UI core features)
+│   ├── duckx-cli/                 # ⌨️ Headless CLI & MCP stdio server (.duckx v3 inspect, lint, export, node eval, batch commands, OCR; parity with non-UI core features)
 │   │
 │   └── duckx-app-desktop/         # 🚀 Full Desktop App (wires gpui-duckx + duckx-core + duckx-services)
 │       └── src/
@@ -354,15 +355,18 @@ duckx-canvas/
 - Schema changes require a migration note in this file
 
 ### Migration notes
-- **Format version 2 (current):** structured zip package written by `duckx-core::io_v2`:
-  - `manifest.json` (`format: "duckx"`, `version: 2`, `app_name`, `app_version`, `saved_at`, `counts`)
-  - `canvas.json` (`view` [`SavedView`], `selection` `Vec<String>` (`"o1"`, `"n1"`), `order` `Vec<String>`)
-  - `objects.json` (canvas objects & non-node payloads)
-  - `graph/nodes.json` (processing nodes `Payload::Node` — always written, empty array when unused, and required on read)
-  - `graph/wires.json` (connections formatted as `"o<idx>.<socket>"` / `"n<idx>.<socket>"` using object/node IDs and stable `SocketKey`s)
-  - `assets/<sha256>.<ext>` (content-addressed blobs, `Stored` when pre-compressed, `Deflated` otherwise).
-  Writes stream via `DuckxSaveSnapshot::write_atomic` (temp file + `sync_all` + rename). Unknown JSON fields and unknown zip entries are rejected strictly.
-- **Unified loader (`load_duckx_package`):** auto-detects v2 (`manifest.json`), v1 (`duckx.json`), and legacy v4 (`document.json`), returning `LoadedPackage` with `PackageOrigin::V2`, `PackageOrigin::V1`, or `PackageOrigin::LegacyV4(LegacyReport)`.
+- **Format version 3 (current):** structured zip package written by `duckx-core::io_v3`:
+  - `manifest.json` (`format: "duckx"`, `version: 3`, `app_name`, `app_version`, `saved_at`, `counts`, `meta`)
+  - `canvas.json` (`view` [`SavedView`], `selection` of stable object `key`s, top-level `order` of keys). App settings such as grid, background, and theme are not stored in `.duckx`.
+  - `objects/<kind>_<slug>_<key>.json` (one file per top-level object; empty slug uses `<kind>_<key>.json`). Group, Clip Group, and Frame pack children into the same file under `children`, in internal Z-order. There is no `objects/_index.json`.
+  - Internal references (`parent`, `order`, Flow, Frame sync, Node Group ports, wires) use the stable `key` (`k…`), not regenerated `o1`/`n1` ids.
+  - `graph/nodes.json` (all nodes, including Node Group members structured in order)
+  - `graph/wires.json` (connections formatted as `"<key>.<socket>"`)
+  - `assets/<slug>_<sha256_16>.<ext>` (original bytes, ZIP `Stored`, deduplicated by full SHA-256; each object keeps its own `original_name`)
+  - `cache/<slug>_<sha256_16>.<ext>` (recomputable previews, such as an unconnected Output Image). A missing cache file does not fail load. An Output Image wired to an Image object stores the live result in `assets/`.
+  JSON entries may stay `Deflated`. Writes stream via `DuckxSaveSnapshot::write_atomic` (temp file + `sync_all` + rename). Unknown zip entries are rejected strictly.
+- **Format version 2 (read):** `duckx-core::io_v2` still opens v2 packages into memory without rewriting the file on disk. The next save writes v3. Save As leaves the original v2 file unchanged.
+- **Unified loader (`load_duckx_package`):** auto-detects v3/v2 (`manifest.json`) and legacy v4 (`document.json`), returning `LoadedPackage` with `PackageOrigin::V3`, `PackageOrigin::V2`, or `PackageOrigin::LegacyV4(LegacyReport)`. The earlier comment about a v1 `duckx.json` reader was not implemented in this tree and was not added as part of v3.
 - **Legacy v4 → new (`duckx-core::legacy`, read-only):**
   - Legacy object id `n` becomes `ObjectId(n:1)`; manifest order becomes z order.
   - Transform: legacy places the scaled box with its top-left at `position` and rotates around that box's center. Core translation = `position + size * (scale - 1) / 2`; `rotation_degrees` becomes radians.

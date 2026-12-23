@@ -9,13 +9,20 @@
 //! - `assets/<sha256>.<ext>`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
+#[cfg(test)]
+use std::io::Write;
 use std::sync::Arc;
 
-use chrono::{DateTime, Local};
+use chrono::DateTime;
+#[cfg(test)]
+use chrono::Local;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::ZipArchive;
+#[cfg(test)]
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::data::{
     AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
@@ -32,9 +39,11 @@ use crate::data::{
     default_blend_layer_name, sanitize_compare_epsilon, sanitize_raster_scale,
 };
 use crate::io::{
-    DocumentMeta, FileComicNode, FilePayload, IoError, SaveOptions, SavedView,
-    file_payload_into_payload, is_already_compressed_asset, parse_asset_name,
+    DocumentMeta, FileComicNode, FilePayload, IoError, SavedView, file_payload_into_payload,
+    parse_asset_name,
 };
+#[cfg(test)]
+use crate::io::{SaveOptions, is_already_compressed_asset};
 use crate::math::{Transform2D, Vec2};
 use crate::{AssetId, ObjectId, PayloadId, content_digest};
 
@@ -993,6 +1002,7 @@ pub(crate) struct V2Wire {
 }
 
 #[derive(Debug)]
+#[cfg(test)]
 pub(crate) struct V2SnapshotData {
     pub(crate) manifest: V2Manifest,
     pub(crate) canvas: V2Canvas,
@@ -1024,6 +1034,7 @@ fn is_svg_bytes(bytes: &[u8]) -> bool {
     lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
 }
 
+#[cfg(test)]
 pub(crate) fn v2_asset_filename(id: AssetId, bytes: &[u8]) -> String {
     format!("{id}.{}", asset_extension(bytes))
 }
@@ -2197,7 +2208,7 @@ fn clamp_saved_axis(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-fn rewrite_comic_node_assets_for_v2(
+pub(crate) fn rewrite_comic_node_assets_for_v2(
     node: &mut FileComicNode,
     asset_filenames: &HashMap<AssetId, String>,
 ) {
@@ -2217,7 +2228,7 @@ fn rewrite_comic_node_assets_for_v2(
     }
 }
 
-fn rewrite_comic_node_assets_from_v2(
+pub(crate) fn rewrite_comic_node_assets_from_v2(
     node: &mut FileComicNode,
     blobs_by_filename: &HashMap<String, AssetId>,
 ) -> Result<(), IoError> {
@@ -2240,6 +2251,7 @@ fn rewrite_comic_node_assets_from_v2(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2SnapshotData {
     // Collect live assets and assign extensioned filenames.
     let mut live_assets = HashSet::new();
@@ -2452,6 +2464,7 @@ pub(crate) fn build_v2_snapshot(document: &Document, options: SaveOptions) -> V2
     }
 }
 
+#[cfg(test)]
 pub(crate) fn write_v2_to<W: Write + std::io::Seek>(
     snapshot: &V2SnapshotData,
     writer: W,
@@ -2492,7 +2505,7 @@ pub(crate) fn write_v2_to<W: Write + std::io::Seek>(
     Ok(())
 }
 
-fn is_safe_extension_entry(name: &str) -> bool {
+pub(crate) fn is_safe_extension_entry(name: &str) -> bool {
     (name.starts_with("extensions/") || name.starts_with("plugins/"))
         && !name.starts_with('/')
         && !name.contains('\\')

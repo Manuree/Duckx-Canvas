@@ -1,11 +1,12 @@
-//! `.duckx` package serializer and unified loader (v2 default write format, legacy v4 read-only import, and v1 read compatibility).
+//! `.duckx` package serializer and unified loader (v3 default write format, v2 read compatibility, and legacy v4 read-only import).
 //!
-//! Current v2 packages are zip archives written by `duckx_core::io_v2`
-//! (`manifest.json`, `canvas.json`, `objects.json`, `graph/nodes.json`,
-//! `graph/wires.json`, and content-addressed `assets/<sha256>.<ext>`).
-//! Legacy v1 zip archives (`duckx.json` + `assets/<sha256>`) remain readable via
-//! `load_duckx_package`. Unknown JSON fields and unknown zip entries are
-//! rejected strictly so a newer package is never opened with data stripped out.
+//! Current v3 packages are zip archives written by `duckx_core::io_v3`
+//! (`manifest.json`, `canvas.json`, `objects/<kind>_<slug>_<key>.json`,
+//! `graph/nodes.json`, `graph/wires.json`, `assets/<slug>_<sha256_16>.<ext>`,
+//! and recomputable `cache/`). Version-2 packages remain readable via
+//! `duckx_core::io_v2` and are rewritten as v3 on save. Unknown JSON fields
+//! and unknown zip entries are rejected strictly so a newer package is never
+//! opened with data stripped out.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -28,8 +29,10 @@ use crate::data::{
     sanitize_code_filename, sanitize_embedded_url, sanitize_markdown_filename,
 };
 use crate::io_v2::{
-    MANIFEST_PATH, V2OutputSettings, V2SnapshotData, build_v2_snapshot, node_from_serde_parts,
-    node_to_serde_parts, read_v2_archive, write_v2_to,
+    MANIFEST_PATH, V2OutputSettings, node_from_serde_parts, node_to_serde_parts, read_v2_archive,
+};
+use crate::io_v3::{
+    V3SnapshotData, build_v3_snapshot, read_manifest_version, read_v3_archive, write_v3_to,
 };
 use crate::legacy::{SkipReason, SkippedObject, load_legacy_v4};
 use crate::math::{Transform2D, Vec2};
@@ -130,6 +133,7 @@ fn plural_count(count: usize, singular: &str) -> String {
 /// Format origin reported by [`load_duckx_package`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageOrigin {
+    V3,
     V2,
     LegacyV4(LegacyReport),
 }
@@ -151,24 +155,24 @@ pub struct LoadedPackage {
     pub origin: PackageOrigin,
 }
 
-/// Immutable, `Send`-safe save snapshot capturing `.duckx` v2 JSON files and `Arc<[u8]>` asset handles.
+/// Immutable, `Send`-safe save snapshot capturing `.duckx` v3 JSON files and `Arc<[u8]>` asset handles.
 ///
 /// Capturing on the UI thread copies zero raw pixel buffers; compression and disk I/O run
 /// entirely on a background thread via [`Self::write_atomic`] or [`Self::encode_bytes`].
 #[derive(Debug)]
 pub struct DuckxSaveSnapshot {
-    v2: V2SnapshotData,
+    v3: V3SnapshotData,
 }
 
 impl DuckxSaveSnapshot {
     pub fn capture(document: &Document, options: SaveOptions) -> Self {
         Self {
-            v2: build_v2_snapshot(document, options),
+            v3: build_v3_snapshot(document, options),
         }
     }
 
     pub fn write_to<W: Write + Seek>(&self, writer: W) -> Result<(), IoError> {
-        write_v2_to(&self.v2, writer)
+        write_v3_to(&self.v3, writer)
     }
 
     pub fn encode_bytes(&self) -> Result<Vec<u8>, IoError> {
@@ -298,24 +302,54 @@ pub fn save_duckx_to_path(
     DuckxSaveSnapshot::capture(document, options).write_atomic(path)
 }
 
-/// Reads a version-2 package into a new document.
+/// Reads a version-3 or version-2 package into a new document.
 pub fn load_duckx(bytes: &[u8]) -> Result<Document, IoError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let (document, _, _, _) = read_v2_archive(&mut archive)?;
-    Ok(document)
+    Ok(load_duckx_package(bytes)?.document)
 }
 
-/// Reads either a version-2 `.duckx` package or a legacy version-4 `.duckx` archive.
+fn fill_missing_original_names(document: &mut Document) {
+    let ids: Vec<ObjectId> = document.iter_objects().map(|(id, _)| id).collect();
+    for id in ids {
+        let Some(object) = document.object(id) else {
+            continue;
+        };
+        if !object.original_name().is_empty() {
+            continue;
+        }
+        if matches!(
+            document.object_payload(id),
+            Some(Payload::Image(_) | Payload::Svg(_))
+        ) {
+            let name = object.name().to_string();
+            document.set_original_name(id, name);
+        }
+    }
+}
+
+/// Reads a version-3, version-2, or legacy version-4 `.duckx` archive.
 pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     if archive.index_for_name(MANIFEST_PATH).is_some() {
-        let (document, view, selection, meta) = read_v2_archive(&mut archive)?;
+        let version = read_manifest_version(&mut archive)?;
+        let (mut document, view, selection, meta, origin) = match version {
+            3 => {
+                let (document, view, selection, meta) = read_v3_archive(&mut archive)?;
+                (document, view, selection, meta, PackageOrigin::V3)
+            }
+            2 => {
+                let (document, view, selection, meta) = read_v2_archive(&mut archive)?;
+                (document, view, selection, meta, PackageOrigin::V2)
+            }
+            _ => return Err(IoError::Invalid("unsupported version")),
+        };
+        fill_missing_original_names(&mut document);
+        crate::io_v3::resolve_image_input_sources(&mut document);
         return Ok(LoadedPackage {
             document,
             view: view.map(LoadedView::WorldCenter),
             selection,
             meta,
-            origin: PackageOrigin::V2,
+            origin,
         });
     }
     if archive.index_for_name(LEGACY_MANIFEST_PATH).is_some() {
@@ -344,7 +378,7 @@ pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
     Err(IoError::Invalid("missing manifest.json"))
 }
 
-/// Reads and decodes a `.duckx` package (v2 or legacy v4) from disk.
+/// Reads and decodes a `.duckx` package (v3, v2, or legacy v4) from disk.
 pub fn load_duckx_path(path: &Path) -> Result<LoadedPackage, IoError> {
     let bytes = std::fs::read(path)?;
     load_duckx_package(&bytes)
@@ -2209,12 +2243,13 @@ impl From<Rgba> for FileRgba {
 mod tests {
     use super::*;
     use crate::data::{
-        MathOp, NodeKind, NodeParams, NodePayload, OutputSettings, PreviewResolution, Rgba,
-        SocketKey, Text, TextAlign, VectorPath,
+        ImageInputSource, MathOp, NodeKind, NodeParams, NodePayload, OutputSettings,
+        PreviewResolution, Rgba, SocketKey, Text, TextAlign, VectorPath,
     };
     use crate::io_v2::{
-        CANVAS_PATH, MANIFEST_PATH, NODES_PATH, OBJECTS_PATH, WIRES_PATH, v2_asset_filename,
+        CANVAS_PATH, MANIFEST_PATH, NODES_PATH, WIRES_PATH, build_v2_snapshot, write_v2_to,
     };
+    use crate::io_v3::{sanitize_slug, stored_blob_filename};
     use crate::math::Vec2;
     use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
@@ -2265,8 +2300,15 @@ mod tests {
         (doc, frame, image)
     }
 
+    fn encode_v2_fixture(doc: &Document) -> Vec<u8> {
+        let snapshot = build_v2_snapshot(doc, SaveOptions::default());
+        let mut cursor = Cursor::new(Vec::new());
+        write_v2_to(&snapshot, &mut cursor).unwrap();
+        cursor.into_inner()
+    }
+
     #[test]
-    fn v2_zip_layout_has_expected_files_and_readable_ids() {
+    fn v3_zip_layout_has_expected_files_and_stable_keys() {
         let (mut doc, _, image) = sample();
         let invert = doc
             .add_node(
@@ -2314,7 +2356,13 @@ mod tests {
             .collect();
         assert!(names.contains(&MANIFEST_PATH.to_string()));
         assert!(names.contains(&CANVAS_PATH.to_string()));
-        assert!(names.contains(&OBJECTS_PATH.to_string()));
+        assert!(!names.iter().any(|n| n == "objects.json"));
+        assert!(!names.iter().any(|n| n == "objects/_index.json"));
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("objects/") && n.ends_with(".json"))
+        );
         assert!(names.contains(&NODES_PATH.to_string()));
         assert!(names.contains(&WIRES_PATH.to_string()));
         assert!(
@@ -2323,6 +2371,9 @@ mod tests {
                 .any(|n| n.starts_with("assets/") && n.ends_with(".bin"))
         );
 
+        let image_key = doc.object(image).unwrap().key().to_string();
+        let invert_key = doc.object(invert).unwrap().key().to_string();
+        let output_key = doc.object(output).unwrap().key().to_string();
         let (_, files) = split_v2_package(&saved);
         let wires_str = String::from_utf8_lossy(
             files
@@ -2331,9 +2382,9 @@ mod tests {
                 .map(|(_, b)| b.as_slice())
                 .unwrap(),
         );
-        assert!(wires_str.contains("o2.image"));
-        assert!(wires_str.contains("n1.image"));
-        assert!(wires_str.contains("n2.image"));
+        assert!(wires_str.contains(&format!("{image_key}.image")));
+        assert!(wires_str.contains(&format!("{invert_key}.image")));
+        assert!(wires_str.contains(&format!("{output_key}.image")));
 
         let loaded = load_duckx(&saved).unwrap();
         assert_eq!(loaded.object_count(), 5);
@@ -3064,8 +3115,14 @@ mod tests {
     fn unknown_json_field_is_tolerated_for_forward_compat() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
-        let edited = rewrite_v2_json(&saved, OBJECTS_PATH, |value| {
-            value.as_array_mut().unwrap()[0]
+        let object_path = split_v2_package(&saved)
+            .1
+            .into_iter()
+            .find(|(name, _)| name.starts_with("objects/") && name.ends_with(".json"))
+            .map(|(name, _)| name)
+            .expect("object file");
+        let edited = rewrite_v2_json(&saved, &object_path, |value| {
+            value
                 .as_object_mut()
                 .unwrap()
                 .insert("future".to_string(), serde_json::json!(1));
@@ -3300,7 +3357,7 @@ mod tests {
         .unwrap();
 
         let loaded = load_duckx_package(&bytes).unwrap();
-        assert_eq!(loaded.origin, PackageOrigin::V2);
+        assert_eq!(loaded.origin, PackageOrigin::V3);
         assert_eq!(
             loaded.view,
             Some(LoadedView::WorldCenter(SavedView {
@@ -3330,12 +3387,8 @@ mod tests {
         let manifest_entry = archive.by_name(MANIFEST_PATH).unwrap();
         assert_eq!(manifest_entry.compression(), CompressionMethod::Deflated);
         drop(manifest_entry);
-        let img_entry = archive
-            .by_name(&format!(
-                "assets/{}",
-                v2_asset_filename(asset_id, &png_bytes)
-            ))
-            .unwrap();
+        let filename = stored_blob_filename(&sanitize_slug("Photo"), asset_id, "png");
+        let img_entry = archive.by_name(&format!("assets/{filename}")).unwrap();
         assert_eq!(img_entry.compression(), CompressionMethod::Stored);
     }
 
@@ -3848,9 +3901,10 @@ mod tests {
         let (_, files) = split_v2_package(&bytes);
         let objects_json = files
             .iter()
-            .find(|(n, _)| n == OBJECTS_PATH)
+            .filter(|(n, _)| n.starts_with("objects/") && n.ends_with(".json"))
             .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
-            .expect("objects.json");
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             objects_json.contains("\"opacity\""),
             "non-default opacity must be written"
@@ -4150,9 +4204,9 @@ mod tests {
         let edited = rewrite_v2_json(&saved, crate::io_v2::NODES_PATH, |value| {
             let arr = value.as_array_mut().unwrap();
             arr.push(serde_json::json!({
-                "id": "n99",
                 "kind": "plugin:future.ai_upscale",
                 "name": "Future Upscale",
+                "key": "kfutureupscale0001",
                 "position": [100.0, 200.0],
                 "params": { "factor": 4, "model": "x4-ultra" }
             }));
@@ -4161,7 +4215,7 @@ mod tests {
             value["order"]
                 .as_array_mut()
                 .unwrap()
-                .push(serde_json::json!("n99"));
+                .push(serde_json::json!("kfutureupscale0001"));
         });
         let edited = rewrite_v2_json(&edited, crate::io_v2::MANIFEST_PATH, |value| {
             value["counts"]["nodes"] = serde_json::json!(2);
@@ -4257,14 +4311,14 @@ mod tests {
             .encode_bytes()
             .expect("encode v2 with preview cache");
         let archive_1 = ZipArchive::new(Cursor::new(&saved_1)).unwrap();
-        let asset_entries_1: Vec<String> = archive_1
+        let cache_entries_1: Vec<String> = archive_1
             .file_names()
             .filter_map(Result::ok)
-            .filter(|n| n.starts_with("assets/"))
+            .filter(|n| n.starts_with("cache/"))
             .map(|n| n.to_string())
             .collect();
-        assert_eq!(asset_entries_1.len(), 1);
-        assert!(asset_entries_1[0].ends_with(".png"));
+        assert_eq!(cache_entries_1.len(), 1);
+        assert!(cache_entries_1[0].ends_with(".png"));
 
         let loaded_1 = load_duckx_package(&saved_1).expect("reload v2 with preview cache");
         let reloaded_sink = find_by_name(&loaded_1.document, "Out");
@@ -4320,13 +4374,14 @@ mod tests {
         let asset_entries_2: Vec<String> = archive_2
             .file_names()
             .filter_map(Result::ok)
-            .filter(|n| n.starts_with("assets/"))
+            .filter(|n| n.starts_with("assets/") || n.starts_with("cache/"))
             .map(|n| n.to_string())
             .collect();
         assert!(asset_entries_2.is_empty());
         let manifest_2: serde_json::Value =
             serde_json::from_reader(archive_2.by_name("manifest.json").unwrap()).unwrap();
         assert_eq!(manifest_2["counts"]["assets"], 0);
+        assert_eq!(manifest_2["counts"]["cache"], 0);
         assert!(load_duckx_package(&saved_after_delete).is_ok());
 
         // Clearing preview explicitly also drops all bytes and omits assets on save.
@@ -4353,7 +4408,7 @@ mod tests {
             !archive_3
                 .file_names()
                 .filter_map(Result::ok)
-                .any(|n| n.starts_with("assets/"))
+                .any(|n| n.starts_with("assets/") || n.starts_with("cache/"))
         );
     }
 
@@ -4423,11 +4478,11 @@ mod tests {
         let nodes_json: serde_json::Value =
             serde_json::from_reader(archive.by_name(NODES_PATH).unwrap()).unwrap();
         let nodes = nodes_json.as_array().unwrap();
-        let img_in_str_id = nodes.iter().find(|n| n["name"] == "ImgIn").unwrap()["id"]
+        let img_in_str_id = nodes.iter().find(|n| n["name"] == "ImgIn").unwrap()["key"]
             .as_str()
             .unwrap()
             .to_string();
-        let vec_xy_str_id = nodes.iter().find(|n| n["name"] == "VecSep").unwrap()["id"]
+        let vec_xy_str_id = nodes.iter().find(|n| n["name"] == "VecSep").unwrap()["key"]
             .as_str()
             .unwrap()
             .to_string();
@@ -4504,8 +4559,8 @@ mod tests {
     #[test]
     fn color_and_color_ramp_nodes_round_trip() {
         use crate::{
-            ColorRampColorMode, ColorRampHueInterpolation, ColorRampInterpolation,
-            ColorRampParams, ColorRampStop,
+            ColorRampColorMode, ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams,
+            ColorRampStop,
         };
         let mut doc = Document::new();
         let color = doc
@@ -4562,4 +4617,527 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v3_round_trip_preserves_objects_nodes_and_keys() {
+        let (doc, frame, image) = sample();
+        let frame_key = doc.object(frame).unwrap().key().to_string();
+        let image_key = doc.object(image).unwrap().key().to_string();
+        let saved = save_duckx(&doc).unwrap();
+        let loaded = load_duckx_package(&saved).unwrap();
+        assert_eq!(loaded.origin, PackageOrigin::V3);
+        assert_eq!(
+            loaded.document.object_by_key(&frame_key).map(|id| loaded
+                .document
+                .object(id)
+                .unwrap()
+                .name()
+                .to_string()),
+            Some("frame".to_string())
+        );
+        assert_eq!(
+            loaded.document.object_by_key(&image_key).map(|id| loaded
+                .document
+                .object(id)
+                .unwrap()
+                .name()
+                .to_string()),
+            Some("photo".to_string())
+        );
+        let manifest: serde_json::Value = {
+            let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+            serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap()
+        };
+        assert_eq!(manifest["version"], 3);
+        assert_eq!(manifest["format"], "duckx");
+    }
+
+    #[test]
+    fn opening_v2_file_loads_without_rewriting_and_save_writes_v3() {
+        let (doc, _, _) = sample();
+        let v2 = encode_v2_fixture(&doc);
+        let dir = std::env::temp_dir().join(format!("duckx-v2-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("board.duckx");
+        std::fs::write(&path, &v2).unwrap();
+
+        let loaded = load_duckx_path(&path).unwrap();
+        assert_eq!(loaded.origin, PackageOrigin::V2);
+        assert_eq!(loaded.document.object_count(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), v2);
+
+        save_duckx_to_path(&path, &loaded.document, SaveOptions::default()).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let reloaded = load_duckx_package(&saved).unwrap();
+        assert_eq!(reloaded.origin, PackageOrigin::V3);
+        let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["version"], 3);
+
+        let save_as = dir.join("copy.duckx");
+        std::fs::write(&path, &v2).unwrap();
+        let loaded_again = load_duckx_path(&path).unwrap();
+        save_duckx_to_path(&save_as, &loaded_again.document, SaveOptions::default()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), v2);
+        assert_eq!(
+            load_duckx_package(&std::fs::read(&save_as).unwrap())
+                .unwrap()
+                .origin,
+            PackageOrigin::V3
+        );
+    }
+
+    #[test]
+    fn grouped_children_are_packed_into_the_parent_file() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group(
+                "Cards",
+                crate::data::Group::new(80.0, 40.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let child = doc
+            .add_path(
+                "Inner",
+                VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                Some(group),
+            )
+            .unwrap();
+        let group_key = doc.object(group).unwrap().key().to_string();
+        let child_key = doc.object(child).unwrap().key().to_string();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, files) = split_v2_package(&saved);
+        let object_files: Vec<_> = files
+            .iter()
+            .filter(|(name, _)| name.starts_with("objects/") && name.ends_with(".json"))
+            .collect();
+        assert_eq!(object_files.len(), 1);
+        assert!(object_files[0].0.contains(&group_key));
+        assert!(!object_files[0].0.contains(&child_key));
+        let packed: serde_json::Value = serde_json::from_slice(&object_files[0].1).unwrap();
+        assert_eq!(packed["children"].as_array().unwrap().len(), 1);
+        assert_eq!(packed["children"][0]["key"], child_key);
+        let canvas: serde_json::Value = serde_json::from_slice(
+            &files
+                .iter()
+                .find(|(name, _)| name == CANVAS_PATH)
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let order = canvas["order"].as_array().unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0], group_key);
+
+        let loaded = load_duckx(&saved).unwrap();
+        let loaded_child = loaded.object_by_key(&child_key).unwrap();
+        let loaded_group = loaded.object_by_key(&group_key).unwrap();
+        assert_eq!(
+            loaded.object(loaded_child).unwrap().parent(),
+            Some(loaded_group)
+        );
+    }
+
+    #[test]
+    fn multilingual_asset_slugs_keep_original_names() {
+        let mut doc = Document::new();
+        doc.add_image(
+            "ภาพปก.png",
+            8.0,
+            4.0,
+            b"thai-bytes",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        doc.add_image(
+            "表紙.jpg",
+            8.0,
+            4.0,
+            b"jp-bytes",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.unwrap().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n.contains("ภาพปก")));
+        assert!(names.iter().any(|n| n.contains("表紙")));
+        let loaded = load_duckx(&saved).unwrap();
+        let thai = find_by_name(&loaded, "ภาพปก.png");
+        assert_eq!(loaded.object(thai).unwrap().original_name(), "ภาพปก.png");
+    }
+
+    #[test]
+    fn identical_asset_bytes_dedup_but_keep_separate_original_names() {
+        let mut doc = Document::new();
+        doc.add_image(
+            "alpha.png",
+            8.0,
+            4.0,
+            b"shared-bytes",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        doc.add_image(
+            "beta.png",
+            8.0,
+            4.0,
+            b"shared-bytes",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let blobs = (0..archive.len())
+            .filter(|index| {
+                archive
+                    .by_index(*index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .starts_with("assets/")
+            })
+            .count();
+        assert_eq!(blobs, 1);
+        let loaded = load_duckx(&saved).unwrap();
+        let alpha = find_by_name(&loaded, "alpha.png");
+        let beta = find_by_name(&loaded, "beta.png");
+        assert_eq!(loaded.object(alpha).unwrap().original_name(), "alpha.png");
+        assert_eq!(loaded.object(beta).unwrap().original_name(), "beta.png");
+        let Payload::Image(a) = loaded.object_payload(alpha).unwrap() else {
+            panic!("alpha");
+        };
+        let Payload::Image(b) = loaded.object_payload(beta).unwrap() else {
+            panic!("beta");
+        };
+        assert_eq!(a.asset, b.asset);
+    }
+
+    #[test]
+    fn every_asset_is_zip_stored_including_uncompressed_bytes() {
+        let mut doc = Document::new();
+        doc.add_image(
+            "raw.bin",
+            4.0,
+            4.0,
+            b"not-a-compressed-image",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(saved)).unwrap();
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().to_string();
+            if name.starts_with("assets/") || name.starts_with("cache/") {
+                assert_eq!(entry.compression(), CompressionMethod::Stored, "{name}");
+            }
+            if name.ends_with(".json") {
+                assert_eq!(entry.compression(), CompressionMethod::Deflated, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_cache_goes_to_cache_until_output_is_wired_to_an_image() {
+        let mut doc = Document::new();
+        let sink = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let preview = b"\x89PNG\r\n\x1a\npreview-cache".to_vec();
+        doc.set_output_preview_bytes(sink, &preview).unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let names: Vec<String> = ZipArchive::new(Cursor::new(&saved))
+            .unwrap()
+            .file_names()
+            .map(|n| n.unwrap().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("cache/")));
+        assert!(!names.iter().any(|n| n.starts_with("assets/")));
+
+        let (_, mut files) = split_v2_package(&saved);
+        files.retain(|(name, _)| !name.starts_with("cache/"));
+        let without_cache = pack_v2_package(&files);
+        let loaded_missing = load_duckx(&without_cache).expect("missing cache still loads");
+        let loaded_sink = find_by_name(&loaded_missing, "Out");
+        assert!(loaded_missing.output_preview(loaded_sink).is_none());
+
+        let image = doc
+            .add_image("Placed", 8.0, 4.0, &preview, Transform2D::IDENTITY, None)
+            .unwrap();
+        doc.connect(sink, SocketKey::IMAGE, image, SocketKey::IMAGE)
+            .unwrap();
+        let saved_connected = save_duckx(&doc).unwrap();
+        let connected_names: Vec<String> = ZipArchive::new(Cursor::new(&saved_connected))
+            .unwrap()
+            .file_names()
+            .map(|n| n.unwrap().to_string())
+            .collect();
+        assert!(connected_names.iter().any(|n| n.starts_with("assets/")));
+        assert!(!connected_names.iter().any(|n| n.starts_with("cache/")));
+        let loaded_connected = load_duckx(&saved_connected).unwrap();
+        assert_eq!(loaded_connected.connection_count(), 1);
+    }
+
+    #[test]
+    fn v3_canvas_order_controls_top_level_stacking_without_z() {
+        let mut doc = Document::new();
+        let back = doc
+            .add_path(
+                "Back",
+                VectorPath::rectangle(10.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let front = doc
+            .add_path(
+                "Front",
+                VectorPath::rectangle(12.0, 12.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let back_key = doc.object(back).unwrap().key().to_string();
+        let front_key = doc.object(front).unwrap().key().to_string();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, CANVAS_PATH, |value| {
+            value["order"] = serde_json::json!([front_key, back_key]);
+        });
+        let loaded = load_duckx(&edited).unwrap();
+        let names: Vec<_> = loaded
+            .stack_order()
+            .into_iter()
+            .map(|id| loaded.object(id).unwrap().name().to_string())
+            .collect();
+        assert_eq!(names, vec!["Front".to_string(), "Back".to_string()]);
+        let loaded_front = find_by_name(&loaded, "Front");
+        let loaded_back = find_by_name(&loaded, "Back");
+        assert!(
+            loaded.object(loaded_front).unwrap().z_index()
+                < loaded.object(loaded_back).unwrap().z_index()
+        );
+    }
+
+    #[test]
+    fn image_input_canvas_source_round_trips_through_stable_key() {
+        let mut doc = Document::new();
+        let photo = doc
+            .add_image("Hero", 8.0, 4.0, b"hero-bytes", Transform2D::IDENTITY, None)
+            .unwrap();
+        let photo_key = doc.object(photo).unwrap().key().to_string();
+        doc.add_node(
+            "Input",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: ImageInputSource::format_canvas(photo.index(), photo.generation()),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+
+        let saved = save_duckx(&doc).unwrap();
+        let (_, files) = split_v2_package(&saved);
+        let nodes_json =
+            String::from_utf8_lossy(&files.iter().find(|(name, _)| name == NODES_PATH).unwrap().1)
+                .into_owned();
+        assert!(nodes_json.contains(&format!("key:{photo_key}")));
+        assert!(!nodes_json.contains("canvas:"));
+
+        let loaded = load_duckx(&saved).unwrap();
+        let loaded_photo = find_by_name(&loaded, "Hero");
+        let loaded_input = find_by_name(&loaded, "Input");
+        let Some(Payload::Node(node)) = loaded.object_payload(loaded_input) else {
+            panic!("expected image input");
+        };
+        let NodeParams::ImageInput { source } = node.params else {
+            panic!("expected image input params");
+        };
+        assert_eq!(
+            source,
+            ImageInputSource::format_canvas(loaded_photo.index(), loaded_photo.generation())
+        );
+
+        let v2 = encode_v2_fixture(&doc);
+        let loaded_v2 = load_duckx_package(&v2).unwrap();
+        assert_eq!(loaded_v2.origin, PackageOrigin::V2);
+        let v2_photo = find_by_name(&loaded_v2.document, "Hero");
+        let v2_input = find_by_name(&loaded_v2.document, "Input");
+        let Some(Payload::Node(v2_node)) = loaded_v2.document.object_payload(v2_input) else {
+            panic!("expected v2 image input");
+        };
+        let NodeParams::ImageInput { source: v2_source } = v2_node.params else {
+            panic!("expected v2 image input params");
+        };
+        assert_eq!(
+            v2_source,
+            ImageInputSource::format_canvas(v2_photo.index(), v2_photo.generation())
+        );
+        let resaved = save_duckx(&loaded_v2.document).unwrap();
+        let reloaded = load_duckx(&resaved).unwrap();
+        let re_photo = find_by_name(&reloaded, "Hero");
+        let re_input = find_by_name(&reloaded, "Input");
+        let Some(Payload::Node(re_node)) = reloaded.object_payload(re_input) else {
+            panic!("expected resaved image input");
+        };
+        let NodeParams::ImageInput { source: re_source } = re_node.params else {
+            panic!("expected resaved image input params");
+        };
+        assert_eq!(
+            re_source,
+            ImageInputSource::format_canvas(re_photo.index(), re_photo.generation())
+        );
+    }
+
+    #[test]
+    fn v3_group_keeps_interleaved_object_and_node_order() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group(
+                "Cards",
+                crate::data::Group::new(80.0, 40.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.add_path(
+            "Back",
+            VectorPath::rectangle(10.0, 10.0, 0.0),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+        doc.add_node(
+            "Mid",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+        doc.add_path(
+            "Front",
+            VectorPath::rectangle(12.0, 12.0, 0.0),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let loaded_group = find_by_name(&loaded, "Cards");
+        let names: Vec<_> = loaded
+            .stack_order()
+            .into_iter()
+            .filter(|id| loaded.object(*id).unwrap().parent() == Some(loaded_group))
+            .map(|id| loaded.object(id).unwrap().name().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Back".to_string(), "Mid".to_string(), "Front".to_string()]
+        );
+    }
+
+    #[test]
+    fn image_input_filesystem_path_is_not_rewritten_when_it_equals_an_object_key() {
+        let mut doc = Document::new();
+        let photo = doc
+            .add_image("Hero", 8.0, 4.0, b"hero-bytes", Transform2D::IDENTITY, None)
+            .unwrap();
+        let photo_key = doc.object(photo).unwrap().key().to_string();
+        doc.add_node(
+            "PathInput",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: photo_key.clone(),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        doc.add_node(
+            "FileInput",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: "hero.png".to_string(),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let path_input = find_by_name(&loaded, "PathInput");
+        let file_input = find_by_name(&loaded, "FileInput");
+        let Some(Payload::Node(path_node)) = loaded.object_payload(path_input) else {
+            panic!("expected path input");
+        };
+        let Some(Payload::Node(file_node)) = loaded.object_payload(file_input) else {
+            panic!("expected file input");
+        };
+        let NodeParams::ImageInput {
+            source: path_source,
+        } = path_node.params
+        else {
+            panic!("expected path input params");
+        };
+        let NodeParams::ImageInput {
+            source: file_source,
+        } = file_node.params
+        else {
+            panic!("expected file input params");
+        };
+        assert_eq!(path_source, photo_key);
+        assert_eq!(
+            ImageInputSource::parse(&path_source),
+            ImageInputSource::Path(photo_key)
+        );
+        assert_eq!(file_source, "hero.png");
+    }
+
+    #[test]
+    fn malformed_multibyte_asset_name_is_rejected_without_panic() {
+        let mut doc = Document::new();
+        doc.add_image(
+            "ภาพปก.png",
+            8.0,
+            4.0,
+            b"thai-bytes",
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        for (name, _) in &mut files {
+            if name.starts_with("assets/") {
+                *name = "assets/ภาพปก_not_a_hash_xx.png".to_string();
+            }
+        }
+        let edited = pack_v2_package(&files);
+        let err = load_duckx(&edited).unwrap_err();
+        assert_eq!(err.to_string(), "bad asset name");
+    }
 }

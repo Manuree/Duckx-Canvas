@@ -22,4 +22,6 @@ pub struct ObjectState {
     /// Stable identity restored with the object so frame sync keys survive undo.
     pub key: String,
     pub meta: BTreeMap<String, serde_json::Value>,
+    /// Original imported filename restored with the object.
+    pub original_name: String,
 }

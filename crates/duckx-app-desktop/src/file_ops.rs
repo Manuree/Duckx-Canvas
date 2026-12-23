@@ -675,7 +675,7 @@ impl Editor {
         self.note_recent_document(&path);
 
         match package.origin {
-            PackageOrigin::V2 => {
+            PackageOrigin::V3 | PackageOrigin::V2 => {
                 self.doc_io.path = Some(path);
                 self.doc_io.legacy_source_path = None;
             }

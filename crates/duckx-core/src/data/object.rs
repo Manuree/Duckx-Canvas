@@ -36,6 +36,8 @@ pub struct Object {
     generation: u64,
     key: String,
     meta: BTreeMap<String, serde_json::Value>,
+    /// Original imported filename for asset-backed objects. Survives rename.
+    original_name: String,
 }
 
 impl Object {
@@ -55,6 +57,7 @@ impl Object {
             generation: 1,
             key: new_object_key(),
             meta: BTreeMap::new(),
+            original_name: String::new(),
         }
     }
 
@@ -67,6 +70,11 @@ impl Object {
 
     pub(crate) fn with_meta(mut self, meta: BTreeMap<String, serde_json::Value>) -> Self {
         self.meta = meta;
+        self
+    }
+
+    pub(crate) fn with_original_name(mut self, original_name: String) -> Self {
+        self.original_name = original_name;
         self
     }
 
@@ -83,6 +91,20 @@ impl Object {
     /// Stable identity used to match frame members across documents.
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Original imported filename, when this object was created from a file.
+    pub fn original_name(&self) -> &str {
+        &self.original_name
+    }
+
+    pub(crate) fn set_original_name(&mut self, original_name: String) -> bool {
+        if self.original_name == original_name {
+            return false;
+        }
+        self.original_name = original_name;
+        self.bump();
+        true
     }
 
     /// Extension/plugin metadata attached to this object (namespaced by caller, e.g. `"plugin.myext"`).

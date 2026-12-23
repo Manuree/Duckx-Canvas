@@ -89,8 +89,8 @@ All slices have landed. The 10k pan/hit-test benchmark meets its budget.
 
 `get_socket`, `compatible_inputs`, and `upstream_subgraph` drive the `get_socket()` toolbar flow and pull-based worker graph.
 
-### 2.8 New `.duckx` package (v2)
-- [x] 2.8.1 Split-JSON zip package (`manifest.json`, `canvas.json`, `objects.json`, `graph/nodes.json`, `graph/wires.json`, `assets/<sha256>.<ext>`)
+### 2.8 New `.duckx` package (v3 write, v2 read)
+- [x] 2.8.1 Split-JSON zip package (`manifest.json`, `canvas.json`, `objects/<kind>_<slug>_<key>.json`, `graph/nodes.json`, `graph/wires.json`, `assets/<slug>_<sha256_16>.<ext>`, `cache/`)
 - [x] 2.8.2 Round-trip objects, nodes, wires, and content-addressed assets
 - [x] 2.8.3 Unknown future fields and unexpected zip entries are rejected
 
@@ -130,7 +130,7 @@ The work surface lives in `gpui-duckx` (`CanvasWorkspace`, `CanvasStage`). The a
 - [x] **Image tools** — Crop, Flip, Bento, Quick Look, PIP, OCR (`duckx-services`), Eyedropper
 - [x] **Vector** — Path edit mode (`duckx-geom`), Draw/Ink, Compound paths & Holes, Boolean / Pathfinder (`duckx-pathops`), Text-to-Vector Outline (`duckx-render::text_outline`)
 - [ ] **Utilities** — Todo, Scheduled Task, ASCII Artboard, Comic Grid, Copy Files done; **Table** remaining
-- [x] **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), 22 built-in `NodeKind`s (+ `Custom`), `ProcessManager` integration, `.duckx` v2 graph layout, frame-based width/axis resize + `Ctrl` content scaling *(Stage 5 Vector Nodes tracked in [`plan-svg-vector-remaining-stages.md`](plan-svg-vector-remaining-stages.md))*
+- [x] **Node System** — pull-based `ImageOutput` sink evaluation (`NodeEvalEngine`), fixed Node `ObjectBar` + `get_socket()` (`Image`: `image`/`width`/`height`/`name`), 22 built-in `NodeKind`s (+ `Custom`), `ProcessManager` integration, `.duckx` v3 graph layout, frame-based width/axis resize + `Ctrl` content scaling *(Stage 5 Vector Nodes tracked in [`plan-svg-vector-remaining-stages.md`](plan-svg-vector-remaining-stages.md))*
 - [x] **AI** — local-first (`Bionic LMStudio`, `Ollama`) and cloud/custom providers (`OpenAI-compatible`, `OpenRouter`, custom named profiles) via `duckx-services`
 
 Each ported kind also joins `load_legacy_v4` (`17` kinds currently supported), so the legacy sample stops reporting it as skipped.

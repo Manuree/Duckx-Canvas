@@ -22,6 +22,7 @@ pub mod image_format;
 pub mod io;
 mod io_flow;
 mod io_v2;
+mod io_v3;
 pub mod legacy;
 pub mod lint;
 pub mod math;

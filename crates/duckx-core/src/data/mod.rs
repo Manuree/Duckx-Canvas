@@ -19,6 +19,7 @@ mod node_payload;
 mod nodes;
 mod noise;
 mod object;
+pub(crate) use object::new_object_key;
 mod payload;
 mod scheduled_tasks;
 mod spatial;

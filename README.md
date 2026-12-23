@@ -24,7 +24,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 ## 📚 Documentation
 
 - **[Desktop (GUI) User Guide](docs/GUI.md)** — Installation, canvas navigation, tools, vector editing, image workflows, Node Graph & Object Sockets, AI Translate, themes, and shortcuts.
-- **[CLI & MCP Server Guide (`duckx-cli`)](docs/CLI.md)** — Headless `.duckx` v2 automation, JSON command batches (`exec`), layout linting, multi-format export, node rendering, and stdio MCP server recipes.
+- **[CLI & MCP Server Guide (`duckx-cli`)](docs/CLI.md)** — Headless `.duckx` v3 automation, JSON command batches (`exec`), layout linting, multi-format export, node rendering, and stdio MCP server recipes.
 
 ---
 
@@ -103,7 +103,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **Object Sockets:** Canvas objects (`Path`, `Draw`, `Line`, `ComicGrid`, `Image`, `Text`, `SVG`, `Group`) expose `Object` sockets via **Pull Socket** in the ObjectBar or Node toolbar so you can wire canvas items straight into `Rasterize` or `Node Group`, and wire `Image Output` `RGBA` back into `Image` objects for live updates.
 
 ### 💻 10. Headless CLI & MCP Server (`duckx-cli`)
-*   **Zero-GUI Automation:** Create, inspect, query, edit, lint (`--strict`), rasterize, and export `.duckx` v2 packages and image-processing node graphs headlessly from scripts or CI.
+*   **Zero-GUI Automation:** Create, inspect, query, edit, lint (`--strict`), rasterize, and export `.duckx` v3 packages and image-processing node graphs headlessly from scripts or CI.
 *   **JSON Command Batches (`exec`):** Execute atomic multi-step edits with `"as"` / `"$alias"` object wiring, `stack_layout` / `place_relative`, multi-format `export` (`png`, `jpg`, `webp`, `bmp`), `render-node` (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`), and local `ocr`.
 *   **Built-in MCP Server (`duckx-cli mcp`):** Stdio JSON-RPC 2.0 server with workspace sandboxing (`--allow-dir` / `--no-fs`), checkpoints/rollback, and inline preview rendering. See the **[CLI & MCP Guide](docs/CLI.md)**.
 
