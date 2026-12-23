@@ -5479,13 +5479,28 @@ mod tests {
             value["children"][0] = serde_json::json!("bad-child");
         });
         let loaded = load_duckx_package(&edited).unwrap();
-        assert!(loaded.document.objects_by_name("Cards").len() == 1);
-        assert!(loaded.document.iter_objects().any(|(_, object)| {
-            matches!(
-                loaded.document.payload(object.payload()),
-                Some(crate::Payload::Placeholder(_))
-            )
-        }));
+        let group = loaded.document.objects_by_name("Cards")[0];
+        let placeholder = loaded
+            .document
+            .iter_objects()
+            .find(|(_, object)| {
+                matches!(
+                    loaded.document.payload(object.payload()),
+                    Some(crate::Payload::Placeholder(_))
+                )
+            })
+            .map(|(id, _)| id)
+            .expect("damaged child placeholder");
+        assert_eq!(loaded.document.object(placeholder).unwrap().parent(), Some(group));
+        assert_eq!(
+            loaded
+                .document
+                .object(placeholder)
+                .unwrap()
+                .transform()
+                .translation,
+            Vec2::ZERO
+        );
     }
 
     #[test]
@@ -5656,5 +5671,196 @@ mod tests {
             })
             .expect("node");
         assert!(matches!(node.params, NodeParams::Value { value } if (value - 3.5).abs() < f32::EPSILON));
+    }
+
+    #[test]
+    fn duplicate_node_keys_get_new_stable_keys() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "A",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        doc.add_node(
+            "B",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "graph/nodes.json", |value| {
+            let key = value[0]["key"].clone();
+            value[1]["key"] = key;
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        let keys: Vec<_> = loaded
+            .document
+            .iter_objects()
+            .filter(|(_, object)| {
+                matches!(
+                    loaded.document.payload(object.payload()),
+                    Some(crate::Payload::Node(_))
+                )
+            })
+            .map(|(_, object)| object.key().to_string())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "duplicate_object_key"));
+
+        let v2 = encode_v2_fixture(&doc);
+        let edited_v2 = rewrite_v2_json(&v2, "graph/nodes.json", |value| {
+            let key = value[0]["key"].clone();
+            value[1]["key"] = key;
+        });
+        let loaded_v2 = load_duckx_package(&edited_v2).unwrap();
+        let v2_keys: Vec<_> = loaded_v2
+            .document
+            .iter_objects()
+            .map(|(_, object)| object.key().to_string())
+            .collect();
+        assert_eq!(v2_keys.len(), 2);
+        assert_ne!(v2_keys[0], v2_keys[1]);
+    }
+
+    #[test]
+    fn duplicate_object_stable_keys_are_replaced() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (names, _) = split_v2_package(&saved);
+        let paths: Vec<_> = names
+            .iter()
+            .filter(|name| name.starts_with("objects/") && name.ends_with(".json"))
+            .cloned()
+            .collect();
+        assert!(paths.len() >= 2);
+        let first = rewrite_v2_json(&saved, &paths[0], |value| {
+            value["name"] = serde_json::json!("first");
+        });
+        let key = {
+            let (_, files) = split_v2_package(&first);
+            let bytes = files.iter().find(|(name, _)| name == &paths[0]).unwrap().1.clone();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            value["key"].as_str().unwrap().to_string()
+        };
+        let edited = rewrite_v2_json(&first, &paths[1], |value| {
+            value["key"] = serde_json::json!(key);
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        let keys: Vec<_> = loaded
+            .document
+            .iter_objects()
+            .filter(|(_, object)| !matches!(loaded.document.payload(object.payload()), Some(crate::Payload::Node(_))))
+            .map(|(_, object)| object.key().to_string())
+            .collect();
+        let unique: std::collections::HashSet<_> = keys.iter().cloned().collect();
+        assert_eq!(unique.len(), keys.len());
+
+        let v2 = encode_v2_fixture(&doc);
+        let edited_v2 = rewrite_v2_json(&v2, "objects.json", |value| {
+            let key = value[0]["key"].clone();
+            value[1]["key"] = key;
+        });
+        let loaded_v2 = load_duckx_package(&edited_v2).unwrap();
+        let v2_keys: Vec<_> = loaded_v2
+            .document
+            .iter_objects()
+            .map(|(_, object)| object.key().to_string())
+            .collect();
+        let v2_unique: std::collections::HashSet<_> = v2_keys.iter().cloned().collect();
+        assert_eq!(v2_unique.len(), v2_keys.len());
+    }
+
+    #[test]
+    fn damaged_node_group_port_is_kept_in_recovery() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Group",
+            NodePayload::new(NodeKind::NodeGroup),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "graph/nodes.json", |value| {
+            value[0]["params"]["ports"] = serde_json::json!([{ "bad": true }]);
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "node_group_repaired"));
+        assert!(loaded
+            .document
+            .recovery_entries()
+            .keys()
+            .any(|path| path.contains("node-group-") && path.contains("port-")));
+    }
+
+    #[test]
+    fn placeholder_at_origin_keeps_its_stored_position() {
+        let mut doc = Document::new();
+        doc.add_path(
+            "rect",
+            VectorPath::rectangle(20.0, 10.0, 0.0),
+            Transform2D {
+                translation: Vec2::new(80.0, 40.0),
+                ..Transform2D::IDENTITY
+            },
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        if let Some((_, bytes)) = files
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("objects/") && name.ends_with(".json"))
+        {
+            *bytes = b"{not-json".to_vec();
+        }
+        let loaded = load_duckx_package(&pack_v2_package(&files)).unwrap();
+        let placeholder = loaded
+            .document
+            .iter_objects()
+            .find(|(_, object)| {
+                matches!(
+                    loaded.document.payload(object.payload()),
+                    Some(crate::Payload::Placeholder(_))
+                )
+            })
+            .map(|(id, object)| (id, object.transform().translation))
+            .expect("placeholder");
+        assert!(placeholder.1.x != 0.0 || placeholder.1.y != 0.0);
+        let resaved = save_duckx(&loaded.document).unwrap();
+        let (names, _) = split_v2_package(&resaved);
+        let path = names
+            .iter()
+            .find(|name| name.starts_with("objects/") && name.contains("placeholder"))
+            .cloned()
+            .expect("saved placeholder");
+        let edited = rewrite_v2_json(&resaved, &path, |value| {
+            value["transform"]["position"] = serde_json::json!([0.0, 0.0]);
+        });
+        let reloaded = load_duckx_package(&edited).unwrap();
+        let stored = reloaded
+            .document
+            .iter_objects()
+            .find(|(_, object)| {
+                matches!(
+                    reloaded.document.payload(object.payload()),
+                    Some(crate::Payload::Placeholder(_))
+                )
+            })
+            .map(|(_, object)| object.transform().translation)
+            .expect("reloaded placeholder");
+        assert_eq!(stored, Vec2::ZERO);
     }
 }

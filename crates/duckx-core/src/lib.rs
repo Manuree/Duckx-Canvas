@@ -132,7 +132,9 @@ pub use io::{
     PackageOrigin, SaveOptions, SavedView, load_duckx, load_duckx_package, load_duckx_path,
     save_duckx, save_duckx_package, save_duckx_to_path,
 };
-pub use recovery::{RecoveryIssue, RecoveryReport, UnreferencedAsset, is_safe_zip_path};
+pub use recovery::{
+    RecoveryIssue, RecoveryReport, UnreferencedAsset, asset_bytes_decodable, is_safe_zip_path,
+};
 pub use io_flow::{flow_from_json, flow_json_merge_patch, flow_to_json};
 pub use legacy::{LegacyImport, SkipReason, SkippedObject, load_legacy_v4};
 pub use lint::{LintCode, LintFinding, LintOptions, LintReport, LintSeverity, lint_document};
