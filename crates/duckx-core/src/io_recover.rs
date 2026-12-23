@@ -36,12 +36,14 @@ struct Pending {
     name: String,
     original_name: String,
     parent: Option<String>,
+    #[allow(dead_code)]
     z: i32,
     transform: Transform2D,
     payload: Payload,
     preview_cache: Option<AssetId>,
     meta: BTreeMap<String, serde_json::Value>,
     missing_asset: Option<String>,
+    asset_aliases: Vec<(AssetId, String)>,
     flow_ends: Option<(crate::io_flow::FileFlowEnd, crate::io_flow::FileFlowEnd)>,
 }
 
@@ -69,17 +71,25 @@ pub(crate) fn load_v3_recovered(
             && name != "objects/_index.json"
             && !name["objects/".len()..].contains('/')
     });
-    if object_files.is_empty() {
+    let objects_expected = manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.counts.objects > 0)
+        || canvas.order.iter().any(|key| {
+            scanned.files.get(NODES_PATH).is_none_or(|bytes| {
+                !String::from_utf8_lossy(bytes).contains(key)
+            })
+        });
+    if object_files.is_empty() && objects_expected {
         report.push(RecoveryIssue::new(
             "objects_missing",
             "No object files were found",
         ));
     }
     for (path, bytes) in object_files {
-        match serde_json::from_slice::<V3Object>(&bytes) {
-            Ok(object) => {
-                flatten_v3_object(
-                    object,
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => {
+                flatten_v3_value(
+                    value,
                     &path,
                     &blobs_by_filename,
                     &blobs_by_id,
@@ -109,7 +119,7 @@ pub(crate) fn load_v3_recovered(
         }
     }
 
-    let nodes = parse_nodes_v3(scanned, report, &mut recovery_raw);
+    let nodes = parse_nodes_v3(scanned, report, &mut recovery_raw, &mut records);
     ingest_nodes(
         nodes,
         &blobs_by_filename,
@@ -143,8 +153,10 @@ pub(crate) fn load_v3_recovered(
     }
 
     place_missing_order_placeholders(&canvas.order, &mut records, report);
-    repair_parents(&mut records, report);
     let wires = parse_wires(scanned, report, &mut recovery_raw);
+    place_missing_wire_placeholders(&wires, &mut records, report);
+    place_loose_placeholders(&mut records);
+    repair_parents(&mut records, report);
     finish_load(
         scanned,
         report,
@@ -241,7 +253,7 @@ pub(crate) fn load_v2_recovered(
         },
     }
 
-    let nodes = parse_nodes_v2(scanned, report, &mut recovery_raw);
+    let nodes = parse_nodes_v2(scanned, report, &mut recovery_raw, &mut records);
     ingest_nodes(
         nodes,
         &blobs_by_filename,
@@ -272,8 +284,10 @@ pub(crate) fn load_v2_recovered(
     }
 
     place_missing_order_placeholders(&canvas.order, &mut records, report);
-    repair_parents(&mut records, report);
     let wires = parse_wires(scanned, report, &mut recovery_raw);
+    place_missing_wire_placeholders(&wires, &mut records, report);
+    place_loose_placeholders(&mut records);
+    repair_parents(&mut records, report);
     finish_load(
         scanned,
         report,
@@ -402,11 +416,18 @@ fn ingest_assets(
         let filename = path.strip_prefix("assets/").unwrap_or(&path).to_string();
         if filename.contains('/') {
             report.push(
-                RecoveryIssue::new("unsafe_zip_path", format!("Skipped nested asset `{path}`"))
-                    .with_path(path),
+                RecoveryIssue::new(
+                    "nested_asset",
+                    format!("Nested asset `{path}` was kept"),
+                )
+                .with_path(path.clone()),
             );
-            continue;
         }
+        let filename = filename
+            .rsplit('/')
+            .next()
+            .unwrap_or(filename.as_str())
+            .to_string();
         let actual = content_digest(&bytes);
         let parsed_ok = if v3 {
             crate::io_v3::parse_stored_blob_filename_pub(&filename)
@@ -426,7 +447,11 @@ fn ingest_assets(
                 .with_path(path.clone()),
             );
         }
-        if !asset_bytes_decodable(&bytes) {
+        let claims_image = crate::image_format::detect_image_asset_extension(&bytes).is_some()
+            || filename.rsplit_once('.').is_some_and(|(_, ext)| {
+                crate::image_format::is_supported_image_extension(ext)
+            });
+        if claims_image && !asset_bytes_decodable(&bytes) {
             report.push(
                 RecoveryIssue::new(
                     "asset_undecodable",
@@ -497,8 +522,126 @@ fn ingest_cache(scanned: &ScannedPackage, report: &mut RecoveryReport) -> Vec<Lo
     loaded
 }
 
+fn flatten_v3_value(
+    value: serde_json::Value,
+    path: &str,
+    blobs_by_filename: &HashMap<String, AssetId>,
+    blobs_by_id: &HashMap<AssetId, Vec<u8>>,
+    records: &mut HashMap<String, Pending>,
+    children_of: &mut HashMap<String, Vec<String>>,
+    report: &mut RecoveryReport,
+    recovery_raw: &mut BTreeMap<String, Vec<u8>>,
+) {
+    let Some(map) = value.as_object() else {
+        let key = key_from_object_path(path).unwrap_or_else(new_object_key);
+        stash_recovery(recovery_raw, path, &serde_json::to_vec(&value).unwrap_or_default());
+        report.push(
+            RecoveryIssue::new("object_unreadable", format!("Object `{path}` is not a JSON object"))
+                .with_key(key.clone())
+                .with_path(path),
+        );
+        insert_placeholder(records, key, "Damaged object", "unknown", Some(crate::recovery::recovery_path_for(path)), report);
+        return;
+    };
+    let children = map
+        .get("children")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut envelope = map.clone();
+    envelope.remove("children");
+    let object = match serde_json::from_value::<V3Object>(serde_json::Value::Object(envelope.clone())) {
+        Ok(object) => object,
+        Err(_) => repair_v3_envelope(envelope, path, report),
+    };
+    flatten_v3_object(
+        object,
+        children,
+        path,
+        blobs_by_filename,
+        blobs_by_id,
+        records,
+        children_of,
+        report,
+        recovery_raw,
+    );
+}
+
+fn repair_v3_envelope(
+    mut map: serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    report: &mut RecoveryReport,
+) -> V3Object {
+    let key = map
+        .get("key")
+        .and_then(|value| value.as_str())
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .or_else(|| key_from_object_path(path))
+        .unwrap_or_else(new_object_key);
+    if map.get("kind").and_then(|value| value.as_str()).is_none() {
+        report.push(
+            RecoveryIssue::new("field_repaired", "Repaired unusable field `kind`")
+                .with_key(key.clone()),
+        );
+        map.insert("kind".into(), serde_json::Value::String("placeholder".into()));
+    }
+    if map.get("name").and_then(|value| value.as_str()).is_none() {
+        report.push(
+            RecoveryIssue::new("field_repaired", "Repaired unusable field `name`")
+                .with_key(key.clone()),
+        );
+        map.insert("name".into(), serde_json::Value::String("Recovered object".into()));
+    }
+    map.insert("key".into(), serde_json::Value::String(key.clone()));
+    if map.get("transform").and_then(|value| value.as_object()).is_none() {
+        report.push(
+            RecoveryIssue::new("field_repaired", "Repaired unusable field `transform`")
+                .with_key(key.clone()),
+        );
+        map.insert(
+            "transform".into(),
+            serde_json::json!({"position":[0.0,0.0],"rotation":0.0,"scale":[1.0,1.0]}),
+        );
+    } else if let Some(transform) = map.get_mut("transform").and_then(|value| value.as_object_mut()) {
+        if transform.get("position").and_then(|value| value.as_array()).is_none() {
+            transform.insert("position".into(), serde_json::json!([0.0, 0.0]));
+        }
+        if transform.get("rotation").and_then(|value| value.as_f64()).is_none() {
+            transform.insert("rotation".into(), serde_json::json!(0.0));
+        }
+        if transform.get("scale").and_then(|value| value.as_array()).is_none() {
+            transform.insert("scale".into(), serde_json::json!([1.0, 1.0]));
+        }
+    }
+    if !map.get("data").is_some_and(|value| value.is_object()) {
+        report.push(
+            RecoveryIssue::new("field_repaired", "Repaired unusable field `data`")
+                .with_key(key.clone()),
+        );
+        map.insert("data".into(), serde_json::json!({}));
+    }
+    serde_json::from_value(serde_json::Value::Object(map)).unwrap_or(V3Object {
+        kind: "placeholder".into(),
+        name: "Damaged object".into(),
+        key,
+        original_name: String::new(),
+        parent: None,
+        z: Some(0),
+        transform: crate::io_v2::V2Transform {
+            position: [0.0, 0.0],
+            rotation: 0.0,
+            scale: [1.0, 1.0],
+        },
+        data: serde_json::json!({}),
+        meta: BTreeMap::new(),
+        children: Vec::new(),
+    })
+}
+
 fn flatten_v3_object(
     object: V3Object,
+    children: Vec<serde_json::Value>,
     path: &str,
     blobs_by_filename: &HashMap<String, AssetId>,
     blobs_by_id: &HashMap<AssetId, Vec<u8>>,
@@ -508,13 +651,17 @@ fn flatten_v3_object(
     recovery_raw: &mut BTreeMap<String, Vec<u8>>,
 ) {
     let mut object = object;
-    let children = std::mem::take(&mut object.children);
+    object.children.clear();
     let parent_key = unique_key(&object.key, records, report);
     children_of.insert(
         parent_key.clone(),
         children
             .iter()
-            .map(|child| child.key.clone())
+            .filter_map(|child| {
+                child.get("key")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
             .collect(),
     );
     ingest_object_record(
@@ -537,8 +684,12 @@ fn flatten_v3_object(
     );
     for (index, child) in children.into_iter().enumerate() {
         let child_path = format!("{path}#child{index}");
-        let original_child_key = child.key.clone();
-        flatten_v3_object(
+        let original_child_key = child
+            .get("key")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        flatten_v3_value(
             child,
             &child_path,
             blobs_by_filename,
@@ -650,6 +801,7 @@ fn ingest_object_record(
                         preview_cache: None,
                         meta,
                         missing_asset: missing,
+                        asset_aliases: Vec::new(),
                         flow_ends: None,
                     },
                 );
@@ -674,6 +826,7 @@ fn ingest_object_record(
                     preview_cache: None,
                     meta,
                     missing_asset: None,
+                    asset_aliases: Vec::new(),
                     flow_ends: Some(flow_payload.1),
                 },
             );
@@ -694,6 +847,7 @@ fn ingest_object_record(
                     .with_key(key.clone()),
                 );
             }
+            let asset_aliases = comic_missing_aliases(&data, &blobs_by_filename);
             records.insert(
                 key.clone(),
                 Pending {
@@ -708,6 +862,7 @@ fn ingest_object_record(
                     preview_cache: None,
                     meta,
                     missing_asset: missing,
+                    asset_aliases,
                     flow_ends: None,
                 },
             );
@@ -730,6 +885,7 @@ fn ingest_object_record(
                         preview_cache: None,
                         meta,
                         missing_asset: missing,
+                        asset_aliases: Vec::new(),
                         flow_ends: None,
                     },
                 );
@@ -769,6 +925,7 @@ fn ingest_object_record(
                     preview_cache: None,
                     meta,
                     missing_asset: None,
+                    asset_aliases: Vec::new(),
                     flow_ends: None,
                 },
             );
@@ -878,6 +1035,34 @@ fn repair_payload(
     )
 }
 
+fn comic_missing_aliases(
+    data: &serde_json::Value,
+    blobs_by_filename: &HashMap<String, AssetId>,
+) -> Vec<(AssetId, String)> {
+    let mut aliases = Vec::new();
+    collect_comic_missing_aliases(data.get("root").unwrap_or(data), blobs_by_filename, &mut aliases);
+    aliases
+}
+
+fn collect_comic_missing_aliases(
+    node: &serde_json::Value,
+    blobs_by_filename: &HashMap<String, AssetId>,
+    aliases: &mut Vec<(AssetId, String)>,
+) {
+    if let Some(name) = node.get("image_asset").and_then(|value| value.as_str())
+        && !blobs_by_filename.contains_key(name)
+        && parse_asset_name(name).is_err()
+    {
+        aliases.push((sentinel_asset_id(name), name.to_string()));
+    }
+    if let Some(left) = node.get("left") {
+        collect_comic_missing_aliases(left, blobs_by_filename, aliases);
+    }
+    if let Some(right) = node.get("right") {
+        collect_comic_missing_aliases(right, blobs_by_filename, aliases);
+    }
+}
+
 fn remap_asset_ref(asset: &mut String, blobs_by_filename: &HashMap<String, AssetId>) -> Option<String> {
     if let Some(id) = blobs_by_filename.get(asset.as_str()).copied() {
         *asset = id.to_string();
@@ -896,41 +1081,147 @@ fn remap_comic_assets(
     blobs_by_filename: &HashMap<String, AssetId>,
     missing: &mut Option<String>,
 ) {
+    remap_comic_assets_with_aliases(node, blobs_by_filename, missing, &mut Vec::new());
+}
+
+fn remap_comic_assets_with_aliases(
+    node: &mut crate::io::FileComicNode,
+    blobs_by_filename: &HashMap<String, AssetId>,
+    missing: &mut Option<String>,
+    aliases: &mut Vec<(AssetId, String)>,
+) {
     match node {
         crate::io::FileComicNode::Leaf { image_asset, .. } => {
             if let Some(name) = image_asset.as_mut() {
                 if let Some(found) = remap_asset_ref(name, blobs_by_filename) {
+                    if let Ok(id) = parse_asset_name(name) {
+                        aliases.push((id, found.clone()));
+                    }
                     *missing = Some(found);
                 }
             }
         }
         crate::io::FileComicNode::Cut { left, right, .. } => {
-            remap_comic_assets(left, blobs_by_filename, missing);
-            remap_comic_assets(right, blobs_by_filename, missing);
+            remap_comic_assets_with_aliases(left, blobs_by_filename, missing, aliases);
+            remap_comic_assets_with_aliases(right, blobs_by_filename, missing, aliases);
         }
     }
+}
+
+fn repair_node_params(
+    kind: &str,
+    params: &serde_json::Value,
+    report: &mut RecoveryReport,
+    key: &str,
+) -> serde_json::Value {
+    if kind == "node_group" || kind == "group" {
+        return repair_node_group_params(params, report, key);
+    }
+    if node_from_serde_parts(kind, false, params.clone(), None).is_ok() {
+        return params.clone();
+    }
+    let Some(map) = params.as_object() else {
+        report.push(
+            RecoveryIssue::new("node_param_repaired", format!("Node `{key}` parameters were unusable"))
+                .with_key(key),
+        );
+        return serde_json::json!({});
+    };
+    let mut repaired = NodeKind::parse(kind)
+        .map(|parsed| {
+            let payload = NodePayload::new(parsed);
+            crate::io_v2::node_to_serde_parts(&payload).2
+        })
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut repaired_map = repaired.as_object().cloned().unwrap_or_default();
+    for (field, value) in map {
+        let mut trial = repaired_map.clone();
+        trial.insert(field.clone(), value.clone());
+        if node_from_serde_parts(kind, false, serde_json::Value::Object(trial.clone()), None).is_ok() {
+            repaired_map = trial;
+        } else {
+            report.push(
+                RecoveryIssue::new(
+                    "node_param_repaired",
+                    format!("Repaired unusable node field `{field}` on `{key}`"),
+                )
+                .with_key(key),
+            );
+        }
+    }
+    repaired = serde_json::Value::Object(repaired_map);
+    repaired
+}
+
+fn repair_node_group_params(
+    params: &serde_json::Value,
+    report: &mut RecoveryReport,
+    key: &str,
+) -> serde_json::Value {
+    let Some(map) = params.as_object() else {
+        report.push(
+            RecoveryIssue::new(
+                "node_group_repaired",
+                format!("Node Group `{key}` parameters were unusable"),
+            )
+            .with_key(key),
+        );
+        return serde_json::json!({"next_index": 0, "ports": []});
+    };
+    let mut ports = Vec::new();
+    if let Some(items) = map.get("ports").and_then(|value| value.as_array()) {
+        for (index, item) in items.iter().enumerate() {
+            if serde_json::from_value::<crate::io_v2::V2GroupPort>(item.clone()).is_ok() {
+                ports.push(item.clone());
+            } else {
+                report.push(
+                    RecoveryIssue::new(
+                        "node_group_repaired",
+                        format!("Node Group `{key}` port {index} was damaged and skipped"),
+                    )
+                    .with_key(key),
+                );
+            }
+        }
+    } else if map.contains_key("ports") {
+        report.push(
+            RecoveryIssue::new(
+                "node_group_repaired",
+                format!("Node Group `{key}` ports were unusable"),
+            )
+            .with_key(key),
+        );
+    }
+    let next_index = map
+        .get("next_index")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    serde_json::json!({ "next_index": next_index, "ports": ports })
 }
 
 fn parse_nodes_v3(
     scanned: &ScannedPackage,
     report: &mut RecoveryReport,
     recovery_raw: &mut BTreeMap<String, Vec<u8>>,
+    records: &mut HashMap<String, Pending>,
 ) -> Vec<V3Node> {
-    parse_node_array(scanned, report, recovery_raw)
+    parse_node_array(scanned, report, recovery_raw, records)
 }
 
 fn parse_nodes_v2(
     scanned: &ScannedPackage,
     report: &mut RecoveryReport,
     recovery_raw: &mut BTreeMap<String, Vec<u8>>,
+    records: &mut HashMap<String, Pending>,
 ) -> Vec<V2Node> {
-    parse_node_array(scanned, report, recovery_raw)
+    parse_node_array(scanned, report, recovery_raw, records)
 }
 
 fn parse_node_array<T: serde::de::DeserializeOwned>(
     scanned: &ScannedPackage,
     report: &mut RecoveryReport,
     recovery_raw: &mut BTreeMap<String, Vec<u8>>,
+    records: &mut HashMap<String, Pending>,
 ) -> Vec<T> {
     let Some(bytes) = scanned.files.get(NODES_PATH) else {
         report.push(
@@ -949,12 +1240,29 @@ fn parse_node_array<T: serde::de::DeserializeOwned>(
                         let raw = serde_json::to_vec(&item).unwrap_or_default();
                         let path = format!("graph/nodes.json#{index}");
                         stash_recovery(recovery_raw, &path, &raw);
+                        let key = item
+                            .get("key")
+                            .and_then(|value| value.as_str())
+                            .filter(|key| !key.is_empty())
+                            .or_else(|| item.get("id").and_then(|value| value.as_str()))
+                            .filter(|key| !key.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(new_object_key);
                         report.push(
                             RecoveryIssue::new(
                                 "node_unreadable",
                                 format!("Node {index} cannot be read"),
                             )
-                            .with_path(path),
+                            .with_key(key.clone())
+                            .with_path(path.clone()),
+                        );
+                        insert_placeholder(
+                            records,
+                            key,
+                            "Damaged node",
+                            "node",
+                            Some(crate::recovery::recovery_path_for(&path)),
+                            report,
                         );
                     }
                 }
@@ -989,10 +1297,11 @@ fn ingest_nodes<N>(
             key = new_object_key();
         }
         key = unique_key(&key, records, report);
+        let repaired_params = repair_node_params(&parts.kind, &parts.params, report, &key);
         let parsed = node_from_serde_parts(
             &parts.kind,
             parts.collapsed,
-            parts.params.clone(),
+            repaired_params,
             parts.output.clone(),
         );
         let mut node_payload = match parsed {
@@ -1029,7 +1338,7 @@ fn ingest_nodes<N>(
                         key.clone(),
                         Pending {
                             key: key.clone(),
-                            stable_key: key.clone(),
+                            stable_key: parts.stable_key.clone(),
                             name: if parts.name.is_empty() {
                                 "Damaged node".into()
                             } else {
@@ -1058,6 +1367,7 @@ fn ingest_nodes<N>(
                             preview_cache: None,
                             meta: parts.meta,
                             missing_asset: None,
+                            asset_aliases: Vec::new(),
                             flow_ends: None,
                         },
                     );
@@ -1113,7 +1423,7 @@ fn ingest_nodes<N>(
             key.clone(),
             Pending {
                 key: key.clone(),
-                stable_key: key.clone(),
+                stable_key: parts.stable_key.clone(),
                 name,
                 original_name: parts.original_name,
                 parent: parts.parent,
@@ -1130,6 +1440,7 @@ fn ingest_nodes<N>(
                 preview_cache,
                 meta: parts.meta,
                 missing_asset: None,
+                asset_aliases: Vec::new(),
                 flow_ends: None,
             },
         );
@@ -1140,6 +1451,7 @@ struct NodeOwned {
     kind: String,
     name: String,
     key: String,
+    stable_key: String,
     original_name: String,
     parent: Option<String>,
     z: i32,
@@ -1166,7 +1478,8 @@ impl NodeParts for V3Node {
         NodeOwned {
             kind: self.kind,
             name: self.name,
-            key: self.key,
+            key: self.key.clone(),
+            stable_key: self.key,
             original_name: self.original_name,
             parent: self.parent,
             z: self.z.unwrap_or(0),
@@ -1192,9 +1505,14 @@ impl NodeParts for V2Node {
             kind: self.kind,
             name: self.name,
             key: if self.id.is_empty() {
-                self.key
+                self.key.clone()
             } else {
+                self.id.clone()
+            },
+            stable_key: if self.key.is_empty() {
                 self.id
+            } else {
+                self.key
             },
             original_name: String::new(),
             parent: self.parent,
@@ -1257,6 +1575,62 @@ fn parse_wires(
     }
 }
 
+fn place_missing_wire_placeholders(
+    wires: &[V2Wire],
+    records: &mut HashMap<String, Pending>,
+    report: &mut RecoveryReport,
+) {
+    for wire in wires {
+        for endpoint in [&wire.from, &wire.to] {
+            let Some((key, _)) = endpoint.rsplit_once('.') else {
+                continue;
+            };
+            if key.is_empty() || records.contains_key(key) {
+                continue;
+            }
+            if records.values().any(|rec| rec.stable_key == key) {
+                continue;
+            }
+            report.push(
+                RecoveryIssue::new(
+                    "missing_object",
+                    format!("Wire `{}` points at missing object `{key}`", wire.id),
+                )
+                .with_key(key),
+            );
+            insert_placeholder(records, key.to_string(), "Missing object", "unknown", None, report);
+        }
+    }
+}
+
+fn place_loose_placeholders(records: &mut HashMap<String, Pending>) {
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    let mut any = false;
+    for rec in records.values() {
+        if matches!(rec.payload, Payload::Placeholder(_)) {
+            continue;
+        }
+        any = true;
+        let size = rec.payload.size();
+        max_x = max_x.max(rec.transform.translation.x + size.x.abs());
+        max_y = max_y.max(rec.transform.translation.y + size.y.abs());
+    }
+    let mut index = 0.0f32;
+    for rec in records.values_mut() {
+        if !matches!(rec.payload, Payload::Placeholder(_)) {
+            continue;
+        }
+        if rec.transform.translation.x != 0.0 || rec.transform.translation.y != 0.0 {
+            continue;
+        }
+        rec.transform.translation.x = if any { max_x + 40.0 } else { 40.0 };
+        rec.transform.translation.y = if any { 40.0 + index * 120.0 } else { 40.0 + index * 120.0 };
+        index += 1.0;
+        let _ = max_y;
+    }
+}
+
 fn place_missing_order_placeholders(
     order: &[String],
     records: &mut HashMap<String, Pending>,
@@ -1310,6 +1684,7 @@ fn insert_placeholder(
         preview_cache: None,
         meta: BTreeMap::new(),
         missing_asset: None,
+        asset_aliases: Vec::new(),
         flow_ends: None,
     });
 }
@@ -1521,6 +1896,9 @@ fn finish_load(
         if let Some(missing) = rec.missing_asset {
             document.set_missing_asset_name(obj_id, Some(missing));
         }
+        for (asset, name) in rec.asset_aliases {
+            document.set_missing_asset_alias(asset, name);
+        }
         if let Some(ends) = rec.flow_ends {
             pending_flows.push((rec.key.clone(), ends));
         }
@@ -1538,7 +1916,8 @@ fn finish_load(
 
     resolve_pending_flows(&mut document, pending_flows, &key_to_obj, report);
     resolve_flows(&mut document, report);
-    connect_wires(&mut document, wires, report);
+    connect_wires(&mut document, wires, &key_to_obj, report);
+    report_persisted_placeholders(&document, report);
 
     let mut used: HashSet<AssetId> = HashSet::new();
     for (_, object) in document.iter_objects() {
@@ -1763,7 +2142,37 @@ fn recover_flow_end(
     }
 }
 
-fn connect_wires(document: &mut Document, wires: Vec<V2Wire>, report: &mut RecoveryReport) {
+fn report_persisted_placeholders(document: &Document, report: &mut RecoveryReport) {
+    for (_, object) in document.iter_objects() {
+        if matches!(
+            document.payload(object.payload()),
+            Some(Payload::Placeholder(_))
+        ) {
+            let key = object.key().to_string();
+            if report
+                .issues
+                .iter()
+                .any(|issue| issue.object_key.as_deref() == Some(key.as_str()))
+            {
+                continue;
+            }
+            report.push(
+                RecoveryIssue::new(
+                    "placeholder_persisted",
+                    format!("Object `{key}` is still a recovered placeholder"),
+                )
+                .with_key(key),
+            );
+        }
+    }
+}
+
+fn connect_wires(
+    document: &mut Document,
+    wires: Vec<V2Wire>,
+    key_to_obj: &HashMap<String, ObjectId>,
+    report: &mut RecoveryReport,
+) {
     let mut wire_ids = HashSet::new();
     for mut wire in wires {
         if wire.id.is_empty() || !wire_ids.insert(wire.id.clone()) {
@@ -1787,7 +2196,11 @@ fn connect_wires(document: &mut Document, wires: Vec<V2Wire>, report: &mut Recov
             stash_wire(document, &wire);
             continue;
         };
-        let Some(from_object) = document.object_by_key(from_key) else {
+        let Some(from_object) = key_to_obj
+            .get(from_key)
+            .copied()
+            .or_else(|| document.object_by_key(from_key))
+        else {
             report.push(
                 RecoveryIssue::new(
                     "wire_missing_object",
@@ -1798,7 +2211,11 @@ fn connect_wires(document: &mut Document, wires: Vec<V2Wire>, report: &mut Recov
             stash_wire(document, &wire);
             continue;
         };
-        let Some(to_object) = document.object_by_key(to_key) else {
+        let Some(to_object) = key_to_obj
+            .get(to_key)
+            .copied()
+            .or_else(|| document.object_by_key(to_key))
+        else {
             report.push(
                 RecoveryIssue::new(
                     "wire_missing_object",

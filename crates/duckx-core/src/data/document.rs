@@ -134,6 +134,7 @@ pub struct Document {
     recovery_entries: BTreeMap<String, Arc<[u8]>>,
     pinned_assets: HashMap<AssetId, String>,
     missing_asset_names: HashMap<ObjectId, String>,
+    missing_asset_aliases: HashMap<AssetId, String>,
     output_previews: HashMap<ObjectId, AssetId>,
     output_preview_generation: u64,
 }
@@ -264,6 +265,17 @@ impl Document {
 
     pub fn missing_asset_names(&self) -> &HashMap<ObjectId, String> {
         &self.missing_asset_names
+    }
+
+    pub fn missing_asset_alias(&self, id: AssetId) -> Option<&str> {
+        self.missing_asset_aliases.get(&id).map(String::as_str)
+    }
+
+    pub fn set_missing_asset_alias(&mut self, id: AssetId, name: impl Into<String>) {
+        let name = name.into();
+        if !name.is_empty() {
+            self.missing_asset_aliases.insert(id, name);
+        }
     }
 
     pub(crate) fn set_object_meta(

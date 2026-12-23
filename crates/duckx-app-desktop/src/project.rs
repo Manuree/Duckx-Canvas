@@ -400,23 +400,23 @@ pub fn project_with_documents(
                 let broken = tex.is_none()
                     && (session.document().asset_bytes(image.asset).is_none()
                         || session.document().missing_asset_name(id).is_some());
-                let (placeholder_stroke, placeholder_stroke_w) = if tex.is_none() {
+                let (placeholder_stroke, placeholder_stroke_w, dashed) = if tex.is_none() {
                     if broken {
-                        (docs.image_loading_border, 2.0)
+                        (docs.image_loading_border, 2.5, true)
                     } else {
-                        (docs.image_loading_border, 1.0)
+                        (docs.image_loading_border, 1.0, false)
                     }
                 } else {
-                    (Color::TRANSPARENT, 0.0)
+                    (Color::TRANSPARENT, 0.0, false)
                 };
                 (
                     image_fill,
                     0.0,
                     placeholder_stroke,
                     placeholder_stroke_w,
-                    false,
-                    0.0,
-                    0.0,
+                    dashed,
+                    if dashed { 8.0 } else { 0.0 },
+                    if dashed { 6.0 } else { 0.0 },
                     tex,
                     None,
                     Vec::new(),
@@ -2005,7 +2005,8 @@ fn build_canvas_comic_grid(
             Some(CanvasComicPanel {
                 vertices,
                 corner_radius: px((grid.corner_radius * zoom).max(0.0)),
-                image,
+                image: image.clone(),
+                broken: leaf.image_asset.is_some() && image.is_none(),
             })
         })
         .collect();

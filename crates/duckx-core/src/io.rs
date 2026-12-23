@@ -5385,4 +5385,276 @@ mod tests {
             .iter()
             .any(|issue| issue.code == "unsafe_zip_path"));
     }
+
+    #[test]
+    fn healthy_v3_and_v2_files_have_empty_recovery_reports() {
+        let (doc, _, _) = sample();
+        let mut healthy = Document::new();
+        healthy
+            .add_path(
+                "rect",
+                VectorPath::rectangle(20.0, 10.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let v3 = load_duckx_package(&save_duckx(&healthy).unwrap()).unwrap();
+        assert!(v3.recovery.is_clean(), "{:?}", v3.recovery);
+        let v2 = load_duckx_package(&encode_v2_fixture(&healthy)).unwrap();
+        assert!(v2.recovery.is_clean(), "{:?}", v2.recovery);
+        let sample_v3 = load_duckx_package(&save_duckx(&doc).unwrap()).unwrap();
+        assert!(
+            sample_v3
+                .recovery
+                .issues
+                .iter()
+                .all(|issue| issue.code != "objects_missing"),
+            "{:?}",
+            sample_v3.recovery
+        );
+    }
+
+    #[test]
+    fn nodes_only_v3_package_does_not_report_missing_objects() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Value",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let loaded = load_duckx_package(&save_duckx(&doc).unwrap()).unwrap();
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .all(|issue| issue.code != "objects_missing"));
+        assert!(loaded.recovery.is_clean(), "{:?}", loaded.recovery);
+    }
+
+    #[test]
+    fn image_input_filesystem_path_is_not_reported_missing() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "PathInput",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: "hero.png".into(),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let loaded = load_duckx_package(&save_duckx(&doc).unwrap()).unwrap();
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .all(|issue| issue.code != "image_input_missing"));
+    }
+
+    #[test]
+    fn damaged_group_child_becomes_its_own_placeholder() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group(
+                "Cards",
+                crate::data::Group::new(100.0, 100.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.add_path(
+            "Inside",
+            VectorPath::rectangle(10.0, 10.0, 0.0),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, &split_v2_package(&saved).0.into_iter().find(|name| name.starts_with("objects/group_")).unwrap(), |value| {
+            value["children"][0] = serde_json::json!("bad-child");
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded.document.objects_by_name("Cards").len() == 1);
+        assert!(loaded.document.iter_objects().any(|(_, object)| {
+            matches!(
+                loaded.document.payload(object.payload()),
+                Some(crate::Payload::Placeholder(_))
+            )
+        }));
+    }
+
+    #[test]
+    fn unreadable_node_becomes_placeholder_with_key() {
+        let mut doc = Document::new();
+        let node = doc
+            .add_node(
+                "Value",
+                NodePayload::new(NodeKind::Value),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let key = doc.object(node).unwrap().key().to_string();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "graph/nodes.json", |value| {
+            value[0]["position"] = serde_json::json!("nope");
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        let id = loaded.document.object_by_key(&key).expect("placeholder key");
+        assert!(matches!(
+            loaded.document.object_payload(id),
+            Some(crate::Payload::Placeholder(_))
+        ));
+    }
+
+    #[test]
+    fn wire_to_missing_key_creates_placeholder() {
+        let mut doc = Document::new();
+        let image = doc
+            .add_image("photo", 8.0, 4.0, b"px", Transform2D::IDENTITY, None)
+            .unwrap();
+        let node = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(image, SocketKey::IMAGE, node, SocketKey::IMAGE)
+            .unwrap();
+        let image_key = doc.object(image).unwrap().key().to_string();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        files.retain(|(name, _)| !name.contains(&image_key));
+        let edited = rewrite_v2_json(&pack_v2_package(&files), "canvas.json", |value| {
+            if let Some(order) = value["order"].as_array_mut() {
+                order.retain(|key| key.as_str() != Some(image_key.as_str()));
+            }
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        let id = loaded.document.object_by_key(&image_key).expect("wire placeholder");
+        assert!(matches!(
+            loaded.document.object_payload(id),
+            Some(crate::Payload::Placeholder(_))
+        ));
+        assert_eq!(loaded.document.connection_count(), 1);
+        let placed = loaded.document.object(id).unwrap().transform().translation;
+        assert!(placed.x != 0.0 || placed.y != 0.0);
+    }
+
+    #[test]
+    fn saved_placeholder_is_reported_again_on_reopen() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        if let Some((_, bytes)) = files
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("objects/") && name.ends_with(".json"))
+        {
+            *bytes = b"{not-json".to_vec();
+        }
+        let loaded = load_duckx_package(&pack_v2_package(&files)).unwrap();
+        let resaved = save_duckx(&loaded.document).unwrap();
+        let reloaded = load_duckx_package(&resaved).unwrap();
+        assert!(reloaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "placeholder_persisted"));
+    }
+
+    #[test]
+    fn unusable_envelope_field_is_repaired_and_object_kept() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (names, _) = split_v2_package(&saved);
+        let path = names
+            .iter()
+            .find(|name| name.starts_with("objects/path_"))
+            .cloned()
+            .expect("path object");
+        let edited = rewrite_v2_json(&saved, &path, |value| {
+            value["name"] = serde_json::json!(12);
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded.document.object_count() >= 1);
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "field_repaired"));
+        assert!(loaded.document.iter_objects().all(|(_, object)| {
+            !matches!(
+                loaded.document.payload(object.payload()),
+                Some(crate::Payload::Placeholder(_))
+            )
+        }));
+    }
+
+    #[test]
+    fn nested_safe_asset_path_is_kept() {
+        let (doc, _, image) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        let asset = files
+            .iter()
+            .find(|(name, _)| name.starts_with("assets/"))
+            .cloned()
+            .expect("asset");
+        files.retain(|(name, _)| name != &asset.0);
+        files.push((format!("assets/nested/{}", asset.0.trim_start_matches("assets/")), asset.1));
+        let loaded = load_duckx_package(&pack_v2_package(&files)).unwrap();
+        let image_id = loaded
+            .document
+            .iter_objects()
+            .find_map(|(id, _)| match loaded.document.object_payload(id) {
+                Some(crate::Payload::Image(_)) => Some(id),
+                _ => None,
+            })
+            .expect("image");
+        let asset = match loaded.document.object_payload(image_id) {
+            Some(crate::Payload::Image(image)) => image.asset,
+            _ => panic!("image"),
+        };
+        assert!(loaded.document.asset_bytes(asset).is_some());
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "nested_asset"));
+        let _ = image;
+    }
+
+    #[test]
+    fn invalid_node_field_repairs_only_that_field() {
+        let mut doc = Document::new();
+        doc.add_node(
+            "Value",
+            NodePayload::from_params(NodeParams::Value { value: 7.0 }, false),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "graph/nodes.json", |value| {
+            value[0]["params"]["value"] = serde_json::json!(3.5);
+            value[0]["params"]["collapsed"] = serde_json::json!("bad");
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        let node = loaded
+            .document
+            .iter_objects()
+            .find_map(|(_, object)| match loaded.document.payload(object.payload()) {
+                Some(crate::Payload::Node(node)) => Some(node.clone()),
+                _ => None,
+            })
+            .expect("node");
+        assert!(matches!(node.params, NodeParams::Value { value } if (value - 3.5).abs() < f32::EPSILON));
+    }
 }

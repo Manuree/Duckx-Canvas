@@ -626,6 +626,23 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
     }
 }
 
+fn restore_missing_comic_asset_names(node: &mut crate::io::FileComicNode, document: &Document) {
+    match node {
+        crate::io::FileComicNode::Leaf { image_asset, .. } => {
+            if let Some(hex) = image_asset.as_mut()
+                && let Ok(id) = crate::io::parse_asset_name(hex)
+                && let Some(name) = document.missing_asset_alias(id)
+            {
+                *hex = name.to_string();
+            }
+        }
+        crate::io::FileComicNode::Cut { left, right, .. } => {
+            restore_missing_comic_asset_names(left, document);
+            restore_missing_comic_asset_names(right, document);
+        }
+    }
+}
+
 fn serialize_object(
     document: &Document,
     id: ObjectId,
@@ -647,10 +664,15 @@ fn serialize_object(
                 *asset = filename.clone();
             } else if let Some(missing) = document.missing_asset_name(id) {
                 *asset = missing.to_string();
+            } else if let Ok(aid) = crate::io::parse_asset_name(asset)
+                && let Some(missing) = document.missing_asset_alias(aid)
+            {
+                *asset = missing.to_string();
             }
         }
         FilePayload::ComicGrid { root, .. } => {
             rewrite_comic_node_assets_for_v2(root, asset_filenames);
+            restore_missing_comic_asset_names(root, document);
         }
         FilePayload::Flow { start, end, .. } => {
             for target in [start.target_mut(), end.target_mut()].into_iter().flatten() {
@@ -936,7 +958,15 @@ pub(crate) fn resolve_image_input_sources_with_report(
             continue;
         };
         let original = source.clone();
-        let resolved = match ImageInputSource::parse(source) {
+        let parsed = ImageInputSource::parse(&original);
+        let canvas_ref = match &parsed {
+            ImageInputSource::Canvas { .. } => true,
+            ImageInputSource::Path(value) => value
+                .strip_prefix("key:")
+                .is_some_and(is_stable_object_key),
+            ImageInputSource::Empty => false,
+        };
+        let resolved = match parsed {
             ImageInputSource::Canvas { index, generation } => {
                 ObjectId::from_parts(index, generation).filter(|&target| {
                     matches!(
@@ -957,9 +987,7 @@ pub(crate) fn resolve_image_input_sources_with_report(
                 }),
             ImageInputSource::Empty => None,
         };
-        if resolved.is_none()
-            && !matches!(ImageInputSource::parse(&original), ImageInputSource::Empty)
-        {
+        if canvas_ref && resolved.is_none() {
             let key = document
                 .object(id)
                 .map(|object| object.key().to_string())
