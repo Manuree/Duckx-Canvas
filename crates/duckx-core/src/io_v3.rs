@@ -299,7 +299,7 @@ fn rewrite_image_input_source_to_key(
     if let Some(map) = params.as_object_mut() {
         map.insert(
             "source".to_string(),
-            serde_json::Value::String(object.key().to_string()),
+            serde_json::Value::String(format!("key:{}", object.key())),
         );
     }
 }
@@ -319,9 +319,13 @@ pub(crate) fn resolve_image_input_sources(document: &mut Document) {
                     matches!(document.object_payload(target), Some(Payload::Image(_)))
                 })
             }
-            ImageInputSource::Path(key) => document.object_by_key(&key).filter(|&target| {
-                matches!(document.object_payload(target), Some(Payload::Image(_)))
-            }),
+            ImageInputSource::Path(value) => value
+                .strip_prefix("key:")
+                .filter(|key| is_stable_object_key(key))
+                .and_then(|key| document.object_by_key(key))
+                .filter(|&target| {
+                    matches!(document.object_payload(target), Some(Payload::Image(_)))
+                }),
             ImageInputSource::Empty => None,
         };
         let Some(target) = resolved else {
@@ -332,6 +336,13 @@ pub(crate) fn resolve_image_input_sources(document: &mut Document) {
         };
         document.replace_payload(id, Payload::Node(node));
     }
+}
+
+fn is_stable_object_key(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('k') else {
+        return false;
+    };
+    rest.len() == 32 && rest.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 fn is_pack_payload(payload: &Payload) -> bool {
@@ -414,15 +425,25 @@ fn stacking_order(
             return Ok(());
         }
         order.push(key.to_string());
+        let mut kids: Vec<(i32, usize, String)> = Vec::new();
         if let Some(children) = children_of.get(key) {
-            for child in children {
-                emit(child, records, children_of, node_children, order, seen)?;
+            for (index, child) in children.iter().enumerate() {
+                let z = records.get(child).map(|rec| rec.z).unwrap_or(0);
+                kids.push((z, index, child.clone()));
             }
         }
         if let Some(children) = node_children.get(key) {
-            for (_, child) in children {
-                emit(child, records, children_of, node_children, order, seen)?;
+            for (z, child) in children {
+                kids.push((*z, usize::MAX, child.clone()));
             }
+        }
+        kids.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, _, child) in kids {
+            emit(&child, records, children_of, node_children, order, seen)?;
         }
         Ok(())
     }

@@ -4961,7 +4961,7 @@ mod tests {
         let nodes_json =
             String::from_utf8_lossy(&files.iter().find(|(name, _)| name == NODES_PATH).unwrap().1)
                 .into_owned();
-        assert!(nodes_json.contains(&photo_key));
+        assert!(nodes_json.contains(&format!("key:{photo_key}")));
         assert!(!nodes_json.contains("canvas:"));
 
         let loaded = load_duckx(&saved).unwrap();
@@ -5007,6 +5007,114 @@ mod tests {
             re_source,
             ImageInputSource::format_canvas(re_photo.index(), re_photo.generation())
         );
+    }
+
+    #[test]
+    fn v3_group_keeps_interleaved_object_and_node_order() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group(
+                "Cards",
+                crate::data::Group::new(80.0, 40.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.add_path(
+            "Back",
+            VectorPath::rectangle(10.0, 10.0, 0.0),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+        doc.add_node(
+            "Mid",
+            NodePayload::new(NodeKind::Value),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+        doc.add_path(
+            "Front",
+            VectorPath::rectangle(12.0, 12.0, 0.0),
+            Transform2D::IDENTITY,
+            Some(group),
+        )
+        .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let loaded_group = find_by_name(&loaded, "Cards");
+        let names: Vec<_> = loaded
+            .stack_order()
+            .into_iter()
+            .filter(|id| loaded.object(*id).unwrap().parent() == Some(loaded_group))
+            .map(|id| loaded.object(id).unwrap().name().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Back".to_string(), "Mid".to_string(), "Front".to_string()]
+        );
+    }
+
+    #[test]
+    fn image_input_filesystem_path_is_not_rewritten_when_it_equals_an_object_key() {
+        let mut doc = Document::new();
+        let photo = doc
+            .add_image("Hero", 8.0, 4.0, b"hero-bytes", Transform2D::IDENTITY, None)
+            .unwrap();
+        let photo_key = doc.object(photo).unwrap().key().to_string();
+        doc.add_node(
+            "PathInput",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: photo_key.clone(),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+        doc.add_node(
+            "FileInput",
+            NodePayload::from_params(
+                NodeParams::ImageInput {
+                    source: "hero.png".to_string(),
+                },
+                false,
+            ),
+            Transform2D::IDENTITY,
+            None,
+        )
+        .unwrap();
+
+        let loaded = load_duckx(&save_duckx(&doc).unwrap()).unwrap();
+        let path_input = find_by_name(&loaded, "PathInput");
+        let file_input = find_by_name(&loaded, "FileInput");
+        let Some(Payload::Node(path_node)) = loaded.object_payload(path_input) else {
+            panic!("expected path input");
+        };
+        let Some(Payload::Node(file_node)) = loaded.object_payload(file_input) else {
+            panic!("expected file input");
+        };
+        let NodeParams::ImageInput {
+            source: path_source,
+        } = path_node.params
+        else {
+            panic!("expected path input params");
+        };
+        let NodeParams::ImageInput {
+            source: file_source,
+        } = file_node.params
+        else {
+            panic!("expected file input params");
+        };
+        assert_eq!(path_source, photo_key);
+        assert_eq!(
+            ImageInputSource::parse(&path_source),
+            ImageInputSource::Path(photo_key)
+        );
+        assert_eq!(file_source, "hero.png");
     }
 
     #[test]
