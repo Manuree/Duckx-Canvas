@@ -7,8 +7,9 @@ use std::sync::Arc;
 use duckx_core::{
     Aabb, AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, Flow, FlowSide,
     ObjectId, Payload, Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2,
-    VectorPath, Viewport, assign_bar_lanes, column_tick_label, current_local_timestamp,
-    format_now_indicator_label, group_time_columns, inset_poly, timestamp_to_timeline_x,
+    VectorPath, Viewport, asset_bytes_decodable, assign_bar_lanes, column_tick_label,
+    current_local_timestamp, format_now_indicator_label, group_time_columns, inset_poly,
+    timestamp_to_timeline_x,
 };
 use gpui::{
     Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, RenderImage,
@@ -398,8 +399,7 @@ pub fn project_with_documents(
                         .cloned();
                 }
                 let broken = tex.is_none()
-                    && (session.document().asset_bytes(image.asset).is_none()
-                        || session.document().missing_asset_name(id).is_some());
+                    && canvas_asset_is_broken(session.document(), id, image.asset);
                 let (placeholder_stroke, placeholder_stroke_w, dashed) = if tex.is_none() {
                     if broken {
                         (docs.image_loading_border, 2.5, true)
@@ -443,20 +443,26 @@ pub fn project_with_documents(
                 )
                 .map_or((None, None), |(tex, mask)| (Some(tex), mask));
                 hit_mask = mask;
-                let (placeholder_fill, placeholder_stroke, placeholder_stroke_w) = if tex.is_none()
-                {
-                    (image_fill, docs.image_loading_border, 1.0)
-                } else {
-                    (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
-                };
+                let broken = tex.is_none()
+                    && canvas_asset_is_broken(session.document(), id, svg.asset);
+                let (placeholder_fill, placeholder_stroke, placeholder_stroke_w, dashed) =
+                    if tex.is_none() {
+                        if broken {
+                            (image_fill, docs.image_loading_border, 2.5, true)
+                        } else {
+                            (image_fill, docs.image_loading_border, 1.0, false)
+                        }
+                    } else {
+                        (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, false)
+                    };
                 (
                     placeholder_fill,
                     0.0,
                     placeholder_stroke,
                     placeholder_stroke_w,
-                    false,
-                    0.0,
-                    0.0,
+                    dashed,
+                    if dashed { 8.0 } else { 0.0 },
+                    if dashed { 6.0 } else { 0.0 },
                     tex,
                     None,
                     Vec::new(),
@@ -953,6 +959,7 @@ pub fn project_with_documents(
                     viewport,
                     &mut image_frame,
                     &mut comic_panel,
+                    session.document(),
                 );
                 (
                     Color::TRANSPARENT,
@@ -1882,6 +1889,28 @@ pub fn screen_to_comic_local(
     transform.unmap_point(world, Vec2::new(grid.width * 0.5, grid.height * 0.5))
 }
 
+pub(crate) fn canvas_asset_is_broken(
+    document: &duckx_core::Document,
+    object_id: ObjectId,
+    asset: AssetId,
+) -> bool {
+    document.missing_asset_name(object_id).is_some()
+        || canvas_asset_bytes_are_broken(document, asset)
+}
+
+pub(crate) fn canvas_asset_bytes_are_broken(
+    document: &duckx_core::Document,
+    asset: AssetId,
+) -> bool {
+    if document.missing_asset_alias(asset).is_some() {
+        return true;
+    }
+    match document.asset_bytes(asset) {
+        None => true,
+        Some(bytes) => !asset_bytes_decodable(&bytes),
+    }
+}
+
 fn build_canvas_comic_grid(
     id: ObjectId,
     grid: &ComicGrid,
@@ -1889,6 +1918,7 @@ fn build_canvas_comic_grid(
     viewport: Viewport,
     image_frame: &mut impl FnMut(AssetId, f32) -> Option<Arc<RenderImage>>,
     comic_panel: &mut impl FnMut(ObjectId, u32) -> Option<crate::images::BakedPanelImage>,
+    document: &duckx_core::Document,
 ) -> CanvasComicGrid {
     let eval = grid.evaluate();
     let zoom = viewport.zoom();
@@ -2006,7 +2036,9 @@ fn build_canvas_comic_grid(
                 vertices,
                 corner_radius: px((grid.corner_radius * zoom).max(0.0)),
                 image: image.clone(),
-                broken: leaf.image_asset.is_some() && image.is_none(),
+                broken: leaf
+                    .image_asset
+                    .is_some_and(|asset| canvas_asset_bytes_are_broken(document, asset)),
             })
         })
         .collect();
@@ -4601,5 +4633,232 @@ mod tests {
         );
         assert!(shapes.is_empty());
         assert_eq!(cache.build_count(), 0);
+    }
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn undecodable_image_and_svg_assets_are_broken_while_loading_is_not() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(good) = session.exec(AddObject {
+            name: "Good".into(),
+            object: NewObject::Image {
+                width: 8.0,
+                height: 8.0,
+                bytes: TINY_PNG.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let OpResult::Done(bad) = session.exec(AddObject {
+            name: "Bad".into(),
+            object: NewObject::Image {
+                width: 8.0,
+                height: 8.0,
+                bytes: b"not-an-image".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add bad image");
+        };
+        let good_asset = match session.document().object_payload(good) {
+            Some(Payload::Image(image)) => image.asset,
+            _ => panic!("image"),
+        };
+        let bad_asset = match session.document().object_payload(bad) {
+            Some(Payload::Image(image)) => image.asset,
+            _ => panic!("image"),
+        };
+        assert!(!canvas_asset_is_broken(session.document(), good, good_asset));
+        assert!(canvas_asset_is_broken(session.document(), bad, bad_asset));
+
+        let (shapes, _, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        let good_key = object_key(good.index(), good.generation());
+        let bad_key = object_key(bad.index(), bad.generation());
+        let good_shape = shapes
+            .iter()
+            .find(|shape| shape.id.as_ref() == good_key.as_str())
+            .unwrap();
+        let bad_shape = shapes
+            .iter()
+            .find(|shape| shape.id.as_ref() == bad_key.as_str())
+            .unwrap();
+        assert!(!good_shape.stroke_dashed);
+        assert!(bad_shape.stroke_dashed);
+
+        let OpResult::Done(svg) = session.exec(AddObject {
+            name: "Svg".into(),
+            object: NewObject::Svg {
+                width: 16.0,
+                height: 16.0,
+                color: duckx_core::Rgba::BLACK,
+                preserve_colors: true,
+                bytes: b"<svg></svg>".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg");
+        };
+        let svg_asset = match session.document().object_payload(svg) {
+            Some(Payload::Svg(svg)) => svg.asset,
+            _ => panic!("svg"),
+        };
+        assert!(!canvas_asset_is_broken(session.document(), svg, svg_asset));
+        let (svg_shapes, _, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        let svg_key = object_key(svg.index(), svg.generation());
+        let svg_shape = svg_shapes
+            .iter()
+            .find(|shape| shape.id.as_ref() == svg_key.as_str())
+            .unwrap();
+        assert!(!svg_shape.stroke_dashed);
+
+        let OpResult::Done(bad_svg) = session.exec(AddObject {
+            name: "BadSvg".into(),
+            object: NewObject::Svg {
+                width: 16.0,
+                height: 16.0,
+                color: duckx_core::Rgba::BLACK,
+                preserve_colors: true,
+                bytes: b"not-svg".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add bad svg");
+        };
+        let bad_svg_asset = match session.document().object_payload(bad_svg) {
+            Some(Payload::Svg(svg)) => svg.asset,
+            _ => panic!("svg"),
+        };
+        assert!(canvas_asset_is_broken(
+            session.document(),
+            bad_svg,
+            bad_svg_asset
+        ));
+        let (bad_svg_shapes, _, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        let bad_svg_key = object_key(bad_svg.index(), bad_svg.generation());
+        let bad_svg_shape = bad_svg_shapes
+            .iter()
+            .find(|shape| shape.id.as_ref() == bad_svg_key.as_str())
+            .unwrap();
+        assert!(bad_svg_shape.stroke_dashed);
+    }
+
+    #[test]
+    fn comic_panel_is_broken_only_when_image_is_missing_or_undecodable() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(good_image) = session.exec(AddObject {
+            name: "Good".into(),
+            object: NewObject::Image {
+                width: 8.0,
+                height: 8.0,
+                bytes: TINY_PNG.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let good_asset = match session.document().object_payload(good_image) {
+            Some(Payload::Image(image)) => image.asset,
+            _ => panic!("image"),
+        };
+        let mut grid = ComicGrid::with_size(200.0, 200.0);
+        grid.set_leaf_image(0, Some(good_asset));
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Comic".into(),
+            object: NewObject::ComicGrid(grid),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add comic");
+        };
+        let (loading, _, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        let comic_key = object_key(id.index(), id.generation());
+        let loading_panel = loading
+            .iter()
+            .find(|shape| shape.id.as_ref() == comic_key.as_str())
+            .unwrap()
+            .comic_grid
+            .as_ref()
+            .unwrap();
+        assert!(!loading_panel.panels[0].broken);
+
+        let OpResult::Done(bad_image) = session.exec(AddObject {
+            name: "Bad".into(),
+            object: NewObject::Image {
+                width: 8.0,
+                height: 8.0,
+                bytes: b"nope".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add bad image");
+        };
+        let bad_asset = match session.document().object_payload(bad_image) {
+            Some(Payload::Image(image)) => image.asset,
+            _ => panic!("image"),
+        };
+        let mut broken_grid = ComicGrid::with_size(200.0, 200.0);
+        broken_grid.set_leaf_image(0, Some(bad_asset));
+        let OpResult::Done(broken_id) = session.exec(AddObject {
+            name: "BrokenComic".into(),
+            object: NewObject::ComicGrid(broken_grid),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add broken comic");
+        };
+        let (shapes, _, _) = project(
+            &session,
+            Color::hex(0xff0000),
+            Color::hex(0x00ff00),
+            None,
+            |_, _| None,
+        );
+        let broken_key = object_key(broken_id.index(), broken_id.generation());
+        let broken = shapes
+            .iter()
+            .find(|shape| shape.id.as_ref() == broken_key.as_str())
+            .unwrap()
+            .comic_grid
+            .as_ref()
+            .unwrap();
+        assert!(broken.panels[0].broken);
     }
 }

@@ -224,7 +224,7 @@ pub(crate) fn sentinel_asset_id(name: &str) -> AssetId {
     content_digest(format!("missing-asset:{name}").as_bytes())
 }
 
-pub(crate) fn asset_bytes_decodable(bytes: &[u8]) -> bool {
+pub fn asset_bytes_decodable(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }

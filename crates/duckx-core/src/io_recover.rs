@@ -45,6 +45,7 @@ struct Pending {
     missing_asset: Option<String>,
     asset_aliases: Vec<(AssetId, String)>,
     flow_ends: Option<(crate::io_flow::FileFlowEnd, crate::io_flow::FileFlowEnd)>,
+    place_beside: bool,
 }
 
 pub(crate) fn load_v3_recovered(
@@ -88,7 +89,7 @@ pub(crate) fn load_v3_recovered(
     for (path, bytes) in object_files {
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value) => {
-                flatten_v3_value(
+                let _ = flatten_v3_value(
                     value,
                     &path,
                     &blobs_by_filename,
@@ -531,17 +532,18 @@ fn flatten_v3_value(
     children_of: &mut HashMap<String, Vec<String>>,
     report: &mut RecoveryReport,
     recovery_raw: &mut BTreeMap<String, Vec<u8>>,
-) {
+) -> String {
     let Some(map) = value.as_object() else {
         let key = key_from_object_path(path).unwrap_or_else(new_object_key);
+        let key = unique_key(&key, records, report);
         stash_recovery(recovery_raw, path, &serde_json::to_vec(&value).unwrap_or_default());
         report.push(
             RecoveryIssue::new("object_unreadable", format!("Object `{path}` is not a JSON object"))
                 .with_key(key.clone())
                 .with_path(path),
         );
-        insert_placeholder(records, key, "Damaged object", "unknown", Some(crate::recovery::recovery_path_for(path)), report);
-        return;
+        insert_placeholder(records, key.clone(), "Damaged object", "unknown", Some(crate::recovery::recovery_path_for(path)), report);
+        return key;
     };
     let children = map
         .get("children")
@@ -564,7 +566,7 @@ fn flatten_v3_value(
         children_of,
         report,
         recovery_raw,
-    );
+    )
 }
 
 fn repair_v3_envelope(
@@ -649,10 +651,11 @@ fn flatten_v3_object(
     children_of: &mut HashMap<String, Vec<String>>,
     report: &mut RecoveryReport,
     recovery_raw: &mut BTreeMap<String, Vec<u8>>,
-) {
+) -> String {
     let mut object = object;
     object.children.clear();
     let parent_key = unique_key(&object.key, records, report);
+    let parent_stable = unique_stable_key(&parent_key, records, report);
     children_of.insert(
         parent_key.clone(),
         children
@@ -666,7 +669,7 @@ fn flatten_v3_object(
     );
     ingest_object_record(
         parent_key.clone(),
-        parent_key.clone(),
+        parent_stable,
         object.kind,
         object.name,
         object.original_name,
@@ -689,7 +692,7 @@ fn flatten_v3_object(
             .and_then(|value| value.as_str())
             .unwrap_or("")
             .to_string();
-        flatten_v3_value(
+        let child_key = flatten_v3_value(
             child,
             &child_path,
             blobs_by_filename,
@@ -699,17 +702,20 @@ fn flatten_v3_object(
             report,
             recovery_raw,
         );
-        let child_key = records
-            .keys()
-            .find(|key| *key == &original_child_key)
-            .cloned()
-            .unwrap_or(original_child_key);
+        if let Some(keys) = children_of.get_mut(&parent_key)
+            && !keys.iter().any(|key| key == &child_key)
+        {
+            keys.push(child_key.clone());
+        }
+        let _ = original_child_key;
         if let Some(rec) = records.get_mut(&child_key)
             && rec.parent.is_none()
         {
             rec.parent = Some(parent_key.clone());
+            rec.place_beside = false;
         }
     }
+    parent_key
 }
 
 fn ingest_v2_object(
@@ -731,11 +737,15 @@ fn ingest_v2_object(
         object.id.clone()
     };
     let key = unique_key(&key, records, report);
-    let stable = if object.key.is_empty() {
-        key.clone()
-    } else {
-        object.key.clone()
-    };
+    let stable = unique_stable_key(
+        if object.key.is_empty() {
+            &key
+        } else {
+            &object.key
+        },
+        records,
+        report,
+    );
     ingest_object_record(
         key,
         stable,
@@ -802,6 +812,7 @@ fn ingest_object_record(
                         meta,
                         missing_asset: missing,
                         asset_aliases: Vec::new(),
+                        place_beside: false,
                         flow_ends: None,
                     },
                 );
@@ -827,6 +838,7 @@ fn ingest_object_record(
                     meta,
                     missing_asset: None,
                     asset_aliases: Vec::new(),
+                    place_beside: false,
                     flow_ends: Some(flow_payload.1),
                 },
             );
@@ -863,6 +875,7 @@ fn ingest_object_record(
                     meta,
                     missing_asset: missing,
                     asset_aliases,
+                    place_beside: false,
                     flow_ends: None,
                 },
             );
@@ -886,6 +899,7 @@ fn ingest_object_record(
                         meta,
                         missing_asset: missing,
                         asset_aliases: Vec::new(),
+                        place_beside: false,
                         flow_ends: None,
                     },
                 );
@@ -926,6 +940,7 @@ fn ingest_object_record(
                     meta,
                     missing_asset: None,
                     asset_aliases: Vec::new(),
+                    place_beside: false,
                     flow_ends: None,
                 },
             );
@@ -1113,9 +1128,10 @@ fn repair_node_params(
     params: &serde_json::Value,
     report: &mut RecoveryReport,
     key: &str,
+    recovery_raw: &mut BTreeMap<String, Vec<u8>>,
 ) -> serde_json::Value {
     if kind == "node_group" || kind == "group" {
-        return repair_node_group_params(params, report, key);
+        return repair_node_group_params(params, report, key, recovery_raw);
     }
     if node_from_serde_parts(kind, false, params.clone(), None).is_ok() {
         return params.clone();
@@ -1157,8 +1173,14 @@ fn repair_node_group_params(
     params: &serde_json::Value,
     report: &mut RecoveryReport,
     key: &str,
+    recovery_raw: &mut BTreeMap<String, Vec<u8>>,
 ) -> serde_json::Value {
     let Some(map) = params.as_object() else {
+        stash_recovery(
+            recovery_raw,
+            &format!("node-group-{key}"),
+            &serde_json::to_vec(params).unwrap_or_default(),
+        );
         report.push(
             RecoveryIssue::new(
                 "node_group_repaired",
@@ -1174,6 +1196,11 @@ fn repair_node_group_params(
             if serde_json::from_value::<crate::io_v2::V2GroupPort>(item.clone()).is_ok() {
                 ports.push(item.clone());
             } else {
+                stash_recovery(
+                    recovery_raw,
+                    &format!("node-group-{key}-port-{index}"),
+                    &serde_json::to_vec(item).unwrap_or_default(),
+                );
                 report.push(
                     RecoveryIssue::new(
                         "node_group_repaired",
@@ -1184,6 +1211,11 @@ fn repair_node_group_params(
             }
         }
     } else if map.contains_key("ports") {
+        stash_recovery(
+            recovery_raw,
+            &format!("node-group-{key}-ports"),
+            &serde_json::to_vec(&map["ports"]).unwrap_or_default(),
+        );
         report.push(
             RecoveryIssue::new(
                 "node_group_repaired",
@@ -1297,7 +1329,17 @@ fn ingest_nodes<N>(
             key = new_object_key();
         }
         key = unique_key(&key, records, report);
-        let repaired_params = repair_node_params(&parts.kind, &parts.params, report, &key);
+        let stable_key = unique_stable_key(
+            if parts.stable_key.is_empty() {
+                &key
+            } else {
+                &parts.stable_key
+            },
+            records,
+            report,
+        );
+        let repaired_params =
+            repair_node_params(&parts.kind, &parts.params, report, &key, recovery_raw);
         let parsed = node_from_serde_parts(
             &parts.kind,
             parts.collapsed,
@@ -1338,7 +1380,7 @@ fn ingest_nodes<N>(
                         key.clone(),
                         Pending {
                             key: key.clone(),
-                            stable_key: parts.stable_key.clone(),
+                            stable_key: stable_key.clone(),
                             name: if parts.name.is_empty() {
                                 "Damaged node".into()
                             } else {
@@ -1368,6 +1410,7 @@ fn ingest_nodes<N>(
                             meta: parts.meta,
                             missing_asset: None,
                             asset_aliases: Vec::new(),
+                            place_beside: false,
                             flow_ends: None,
                         },
                     );
@@ -1423,7 +1466,7 @@ fn ingest_nodes<N>(
             key.clone(),
             Pending {
                 key: key.clone(),
-                stable_key: parts.stable_key.clone(),
+                stable_key: stable_key.clone(),
                 name,
                 original_name: parts.original_name,
                 parent: parts.parent,
@@ -1441,6 +1484,7 @@ fn ingest_nodes<N>(
                 meta: parts.meta,
                 missing_asset: None,
                 asset_aliases: Vec::new(),
+                place_beside: false,
                 flow_ends: None,
             },
         );
@@ -1605,29 +1649,23 @@ fn place_missing_wire_placeholders(
 
 fn place_loose_placeholders(records: &mut HashMap<String, Pending>) {
     let mut max_x = 0.0f32;
-    let mut max_y = 0.0f32;
     let mut any = false;
     for rec in records.values() {
-        if matches!(rec.payload, Payload::Placeholder(_)) {
+        if rec.place_beside {
             continue;
         }
         any = true;
         let size = rec.payload.size();
         max_x = max_x.max(rec.transform.translation.x + size.x.abs());
-        max_y = max_y.max(rec.transform.translation.y + size.y.abs());
     }
     let mut index = 0.0f32;
     for rec in records.values_mut() {
-        if !matches!(rec.payload, Payload::Placeholder(_)) {
-            continue;
-        }
-        if rec.transform.translation.x != 0.0 || rec.transform.translation.y != 0.0 {
+        if !rec.place_beside || rec.parent.is_some() {
             continue;
         }
         rec.transform.translation.x = if any { max_x + 40.0 } else { 40.0 };
-        rec.transform.translation.y = if any { 40.0 + index * 120.0 } else { 40.0 + index * 120.0 };
+        rec.transform.translation.y = 40.0 + index * 120.0;
         index += 1.0;
-        let _ = max_y;
     }
 }
 
@@ -1686,7 +1724,34 @@ fn insert_placeholder(
         missing_asset: None,
         asset_aliases: Vec::new(),
         flow_ends: None,
+        place_beside: true,
     });
+}
+
+fn unique_stable_key(
+    key: &str,
+    records: &HashMap<String, Pending>,
+    report: &mut RecoveryReport,
+) -> String {
+    let candidate = if key.is_empty() {
+        new_object_key()
+    } else {
+        key.to_string()
+    };
+    let taken = records.contains_key(&candidate)
+        || records.values().any(|rec| rec.stable_key == candidate);
+    if !taken {
+        return candidate;
+    }
+    let fresh = new_object_key();
+    report.push(
+        RecoveryIssue::new(
+            "duplicate_object_key",
+            format!("Duplicate stable key `{candidate}` was replaced with `{fresh}`"),
+        )
+        .with_key(fresh.clone()),
+    );
+    fresh
 }
 
 fn unique_key(
