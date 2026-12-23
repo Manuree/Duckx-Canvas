@@ -32,6 +32,7 @@ mod output_place;
 mod path_edit;
 mod path_points;
 mod path_transform;
+mod package_recovery;
 mod pip;
 mod place_search;
 pub(crate) mod rasterize;
@@ -1219,6 +1220,7 @@ pub struct Editor {
     dimension_linked: bool,
     pub(crate) align: align::AlignUiState,
     pub(crate) group_layers: group_layers::GroupLayersState,
+    pub(crate) package_recovery: package_recovery::PackageRecoveryState,
     pub(crate) node_group_ui: node_group_ui::NodeGroupUiState,
     pub(crate) render_sync: RenderSyncCache,
 }
@@ -1288,6 +1290,7 @@ impl Editor {
             dimension_linked: false,
             align: align::AlignUiState::default(),
             group_layers: group_layers::GroupLayersState::default(),
+            package_recovery: package_recovery::PackageRecoveryState::default(),
             node_group_ui: node_group_ui::NodeGroupUiState::default(),
             render_sync: RenderSyncCache::default(),
         };
@@ -1516,6 +1519,7 @@ impl Editor {
         self.embed_link.close_popovers();
         self.align.close_popovers();
         self.group_layers.close_popovers();
+        self.package_recovery.close_popovers();
         self.node_group_ui.close_popovers();
     }
 
@@ -1559,6 +1563,7 @@ impl Editor {
         self.text_translate.reset();
         self.snap.reset();
         self.group_layers.reset();
+        self.package_recovery.reset();
         self.task_ui.reset_document_state();
         self.path_cache.clear();
         self.text_outline_cache.clear();

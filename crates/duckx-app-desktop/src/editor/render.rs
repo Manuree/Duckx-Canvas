@@ -1343,6 +1343,10 @@ impl Render for Editor {
             self.copy_files_modal_overlay(window.viewport_size(), &theme, density, cx)
         {
             workspace = workspace.overlay(copy_files_modal);
+        } else if let Some(recovery_modal) =
+            crate::package_recovery_modal::package_recovery_modal_overlay(self, &theme, density, cx)
+        {
+            workspace = workspace.overlay(recovery_modal);
         } else if let Some(quick_look) = self.quick_look_overlay(window, &theme, cx) {
             workspace = workspace.overlay(quick_look);
         } else if let Some(menu) = &self.menu {

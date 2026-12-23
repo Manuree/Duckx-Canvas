@@ -1252,6 +1252,9 @@ fn insert_payload_object(
         Payload::Line(v) => NewObject::Line(v),
         Payload::Node(v) => NewObject::Node(v),
         Payload::Flow(v) => NewObject::Flow(v),
+        Payload::Placeholder(_) => {
+            return Err("placeholder objects cannot be created from commands".into());
+        }
     };
     let id = match session.exec(AddObject {
         name,

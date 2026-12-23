@@ -108,8 +108,8 @@ pub use noise::{
 };
 pub use object::Object;
 pub use payload::{
-    DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState, ResizeMode, Rgba,
-    Svg, Text, TextAlign, TextRunStyle, TextSpan, VectorPath, normalize_open_url,
+    DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState, Placeholder,
+    ResizeMode, Rgba, Svg, Text, TextAlign, TextRunStyle, TextSpan, VectorPath, normalize_open_url,
     sanitize_embedded_url,
 };
 pub use scheduled_tasks::{

@@ -1687,6 +1687,31 @@ pub fn normalize_open_url(raw: &str) -> String {
     }
 }
 
+/// Visible stand-in for an object or node that could not be fully recovered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placeholder {
+    pub width: f32,
+    pub height: f32,
+    pub reason: String,
+    pub original_kind: String,
+    pub recovery_path: Option<String>,
+}
+
+impl Placeholder {
+    pub const DEFAULT_WIDTH: f32 = 160.0;
+    pub const DEFAULT_HEIGHT: f32 = 100.0;
+
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            width: Self::DEFAULT_WIDTH,
+            height: Self::DEFAULT_HEIGHT,
+            reason: reason.into(),
+            original_kind: String::new(),
+            recovery_path: None,
+        }
+    }
+}
+
 /// Kind-specific data addressed by [`crate::PayloadId`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Payload {
@@ -1708,6 +1733,7 @@ pub enum Payload {
     Line(Line),
     Node(crate::data::NodePayload),
     Flow(crate::data::Flow),
+    Placeholder(Placeholder),
 }
 
 impl Payload {
@@ -1731,6 +1757,7 @@ impl Payload {
             Payload::Line(line) => line.size(),
             Payload::Node(node) => Vec2::new(node.width, node.height),
             Payload::Flow(_) => Vec2::ZERO,
+            Payload::Placeholder(placeholder) => Vec2::new(placeholder.width, placeholder.height),
         }
     }
 
@@ -1751,7 +1778,8 @@ impl Payload {
             | Payload::Draw(_)
             | Payload::Line(_)
             | Payload::Node(_)
-            | Payload::Flow(_) => None,
+            | Payload::Flow(_)
+            | Payload::Placeholder(_) => None,
             Payload::Image(image) => Some(image.asset),
             Payload::Svg(svg) => Some(svg.asset),
         }
@@ -1777,7 +1805,8 @@ impl Payload {
             | Payload::Draw(_)
             | Payload::Line(_)
             | Payload::Node(_)
-            | Payload::Flow(_) => {}
+            | Payload::Flow(_)
+            | Payload::Placeholder(_) => {}
         }
     }
 
@@ -1801,7 +1830,8 @@ impl Payload {
             | Payload::ComicGrid(_)
             | Payload::Frame(_)
             | Payload::Group(_)
-            | Payload::Node(_) => ResizeMode::FrameBounds,
+            | Payload::Node(_)
+            | Payload::Placeholder(_) => ResizeMode::FrameBounds,
         }
     }
 
@@ -1841,7 +1871,8 @@ impl Payload {
             | Payload::CopyFiles(_)
             | Payload::AsciiArtboard(_)
             | Payload::ComicGrid(_)
-            | Payload::Frame(_) => Some(DimensionAxes {
+            | Payload::Frame(_)
+            | Payload::Placeholder(_) => Some(DimensionAxes {
                 width: true,
                 height: true,
             }),
@@ -1877,7 +1908,8 @@ impl Payload {
             | Payload::Frame(_)
             | Payload::Group(_)
             | Payload::Node(_)
-            | Payload::Flow(_) => false,
+            | Payload::Flow(_)
+            | Payload::Placeholder(_) => false,
         }
     }
 
@@ -1908,6 +1940,10 @@ impl Payload {
             Payload::Frame(frame) => frame.set_frame_size(width, height),
             Payload::Group(group) => group.set_frame_size(width, height),
             Payload::Node(node) => node.set_frame_size(width, height),
+            Payload::Placeholder(placeholder) => {
+                placeholder.width = width.max(MIN_FRAME_EXTENT);
+                placeholder.height = height.max(MIN_FRAME_EXTENT);
+            }
             Payload::Path(_)
             | Payload::Image(_)
             | Payload::Svg(_)
@@ -1996,7 +2032,7 @@ impl Payload {
                 );
             }
             Payload::Flow(flow) => flow.scale_parameters(factor),
-            Payload::Image(_) | Payload::Svg(_) | Payload::Group(_) => {}
+            Payload::Image(_) | Payload::Svg(_) | Payload::Group(_) | Payload::Placeholder(_) => {}
         }
     }
 

@@ -654,6 +654,7 @@ impl Editor {
         self.session.select_set(package.selection);
         self.copy_files.needs_initial_scan = true;
         self.doc_io.status = None;
+        let package_recovery = package.recovery;
 
         if let Some(manifest) = recovery_manifest {
             self.session.mark_dirty();
@@ -665,6 +666,9 @@ impl Editor {
                 format!("Recovered unsaved changes for {}", manifest.display_name),
                 cx,
             );
+            if package_recovery.has_abnormalities() {
+                self.open_package_recovery_modal(package_recovery);
+            }
             cx.notify();
             return;
         }
@@ -694,6 +698,9 @@ impl Editor {
                     self.show_toast(SnackbarKind::Info, "Imported legacy v4 file", cx);
                 }
             }
+        }
+        if package_recovery.has_abnormalities() {
+            self.open_package_recovery_modal(package_recovery);
         }
         cx.notify();
     }

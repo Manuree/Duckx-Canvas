@@ -2,7 +2,7 @@
 
 > Looking for the desktop application guide? See the **[Desktop (GUI) User Guide](GUI.md)**.
 
-`duckx-cli` is the headless command-line tool and stdio Model Context Protocol (MCP) server for **Duckx Canvas**. It creates, inspects, queries, lints, edits, lays out, rasterizes, exports, and evaluates `.duckx` v3 packages (and still opens v2 files) and image-processing node graphs directly via `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU window or GUI dependency. Saving writes v3.
+`duckx-cli` is the headless command-line tool and stdio Model Context Protocol (MCP) server for **Duckx Canvas**. It creates, inspects, queries, lints, edits, lays out, rasterizes, exports, and evaluates `.duckx` v3 packages (and still opens v2 files) and image-processing node graphs directly via `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU window or GUI dependency. Saving writes v3. Opening a damaged package recovers what it can and returns a `recovery` report from `inspect --json` and MCP `document.open`; Save writes the repaired v3 package and keeps raw damaged data under `recovery/`.
 
 ---
 

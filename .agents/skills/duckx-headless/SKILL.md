@@ -5,7 +5,7 @@ description: Create, edit, lay out, lint, render, and export Duckx Canvas (.duck
 
 # Duckx Headless — CLI & MCP Workflow
 
-`duckx-cli` manipulates `.duckx` v3 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency. Version-2 files still open; saving writes v3.
+`duckx-cli` manipulates `.duckx` v3 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency. Version-2 files still open; saving writes v3. Damaged packages open through the same recovery loader as the desktop app: `inspect --json` and MCP `document.open` include a `recovery` report, and Save keeps unrecovered bytes under `recovery/`.
 
 ## 1. Interfaces
 

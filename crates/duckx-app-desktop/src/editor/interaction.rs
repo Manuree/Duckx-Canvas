@@ -496,6 +496,10 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.package_recovery.open {
+            self.close_package_recovery_modal(cx);
+            return;
+        }
         if self.text_translate.modal_open {
             self.close_text_translate_modal(cx);
             return;

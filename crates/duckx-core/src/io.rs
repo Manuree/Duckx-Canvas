@@ -6,7 +6,9 @@
 //! and recomputable `cache/`). Version-2 packages remain readable via
 //! `duckx_core::io_v2` and are rewritten as v3 on save. Unknown JSON fields
 //! and unknown zip entries are rejected strictly so a newer package is never
-//! opened with data stripped out.
+//! opened with data stripped out. Damaged packages are recovered in place:
+//! unreadable items become placeholders, raw bytes are kept under `recovery/`,
+//! and [`LoadedPackage::recovery`] reports what was repaired.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -19,7 +21,6 @@ use duckx_geom::{
     AnchorKind, FillRule, PathAnchor, PathData, StrokeAlign, StrokeCap, StrokeJoin, SubPath,
 };
 use serde::{Deserialize, Serialize};
-use zip::ZipArchive;
 
 use crate::data::{
     AsciiArtboard, Bookmark, CodeBlock, ComicGrid, ComicNode, CopyFiles, CopyFilesMode,
@@ -31,9 +32,7 @@ use crate::data::{
 use crate::io_v2::{
     MANIFEST_PATH, V2OutputSettings, node_from_serde_parts, node_to_serde_parts, read_v2_archive,
 };
-use crate::io_v3::{
-    V3SnapshotData, build_v3_snapshot, read_manifest_version, read_v3_archive, write_v3_to,
-};
+use crate::io_v3::{V3SnapshotData, build_v3_snapshot, read_v3_archive, write_v3_to};
 use crate::legacy::{SkipReason, SkippedObject, load_legacy_v4};
 use crate::math::{Transform2D, Vec2};
 use crate::{AssetId, ObjectId};
@@ -153,6 +152,7 @@ pub struct LoadedPackage {
     pub selection: Vec<ObjectId>,
     pub meta: Option<DocumentMeta>,
     pub origin: PackageOrigin,
+    pub recovery: crate::recovery::RecoveryReport,
 }
 
 /// Immutable, `Send`-safe save snapshot capturing `.duckx` v3 JSON files and `Arc<[u8]>` asset handles.
@@ -328,32 +328,38 @@ fn fill_missing_original_names(document: &mut Document) {
 
 /// Reads a version-3, version-2, or legacy version-4 `.duckx` archive.
 pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    if archive.index_for_name(MANIFEST_PATH).is_some() {
-        let version = read_manifest_version(&mut archive)?;
+    let mut recovery = crate::recovery::RecoveryReport::default();
+    let scanned = crate::recovery::scan_zip_package(bytes, &mut recovery)?;
+    if scanned.files.contains_key(MANIFEST_PATH) || crate::recovery::looks_like_v3(&scanned.files) || crate::recovery::looks_like_v2(&scanned.files)
+    {
+        let version = detect_package_version(&scanned, &mut recovery)?;
         let (mut document, view, selection, meta, origin) = match version {
             3 => {
-                let (document, view, selection, meta) = read_v3_archive(&mut archive)?;
+                let (document, view, selection, meta) = read_v3_archive(&scanned, &mut recovery)?;
                 (document, view, selection, meta, PackageOrigin::V3)
             }
             2 => {
-                let (document, view, selection, meta) = read_v2_archive(&mut archive)?;
+                let (document, view, selection, meta) = read_v2_archive(&scanned, &mut recovery)?;
                 (document, view, selection, meta, PackageOrigin::V2)
             }
+            other if other > 3 => return Err(IoError::Invalid("unsupported version")),
             _ => return Err(IoError::Invalid("unsupported version")),
         };
         fill_missing_original_names(&mut document);
-        crate::io_v3::resolve_image_input_sources(&mut document);
+        crate::io_v3::resolve_image_input_sources_with_report(&mut document, &mut recovery);
+        for (path, data) in scanned.recovery_entries {
+            document.set_recovery_entry(path, Some(std::sync::Arc::from(data)));
+        }
         return Ok(LoadedPackage {
             document,
             view: view.map(LoadedView::WorldCenter),
             selection,
             meta,
             origin,
+            recovery,
         });
     }
-    if archive.index_for_name(LEGACY_MANIFEST_PATH).is_some() {
-        drop(archive);
+    if scanned.files.contains_key(LEGACY_MANIFEST_PATH) {
         let import = load_legacy_v4(bytes)?;
         let view = match (import.canvas_pan, import.canvas_zoom) {
             (Some(pan), Some(zoom)) => Some(LoadedView::LegacyScreenPan {
@@ -373,9 +379,61 @@ pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
                 skipped_link_relationships: import.skipped_link_relationships,
                 skipped_frames: import.skipped_frames,
             }),
+            recovery,
         });
     }
     Err(IoError::Invalid("missing manifest.json"))
+}
+
+fn detect_package_version(
+    scanned: &crate::recovery::ScannedPackage,
+    recovery: &mut crate::recovery::RecoveryReport,
+) -> Result<u32, IoError> {
+    if let Some(bytes) = scanned.files.get(MANIFEST_PATH) {
+        match serde_json::from_slice::<serde_json::Value>(bytes) {
+            Ok(value) => {
+                if let Some(format) = value.get("format").and_then(|v| v.as_str())
+                    && format != crate::io_v2::FORMAT
+                {
+                    return Err(IoError::Invalid("unsupported format"));
+                }
+                if let Some(version) = value.get("version").and_then(|v| v.as_u64()) {
+                    let version = version as u32;
+                    if version > 3 {
+                        return Err(IoError::Invalid("unsupported version"));
+                    }
+                    if version == 2 || version == 3 {
+                        return Ok(version);
+                    }
+                }
+                recovery.push(crate::recovery::RecoveryIssue::new(
+                    "manifest_corrupt",
+                    "manifest.json is missing a usable version; detecting layout",
+                ));
+            }
+            Err(_) => {
+                recovery.push(
+                    crate::recovery::RecoveryIssue::new(
+                        "manifest_corrupt",
+                        "manifest.json is not valid JSON; detecting layout",
+                    )
+                    .with_path(MANIFEST_PATH),
+                );
+            }
+        }
+    } else {
+        recovery.push(
+            crate::recovery::RecoveryIssue::new("manifest_missing", "manifest.json is missing")
+                .with_path(MANIFEST_PATH),
+        );
+    }
+    if crate::recovery::looks_like_v3(&scanned.files) {
+        Ok(3)
+    } else if crate::recovery::looks_like_v2(&scanned.files) {
+        Ok(2)
+    } else {
+        Err(IoError::Invalid("missing manifest.json"))
+    }
 }
 
 /// Reads and decodes a `.duckx` package (v3, v2, or legacy v4) from disk.
@@ -752,6 +810,26 @@ pub(crate) enum FilePayload {
         #[serde(default)]
         style: crate::io_flow::FileFlowStyle,
     },
+    Placeholder {
+        #[serde(default = "default_placeholder_width")]
+        width: f32,
+        #[serde(default = "default_placeholder_height")]
+        height: f32,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        original_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_path: Option<String>,
+    },
+}
+
+fn default_placeholder_width() -> f32 {
+    crate::data::Placeholder::DEFAULT_WIDTH
+}
+
+fn default_placeholder_height() -> f32 {
+    crate::data::Placeholder::DEFAULT_HEIGHT
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -829,10 +907,9 @@ where
             let asset = match image_asset {
                 Some(hex) => {
                     let parsed = parse_asset_name(&hex)?;
-                    if !has_asset(parsed) {
-                        return Err(IoError::Invalid("missing asset"));
+                    if has_asset(parsed) {
+                        used_assets.insert(parsed);
                     }
-                    used_assets.insert(parsed);
                     Some(parsed)
                 }
                 None => None,
@@ -1174,10 +1251,9 @@ where
             opacity,
         } => {
             let asset = parse_asset_name(&asset)?;
-            if !has_asset(asset) {
-                return Err(IoError::Invalid("missing asset"));
+            if has_asset(asset) {
+                used_assets.insert(asset);
             }
-            used_assets.insert(asset);
             Payload::Image(crate::Image {
                 asset,
                 width,
@@ -1196,10 +1272,9 @@ where
             url,
         } => {
             let asset = parse_asset_name(&asset)?;
-            if !has_asset(asset) {
-                return Err(IoError::Invalid("missing asset"));
+            if has_asset(asset) {
+                used_assets.insert(asset);
             }
-            used_assets.insert(asset);
             Payload::Svg(crate::Svg {
                 asset,
                 width,
@@ -1758,6 +1833,19 @@ where
                 .map_err(|_| IoError::Invalid("flow target is not an id token"))?;
             Payload::Flow(crate::io_flow::flow_from_parts(start, end, style))
         }
+        FilePayload::Placeholder {
+            width,
+            height,
+            reason,
+            original_kind,
+            recovery_path,
+        } => Payload::Placeholder(crate::data::Placeholder {
+            width: crate::recovery::usable_size(width, crate::data::Placeholder::DEFAULT_WIDTH),
+            height: crate::recovery::usable_size(height, crate::data::Placeholder::DEFAULT_HEIGHT),
+            reason,
+            original_kind,
+            recovery_path,
+        }),
     };
     Ok(payload)
 }
@@ -1940,6 +2028,13 @@ impl From<Payload> for FilePayload {
                     style: crate::io_flow::style_to_file(&flow),
                 }
             }
+            Payload::Placeholder(placeholder) => FilePayload::Placeholder {
+                width: placeholder.width,
+                height: placeholder.height,
+                reason: placeholder.reason,
+                original_kind: placeholder.original_kind,
+                recovery_path: placeholder.recovery_path,
+            },
             Payload::Line(line) => FilePayload::Line {
                 from: [line.from.x, line.from.y],
                 to: [line.to.x, line.to.y],
@@ -2253,7 +2348,7 @@ mod tests {
     use crate::math::Vec2;
     use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
-    use zip::{CompressionMethod, ZipWriter};
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
     fn find_by_name(doc: &Document, name: &str) -> ObjectId {
         doc.iter_objects()
@@ -3131,18 +3226,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_zip_entry_is_rejected() {
+    fn unknown_zip_entry_is_kept_when_path_is_safe() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
         let (_, mut files) = split_v2_package(&saved);
         files.push(("extra/junk.txt".to_string(), b"hi".to_vec()));
         let edited = pack_v2_package(&files);
-        let err = load_duckx(&edited).unwrap_err();
-        assert_eq!(err.to_string(), "unknown zip entry");
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded.document.extra_archive_entries().contains_key("extra/junk.txt"));
     }
 
     #[test]
-    fn asset_hash_mismatch_is_rejected() {
+    fn asset_hash_mismatch_is_recovered() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
         let (_, mut files) = split_v2_package(&saved);
@@ -3152,8 +3247,8 @@ mod tests {
             }
         }
         let edited = pack_v2_package(&files);
-        let err = load_duckx(&edited).unwrap_err();
-        assert_eq!(err.to_string(), "asset hash does not match its path");
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded.recovery.has_abnormalities());
     }
 
     fn split_v2_package(pkg: &[u8]) -> (Vec<String>, Vec<(String, Vec<u8>)>) {
@@ -5137,7 +5232,157 @@ mod tests {
             }
         }
         let edited = pack_v2_package(&files);
-        let err = load_duckx(&edited).unwrap_err();
-        assert_eq!(err.to_string(), "bad asset name");
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded.recovery.issues.iter().any(|issue| issue.code == "asset_renamed"));
+    }
+
+    #[test]
+    fn unreadable_zip_still_fails_to_open() {
+        let err = load_duckx_package(b"not a zip").unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn counts_mismatch_opens_and_reports() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "manifest.json", |value| {
+            value["counts"]["objects"] = serde_json::json!(99);
+        });
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "manifest_counts_mismatch"));
+        assert!(loaded.document.object_count() > 0);
+    }
+
+    #[test]
+    fn missing_object_in_order_becomes_placeholder() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        let removed = files
+            .iter()
+            .find(|(name, _)| name.starts_with("objects/") && name.ends_with(".json"))
+            .map(|(name, _)| name.clone())
+            .expect("object file");
+        let key = removed
+            .rsplit('_')
+            .next()
+            .unwrap()
+            .trim_end_matches(".json")
+            .to_string();
+        files.retain(|(name, _)| name != &removed);
+        let edited = pack_v2_package(&files);
+        let loaded = load_duckx_package(&edited).unwrap();
+        let id = loaded.document.object_by_key(&key).expect("placeholder key");
+        assert!(matches!(
+            loaded.document.object_payload(id),
+            Some(crate::Payload::Placeholder(_))
+        ));
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "missing_object"));
+    }
+
+    #[test]
+    fn unreferenced_asset_is_reported_and_kept_on_save() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        files.push((
+            "assets/orphan_aaaaaaaaaaaaaaaa.png".to_string(),
+            b"orphan-bytes".to_vec(),
+        ));
+        let edited = pack_v2_package(&files);
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(!loaded.recovery.unreferenced_assets.is_empty());
+        let resaved = save_duckx(&loaded.document).unwrap();
+        let (names, _) = split_v2_package(&resaved);
+        assert!(names.iter().any(|name| name.starts_with("assets/")));
+        assert!(loaded.document.pinned_assets().len() >= 1);
+    }
+
+    #[test]
+    fn save_after_recovery_keeps_raw_damage_under_recovery() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        if let Some((_, bytes)) = files
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("objects/") && name.ends_with(".json"))
+        {
+            *bytes = b"{not-json".to_vec();
+        }
+        let edited = pack_v2_package(&files);
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(!loaded.document.recovery_entries().is_empty());
+        let resaved = save_duckx(&loaded.document).unwrap();
+        let (names, _) = split_v2_package(&resaved);
+        assert!(names.iter().any(|name| name.starts_with("recovery/")));
+        let reloaded = load_duckx_package(&resaved).unwrap();
+        assert!(reloaded.document.iter_objects().any(|(_, object)| {
+            matches!(
+                reloaded.document.payload(object.payload()),
+                Some(crate::Payload::Placeholder(_))
+            )
+        }));
+    }
+
+    #[test]
+    fn missing_canvas_rebuilds_order() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        files.retain(|(name, _)| name != "canvas.json");
+        let edited = pack_v2_package(&files);
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded.document.object_count() > 0);
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "canvas_missing"));
+    }
+
+    #[test]
+    fn newer_than_v3_still_fails() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "manifest.json", |value| {
+            value["version"] = serde_json::json!(4);
+        });
+        let err = load_duckx_package(&edited).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported version");
+    }
+
+    #[test]
+    fn wrong_format_still_fails() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let edited = rewrite_v2_json(&saved, "manifest.json", |value| {
+            value["format"] = serde_json::json!("other");
+        });
+        let err = load_duckx_package(&edited).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported format");
+    }
+
+    #[test]
+    fn unsafe_zip_path_is_skipped() {
+        let (doc, _, _) = sample();
+        let saved = save_duckx(&doc).unwrap();
+        let (_, mut files) = split_v2_package(&saved);
+        files.push(("../escape.txt".to_string(), b"nope".to_vec()));
+        let edited = pack_v2_package(&files);
+        let loaded = load_duckx_package(&edited).unwrap();
+        assert!(loaded
+            .recovery
+            .issues
+            .iter()
+            .any(|issue| issue.code == "unsafe_zip_path"));
     }
 }

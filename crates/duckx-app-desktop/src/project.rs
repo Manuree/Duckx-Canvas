@@ -397,8 +397,15 @@ pub fn project_with_documents(
                         .and_then(|map| map.get(&image.asset))
                         .cloned();
                 }
+                let broken = tex.is_none()
+                    && (session.document().asset_bytes(image.asset).is_none()
+                        || session.document().missing_asset_name(id).is_some());
                 let (placeholder_stroke, placeholder_stroke_w) = if tex.is_none() {
-                    (docs.image_loading_border, 1.0)
+                    if broken {
+                        (docs.image_loading_border, 2.0)
+                    } else {
+                        (docs.image_loading_border, 1.0)
+                    }
                 } else {
                     (Color::TRANSPARENT, 0.0)
                 };
@@ -1010,6 +1017,25 @@ pub fn project_with_documents(
                 None,
                 None,
             ),
+            Payload::Placeholder(_) => (
+                image_fill,
+                6.0,
+                docs.image_loading_border,
+                1.5,
+                true,
+                8.0,
+                6.0,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         let placed = place_box(viewport, object.transform(), payload.size());
         let radius: f32 = if placed.rotation_degrees.abs() < 0.05 {
@@ -1086,7 +1112,8 @@ pub fn project_with_documents(
             | Payload::Frame(_)
             | Payload::Group(_)
             | Payload::Node(_)
-            | Payload::Flow(_) => None,
+            | Payload::Flow(_)
+            | Payload::Placeholder(_) => None,
         };
         let loading = if image.is_none()
             && let Payload::Image(img) = &payload

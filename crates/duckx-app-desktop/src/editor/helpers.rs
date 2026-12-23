@@ -97,6 +97,7 @@ pub(super) fn object_info_details(
         Some(Payload::Group(_)) => "Group",
         Some(Payload::Node(n)) => n.kind().default_title(),
         Some(Payload::Flow(_)) => "Flow",
+        Some(Payload::Placeholder(_)) => "Damaged object",
         None => "Object",
     };
     let display_name = payload_display_name(payload).unwrap_or_else(|| object.name().to_string());

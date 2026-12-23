@@ -1068,8 +1068,24 @@ pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
         Payload::Svg(_) | Payload::Group(_) => Cow::Borrowed(OBJECT_OUT),
         Payload::Frame(_) | Payload::Flow(_) => Cow::Borrowed(&[]),
         Payload::Node(node) => node_socket_defs(&node.params),
+        Payload::Placeholder(_) => Cow::Borrowed(PLACEHOLDER_SOCKETS),
     }
 }
+
+const PLACEHOLDER_SOCKETS: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Any),
+    s_out(SocketKey::IMAGE, SocketType::Any),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+    s_out(SocketKey::NAME, SocketType::Text),
+    s_out(SocketKey::OBJECT, SocketType::Object),
+    s_in(SocketKey::INPUT, SocketType::Any),
+    s_out(SocketKey::OUTPUT, SocketType::Any),
+    s_in(SocketKey::A, SocketType::Any),
+    s_in(SocketKey::B, SocketType::Any),
+    s_out(SocketKey::RESULT, SocketType::Any),
+    s_in(SocketKey::VALUE, SocketType::Any),
+];
 
 /// Schema for a specific [`NodeParams`] configuration.
 pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
@@ -1184,6 +1200,15 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
 }
 
 pub(crate) fn find_socket(payload: &Payload, key: SocketKey, dir: SocketDir) -> Option<SocketDef> {
+    if matches!(payload, Payload::Placeholder(_)) {
+        return Some(SocketDef {
+            key,
+            ty: SocketType::Any,
+            dir,
+            multi: dir == SocketDir::Out,
+            mask: false,
+        });
+    }
     socket_defs(payload)
         .iter()
         .copied()

@@ -229,6 +229,7 @@ impl Editor {
             || self.chrome.new_doc_modal_open
             || self.chrome.open_doc_modal_open
             || self.frame_sync.has_pending_append()
+            || self.package_recovery.open
             || self.doc_io.file_op.is_some()
             || self.session.active_modal().is_some()
             || self.place_search.is_open()
@@ -265,7 +266,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn fit_objects(&mut self, ids: &[ObjectId]) -> bool {
+    pub(crate) fn fit_objects(&mut self, ids: &[ObjectId]) -> bool {
         let Some(bounds) = union_world_bounds(&self.session, ids) else {
             return false;
         };

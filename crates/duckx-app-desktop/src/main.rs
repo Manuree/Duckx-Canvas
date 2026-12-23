@@ -17,6 +17,7 @@ mod emoji_library;
 mod file_ops;
 mod font_store;
 mod images;
+mod package_recovery_modal;
 mod picker;
 mod pip_native;
 mod pip_window;

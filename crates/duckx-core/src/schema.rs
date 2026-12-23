@@ -20,7 +20,7 @@ use crate::io_v2::{
 use crate::math::Vec2;
 use crate::{ObjectId, PayloadId};
 
-const SUPPORTED_PAYLOAD_KINDS: [&str; 18] = [
+const SUPPORTED_PAYLOAD_KINDS: [&str; 19] = [
     "path",
     "image",
     "svg",
@@ -39,6 +39,7 @@ const SUPPORTED_PAYLOAD_KINDS: [&str; 18] = [
     "line",
     "node",
     "flow",
+    "placeholder",
 ];
 
 /// Returns all canonical `Payload` kind names accepted by [`payload_from_kind_and_json`].
@@ -67,6 +68,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::Line(_) => "line",
         Payload::Node(_) => "node",
         Payload::Flow(_) => "flow",
+        Payload::Placeholder(_) => "placeholder",
     }
 }
 
@@ -273,6 +275,9 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
         "flow" => Ok(Payload::Flow(Flow::new(
             FlowEnd::Canvas(Vec2::ZERO),
             FlowEnd::Canvas(Vec2::new(120.0, 0.0)),
+        ))),
+        "placeholder" => Ok(Payload::Placeholder(crate::data::Placeholder::new(
+            "Damaged object",
         ))),
         "draw" => Ok(Payload::Draw(Draw {
             strokes: vec![DrawStroke {
