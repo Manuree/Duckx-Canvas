@@ -2355,7 +2355,9 @@ dependencies = [
  "gpui",
  "gpui-duckx-primitives",
  "gpui-duckx-theme",
+ "image",
  "lyon_tessellation",
+ "smallvec",
 ]
 
 [[package]]

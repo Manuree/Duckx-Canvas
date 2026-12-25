@@ -3,7 +3,7 @@
 //! The stage does not own a document. A parent projects world objects into
 //! [`CanvasShape`]s and turns pointer events into operators.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,8 +18,10 @@ use gpui::{
     point, px, quad, size, transparent_black,
 };
 use gpui_duckx_primitives::{resolve_theme, shadow_from_spec, to_hsla};
-use gpui_duckx_theme::{Color, Density, Elevation, ShadowSpec, Theme};
+use gpui_duckx_theme::{Color, Density, Elevation, GridStyle, ShadowSpec, Theme};
+use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use lyon_tessellation::{LineCap, LineJoin};
+use smallvec::SmallVec;
 
 use crate::canvas_ascii::{CanvasAsciiArtboard, render_canvas_ascii_artboard};
 use crate::canvas_comic::{CanvasComicGrid, paint_canvas_comic_grid};
@@ -299,6 +301,22 @@ impl CanvasTextAlign {
 pub struct CanvasGrid {
     pub step: Pixels,
     pub origin: Point<Pixels>,
+    pub style: GridStyle,
+}
+
+impl CanvasGrid {
+    pub fn new(step: Pixels, origin: Point<Pixels>) -> Self {
+        Self {
+            step,
+            origin,
+            style: GridStyle::Lines,
+        }
+    }
+
+    pub fn with_style(mut self, style: GridStyle) -> Self {
+        self.style = style;
+        self
+    }
 }
 
 /// Mouse button behind a [`CanvasPointer`].
@@ -982,7 +1000,7 @@ type PanEndCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type FilesCallback = Rc<dyn Fn(Point<Pixels>, Vec<PathBuf>, &mut Window, &mut App)>;
 
 /// Screen pixels of one base grid cell before the lattice coarsens.
-const MINOR_SCREEN_MIN: f32 = 16.0;
+const MINOR_SCREEN_MIN: f32 = 32.0;
 /// One stronger line for every this many minor divisions.
 const MAJOR_EVERY: i64 = 10;
 const MAX_GRID_STROKES: u128 = 6000;
@@ -990,6 +1008,130 @@ const MAX_GRID_STROKES: u128 = 6000;
 /// light gray, so a low alpha disappears into the page.
 const MINOR_OPACITY: f32 = 0.85;
 const MAJOR_OPACITY: f32 = 1.0;
+
+/// Fixed logical screen radius for dot grid intersections (never scales with zoom).
+const DOT_RADIUS_PX: f32 = 1.5;
+/// Upper bound on baked dot-tile texture edge in device pixels (strictly <= 512 shared-atlas limit).
+const DOT_TILE_MAX_DEV_PX: f32 = 384.0;
+const DOT_TILE_MAX_CELLS: u32 = 10;
+/// When total visible dots are at or below this count, draw rounded quads directly.
+const DOT_DIRECT_THRESHOLD: u128 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DotTileKey {
+    tile_dev_px: u32,
+    cells_per_side: u32,
+    radius_dev_q16: u32,
+    dot_bgra: [u8; 4],
+}
+
+struct CachedDotTile {
+    key: DotTileKey,
+    image: Arc<RenderImage>,
+}
+
+#[derive(Default)]
+struct DotGridTileCache {
+    entry: Option<CachedDotTile>,
+}
+
+impl DotGridTileCache {
+    fn clear(&mut self, window: &mut Window) {
+        if let Some(old) = self.entry.take() {
+            let _ = window.drop_image(old.image);
+        }
+    }
+
+    fn get_or_bake(
+        &mut self,
+        key: DotTileKey,
+        r_dev: f32,
+        window: &mut Window,
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(cached) = self.entry.as_ref()
+            && cached.key == key
+        {
+            return Some(cached.image.clone());
+        }
+        self.clear(window);
+        let bgra = bake_dot_tile_bgra(key.tile_dev_px, key.cells_per_side, r_dev, key.dot_bgra);
+        let buffer =
+            ImageBuffer::<ImageRgba<u8>, _>::from_raw(key.tile_dev_px, key.tile_dev_px, bgra)?;
+        let image = Arc::new(RenderImage::new(
+            SmallVec::<[ImageFrame; 1]>::from_elem(ImageFrame::new(buffer), 1),
+        ));
+        self.entry = Some(CachedDotTile {
+            key,
+            image: image.clone(),
+        });
+        Some(image)
+    }
+}
+
+fn dot_tile_params(minor: f32, scale: f32) -> Option<(u32, u32)> {
+    let step_dev = minor * scale;
+    if !step_dev.is_finite() || step_dev <= 0.0 || step_dev > DOT_TILE_MAX_DEV_PX {
+        return None;
+    }
+    let cells = ((DOT_TILE_MAX_DEV_PX / step_dev).floor() as u32).clamp(1, DOT_TILE_MAX_CELLS);
+    let tile_dev_px = ((cells as f32 * step_dev).round() as u32)
+        .max(1)
+        .min(DOT_TILE_MAX_DEV_PX as u32);
+    Some((cells, tile_dev_px))
+}
+
+fn bake_dot_tile_bgra(
+    tile_dev_px: u32,
+    cells_per_side: u32,
+    r_dev: f32,
+    dot_bgra: [u8; 4],
+) -> Vec<u8> {
+    let size_px = tile_dev_px as usize;
+    let total = size_px * size_px * 4;
+    let mut bgra = Vec::with_capacity(total);
+    // Pre-fill transparent pixels with the dot's RGB so bilinear sampling never produces dark halos.
+    let fill_px = [dot_bgra[0], dot_bgra[1], dot_bgra[2], 0];
+    for _ in 0..(size_px * size_px) {
+        bgra.extend_from_slice(&fill_px);
+    }
+    if tile_dev_px == 0 || cells_per_side == 0 || dot_bgra[3] == 0 {
+        return bgra;
+    }
+    let cell_texels = tile_dev_px as f32 / cells_per_side as f32;
+    let half_pad = (r_dev + 1.0).ceil() as i32;
+    let max_coord = tile_dev_px as i32 - 1;
+    let base_alpha = dot_bgra[3] as f32;
+    for iy in 0..cells_per_side {
+        let cy = (iy as f32 + 0.5) * cell_texels;
+        let y0 = (cy.floor() as i32 - half_pad).max(0);
+        let y1 = (cy.ceil() as i32 + half_pad).min(max_coord);
+        for ix in 0..cells_per_side {
+            let cx = (ix as f32 + 0.5) * cell_texels;
+            let x0 = (cx.floor() as i32 - half_pad).max(0);
+            let x1 = (cx.ceil() as i32 + half_pad).min(max_coord);
+            for py in y0..=y1 {
+                let dy = py as f32 + 0.5 - cy;
+                let row = py as usize * size_px;
+                for px_i in x0..=x1 {
+                    let dx = px_i as f32 + 0.5 - cx;
+                    let dist = dx.hypot(dy);
+                    let cov = (r_dev + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (cov * base_alpha).round() as u8;
+                        let idx = (row + px_i as usize) * 4;
+                        bgra[idx + 3] = bgra[idx + 3].max(a);
+                    }
+                }
+            }
+        }
+    }
+    bgra
+}
+
+fn color_to_bgra_bytes(color: Color) -> [u8; 4] {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [ch(color.b), ch(color.g), ch(color.r), ch(color.a)]
+}
 
 struct PanGesture {
     active: bool,
@@ -1255,17 +1397,111 @@ fn paint_grid(
     grid: CanvasGrid,
     color: Color,
     bg: Color,
+    dot_cache: &RefCell<DotGridTileCache>,
     window: &mut Window,
 ) {
     let Some(lattice) = grid_lattice(grid, bounds.size) else {
+        dot_cache.borrow_mut().clear(window);
         return;
     };
-    let minor_color = color.opacity(MINOR_OPACITY).over(bg);
-    let major_color = color.opacity(MAJOR_OPACITY).over(bg);
     let ox = grid.origin.x.as_f32();
     let oy = grid.origin.y.as_f32();
     let left = bounds.origin.x.as_f32();
     let top = bounds.origin.y.as_f32();
+
+    if grid.style == GridStyle::Dots {
+        let dot_color = color.opacity(MAJOR_OPACITY).over(bg);
+        let dot_bgra = color_to_bgra_bytes(dot_color);
+        if dot_bgra[3] == 0 {
+            dot_cache.borrow_mut().clear(window);
+            return;
+        }
+        let cols = (lattice.x1 - lattice.x0 + 1).max(0) as u128;
+        let rows = (lattice.y1 - lattice.y0 + 1).max(0) as u128;
+        let total_dots = cols.saturating_mul(rows);
+        let scale = window.scale_factor().max(0.5);
+
+        if total_dots > DOT_DIRECT_THRESHOLD
+            && let Some((cells_per_side, tile_dev_px)) = dot_tile_params(lattice.minor, scale)
+        {
+            let r_dev = DOT_RADIUS_PX * scale;
+            let key = DotTileKey {
+                tile_dev_px,
+                cells_per_side,
+                radius_dev_q16: (r_dev * 65536.0).round() as u32,
+                dot_bgra,
+            };
+            if let Some(image) = dot_cache.borrow_mut().get_or_bake(key, r_dev, window) {
+                let k = cells_per_side as i64;
+                let tx0 = (lattice.x0 - 1).div_euclid(k);
+                let tx1 = (lattice.x1 + 1).div_euclid(k);
+                let ty0 = (lattice.y0 - 1).div_euclid(k);
+                let ty1 = (lattice.y1 + 1).div_euclid(k);
+                let tile_logical = cells_per_side as f32 * lattice.minor;
+                let half_minor = lattice.minor * 0.5;
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for ty in ty0..=ty1 {
+                        let y = top + oy + (ty * k) as f32 * lattice.minor - half_minor;
+                        for tx in tx0..=tx1 {
+                            let x = left + ox + (tx * k) as f32 * lattice.minor - half_minor;
+                            let tile_bounds = Bounds {
+                                origin: point(px(x), px(y)),
+                                size: size(px(tile_logical), px(tile_logical)),
+                            };
+                            let _ = window.paint_image(
+                                tile_bounds,
+                                tile_bounds,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    }
+                });
+                return;
+            }
+        }
+
+        dot_cache.borrow_mut().clear(window);
+        let r = DOT_RADIUS_PX;
+        let d = r * 2.0;
+        let min_x = left - r - 1.0;
+        let max_x = left + bounds.size.width.as_f32() + r + 1.0;
+        let min_y = top - r - 1.0;
+        let max_y = top + bounds.size.height.as_f32() + r + 1.0;
+        let hsla = to_hsla(dot_color);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for iy in (lattice.y0 - 1)..=(lattice.y1 + 1) {
+                let cy = top + oy + iy as f32 * lattice.minor;
+                if cy < min_y || cy > max_y {
+                    continue;
+                }
+                for ix in (lattice.x0 - 1)..=(lattice.x1 + 1) {
+                    let cx = left + ox + ix as f32 * lattice.minor;
+                    if cx < min_x || cx > max_x {
+                        continue;
+                    }
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(cx - r), px(cy - r)),
+                            size: size(px(d), px(d)),
+                        },
+                        px(r),
+                        hsla,
+                        Edges::default(),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+            }
+        });
+        return;
+    }
+
+    dot_cache.borrow_mut().clear(window);
+    let minor_color = color.opacity(MINOR_OPACITY).over(bg);
+    let major_color = color.opacity(MAJOR_OPACITY).over(bg);
 
     for index in lattice.x0..=lattice.x1 {
         let x = px((left + ox + index as f32 * lattice.minor).round());
@@ -1369,6 +1605,12 @@ impl RenderOnce for CanvasStage {
             active: false,
             last: point(px(0.0), px(0.0)),
         });
+        let dot_cache = window
+            .use_keyed_state("canvas-dot-grid-tile-cache", cx, |_, _| {
+                Rc::new(RefCell::new(DotGridTileCache::default()))
+            })
+            .read(cx)
+            .clone();
         let panning = pan_gesture.read(cx).active;
 
         let has_split_layers = paint_shapes.iter().any(|s| {
@@ -1420,7 +1662,9 @@ impl RenderOnce for CanvasStage {
                             BorderStyle::default(),
                         ));
                         if let Some(grid) = grid {
-                            paint_grid(bounds, grid, grid_color, bg_color, window);
+                            paint_grid(bounds, grid, grid_color, bg_color, &dot_cache, window);
+                        } else {
+                            dot_cache.borrow_mut().clear(window);
                         }
                         if let Some(split_at) = split {
                             paint_shape_batch(
@@ -1484,7 +1728,9 @@ impl RenderOnce for CanvasStage {
                             BorderStyle::default(),
                         ));
                         if let Some(grid) = grid {
-                            paint_grid(bounds, grid, grid_color, bg_color, window);
+                            paint_grid(bounds, grid, grid_color, bg_color, &dot_cache, window);
+                        } else {
+                            dot_cache.borrow_mut().clear(window);
                         }
                     },
                 )
@@ -2866,16 +3112,13 @@ mod tests {
     }
 
     #[test]
-    fn grid_coarsens_until_lines_are_at_least_16px_and_keeps_world_zero() {
+    fn grid_coarsens_until_lines_are_at_least_32px_and_keeps_world_zero() {
         let lattice = grid_lattice(
-            CanvasGrid {
-                step: px(8.0),
-                origin: point(px(0.0), px(0.0)),
-            },
-            size(px(160.0), px(16.0)),
+            CanvasGrid::new(px(8.0), point(px(0.0), px(0.0))),
+            size(px(320.0), px(32.0)),
         )
         .unwrap();
-        assert!((lattice.minor - 16.0).abs() < 0.01);
+        assert!((lattice.minor - 32.0).abs() < 0.01);
         assert_eq!(lattice.x0, 0);
         assert_eq!(lattice.x1, 10);
         assert_eq!(0_i64.rem_euclid(MAJOR_EVERY), 0);
@@ -2884,16 +3127,56 @@ mod tests {
     #[test]
     fn grid_index_zero_stays_on_the_world_origin_when_the_view_is_shifted() {
         let lattice = grid_lattice(
-            CanvasGrid {
-                step: px(20.0),
-                origin: point(px(40.0), px(10.0)),
-            },
-            size(px(100.0), px(40.0)),
+            CanvasGrid::new(px(40.0), point(px(80.0), px(10.0))),
+            size(px(200.0), px(40.0)),
         )
         .unwrap();
-        assert!((lattice.minor - 20.0).abs() < 0.01);
+        assert!((lattice.minor - 40.0).abs() < 0.01);
         assert_eq!(lattice.x0, -2);
-        assert!((40.0 + lattice.x0 as f32 * lattice.minor).abs() < 0.01);
+        assert!((80.0 + lattice.x0 as f32 * lattice.minor).abs() < 0.01);
+    }
+
+    #[test]
+    fn dot_tile_params_stays_within_shared_atlas_and_falls_back_when_zoomed_in() {
+        let (cells, tile_px) = dot_tile_params(32.0, 1.0).expect("tile at 1x");
+        assert_eq!(cells, 10);
+        assert_eq!(tile_px, 320);
+        assert!(tile_px <= DOT_TILE_MAX_DEV_PX as u32);
+
+        let (cells_2x, tile_px_2x) = dot_tile_params(32.0, 2.0).expect("tile at 2x");
+        assert_eq!(cells_2x, 6);
+        assert_eq!(tile_px_2x, 384);
+        assert!(tile_px_2x <= DOT_TILE_MAX_DEV_PX as u32);
+
+        assert!(dot_tile_params(400.0, 1.0).is_none());
+        assert!(dot_tile_params(0.0, 1.0).is_none());
+        assert!(dot_tile_params(f32::NAN, 1.0).is_none());
+    }
+
+    #[test]
+    fn bake_dot_tile_bgra_places_opaque_dots_at_cell_centers_with_transparent_haloless_borders() {
+        let dot = [0x33, 0x22, 0x11, 0xff];
+        let tile = 64u32;
+        let bgra = bake_dot_tile_bgra(tile, 2, 1.5, dot);
+        assert_eq!(bgra.len(), (tile * tile * 4) as usize);
+
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * tile + x) * 4) as usize;
+            [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]]
+        };
+
+        // Borders are transparent with matching RGB (no bilinear dark halo).
+        assert_eq!(px_at(0, 0), [dot[0], dot[1], dot[2], 0]);
+        assert_eq!(px_at(tile - 1, 0), [dot[0], dot[1], dot[2], 0]);
+        assert_eq!(px_at(0, tile - 1), [dot[0], dot[1], dot[2], 0]);
+        assert_eq!(px_at(tile - 1, tile - 1), [dot[0], dot[1], dot[2], 0]);
+
+        // Cell centers (16, 16) and (48, 48) are solid dots.
+        assert_eq!(px_at(16, 16)[3], 255);
+        assert_eq!(px_at(48, 16)[3], 255);
+        assert_eq!(px_at(16, 48)[3], 255);
+        assert_eq!(px_at(48, 48)[3], 255);
+        assert_eq!(px_at(32, 32)[3], 0);
     }
 
     #[test]

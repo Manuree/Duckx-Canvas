@@ -3162,10 +3162,7 @@ pub fn render_canvas_workspace(app: &StoryApp, cx: &mut Context<StoryApp>) -> Ve
         .active_tool(app.state.canvas_tool.clone())
         .shapes(shapes)
         .selections(selections)
-        .grid(Some(CanvasGrid {
-            step: px(64.0),
-            origin: point(px(0.0), px(0.0)),
-        }))
+        .grid(Some(CanvasGrid::new(px(64.0), point(px(0.0), px(0.0)))))
         .can_undo(app.state.canvas_marks.len() > 1)
         .can_redo(!app.state.canvas_redo.is_empty())
         .on_undo(bind0(cx, |this, _, cx| {

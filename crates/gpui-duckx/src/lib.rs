@@ -29,7 +29,7 @@ pub use gpui_duckx_theme::scale::layout as chrome_layout;
 pub use gpui_duckx_theme::{
     ACCENT_PALETTE, AppConfig, Appearance, CatalogIssue, Color, ColorFill, ColorParseError,
     ControlSizes, Density, Elevation, FrameRuleInputs, FrameSpec, FrameTier, FrameTokens,
-    FrameViolation, GradientStop, LinearGradient, LoadWarning, MAX_GRADIENT_STOPS,
+    FrameViolation, GradientStop, GridStyle, LinearGradient, LoadWarning, MAX_GRADIENT_STOPS,
     MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, Motion, MotionDuration, MotionPreference, NodeTokens,
     ShadowSpec, SocketColors, SocketStackTokens,
     TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeOverride, ThemeOverrides,
@@ -147,7 +147,7 @@ pub mod prelude {
         DEFAULT_SLIDE_DISTANCE_PX, Density, Dialog,
         DialogButton, DialogButtonRole, DialogLevel, Divider, DividerOrientation, Dropdown,
         DropdownItem, DropdownOption, Elevation, FilesystemAssets, FillPreview, Frame,
-        FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, GradientStop, Icon, IconSize,
+        FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, GradientStop, GridStyle, Icon, IconSize,
         IconVariant, InteractionState, Island, LinearGradient, MAX_GRADIENT_STOPS,
         MIN_GRADIENT_STOPS, MONO_FONT_DIR, MONO_FONT_FAMILY, Modal, ModalBackdrop, ModalDrag,
         ModalDragKind, ModalGeometry, Motion, MotionDuration, MotionPreference, NodeTokens,

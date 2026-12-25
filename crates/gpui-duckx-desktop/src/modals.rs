@@ -12,7 +12,9 @@ use gpui_duckx_primitives::{
     Scrollbar, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput,
     resolve_theme, to_hsla,
 };
-use gpui_duckx_theme::{Color, Density, FrameTier, MotionPreference, Theme, TokenValue, layout};
+use gpui_duckx_theme::{
+    Color, Density, FrameTier, GridStyle, MotionPreference, Theme, TokenValue, layout,
+};
 
 use crate::ai_providers::{
     AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps,
@@ -107,6 +109,7 @@ impl Default for SettingsAboutProps {
 pub struct SettingsModalProps {
     pub active_tab: SettingsTab,
     pub show_grid: bool,
+    pub grid_style: GridStyle,
     pub snap_to_grid: bool,
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
@@ -124,6 +127,7 @@ impl Default for SettingsModalProps {
         Self {
             active_tab: SettingsTab::Appearance,
             show_grid: true,
+            grid_style: GridStyle::Lines,
             snap_to_grid: true,
             topbar_recent_enabled: false,
             panel_opacity: 0.85,
@@ -142,6 +146,7 @@ type SettingsTabCallback = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
 type AssetsTabCallback = Rc<dyn Fn(AssetsTab, &mut Window, &mut App)>;
 type BoolCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type FloatCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
+type GridStyleCallback = Rc<dyn Fn(GridStyle, &mut Window, &mut App)>;
 type MotionPreferenceCallback = Rc<dyn Fn(MotionPreference, &mut Window, &mut App)>;
 type ColorCallback = Rc<dyn Fn(Color, &mut Window, &mut App)>;
 type StringCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -159,6 +164,7 @@ pub struct SettingsModal {
     resizable: bool,
     on_tab: Option<SettingsTabCallback>,
     on_toggle_grid: Option<BoolCallback>,
+    on_grid_style: Option<GridStyleCallback>,
     on_toggle_snap: Option<BoolCallback>,
     on_toggle_topbar_recent: Option<BoolCallback>,
     on_panel_opacity: Option<FloatCallback>,
@@ -195,6 +201,7 @@ impl SettingsModal {
             resizable: true,
             on_tab: None,
             on_toggle_grid: None,
+            on_grid_style: None,
             on_toggle_snap: None,
             on_toggle_topbar_recent: None,
             on_panel_opacity: None,
@@ -249,6 +256,14 @@ impl SettingsModal {
 
     pub fn on_toggle_grid(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_toggle_grid = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_grid_style(
+        mut self,
+        cb: impl Fn(GridStyle, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_grid_style = Some(Rc::new(cb));
         self
     }
 
@@ -629,6 +644,25 @@ impl RenderOnce for SettingsModal {
                             sw_grid = sw_grid.on_toggle(move |v, w, cx| cb(v, w, cx));
                         }
 
+                        let mut grid_style_control = SegmentedControl::new(
+                            "set-grid-style",
+                            GridStyle::ALL
+                                .iter()
+                                .map(|s| SegmentedOption::new(s.label()))
+                                .collect(),
+                            props.grid_style.index(),
+                        )
+                        .disabled(!props.show_grid)
+                        .theme(theme.clone())
+                        .density(density);
+                        if let Some(cb) = self.on_grid_style {
+                            grid_style_control = grid_style_control.on_select(move |ix, w, cx| {
+                                if let Some(style) = GridStyle::from_index(ix) {
+                                    cb(style, w, cx);
+                                }
+                            });
+                        }
+
                         let mut sw_snap = Switch::new("set-snap", props.snap_to_grid)
                             .label("Snap objects to grid")
                             .theme(theme.clone())
@@ -683,6 +717,18 @@ impl RenderOnce for SettingsModal {
                             .theme(theme.clone())
                             .density(density)
                             .child(sw_grid)
+                            .child(
+                                Row::new()
+                                    .fill()
+                                    .justify_between()
+                                    .child(
+                                        Text::new("Grid Style")
+                                            .md()
+                                            .primary()
+                                            .theme(theme.clone()),
+                                    )
+                                    .child(grid_style_control),
+                            )
                             .child(sw_snap)
                             .child(sw_topbar_recent)
                             .child(

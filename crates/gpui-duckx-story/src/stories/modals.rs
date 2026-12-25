@@ -177,6 +177,10 @@ pub fn build_settings_modal_widget(
             this.state.settings_props.show_grid = on;
             cx.notify();
         }))
+        .on_grid_style(bind(cx, |this, style, _, cx| {
+            this.state.settings_props.grid_style = style;
+            cx.notify();
+        }))
         .on_toggle_snap(bind(cx, |this, on, _, cx| {
             this.state.settings_props.snap_to_grid = on;
             cx.notify();

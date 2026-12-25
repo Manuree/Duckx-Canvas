@@ -79,6 +79,39 @@ impl MotionPreference {
     }
 }
 
+/// Visual rendering style for the canvas background grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridStyle {
+    /// Minor/major hairline lattice.
+    #[default]
+    Lines,
+    /// Fixed-size dots painted at grid intersections.
+    Dots,
+}
+
+impl GridStyle {
+    pub const ALL: [GridStyle; 2] = [GridStyle::Lines, GridStyle::Dots];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GridStyle::Lines => "Lines",
+            GridStyle::Dots => "Dots",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            GridStyle::Lines => 0,
+            GridStyle::Dots => 1,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+}
+
 /// App-level preferences that are not part of a theme file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -88,6 +121,8 @@ pub struct AppConfig {
     pub topbar_recent_enabled: bool,
     #[serde(default = "default_true")]
     pub show_grid: bool,
+    #[serde(default)]
+    pub grid_style: GridStyle,
     #[serde(default = "default_true")]
     pub snap_enabled: bool,
     #[serde(default = "default_true")]
@@ -108,6 +143,7 @@ impl Default for AppConfig {
             active_theme_id: DEFAULT_THEME.to_string(),
             topbar_recent_enabled: false,
             show_grid: true,
+            grid_style: GridStyle::Lines,
             snap_enabled: true,
             smart_guides: true,
             snap_to_point: true,
@@ -166,6 +202,7 @@ mod tests {
         let cfg = AppConfig::load(&path);
         assert_eq!(cfg.active_theme_id, "builtin:duckx-light");
         assert!(cfg.show_grid);
+        assert_eq!(cfg.grid_style, GridStyle::Lines);
         assert!(cfg.snap_enabled);
         assert!(cfg.smart_guides);
         assert!(cfg.snap_to_point);
@@ -189,6 +226,17 @@ mod tests {
     }
 
     #[test]
+    fn grid_style_index_and_labels() {
+        for (i, style) in GridStyle::ALL.iter().copied().enumerate() {
+            assert_eq!(style.index(), i);
+            assert_eq!(GridStyle::from_index(i), Some(style));
+        }
+        assert_eq!(GridStyle::Lines.label(), "Lines");
+        assert_eq!(GridStyle::Dots.label(), "Dots");
+        assert_eq!(GridStyle::from_index(99), None);
+    }
+
+    #[test]
     fn save_and_load_round_trip_the_active_theme() {
         let dir = std::env::temp_dir().join(format!("duckx-config-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -197,6 +245,7 @@ mod tests {
             active_theme_id: "builtin:duckx-dark".into(),
             topbar_recent_enabled: true,
             show_grid: false,
+            grid_style: GridStyle::Dots,
             snap_enabled: false,
             smart_guides: false,
             snap_to_point: false,
@@ -214,6 +263,7 @@ mod tests {
         assert_eq!(legacy_loaded.active_theme_id, "builtin:duckx-dark");
         assert!(!legacy_loaded.topbar_recent_enabled);
         assert!(legacy_loaded.show_grid);
+        assert_eq!(legacy_loaded.grid_style, GridStyle::Lines);
         assert!(legacy_loaded.snap_enabled);
         assert!(legacy_loaded.smart_guides);
         assert!(legacy_loaded.snap_to_point);

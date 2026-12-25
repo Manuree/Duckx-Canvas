@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::SharedString;
 use gpui_duckx::{
-    AppConfig, Color, FrameTokens, LinearGradient, MotionPreference, SettingsModalProps,
+    AppConfig, Color, FrameTokens, GridStyle, LinearGradient, MotionPreference, SettingsModalProps,
     SettingsTab, Theme, ThemeCatalog, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection,
     ThemeEditorStatus, ThemeEntry, ThemeListItem, ThemeOverride, ThemeOverrides, UserColorPalette,
     save_theme_file, slugify_theme_name,
@@ -38,6 +38,7 @@ pub struct ThemeHost {
     status: Option<ThemeEditorStatus>,
     pub settings_tab: SettingsTab,
     pub show_grid: bool,
+    pub grid_style: GridStyle,
     /// Master snap toggle (gates Smart Guides / Snap to Point / Snap to Grid).
     pub snap_enabled: bool,
     /// Align to edges and centers while snapping.
@@ -91,6 +92,7 @@ impl ThemeHost {
             status: None,
             settings_tab: SettingsTab::Appearance,
             show_grid: config.show_grid,
+            grid_style: config.grid_style,
             snap_enabled: config.snap_enabled,
             smart_guides: config.smart_guides,
             snap_to_point: config.snap_to_point,
@@ -111,6 +113,7 @@ impl ThemeHost {
         SettingsModalProps {
             active_tab: self.settings_tab,
             show_grid: self.show_grid,
+            grid_style: self.grid_style,
             snap_to_grid: self.snap_to_grid,
             topbar_recent_enabled: self.topbar_recent_enabled,
             panel_opacity: self.panel_opacity,
@@ -131,6 +134,11 @@ impl ThemeHost {
 
     pub fn set_show_grid(&mut self, enabled: bool) {
         self.show_grid = enabled;
+        self.remember();
+    }
+
+    pub fn set_grid_style(&mut self, style: GridStyle) {
+        self.grid_style = style;
         self.remember();
     }
 
@@ -471,6 +479,7 @@ impl ThemeHost {
             active_theme_id: self.active_theme_id.clone(),
             topbar_recent_enabled: self.topbar_recent_enabled,
             show_grid: self.show_grid,
+            grid_style: self.grid_style,
             snap_enabled: self.snap_enabled,
             smart_guides: self.smart_guides,
             snap_to_point: self.snap_to_point,
@@ -918,6 +927,7 @@ mod tests {
         {
             let mut host = dir.load_host();
             host.set_show_grid(false);
+            host.set_grid_style(GridStyle::Dots);
             host.set_snap_enabled(false);
             host.set_smart_guides(false);
             host.set_snap_to_point(false);
@@ -928,6 +938,7 @@ mod tests {
 
         let host = dir.load_host();
         assert!(!host.show_grid);
+        assert_eq!(host.grid_style, GridStyle::Dots);
         assert!(!host.snap_enabled);
         assert!(!host.smart_guides);
         assert!(!host.snap_to_point);

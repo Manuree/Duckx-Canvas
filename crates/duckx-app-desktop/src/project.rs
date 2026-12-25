@@ -121,7 +121,7 @@ pub(crate) fn place_box(viewport: Viewport, transform: Transform2D, local: Vec2)
 }
 
 /// Base world spacing of the canvas lattice. Minor lines double when zoomed out.
-pub(crate) const GRID_WORLD: f32 = 24.0;
+pub(crate) const GRID_WORLD: f32 = 32.0;
 const BOOKMARK_FONT_WEIGHT: f32 = 500.0;
 /// Screen font size (in logical px) above which live `Text` switches from DirectWrite bitmaps
 /// to cached per-glyph vector outlines so zoom remains smooth and glyphs never vanish.
@@ -1295,10 +1295,7 @@ pub fn project_with_documents(
     }
 
     let zero = viewport.world_to_screen(Vec2::ZERO);
-    let grid = CanvasGrid {
-        step: px(GRID_WORLD * zoom),
-        origin: point(px(zero.x), px(zero.y)),
-    };
+    let grid = CanvasGrid::new(px(GRID_WORLD * zoom), point(px(zero.x), px(zero.y)));
     (shapes, selections, grid)
 }
 

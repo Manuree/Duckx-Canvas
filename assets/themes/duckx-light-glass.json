@@ -8,7 +8,7 @@
     "border": "#dcdce5",
     "canvas": {
       "bg": "#f2f2f7",
-      "grid": "#e9e9ee"
+      "grid": "#e5e5ea"
     },
     "text": {
       "primary": "#575964",
@@ -122,10 +122,10 @@
       }
     },
     "status": {
-      "success": "#0e6f45",
-      "warning": "#935000",
-      "error": "#be122a",
-      "info": "#07677d"
+      "success": "#9dbd5e",
+      "warning": "#fa9674",
+      "error": "#e5325f",
+      "info": "#1cbce1"
     },
     "shadow": {
       "dock_x": 2.0,

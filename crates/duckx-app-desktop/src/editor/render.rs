@@ -376,7 +376,11 @@ impl Render for Editor {
             .selections(selections)
             .bookmarks(self.render_sync.bookmark_entries.clone())
             .marquee(self.marquee_bounds())
-            .grid(self.themes.show_grid.then_some(grid))
+            .grid(
+                self.themes
+                    .show_grid
+                    .then(|| grid.with_style(self.themes.grid_style)),
+            )
             .zoom(self.session.context().viewport().zoom())
             .on_zoom_reset({
                 let view = cx.entity();
@@ -1309,6 +1313,15 @@ impl Render for Editor {
                         move |on, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.themes.set_show_grid(on);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_grid_style({
+                        let view = cx.entity();
+                        move |style, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.set_grid_style(style);
                                 cx.notify();
                             });
                         }

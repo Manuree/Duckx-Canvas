@@ -294,7 +294,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `NodeField` / `NodeItem` | Item-Builder node sub-components wrapping primitives across Core Inputs (`button`, `int`, `float`, `string`, `bool`, `dropdown`, `color`, `vec2`/`vec3`/`vec4`/`ivec2`, `segmented`), Extended Inputs (`range`, `file_path`, `matrix`), Display/Feedback (`display`, `preview`, `progress`, `status`), and Layout/Escape Hatch (`section`, `row`, `divider`, `custom`) |
 
 ### 9.3 Canvas Visual Rules
-- The canvas paints `canvas.bg`, then a minor/major lattice from `canvas.grid` (base cell 24 world units, major every 10 minors, coarsened when zoomed out). Wheel zooms at the cursor. Middle-drag pans. A Small button at the bottom center shows the zoom percent (`zoom-reset` + label) and asks the parent to return to 100% (also Ctrl/Cmd+0).
+- The canvas paints `canvas.bg`, then either `Lines` (a minor/major lattice from `canvas.grid`, base cell 32 world units, major every 10 minors, coarsened when zoomed out) or `Dots` (fixed-size intersection dots via a cached 2D macro-tile texture). Wheel zooms at the cursor. Middle-drag pans. A Small button at the bottom center shows the zoom percent (`zoom-reset` + label) and asks the parent to return to 100% (also Ctrl/Cmd+0).
 - Shapes / paths / anything rotatable render through vector paths (Lyon), not box styling, so rotation and ellipses are exact.
 - Object content and selection chrome are separate layers: content renderer never draws handles.
 - Selection stroke widths are screen-space (do not scale with zoom).
