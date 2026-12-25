@@ -18,6 +18,7 @@ pub mod context_menu;
 pub mod dialog_host;
 pub mod flow;
 pub mod modals;
+pub mod models_plugins;
 pub mod node_card;
 pub mod node_fields;
 pub mod nodes;
@@ -75,6 +76,11 @@ pub use modals::{
     AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, NewDocumentModal,
     OpenDocumentModal, RecentDocumentEntry, SettingsAboutProps, SettingsModal, SettingsModalProps,
     SettingsTab, UpdateStatusTone,
+};
+pub use models_plugins::{
+    ExtraModelPathProps, InstalledAddonProps, LoadedVramModelProps, ModelEntryProps,
+    ModelsPluginsEvent, ModelsPluginsEventCallback, ModelsPluginsPanel, ModelsPluginsProps,
+    ModelsPluginsSection, ToolBindingOption, ToolBindingProps, WorkflowPresetProps,
 };
 pub use node_card::{NodeCard, NodeFlowState, NodeFrameResize};
 pub use node_fields::{

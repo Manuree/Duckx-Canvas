@@ -2916,6 +2916,46 @@ mod tests {
     }
 
     #[test]
+    fn noise_white_gaussian_film_grain_and_rgb_round_trip() {
+        use crate::{NoiseColorMode, NoiseKind, NoiseParams};
+
+        for (kind, color_mode) in [
+            (NoiseKind::White, NoiseColorMode::Rgb),
+            (NoiseKind::Gaussian, NoiseColorMode::Grayscale),
+            (NoiseKind::FilmGrain, NoiseColorMode::Grayscale),
+            (NoiseKind::FilmGrain, NoiseColorMode::Rgb),
+        ] {
+            let mut doc = Document::new();
+            doc.add_node(
+                    "Noise",
+                    NodePayload::from_params(
+                        NodeParams::Noise(NoiseParams {
+                            kind,
+                            color_mode,
+                            scale: 256.0,
+                            ..NoiseParams::default()
+                        }),
+                        false,
+                    ),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            let bytes = save_duckx(&doc).unwrap();
+            let loaded = load_duckx(&bytes).unwrap();
+            let loaded_id = find_by_name(&loaded, "Noise");
+            let Payload::Node(node) = loaded.object_payload(loaded_id).unwrap() else {
+                panic!("expected node payload");
+            };
+            let NodeParams::Noise(params) = node.params else {
+                panic!("expected noise params");
+            };
+            assert_eq!(params.kind, kind);
+            assert_eq!(params.color_mode, color_mode);
+        }
+    }
+
+    #[test]
     fn tile_v2_round_trips_every_field_and_its_wires() {
         use crate::TileSizeMode;
 
@@ -4250,6 +4290,8 @@ mod tests {
         let custom_sock_out = SocketKey::intern("custom_rgba").unwrap();
         let custom = CustomNodeData {
             type_id: "acme.halftone".to_string(),
+            plugin_id: String::new(),
+            plugin_name: String::new(),
             title: "Halftone".to_string(),
             schema_version: 2,
             sockets: vec![
@@ -4259,6 +4301,7 @@ mod tests {
                     dir: SocketDir::In,
                     multi: false,
                     mask: false,
+                    handle_tag: None,
                 },
                 SocketDef {
                     key: custom_sock_out,
@@ -4266,6 +4309,7 @@ mod tests {
                     dir: SocketDir::Out,
                     multi: false,
                     mask: false,
+                    handle_tag: None,
                 },
             ],
             param_defs: vec![CustomNodeParamDef {

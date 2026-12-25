@@ -1537,6 +1537,7 @@ impl Editor {
                             | SocketType::Path
                             | SocketType::Object
                             | SocketType::Style
+                            | SocketType::Handle
                             | SocketType::Any => {
                                 card = card.child(
                                     NodeField::display(key_str, port.ty.label())
@@ -2125,7 +2126,7 @@ impl Editor {
                 );
             }
             NodeParams::Custom(custom) => {
-                card = populate_custom_node_params(card, obj_id, custom, view);
+                card = populate_custom_node_params(card, obj_id, custom, view, self);
             }
             NodeParams::Noise(params) => {
                 card = populate_noise_card(card, obj_id, *params, doc, view, self);
@@ -2196,15 +2197,119 @@ fn custom_color_from_json(val: &serde_json::Value) -> Color {
     Color::rgb8(255, 255, 255)
 }
 
+fn format_model_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn populate_custom_node_params(
     mut card: NodeCard,
     obj_id: ObjectId,
     custom: &CustomNodeData,
     view: &gpui::Entity<Editor>,
+    editor: &Editor,
 ) -> NodeCard {
+    if let Some(fault) = editor.addon_node_fault(obj_id, custom) {
+        if fault.is_disconnected() {
+            card = card
+                .child(NodeField::display("addon-name", fault.addon_name.clone()).label("Add-on"))
+                .child(NodeField::display("addon-type-id", custom.type_id.clone()).label("Node"))
+                .child(NodeField::status(
+                    "addon-fault-status",
+                    NodeStatusKind::Error,
+                    fault.message(),
+                ));
+            let v = view.clone();
+            match fault.kind {
+                crate::editor::ai_providers::AddonFaultKind::Disabled { plugin_id } => {
+                    card = card.child(
+                        NodeField::button("addon-fault-action", "Enable Add-on")
+                            .icon("player-play")
+                            .on_click(move |_, cx| {
+                                let pid = plugin_id.clone();
+                                v.update(cx, |this, cx| {
+                                    this.ai.plugin_config.set_enabled(&pid, true);
+                                    let _ = this.ai.plugin_config.save();
+                                    this.nodes.node_errors.clear();
+                                    this.refresh_models_plugins_snapshot();
+                                    this.nodes.engine.invalidate_cache();
+                                    this.show_toast(
+                                        gpui_duckx::SnackbarKind::Info,
+                                        format!("Enabled add-on `{pid}`."),
+                                        cx,
+                                    );
+                                    if this.ai.plugin_schemas_stale()
+                                        || this.ai.python_worker.is_running()
+                                    {
+                                        this.spawn_plugin_schema_sync(None, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                crate::editor::ai_providers::AddonFaultKind::LoadError(_) => {
+                    card = card.child(
+                        NodeField::button("addon-fault-action", "Reload Add-ons")
+                            .icon("refresh")
+                            .on_click(move |_, cx| {
+                                v.update(cx, |this, cx| {
+                                    this.nodes.node_errors.clear();
+                                    this.refresh_models_plugins_snapshot();
+                                    this.nodes.engine.invalidate_cache();
+                                    this.spawn_plugin_schema_sync(
+                                        Some("Reloaded add-ons".to_string()),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                crate::editor::ai_providers::AddonFaultKind::Missing => {
+                    card = card.child(
+                        NodeField::button("addon-fault-action", "Open Add-ons")
+                            .icon("puzzle")
+                            .on_click(move |_, cx| {
+                                v.update(cx, |this, cx| {
+                                    this.themes.settings_tab =
+                                        gpui_duckx::SettingsTab::ModelsPlugins;
+                                    this.ai.models_plugins.active_section =
+                                        gpui_duckx::ModelsPluginsSection::Addons;
+                                    this.chrome.settings_open = true;
+                                    this.refresh_models_plugins_snapshot();
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                crate::editor::ai_providers::AddonFaultKind::RuntimeError(_) => {}
+            }
+            return card;
+        }
+        card = card
+            .child(NodeField::display("addon-name", fault.addon_name.clone()).label("Add-on"))
+            .child(NodeField::status(
+                "addon-runtime-error",
+                NodeStatusKind::Error,
+                fault.message(),
+            ));
+    }
     if custom.param_defs.is_empty() {
         return card.child(NodeField::display("type-id", custom.type_id.clone()).label("Type"));
     }
+    let mut has_model_file = false;
     for def in &custom.param_defs {
         let key = def.key.clone();
         let label = if def.label.trim().is_empty() {
@@ -2306,7 +2411,97 @@ fn populate_custom_node_params(
                     },
                 ));
             }
+            CustomParamKind::ModelFile {
+                category,
+                extensions,
+            } => {
+                has_model_file = true;
+                let cat = duckx_services::models::ModelCategory::parse(category)
+                    .unwrap_or(duckx_services::models::ModelCategory::Custom);
+                let allowed_exts: Vec<String> = extensions
+                    .iter()
+                    .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|e| !e.is_empty())
+                    .collect();
+                let discovered: Vec<_> = editor
+                    .ai
+                    .model_registry
+                    .by_category(cat)
+                    .into_iter()
+                    .filter(|entry| {
+                        allowed_exts.is_empty() || allowed_exts.contains(&entry.extension)
+                    })
+                    .collect();
+
+                let current_path = current.as_str().unwrap_or("").trim().to_string();
+                let is_missing = !current_path.is_empty()
+                    && !discovered.iter().any(|entry| {
+                        entry.relative_path.eq_ignore_ascii_case(&current_path)
+                            || entry.id.eq_ignore_ascii_case(&current_path)
+                    });
+
+                let mut opts: Vec<DropdownOption> = Vec::with_capacity(discovered.len() + 1);
+                if is_missing {
+                    opts.push(
+                        DropdownOption::new(current_path.clone(), current_path.clone())
+                            .trailing("Missing"),
+                    );
+                }
+                for entry in &discovered {
+                    opts.push(
+                        DropdownOption::new(entry.relative_path.clone(), entry.name.clone())
+                            .description(format_model_size(entry.size_bytes))
+                            .trailing(entry.extension.to_ascii_uppercase()),
+                    );
+                }
+
+                let selected = if !current_path.is_empty() {
+                    Some(SharedString::from(current_path.clone()))
+                } else {
+                    None
+                };
+
+                let status_key = format!("{key}-status");
+                card = card.child(
+                    NodeField::dropdown_options(key.clone(), opts, selected)
+                        .label(label)
+                        .on_select(move |next, _, cx| {
+                            let updated =
+                                with_custom_param(&base, &key, serde_json::json!(next.as_ref()));
+                            v.update(cx, |this, cx| {
+                                this.set_node_params(obj_id, updated, false, cx);
+                            });
+                        }),
+                );
+
+                if is_missing {
+                    card = card.child(NodeField::status(
+                        status_key,
+                        NodeStatusKind::Warning,
+                        format!("Model file not found in models/{}/", cat.dir_name()),
+                    ));
+                } else if discovered.is_empty() {
+                    card = card.child(NodeField::status(
+                        status_key,
+                        NodeStatusKind::Info,
+                        format!("No models in models/{}/", cat.dir_name()),
+                    ));
+                }
+            }
         }
+    }
+    if has_model_file {
+        let v = view.clone();
+        card = card.child(
+            NodeField::button("refresh-models", "Refresh Models")
+                .icon("refresh")
+                .on_click(move |_, cx| {
+                    v.update(cx, |this, cx| {
+                        this.ai.refresh_model_registry();
+                        cx.notify();
+                    });
+                }),
+        );
     }
     card
 }

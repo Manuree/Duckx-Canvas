@@ -26,7 +26,8 @@ const MENU_W: f32 = 320.0;
 const MENU_MAX_H: f32 = 360.0;
 
 /// Extra place-search words for Noise. The label and `node:noise` value already match "noise".
-const NOISE_SEARCH_TEXT: &str = "Perlin, simplex, Worley, Voronoi, clouds, marble, wood, grunge";
+const NOISE_SEARCH_TEXT: &str =
+    "Perlin, simplex, Worley, Voronoi, clouds, marble, wood, grunge, white, gaussian, monochrome, rgb, film grain, grain";
 /// Extra place-search words for Tile.
 const TILE_SEARCH_TEXT: &str = "repeat, pattern, seamless, grid, mosaic, brick, mirror";
 const MATH_SEARCH_TEXT: &str =
@@ -574,6 +575,30 @@ impl Editor {
             }
             return;
         }
+        if let Some(type_id) = value.strip_prefix("plugin:") {
+            if let Some(schema) = self
+                .ai
+                .plugin_nodes
+                .iter()
+                .find(|n| n.type_id == type_id)
+                .cloned()
+            {
+                self.close_place_search(window, cx);
+                self.set_tool("node", window, cx);
+                self.nodes.pending_custom_node = Some(self.ai.custom_node_data_for_schema(&schema));
+                self.nodes.tool_mode = NodeToolMode::Place(NodeKind::Custom);
+                self.focus.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            self.close_place_search(window, cx);
+            return;
+        }
+        if let Some(preset_id) = value.strip_prefix("preset:") {
+            self.close_place_search(window, cx);
+            self.insert_workflow_preset(preset_id, Some(window), cx);
+            return;
+        }
         let Some(action) = resolve_placeable(value) else {
             self.close_place_search(window, cx);
             return;
@@ -582,6 +607,7 @@ impl Editor {
             PlaceAction::Tool(id) => self.set_tool(id, window, cx),
             PlaceAction::Node(kind) => {
                 self.set_tool("node", window, cx);
+                self.nodes.pending_custom_node = None;
                 self.nodes.tool_mode = NodeToolMode::Place(kind);
                 cx.notify();
             }
@@ -602,9 +628,44 @@ impl Editor {
         let generation = self.place_search.generation;
         let view = cx.entity();
         let origin = place_search_origin(self, theme, density, stage_size);
+        let mut items = placeable_items();
+        if !self.ai.plugin_nodes.is_empty() {
+            items.push(DropdownItem::group("Python Add-on Nodes"));
+            for schema in &self.ai.plugin_nodes {
+                let desc = if schema.description.trim().is_empty() {
+                    format!("{} · {}", schema.category, schema.plugin_id)
+                } else {
+                    schema.description.clone()
+                };
+                items.push(DropdownItem::from(
+                    DropdownOption::new(
+                        format!("plugin:{}", schema.type_id),
+                        schema.title.clone(),
+                    )
+                    .icon("plug")
+                    .description(desc),
+                ));
+            }
+        }
+        if !self.ai.models_plugins.presets.is_empty() {
+            items.push(DropdownItem::group("Workflow Presets"));
+            for preset in &self.ai.models_plugins.presets {
+                let desc = match preset.tool_id.as_deref() {
+                    Some(t) if !t.is_empty() => {
+                        format!("{} node(s) · tool:{t}", preset.node_count)
+                    }
+                    _ => format!("{} node(s)", preset.node_count),
+                };
+                items.push(DropdownItem::from(
+                    DropdownOption::new(format!("preset:{}", preset.id), preset.name.clone())
+                        .icon("wand")
+                        .description(desc),
+                ));
+            }
+        }
         let combo = Combobox::from_items(
             SharedString::from(format!("place-search-{generation}")),
-            placeable_items(),
+            items,
             None,
         )
         .placeholder("Search objects or share code…")
@@ -744,7 +805,20 @@ mod tests {
         )
         .to_ascii_lowercase();
         for word in [
-            "noise", "perlin", "simplex", "voronoi", "worley", "clouds", "marble", "wood", "grunge",
+            "noise",
+            "perlin",
+            "simplex",
+            "voronoi",
+            "worley",
+            "clouds",
+            "marble",
+            "wood",
+            "grunge",
+            "white",
+            "gaussian",
+            "film grain",
+            "monochrome",
+            "rgb",
         ] {
             assert!(
                 haystack.contains(word),

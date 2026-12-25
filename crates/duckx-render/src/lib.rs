@@ -67,7 +67,8 @@ pub use multichannel::{
     inspect_image_metadata_from_path, is_exr_bytes, is_tiff_bytes,
 };
 pub use node_eval::{
-    CustomNodeEvalInput, CustomNodeExecutor, EvalNodeSpec, EvalResolution, NodeEvalEngine,
+    CustomNodeEvalInput, CustomNodeExecutor, CustomSocketValue, EvalNodeSpec, EvalResolution,
+    NodeEvalEngine,
     NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SourceImageInput,
     encode_decoded_asset, eval_snapshot_blocking,
 };

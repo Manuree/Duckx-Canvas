@@ -420,6 +420,9 @@ fn kind_code(kind: NoiseKind) -> u32 {
         NoiseKind::Marble => 5,
         NoiseKind::Wood => 6,
         NoiseKind::Grunge => 7,
+        NoiseKind::White => 8,
+        NoiseKind::Gaussian => 9,
+        NoiseKind::FilmGrain => 10,
     }
 }
 
@@ -461,6 +464,7 @@ fn pack_params(req: &NoiseRenderRequest<'_>, settings: &NoiseSettings) -> [u32; 
         NoiseColorMode::Grayscale => (0, [0_u8; 4], [0_u8; 4]),
         NoiseColorMode::ColorRamp { color_a, color_b } => (1, color_a, color_b),
         NoiseColorMode::CellColor => (2, [0_u8; 4], [0_u8; 4]),
+        NoiseColorMode::Rgb => (3, [0_u8; 4], [0_u8; 4]),
     };
     words[0] = req.width;
     words[1] = req.height;
@@ -916,7 +920,7 @@ mod tests {
         external: bool,
     }
 
-    fn colors() -> [(NoiseColorMode, bool); 3] {
+    fn colors() -> [(NoiseColorMode, bool); 4] {
         [
             (NoiseColorMode::Grayscale, false),
             (
@@ -927,6 +931,7 @@ mod tests {
                 true,
             ),
             (NoiseColorMode::CellColor, false),
+            (NoiseColorMode::Rgb, false),
         ]
     }
 
@@ -985,6 +990,9 @@ mod tests {
             NoiseKind::Marble,
             NoiseKind::Wood,
             NoiseKind::Grunge,
+            NoiseKind::White,
+            NoiseKind::Gaussian,
+            NoiseKind::FilmGrain,
         ];
         let modes = [
             FractalMode::Single,
@@ -1176,6 +1184,111 @@ mod tests {
                 }
                 Ok(None) => panic!("{} gpu cancelled", case.label),
                 Err(reason) => panic!("{} gpu failed: {reason}", case.label),
+            }
+        }
+        let non_square_cases = [
+            (
+                48_u32,
+                24_u32,
+                "48x24 non-tileable",
+                field_settings(
+                    NoiseKind::Perlin,
+                    FractalMode::Fbm,
+                    NoiseDimension::D2,
+                    false,
+                    NoiseColorMode::Grayscale,
+                    false,
+                    0.0,
+                ),
+                false,
+            ),
+            (
+                48,
+                24,
+                "48x24 tileable",
+                field_settings(
+                    NoiseKind::Perlin,
+                    FractalMode::Fbm,
+                    NoiseDimension::D2,
+                    true,
+                    NoiseColorMode::Grayscale,
+                    false,
+                    0.0,
+                ),
+                false,
+            ),
+            (
+                48,
+                24,
+                "48x24 external warp",
+                field_settings(
+                    NoiseKind::Perlin,
+                    FractalMode::Fbm,
+                    NoiseDimension::D2,
+                    false,
+                    NoiseColorMode::Grayscale,
+                    false,
+                    0.0,
+                ),
+                true,
+            ),
+            (
+                24,
+                48,
+                "24x48 white rgb",
+                field_settings(
+                    NoiseKind::White,
+                    FractalMode::Single,
+                    NoiseDimension::D2,
+                    false,
+                    NoiseColorMode::Rgb,
+                    false,
+                    0.0,
+                ),
+                false,
+            ),
+            (
+                24,
+                48,
+                "24x48 film grain",
+                field_settings(
+                    NoiseKind::FilmGrain,
+                    FractalMode::Fbm,
+                    NoiseDimension::D2,
+                    true,
+                    NoiseColorMode::Grayscale,
+                    false,
+                    0.0,
+                ),
+                false,
+            ),
+        ];
+        for (width, height, label, settings, external) in non_square_cases {
+            let warp = external.then_some(ExternalWarp {
+                width: 16,
+                height: 16,
+                rgba: warp_img.as_slice(),
+                strength: 0.45,
+            });
+            let req = NoiseRenderRequest {
+                width,
+                height,
+                settings,
+                warp,
+            };
+            let cpu = CpuBackend
+                .render_rgba8(&req, &cancel)
+                .unwrap_or_else(|err| panic!("{label} cpu error: {err}"))
+                .unwrap_or_else(|| panic!("{label} cpu cancelled"));
+            let gpu = crate::GpuBackend::new()
+                .render_gpu_only(&req, &cancel)
+                .unwrap_or_else(|err| panic!("{label} request error: {err}"));
+            match gpu {
+                Ok(Some(bytes)) => {
+                    compare(&cpu, &bytes, label, &mut max_delta, &mut worst_label);
+                }
+                Ok(None) => panic!("{label} gpu cancelled"),
+                Err(reason) => panic!("{label} gpu failed: {reason}"),
             }
         }
         note_parity(&format!(

@@ -16,8 +16,8 @@ use crate::data::node_payload::{
 };
 use crate::data::noise::NoiseParams;
 use crate::data::nodes::{
-    Connection, SocketDef, SocketDir, SocketKey, find_socket, input_accepts, node_socket_defs,
-    socket_defs,
+    Connection, HandleTag, SocketDef, SocketDir, SocketKey, find_socket, handle_tags_compatible,
+    input_accepts, node_socket_defs, socket_defs, socket_defs_compatible,
 };
 use crate::data::payload::Payload;
 use crate::{AssetId, ConnectionId, ObjectId};
@@ -213,6 +213,23 @@ fn pick_splice_socket(
     second.or(first)
 }
 
+/// Socket definitions ordered for wire splicing.
+///
+/// `BlendingEffect` ("Layers") keeps top-to-bottom visual order in
+/// [`node_socket_defs`], so reverse its `(image, opacity)` input pairs here
+/// to prefer the base layer (`Layer 1` / `image_a`) first.
+fn splice_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
+    let defs = node_socket_defs(params);
+    if let NodeParams::BlendingEffect { layers } = params {
+        let count = layers.len().clamp(1, MAX_BLEND_LAYERS);
+        let mut owned = defs.into_owned();
+        let input_end = (count * 2).min(owned.len());
+        owned[..input_end].as_chunks_mut::<2>().0.reverse();
+        return Cow::Owned(owned);
+    }
+    defs
+}
+
 impl Document {
     pub fn connection(&self, id: ConnectionId) -> Option<Connection> {
         self.connections.get(id).copied()
@@ -250,7 +267,7 @@ impl Document {
         )
     }
 
-    fn reroute_upstream_type(&self, id: ObjectId) -> Option<crate::SocketType> {
+    fn reroute_upstream_type(&self, id: ObjectId) -> Option<(crate::SocketType, Option<HandleTag>)> {
         let mut curr = id;
         let mut visited = HashSet::new();
         for _ in 0..64 {
@@ -263,7 +280,7 @@ impl Document {
                 continue;
             }
             let def = self.get_socket(conn.from_object, conn.from_socket, SocketDir::Out)?;
-            return (def.ty != crate::SocketType::Any).then_some(def.ty);
+            return (def.ty != crate::SocketType::Any).then_some((def.ty, def.handle_tag));
         }
         None
     }
@@ -295,23 +312,31 @@ impl Document {
         targets
     }
 
-    fn reroute_infer_downstream_type(&self, id: ObjectId) -> (crate::SocketType, bool) {
+    fn reroute_infer_downstream_type(
+        &self,
+        id: ObjectId,
+    ) -> (crate::SocketType, bool, Option<HandleTag>) {
         let targets = self.reroute_downstream_targets(id);
         if targets.is_empty() {
-            return (crate::SocketType::Any, false);
+            return (crate::SocketType::Any, false, None);
         }
         if targets.iter().any(|d| d.ty == crate::SocketType::Image) {
-            return (crate::SocketType::Image, false);
+            return (crate::SocketType::Image, false, None);
         }
         let ty = targets[0].ty;
         let mask = matches!(ty, crate::SocketType::Number | crate::SocketType::Vec2)
             && targets.iter().all(|d| d.mask);
-        (ty, mask)
+        let handle_tag = if ty == crate::SocketType::Handle {
+            targets.iter().find_map(|d| d.handle_tag)
+        } else {
+            None
+        };
+        (ty, mask, handle_tag)
     }
 
     fn reroute_resolved_sockets(&self, id: ObjectId) -> [SocketDef; 2] {
-        let (ty, mask) = match self.reroute_upstream_type(id) {
-            Some(t) => (t, false),
+        let (ty, mask, handle_tag) = match self.reroute_upstream_type(id) {
+            Some((t, tag)) => (t, false, tag),
             None => self.reroute_infer_downstream_type(id),
         };
         [
@@ -321,6 +346,7 @@ impl Document {
                 dir: SocketDir::In,
                 multi: false,
                 mask,
+                handle_tag,
             },
             SocketDef {
                 key: SocketKey::OUTPUT,
@@ -328,6 +354,7 @@ impl Document {
                 dir: SocketDir::Out,
                 multi: false,
                 mask: false,
+                handle_tag,
             },
         ]
     }
@@ -350,12 +377,12 @@ impl Document {
         let from_is_reroute = self.is_reroute(from_object);
         let to_is_reroute = self.is_reroute(to_object);
         if !from_is_reroute && !to_is_reroute {
-            return input_accepts(from_def.ty, &to_def);
+            return socket_defs_compatible(&from_def, &to_def);
         }
-        let src_ty = if from_is_reroute {
+        let src_spec = if from_is_reroute {
             self.reroute_upstream_type(from_object)
         } else {
-            (from_def.ty != crate::SocketType::Any).then_some(from_def.ty)
+            (from_def.ty != crate::SocketType::Any).then_some((from_def.ty, from_def.handle_tag))
         };
         let mut targets = Vec::new();
         if to_is_reroute {
@@ -363,14 +390,29 @@ impl Document {
         } else if to_def.ty != crate::SocketType::Any {
             targets.push(to_def);
         }
-        if from_is_reroute && src_ty.is_none() {
+        if from_is_reroute && src_spec.is_none() {
             targets.extend(self.reroute_downstream_targets(from_object));
         }
         if targets.is_empty() {
             return true;
         }
-        if let Some(concrete) = src_ty {
-            targets.iter().all(|d| input_accepts(concrete, d))
+        if let Some((concrete, src_tag)) = src_spec {
+            let synthetic_from = SocketDef {
+                key: from_def.key,
+                ty: concrete,
+                dir: SocketDir::Out,
+                multi: false,
+                mask: false,
+                handle_tag: src_tag,
+            };
+            targets
+                .iter()
+                .all(|d| socket_defs_compatible(&synthetic_from, d))
+        } else if targets.iter().all(|d| d.ty == crate::SocketType::Handle) {
+            let first_tag = targets.iter().find_map(|d| d.handle_tag);
+            targets
+                .iter()
+                .all(|d| handle_tags_compatible(first_tag, d.handle_tag))
         } else {
             crate::SocketType::ALL_USER_TYPES
                 .iter()
@@ -476,9 +518,11 @@ impl Document {
     /// Which sockets on a new node of `params` can sit on `connection`.
     ///
     /// A matching socket name wins over the first socket of that type, so a
-    /// height wire prefers `height` over an earlier `width` socket. The output
-    /// keeps the type already flowing on the wire. An image wired into a mask
-    /// number continues from an image output that mask accepts.
+    /// height wire prefers `height` over an earlier `width` socket.
+    /// `BlendingEffect` ("Layers") prefers Layer 1 (`image_a`) over its visual
+    /// top-layer order in [`node_socket_defs`]. The output keeps the type
+    /// already flowing on the wire. An image wired into a mask number continues
+    /// from an image output that mask accepts.
     pub fn wire_splice(&self, connection: Connection, params: &NodeParams) -> WireSplice {
         let Some(from_def) = self.get_socket(
             connection.from_object,
@@ -492,29 +536,40 @@ impl Document {
         else {
             return WireSplice::default();
         };
-        let defs = node_socket_defs(params);
+        let defs = splice_socket_defs(params);
         let flow = from_def.ty;
+        let (in_prefer_first, in_prefer_second) = if matches!(
+            params,
+            NodeParams::BlendingEffect { .. }
+        ) && matches!(
+            flow,
+            crate::SocketType::Image | crate::SocketType::Any
+        ) {
+            (SocketKey::IMAGE_A, SocketKey::IMAGE_A)
+        } else {
+            (connection.from_socket, connection.to_socket)
+        };
         WireSplice {
             input: pick_splice_socket(
                 &defs,
                 SocketDir::In,
-                |def| def.ty == flow,
-                connection.from_socket,
-                connection.to_socket,
+                |def| def.ty == flow && socket_defs_compatible(&from_def, def),
+                in_prefer_first,
+                in_prefer_second,
             )
             .or_else(|| {
                 pick_splice_socket(
                     &defs,
                     SocketDir::In,
-                    |def| input_accepts(flow, def),
-                    connection.from_socket,
-                    connection.to_socket,
+                    |def| socket_defs_compatible(&from_def, def),
+                    in_prefer_first,
+                    in_prefer_second,
                 )
             }),
             output: pick_splice_socket(
                 &defs,
                 SocketDir::Out,
-                |def| def.ty == flow && input_accepts(def.ty, &to_def),
+                |def| def.ty == flow && socket_defs_compatible(def, &to_def),
                 connection.to_socket,
                 connection.from_socket,
             )
@@ -522,7 +577,7 @@ impl Document {
                 pick_splice_socket(
                     &defs,
                     SocketDir::Out,
-                    |def| input_accepts(def.ty, &to_def),
+                    |def| socket_defs_compatible(def, &to_def),
                     connection.to_socket,
                     connection.from_socket,
                 )
@@ -3668,6 +3723,144 @@ use crate::data::node_payload::{BlankBackground, BlankUnit};
                 .map(|(_, c)| c.from_object),
             Some(s_hub)
         );
+    }
+
+    #[test]
+    fn handle_sockets_enforce_tags_and_propagate_through_reroute_and_v3() {
+        use crate::data::{CustomNodeData, CustomNodeParamDef, CustomParamKind, HandleTag};
+        use crate::io::{load_duckx, save_duckx};
+
+        assert_eq!(HandleTag::intern("model"), Some(HandleTag::MODEL));
+        assert_eq!(HandleTag::intern("  vae "), Some(HandleTag::VAE));
+        assert_eq!(
+            HandleTag::intern("sam_model").map(|t| t.as_str()),
+            Some("SAM_MODEL")
+        );
+        assert!(HandleTag::intern("bad tag").is_none());
+        assert!(HandleTag::intern("bad.tag").is_none());
+
+        let model_key = SocketKey::intern("model").unwrap();
+        let vae_key = SocketKey::intern("vae").unwrap();
+        let any_handle_key = SocketKey::intern("any_handle").unwrap();
+
+        let mut doc = Document::new();
+        let loader = doc
+            .add_node(
+                "Load Checkpoint",
+                NodePayload::from_params(
+                    NodeParams::Custom(CustomNodeData {
+                        type_id: "comfy.checkpoint_loader".into(),
+                        plugin_id: String::new(),
+                        plugin_name: String::new(),
+                        title: "Load Checkpoint".into(),
+                        schema_version: 1,
+                        sockets: vec![
+                            SocketDef::handle_out(model_key, Some(HandleTag::MODEL)),
+                            SocketDef::handle_out(vae_key, Some(HandleTag::VAE)),
+                        ],
+                        param_defs: vec![CustomNodeParamDef {
+                            key: "ckpt_name".into(),
+                            label: "Checkpoint".into(),
+                            kind: CustomParamKind::ModelFile {
+                                category: "checkpoints".into(),
+                                extensions: vec!["safetensors".into(), "ckpt".into()],
+                            },
+                            default: serde_json::json!(""),
+                        }],
+                        params: serde_json::json!({ "ckpt_name": "flux1-dev.safetensors" }),
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        let sampler = doc
+            .add_node(
+                "KSampler",
+                NodePayload::from_params(
+                    NodeParams::Custom(CustomNodeData {
+                        type_id: "comfy.ksampler".into(),
+                        plugin_id: String::new(),
+                        plugin_name: String::new(),
+                        title: "KSampler".into(),
+                        schema_version: 1,
+                        sockets: vec![
+                            SocketDef::handle_in(model_key, Some(HandleTag::MODEL)),
+                            SocketDef::handle_in(vae_key, Some(HandleTag::VAE)),
+                            SocketDef::handle_in(any_handle_key, None),
+                        ],
+                        param_defs: Vec::new(),
+                        params: serde_json::json!({}),
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        // Mismatched tags are rejected; matching tags and untagged handle inputs succeed.
+        assert_eq!(
+            doc.connect(loader, model_key, sampler, vae_key),
+            Err(DocumentError::IncompatibleSockets)
+        );
+        doc.connect(loader, model_key, sampler, model_key).unwrap();
+        doc.connect(loader, vae_key, sampler, any_handle_key)
+            .unwrap();
+
+        // Reroute propagates Handle + HandleTag cleanly.
+        let hub = doc
+            .add_node(
+                "Hub",
+                NodePayload::new(NodeKind::Reroute),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(loader, vae_key, hub, SocketKey::INPUT).unwrap();
+        let hub_out = doc
+            .get_socket(hub, SocketKey::OUTPUT, SocketDir::Out)
+            .unwrap();
+        assert_eq!(hub_out.ty, SocketType::Handle);
+        assert_eq!(hub_out.handle_tag, Some(HandleTag::VAE));
+
+        // Wrong tag through Reroute is rejected; matching tag succeeds.
+        assert_eq!(
+            doc.connect(hub, SocketKey::OUTPUT, sampler, model_key),
+            Err(DocumentError::IncompatibleSockets)
+        );
+        doc.connect(hub, SocketKey::OUTPUT, sampler, vae_key)
+            .unwrap();
+
+        // Round-trip through .duckx v3 preserves ModelFile param schema, handle_tag, and wires.
+        let bytes = save_duckx(&doc).unwrap();
+        let loaded = load_duckx(&bytes).unwrap();
+
+        assert_eq!(loaded.connection_count(), doc.connection_count());
+        let loaded_loader = loaded
+            .objects_by_name("Load Checkpoint")
+            .into_iter()
+            .next()
+            .unwrap();
+        let loaded_out = loaded
+            .get_socket(loaded_loader, model_key, SocketDir::Out)
+            .unwrap();
+        assert_eq!(loaded_out.ty, SocketType::Handle);
+        assert_eq!(loaded_out.handle_tag, Some(HandleTag::MODEL));
+        let Some(Payload::Node(node)) = loaded.object_payload(loaded_loader) else {
+            panic!("expected node payload");
+        };
+        let NodeParams::Custom(custom) = node.params else {
+            panic!("expected custom node");
+        };
+        assert_eq!(custom.params["ckpt_name"], "flux1-dev.safetensors");
+        assert!(matches!(
+            &custom.param_defs[0].kind,
+            CustomParamKind::ModelFile { category, extensions }
+                if category == "checkpoints" && extensions == &["safetensors", "ckpt"]
+        ));
     }
 
 }

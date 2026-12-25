@@ -1,22 +1,52 @@
-//! Headless local OCR via `ocrs` / `rten`.
-//!
-//! Models are downloaded once into [`duckx_core::AppPaths::models_dir`] and reused offline.
+//! Headless OCR service supporting switchable backends:
+//! - Built-in local `ocrs` / `rten` (offline, zero-config; cached under `models/ocr/ocrs/`)
+//! - Vision LLM via [`crate::ai`] (`Bionic LMStudio`, `Ollama`, `OpenAI-compatible`, `OpenRouter`)
+//! - Forward-compatible `ModelTarget::LocalFile` hook for Stage 3 Python Plugin Worker
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(feature = "ai")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use duckx_core::AppPaths;
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 
+#[cfg(feature = "ai")]
+use crate::ai::{
+    AiConfig, CompleteOptions, ImageInput, ModelTarget, NATIVE_ENGINE_OCRS, OcrOutputMode,
+    complete_vision_with_options,
+};
+#[cfg(feature = "ai")]
+use crate::models::{ModelCategory, ModelRegistry};
+
+const DETECTION_MODEL_FILE: &str = "text-detection.rten";
+const RECOGNITION_MODEL_FILE: &str = "text-recognition.rten";
 const DETECTION_MODEL_URL: &str =
     "https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten";
 const RECOGNITION_MODEL_URL: &str =
     "https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten";
 
+/// Categorized directory for built-in `ocrs` weights (`models/ocr/ocrs/`).
 pub fn ocr_models_dir() -> PathBuf {
-    AppPaths::resolve().models_dir()
+    AppPaths::resolve().models_dir().join("ocr").join("ocrs")
+}
+
+/// Resolves `(detection_path, recognition_path)` honoring legacy `models/*.rten` files
+/// if they are already cached, while defaulting new downloads to `models/ocr/ocrs/`.
+fn resolve_ocrs_model_paths(models_root: &Path) -> (PathBuf, PathBuf) {
+    let legacy_det = models_root.join(DETECTION_MODEL_FILE);
+    let legacy_rec = models_root.join(RECOGNITION_MODEL_FILE);
+    if legacy_det.exists() && legacy_rec.exists() {
+        return (legacy_det, legacy_rec);
+    }
+    let dir = models_root.join("ocr").join("ocrs");
+    (
+        dir.join(DETECTION_MODEL_FILE),
+        dir.join(RECOGNITION_MODEL_FILE),
+    )
 }
 
 fn models_lock() -> &'static Mutex<()> {
@@ -25,8 +55,8 @@ fn models_lock() -> &'static Mutex<()> {
 }
 
 pub fn ocr_models_cached() -> bool {
-    let dir = ocr_models_dir();
-    dir.join("text-detection.rten").exists() && dir.join("text-recognition.rten").exists()
+    let (det, rec) = resolve_ocrs_model_paths(&AppPaths::resolve().models_dir());
+    det.exists() && rec.exists()
 }
 
 fn download_cached_file(url: &str, dest: &Path) -> Result<(), String> {
@@ -65,15 +95,14 @@ pub fn ensure_ocr_models_blocking() -> Result<(PathBuf, PathBuf), String> {
     let _guard = models_lock()
         .lock()
         .map_err(|_| "OCR model download was interrupted".to_string())?;
-    let dir = ocr_models_dir();
-    let detection_path = dir.join("text-detection.rten");
-    let recognition_path = dir.join("text-recognition.rten");
+    let (detection_path, recognition_path) =
+        resolve_ocrs_model_paths(&AppPaths::resolve().models_dir());
     download_cached_file(DETECTION_MODEL_URL, &detection_path)?;
     download_cached_file(RECOGNITION_MODEL_URL, &recognition_path)?;
     Ok((detection_path, recognition_path))
 }
 
-/// Extracts recognized text from encoded image bytes (PNG/JPEG/WebP/etc.).
+/// Extracts recognized text from encoded image bytes using built-in local `ocrs`.
 pub fn run_ocr_blocking(bytes: &[u8]) -> Result<String, String> {
     let (detection_path, recognition_path) = ensure_ocr_models_blocking()?;
 
@@ -103,8 +132,286 @@ pub fn run_ocr_blocking(bytes: &[u8]) -> Result<String, String> {
         .map_err(|err| format!("Text recognition failed: {err}"))
 }
 
+/// Options for [`run_ocr_with_options`].
+#[cfg(feature = "ai")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OcrOptions<'a> {
+    pub output_mode: OcrOutputMode,
+    pub custom_prompt: Option<&'a str>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Result returned by [`run_ocr_with_options`], including which backend/model ran.
+#[cfg(feature = "ai")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrOutcome {
+    pub text: String,
+    pub engine: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+}
+
+#[cfg(feature = "ai")]
+pub fn build_ocr_prompts(mode: OcrOutputMode, custom_prompt: Option<&str>) -> (String, String) {
+    let system = match mode {
+        OcrOutputMode::PlainText => {
+            "You are an accurate OCR engine. Transcribe all readable text from the image faithfully in its original language(s) and reading order. Preserve line breaks and paragraphs. Output ONLY the extracted text with no commentary, no introductory phrases, and no markdown code fences. If the image contains no readable text, return an empty string."
+        }
+        OcrOutputMode::Markdown => {
+            "You are an accurate OCR engine. Transcribe all readable text from the image faithfully in its original language(s) while preserving headings, lists, and tables as clean Markdown. Output ONLY the extracted Markdown with no commentary or surrounding outer code fences. If the image contains no readable text, return an empty string."
+        }
+    }
+    .to_string();
+
+    let extra = custom_prompt.map(str::trim).unwrap_or("");
+    let user = if extra.is_empty() {
+        "Extract all text from this image.".to_string()
+    } else {
+        format!("Extract all text from this image.\nAdditional instructions: {extra}")
+    };
+    (system, user)
+}
+
+#[cfg(feature = "ai")]
+pub fn clean_ocr_output(raw: &str, mode: OcrOutputMode) -> String {
+    let mut trimmed = raw.trim();
+    if trimmed.starts_with("```") && trimmed.ends_with("```") && trimmed.len() >= 6 {
+        let without_open = &trimmed[3..];
+        let body = match without_open.find('\n') {
+            Some(nl) => &without_open[nl + 1..],
+            None => without_open,
+        };
+        if let Some(inner) = body.strip_suffix("```") {
+            let candidate = inner.trim();
+            // In plain-text mode always unwrap a single outer fence; in markdown mode
+            // only unwrap if the inner content itself does not start another fence.
+            if mode == OcrOutputMode::PlainText || !candidate.contains("```") {
+                trimmed = candidate;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Runs OCR against the selected [`ModelTarget`] (built-in `ocrs`, AI Vision provider,
+/// or forward-compatible local weight file).
+#[cfg(feature = "ai")]
+pub fn run_ocr_with_options(
+    bytes: &[u8],
+    target: &ModelTarget,
+    ai_config: &AiConfig,
+    opts: OcrOptions<'_>,
+) -> Result<OcrOutcome, String> {
+    if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Cancelled".to_string());
+    }
+
+    match target {
+        ModelTarget::Native { engine, .. } => {
+            if !engine.is_empty() && !engine.eq_ignore_ascii_case(NATIVE_ENGINE_OCRS) {
+                return Err(format!(
+                    "Unsupported built-in OCR engine `{engine}` (available: `{NATIVE_ENGINE_OCRS}`)"
+                ));
+            }
+            let text = run_ocr_blocking(bytes)?;
+            if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Cancelled".to_string());
+            }
+            Ok(OcrOutcome {
+                text: text.trim().to_string(),
+                engine: NATIVE_ENGINE_OCRS.to_string(),
+                provider_id: None,
+                model: Some(NATIVE_ENGINE_OCRS.to_string()),
+            })
+        }
+        ModelTarget::Provider { provider_id, model } => {
+            let resolved = ai_config.resolve_provider(provider_id.as_deref())?;
+            let effective_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| resolved.model.trim())
+                .to_string();
+            if effective_model.is_empty() {
+                return Err(format!(
+                    "No AI vision model selected for {} (configure in Extract Text or Settings → AI Providers)",
+                    ai_config.provider_label_for(provider_id.as_deref())
+                ));
+            }
+
+            let (system, user) = build_ocr_prompts(opts.output_mode, opts.custom_prompt);
+            let reply = complete_vision_with_options(
+                &resolved,
+                Some(&system),
+                &user,
+                &[ImageInput::from_bytes(bytes)],
+                CompleteOptions {
+                    model_override: Some(&effective_model),
+                    temperature: 0.0,
+                    think_override: Some(false),
+                    cancel: opts.cancel,
+                },
+            )?;
+            Ok(OcrOutcome {
+                text: clean_ocr_output(&reply.content, opts.output_mode),
+                engine: "ai".to_string(),
+                provider_id: Some(resolved.active_provider_id()),
+                model: Some(effective_model),
+            })
+        }
+        ModelTarget::LocalFile { category, path } => {
+            let cat = ModelCategory::parse(category).unwrap_or(ModelCategory::Ocr);
+            let registry = ModelRegistry::scan_default(&ai_config.extra_model_paths);
+            let Some(entry) = registry.find(cat, path) else {
+                return Err(format!(
+                    "Local model `{category}/{path}` was not found in `{}`",
+                    registry.root_dir.display()
+                ));
+            };
+            run_ocr_via_python_plugin(bytes, &opts, ai_config, entry)
+        }
+        ModelTarget::WorkflowPreset { preset_id } => Err(format!(
+            "OCR is assigned to Workflow Preset `{preset_id}`. Place the preset on the canvas (Settings → Models & Add-ons → Tools & Presets, or Shift+A) to run its node graph, or switch OCR back to Local (ocrs) / AI Vision."
+        )),
+    }
+}
+
+#[cfg(feature = "plugins")]
+fn run_ocr_via_python_plugin(
+    bytes: &[u8],
+    opts: &OcrOptions<'_>,
+    ai_config: &AiConfig,
+    entry: &crate::models::LocalModelEntry,
+) -> Result<OcrOutcome, String> {
+    use crate::plugins::{PluginConfig, PythonWorker, discover_default_plugins};
+
+    let paths = AppPaths::resolve();
+    let plugin_cfg = PluginConfig::load();
+    let installed = discover_default_plugins(&plugin_cfg);
+    if !installed.iter().any(|p| p.enabled) {
+        return Err(format!(
+            "Local model `{}` requires an enabled Python OCR Add-on in `{}` (install a `.py` or `.zip` addon with a `duckx.Tool` whose `capability = \"ocr\"`, or switch OCR engine to `Local (ocrs)` / `AI Vision`).",
+            entry.id,
+            paths.plugins_dir().display()
+        ));
+    }
+
+    let mut worker = PythonWorker::start(&plugin_cfg, &paths).map_err(|e| e.to_string())?;
+    let sync = worker
+        .sync_plugins(
+            &installed,
+            &paths.models_dir(),
+            &ai_config.extra_model_paths,
+            plugin_cfg.max_loaded_models,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let ocr_tool = sync
+        .tools
+        .iter()
+        .find(|t| t.capability.eq_ignore_ascii_case("ocr"))
+        .ok_or_else(|| {
+            format!(
+                "No enabled Python Add-on registers a `duckx.Tool` with `capability = \"ocr\"` to run `{}`.",
+                entry.id
+            )
+        })?;
+
+    let ext = match crate::ai::client::detect_image_mime(bytes) {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let tmp_img = std::env::temp_dir().join(format!(
+        "duckx-ocr-input-{}-{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        ext
+    ));
+    std::fs::write(&tmp_img, bytes)
+        .map_err(|e| format!("Failed writing temp image for Python OCR addon: {e}"))?;
+
+    let mode_str = match opts.output_mode {
+        OcrOutputMode::PlainText => "plain",
+        OcrOutputMode::Markdown => "markdown",
+    };
+    let tool_inputs = serde_json::json!({ "image_path": tmp_img.display().to_string() });
+    let tool_params = serde_json::json!({
+        "mode": mode_str,
+        "model": entry.relative_path,
+        "model_path": entry.absolute_path.display().to_string(),
+        "category": entry.category.dir_name(),
+        "prompt": opts.custom_prompt.unwrap_or(""),
+    });
+
+    let res = if let Some(ext_cancel) = opts.cancel {
+        let cancel_arc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            ext_cancel.load(std::sync::atomic::Ordering::Relaxed),
+        ));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_watch = std::sync::Arc::clone(&cancel_arc);
+        let done_for_watch = std::sync::Arc::clone(&done);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while !done_for_watch.load(std::sync::atomic::Ordering::Relaxed) {
+                    if ext_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        cancel_for_watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+            let r = worker.execute_tool(
+                &ocr_tool.id,
+                tool_inputs,
+                tool_params,
+                Some(cancel_arc),
+                |_| {},
+            );
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            r
+        })
+    } else {
+        worker.execute_tool(&ocr_tool.id, tool_inputs, tool_params, None, |_| {})
+    };
+    let _ = std::fs::remove_file(&tmp_img);
+    worker.shutdown();
+
+    let outputs = res.map_err(|e| e.to_string())?;
+    let raw_text = outputs
+        .get("text")
+        .and_then(|v| v.as_str())
+        .or_else(|| outputs.get("result").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    Ok(OcrOutcome {
+        text: clean_ocr_output(raw_text, opts.output_mode),
+        engine: format!("plugin:{}", ocr_tool.id),
+        provider_id: None,
+        model: Some(entry.id.clone()),
+    })
+}
+
+#[cfg(not(feature = "plugins"))]
+fn run_ocr_via_python_plugin(
+    _bytes: &[u8],
+    _opts: &OcrOptions<'_>,
+    _ai_config: &AiConfig,
+    entry: &crate::models::LocalModelEntry,
+) -> Result<OcrOutcome, String> {
+    Err(format!(
+        "Local model `{}` requires `duckx-services` built with the `plugins` feature.",
+        entry.id
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn cached_download_skips_existing_file() {
         let dir = std::env::temp_dir().join(format!("duckx-ocr-cache-{}", std::process::id()));
@@ -116,5 +423,104 @@ mod tests {
             .expect("existing file short-circuits");
         assert_eq!(std::fs::read(&dest).expect("read"), b"cached");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_ocrs_model_paths_prefers_legacy_if_present_else_categorized() {
+        let base = std::env::temp_dir().join(format!("duckx-ocr-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let (det, rec) = resolve_ocrs_model_paths(&base);
+        assert_eq!(det, base.join("ocr").join("ocrs").join(DETECTION_MODEL_FILE));
+        assert_eq!(
+            rec,
+            base.join("ocr").join("ocrs").join(RECOGNITION_MODEL_FILE)
+        );
+
+        fs::write(base.join(DETECTION_MODEL_FILE), b"a").unwrap();
+        fs::write(base.join(RECOGNITION_MODEL_FILE), b"b").unwrap();
+        let (det_legacy, rec_legacy) = resolve_ocrs_model_paths(&base);
+        assert_eq!(det_legacy, base.join(DETECTION_MODEL_FILE));
+        assert_eq!(rec_legacy, base.join(RECOGNITION_MODEL_FILE));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "ai")]
+    #[test]
+    fn run_ocr_with_ai_provider_sends_image_and_unwraps_fences() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::json!({
+            "choices": [{
+                "message": { "content": "```\nสวัสดี OCR\nLine 2\n```" }
+            }]
+        })
+        .to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let mut raw = Vec::new();
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_str = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() - (pos + 4) >= content_len {
+                        break;
+                    }
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            String::from_utf8_lossy(&raw).to_string()
+        });
+
+        let cfg = AiConfig {
+            server: format!("http://{addr}"),
+            model: "qwen2.5-vl-7b".into(),
+            ..Default::default()
+        };
+        let target = ModelTarget::provider(None, Some("qwen2.5-vl-3b".into()));
+        let outcome = run_ocr_with_options(
+            b"\x89PNG\r\n\x1a\nstub",
+            &target,
+            &cfg,
+            OcrOptions {
+                output_mode: OcrOutputMode::PlainText,
+                custom_prompt: None,
+                cancel: None,
+            },
+        )
+        .unwrap();
+
+        let req = server.join().unwrap();
+        assert_eq!(outcome.text, "สวัสดี OCR\nLine 2");
+        assert_eq!(outcome.engine, "ai");
+        assert_eq!(outcome.provider_id.as_deref(), Some("builtin:lmstudio"));
+        assert_eq!(outcome.model.as_deref(), Some("qwen2.5-vl-3b"));
+        assert!(req.contains("qwen2.5-vl-3b"), "{req}");
+        assert!(req.contains("data:image/png;base64,"), "{req}");
     }
 }

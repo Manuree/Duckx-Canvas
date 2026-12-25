@@ -46,12 +46,16 @@ duckx-cli flows board.duckx --text
 duckx-cli query board.duckx --kind frame --json
 duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp --out card.tga
 duckx-cli image extract-frame board.duckx --key <anim-key> [--frame 0] [--out updated.duckx] [--json]
-duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--json]
+duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--plugins-dir <dir>] [--models-dir <dir>] [--json]
 duckx-cli share encode board.duckx [--keys k1,k2 | --all] [--keep-local-paths] [--json]
 duckx-cli share decode "https://duckx.app/#<code>" [--json]
 duckx-cli share import board.duckx <code> [--x 200 --y 150] [--out updated.duckx] [--json]
 duckx-cli schema [--kind node:levels] --json
 duckx-cli sockets --kind image --json
+duckx-cli ocr image.png [--engine auto|ocrs|ai] [--provider <id>] [--model <id>] [--mode plain|markdown] [--json]
+duckx-cli models [--category ocr|checkpoints|loras|upscale|vlm|embeddings|custom] [--root <dir>] [--json]
+duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin> [...] [--json]
+duckx-cli presets <list|save|apply|remove> [...] [--json]
 ```
 
 #### Semantic Exit Codes
@@ -110,8 +114,13 @@ All four live under category `math` (`"Math & Logic"`), subcategory `boolean_log
 
 ### Reroute Wire Hub (`reroute` + `dissolve_reroute`)
 
-- `kind: "reroute"` (category `utilities`, aliases `"junction"` / `"hub"`) — compact auto-typed pass-through hub with `input` and `output` sockets (`SocketType::Any` until wired; automatically inherits upstream or downstream type constraints, including `Image` + mask sockets). Swap its single `input` wire to redirect all downstream connections without rewiring every consumer.
+- `kind: "reroute"` (category `utilities`, aliases `"junction"` / `"hub"`) — compact auto-typed pass-through hub with `input` and `output` sockets (`SocketType::Any` until wired; automatically inherits upstream or downstream type constraints, including `Image` + mask sockets and tagged `Handle` sockets). Swap its single `input` wire to redirect all downstream connections without rewiring every consumer.
 - `place_node_on_wire` can splice a `reroute` onto an existing wire, `{ "cmd": "bundle_wires_with_reroute", "from_key": "$src", "from_socket": "image", "targets": [...], "name": "Bus", "x": 120, "y": 40, "as": "hub" }` bundles outgoing wires from one output socket through a new reroute hub, and `{ "cmd": "dissolve_reroute", "key": "$hub" }` removes the hub while reconnecting its incoming wire directly to every outgoing target in one undo step.
+
+### Custom Nodes: `model_file` Params & Typed `Handle` Sockets (`add_custom_node`)
+
+- `CustomParamKind::ModelFile` serializes as `{ "type": "model_file", "category": "<ocr|checkpoints|loras|upscale|vlm|embeddings|custom>", "extensions": ["safetensors", "onnx"] }` inside `custom.param_defs`, letting custom/plugin nodes bind local weights discovered by `duckx-cli models`.
+- `SocketType::Handle` sockets inside `custom.sockets` serialize as `{ "key": "model", "ty": "handle", "dir": "in"|"out", "handle_tag": "MODEL" }` with an optional normalized uppercase `handle_tag` (e.g. `"MODEL"`, `"CLIP"`, `"VAE"`, `"CONDITIONING"`, `"LATENT"`, `"CONTROL_NET"`, `"OCR_ENGINE"`). `connect_by_keys` enforces matching tags when both endpoints specify one (and propagates tags through `reroute` hubs); `sockets --json` reports `handle_tag`.
 
 ### Color & Color Ramp nodes (`color`, `color_ramp`)
 
@@ -146,9 +155,12 @@ All four live under category `math` (`"Math & Logic"`), subcategory `boolean_log
 
 `kind: "noise"` writes a procedural image. With no image wired, `width` and `height` are the bitmap. A wired `image` sets that size. A non-zero `warp_strength` warps the field from that image. `render_node` evaluates the `image_output` sink.
 
+- Supported `kind` values: `"perlin"`, `"simplex"`, `"value"`, `"worley"`, `"clouds"`, `"marble"`, `"wood"`, `"grunge"`, `"white"` (uncorrelated uniform white noise), `"gaussian"` (centered Gaussian noise, `±3σ`), `"film_grain"` (variance-preserving Gaussian halide grain with multi-octave quadrature normalization).
+- Supported `color_mode` values: `"grayscale"` (monochrome), `"rgb"` (independent 3-channel seeded RGB across any `kind`), `"color_ramp"` (2-stop `color_a`..`color_b`), `"cell_color"` (Worley/Grunge cells).
+
 ```json
 [
-  { "cmd": "add_node", "name": "Grain", "kind": "noise", "params": { "width": 256, "height": 256, "seed": 7, "scale": 4.0, "kind": "perlin" }, "as": "noise" },
+  { "cmd": "add_node", "name": "Grain", "kind": "noise", "params": { "width": 256, "height": 256, "seed": 7, "scale": 4.0, "kind": "perlin", "color_mode": "grayscale" }, "as": "noise" },
   { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
   { "cmd": "connect_by_keys", "from_key": "$noise", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
 ]

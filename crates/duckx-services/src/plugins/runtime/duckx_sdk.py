@@ -1,0 +1,998 @@
+"""Duckx Canvas Python Add-on SDK (`import duckx`).
+
+Auto-injected into `sys.path` by the Duckx Canvas sidecar worker — addon authors
+never need to `pip install duckx`.
+
+Recommended class-based + `main(addon)` style (`plugins/hello_plugin/__init__.py` or `.py`):
+
+    import duckx
+
+    duckx_info = {
+        "id": "demo.hello_ai",
+        "name": "Hello AI",
+        "version": (1, 0, 0),
+        "author": "Duckx",
+        "category": "AI",
+    }
+
+    class EchoNode(duckx.Node):
+        id = "demo.echo"
+        title = "Echo Text"
+        inputs = [duckx.TextIn("text")]
+        outputs = [duckx.TextOut("text")]
+        params = [duckx.String("prefix", label="Prefix", default="Hello: ")]
+
+        def run(self, ctx: duckx.Context, text: str = "", prefix: str = "Hello: "):
+            ctx.progress(0.5, "Formatting...")
+            return {"text": f"{prefix}{text}"}
+
+    def main(addon: duckx.Addon):
+        addon.add(EchoNode)
+
+    if __name__ == "__main__":
+        duckx.app(main)
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+class CancelledError(Exception):
+    """Raised by `ctx.check_cancelled()` when the user cancels a running job."""
+
+
+# ---------------------------------------------------------------------------
+# Socket & Parameter Schema Builders (matching duckx-core serde JSON)
+# ---------------------------------------------------------------------------
+
+def Socket(
+    key: str,
+    ty: str,
+    dir: str,
+    *,
+    multi: bool = False,
+    mask: bool = False,
+    handle_tag: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Low-level socket definition matching `duckx_core::SocketDef`."""
+    d: Dict[str, Any] = {
+        "key": str(key),
+        "ty": str(ty).lower(),
+        "dir": str(dir).lower(),
+    }
+    if multi:
+        d["multi"] = True
+    if mask:
+        d["mask"] = True
+    if handle_tag:
+        d["handle_tag"] = str(handle_tag).strip().upper()
+    return d
+
+
+def ImageIn(key: str = "image", *, multi: bool = False) -> Dict[str, Any]:
+    return Socket(key, "image", "in", multi=multi)
+
+
+def ImageOut(key: str = "image") -> Dict[str, Any]:
+    return Socket(key, "image", "out")
+
+
+def NumberIn(key: str = "value", *, mask: bool = False) -> Dict[str, Any]:
+    return Socket(key, "number", "in", mask=mask)
+
+
+def NumberOut(key: str = "value") -> Dict[str, Any]:
+    return Socket(key, "number", "out")
+
+
+def TextIn(key: str = "text") -> Dict[str, Any]:
+    return Socket(key, "text", "in")
+
+
+def TextOut(key: str = "text") -> Dict[str, Any]:
+    return Socket(key, "text", "out")
+
+
+def BoolIn(key: str = "flag") -> Dict[str, Any]:
+    return Socket(key, "bool", "in")
+
+
+def BoolOut(key: str = "flag") -> Dict[str, Any]:
+    return Socket(key, "bool", "out")
+
+
+def ColorIn(key: str = "color") -> Dict[str, Any]:
+    return Socket(key, "color", "in")
+
+
+def ColorOut(key: str = "color") -> Dict[str, Any]:
+    return Socket(key, "color", "out")
+
+
+def HandleIn(key: str, *, tag: Optional[str] = None, multi: bool = False) -> Dict[str, Any]:
+    """Typed opaque handle input (e.g. `tag="MODEL"`, `"CLIP"`, `"VAE"`, `"LATENT"`)."""
+    return Socket(key, "handle", "in", multi=multi, handle_tag=tag)
+
+
+def HandleOut(key: str, *, tag: Optional[str] = None) -> Dict[str, Any]:
+    """Typed opaque handle output (e.g. `tag="MODEL"`, `"CLIP"`, `"VAE"`, `"LATENT"`)."""
+    return Socket(key, "handle", "out", handle_tag=tag)
+
+
+def Float(
+    key: str,
+    *,
+    label: Optional[str] = None,
+    default: float = 0.0,
+    min: float = 0.0,
+    max: float = 1.0,
+    step: float = 0.05,
+) -> Dict[str, Any]:
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": {"type": "float", "min": float(min), "max": float(max), "step": float(step)},
+        "default": float(default),
+    }
+
+
+def Int(
+    key: str,
+    *,
+    label: Optional[str] = None,
+    default: int = 0,
+    min: int = 0,
+    max: int = 100,
+) -> Dict[str, Any]:
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": {"type": "int", "min": int(min), "max": int(max)},
+        "default": int(default),
+    }
+
+
+def Bool(
+    key: str,
+    *,
+    label: Optional[str] = None,
+    default: bool = False,
+) -> Dict[str, Any]:
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": {"type": "bool"},
+        "default": bool(default),
+    }
+
+
+def String(
+    key: str,
+    *,
+    label: Optional[str] = None,
+    default: str = "",
+) -> Dict[str, Any]:
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": {"type": "string"},
+        "default": str(default),
+    }
+
+
+def Enum(
+    key: str,
+    options: Sequence[str],
+    *,
+    label: Optional[str] = None,
+    default: Optional[str] = None,
+) -> Dict[str, Any]:
+    opts = [str(o) for o in options]
+    chosen = default if default is not None else (opts[0] if opts else "")
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": {"type": "enum", "options": opts},
+        "default": str(chosen),
+    }
+
+
+def Color(
+    key: str,
+    *,
+    label: Optional[str] = None,
+    default: Sequence[int] = (255, 255, 255),
+) -> Dict[str, Any]:
+    rgb = [int(c) for c in list(default)[:3]]
+    while len(rgb) < 3:
+        rgb.append(255)
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": {"type": "color"},
+        "default": rgb,
+    }
+
+
+def ModelFile(
+    key: str = "model",
+    *,
+    category: str = "checkpoints",
+    extensions: Optional[Sequence[str]] = None,
+    label: Optional[str] = None,
+    default: str = "",
+) -> Dict[str, Any]:
+    """Local model weight dropdown populated from `models/<category>/` & `extra_model_paths`."""
+    kind: Dict[str, Any] = {"type": "model_file", "category": str(category).lower()}
+    if extensions:
+        kind["extensions"] = [str(e).lstrip(".").lower() for e in extensions]
+    return {
+        "key": key,
+        "label": label or key.replace("_", " ").title(),
+        "kind": kind,
+        "default": str(default),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Model LRU Cache & Opaque Handle Store (VRAM Lifecycle Manager)
+# ---------------------------------------------------------------------------
+
+def _release_gpu_memory() -> None:
+    gc.collect()
+    try:
+        import sys
+        if "torch" in sys.modules:
+            torch = sys.modules["torch"]
+            if hasattr(torch, "cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+@dataclass
+class _CachedModelEntry:
+    key: str
+    value: Any
+    loader_kind: str = "custom"
+    device: str = "cpu"
+    size_bytes: int = 0
+    loaded_at: float = field(default_factory=time.time)
+    last_used: float = field(default_factory=time.time)
+
+
+class ModelCache:
+    """Thread-safe LRU cache for loaded AI models with automatic VRAM/RAM cleanup."""
+
+    def __init__(self, max_entries: int = 2) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
+        self._entries: "OrderedDict[str, _CachedModelEntry]" = OrderedDict()
+
+    def set_max_entries(self, max_entries: int) -> None:
+        with self._lock:
+            self._max_entries = max(1, int(max_entries))
+            self._evict_overflow_locked()
+
+    def get_or_load(
+        self,
+        key: str,
+        loader: Callable[[], Any],
+        *,
+        loader_kind: str = "custom",
+        device: str = "auto",
+        size_bytes: int = 0,
+    ) -> Any:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.last_used = time.time()
+                self._entries.move_to_end(key)
+                return entry.value
+
+        # Run potentially expensive load outside the lock so health/cancel remain responsive.
+        loaded = loader()
+        now = time.time()
+        with self._lock:
+            self._entries[key] = _CachedModelEntry(
+                key=key,
+                value=loaded,
+                loader_kind=loader_kind,
+                device=device,
+                size_bytes=int(size_bytes),
+                loaded_at=now,
+                last_used=now,
+            )
+            self._entries.move_to_end(key)
+            self._evict_overflow_locked()
+        return loaded
+
+    def unload(self, key: Optional[str] = None) -> int:
+        evicted = []
+        with self._lock:
+            if key is None:
+                evicted = list(self._entries.values())
+                self._entries.clear()
+            else:
+                entry = self._entries.pop(key, None)
+                if entry is not None:
+                    evicted.append(entry)
+        for item in evicted:
+            self._dispose_value(item.value)
+        if evicted:
+            _release_gpu_memory()
+        return len(evicted)
+
+    def snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "key": e.key,
+                    "loader_kind": e.loader_kind,
+                    "device": e.device,
+                    "size_bytes": e.size_bytes,
+                    "loaded_at": e.loaded_at,
+                    "last_used": e.last_used,
+                }
+                for e in self._entries.values()
+            ]
+
+    def _evict_overflow_locked(self) -> None:
+        evicted = []
+        while len(self._entries) > self._max_entries:
+            _, oldest = self._entries.popitem(last=False)
+            evicted.append(oldest)
+        if evicted:
+            for item in evicted:
+                self._dispose_value(item.value)
+            _release_gpu_memory()
+
+    @staticmethod
+    def _dispose_value(val: Any) -> None:
+        try:
+            unload_fn = getattr(val, "unload", None)
+            if callable(unload_fn):
+                unload_fn()
+        except Exception:
+            pass
+
+
+@dataclass
+class _HandleRecord:
+    handle_id: str
+    tag: str
+    value: Any
+    created_at: float = field(default_factory=time.time)
+
+
+class HandleStore:
+    """In-memory opaque handle table for `SocketType::Handle` values (`MODEL`, `VAE`, `LATENT`)."""
+
+    def __init__(self, max_handles: int = 128) -> None:
+        self._lock = threading.Lock()
+        self._max_handles = max(16, int(max_handles))
+        self._handles: "OrderedDict[str, _HandleRecord]" = OrderedDict()
+
+    def put(self, tag: str, value: Any) -> str:
+        norm_tag = str(tag or "HANDLE").strip().upper()
+        hid = f"handle:{norm_tag}:{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._handles[hid] = _HandleRecord(handle_id=hid, tag=norm_tag, value=value)
+            self._handles.move_to_end(hid)
+            while len(self._handles) > self._max_handles:
+                self._handles.popitem(last=False)
+        return hid
+
+    def get(self, handle_id: str, expected_tag: Optional[str] = None) -> Any:
+        with self._lock:
+            rec = self._handles.get(handle_id)
+            if rec is None:
+                raise KeyError(f"Unknown or evicted handle `{handle_id}`")
+            if expected_tag and rec.tag != expected_tag.strip().upper():
+                raise TypeError(
+                    f"Handle `{handle_id}` has tag `{rec.tag}`, expected `{expected_tag.upper()}`"
+                )
+            self._handles.move_to_end(handle_id)
+            return rec.value
+
+    def clear(self) -> int:
+        with self._lock:
+            n = len(self._handles)
+            self._handles.clear()
+        if n:
+            _release_gpu_memory()
+        return n
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._handles)
+
+
+# ---------------------------------------------------------------------------
+# Execution Context passed to every duckx.Node and duckx.Tool method
+# ---------------------------------------------------------------------------
+
+class Context:
+    """Runtime execution context passed as the first argument to plugin node/tool functions."""
+
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        cancel_event: threading.Event,
+        emit_event: Callable[[Dict[str, Any]], None],
+        model_cache: ModelCache,
+        handle_store: HandleStore,
+        models_dir: str,
+        extra_model_paths: Optional[Dict[str, List[str]]] = None,
+        temp_dir: str = "",
+    ) -> None:
+        self.job_id = job_id
+        self._cancel_event = cancel_event
+        self._emit = emit_event
+        self._model_cache = model_cache
+        self._handle_store = handle_store
+        self.models_dir = Path(models_dir) if models_dir else Path(".")
+        self.extra_model_paths = extra_model_paths or {}
+        self.temp_dir = Path(temp_dir) if temp_dir else Path(".")
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise CancelledError("Cancelled by Duckx Canvas")
+
+    def progress(self, fraction: float, stage: str = "") -> None:
+        self.check_cancelled()
+        clamped = max(0.0, min(1.0, float(fraction)))
+        self._emit({"event": "progress", "progress": clamped, "stage": str(stage)})
+
+    def preview(self, image_path: str) -> None:
+        self.check_cancelled()
+        self._emit({"event": "preview", "path": str(image_path)})
+
+    def log(self, message: str) -> None:
+        self._emit({"event": "log", "message": str(message)})
+
+    def resolve_model(self, category: str, relative_or_abs: str) -> Path:
+        """Resolves a model weight path inside `models/<category>/` or `extra_model_paths`."""
+        raw = str(relative_or_abs or "").strip()
+        if not raw:
+            raise FileNotFoundError(f"No model selected for category `{category}`")
+        direct = Path(raw)
+        if direct.is_absolute() and direct.is_file():
+            return direct
+        cat = str(category).strip().lower()
+        candidates = [
+            self.models_dir / cat / raw,
+            self.models_dir / raw,
+        ]
+        for extra_root in self.extra_model_paths.get(cat, []):
+            candidates.append(Path(extra_root) / raw)
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        raise FileNotFoundError(
+            f"Model `{raw}` not found in `{self.models_dir / cat}` or extra_model_paths"
+        )
+
+    def load_cached(
+        self,
+        key: str,
+        loader: Callable[[], Any],
+        *,
+        loader_kind: str = "custom",
+        device: str = "auto",
+        size_bytes: int = 0,
+    ) -> Any:
+        """Loads a model once and keeps it warm in the worker's LRU VRAM/RAM cache."""
+        self.check_cancelled()
+        return self._model_cache.get_or_load(
+            key,
+            loader,
+            loader_kind=loader_kind,
+            device=device,
+            size_bytes=size_bytes,
+        )
+
+    def put_handle(self, tag: str, value: Any) -> str:
+        """Stores an in-memory object (weights, tokenizer, latent) and returns an opaque handle ID."""
+        return self._handle_store.put(tag, value)
+
+    def get_handle(self, handle_id: str, expected_tag: Optional[str] = None) -> Any:
+        """Retrieves an in-memory object from an opaque handle ID passed over a `Handle` socket."""
+        return self._handle_store.get(handle_id, expected_tag=expected_tag)
+
+    def temp_file(self, suffix: str = ".png") -> Path:
+        """Allocates a unique temporary file path for binary/image IPC output."""
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        return self.temp_dir / f"{self.job_id}-{uuid.uuid4().hex[:8]}{suffix}"
+
+
+# ---------------------------------------------------------------------------
+# Helpers for class-based Add-on declarations
+# ---------------------------------------------------------------------------
+
+def _snake_case(name: str) -> str:
+    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", str(name))
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower().strip("_")
+
+
+def _human_title(name: str) -> str:
+    return _snake_case(name).replace("_", " ").title()
+
+
+def _flatten_items(items: Sequence[Any]) -> List[Any]:
+    out: List[Any] = []
+    for item in items:
+        if isinstance(item, (list, tuple)):
+            out.extend(_flatten_items(item))
+        else:
+            out.append(item)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Class-based Add-on API (`duckx.Node`, `duckx.Tool`, `duckx.Object`, `duckx.Addon`)
+# ---------------------------------------------------------------------------
+
+class Node:
+    """Base class for a Duckx Canvas node declared in Python."""
+
+    id: str = ""
+    title: str = ""
+    category: str = "AI"
+    description: str = ""
+    schema_version: int = 1
+    inputs: Sequence[Dict[str, Any]] = ()
+    outputs: Sequence[Dict[str, Any]] = ()
+    sockets: Sequence[Dict[str, Any]] = ()
+    params: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        raw_id = str(getattr(cls, "id", "") or "").strip()
+        if raw_id:
+            type_id = raw_id
+        else:
+            slug = _snake_case(cls.__name__)
+            type_id = f"{plugin_id}.{slug}" if plugin_id else slug
+
+        title = str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__)
+        category = str(getattr(cls, "category", "") or "AI").strip() or "AI"
+        description = str(getattr(cls, "description", "") or "").strip() or (cls.__doc__ or "").strip()
+
+        all_sockets: List[Dict[str, Any]] = []
+        all_sockets.extend(list(getattr(cls, "sockets", ()) or ()))
+        all_sockets.extend(list(getattr(cls, "inputs", ()) or ()))
+        all_sockets.extend(list(getattr(cls, "outputs", ()) or ()))
+
+        param_list = list(getattr(cls, "params", ()) or ())
+        defaults = {p["key"]: p.get("default") for p in param_list if isinstance(p, dict) and "key" in p}
+        return {
+            "type_id": type_id,
+            "title": title,
+            "category": category,
+            "description": description,
+            "schema_version": int(getattr(cls, "schema_version", 1) or 1),
+            "sockets": all_sockets,
+            "param_defs": param_list,
+            "default_params": defaults,
+            "plugin_id": plugin_id,
+        }
+
+    def run(self, ctx: Context, **kwargs: Any) -> Any:
+        raise NotImplementedError(f"{type(self).__name__}.run(ctx, ...) must be implemented")
+
+
+class Tool:
+    """Base class for a Duckx Canvas tool capability (e.g. `capability = 'ocr'`)."""
+
+    id: str = ""
+    capability: str = ""
+    title: str = ""
+    description: str = ""
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        cap = str(getattr(cls, "capability", "") or "").strip().lower()
+        if not cap:
+            raise ValueError(f"Tool `{cls.__name__}` must define a non-empty `capability`")
+
+        raw_id = str(getattr(cls, "id", "") or "").strip()
+        if raw_id:
+            tool_id = raw_id
+        else:
+            slug = _snake_case(cls.__name__)
+            tool_id = f"{plugin_id}.{slug}" if plugin_id else slug
+
+        title = str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__)
+        description = str(getattr(cls, "description", "") or "").strip() or (cls.__doc__ or "").strip()
+        return {
+            "id": tool_id,
+            "capability": cap,
+            "title": title,
+            "description": description,
+            "plugin_id": plugin_id,
+        }
+
+    def run(self, ctx: Context, **kwargs: Any) -> Any:
+        raise NotImplementedError(f"{type(self).__name__}.run(ctx, ...) must be implemented")
+
+
+class Object:
+    """Base class for future custom Duckx Canvas Objects (preview/schema-only for now)."""
+
+    id: str = ""
+    title: str = ""
+    category: str = "Custom"
+    description: str = ""
+    default_size: Tuple[float, float] = (240.0, 120.0)
+    params: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        raw_id = str(getattr(cls, "id", "") or "").strip()
+        if raw_id:
+            type_id = raw_id
+        else:
+            slug = _snake_case(cls.__name__)
+            type_id = f"{plugin_id}.{slug}" if plugin_id else slug
+
+        title = str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__)
+        category = str(getattr(cls, "category", "") or "Custom").strip() or "Custom"
+        description = str(getattr(cls, "description", "") or "").strip() or (cls.__doc__ or "").strip()
+
+        raw_size = getattr(cls, "default_size", (240.0, 120.0))
+        try:
+            w, h = float(raw_size[0]), float(raw_size[1])
+        except Exception:
+            w, h = 240.0, 120.0
+
+        param_list = list(getattr(cls, "params", ()) or ())
+        defaults = {p["key"]: p.get("default") for p in param_list if isinstance(p, dict) and "key" in p}
+        return {
+            "type_id": type_id,
+            "title": title,
+            "category": category,
+            "description": description,
+            "default_size": [w, h],
+            "param_defs": param_list,
+            "default_params": defaults,
+            "plugin_id": plugin_id,
+            "experimental": True,
+        }
+
+    def render(self, ctx: Context, **kwargs: Any) -> Any:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Global Addon Registry (class-based Addon + legacy decorators)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _RegisteredNode:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
+@dataclass
+class _RegisteredTool:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
+@dataclass
+class _RegisteredObject:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
+class _AddonRegistry:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.nodes: Dict[str, _RegisteredNode] = {}
+        self.tools: Dict[str, _RegisteredTool] = {}
+        self.objects: Dict[str, _RegisteredObject] = {}
+        self.current_plugin_id: str = ""
+
+    def clear_plugin(self, plugin_id: str) -> None:
+        with self._lock:
+            self.nodes = {k: v for k, v in self.nodes.items() if v.plugin_id != plugin_id}
+            self.tools = {k: v for k, v in self.tools.items() if v.plugin_id != plugin_id}
+            self.objects = {k: v for k, v in self.objects.items() if v.plugin_id != plugin_id}
+
+    def register_node(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        type_id = str(schema["type_id"]).strip()
+        if not type_id:
+            raise ValueError("Node `id` / `type_id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.nodes[type_id] = _RegisteredNode(schema=full, fn=fn, plugin_id=pid)
+
+    def unregister_node(self, type_id: str) -> None:
+        with self._lock:
+            self.nodes.pop(type_id, None)
+
+    def register_tool(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        tool_id = str(schema["id"]).strip()
+        if not tool_id:
+            raise ValueError("Tool `id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.tools[tool_id] = _RegisteredTool(schema=full, fn=fn, plugin_id=pid)
+
+    def unregister_tool(self, tool_id: str) -> None:
+        with self._lock:
+            self.tools.pop(tool_id, None)
+
+    def register_object(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        type_id = str(schema["type_id"]).strip()
+        if not type_id:
+            raise ValueError("Object `id` / `type_id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.objects[type_id] = _RegisteredObject(schema=full, fn=fn, plugin_id=pid)
+
+    def unregister_object(self, type_id: str) -> None:
+        with self._lock:
+            self.objects.pop(type_id, None)
+
+
+_REGISTRY = _AddonRegistry()
+
+
+class Addon:
+    """Flet-style add-on builder passed to `def main(addon: duckx.Addon):`."""
+
+    def __init__(
+        self,
+        plugin_id: str = "",
+        info: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.id = str(plugin_id or "").strip()
+        self.info: Dict[str, Any] = dict(info or {})
+        self.nodes: List[Dict[str, Any]] = []
+        self.tools: List[Dict[str, Any]] = []
+        self.objects: List[Dict[str, Any]] = []
+        self.on_unload: Optional[Callable[[], None]] = None
+
+    def add(self, *items: Any) -> "Addon":
+        """Registers one or more `Node`, `Tool`, or `Object` subclasses/instances (or lists thereof)."""
+        for item in _flatten_items(items):
+            if isinstance(item, type) and issubclass(item, Node) and item is not Node:
+                inst = item()
+                schema = inst.schema(self.id)
+                _REGISTRY.register_node(schema, inst.run)
+                self.nodes.append(schema)
+            elif isinstance(item, Node):
+                schema = item.schema(self.id)
+                _REGISTRY.register_node(schema, item.run)
+                self.nodes.append(schema)
+            elif isinstance(item, type) and issubclass(item, Tool) and item is not Tool:
+                inst = item()
+                schema = inst.schema(self.id)
+                _REGISTRY.register_tool(schema, inst.run)
+                self.tools.append(schema)
+            elif isinstance(item, Tool):
+                schema = item.schema(self.id)
+                _REGISTRY.register_tool(schema, item.run)
+                self.tools.append(schema)
+            elif isinstance(item, type) and issubclass(item, Object) and item is not Object:
+                inst = item()
+                schema = inst.schema(self.id)
+                _REGISTRY.register_object(schema, inst.render)
+                self.objects.append(schema)
+            elif isinstance(item, Object):
+                schema = item.schema(self.id)
+                _REGISTRY.register_object(schema, item.render)
+                self.objects.append(schema)
+            else:
+                raise TypeError(
+                    "addon.add() expects duckx.Node, duckx.Tool, or duckx.Object "
+                    f"subclasses/instances; got {item!r}"
+                )
+        return self
+
+
+def _invoke_callable_standalone(
+    fn: Callable[..., Any],
+    ctx: Context,
+    inputs: Dict[str, Any],
+    params: Dict[str, Any],
+) -> Any:
+    import inspect
+
+    merged: Dict[str, Any] = {}
+    merged.update(params or {})
+    merged.update(inputs or {})
+
+    sig = inspect.signature(fn)
+    param_list = list(sig.parameters.values())
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in param_list)
+
+    args: List[Any] = []
+    kw_params = param_list
+    if param_list and param_list[0].kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        args.append(ctx)
+        kw_params = param_list[1:]
+
+    if has_var_kw:
+        kwargs = dict(merged)
+    else:
+        accepted = {p.name for p in kw_params}
+        kwargs = {k: v for k, v in merged.items() if k in accepted}
+
+    return fn(*args, **kwargs)
+
+
+def app(
+    main_fn: Callable[[Addon], None],
+    *,
+    argv: Optional[Sequence[str]] = None,
+) -> int:
+    """Standalone Flet-style entry point for `if __name__ == "__main__": duckx.app(main)`.
+
+    Supports inspecting registered schemas (`--json`) or smoke-testing a node/tool directly
+    (`--run <id> [--tool] [--inputs <json>] [--params <json>] [--models-dir <dir>]`).
+    """
+    module = sys.modules.get(getattr(main_fn, "__module__", ""))
+    info = dict(getattr(module, "duckx_info", None) or {})
+    mod_file = getattr(module, "__file__", "") or ""
+    fallback_id = Path(mod_file).stem if mod_file else "addon"
+    plugin_id = str(info.get("id") or fallback_id).strip()
+
+    parser = argparse.ArgumentParser(description=f"Duckx Add-on runner ({plugin_id})")
+    parser.add_argument("--json", action="store_true", help="Print registered schemas as JSON")
+    parser.add_argument("--run", dest="target_id", default=None, help="Run a registered node or tool ID")
+    parser.add_argument("--tool", action="store_true", help="Treat --run target as a tool ID or capability")
+    parser.add_argument("--inputs", default="{}", help="JSON object of input values for --run")
+    parser.add_argument("--params", default="{}", help="JSON object of param values for --run")
+    parser.add_argument("--models-dir", default="", help="Optional local models directory")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    prev_pid = _REGISTRY.current_plugin_id
+    _REGISTRY.current_plugin_id = plugin_id
+    _REGISTRY.clear_plugin(plugin_id)
+    addon = Addon(plugin_id=plugin_id, info=info)
+    try:
+        main_fn(addon)
+
+        if args.target_id:
+            inputs = json.loads(args.inputs or "{}")
+            params = json.loads(args.params or "{}")
+            fn: Optional[Callable[..., Any]] = None
+            if args.tool:
+                rec = _REGISTRY.tools.get(args.target_id)
+                if rec is None:
+                    for cand in _REGISTRY.tools.values():
+                        if cand.schema.get("capability") == args.target_id.lower():
+                            rec = cand
+                            break
+                if rec is not None:
+                    fn = rec.fn
+            else:
+                rec = _REGISTRY.nodes.get(args.target_id)
+                if rec is not None:
+                    fn = rec.fn
+            if fn is None:
+                kind = "tool" if args.tool else "node"
+                print(f"Unknown {kind} `{args.target_id}`", file=sys.stderr)
+                return 1
+
+            def _emit(ev: Dict[str, Any]) -> None:
+                kind_ev = ev.get("event")
+                if kind_ev == "progress":
+                    pct = int(round(float(ev.get("progress", 0.0)) * 100))
+                    stage = ev.get("stage", "")
+                    print(f"[{pct:3d}%] {stage}", file=sys.stderr)
+                elif kind_ev == "log":
+                    print(f"[log] {ev.get('message', '')}", file=sys.stderr)
+
+            ctx = Context(
+                job_id=f"local-{os.getpid()}",
+                cancel_event=threading.Event(),
+                emit_event=_emit,
+                model_cache=ModelCache(max_entries=2),
+                handle_store=HandleStore(),
+                models_dir=args.models_dir,
+                temp_dir=str(Path(tempfile.gettempdir()) / f"duckx-addon-dev-{os.getpid()}"),
+            )
+            result = _invoke_callable_standalone(fn, ctx, inputs, params)
+            outputs = result if isinstance(result, dict) else ({} if result is None else {"result": result})
+            print(json.dumps(outputs, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.json:
+            payload = {
+                "id": plugin_id,
+                "info": info,
+                "nodes": addon.nodes,
+                "tools": addon.tools,
+                "objects": addon.objects,
+            }
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+
+        name = info.get("name") or plugin_id
+        version = info.get("version", "")
+        if isinstance(version, (tuple, list)):
+            version = ".".join(str(v) for v in version)
+        header = f"{name} ({plugin_id})" + (f" v{version}" if version else "")
+        print(header)
+        print(f"  Nodes   ({len(addon.nodes)}): " + ", ".join(n["type_id"] for n in addon.nodes))
+        print(f"  Tools   ({len(addon.tools)}): " + ", ".join(t["id"] for t in addon.tools))
+        print(f"  Objects ({len(addon.objects)}): " + ", ".join(o["type_id"] for o in addon.objects))
+        return 0
+    finally:
+        if callable(addon.on_unload):
+            try:
+                addon.on_unload()
+            except Exception:
+                pass
+        _REGISTRY.clear_plugin(plugin_id)
+        _REGISTRY.current_plugin_id = prev_pid
+
+
+__all__ = [
+    "CancelledError",
+    "Context",
+    "ModelCache",
+    "HandleStore",
+    "Socket",
+    "ImageIn",
+    "ImageOut",
+    "NumberIn",
+    "NumberOut",
+    "TextIn",
+    "TextOut",
+    "BoolIn",
+    "BoolOut",
+    "ColorIn",
+    "ColorOut",
+    "HandleIn",
+    "HandleOut",
+    "Float",
+    "Int",
+    "Bool",
+    "String",
+    "Enum",
+    "Color",
+    "ModelFile",
+    "Node",
+    "Tool",
+    "Object",
+    "Addon",
+    "app",
+]

@@ -434,6 +434,8 @@ pub struct SocketInfo {
     pub dir: SocketDir,
     pub multi: bool,
     pub mask: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle_tag: Option<String>,
 }
 
 /// Serializable transform summary for CLI/AI introspection.
@@ -507,6 +509,7 @@ fn sockets_for_payload(payload: &Payload) -> Vec<SocketInfo> {
             dir: def.dir,
             multi: def.multi,
             mask: def.mask,
+            handle_tag: def.handle_tag.map(|tag| tag.as_str().to_string()),
         })
         .collect()
 }

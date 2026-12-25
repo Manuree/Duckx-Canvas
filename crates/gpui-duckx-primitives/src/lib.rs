@@ -63,7 +63,10 @@ pub use motion::{
 };
 pub use panel::{Axis, Frame, Island, SurfaceKind};
 pub use popover::{Popover, PopoverPlacement, compute_popover_origin};
-pub use scroll_edge_fade::{ScrollEdgeFade, scroll_edge_fade_strengths};
+pub use scroll_edge_fade::{
+    ScrollEdgeFade, ScrollEdgeOpacity, is_translucent_color, is_translucent_surface,
+    scroll_edge_fade_strengths, scroll_edge_item_opacity,
+};
 pub use scrollbar::{
     Scrollbar, ScrollbarAxis, ScrollbarThumbMetrics, ScrollbarVisibility, compute_scrollbar_thumb,
     scroll_offset_for_thumb_position,

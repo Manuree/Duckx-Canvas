@@ -6,6 +6,9 @@
 #[cfg(feature = "render")]
 mod image_cmd;
 pub mod mcp;
+#[cfg(feature = "plugins")]
+mod plugins_cmd;
+mod presets_cmd;
 mod schema_cmd;
 
 use std::collections::HashSet;
@@ -163,12 +166,15 @@ USAGE:
   duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--render <path.png>] [--no-fs | --allow-dir <dir>] [--json]
   duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
   duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp|tga|qoi|tif> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
-  duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp|tga|qoi|hdr|pnm> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--json]
+  duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp|tga|qoi|hdr|pnm> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--plugins-dir <dir>] [--models-dir <dir>] [--json]
     A Noise node is add_node kind \"noise\". render-node evaluates it through an ImageOutput sink.
   duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
   duckx-cli share decode <code> [--json]
   duckx-cli share import <file.duckx> <code> [--x <f32>] [--y <f32>] [--out <out.duckx>] [--create] [--json]
-  duckx-cli ocr <image-path> [--json]
+  duckx-cli ocr <image-path> [--engine <auto|ocrs|ai>] [--provider <id>] [--model <id>] [--mode <plain|markdown>] [--prompt <text>] [--json]
+  duckx-cli models [--category <ocr|checkpoints|loras|upscale|vlm|embeddings|custom>] [--root <dir>] [--json]
+  duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin> [...] [--json]
+  duckx-cli presets <list|save|apply|remove> [...] [--json]
   duckx-cli mcp [--file <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
   duckx-cli --help
 "
@@ -199,6 +205,9 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
         "render-node" => cmd_render_node(&args[1..]),
         "share" => cmd_share(&args[1..]),
         "ocr" => cmd_ocr(&args[1..]),
+        "models" => cmd_models(&args[1..]),
+        "plugins" => cmd_plugins_dispatch(&args[1..]),
+        "presets" => presets_cmd::cmd_presets(&args[1..]),
         "mcp" => {
             let _ = mcp::parse_mcp_args(&args[1..])?;
             Err(CliError::usage(
@@ -221,6 +230,18 @@ fn cmd_image_dispatch(args: &[String]) -> Result<String, CliError> {
 fn cmd_image_dispatch(_args: &[String]) -> Result<String, CliError> {
     Err(CliError::unsupported_feature(
         "`image` requires the `render` feature on `duckx-cli`",
+    ))
+}
+
+#[cfg(feature = "plugins")]
+fn cmd_plugins_dispatch(args: &[String]) -> Result<String, CliError> {
+    plugins_cmd::cmd_plugins(args)
+}
+
+#[cfg(not(feature = "plugins"))]
+fn cmd_plugins_dispatch(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`plugins` requires the `plugins` feature on `duckx-cli`",
     ))
 }
 
@@ -1107,6 +1128,8 @@ fn cmd_render_node(args: &[String]) -> Result<String, CliError> {
     let mut out_path: Option<PathBuf> = None;
     let mut sink: Option<String> = None;
     let mut format_override: Option<OutputImageFormat> = None;
+    let mut plugins_dir: Option<PathBuf> = None;
+    let mut models_dir: Option<PathBuf> = None;
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -1135,6 +1158,20 @@ fn cmd_render_node(args: &[String]) -> Result<String, CliError> {
                         "Unsupported `--format` `{v}` (expected png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, or pnm)"
                     ))
                 })?);
+            }
+            "--plugins-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--plugins-dir`"))?;
+                plugins_dir = Some(PathBuf::from(v));
+            }
+            "--models-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--models-dir`"))?;
+                models_dir = Some(PathBuf::from(v));
             }
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
@@ -1187,7 +1224,20 @@ fn cmd_render_node(args: &[String]) -> Result<String, CliError> {
         &fonts,
     )
     .ok_or_else(|| CliError::render("Selected node is not a valid ImageOutput sink"))?;
-    let decoded = eval_snapshot_blocking(&snapshot, None).map_err(CliError::render)?;
+    let decoded = {
+        #[cfg(feature = "plugins")]
+        {
+            let py_exec = plugins_cmd::CliPythonNodeExecutor::new(plugins_dir, models_dir);
+            let res = eval_snapshot_blocking(&snapshot, Some(&py_exec));
+            py_exec.shutdown();
+            res.map_err(CliError::render)?
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            let _ = (plugins_dir, models_dir);
+            eval_snapshot_blocking(&snapshot, None).map_err(CliError::render)?
+        }
+    };
     let encoded = duckx_render::encode_image(
         &decoded,
         format,
@@ -1493,6 +1543,13 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
 fn cmd_ocr(_args: &[String]) -> Result<String, CliError> {
     Err(CliError::unsupported_feature(
         "`ocr` requires the `ocr` feature on `duckx-cli`",
+    ))
+}
+
+#[cfg(not(feature = "ocr"))]
+fn cmd_models(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`models` requires the `ocr` feature on `duckx-cli`",
     ))
 }
 
@@ -1824,11 +1881,61 @@ fn cmd_share_import(args: &[String]) -> Result<String, CliError> {
 
 #[cfg(feature = "ocr")]
 fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
+    use duckx_services::ai::{AiConfig, ModelTarget, OcrOutputMode};
+    use duckx_services::ocr::{OcrOptions, run_ocr_with_options};
+
     let mut image_path: Option<PathBuf> = None;
+    let mut engine: Option<String> = None;
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut mode: Option<OcrOutputMode> = None;
+    let mut prompt: Option<String> = None;
     let mut as_json = false;
-    for arg in args {
-        match arg.as_str() {
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => as_json = true,
+            "--engine" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--engine`"))?;
+                engine = Some(v.to_ascii_lowercase());
+            }
+            "--provider" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--provider`"))?;
+                provider = Some(v.clone());
+            }
+            "--model" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--model`"))?;
+                model = Some(v.clone());
+            }
+            "--mode" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--mode`"))?;
+                let parsed = OcrOutputMode::parse(v).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "Unknown OCR mode `{v}` (expected `plain` or `markdown`)"
+                    ))
+                })?;
+                mode = Some(parsed);
+            }
+            "--prompt" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--prompt`"))?;
+                prompt = Some(v.clone());
+            }
             a if a.starts_with('-') => {
                 return Err(CliError::usage(format!("Unknown flag `{a}` for `ocr`")));
             }
@@ -1842,20 +1949,138 @@ fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
                 }
             }
         }
+        i += 1;
     }
+
     let image_path =
         image_path.ok_or_else(|| CliError::usage("Missing <image-path> for `ocr`"))?;
+    let ai_config = AiConfig::load();
+    let target = match engine.as_deref() {
+        Some("ocrs") | Some("local") | Some("native") => ModelTarget::native_ocrs(),
+        Some("ai") | Some("vision") | Some("vlm") => {
+            ModelTarget::provider(provider.clone(), model.clone())
+        }
+        Some("auto") | None => {
+            if provider.is_some() || model.is_some() {
+                ModelTarget::provider(provider.clone(), model.clone())
+            } else {
+                ai_config.ocr_target()
+            }
+        }
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "Unknown OCR engine `{other}` (expected `auto`, `ocrs`, or `ai`)"
+            )));
+        }
+    };
+
     let bytes = std::fs::read(&image_path)
         .map_err(|e| CliError::io(format!("Failed to read `{}`: {e}", image_path.display())))?;
-    let text = duckx_services::ocr::run_ocr_blocking(&bytes).map_err(CliError::ocr)?;
+    let output_mode = mode.unwrap_or(ai_config.ocr.output_mode);
+    let custom_prompt = prompt.as_deref().or_else(|| {
+        let saved = ai_config.ocr.custom_prompt.trim();
+        (!saved.is_empty()).then_some(saved)
+    });
+    let outcome = run_ocr_with_options(
+        &bytes,
+        &target,
+        &ai_config,
+        OcrOptions {
+            output_mode,
+            custom_prompt,
+            cancel: None,
+        },
+    )
+    .map_err(CliError::ocr)?;
+
     if as_json {
         serde_json::to_string_pretty(&serde_json::json!({
             "ok": true,
-            "text": text,
+            "engine": outcome.engine,
+            "provider_id": outcome.provider_id,
+            "model": outcome.model,
+            "text": outcome.text,
         }))
         .map_err(|e| CliError::parse(e.to_string()))
     } else {
-        Ok(text)
+        Ok(outcome.text)
+    }
+}
+
+#[cfg(feature = "ocr")]
+fn cmd_models(args: &[String]) -> Result<String, CliError> {
+    use duckx_services::ai::AiConfig;
+    use duckx_services::models::{ModelCategory, ModelRegistry};
+
+    let mut category: Option<ModelCategory> = None;
+    let mut root_override: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--category" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--category`"))?;
+                let parsed = ModelCategory::parse(v).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "Unknown model category `{v}` (expected ocr, checkpoints, loras, upscale, vlm, embeddings, or custom)"
+                    ))
+                })?;
+                category = Some(parsed);
+            }
+            "--root" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value for `--root`"))?;
+                root_override = Some(PathBuf::from(v));
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "Unknown argument `{other}` for `models`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let ai_config = AiConfig::load();
+    let root = root_override.unwrap_or_else(ModelRegistry::default_root_dir);
+    let registry = ModelRegistry::scan(root, &ai_config.extra_model_paths);
+    let filtered: Vec<_> = match category {
+        Some(cat) => registry.by_category(cat).into_iter().cloned().collect(),
+        None => registry.entries().to_vec(),
+    };
+
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "root_dir": registry.root_dir,
+            "count": filtered.len(),
+            "models": filtered,
+        }))
+        .map_err(|e| CliError::parse(e.to_string()))
+    } else if filtered.is_empty() {
+        Ok(format!(
+            "No local models found under {}",
+            registry.root_dir.display()
+        ))
+    } else {
+        let mut lines = Vec::with_capacity(filtered.len());
+        for m in filtered {
+            lines.push(format!(
+                "{}\t{}\t{}B\t{}",
+                m.category.as_str(),
+                m.id,
+                m.size_bytes,
+                m.absolute_path.display()
+            ));
+        }
+        Ok(lines.join("\n"))
     }
 }
 
@@ -2196,6 +2421,89 @@ mod tests {
         assert_eq!(rendered["width"], 640);
         assert_eq!(rendered["height"], 640);
         assert!(std::fs::read(&out_png).unwrap().starts_with(b"\x89PNG"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_creates_renders_and_shares_white_mono_and_film_grain_noise() {
+        let dir = temp_dir("noise_3pack");
+        let doc_path = dir.join("pack.duckx");
+        let cmd_path = dir.join("pack.json");
+        let out_white = dir.join("white.png");
+        let out_mono = dir.join("mono.png");
+        let out_grain = dir.join("grain.png");
+
+        std::fs::write(&doc_path, save_duckx(&Document::new()).unwrap()).unwrap();
+        std::fs::write(
+            &cmd_path,
+            r#"[
+                { "cmd": "add_node", "name": "White Noise (RGB)", "kind": "noise", "x": 0, "y": 0, "params": { "kind": "white", "fractal": "single", "octaves": 1, "scale": 32.0, "seed": 1, "color_mode": "rgb", "width": 32, "height": 32 }, "as": "w" },
+                { "cmd": "add_node", "name": "Monochrome Noise", "kind": "noise", "x": 320, "y": 0, "params": { "kind": "gaussian", "fractal": "single", "octaves": 1, "scale": 32.0, "seed": 2, "color_mode": "grayscale", "width": 32, "height": 32 }, "as": "m" },
+                { "cmd": "add_node", "name": "Film Grain", "kind": "noise", "x": 640, "y": 0, "params": { "kind": "film_grain", "fractal": "fbm", "octaves": 3, "scale": 16.0, "lacunarity": 2.3, "persistence": 0.55, "seed": 3, "contrast": 0.75, "color_mode": "grayscale", "width": 32, "height": 32 }, "as": "g" },
+                { "cmd": "add_node", "name": "OutWhite", "kind": "image_output", "as": "ow" },
+                { "cmd": "add_node", "name": "OutMono", "kind": "image_output", "as": "om" },
+                { "cmd": "add_node", "name": "OutGrain", "kind": "image_output", "as": "og" },
+                { "cmd": "connect_by_keys", "from_key": "$w", "from_socket": "image", "to_key": "$ow", "to_socket": "image" },
+                { "cmd": "connect_by_keys", "from_key": "$m", "from_socket": "image", "to_key": "$om", "to_socket": "image" },
+                { "cmd": "connect_by_keys", "from_key": "$g", "from_socket": "image", "to_key": "$og", "to_socket": "image" }
+            ]"#,
+        )
+        .unwrap();
+
+        let _ = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--atomic".into(),
+            "--json".into(),
+        ])
+        .expect("exec noise 3-pack");
+
+        for (sink, out) in [
+            ("OutWhite", &out_white),
+            ("OutMono", &out_mono),
+            ("OutGrain", &out_grain),
+        ] {
+            let rendered = run_args(&[
+                "render-node".into(),
+                doc_path.display().to_string(),
+                "--sink".into(),
+                sink.into(),
+                "--out".into(),
+                out.display().to_string(),
+                "--json".into(),
+            ])
+            .expect("render noise sink");
+            let v: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["width"], 32);
+            assert_eq!(v["height"], 32);
+            assert!(std::fs::read(out).unwrap().starts_with(b"\x89PNG"));
+        }
+
+        let encoded = run_args(&[
+            "share".into(),
+            "encode".into(),
+            doc_path.display().to_string(),
+            "--all".into(),
+            "--json".into(),
+        ])
+        .expect("share encode");
+        let enc: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let code = enc["code"].as_str().expect("share code").to_string();
+
+        let decoded = run_args(&[
+            "share".into(),
+            "decode".into(),
+            code,
+            "--json".into(),
+        ])
+        .expect("share decode");
+        let dec: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(dec["node_count"], 6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3505,6 +3813,792 @@ mod tests {
             assert_eq!(ev["pixel_width"], 2);
             assert_eq!(ev["pixel_height"], 2);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    fn cli_models_lists_and_filters_local_models() {
+        let dir = temp_dir("models_cli");
+        let ocr_dir = dir.join("ocr").join("ocrs");
+        let ckpt_dir = dir.join("checkpoints");
+        std::fs::create_dir_all(&ocr_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        std::fs::write(ocr_dir.join("text-detection.rten"), b"abc").unwrap();
+        std::fs::write(ckpt_dir.join("sdxl.safetensors"), b"12345").unwrap();
+
+        let all_json = run_args(&[
+            "models".into(),
+            "--root".into(),
+            dir.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&all_json).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert!(parsed["count"].as_u64().unwrap() >= 2);
+
+        let ckpt_json = run_args(&[
+            "models".into(),
+            "--root".into(),
+            dir.display().to_string(),
+            "--category".into(),
+            "checkpoints".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let ckpt_val: serde_json::Value = serde_json::from_str(&ckpt_json).unwrap();
+        let models = ckpt_val["models"].as_array().unwrap();
+        assert!(models
+            .iter()
+            .any(|m| m["id"] == "checkpoints/sdxl.safetensors"));
+
+        let err = run_args_structured(&["models".into(), "--category".into(), "bogus".into()])
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    fn cli_ocr_validates_engine_and_mode_flags() {
+        let err = run_args_structured(&[
+            "ocr".into(),
+            "sample.png".into(),
+            "--engine".into(),
+            "unknown-engine".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        let err = run_args_structured(&[
+            "ocr".into(),
+            "sample.png".into(),
+            "--mode".into(),
+            "invalid".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn cli_custom_node_model_file_and_handle_sockets_round_trip() {
+        let dir = temp_dir("custom_model_handle");
+        let doc_path = dir.join("ai_graph.duckx");
+        let cmds_path = dir.join("cmds.json");
+        let bad_cmds_path = dir.join("bad_cmds.json");
+
+        run_args(&["init".into(), doc_path.display().to_string(), "--json".into()]).unwrap();
+
+        let batch = serde_json::json!([
+            {
+                "cmd": "add_custom_node",
+                "name": "CheckpointLoader",
+                "custom": {
+                    "type_id": "ai.checkpoint_loader",
+                    "title": "Load Checkpoint",
+                    "sockets": [
+                        { "key": "model", "ty": "handle", "dir": "out", "handle_tag": "MODEL" },
+                        { "key": "vae", "ty": "handle", "dir": "out", "handle_tag": "VAE" }
+                    ],
+                    "param_defs": [
+                        {
+                            "key": "ckpt",
+                            "label": "Checkpoint",
+                            "kind": { "type": "model_file", "category": "checkpoints", "extensions": ["safetensors"] },
+                            "default": "sdxl_base.safetensors"
+                        }
+                    ],
+                    "params": { "ckpt": "sdxl_base.safetensors" }
+                },
+                "x": 0.0,
+                "y": 0.0,
+                "as": "loader"
+            },
+            {
+                "cmd": "add_custom_node",
+                "name": "KSampler",
+                "custom": {
+                    "type_id": "ai.ksampler",
+                    "title": "KSampler",
+                    "sockets": [
+                        { "key": "model", "ty": "handle", "dir": "in", "handle_tag": "MODEL" },
+                        { "key": "latent", "ty": "handle", "dir": "out", "handle_tag": "LATENT" }
+                    ],
+                    "param_defs": [],
+                    "params": {}
+                },
+                "x": 320.0,
+                "y": 0.0,
+                "as": "sampler"
+            },
+            {
+                "cmd": "connect_by_keys",
+                "from_key": "$loader",
+                "from_socket": "model",
+                "to_key": "$sampler",
+                "to_socket": "model"
+            }
+        ]);
+        std::fs::write(&cmds_path, serde_json::to_vec(&batch).unwrap()).unwrap();
+
+        let out = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 3);
+
+        // Inspect sockets --json exposes handle_tag.
+        let sockets_json = run_args(&[
+            "sockets".into(),
+            doc_path.display().to_string(),
+            "--name".into(),
+            "CheckpointLoader".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let sockets: serde_json::Value = serde_json::from_str(&sockets_json).unwrap();
+        let arr = sockets.as_array().unwrap();
+        assert_eq!(arr[0]["ty"], "handle");
+        assert_eq!(arr[0]["handle_tag"], "MODEL");
+        assert_eq!(arr[1]["handle_tag"], "VAE");
+
+        // Mismatched Handle tags (VAE -> MODEL) must be rejected.
+        let loaded = load_package_from_path(&doc_path).unwrap();
+        let loader_id = loaded.document.objects_by_name("CheckpointLoader")[0];
+        let sampler_id = loaded.document.objects_by_name("KSampler")[0];
+        let loader_key = loaded.document.object(loader_id).unwrap().key().to_string();
+        let sampler_key = loaded.document.object(sampler_id).unwrap().key().to_string();
+
+        let bad_connect = serde_json::json!([
+            {
+                "cmd": "connect_by_keys",
+                "from_key": loader_key,
+                "from_socket": "vae",
+                "to_key": sampler_key,
+                "to_socket": "model"
+            }
+        ]);
+        std::fs::write(&bad_cmds_path, serde_json::to_vec(&bad_connect).unwrap()).unwrap();
+        let err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            bad_cmds_path.display().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn cli_plugins_install_list_check_run_disable_and_remove() {
+        let dir = temp_dir("plugins_cli");
+        let plugins_dir = dir.join("plugins");
+        let cfg_path = dir.join("plugins_config.json");
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let src_py = dir.join("greet_addon.py");
+        std::fs::write(
+            &src_py,
+            r#"
+import duckx
+
+duckx_info = {
+    "id": "cli.greet_addon",
+    "name": "CLI Greet Addon",
+    "version": (1, 0, 0),
+    "category": "AI",
+}
+
+class Greet(duckx.Node):
+    id = "cli.greet"
+    title = "Greet"
+    outputs = [duckx.TextOut("greeting")]
+    params = [duckx.String("who", default="Duckx")]
+
+    def run(self, ctx, who="Duckx"):
+        return {"greeting": f"Hello {who}!"}
+
+def main(addon: duckx.Addon):
+    addon.add(Greet)
+"#,
+        )
+        .unwrap();
+
+        // Install .py addon
+        let inst_json = run_args(&[
+            "plugins".into(),
+            "install".into(),
+            src_py.display().to_string(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let inst_val: serde_json::Value = serde_json::from_str(&inst_json).unwrap();
+        assert_eq!(inst_val["ok"], true);
+        assert_eq!(inst_val["installed"]["manifest"]["id"], "cli.greet_addon");
+
+        // List addons
+        let list_json = run_args(&[
+            "plugins".into(),
+            "list".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let list_val: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+        assert_eq!(list_val["count"], 1);
+
+        // If Python 3.9+ is available on this machine, verify live check + run!
+        if duckx_services::plugins::detect_python(None).is_ok() {
+            let check_json = run_args(&[
+                "plugins".into(),
+                "check".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+                "--config".into(),
+                cfg_path.display().to_string(),
+                "--models-dir".into(),
+                models_dir.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let check_val: serde_json::Value = serde_json::from_str(&check_json).unwrap();
+            assert_eq!(check_val["health"]["status"], "ok");
+            assert_eq!(check_val["sync"]["nodes"].as_array().unwrap().len(), 1);
+
+            let run_json = run_args(&[
+                "plugins".into(),
+                "run".into(),
+                "cli.greet".into(),
+                "--params".into(),
+                r#"{"who":"Blender"}"#.into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+                "--config".into(),
+                cfg_path.display().to_string(),
+                "--models-dir".into(),
+                models_dir.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let run_val: serde_json::Value = serde_json::from_str(&run_json).unwrap();
+            assert_eq!(run_val["outputs"]["greeting"], "Hello Blender!");
+        }
+
+        // Disable + Remove
+        run_args(&[
+            "plugins".into(),
+            "disable".into(),
+            "cli.greet_addon".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+        ])
+        .unwrap();
+        run_args(&[
+            "plugins".into(),
+            "remove".into(),
+            "cli.greet_addon".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let after_json = run_args(&[
+            "plugins".into(),
+            "list".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let after_val: serde_json::Value = serde_json::from_str(&after_json).unwrap();
+        assert_eq!(after_val["count"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn cli_plugins_separates_builtin_and_external_and_protects_builtin_remove() {
+        let dir = temp_dir("plugins_builtin_sep");
+        let plugins_dir = dir.join("plugins");
+        let cfg_path = dir.join("plugins_config.json");
+        let local_builtin_src = dir.join("repo-built-in-plugins");
+        std::fs::create_dir_all(local_builtin_src.join("sample_builtin")).unwrap();
+        std::fs::write(
+            local_builtin_src.join("sample_builtin").join("__init__.py"),
+            "duckx_info = {'id': 'builtin.sample', 'name': 'Sample Builtin', 'version': (1, 0, 0)}\n",
+        )
+        .unwrap();
+
+        let ext_py = dir.join("user_ext.py");
+        std::fs::write(
+            &ext_py,
+            "duckx_info = {'id': 'user.ext', 'name': 'User Ext', 'version': '0.1.0'}\n",
+        )
+        .unwrap();
+
+        let upd_json = run_args(&[
+            "plugins".into(),
+            "update-builtin".into(),
+            "--from-local".into(),
+            local_builtin_src.display().to_string(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let upd_val: serde_json::Value = serde_json::from_str(&upd_json).unwrap();
+        assert_eq!(upd_val["ok"], true);
+        assert_eq!(upd_val["report"]["added_ids"][0], "builtin.sample");
+
+        run_args(&[
+            "plugins".into(),
+            "install".into(),
+            ext_py.display().to_string(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+        ])
+        .unwrap();
+
+        assert!(plugins_dir.join("external-plugins").join("user.ext.py").is_file());
+        assert!(
+            plugins_dir
+                .join("built-in-plugins")
+                .join("sample_builtin")
+                .join("__init__.py")
+                .is_file()
+        );
+
+        let list_json = run_args(&[
+            "plugins".into(),
+            "list".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let list_val: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+        assert_eq!(list_val["count"], 2);
+        let plugins = list_val["plugins"].as_array().unwrap();
+        let b = plugins
+            .iter()
+            .find(|p| p["manifest"]["id"] == "builtin.sample")
+            .unwrap();
+        assert_eq!(b["origin"], "built_in");
+        let e = plugins
+            .iter()
+            .find(|p| p["manifest"]["id"] == "user.ext")
+            .unwrap();
+        assert_eq!(e["origin"], "external");
+
+        // Built-in plugin cannot be removed, only disabled/enabled.
+        assert!(
+            run_args(&[
+                "plugins".into(),
+                "remove".into(),
+                "builtin.sample".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+                "--config".into(),
+                cfg_path.display().to_string(),
+            ])
+            .is_err()
+        );
+        run_args(&[
+            "plugins".into(),
+            "disable".into(),
+            "builtin.sample".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+        ])
+        .unwrap();
+        run_args(&[
+            "plugins".into(),
+            "enable".into(),
+            "builtin.sample".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn cli_plugins_loads_and_runs_hello_plugin_example_without_plugin_json() {
+        let dir = temp_dir("hello_plugin_example");
+        let plugins_dir = dir.join("plugins");
+        let cfg_path = dir.join("plugins_config.json");
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let example_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("built-in-plugins")
+            .join("hello_plugin");
+
+        let inst_json = run_args(&[
+            "plugins".into(),
+            "install".into(),
+            example_dir.display().to_string(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let inst_val: serde_json::Value = serde_json::from_str(&inst_json).unwrap();
+        assert_eq!(inst_val["ok"], true);
+        assert_eq!(inst_val["installed"]["manifest"]["id"], "demo.hello_plugin");
+
+        if duckx_services::plugins::detect_python(None).is_ok() {
+            let check_json = run_args(&[
+                "plugins".into(),
+                "check".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+                "--config".into(),
+                cfg_path.display().to_string(),
+                "--models-dir".into(),
+                models_dir.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let check_val: serde_json::Value = serde_json::from_str(&check_json).unwrap();
+            assert_eq!(check_val["sync"]["errors"], serde_json::json!({}));
+            assert_eq!(check_val["sync"]["nodes"].as_array().unwrap().len(), 2);
+            assert_eq!(check_val["sync"]["tools"].as_array().unwrap().len(), 2);
+            assert_eq!(check_val["sync"]["objects"].as_array().unwrap().len(), 1);
+
+            let run_json = run_args(&[
+                "plugins".into(),
+                "run".into(),
+                "demo.hello.greet".into(),
+                "--tool".into(),
+                "--params".into(),
+                r#"{"name":"Canvas"}"#.into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+                "--config".into(),
+                cfg_path.display().to_string(),
+                "--models-dir".into(),
+                models_dir.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let run_val: serde_json::Value = serde_json::from_str(&run_json).unwrap();
+            assert_eq!(run_val["outputs"]["message"], "Hello, Canvas!");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "render", feature = "plugins"))]
+    #[test]
+    fn cli_render_node_runs_hybrid_python_addon_and_rust_pipeline() {
+        if duckx_services::plugins::detect_python(None).is_err() {
+            return;
+        }
+        let dir = temp_dir("hybrid_ai_rust");
+        let plugins_dir = dir.join("plugins");
+        let models_dir = dir.join("models");
+        let ckpt_dir = models_dir.join("checkpoints");
+        let cfg_path = dir.join("plugins_config.json");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        // Store RGB color inside a mock checkpoint file!
+        std::fs::write(ckpt_dir.join("warm.safetensors"), b"20,40,60").unwrap();
+
+        // Single-file Blender-style Python Add-on using pure stdlib PNG writer (zero Pillow needed!).
+        let addon_py = dir.join("swatch_addon.py");
+        std::fs::write(
+            &addon_py,
+            r#"
+import struct, zlib
+import duckx
+
+duckx_info = {
+    "id": "demo.swatch_ai",
+    "name": "Demo Swatch AI",
+    "version": (1, 0, 0),
+    "category": "AI",
+}
+
+def _write_solid_png(path, w, h, r, g, b):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes([r, g, b, 255]) * w for _ in range(h))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+class LoadPalette(duckx.Node):
+    id = "demo.load_palette"
+    title = "Load Palette"
+    params = [duckx.ModelFile("ckpt", category="checkpoints", extensions=["safetensors"])]
+    outputs = [duckx.HandleOut("model", tag="MODEL")]
+
+    def run(self, ctx: duckx.Context, ckpt: str):
+        p = ctx.resolve_model("checkpoints", ckpt)
+        rgb = [int(x) for x in p.read_text(encoding="utf-8").strip().split(",")]
+        weights = ctx.load_cached(f"pal:{ckpt}", lambda: {"rgb": rgb})
+        return {"model": ctx.put_handle("MODEL", weights)}
+
+class RenderSwatch(duckx.Node):
+    id = "demo.render_swatch"
+    title = "Render Swatch"
+    inputs = [duckx.HandleIn("model", tag="MODEL")]
+    outputs = [duckx.ImageOut("image")]
+
+    def run(self, ctx: duckx.Context, model: str):
+        w = ctx.get_handle(model, expected_tag="MODEL")
+        r, g, b = w["rgb"]
+        out_path = ctx.temp_file(".png")
+        _write_solid_png(out_path, 4, 4, r, g, b)
+        return {"image": str(out_path)}
+
+def main(addon: duckx.Addon):
+    addon.add(LoadPalette, RenderSwatch)
+"#,
+        )
+        .unwrap();
+
+        run_args(&[
+            "plugins".into(),
+            "install".into(),
+            addon_py.display().to_string(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let doc_path = dir.join("hybrid.duckx");
+        let cmds_path = dir.join("cmds.json");
+        let out_png = dir.join("final.png");
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+
+        // Pipeline: Python LoadPalette -MODEL-> Python RenderSwatch -IMAGE-> Rust Invert(100%) -> ImageOutput!
+        let batch = serde_json::json!([
+            {
+                "cmd": "add_custom_node",
+                "name": "LoadPalette",
+                "custom": {
+                    "type_id": "demo.load_palette",
+                    "title": "Load Palette",
+                    "sockets": [
+                        { "key": "model", "ty": "handle", "dir": "out", "handle_tag": "MODEL" }
+                    ],
+                    "param_defs": [
+                        {
+                            "key": "ckpt",
+                            "label": "Checkpoint",
+                            "kind": { "type": "model_file", "category": "checkpoints", "extensions": ["safetensors"] },
+                            "default": "warm.safetensors"
+                        }
+                    ],
+                    "params": { "ckpt": "warm.safetensors" }
+                },
+                "as": "loader"
+            },
+            {
+                "cmd": "add_custom_node",
+                "name": "RenderSwatch",
+                "custom": {
+                    "type_id": "demo.render_swatch",
+                    "title": "Render Swatch",
+                    "sockets": [
+                        { "key": "model", "ty": "handle", "dir": "in", "handle_tag": "MODEL" },
+                        { "key": "image", "ty": "image", "dir": "out" }
+                    ],
+                    "param_defs": [],
+                    "params": {}
+                },
+                "as": "gen"
+            },
+            {
+                "cmd": "add_node",
+                "name": "Invert",
+                "kind": "invert",
+                "params": { "amount": 100.0 },
+                "as": "inv"
+            },
+            {
+                "cmd": "add_node",
+                "name": "FinalOut",
+                "kind": "image_output",
+                "as": "sink"
+            },
+            { "cmd": "connect_by_keys", "from_key": "$loader", "from_socket": "model", "to_key": "$gen", "to_socket": "model" },
+            { "cmd": "connect_by_keys", "from_key": "$gen", "from_socket": "image", "to_key": "$inv", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$inv", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+        ]);
+        std::fs::write(&cmds_path, serde_json::to_vec(&batch).unwrap()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+        ])
+        .unwrap();
+
+        run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "FinalOut".into(),
+            "--plugins-dir".into(),
+            plugins_dir.display().to_string(),
+            "--models-dir".into(),
+            models_dir.display().to_string(),
+            "--out".into(),
+            out_png.display().to_string(),
+        ])
+        .unwrap();
+
+        let png_bytes = std::fs::read(&out_png).unwrap();
+        let decoded = duckx_render::decode_image_bytes(&png_bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+        // Python produced RGB (20, 40, 60) -> Rust Invert(100%) produces (235, 215, 195)!
+        assert_eq!(&decoded.rgba[..4], &[235, 215, 195, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_presets_save_list_apply_and_remove_work_without_render() {
+        let dir = temp_dir("presets_e2e");
+        let presets_dir = dir.join("presets");
+        let src_doc = dir.join("src.duckx");
+        let dst_doc = dir.join("dst.duckx");
+        let cmds_path = dir.join("cmds.json");
+
+        run_args(&["init".into(), src_doc.display().to_string()]).unwrap();
+        let batch = serde_json::json!([
+            { "cmd": "add_node", "name": "Inv", "kind": "invert", "params": { "amount": 80.0 }, "as": "inv" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$inv", "from_socket": "image", "to_key": "$out", "to_socket": "image" }
+        ]);
+        std::fs::write(&cmds_path, serde_json::to_vec(&batch).unwrap()).unwrap();
+        run_args(&[
+            "exec".into(),
+            src_doc.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let saved_json = run_args(&[
+            "presets".into(),
+            "save".into(),
+            src_doc.display().to_string(),
+            "--name".into(),
+            "Quick Invert".into(),
+            "--tool".into(),
+            "upscale".into(),
+            "--presets-dir".into(),
+            presets_dir.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!(saved["preset"]["id"], "quick-invert");
+        assert_eq!(saved["preset"]["node_count"], 2);
+
+        let list_json = run_args(&[
+            "presets".into(),
+            "list".into(),
+            "--presets-dir".into(),
+            presets_dir.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+        assert_eq!(listed["count"], 1);
+
+        let applied_json = run_args(&[
+            "presets".into(),
+            "apply".into(),
+            "quick-invert".into(),
+            dst_doc.display().to_string(),
+            "--create".into(),
+            "--x".into(),
+            "120".into(),
+            "--y".into(),
+            "80".into(),
+            "--presets-dir".into(),
+            presets_dir.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let applied: serde_json::Value = serde_json::from_str(&applied_json).unwrap();
+        assert_eq!(applied["imported_count"], 2);
+
+        let insp_json = run_args(&[
+            "inspect".into(),
+            dst_doc.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let insp: serde_json::Value = serde_json::from_str(&insp_json).unwrap();
+        assert_eq!(insp["nodes"], 2);
+        assert_eq!(insp["connections"], 1);
+
+        run_args(&[
+            "presets".into(),
+            "remove".into(),
+            "quick-invert".into(),
+            "--presets-dir".into(),
+            presets_dir.display().to_string(),
+        ])
+        .unwrap();
+        let after_json = run_args(&[
+            "presets".into(),
+            "list".into(),
+            "--presets-dir".into(),
+            presets_dir.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let after: serde_json::Value = serde_json::from_str(&after_json).unwrap();
+        assert_eq!(after["count"], 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

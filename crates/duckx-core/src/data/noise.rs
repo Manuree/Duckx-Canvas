@@ -53,10 +53,13 @@ pub enum NoiseKind {
     Marble,
     Wood,
     Grunge,
+    White,
+    Gaussian,
+    FilmGrain,
 }
 
 impl NoiseKind {
-    pub const ALL: [NoiseKind; 8] = [
+    pub const ALL: [NoiseKind; 11] = [
         NoiseKind::Value,
         NoiseKind::Perlin,
         NoiseKind::Simplex,
@@ -65,6 +68,9 @@ impl NoiseKind {
         NoiseKind::Marble,
         NoiseKind::Wood,
         NoiseKind::Grunge,
+        NoiseKind::White,
+        NoiseKind::Gaussian,
+        NoiseKind::FilmGrain,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -77,6 +83,9 @@ impl NoiseKind {
             Self::Marble => "marble",
             Self::Wood => "wood",
             Self::Grunge => "grunge",
+            Self::White => "white",
+            Self::Gaussian => "gaussian",
+            Self::FilmGrain => "film_grain",
         }
     }
 
@@ -90,6 +99,9 @@ impl NoiseKind {
             "marble" => Some(Self::Marble),
             "wood" => Some(Self::Wood),
             "grunge" => Some(Self::Grunge),
+            "white" => Some(Self::White),
+            "gaussian" => Some(Self::Gaussian),
+            "film_grain" => Some(Self::FilmGrain),
             _ => None,
         }
     }
@@ -104,6 +116,9 @@ impl NoiseKind {
             Self::Marble => "Marble",
             Self::Wood => "Wood",
             Self::Grunge => "Grunge",
+            Self::White => "White",
+            Self::Gaussian => "Gaussian",
+            Self::FilmGrain => "Film Grain",
         }
     }
 }
@@ -261,13 +276,15 @@ pub enum NoiseColorMode {
     Grayscale,
     ColorRamp,
     CellColor,
+    Rgb,
 }
 
 impl NoiseColorMode {
-    pub const ALL: [NoiseColorMode; 3] = [
+    pub const ALL: [NoiseColorMode; 4] = [
         NoiseColorMode::Grayscale,
         NoiseColorMode::ColorRamp,
         NoiseColorMode::CellColor,
+        NoiseColorMode::Rgb,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -275,6 +292,7 @@ impl NoiseColorMode {
             Self::Grayscale => "grayscale",
             Self::ColorRamp => "color_ramp",
             Self::CellColor => "cell_color",
+            Self::Rgb => "rgb",
         }
     }
 
@@ -283,6 +301,7 @@ impl NoiseColorMode {
             "grayscale" => Some(Self::Grayscale),
             "color_ramp" => Some(Self::ColorRamp),
             "cell_color" => Some(Self::CellColor),
+            "rgb" => Some(Self::Rgb),
             _ => None,
         }
     }
@@ -292,6 +311,7 @@ impl NoiseColorMode {
             Self::Grayscale => "Grayscale",
             Self::ColorRamp => "Color Ramp",
             Self::CellColor => "Cell Color",
+            Self::Rgb => "RGB",
         }
     }
 }

@@ -405,11 +405,12 @@ pub enum SocketTypeUi {
     Path,
     Style,
     Object,
+    Handle,
     Any,
 }
 
 impl SocketTypeUi {
-    pub const ALL: [SocketTypeUi; 9] = [
+    pub const ALL: [SocketTypeUi; 10] = [
         SocketTypeUi::Number,
         SocketTypeUi::Text,
         SocketTypeUi::Color,
@@ -419,6 +420,7 @@ impl SocketTypeUi {
         SocketTypeUi::Path,
         SocketTypeUi::Style,
         SocketTypeUi::Object,
+        SocketTypeUi::Handle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -432,6 +434,7 @@ impl SocketTypeUi {
             SocketTypeUi::Path => "Path",
             SocketTypeUi::Style => "Style",
             SocketTypeUi::Object => "Object",
+            SocketTypeUi::Handle => "Handle",
             SocketTypeUi::Any => "Any",
         }
     }
@@ -446,6 +449,7 @@ impl SocketTypeUi {
             SocketTypeUi::Bool => theme.node.socket.bool,
             SocketTypeUi::Path | SocketTypeUi::Object => theme.node.socket.path,
             SocketTypeUi::Style => theme.node.socket.style,
+            SocketTypeUi::Handle => theme.accent,
             SocketTypeUi::Any => theme.wire(),
         }
     }
@@ -468,6 +472,8 @@ pub struct SocketDefUi {
     pub connected: bool,
     /// Extra type this socket accepts on top of [`Self::ty`].
     pub also_accepts: Option<SocketTypeUi>,
+    /// Semantic handle tag when `ty == SocketTypeUi::Handle` (e.g., `MODEL`, `CLIP`, `VAE`).
+    pub handle_tag: Option<SharedString>,
 }
 
 impl SocketDefUi {
@@ -485,6 +491,7 @@ impl SocketDefUi {
             compatible: true,
             connected: false,
             also_accepts: None,
+            handle_tag: None,
         }
     }
 
@@ -502,6 +509,7 @@ impl SocketDefUi {
             compatible: true,
             connected: false,
             also_accepts: None,
+            handle_tag: None,
         }
     }
 
@@ -526,6 +534,12 @@ impl SocketDefUi {
         self
     }
 
+    /// Annotates a [`SocketTypeUi::Handle`] socket with its semantic tag (e.g. `MODEL`, `VAE`).
+    pub fn handle_tag(mut self, tag: impl Into<SharedString>) -> Self {
+        self.handle_tag = Some(tag.into());
+        self
+    }
+
     pub fn accepts(&self, ty: SocketTypeUi) -> bool {
         self.ty == SocketTypeUi::Any
             || ty == SocketTypeUi::Any
@@ -534,6 +548,12 @@ impl SocketDefUi {
     }
 
     pub fn type_label(&self) -> String {
+        if self.ty == SocketTypeUi::Handle
+            && let Some(tag) = &self.handle_tag
+            && !tag.trim().is_empty()
+        {
+            return tag.to_string();
+        }
         match self.also_accepts {
             Some(extra) => format!("{}, {}", self.ty.label(), extra.label()),
             None => self.ty.label().to_string(),

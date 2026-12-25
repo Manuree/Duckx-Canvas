@@ -8,10 +8,11 @@ license.workspace = true
 description = "Headless domain services for Duckx Canvas (AI providers/translate, OCR, file-sync scan). No UI framework."
 
 [features]
-default = ["ai", "ocr", "copy-files"]
+default = ["ai", "ocr", "copy-files", "plugins"]
 ai = ["dep:reqwest"]
 ocr = ["dep:ocrs", "dep:rten", "dep:reqwest", "dep:image"]
 copy-files = []
+plugins = ["dep:reqwest", "dep:zip"]
 
 [dependencies]
 duckx-core.workspace = true
@@ -19,6 +20,7 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 ocrs = { version = "0.14", optional = true }
 rten = { version = "0.28", features = ["rten_format"], optional = true }
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr", "tga", "hdr", "qoi", "pnm", "ff", "dds"], optional = true }

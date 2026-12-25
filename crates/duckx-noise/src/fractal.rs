@@ -83,12 +83,12 @@ fn shape(mode: FractalMode, n: f32) -> f32 {
     }
 }
 
-fn period_from_scale(scale: f32) -> u32 {
+pub(crate) fn period_from_scale(scale: f32) -> u32 {
     let p = scale.round() as u32;
     if p == 0 { 1 } else { p }
 }
 
-fn next_period(period: u32, lac: u32) -> u32 {
+pub(crate) fn next_period(period: u32, lac: u32) -> u32 {
     let lac = lac.max(2);
     match (period as u64).checked_mul(lac as u64) {
         Some(v) if (1..=u64::from(MAX_PERIOD)).contains(&v) => v as u32,

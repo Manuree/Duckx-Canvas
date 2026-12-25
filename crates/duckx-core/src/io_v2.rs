@@ -282,6 +282,7 @@ fn group_port_value_from_v2(ty: SocketType, value: Option<serde_json::Value>) ->
         | SocketType::Path
         | SocketType::Style
         | SocketType::Object
+        | SocketType::Handle
         | SocketType::Any => GroupPortValue::None,
     }
 }
@@ -2165,6 +2166,8 @@ fn parse_custom_node_fallback(kind_str: &str, params_val: serde_json::Value) -> 
         .to_string();
     CustomNodeData {
         type_id,
+        plugin_id: String::new(),
+        plugin_name: String::new(),
         title: String::new(),
         schema_version: 1,
         sockets: Vec::new(),

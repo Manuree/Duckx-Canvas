@@ -4106,16 +4106,22 @@ impl Editor {
                     .into(),
             );
             let extract_busy = self.text_extract_busy(id);
+            let extract_open = self.text_extract_modal_open_for(id);
+            let extract_summary = self.text_extract_engine_summary();
             actions.push(
                 ObjectBarItem::icon_button("image-extract-text", "text-scan-2")
-                    .tooltip("Extract Text")
-                    .tooltip_description("Read text from this image with local OCR")
-                    .disabled(extract_busy)
+                    .selected(extract_open || extract_busy)
+                    .tooltip(if extract_busy {
+                        "Extracting text…"
+                    } else {
+                        "Extract Text"
+                    })
+                    .tooltip_description(format!("OCR engine: {extract_summary}"))
                     .on_click({
                         let view = view.clone();
-                        move |window, cx| {
+                        move |_, cx| {
                             view.update(cx, |this, cx| {
-                                this.start_text_extraction(id, window, cx);
+                                this.open_text_extract_modal(id, cx);
                             });
                         }
                     })
@@ -4913,9 +4919,23 @@ impl Editor {
                         .into_any_element()
                 } else {
                     let gap = theme.frame.gap(FrameTier::Medium);
+                    let edge_opacity = gpui_duckx::ScrollEdgeOpacity::horizontal(
+                        &scroll_handle,
+                        theme,
+                        gpui_duckx::SurfaceKind::Floating,
+                    );
                     let swatches: Vec<AnyElement> = matching_presets
                         .iter()
-                        .map(|preset| style_preset_swatch(preset, theme, &view))
+                        .enumerate()
+                        .map(|(ix, preset)| {
+                            let op = edge_opacity.item_opacity(&scroll_handle, ix);
+                            let el = style_preset_swatch(preset, theme, &view);
+                            if op < 0.999 {
+                                div().flex_shrink_0().opacity(op).child(el).into_any_element()
+                            } else {
+                                el
+                            }
+                        })
                         .collect();
                     let max_strip_w = px(
                         STYLE_PRESET_VISIBLE_SWATCHES * (STYLE_PRESET_SWATCH_SIZE + gap)

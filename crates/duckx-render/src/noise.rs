@@ -119,6 +119,9 @@ fn settings_from(params: &NoiseParams) -> NoiseSettings {
             NoiseKind::Marble => EngineKind::Marble,
             NoiseKind::Wood => EngineKind::Wood,
             NoiseKind::Grunge => EngineKind::Grunge,
+            NoiseKind::White => EngineKind::White,
+            NoiseKind::Gaussian => EngineKind::Gaussian,
+            NoiseKind::FilmGrain => EngineKind::FilmGrain,
         },
         fractal: match params.fractal {
             NoiseFractal::Single => FractalMode::Single,
@@ -159,6 +162,7 @@ fn settings_from(params: &NoiseParams) -> NoiseSettings {
                 color_b: params.color_b,
             },
             NoiseColorMode::CellColor => EngineColor::CellColor,
+            NoiseColorMode::Rgb => EngineColor::Rgb,
         },
     }
 }
@@ -229,11 +233,8 @@ mod tests {
         assert_eq!(image.rgba.len(), (w as usize) * (h as usize) * 4);
         for y in 0..h {
             for x in 0..w {
-                let expected = eval_2d(
-                    (x as f32 + 0.5) / w as f32,
-                    (y as f32 + 0.5) / h as f32,
-                    &settings,
-                );
+                let (u, v) = duckx_noise::render_uv(x, y, w, h, settings.tileable);
+                let expected = eval_2d(u, v, &settings);
                 let expected_u8 = (expected.clamp(0.0, 1.0) * 255.0).round() as i16;
                 let i = ((y * w + x) * 4) as usize;
                 let px = &image.rgba[i..i + 4];
@@ -550,5 +551,98 @@ mod tests {
             cancel: &cancel,
         };
         assert!(matches!(crate::node_ops::apply(&req), Ok(None)));
+    }
+
+    #[test]
+    fn white_rgb_gaussian_mono_and_film_grain_render_through_graph() {
+        let cases = [
+            (
+                "white_rgb",
+                NoiseParams {
+                    kind: duckx_core::NoiseKind::White,
+                    fractal: NoiseFractal::Single,
+                    octaves: 1,
+                    scale: 16.0,
+                    seed: 1,
+                    color_mode: NoiseColorMode::Rgb,
+                    width: 16,
+                    height: 16,
+                    ..NoiseParams::default()
+                },
+                true,
+            ),
+            (
+                "gaussian_mono",
+                NoiseParams {
+                    kind: duckx_core::NoiseKind::Gaussian,
+                    fractal: NoiseFractal::Single,
+                    octaves: 1,
+                    scale: 16.0,
+                    seed: 2,
+                    color_mode: NoiseColorMode::Grayscale,
+                    width: 16,
+                    height: 16,
+                    ..NoiseParams::default()
+                },
+                false,
+            ),
+            (
+                "film_grain_mono",
+                NoiseParams {
+                    kind: duckx_core::NoiseKind::FilmGrain,
+                    fractal: NoiseFractal::Fbm,
+                    octaves: 3,
+                    scale: 16.0,
+                    lacunarity: 2.3,
+                    persistence: 0.55,
+                    seed: 3,
+                    color_mode: NoiseColorMode::Grayscale,
+                    width: 16,
+                    height: 16,
+                    ..NoiseParams::default()
+                },
+                false,
+            ),
+            (
+                "film_grain_rgb",
+                NoiseParams {
+                    kind: duckx_core::NoiseKind::FilmGrain,
+                    fractal: NoiseFractal::Fbm,
+                    octaves: 2,
+                    scale: 16.0,
+                    seed: 4,
+                    color_mode: NoiseColorMode::Rgb,
+                    width: 16,
+                    height: 16,
+                    ..NoiseParams::default()
+                },
+                true,
+            ),
+        ];
+
+        for (label, params, expect_rgb) in cases {
+            let mut doc = Document::new();
+            let noise = add_noise(&mut doc, params);
+            let sink = add_sink(&mut doc);
+            doc.connect(noise, SocketKey::IMAGE, sink, SocketKey::IMAGE)
+                .unwrap();
+            let snap =
+                NodeEvalSnapshot::capture(&doc, sink, EvalResolution::Full, None, |_| None)
+                    .unwrap();
+            let image = eval_snapshot_blocking(&snap, None).unwrap();
+            assert_eq!((image.width, image.height), (16, 16), "{label}");
+            let non_gray = image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] != px[1] || px[1] != px[2])
+                .count();
+            if expect_rgb {
+                assert!(non_gray > 200, "{label} non_gray={non_gray}");
+            } else {
+                assert_eq!(non_gray, 0, "{label} expected monochrome");
+            }
+        }
     }
 }

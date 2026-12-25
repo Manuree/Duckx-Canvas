@@ -499,6 +499,83 @@ impl<'de> serde::Deserialize<'de> for SocketKey {
     }
 }
 
+/// Semantic tag for an opaque runtime [`SocketType::Handle`] socket (e.g., `MODEL`,
+/// `CLIP`, `VAE`, `CONDITIONING`, `LATENT`, `OCR_ENGINE`).
+///
+/// Stored as a stable uppercase string in `.duckx` v3 packages so `duckx-core`
+/// validates handle compatibility without holding weights or tensors in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HandleTag(&'static str);
+
+impl HandleTag {
+    pub const MODEL: Self = Self("MODEL");
+    pub const CLIP: Self = Self("CLIP");
+    pub const VAE: Self = Self("VAE");
+    pub const CONDITIONING: Self = Self("CONDITIONING");
+    pub const LATENT: Self = Self("LATENT");
+    pub const CONTROL_NET: Self = Self("CONTROL_NET");
+    pub const OCR_ENGINE: Self = Self("OCR_ENGINE");
+
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    pub fn parse_builtin(name: &str) -> Option<Self> {
+        match name {
+            "MODEL" => Some(Self::MODEL),
+            "CLIP" => Some(Self::CLIP),
+            "VAE" => Some(Self::VAE),
+            "CONDITIONING" => Some(Self::CONDITIONING),
+            "LATENT" => Some(Self::LATENT),
+            "CONTROL_NET" => Some(Self::CONTROL_NET),
+            "OCR_ENGINE" => Some(Self::OCR_ENGINE),
+            _ => None,
+        }
+    }
+
+    /// Normalizes (ASCII uppercase) and interns a validated handle tag.
+    ///
+    /// Accepts non-empty ASCII `[A-Za-z0-9_-]` tags up to 64 bytes.
+    pub fn intern(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(builtin) = Self::parse_builtin(&upper) {
+            return Some(builtin);
+        }
+        static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let set = INTERNED.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = set.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(&existing) = guard.get(upper.as_str()) {
+            return Some(Self(existing));
+        }
+        let leaked: &'static str = Box::leak(upper.into_boxed_str());
+        guard.insert(leaked);
+        Some(Self(leaked))
+    }
+}
+
+impl serde::Serialize for HandleTag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for HandleTag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::intern(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid handle tag `{s}`")))
+    }
+}
+
 /// Value kinds a socket can carry. Compatibility is identity for now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -513,6 +590,9 @@ pub enum SocketType {
     Style,
     /// A canvas object. Accepts only another Object socket. Image stays pixels.
     Object,
+    /// Opaque runtime handle (e.g. loaded AI `MODEL`, `CLIP`, `VAE`, `LATENT`)
+    /// carrying only a handle ID in `duckx-core` while weights live in a worker.
+    Handle,
     /// Dynamic untyped socket (used by unwired [`NodeKind::Reroute`] hubs).
     Any,
 }
@@ -540,6 +620,7 @@ impl SocketType {
             Self::Path => "path",
             Self::Style => "style",
             Self::Object => "object",
+            Self::Handle => "handle",
             Self::Any => "any",
         }
     }
@@ -555,6 +636,7 @@ impl SocketType {
             Self::Path => "Path",
             Self::Style => "Style",
             Self::Object => "Object",
+            Self::Handle => "Handle",
             Self::Any => "Any",
         }
     }
@@ -570,6 +652,7 @@ impl SocketType {
             "path" => Some(Self::Path),
             "style" => Some(Self::Style),
             "object" => Some(Self::Object),
+            "handle" => Some(Self::Handle),
             "any" => Some(Self::Any),
             _ => None,
         }
@@ -615,6 +698,33 @@ pub struct SocketDef {
     /// For vectors, the image RGB channels supply the per-pixel vector.
     #[serde(default)]
     pub mask: bool,
+    /// Semantic handle tag when `ty == SocketType::Handle` (e.g., `MODEL`, `CLIP`, `VAE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_tag: Option<HandleTag>,
+}
+
+impl SocketDef {
+    pub const fn handle_in(key: SocketKey, tag: Option<HandleTag>) -> Self {
+        Self {
+            key,
+            ty: SocketType::Handle,
+            dir: SocketDir::In,
+            multi: false,
+            mask: false,
+            handle_tag: tag,
+        }
+    }
+
+    pub const fn handle_out(key: SocketKey, tag: Option<HandleTag>) -> Self {
+        Self {
+            key,
+            ty: SocketType::Handle,
+            dir: SocketDir::Out,
+            multi: false,
+            mask: false,
+            handle_tag: tag,
+        }
+    }
 }
 
 const fn s_in(key: SocketKey, ty: SocketType) -> SocketDef {
@@ -624,6 +734,7 @@ const fn s_in(key: SocketKey, ty: SocketType) -> SocketDef {
         dir: SocketDir::In,
         multi: false,
         mask: false,
+        handle_tag: None,
     }
 }
 
@@ -634,6 +745,7 @@ const fn s_in_mask(key: SocketKey) -> SocketDef {
         dir: SocketDir::In,
         multi: false,
         mask: true,
+        handle_tag: None,
     }
 }
 
@@ -644,6 +756,7 @@ const fn s_in_vec_mask(key: SocketKey) -> SocketDef {
         dir: SocketDir::In,
         multi: false,
         mask: true,
+        handle_tag: None,
     }
 }
 
@@ -654,6 +767,7 @@ const fn s_in_multi(key: SocketKey, ty: SocketType) -> SocketDef {
         dir: SocketDir::In,
         multi: true,
         mask: false,
+        handle_tag: None,
     }
 }
 
@@ -664,6 +778,7 @@ const fn s_out(key: SocketKey, ty: SocketType) -> SocketDef {
         dir: SocketDir::Out,
         multi: false,
         mask: false,
+        handle_tag: None,
     }
 }
 
@@ -1207,6 +1322,7 @@ pub(crate) fn find_socket(payload: &Payload, key: SocketKey, dir: SocketDir) -> 
             dir,
             multi: dir == SocketDir::Out,
             mask: false,
+            handle_tag: None,
         });
     }
     socket_defs(payload)
@@ -1222,6 +1338,17 @@ pub fn types_compatible(from: SocketType, to: SocketType) -> bool {
     from == to || from == SocketType::Any || to == SocketType::Any
 }
 
+/// True when two optional [`HandleTag`] constraints are compatible.
+///
+/// An untagged handle (`None`) acts as a generic wildcard handle; two tagged
+/// handles must match identically (e.g. `MODEL` == `MODEL`, `MODEL` != `VAE`).
+pub fn handle_tags_compatible(from: Option<HandleTag>, to: Option<HandleTag>) -> bool {
+    match (from, to) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
 /// True when an output of type `from` may drive `to`.
 ///
 /// A mask input stays a number for sliders and value wires, and also accepts
@@ -1231,4 +1358,16 @@ pub fn input_accepts(from: SocketType, to: &SocketDef) -> bool {
         return true;
     }
     to.mask && from == SocketType::Image && matches!(to.ty, SocketType::Number | SocketType::Vec2)
+}
+
+/// Full socket-definition compatibility check, including [`HandleTag`] matching
+/// when both endpoints carry [`SocketType::Handle`].
+pub fn socket_defs_compatible(from: &SocketDef, to: &SocketDef) -> bool {
+    if !input_accepts(from.ty, to) {
+        return false;
+    }
+    if from.ty == SocketType::Handle && to.ty == SocketType::Handle {
+        return handle_tags_compatible(from.handle_tag, to.handle_tag);
+    }
+    true
 }

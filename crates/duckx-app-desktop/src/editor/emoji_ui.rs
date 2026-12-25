@@ -11,8 +11,8 @@ use gpui::{
     div, point, px,
 };
 use gpui_duckx::{
-    Density, Elevation, Frame, FrameTier, SnackbarKind, SurfaceKind, Text as UiText, TextInput,
-    Theme, Tooltip, chrome_layout, to_hsla,
+    Density, Elevation, Frame, FrameTier, ScrollEdgeOpacity, SnackbarKind, SurfaceKind,
+    Text as UiText, TextInput, Theme, Tooltip, chrome_layout, to_hsla,
 };
 
 use super::Editor;
@@ -193,6 +193,9 @@ impl Editor {
                 theme,
             )
         } else {
+            let edge_opacity =
+                ScrollEdgeOpacity::vertical(&self.emoji.grid_scroll, theme, SurfaceKind::Floating);
+            let spacer_gap = if top_spacer > 0.0 { gap } else { 0.0 };
             div()
                 .w_full()
                 .flex()
@@ -202,6 +205,8 @@ impl Editor {
                 .children((start_row..end_row).map(|row_idx| {
                     let start_idx = row_idx * cols;
                     let end_idx = (start_idx + cols).min(filtered.len());
+                    let row_top = row_idx as f32 * row_stride + spacer_gap;
+                    let row_op = edge_opacity.content_span_opacity(row_top, row_top + cell_size);
                     let mut row_el = div()
                         .id(("emoji-grid-row", row_idx))
                         .w_full()
@@ -210,6 +215,9 @@ impl Editor {
                         .flex_row()
                         .items_center()
                         .gap(px(gap));
+                    if row_op < 0.999 {
+                        row_el = row_el.opacity(row_op);
+                    }
                     for (col_idx, entry) in filtered[start_idx..end_idx].iter().enumerate() {
                         let active = armed_glyph.as_deref() == Some(entry.glyph);
                         row_el = row_el.child(self.emoji_tile(

@@ -30,7 +30,7 @@ use crate::motion::{
     PresencePhase, SlideDirection, motion_duration, use_presence, with_presence_motion,
 };
 use crate::panel::{Frame, SurfaceKind};
-use crate::scroll_edge_fade::ScrollEdgeFade;
+use crate::scroll_edge_fade::{ScrollEdgeFade, ScrollEdgeOpacity};
 use crate::text::Text;
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla, transparent_hsla};
 
@@ -469,6 +469,9 @@ fn render_list(
     let theme_c = theme.clone();
     let sizes_c = *sizes;
 
+    let base_handle = scroll.0.borrow().base_handle.clone();
+    let edge_opacity = ScrollEdgeOpacity::vertical(&base_handle, theme, SurfaceKind::Floating);
+
     let ulist = uniform_list(
         SharedString::from(format!("{}-ulist", combo.id)),
         rows.len(),
@@ -478,35 +481,39 @@ fn render_list(
                 let Some(item) = rows.get(row_idx) else {
                     continue;
                 };
+                let row_top = row_idx as f32 * row_h;
+                let item_op = edge_opacity.content_span_opacity(row_top, row_top + row_h);
                 match item {
                     FlatRow::Group(title) => {
-                        rendered.push(
-                            div()
-                                .w_full()
-                                .h(px(row_h))
-                                .px(px(sizes_c.inset_x_compact))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    Text::new(title.clone())
-                                        .xs()
-                                        .semibold()
-                                        .muted()
-                                        .theme(theme_c.clone()),
-                                )
-                                .into_any_element(),
-                        );
+                        let mut grp = div()
+                            .w_full()
+                            .h(px(row_h))
+                            .px(px(sizes_c.inset_x_compact))
+                            .flex()
+                            .items_center()
+                            .child(
+                                Text::new(title.clone())
+                                    .xs()
+                                    .semibold()
+                                    .muted()
+                                    .theme(theme_c.clone()),
+                            );
+                        if item_op < 0.999 {
+                            grp = grp.opacity(item_op);
+                        }
+                        rendered.push(grp.into_any_element());
                     }
                     FlatRow::Separator => {
-                        rendered.push(
-                            div()
-                                .w_full()
-                                .h(px(row_h))
-                                .flex()
-                                .items_center()
-                                .child(Divider::horizontal().theme(theme_c.clone()))
-                                .into_any_element(),
-                        );
+                        let mut sep = div()
+                            .w_full()
+                            .h(px(row_h))
+                            .flex()
+                            .items_center()
+                            .child(Divider::horizontal().theme(theme_c.clone()));
+                        if item_op < 0.999 {
+                            sep = sep.opacity(item_op);
+                        }
+                        rendered.push(sep.into_any_element());
                     }
                     FlatRow::Option { opt_ix, opt } => {
                         let this_ix = *opt_ix;
@@ -585,7 +592,17 @@ fn render_list(
                             })
                             .when(is_selected, |d| d.bg(chrome.active_bg))
                             .when(is_highlighted && !is_selected, |d| d.bg(chrome.hover_bg))
-                            .when(opt.disabled, |d| d.opacity(0.42))
+                            .when_some(
+                                {
+                                    let op = if opt.disabled {
+                                        0.42 * item_op
+                                    } else {
+                                        item_op
+                                    };
+                                    (op < 0.999).then_some(op)
+                                },
+                                |d, op| d.opacity(op),
+                            )
                             .when(!opt.disabled, |d| {
                                 d.cursor_pointer()
                                     .hover({
@@ -680,7 +697,6 @@ fn render_list(
     .with_sizing_behavior(ListSizingBehavior::Infer)
     .track_scroll(&scroll);
 
-    let base_handle = scroll.0.borrow().base_handle.clone();
     let list_wrap = div()
         .relative()
         .w_full()

@@ -17,6 +17,9 @@ use gpui_duckx_theme::{Color, Density, FrameTier, MotionPreference, Theme, Token
 use crate::ai_providers::{
     AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps,
 };
+use crate::models_plugins::{
+    ModelsPluginsEvent, ModelsPluginsEventCallback, ModelsPluginsPanel, ModelsPluginsProps,
+};
 use crate::theme_editor::{ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEventCallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,16 +28,18 @@ pub enum SettingsTab {
     Appearance,
     Canvas,
     AiProviders,
+    ModelsPlugins,
     Shortcuts,
     /// App name, version, update check, and repository link. Always the last tab.
     About,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Appearance,
         SettingsTab::Canvas,
         SettingsTab::AiProviders,
+        SettingsTab::ModelsPlugins,
         SettingsTab::Shortcuts,
         SettingsTab::About,
     ];
@@ -44,6 +49,7 @@ impl SettingsTab {
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Canvas => "Canvas",
             SettingsTab::AiProviders => "AI Providers",
+            SettingsTab::ModelsPlugins => "Models & Add-ons",
             SettingsTab::Shortcuts => "Shortcuts",
             SettingsTab::About => "About",
         }
@@ -107,6 +113,7 @@ pub struct SettingsModalProps {
     pub bento_gap: f32,
     pub motion_preference: MotionPreference,
     pub ai_providers: AiProvidersProps,
+    pub models_plugins: ModelsPluginsProps,
     pub accent_picker_open: bool,
     pub theme_editor: ThemeEditorProps,
     pub about: SettingsAboutProps,
@@ -123,6 +130,7 @@ impl Default for SettingsModalProps {
             bento_gap: layout::CANVAS_BENTO_GAP,
             motion_preference: MotionPreference::System,
             ai_providers: AiProvidersProps::default(),
+            models_plugins: ModelsPluginsProps::default(),
             accent_picker_open: false,
             theme_editor: ThemeEditorProps::default(),
             about: SettingsAboutProps::default(),
@@ -160,6 +168,7 @@ pub struct SettingsModal {
     on_toggle_accent_picker: Option<ActionCallback>,
     on_theme_event: Option<ThemeEventCallback>,
     on_ai_provider_event: Option<AiProvidersEventCallback>,
+    on_models_plugins_event: Option<ModelsPluginsEventCallback>,
     on_geometry_change: Option<GeometryCallback>,
     on_check_update: Option<ActionCallback>,
     on_open_url: Option<SharedStringCallback>,
@@ -195,6 +204,7 @@ impl SettingsModal {
             on_toggle_accent_picker: None,
             on_theme_event: None,
             on_ai_provider_event: None,
+            on_models_plugins_event: None,
             on_geometry_change: None,
             on_check_update: None,
             on_open_url: None,
@@ -296,6 +306,14 @@ impl SettingsModal {
         cb: impl Fn(AiProvidersEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_ai_provider_event = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_models_plugins_event(
+        mut self,
+        cb: impl Fn(ModelsPluginsEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_models_plugins_event = Some(Rc::new(cb));
         self
     }
 
@@ -698,6 +716,15 @@ impl RenderOnce for SettingsModal {
                             .theme(theme.clone())
                             .density(density);
                         if let Some(cb) = self.on_ai_provider_event {
+                            panel = panel.on_event(move |ev, w, cx| cb(ev, w, cx));
+                        }
+                        panel.into_any_element()
+                    }
+                    SettingsTab::ModelsPlugins => {
+                        let mut panel = ModelsPluginsPanel::new(props.models_plugins)
+                            .theme(theme.clone())
+                            .density(density);
+                        if let Some(cb) = self.on_models_plugins_event {
                             panel = panel.on_event(move |ev, w, cx| cb(ev, w, cx));
                         }
                         panel.into_any_element()

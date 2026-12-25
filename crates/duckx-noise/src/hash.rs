@@ -29,6 +29,16 @@ pub(crate) fn hash_to_unit_f32(h: u32) -> f32 {
     (h >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// Box-Muller standard normal sample (`mean = 0`, `std_dev = 1`).
+/// `u1` is shifted into `[2^-25, 1.0]` so `ln(u1)` and `sqrt(-2 ln u1)` are always finite.
+#[inline]
+pub(crate) fn hash_to_gaussian(h: u32) -> f32 {
+    const HALF_INV_2_24: f32 = 1.0 / 33_554_432.0; // 2^-25 (0x33000000)
+    let u1 = (hash_to_unit_f32(mix(h ^ 0x517c_c1b7)) + HALF_INV_2_24).min(1.0);
+    let u2 = hash_to_unit_f32(mix(h ^ 0x9e37_79b9));
+    (-2.0 * u1.ln()).sqrt() * (u2 * std::f32::consts::TAU).cos()
+}
+
 #[inline]
 pub(crate) fn unit_channel(h: u32, salt: u32) -> f32 {
     hash_to_unit_f32(mix(h.wrapping_add(salt.wrapping_mul(0x9e37_79b9))))

@@ -154,6 +154,7 @@ pub fn clamp_range_max(
 #[derive(Clone, Debug)]
 struct FieldMeta {
     key: SharedString,
+    state_key: Option<SharedString>,
     label: Option<SharedString>,
     show_label: bool,
     socket_key: Option<SharedString>,
@@ -175,6 +176,7 @@ impl FieldMeta {
             label: Some(key.clone()),
             socket_key: Some(key.clone()),
             key,
+            state_key: None,
             show_label: true,
             tooltip: None,
             tooltip_description: None,
@@ -186,11 +188,22 @@ impl FieldMeta {
             fill_height: false,
         }
     }
+
+    fn state_key(&self) -> &SharedString {
+        self.state_key.as_ref().unwrap_or(&self.key)
+    }
 }
 
 macro_rules! impl_common_field_builders {
     ($ty:ty) => {
         impl $ty {
+            /// Overrides the key used for GPUI element / keyed widget state IDs while keeping
+            /// the field's logical `key` (for context-menu param actions, e.g. `"color"` vs `"gradient"`).
+            pub fn state_key(mut self, key: impl Into<SharedString>) -> Self {
+                self.meta.state_key = Some(key.into());
+                self
+            }
+
             pub fn label(mut self, label: impl Into<SharedString>) -> Self {
                 self.meta.label = Some(label.into());
                 self
@@ -490,7 +503,7 @@ fn render_field_shell(
     let theme = ctx.theme;
     let density = ctx.density;
     let gap = theme.frame.gap(FrameTier::Small);
-    let field_id = ctx.field_id(&meta.key);
+    let field_id = ctx.field_id(meta.state_key());
     let display_label = if suppress_outer_label {
         None
     } else {
@@ -1158,7 +1171,7 @@ impl NodeInt {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -1453,7 +1466,7 @@ impl NodeFloat {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -1690,7 +1703,7 @@ impl NodeString {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -2078,7 +2091,7 @@ impl NodeBool {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -2318,7 +2331,7 @@ impl NodeDropdown {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -2546,7 +2559,7 @@ impl NodeColor {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -2900,7 +2913,7 @@ impl NodeVector {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -3032,7 +3045,7 @@ impl NodeSegmented {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -3170,7 +3183,7 @@ impl NodeRange {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -3390,7 +3403,7 @@ impl NodeFilePath {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -3545,7 +3558,7 @@ impl NodeMatrix {
         if !self.meta.visible {
             return None;
         }
-        let field_id = ctx.field_id(&self.meta.key);
+        let field_id = ctx.field_id(self.meta.state_key());
         let (driven, driven_source) = ctx.resolve_driven(
             self.meta.socket_key.as_ref(),
             self.meta.driven,
@@ -5001,5 +5014,160 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(canvas_scrolls.get(), 1);
+    }
+
+    #[test]
+    fn node_field_state_key_defaults_to_key_and_can_be_overridden() {
+        let default_field = NodeField::color_fill("color", ColorFill::Solid(Color::WHITE));
+        assert_eq!(default_field.meta.key.as_ref(), "color");
+        assert_eq!(default_field.meta.state_key().as_ref(), "color");
+
+        let overridden =
+            NodeField::color_fill("color", ColorFill::Solid(Color::WHITE)).state_key("fill");
+        assert_eq!(overridden.meta.key.as_ref(), "color");
+        assert_eq!(overridden.meta.state_key().as_ref(), "fill");
+    }
+
+    #[gpui::test]
+    fn node_color_fill_keeps_picker_open_when_switching_solid_and_gradient(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::{Cell, RefCell};
+
+        use gpui::{Bounds, Modifiers, MouseButton, canvas, point};
+
+        use crate::node_card::NodeCard;
+
+        struct ColorModeNode {
+            fill: Rc<RefCell<ColorFill>>,
+            card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+            toggles: Rc<Cell<usize>>,
+        }
+
+        impl gpui::Render for ColorModeNode {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let current_fill = self.fill.borrow().clone();
+                let is_gradient = current_fill.is_gradient();
+                let (key, label) = if is_gradient {
+                    ("gradient", "Gradient")
+                } else {
+                    ("color", "Color")
+                };
+                let fill_ref = self.fill.clone();
+                let toggles_ref = self.toggles.clone();
+                let view = cx.entity();
+                let card_bounds = self.card_bounds.clone();
+
+                let card = NodeCard::new("node-color", "Color")
+                    .width(px(240.0))
+                    .child(
+                        NodeField::color_fill(key, current_fill)
+                            .state_key("fill")
+                            .label(label)
+                            .on_toggle_open(move |_, _| {
+                                toggles_ref.set(toggles_ref.get() + 1);
+                            })
+                            .on_fill_change(move |next, _, cx| {
+                                *fill_ref.borrow_mut() = next;
+                                view.update(cx, |_, cx| cx.notify());
+                            }),
+                    );
+
+                div()
+                    .w(px(800.0))
+                    .h(px(700.0))
+                    .p(px(24.0))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        card_bounds.set(Some(bounds));
+                                        bounds
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(card),
+                    )
+            }
+        }
+
+        let fill = Rc::new(RefCell::new(ColorFill::Solid(Color::rgb8(128, 128, 128))));
+        let card_bounds = Rc::new(Cell::new(None));
+        let toggles = Rc::new(Cell::new(0usize));
+        let fill_ref = fill.clone();
+        let card_bounds_ref = card_bounds.clone();
+        let toggles_ref = toggles.clone();
+
+        let (_view, cx) = cx.add_window_view(move |_, _| ColorModeNode {
+            fill: fill_ref,
+            card_bounds: card_bounds_ref,
+            toggles: toggles_ref,
+        });
+
+        let vp = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.viewport_size()
+        });
+        let cb = card_bounds.get().expect("card bounds should be measured");
+
+        // 1. Click the ColorPicker trigger chip (right-aligned inside the card row) to open it.
+        let trigger_pt = point(cb.right() - px(40.0), cb.bottom() - px(20.0));
+        cx.simulate_mouse_down(trigger_pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(trigger_pt, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            toggles.get(),
+            1,
+            "clicking trigger at {trigger_pt:?} inside card {cb:?} (vp {vp:?}) should toggle ColorPicker"
+        );
+        cx.background_executor
+            .advance_clock(Duration::from_millis(300));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+
+        // 2. Click the "Gradient" segment in the open popover (top right of the 308px panel).
+        // `snap_to_window_with_margin(CHROME_GAP = 10px)` clamps the panel top to `10px`,
+        // placing the Solid/Gradient segmented control at `y = 24..48px`.
+        let panel_y = px(36.0);
+        let grad_seg_pt = point(cb.right() + px(110.0), panel_y);
+        cx.simulate_mouse_down(grad_seg_pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(grad_seg_pt, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            fill.borrow().is_gradient(),
+            "clicking Gradient segment at {grad_seg_pt:?} (card {cb:?}, trigger {trigger_pt:?}, vp {vp:?}) should switch fill to LinearGradient"
+        );
+
+        // 3. Without reopening the trigger, click the "Solid" segment to prove the popover stayed open.
+        let solid_seg_pt = point(cb.right() - px(32.0), panel_y);
+        cx.simulate_mouse_down(solid_seg_pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(solid_seg_pt, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            !fill.borrow().is_gradient(),
+            "popover must stay open across key change so Solid segment at {solid_seg_pt:?} (card {cb:?}, vp {vp:?}) can switch back"
+        );
     }
 }

@@ -8,9 +8,10 @@ license.workspace = true
 description = "Headless CLI for Duckx Canvas (.duckx v2 inspect, export, node-graph eval, command batch, OCR)."
 
 [features]
-default = ["render", "ocr"]
+default = ["render", "ocr", "plugins"]
 render = ["dep:duckx-render"]
 ocr = ["dep:duckx-services"]
+plugins = ["dep:duckx-services"]
 
 [dependencies]
 duckx-core.workspace = true

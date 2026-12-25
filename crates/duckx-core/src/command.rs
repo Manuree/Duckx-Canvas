@@ -3572,6 +3572,54 @@ mod tests {
     }
 
     #[test]
+    fn noise_command_accepts_white_gaussian_film_grain_and_rgb() {
+        use crate::{NoiseColorMode, NoiseKind};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_node",
+                "name": "White RGB",
+                "kind": "noise",
+                "params": { "kind": "white", "color_mode": "rgb", "fractal": "single", "octaves": 1, "scale": 512.0 }
+            },
+            {
+                "cmd": "add_node",
+                "name": "Mono Gaussian",
+                "kind": "noise",
+                "params": { "kind": "gaussian", "color_mode": "grayscale", "fractal": "single", "octaves": 1, "scale": 512.0 }
+            },
+            {
+                "cmd": "add_node",
+                "name": "Film Grain",
+                "kind": "noise",
+                "params": { "kind": "film_grain", "color_mode": "grayscale", "fractal": "fbm", "octaves": 3, "scale": 256.0 }
+            }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).unwrap();
+        let expected = [
+            (NoiseKind::White, NoiseColorMode::Rgb),
+            (NoiseKind::Gaussian, NoiseColorMode::Grayscale),
+            (NoiseKind::FilmGrain, NoiseColorMode::Grayscale),
+        ];
+        for (res, (exp_kind, exp_color)) in results.into_iter().zip(expected) {
+            let CommandResult::ObjectCreated { key } = res else {
+                panic!("expected ObjectCreated");
+            };
+            let id = session.document().object_by_key(&key).unwrap();
+            let Payload::Node(node) = session.document().object_payload(id).unwrap() else {
+                panic!("expected node");
+            };
+            let NodeParams::Noise(params) = node.params else {
+                panic!("expected noise params");
+            };
+            assert_eq!(params.kind, exp_kind);
+            assert_eq!(params.color_mode, exp_color);
+        }
+    }
+
+    #[test]
     fn tile_command_fills_defaults_patches_fields_and_rejects_bad_mode() {
         use crate::{NodeKind, TileSizeMode};
 

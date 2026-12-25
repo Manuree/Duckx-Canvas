@@ -1517,18 +1517,6 @@ impl RenderOnce for CanvasWorkspace {
         } else if let Some(on_open) = self.on_open_assets {
             page = page.child(assets_reopen(on_open, title_h, theme.clone(), density));
         }
-        if let Some(snackbar) = self.snackbar {
-            page = page.child(
-                div()
-                    .absolute()
-                    .bottom(px(assets_bottom))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(snackbar),
-            );
-        }
         if let Some(bottom_right) = self.bottom_right {
             let right_inset = if has_assets_panel {
                 px(layout::ASSETS_PANEL_WIDTH + layout::CHROME_GAP)
@@ -1548,6 +1536,18 @@ impl RenderOnce for CanvasWorkspace {
         }
         if let Some(dialog) = self.dialog {
             page = page.child(dialog);
+        }
+        if let Some(snackbar) = self.snackbar {
+            page = page.child(
+                div()
+                    .absolute()
+                    .bottom(px(assets_bottom))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(snackbar),
+            );
         }
         if let Some(cb) = self.on_gesture_move {
             let bounds = stage_bounds.clone();

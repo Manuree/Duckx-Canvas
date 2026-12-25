@@ -1541,6 +1541,7 @@ dependencies = [
  "rten",
  "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]

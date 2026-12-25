@@ -1005,38 +1005,53 @@ impl RenderOnce for Dropdown {
                             ),
                     );
                 } else {
+                    let edge_opacity = crate::scroll_edge_fade::ScrollEdgeOpacity::vertical(
+                        &scroll_handle,
+                        &theme,
+                        crate::panel::SurfaceKind::Floating,
+                    );
                     for item in &filtered_items {
                         match item {
                             DropdownItem::Group(title) => {
-                                list_container = list_container.child(
-                                    div()
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .px(px(sizes.inset_x_compact))
-                                        .pt(px(theme.frame.radius_min))
-                                        .child(
-                                            Text::new(title.clone())
-                                                .xs()
-                                                .semibold()
-                                                .muted()
-                                                .truncate()
-                                                .theme(theme.clone()),
-                                        ),
-                                );
+                                let child_ix = direct_child_ix;
+                                let item_op = edge_opacity.item_opacity(&scroll_handle, child_ix);
+                                let mut grp = div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(px(sizes.inset_x_compact))
+                                    .pt(px(theme.frame.radius_min))
+                                    .child(
+                                        Text::new(title.clone())
+                                            .xs()
+                                            .semibold()
+                                            .muted()
+                                            .truncate()
+                                            .theme(theme.clone()),
+                                    );
+                                if item_op < 0.999 {
+                                    grp = grp.opacity(item_op);
+                                }
+                                list_container = list_container.child(grp);
                                 direct_child_ix += 1;
                             }
                             DropdownItem::Separator => {
-                                list_container = list_container.child(
-                                    div()
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .child(Divider::horizontal().theme(theme.clone())),
-                                );
+                                let child_ix = direct_child_ix;
+                                let item_op = edge_opacity.item_opacity(&scroll_handle, child_ix);
+                                let mut sep = div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .child(Divider::horizontal().theme(theme.clone()));
+                                if item_op < 0.999 {
+                                    sep = sep.opacity(item_op);
+                                }
+                                list_container = list_container.child(sep);
                                 direct_child_ix += 1;
                             }
                             DropdownItem::Option(opt) => {
                                 let this_opt_ix = opt_ix;
                                 opt_ix += 1;
+                                let child_ix = direct_child_ix;
+                                let item_op = edge_opacity.item_opacity(&scroll_handle, child_ix);
                                 selectable_child_indices.push(direct_child_ix);
                                 direct_child_ix += 1;
 
@@ -1156,7 +1171,17 @@ impl RenderOnce for Dropdown {
                                     })
                                     .when(is_selected, |d| d.bg(active_bg))
                                     .when(is_highlighted && !is_selected, |d| d.bg(hover_bg))
-                                    .when(opt.disabled, |d| d.opacity(0.42))
+                                    .when_some(
+                                        {
+                                            let op = if opt.disabled {
+                                                0.42 * item_op
+                                            } else {
+                                                item_op
+                                            };
+                                            (op < 0.999).then_some(op)
+                                        },
+                                        |d, op| d.opacity(op),
+                                    )
                                     .when(!opt.disabled, |d| {
                                         d.cursor_pointer()
                                             .hover(move |s| s.bg(hover_bg))

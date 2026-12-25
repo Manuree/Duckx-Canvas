@@ -1199,6 +1199,90 @@ mod tests {
     }
 
     #[test]
+    fn placing_layers_on_an_image_wire_connects_to_layer_1_and_keeps_ui_order() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let output = add_node(&mut session, NodeKind::ImageOutput);
+        let wire = connect(&mut session, image, output);
+
+        let OpResult::Done(layers) = place_on(&mut session, NodeKind::BlendingEffect, wire) else {
+            panic!("place layers");
+        };
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            layers,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            layers,
+            SocketKey::IMAGE,
+            output,
+            SocketKey::IMAGE
+        ));
+        assert!(!has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            layers,
+            SocketKey::IMAGE_B
+        ));
+
+        let defs = session.document().object_sockets(layers);
+        let pos_b = defs
+            .iter()
+            .position(|d| d.dir == SocketDir::In && d.key == SocketKey::IMAGE_B)
+            .expect("Layer 2 input");
+        let pos_a = defs
+            .iter()
+            .position(|d| d.dir == SocketDir::In && d.key == SocketKey::IMAGE_A)
+            .expect("Layer 1 input");
+        assert!(pos_b < pos_a, "UI socket order keeps Layer 2 above Layer 1");
+    }
+
+    #[test]
+    fn placing_layers_on_an_image_b_wire_still_connects_to_layer_1() {
+        let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
+        let image = add_image(&mut session, "a", b"asset-a");
+        let mix = add_node(&mut session, NodeKind::Mix);
+        let OpResult::Done(wire) = session.exec(ConnectSockets {
+            from_object: image,
+            from_socket: SocketKey::IMAGE,
+            to_object: mix,
+            to_socket: SocketKey::IMAGE_B,
+        }) else {
+            panic!("connect image_b");
+        };
+
+        let OpResult::Done(layers) = place_on(&mut session, NodeKind::BlendingEffect, wire) else {
+            panic!("place layers");
+        };
+        assert!(has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            layers,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            layers,
+            SocketKey::IMAGE,
+            mix,
+            SocketKey::IMAGE_B
+        ));
+        assert!(!has_wire(
+            &session,
+            image,
+            SocketKey::IMAGE,
+            layers,
+            SocketKey::IMAGE_B
+        ));
+    }
+
+    #[test]
     fn placing_on_an_image_to_mask_keeps_the_image_feeding_the_mask() {
         let mut session = Session::new(crate::math::Vec2::new(800.0, 600.0));
         let image = add_image(&mut session, "a", b"asset-a");
@@ -1682,6 +1766,109 @@ mod tests {
             SocketKey::IMAGE
         ));
         assert_eq!(session.document().connection_count(), 3);
+    }
+
+    #[test]
+    fn dragging_layers_with_layer_2_wired_splices_into_layer_1() {
+        use crate::data::{BlendLayer, NodeParams};
+        use crate::math::Vec2;
+        use crate::ops::HandleKeys;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let img1 = add_image(&mut session, "a", b"asset-a");
+        let out1 = add_node(&mut session, NodeKind::ImageOutput);
+        let wire1 = connect(&mut session, img1, out1);
+
+        let img2 = add_image(&mut session, "b", b"asset-b");
+        let layers = add_node(&mut session, NodeKind::BlendingEffect);
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: img2,
+                    from_socket: SocketKey::IMAGE,
+                    to_object: layers,
+                    to_socket: SocketKey::IMAGE_B,
+                })
+                .is_done()
+        );
+
+        session.select_only(layers);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(30.0, 10.0), HandleKeys::default())
+                .is_done()
+        );
+        assert!(session.modal_confirm_on_wire(wire1).is_done());
+
+        assert!(session.document().connection(wire1).is_none());
+        assert!(has_wire(
+            &session,
+            img1,
+            SocketKey::IMAGE,
+            layers,
+            SocketKey::IMAGE_A
+        ));
+        assert!(has_wire(
+            &session,
+            img2,
+            SocketKey::IMAGE,
+            layers,
+            SocketKey::IMAGE_B
+        ));
+        assert!(has_wire(
+            &session,
+            layers,
+            SocketKey::IMAGE,
+            out1,
+            SocketKey::IMAGE
+        ));
+        assert_eq!(session.document().connection_count(), 3);
+
+        // Also check a 3-layer node splices into Layer 1 (IMAGE_A), not Layer 3 (LAYER_2).
+        let img3 = add_image(&mut session, "c", b"asset-c");
+        let out2 = add_node(&mut session, NodeKind::ImageOutput);
+        let wire2 = connect(&mut session, img3, out2);
+        let three_layers = add_node(&mut session, NodeKind::BlendingEffect);
+        let mut node_payload = NodePayload::new(NodeKind::BlendingEffect);
+        node_payload.params = NodeParams::BlendingEffect {
+            layers: vec![
+                BlendLayer::new("Layer 1"),
+                BlendLayer::new("Layer 2"),
+                BlendLayer::new("Layer 3"),
+            ],
+        };
+        assert!(
+            session
+                .exec(crate::ops::SetNode {
+                    id: three_layers,
+                    node: node_payload,
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        session.select_only(three_layers);
+        assert!(session.invoke_translate(Vec2::ZERO).is_done());
+        assert!(
+            session
+                .modal_update_keys(Vec2::new(30.0, 10.0), HandleKeys::default())
+                .is_done()
+        );
+        assert!(session.modal_confirm_on_wire(wire2).is_done());
+        assert!(has_wire(
+            &session,
+            img3,
+            SocketKey::IMAGE,
+            three_layers,
+            SocketKey::IMAGE_A
+        ));
+        assert!(!has_wire(
+            &session,
+            img3,
+            SocketKey::IMAGE,
+            three_layers,
+            SocketKey::LAYER_2
+        ));
     }
 
     #[test]

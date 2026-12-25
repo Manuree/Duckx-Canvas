@@ -194,6 +194,7 @@ fn port_value_field(
         | SocketType::Path
         | SocketType::Style
         | SocketType::Object
+        | SocketType::Handle
         | SocketType::Any => {
             let status = match (driven, active) {
                 (true, true) => "Connected · Active",
@@ -771,6 +772,7 @@ impl Editor {
         | SocketType::Path
         | SocketType::Style
         | SocketType::Object
+        | SocketType::Handle
         | SocketType::Any => {
                 if eff_cond { "True" } else { "False" }.to_string()
             }

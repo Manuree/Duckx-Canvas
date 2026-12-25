@@ -504,6 +504,10 @@ impl Editor {
             self.close_text_translate_modal(cx);
             return;
         }
+        if self.text_extract.modal_target.is_some() {
+            self.close_text_extract_modal(cx);
+            return;
+        }
         if self.place_search.is_open() {
             self.close_place_search(window, cx);
             return;
@@ -614,6 +618,7 @@ impl Editor {
             return;
         }
         if self.nodes.open_category.take().is_some()
+            || std::mem::take(&mut self.nodes.addons_menu_open)
             || self.nodes.output_popover.take().is_some()
             || self.nodes.wire_cut.take().is_some()
             || self.nodes.flow.cancel()
@@ -628,6 +633,7 @@ impl Editor {
             && self.nodes.tool_mode != super::nodes::NodeToolMode::Idle
         {
             self.nodes.tool_mode = super::nodes::NodeToolMode::Idle;
+            self.nodes.pending_custom_node = None;
             cx.notify();
             return;
         }

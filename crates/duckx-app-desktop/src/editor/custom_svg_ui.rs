@@ -21,8 +21,8 @@ use gpui::{
 };
 use gpui_duckx::{
     Button, Checkbox, ClampedImage, Density, Divider, Elevation, Frame, FrameTier, Icon, Popover,
-    PopoverPlacement, Scrollbar, SnackbarKind, SurfaceKind, Text as UiText, TextInput, Theme,
-    Tooltip, chrome_layout, to_hsla,
+    PopoverPlacement, ScrollEdgeOpacity, Scrollbar, SnackbarKind, SurfaceKind, Text as UiText,
+    TextInput, Theme, Tooltip, chrome_layout, to_hsla,
 };
 
 use super::{DEFAULT_STROKE, Editor, centered_placement_bounds};
@@ -361,9 +361,16 @@ impl Editor {
                 continue;
             }
 
+            let edge_opacity = ScrollEdgeOpacity::vertical(
+                &self.custom_svg.grid_scroll,
+                theme,
+                SurfaceKind::Floating,
+            );
             let is_collapsed = !search_active && collapsed.contains(&group.name);
             let group_name_toggle = group.name.clone();
-            let header = library_group_header(
+            let header_y = cursor_y;
+            let header_op = edge_opacity.content_span_opacity(header_y, header_y + header_h);
+            let raw_header = library_group_header(
                 ("svg-group-header", group_idx),
                 &group.name,
                 filtered.len(),
@@ -380,6 +387,11 @@ impl Editor {
                 },
                 cx,
             );
+            let header: AnyElement = if header_op < 0.999 {
+                div().w_full().opacity(header_op).child(raw_header).into_any_element()
+            } else {
+                raw_header
+            };
 
             cursor_y += header_h + gap;
 
@@ -399,6 +411,8 @@ impl Editor {
 
                 let top_spacer = start_row as f32 * row_stride;
                 let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
+                let section_rows_y = cursor_y;
+                let spacer_gap = if top_spacer > 0.0 { gap } else { 0.0 };
                 let rows_col = div()
                     .w_full()
                     .flex()
@@ -408,6 +422,8 @@ impl Editor {
                     .children((start_row..end_row).map(|row_idx| {
                         let start_idx = row_idx * cols;
                         let end_idx = (start_idx + cols).min(filtered.len());
+                        let row_top = section_rows_y + row_idx as f32 * row_stride + spacer_gap;
+                        let row_op = edge_opacity.content_span_opacity(row_top, row_top + cell_size);
                         let mut row_el = div()
                             .id(("svg-grid-row", group_idx * 100_000 + row_idx))
                             .w_full()
@@ -416,6 +432,9 @@ impl Editor {
                             .flex_row()
                             .items_center()
                             .gap(px(gap));
+                        if row_op < 0.999 {
+                            row_el = row_el.opacity(row_op);
+                        }
                         for (col_idx, item) in filtered[start_idx..end_idx].iter().enumerate() {
                             let key = SvgThumbKey {
                                 rel_path: item.rel_path.clone(),

@@ -2,13 +2,14 @@
 //!
 //! Coordinates are tile UV. One tile is `[0, 1)`, and `scale` is the number of lattice
 //! cells across that tile. `eval_2d` and `eval_3d` are the field. [`CpuBackend`] samples
-//! pixel `(px, py)` at `((px + 0.5) / w, (py + 0.5) / h)`, so a smaller preview keeps
-//! the same UV extent as a full image.
+//! pixel `(px, py)` through [`render_uv`], using the shorter edge as the unit span so
+//! cells stay 1:1 square on non-square images while keeping the same preview extent.
 //!
 //! [`NoiseSettings::sanitized`] is the only place that repairs non-finite or out-of-range
 //! inputs. Evaluation calls it once and then trusts the settings.
 
 mod fractal;
+mod grain;
 mod hash;
 mod math;
 mod patterns;
@@ -46,6 +47,9 @@ pub enum NoiseKind {
     Marble,
     Wood,
     Grunge,
+    White,
+    Gaussian,
+    FilmGrain,
 }
 
 /// How octaves stack. `Single` evaluates the basis once.
@@ -89,7 +93,11 @@ pub enum NoiseColorMode {
         color_b: [u8; 4],
     },
     CellColor,
+    Rgb,
 }
+
+const RGB_SEED_G: u32 = 0x9e37_79b9;
+const RGB_SEED_B: u32 = 0x3c6e_f372;
 
 /// RGBA8 field used as an extra UV offset. Byte 128 is the zero displacement.
 #[derive(Clone, Copy, Debug)]
@@ -351,10 +359,42 @@ pub fn eval_sample_3d(x: f32, y: f32, z: f32, settings: &NoiseSettings) -> Noise
     eval_prepared(x, y, z, &settings, true, None)
 }
 
+/// Aspect-preserving field UV for pixel `(px, py)` in a `width × height` image.
+///
+/// Uses the shorter edge (`min(width, height)`) as the unit span so cells stay 1:1
+/// square on non-square canvases. When `tileable` is `true`, each axis spans an
+/// integer multiple of tile units so both edges wrap seamlessly.
+pub fn render_uv(px: u32, py: u32, width: u32, height: u32, tileable: bool) -> (f32, f32) {
+    let min_dim = width.min(height).max(1) as f32;
+    if tileable {
+        let span_x = (width as f32 / min_dim).round().max(1.0);
+        let span_y = (height as f32 / min_dim).round().max(1.0);
+        let u_norm = (px as f32 + 0.5) / width.max(1) as f32;
+        let v_norm = (py as f32 + 0.5) / height.max(1) as f32;
+        (u_norm * span_x, v_norm * span_y)
+    } else {
+        ((px as f32 + 0.5) / min_dim, (py as f32 + 0.5) / min_dim)
+    }
+}
+
 pub(crate) fn eval_prepared(
     x: f32,
     y: f32,
     z: f32,
+    settings: &NoiseSettings,
+    dim3: bool,
+    warp: Option<ExternalWarp<'_>>,
+) -> NoiseSample {
+    eval_prepared_uv(x, y, z, x, y, settings, dim3, warp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_prepared_uv(
+    x: f32,
+    y: f32,
+    z: f32,
+    warp_u: f32,
+    warp_v: f32,
     settings: &NoiseSettings,
     dim3: bool,
     warp: Option<ExternalWarp<'_>>,
@@ -369,7 +409,7 @@ pub(crate) fn eval_prepared(
         0.0
     };
     if let Some(field) = warp {
-        let (dx, dy) = warp::external_delta(&field, u_raw, v_raw, settings.tileable);
+        let (dx, dy) = warp::external_delta(&field, warp_u, warp_v, settings.tileable);
         x += dx;
         y += dy;
         if settings.tileable {
@@ -380,7 +420,22 @@ pub(crate) fn eval_prepared(
     (x, y, z) = warp::apply_self(x, y, z, settings, dim3);
     let mut sample = dispatch(settings, x, y, z, dim3);
     sample.value = shape_value(sample.value, settings);
-    if !is_cellular(settings.kind) {
+    if settings.color_mode == NoiseColorMode::Rgb {
+        let mut sg = *settings;
+        sg.seed = settings.seed.wrapping_add(RGB_SEED_G);
+        let g = shape_value(dispatch(&sg, x, y, z, dim3).value, &sg);
+        let mut sb = *settings;
+        sb.seed = settings.seed.wrapping_add(RGB_SEED_B);
+        let b = shape_value(dispatch(&sb, x, y, z, dim3).value, &sb);
+        sample.cell_rgb = [
+            math::unit_to_u8(sample.value),
+            math::unit_to_u8(g),
+            math::unit_to_u8(b),
+        ];
+        if !is_cellular(settings.kind) {
+            sample.cell_id = 0;
+        }
+    } else if !is_cellular(settings.kind) {
         let g = math::unit_to_u8(sample.value);
         sample.cell_rgb = [g, g, g];
         sample.cell_id = 0;
@@ -404,6 +459,13 @@ fn dispatch(settings: &NoiseSettings, x: f32, y: f32, z: f32, dim3: bool) -> Noi
         NoiseKind::Marble => scalar(patterns::marble(settings, x, y, z, dim3)),
         NoiseKind::Wood => scalar(patterns::wood(settings, x, y, z, dim3)),
         NoiseKind::Grunge => patterns::grunge(settings, x, y, z, dim3),
+        NoiseKind::White => scalar(fractal::fractal(settings, x, y, z, |lat| {
+            grain::white_sample(lat, dim3)
+        })),
+        NoiseKind::Gaussian => scalar(fractal::fractal(settings, x, y, z, |lat| {
+            grain::gaussian_sample(lat, dim3)
+        })),
+        NoiseKind::FilmGrain => scalar(grain::film_grain(settings, x, y, z, dim3)),
     }
 }
 

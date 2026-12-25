@@ -1,31 +1,89 @@
-//! Extract Text for image objects.
+//! Extract Text (OCR) for image objects.
 //!
-//! Local OCR via `ocrs` runs on a background thread. The `.rten` models are
-//! downloaded once into the app config directory and reused offline. Recognized
-//! text becomes one Text object placed under the source image.
+//! Supports switchable backends configured via [`crate::ai::ModelTarget`]:
+//! - Built-in local `ocrs` / `rten` (offline, zero-config, cached under `models/ocr/ocrs/`)
+//! - Vision LLM via any configured AI provider (`Bionic LMStudio`, `Ollama`,
+//!   `OpenAI-compatible`, `OpenRouter`, or custom named providers)
+//!
+//! Execution runs on a background thread tracked by [`TaskManager`]
+//! (`TaskKind::AiRequest`) with cancellation support and on-canvas progress.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
-use duckx_services::ocr::{ocr_models_cached, run_ocr_blocking};
-use gpui_duckx::ProgressBar;
+use duckx_services::ocr::{OcrOptions, OcrOutcome, ocr_models_cached, run_ocr_with_options};
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+};
+use gpui_duckx::{
+    Button, Density, Dropdown, DropdownItem, DropdownOption, Frame, FrameTier, Icon, Modal,
+    ModalBackdrop, ProgressBar, Row, SettingsTab, SnackbarKind, SurfaceKind, Text as UiText,
+    TextInput, Theme,
+};
 
 use super::*;
+use crate::ai::{self, AiProviderKind, ModelTarget, OcrOutputMode};
+use crate::tasks::{TaskId, TaskKind, TaskStart};
 
+const EXTRACT_MODAL_WIDTH: f32 = 440.0;
 const EXTRACT_GAP: f32 = 16.0;
+const ENGINE_LOCAL_OCRS: &str = "native:ocrs";
+const ENGINE_AI_VISION: &str = "ai";
 
 struct ExtractJob {
+    task_id: TaskId,
     id: ObjectId,
     status: String,
     anim: f32,
-    receiver: mpsc::Receiver<Result<String, String>>,
-    outcome: Option<Result<String, String>>,
+    cancel_flag: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<Result<OcrOutcome, String>>,
+    outcome: Option<Result<OcrOutcome, String>>,
 }
 
 #[derive(Default)]
 pub(super) struct TextExtractRuntime {
+    pub(crate) modal_target: Option<ObjectId>,
+    custom_model_input: bool,
+    probed_provider_key: Option<String>,
+    probed_models: Vec<String>,
+    probing: bool,
+    probe_generation: u64,
     jobs: Vec<ExtractJob>,
     pump: bool,
+}
+
+impl TextExtractRuntime {
+    pub(crate) fn close_modal(&mut self) {
+        self.modal_target = None;
+        self.custom_model_input = false;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.close_modal();
+        self.clear_probe();
+        for job in self.jobs.drain(..) {
+            job.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        self.pump = false;
+    }
+
+    fn clear_probe(&mut self) {
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.probing = false;
+        self.probed_provider_key = None;
+        self.probed_models.clear();
+    }
+
+    pub(crate) fn active_job_for(&self, id: ObjectId) -> Option<(TaskId, &str)> {
+        self.jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| (job.task_id, job.status.as_str()))
+    }
 }
 
 /// Width and height for a text box that fits `content` at the given metrics.
@@ -69,6 +127,103 @@ pub(super) fn extracted_text_transform(
     next
 }
 
+fn engine_items(cached: bool) -> Vec<DropdownItem> {
+    let local_desc = if cached {
+        "Offline · Cached locally"
+    } else {
+        "Offline · Downloads weights on first run"
+    };
+    vec![
+        DropdownItem::Option(
+            DropdownOption::new(ENGINE_LOCAL_OCRS, "Built-in Local (ocrs)")
+                .icon("cpu")
+                .description(local_desc)
+                .trailing("Offline"),
+        ),
+        DropdownItem::Option(
+            DropdownOption::new(ENGINE_AI_VISION, "AI Vision Model")
+                .icon("sparkles")
+                .description("Multilingual, tables & layout via AI provider")
+                .trailing("VLM"),
+        ),
+    ]
+}
+
+fn ocr_provider_items(config: &ai::AiConfig, active_label: &str) -> Vec<DropdownItem> {
+    let mut items = vec![
+        DropdownItem::Option(
+            DropdownOption::new("", "Active provider")
+                .icon("sparkles")
+                .description(active_label.to_string()),
+        ),
+        DropdownItem::separator(),
+        DropdownItem::group("Built-in Providers"),
+    ];
+    for kind in AiProviderKind::ALL {
+        let mut opt = DropdownOption::new(format!("builtin:{}", kind.as_str()), kind.label())
+            .description(kind.description());
+        if kind.is_local() {
+            opt = opt.trailing("Local");
+        }
+        items.push(DropdownItem::Option(opt));
+    }
+    if !config.named.is_empty() {
+        items.push(DropdownItem::separator());
+        items.push(DropdownItem::group("Custom Providers"));
+        for entry in &config.named {
+            let opt = DropdownOption::new(format!("named:{}", entry.name), entry.name.clone())
+                .description(format!("Custom · {}", entry.kind.label()));
+            items.push(DropdownItem::Option(opt));
+        }
+    }
+    items
+}
+
+fn ocr_model_items(
+    available_models: &[String],
+    main_model: &str,
+    override_model: &str,
+) -> Vec<DropdownItem> {
+    let main_desc: SharedString = if main_model.trim().is_empty() {
+        "Not configured in Settings".into()
+    } else {
+        main_model.trim().to_string().into()
+    };
+
+    let mut items = vec![DropdownItem::Option(
+        DropdownOption::new("", "Provider main model")
+            .icon("sparkles")
+            .description(main_desc),
+    )];
+
+    let mut models: Vec<String> = available_models.to_vec();
+    let override_trimmed = override_model.trim();
+    if !override_trimmed.is_empty() && !models.iter().any(|m| m == override_trimmed) {
+        models.insert(0, override_trimmed.to_string());
+    }
+
+    if !models.is_empty() {
+        items.push(DropdownItem::separator());
+        items.push(DropdownItem::group("Available Models"));
+        for model in models {
+            let mut opt = DropdownOption::new(model.clone(), model.clone());
+            if model == main_model.trim() {
+                opt = opt.trailing("Main");
+            }
+            items.push(DropdownItem::Option(opt));
+        }
+    }
+
+    items
+}
+
+fn output_mode_items() -> Vec<DropdownItem> {
+    OcrOutputMode::ALL
+        .iter()
+        .map(|mode| DropdownItem::Option(DropdownOption::new(mode.as_str(), mode.label())))
+        .collect()
+}
+
 enum Finish {
     Done,
     Retry(ExtractJob),
@@ -76,11 +231,701 @@ enum Finish {
 
 impl Editor {
     pub(crate) fn cancel_text_extractions(&mut self) {
-        self.text_extract.jobs.clear();
+        self.text_extract.reset();
+    }
+
+    pub(crate) fn cancel_text_extraction_task(&mut self, task_id: TaskId) {
+        self.text_extract.jobs.retain(|job| {
+            if job.task_id == task_id {
+                job.cancel_flag.store(true, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub(crate) fn text_extract_busy(&self, id: ObjectId) -> bool {
         self.text_extract.jobs.iter().any(|job| job.id == id)
+    }
+
+    pub(crate) fn text_extract_modal_open_for(&self, id: ObjectId) -> bool {
+        self.text_extract.modal_target == Some(id)
+    }
+
+    pub(crate) fn text_extract_engine_summary(&self) -> String {
+        match self.ai.config.ocr_target() {
+            ModelTarget::Native { .. } => "Local (ocrs)".to_string(),
+            ModelTarget::Provider { provider_id, model } => {
+                let resolved = self
+                    .ai
+                    .config
+                    .resolve_provider(provider_id.as_deref())
+                    .unwrap_or_else(|_| self.ai.config.clone());
+                let eff_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| resolved.model.trim());
+                let prov_label = self.ai.config.provider_label_for(provider_id.as_deref());
+                if eff_model.is_empty() {
+                    format!("AI · {prov_label}")
+                } else {
+                    format!("AI · {eff_model}")
+                }
+            }
+            ModelTarget::LocalFile { category, path } => format!("File · {category}/{path}"),
+            ModelTarget::WorkflowPreset { preset_id } => format!("Preset · {preset_id}"),
+        }
+    }
+
+    pub(crate) fn open_text_extract_modal(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        if !matches!(
+            self.session.document().object_payload(id),
+            Some(Payload::Image(_))
+        ) {
+            return;
+        }
+        self.close_transient_popovers();
+        self.menu = None;
+        self.text_extract.modal_target = Some(id);
+        self.maybe_probe_ocr_provider(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_text_extract_modal(&mut self, cx: &mut Context<Self>) {
+        if self.text_extract.modal_target.is_some() || self.text_extract.custom_model_input {
+            self.text_extract.close_modal();
+            cx.notify();
+        }
+    }
+
+    fn ocr_available_models(&self, provider_id: Option<&str>) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut push = |m: &str| {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        };
+
+        let targeting_active = provider_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_none_or(|id| id == self.ai.config.active_provider_id());
+
+        if targeting_active {
+            for m in self.ai.available_models() {
+                push(&m);
+            }
+        } else {
+            for m in &self.text_extract.probed_models {
+                push(m);
+            }
+            for m in self.ai.config.recent_models_for(provider_id) {
+                push(&m);
+            }
+        }
+        out
+    }
+
+    fn maybe_probe_ocr_provider(&mut self, cx: &mut Context<Self>) {
+        let ModelTarget::Provider { provider_id, .. } = self.ai.config.ocr_target() else {
+            return;
+        };
+        let targeting_active = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_none_or(|id| id == self.ai.config.active_provider_id());
+        if targeting_active {
+            self.maybe_auto_probe_ai_provider(cx);
+            return;
+        }
+        let Ok(resolved) = self.ai.config.resolve_provider(provider_id.as_deref()) else {
+            return;
+        };
+        let key = format!("{} {}", resolved.active_provider_id(), resolved.endpoint());
+        if self.text_extract.probing
+            || self.text_extract.probed_provider_key.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        self.start_ocr_provider_probe(resolved, key, cx);
+    }
+
+    fn refresh_ocr_provider_models(&mut self, cx: &mut Context<Self>) {
+        let ModelTarget::Provider { provider_id, .. } = self.ai.config.ocr_target() else {
+            return;
+        };
+        let targeting_active = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_none_or(|id| id == self.ai.config.active_provider_id());
+        if targeting_active {
+            self.start_ai_connection_test(cx);
+            return;
+        }
+        if let Ok(resolved) = self.ai.config.resolve_provider(provider_id.as_deref()) {
+            let key = format!("{} {}", resolved.active_provider_id(), resolved.endpoint());
+            self.start_ocr_provider_probe(resolved, key, cx);
+        }
+    }
+
+    fn start_ocr_provider_probe(
+        &mut self,
+        cfg: ai::AiConfig,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_extract.probe_generation = self.text_extract.probe_generation.wrapping_add(1);
+        let generation = self.text_extract.probe_generation;
+        self.text_extract.probing = true;
+        self.text_extract.probed_provider_key = Some(key);
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { ai::list_models(&cfg) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.text_extract.probe_generation != generation {
+                    return;
+                }
+                this.text_extract.probing = false;
+                match result {
+                    Ok(models) => {
+                        this.text_extract.probed_models = models;
+                    }
+                    Err(_) => {
+                        this.text_extract.probed_models.clear();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn text_extract_modal_overlay(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let target_id = self.text_extract.modal_target?;
+        if !matches!(
+            self.session.document().object_payload(target_id),
+            Some(Payload::Image(_))
+        ) {
+            return None;
+        }
+
+        let view = cx.entity();
+        let target = self.ai.config.ocr_target();
+        let is_ai = matches!(target, ModelTarget::Provider { .. });
+        let selected_engine = if is_ai {
+            ENGINE_AI_VISION
+        } else {
+            ENGINE_LOCAL_OCRS
+        };
+        let local_cached = ocr_models_cached();
+
+        let (selected_provider_id, selected_model_override) = match &target {
+            ModelTarget::Provider { provider_id, model } => (
+                provider_id.clone().unwrap_or_default(),
+                model.clone().unwrap_or_default(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+
+        let resolved_provider = self
+            .ai
+            .config
+            .resolve_provider(
+                (!selected_provider_id.is_empty()).then_some(selected_provider_id.as_str()),
+            )
+            .unwrap_or_else(|_| self.ai.config.clone());
+        let main_model = resolved_provider.model.trim().to_string();
+        let effective_model = if !selected_model_override.trim().is_empty() {
+            selected_model_override.trim().to_string()
+        } else {
+            main_model.clone()
+        };
+        let active_provider_label = self.ai.active_provider_label();
+        let selected_provider_label = self.ai.config.provider_label_for(
+            (!selected_provider_id.is_empty()).then_some(selected_provider_id.as_str()),
+        );
+        let subtitle = if is_ai {
+            format!("AI Vision · {selected_provider_label}")
+        } else {
+            "Built-in Local · ocrs".to_string()
+        };
+
+        let active_job = self
+            .text_extract
+            .active_job_for(target_id)
+            .map(|(task_id, status)| (task_id, status.to_string()));
+        let can_extract = active_job.is_none() && (!is_ai || !effective_model.is_empty());
+
+        let engine_dd = Dropdown::from_items(
+            "text-extract-engine",
+            engine_items(local_cached),
+            Some(selected_engine.into()),
+        )
+        .fill_width()
+        .on_select({
+            let view = view.clone();
+            move |engine, _, cx| {
+                view.update(cx, |this, cx| {
+                    if engine.as_ref() == ENGINE_AI_VISION {
+                        if !matches!(this.ai.config.ocr_target(), ModelTarget::Provider { .. }) {
+                            this.ai
+                                .config
+                                .set_ocr_target(ModelTarget::provider(None, None));
+                            this.ai.config.save();
+                        }
+                        this.maybe_probe_ocr_provider(cx);
+                    } else {
+                        this.ai.config.set_ocr_target(ModelTarget::native_ocrs());
+                        this.ai.config.save();
+                        this.text_extract.custom_model_input = false;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .theme(theme.clone())
+        .density(density);
+
+        let engine_card = Frame::medium()
+            .surface(SurfaceKind::Panel)
+            .fill_width()
+            .col()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                UiText::new("OCR Engine")
+                    .sm()
+                    .medium()
+                    .secondary()
+                    .theme(theme.clone())
+                    .density(density),
+            )
+            .child(engine_dd);
+
+        let mut body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme.frame.gap(FrameTier::Large)))
+            .child(engine_card);
+
+        if is_ai {
+            let provider_dd = Dropdown::from_items(
+                "text-extract-provider",
+                ocr_provider_items(&self.ai.config, &active_provider_label),
+                Some(selected_provider_id.clone().into()),
+            )
+            .fill_width()
+            .on_select({
+                let view = view.clone();
+                move |pid, _, cx| {
+                    view.update(cx, |this, cx| {
+                        let next_pid = (!pid.trim().is_empty()).then(|| pid.to_string());
+                        this.ai
+                            .config
+                            .set_ocr_target(ModelTarget::provider(next_pid, None));
+                        this.ai.config.save();
+                        this.text_extract.clear_probe();
+                        this.maybe_probe_ocr_provider(cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+
+            let targeting_active = selected_provider_id.is_empty()
+                || selected_provider_id == self.ai.config.active_provider_id();
+            let is_probing = if targeting_active {
+                self.ai.is_testing()
+            } else {
+                self.text_extract.probing
+            };
+            let available_models = self.ocr_available_models(
+                (!selected_provider_id.is_empty()).then_some(selected_provider_id.as_str()),
+            );
+            let custom_model_input = self.text_extract.custom_model_input;
+
+            let mut model_label_row = Row::new()
+                .gap_small()
+                .align_center(true)
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    UiText::new("Vision Model")
+                        .sm()
+                        .medium()
+                        .secondary()
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            if is_probing {
+                model_label_row = model_label_row.child(
+                    UiText::new("Checking…")
+                        .xs()
+                        .muted()
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+
+            let model_header = Row::new()
+                .fill()
+                .justify_between()
+                .align_center(true)
+                .theme(theme.clone())
+                .density(density)
+                .child(model_label_row)
+                .child(
+                    Row::new()
+                        .gap_small()
+                        .align_center(true)
+                        .theme(theme.clone())
+                        .density(density)
+                        .child(
+                            Button::icon_square("pencil")
+                                .id("text-extract-model-custom")
+                                .small()
+                                .ghost()
+                                .selected(custom_model_input)
+                                .tooltip("Type custom model ID")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.text_extract.custom_model_input =
+                                                !this.text_extract.custom_model_input;
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        )
+                        .child(
+                            Button::icon_square("refresh")
+                                .id("text-extract-model-refresh")
+                                .small()
+                                .ghost()
+                                .disabled(is_probing)
+                                .tooltip("Fetch models from server")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.refresh_ocr_provider_models(cx);
+                                        });
+                                    }
+                                })
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                );
+
+            let provider_id_for_model = selected_provider_id.clone();
+            let model_control = if custom_model_input {
+                let placeholder = if main_model.is_empty() {
+                    "Vision model ID (e.g. qwen2.5vl:7b)"
+                } else {
+                    "Empty = provider main model"
+                };
+                TextInput::new(
+                    "text-extract-model-input",
+                    selected_model_override.clone(),
+                )
+                .mono(true)
+                .icon("sparkles")
+                .clearable(true)
+                .placeholder(placeholder)
+                .on_change({
+                    let view = view.clone();
+                    let pid = provider_id_for_model;
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            let next_pid = (!pid.trim().is_empty()).then(|| pid.clone());
+                            let next_model = (!value.trim().is_empty()).then_some(value);
+                            this.ai
+                                .config
+                                .set_ocr_target(ModelTarget::provider(next_pid, next_model));
+                            this.ai.config.save();
+                            cx.notify();
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element()
+            } else {
+                Dropdown::from_items(
+                    "text-extract-model",
+                    ocr_model_items(&available_models, &main_model, &selected_model_override),
+                    Some(selected_model_override.clone().into()),
+                )
+                .fill_width()
+                .searchable(true)
+                .search_placeholder("Filter models…")
+                .on_select({
+                    let view = view.clone();
+                    let pid = provider_id_for_model;
+                    move |model, _, cx| {
+                        view.update(cx, |this, cx| {
+                            let next_pid = (!pid.trim().is_empty()).then(|| pid.clone());
+                            let next_model =
+                                (!model.trim().is_empty()).then(|| model.to_string());
+                            if let Some(ref m) = next_model {
+                                this.ai.config.remember_model_for(next_pid.as_deref(), m);
+                            }
+                            this.ai
+                                .config
+                                .set_ocr_target(ModelTarget::provider(next_pid, next_model));
+                            this.ai.config.save();
+                            cx.notify();
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element()
+            };
+
+            let output_mode = self.ai.config.ocr.output_mode;
+            let output_dd = Dropdown::from_items(
+                "text-extract-output-mode",
+                output_mode_items(),
+                Some(output_mode.as_str().into()),
+            )
+            .fill_width()
+            .on_select({
+                let view = view.clone();
+                move |mode_str, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(mode) = OcrOutputMode::parse(mode_str.as_ref()) {
+                            this.ai.config.ocr.output_mode = mode;
+                            this.ai.config.save();
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+
+            let mut ai_card = Frame::medium()
+                .surface(SurfaceKind::Panel)
+                .fill_width()
+                .col()
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    UiText::new("Provider")
+                        .sm()
+                        .medium()
+                        .secondary()
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .child(provider_dd)
+                .child(model_header)
+                .child(model_control);
+
+            if effective_model.is_empty() {
+                ai_card = ai_card.child(
+                    UiText::new("No AI model configured for this provider")
+                        .xs()
+                        .color(theme.status.warning)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+
+            let format_card = Frame::medium()
+                .surface(SurfaceKind::Panel)
+                .fill_width()
+                .col()
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    UiText::new("Output Format")
+                        .sm()
+                        .medium()
+                        .secondary()
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .child(output_dd);
+
+            body = body.child(ai_card).child(format_card);
+        } else {
+            let status_text = if local_cached {
+                "Local weights are cached and ready to run offline."
+            } else {
+                "Weights will download once into models/ocr/ocrs/ on first run."
+            };
+            let local_card = Frame::medium()
+                .surface(SurfaceKind::Panel)
+                .fill_width()
+                .col()
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    UiText::new(status_text)
+                        .xs()
+                        .secondary()
+                        .theme(theme.clone())
+                        .density(density),
+                )
+                .child(
+                    UiText::new("Tip: Switch to AI Vision for Thai, CJK, tables, or handwriting.")
+                        .xs()
+                        .muted()
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            body = body.child(local_card);
+        }
+
+        if let Some((_, ref job_status)) = active_job {
+            body = body.child(
+                Frame::medium()
+                    .surface(SurfaceKind::Panel)
+                    .fill_width()
+                    .row()
+                    .align_center()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        Icon::new("text-scan-2")
+                            .size(px(density.sizes().icon_small))
+                            .color(theme.accent)
+                            .theme(theme.clone()),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            UiText::new(job_status.clone())
+                                .xs()
+                                .secondary()
+                                .truncate()
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
+                    ),
+            );
+        }
+
+        let settings_btn = Button::new("AI Settings")
+            .id("text-extract-settings")
+            .icon("settings")
+            .tooltip("Open AI Providers in Settings")
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.close_text_extract_modal(cx);
+                        this.themes.settings_tab = SettingsTab::AiProviders;
+                        this.chrome.new_doc_modal_open = false;
+                        this.chrome.open_doc_modal_open = false;
+                        this.chrome.settings_open = true;
+                        this.maybe_auto_probe_ai_provider(cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+
+        let mut modal = Modal::new("Extract Text")
+            .id("text-extract-modal")
+            .icon("text-scan-2")
+            .subtitle(subtitle)
+            .width(px(EXTRACT_MODAL_WIDTH))
+            .theme(theme.clone())
+            .density(density)
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| this.close_text_extract_modal(cx));
+                }
+            })
+            .child(body)
+            .leading(settings_btn);
+
+        if let Some((task_id, _)) = active_job {
+            let close_btn = Button::new("Close")
+                .id("text-extract-close")
+                .theme(theme.clone())
+                .density(density)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.close_text_extract_modal(cx));
+                    }
+                });
+            let stop_btn = Button::new("Cancel Extraction")
+                .id("text-extract-stop")
+                .icon("x")
+                .danger(true)
+                .theme(theme.clone())
+                .density(density)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.cancel_task(task_id, cx));
+                    }
+                });
+            modal = modal.action(close_btn).action(stop_btn);
+        } else {
+            let cancel_btn = Button::new("Cancel")
+                .id("text-extract-cancel")
+                .theme(theme.clone())
+                .density(density)
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.close_text_extract_modal(cx));
+                    }
+                });
+            let confirm_btn = Button::new("Extract Text")
+                .id("text-extract-confirm")
+                .icon("text-scan-2")
+                .primary()
+                .disabled(!can_extract)
+                .theme(theme.clone())
+                .density(density)
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.start_text_extraction(target_id, window, cx);
+                        });
+                    }
+                });
+            modal = modal.action(cancel_btn).action(confirm_btn);
+        }
+
+        Some(
+            ModalBackdrop::new("text-extract-backdrop")
+                .on_dismiss(move |_, cx| {
+                    view.update(cx, |this, cx| this.close_text_extract_modal(cx));
+                })
+                .theme(theme.clone())
+                .child(modal)
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn start_text_extraction(
@@ -109,23 +954,108 @@ impl Editor {
             return;
         };
 
-        let status = if ocr_models_cached() {
-            "Extracting text…".to_string()
-        } else {
-            "Downloading OCR model…".to_string()
+        let target = self.ai.config.ocr_target();
+        let output_mode = self.ai.config.ocr.output_mode;
+        let custom_prompt = {
+            let trimmed = self.ai.config.ocr.custom_prompt.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
         };
+
+        let (status, detail) = match &target {
+            ModelTarget::Native { .. } => {
+                let s = if ocr_models_cached() {
+                    "Extracting text (local)…".to_string()
+                } else {
+                    "Downloading OCR model…".to_string()
+                };
+                (s, Some("Local · ocrs".to_string()))
+            }
+            ModelTarget::Provider { provider_id, model } => {
+                let resolved = match self.ai.config.resolve_provider(provider_id.as_deref()) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        self.show_toast(SnackbarKind::Error, err, cx);
+                        return;
+                    }
+                };
+                let eff_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| resolved.model.trim())
+                    .to_string();
+                if eff_model.is_empty() {
+                    self.show_toast(
+                        SnackbarKind::Warning,
+                        "No AI vision model selected in Extract Text or Settings → AI Providers",
+                        cx,
+                    );
+                    return;
+                }
+                if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    self.ai.config.remember_model_for(provider_id.as_deref(), m);
+                    self.ai.config.save();
+                }
+                (
+                    format!("Extracting text ({eff_model})…"),
+                    Some(format!(
+                        "{} · {eff_model}",
+                        self.ai.config.provider_label_for(provider_id.as_deref())
+                    )),
+                )
+            }
+            ModelTarget::LocalFile { category, path } => (
+                "Extracting text…".to_string(),
+                Some(format!("{category}/{path}")),
+            ),
+            ModelTarget::WorkflowPreset { preset_id } => (
+                "Extracting text…".to_string(),
+                Some(format!("Preset · {preset_id}")),
+            ),
+        };
+
+        self.text_extract.close_modal();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (task_id, cancel_flag) = self.tasks.start_with_icon(
+            TaskStart {
+                kind: TaskKind::AiRequest,
+                icon: "text-scan-2",
+                title: "Extract Text".to_string(),
+                detail,
+                progress: None,
+                cancellable: true,
+            },
+            cancel_flag,
+        );
+
+        let config = self.ai.config.clone();
+        let worker_cancel = Arc::clone(&cancel_flag);
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(run_ocr_blocking(bytes.as_ref()));
+            let result = run_ocr_with_options(
+                bytes.as_ref(),
+                &target,
+                &config,
+                OcrOptions {
+                    output_mode,
+                    custom_prompt: custom_prompt.as_deref(),
+                    cancel: Some(&worker_cancel),
+                },
+            );
+            let _ = tx.send(result);
         });
         self.text_extract.jobs.push(ExtractJob {
+            task_id,
             id,
             status,
             anim: 0.0,
+            cancel_flag,
             receiver: rx,
             outcome: None,
         });
         self.ensure_text_extract_pump(window, cx);
+        self.request_task_pump(cx);
         cx.notify();
     }
 
@@ -196,42 +1126,57 @@ impl Editor {
     }
 
     fn finish_text_extraction(&mut self, job: ExtractJob, cx: &mut Context<Self>) -> Finish {
+        if job.cancel_flag.load(Ordering::Relaxed) {
+            return Finish::Done;
+        }
         if self.session.active_modal().is_some() {
             return Finish::Retry(job);
         }
         let ExtractJob {
+            task_id,
             id,
             status,
             anim,
+            cancel_flag,
             receiver,
             outcome,
         } = job;
         let Some(result) = outcome else {
             return Finish::Done;
         };
-        let text = match result {
-            Ok(text) => text.trim().to_string(),
+        let ocr = match result {
+            Ok(ocr) => ocr,
             Err(err) => {
-                self.show_toast(
-                    SnackbarKind::Error,
-                    format!("Text extraction failed: {err}"),
-                    cx,
-                );
+                if err == "Cancelled" {
+                    self.tasks.mark_cancelled(task_id, None);
+                } else {
+                    self.tasks.fail(task_id, err.clone());
+                    self.show_toast(
+                        SnackbarKind::Error,
+                        format!("Text extraction failed: {err}"),
+                        cx,
+                    );
+                }
                 return Finish::Done;
             }
         };
+        let text = ocr.text.trim().to_string();
         if text.is_empty() {
+            self.tasks
+                .complete(task_id, Some("No text found in image".to_string()));
             self.show_toast(SnackbarKind::Warning, "No text found in image", cx);
             return Finish::Done;
         }
 
         let document = self.session.document();
         let Some(object) = document.object(id) else {
+            self.tasks.complete(task_id, None);
             return Finish::Done;
         };
         let parent = object.parent();
         let source_transform = object.transform();
         let Some(Payload::Image(image)) = document.object_payload(id) else {
+            self.tasks.complete(task_id, None);
             return Finish::Done;
         };
         let source_size = Vec2::new(image.width, image.height);
@@ -260,20 +1205,29 @@ impl Editor {
             OpResult::Done(_) => {
                 self.session.set_mode(EditorMode::Object);
                 self.session.set_tool(ToolKind::Select);
-                self.show_toast(SnackbarKind::Info, "Text extracted from image", cx);
+                let msg = match ocr.model.as_deref() {
+                    Some(m) if ocr.engine == "ai" => format!("Text extracted ({m})"),
+                    _ => "Text extracted from image".to_string(),
+                };
+                self.tasks.complete(task_id, Some(msg.clone()));
+                self.show_toast(SnackbarKind::Info, msg, cx);
                 Finish::Done
             }
             OpResult::Rejected(OpReject::ModalBusy) => Finish::Retry(ExtractJob {
+                task_id,
                 id,
                 status,
                 anim,
+                cancel_flag,
                 receiver,
-                outcome: Some(Ok(text)),
+                outcome: Some(Ok(ocr)),
             }),
             OpResult::Rejected(_) => {
+                let err = "Could not create text";
+                self.tasks.fail(task_id, err);
                 self.show_toast(
                     SnackbarKind::Error,
-                    "Text extraction failed: could not create text",
+                    format!("Text extraction failed: {err}"),
                     cx,
                 );
                 Finish::Done

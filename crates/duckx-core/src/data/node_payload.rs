@@ -2264,6 +2264,13 @@ pub enum CustomParamKind {
     String,
     Enum { options: Vec<String> },
     Color,
+    /// Local model weight selector resolved against `AppPaths::models_dir()`
+    /// (plus `extra_model_paths`) for `category` (e.g. `"ocr"`, `"checkpoints"`, `"upscale"`).
+    ModelFile {
+        category: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extensions: Vec<String>,
+    },
 }
 
 /// Declarative parameter definition for a [`NodeParams::Custom`] node.
@@ -2280,6 +2287,10 @@ pub struct CustomNodeParamDef {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CustomNodeData {
     pub type_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_name: String,
     #[serde(default)]
     pub title: String,
     #[serde(default = "default_schema_version")]
@@ -2296,6 +2307,8 @@ impl Default for CustomNodeData {
     fn default() -> Self {
         Self {
             type_id: "custom.node".to_string(),
+            plugin_id: String::new(),
+            plugin_name: String::new(),
             title: "Plugin Node".to_string(),
             schema_version: 1,
             sockets: Vec::new(),
@@ -2329,6 +2342,7 @@ impl GroupPortValue {
             | SocketType::Path
             | SocketType::Style
             | SocketType::Object
+            | SocketType::Handle
             | SocketType::Any => Self::None,
         }
     }
@@ -2399,6 +2413,7 @@ pub(crate) fn sanitize_group_port_value_for_type(ty: SocketType, value: &mut Gro
         | SocketType::Path
         | SocketType::Style
         | SocketType::Object
+        | SocketType::Handle
         | SocketType::Any => {
             *value = GroupPortValue::None;
         }
@@ -2556,6 +2571,7 @@ impl GroupPort {
             mask: self.dir == SocketDir::In
                 && matches!(self.ty, SocketType::Number | SocketType::Vec2)
                 && self.number.mask,
+            handle_tag: None,
         }
     }
 
@@ -2655,6 +2671,7 @@ impl GroupPort {
             | SocketType::Path
             | SocketType::Style
             | SocketType::Object
+            | SocketType::Handle
             | SocketType::Any => {
                 self.default_value = GroupPortValue::None;
             }
@@ -7102,6 +7119,8 @@ mod tests {
 
         let mut custom = NodeParams::Custom(CustomNodeData {
             type_id: "test.node".into(),
+            plugin_id: String::new(),
+            plugin_name: String::new(),
             title: "Test".into(),
             schema_version: 1,
             sockets: Vec::new(),
@@ -7158,6 +7177,8 @@ mod tests {
 
         let mut custom = NodeParams::Custom(CustomNodeData {
             type_id: "test.node".into(),
+            plugin_id: String::new(),
+            plugin_name: String::new(),
             title: "Test".into(),
             schema_version: 1,
             sockets: Vec::new(),

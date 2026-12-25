@@ -478,6 +478,82 @@ fn shape_fractal(mode: u32, n_in: f32) -> f32 {
     return n;
 }
 
+fn white_cell_hash(lat: Lattice, dim3: bool) -> u32 {
+    let ix = wrap_index(floor_i32(lat.x), lat.period, lat.has_period);
+    let iy = wrap_index(floor_i32(lat.y), lat.period, lat.has_period);
+    if (dim3) {
+        let iz = wrap_index(floor_i32(lat.z), lat.period, lat.has_period);
+        return hash3(ix, iy, iz, lat.seed);
+    }
+    return hash2(ix, iy, lat.seed);
+}
+
+fn white_sample(lat: Lattice, dim3: bool) -> f32 {
+    return hash_to_unit(white_cell_hash(lat, dim3));
+}
+
+fn gaussian_sample(lat: Lattice, dim3: bool) -> f32 {
+    return clamp(0.5 + hash_to_gaussian(white_cell_hash(lat, dim3)) * bitcast<f32>(INV_6_BITS), 0.0, 1.0);
+}
+
+fn grain_axis(s: f32) -> f32 {
+    return (1.0 - s) * (1.0 - s) + s * s;
+}
+
+fn corner_gaussian2(ix: i32, iy: i32, period: u32, has_period: u32, seed: u32) -> f32 {
+    return hash_to_gaussian(hash2(wrap_index(ix, period, has_period), wrap_index(iy, period, has_period), seed));
+}
+
+fn corner_gaussian3(ix: i32, iy: i32, iz: i32, period: u32, has_period: u32, seed: u32) -> f32 {
+    return hash_to_gaussian(hash3(
+        wrap_index(ix, period, has_period),
+        wrap_index(iy, period, has_period),
+        wrap_index(iz, period, has_period),
+        seed,
+    ));
+}
+
+fn grain_lattice_sample(lat: Lattice, dim3: bool) -> f32 {
+    let x0 = floor_i32(lat.x);
+    let y0 = floor_i32(lat.y);
+    let sx = fade_cubic(frac_part(lat.x, x0));
+    let sy = fade_cubic(frac_part(lat.y, y0));
+    if (dim3) {
+        let z0 = floor_i32(lat.z);
+        let sz = fade_cubic(frac_part(lat.z, z0));
+        let x00 = lerp(
+            corner_gaussian3(x0, y0, z0, lat.period, lat.has_period, lat.seed),
+            corner_gaussian3(iadd(x0, 1), y0, z0, lat.period, lat.has_period, lat.seed),
+            sx,
+        );
+        let x10 = lerp(
+            corner_gaussian3(x0, iadd(y0, 1), z0, lat.period, lat.has_period, lat.seed),
+            corner_gaussian3(iadd(x0, 1), iadd(y0, 1), z0, lat.period, lat.has_period, lat.seed),
+            sx,
+        );
+        let x01 = lerp(
+            corner_gaussian3(x0, y0, iadd(z0, 1), lat.period, lat.has_period, lat.seed),
+            corner_gaussian3(iadd(x0, 1), y0, iadd(z0, 1), lat.period, lat.has_period, lat.seed),
+            sx,
+        );
+        let x11 = lerp(
+            corner_gaussian3(x0, iadd(y0, 1), iadd(z0, 1), lat.period, lat.has_period, lat.seed),
+            corner_gaussian3(iadd(x0, 1), iadd(y0, 1), iadd(z0, 1), lat.period, lat.has_period, lat.seed),
+            sx,
+        );
+        let raw = lerp(lerp(x00, x10, sy), lerp(x01, x11, sy), sz);
+        let norm = sqrt(grain_axis(sx) * grain_axis(sy) * grain_axis(sz));
+        return raw / norm;
+    }
+    let n00 = corner_gaussian2(x0, y0, lat.period, lat.has_period, lat.seed);
+    let n10 = corner_gaussian2(iadd(x0, 1), y0, lat.period, lat.has_period, lat.seed);
+    let n01 = corner_gaussian2(x0, iadd(y0, 1), lat.period, lat.has_period, lat.seed);
+    let n11 = corner_gaussian2(iadd(x0, 1), iadd(y0, 1), lat.period, lat.has_period, lat.seed);
+    let raw = lerp(lerp(n00, n10, sx), lerp(n01, n11, sx), sy);
+    let norm = sqrt(grain_axis(sx) * grain_axis(sy));
+    return raw / norm;
+}
+
 fn fractal_loop(basis: u32, x: f32, y: f32, z: f32, fin: FractalIn, dim3: bool) -> Field {
     var octaves = fin.octaves;
     if (fin.mode == 0u) {
@@ -509,6 +585,12 @@ fn fractal_loop(basis: u32, x: f32, y: f32, z: f32, fin: FractalIn, dim3: bool) 
             n = value_sample(lat, dim3);
         } else if (basis == 2u) {
             n = simplex_sample(lat, dim3);
+        } else if (basis == 4u) {
+            n = white_sample(lat, dim3);
+        } else if (basis == 5u) {
+            n = gaussian_sample(lat, dim3);
+        } else if (basis == 6u) {
+            n = clamp(0.5 + grain_lattice_sample(lat, dim3) * bitcast<f32>(INV_5_BITS), 0.0, 1.0);
         } else {
             n = perlin_sample(lat, dim3);
         }
@@ -538,14 +620,18 @@ fn fractal_loop(basis: u32, x: f32, y: f32, z: f32, fin: FractalIn, dim3: bool) 
     return Field(value, 0u, 0u, 0u, 0u);
 }
 
-fn main_fractal() -> FractalIn {
+fn main_fractal_seeded(seed: u32) -> FractalIn {
     return FractalIn(
         params.size.w,
         params.seed_pack.y,
-        params.seed_pack.x,
+        seed,
         params.field.x,
         params.frac.x,
         params.frac.y,
         params.flags.x,
     );
+}
+
+fn main_fractal() -> FractalIn {
+    return main_fractal_seeded(params.seed_pack.x);
 }

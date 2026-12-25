@@ -329,9 +329,11 @@ mod tests {
     #[test]
     fn translate_text_uses_override_model_and_cleans_reply() {
         let (base, server) = spawn_mock_completion("```\nสวัสดีชาวโลก\n```");
-        let mut cfg = AiConfig::default();
-        cfg.server = base;
-        cfg.model = "heavy-main-model".into();
+        let cfg = AiConfig {
+            server: base,
+            model: "heavy-main-model".into(),
+            ..Default::default()
+        };
 
         let translated = translate_text(
             &cfg,

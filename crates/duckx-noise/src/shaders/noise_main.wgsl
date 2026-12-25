@@ -95,9 +95,9 @@ fn apply_self(x_in: f32, y_in: f32, z_in: f32, dim3: bool) -> vec3<f32> {
     return vec3<f32>(x, y, z);
 }
 
-fn dispatch_kind(x: f32, y: f32, z: f32, dim3: bool) -> Field {
+fn dispatch_kind(x: f32, y: f32, z: f32, dim3: bool, seed: u32) -> Field {
     let kind = params.size.z;
-    let fin = main_fractal();
+    let fin = main_fractal_seeded(seed);
     if (kind == 0u) {
         return Field(fractal_loop(0u, x, y, z, fin, dim3).value, 0u, 0u, 0u, 0u);
     }
@@ -113,16 +113,25 @@ fn dispatch_kind(x: f32, y: f32, z: f32, dim3: bool) -> Field {
         return fractal_loop(3u, x, y, z, worley_fin, dim3);
     }
     if (kind == 4u) {
-        return Field(clouds(x, y, z, dim3), 0u, 0u, 0u, 0u);
+        return Field(clouds(x, y, z, dim3, seed), 0u, 0u, 0u, 0u);
     }
     if (kind == 5u) {
-        return Field(marble(x, y, z, dim3), 0u, 0u, 0u, 0u);
+        return Field(marble(x, y, z, dim3, seed), 0u, 0u, 0u, 0u);
     }
     if (kind == 6u) {
-        return Field(wood(x, y, z, dim3), 0u, 0u, 0u, 0u);
+        return Field(wood(x, y, z, dim3, seed), 0u, 0u, 0u, 0u);
     }
     if (kind == 7u) {
-        return grunge(x, y, z, dim3);
+        return grunge(x, y, z, dim3, seed);
+    }
+    if (kind == 8u) {
+        return Field(fractal_loop(4u, x, y, z, fin, dim3).value, 0u, 0u, 0u, 0u);
+    }
+    if (kind == 9u) {
+        return Field(fractal_loop(5u, x, y, z, fin, dim3).value, 0u, 0u, 0u, 0u);
+    }
+    if (kind == 10u) {
+        return Field(film_grain(x, y, z, dim3, seed), 0u, 0u, 0u, 0u);
     }
     return Field(fractal_loop(1u, x, y, z, fin, dim3).value, 0u, 0u, 0u, 0u);
 }
@@ -154,7 +163,7 @@ fn colorize(sample: Field) -> vec4<u32> {
             ramp_ch(params.ramp_a.w, params.ramp_b.w, t),
         );
     }
-    if (params.flags.w == 2u) {
+    if (params.flags.w == 2u || params.flags.w == 3u) {
         return vec4<u32>(sample.r, sample.g, sample.b, 255u);
     }
     let g = unit_to_u8(sample.value);
@@ -165,7 +174,7 @@ fn pack_rgba(c: vec4<u32>) -> u32 {
     return (c.x & 255u) | ((c.y & 255u) << 8u) | ((c.z & 255u) << 16u) | ((c.w & 255u) << 24u);
 }
 
-fn eval_uv(u: f32, v: f32) -> Field {
+fn eval_uv(u: f32, v: f32, warp_u: f32, warp_v: f32) -> Field {
     let tileable = params.flags.x != 0u;
     let dim3 = params.flags.y != 0u;
     let u_raw = prep_coord(u, tileable);
@@ -177,7 +186,7 @@ fn eval_uv(u: f32, v: f32) -> Field {
         z = prep_coord(params.field.w, tileable);
     }
     if (params.warp_pack.z != 0u) {
-        let delta = external_delta(u_raw, v_raw, tileable);
+        let delta = external_delta(warp_u, warp_v, tileable);
         x = x + delta.x;
         y = y + delta.y;
         if (tileable) {
@@ -186,10 +195,19 @@ fn eval_uv(u: f32, v: f32) -> Field {
         }
     }
     let warped = apply_self(x, y, z, dim3);
-    var sample = dispatch_kind(warped.x, warped.y, warped.z, dim3);
+    var sample = dispatch_kind(warped.x, warped.y, warped.z, dim3, params.seed_pack.x);
     sample.value = shape_value(sample.value);
     let kind = params.size.z;
-    if (kind != 3u && kind != 7u) {
+    if (params.flags.w == 3u) {
+        let g_val = shape_value(dispatch_kind(warped.x, warped.y, warped.z, dim3, params.seed_pack.x + RGB_SEED_G).value);
+        let b_val = shape_value(dispatch_kind(warped.x, warped.y, warped.z, dim3, params.seed_pack.x + RGB_SEED_B).value);
+        sample.r = unit_to_u8(sample.value);
+        sample.g = unit_to_u8(g_val);
+        sample.b = unit_to_u8(b_val);
+        if (kind != 3u && kind != 7u) {
+            sample.cell_id = 0u;
+        }
+    } else if (kind != 3u && kind != 7u) {
         let g = unit_to_u8(sample.value);
         sample.r = g;
         sample.g = g;
@@ -206,6 +224,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (x >= params.size.x || y >= params.size.y) {
         return;
     }
-    let sample = eval_uv((f32(x) + 0.5) / f32(params.size.x), (f32(y) + 0.5) / f32(params.size.y));
+    let w = f32(params.size.x);
+    let h = f32(params.size.y);
+    let min_dim = max(min(w, h), 1.0);
+    let u_norm = (f32(x) + 0.5) / w;
+    let v_norm = (f32(y) + 0.5) / h;
+    var u = (f32(x) + 0.5) / min_dim;
+    var v = (f32(y) + 0.5) / min_dim;
+    if (params.flags.x != 0u) {
+        let span_x = max(round_away(w / min_dim), 1.0);
+        let span_y = max(round_away(h / min_dim), 1.0);
+        u = u_norm * span_x;
+        v = v_norm * span_y;
+    }
+    let sample = eval_uv(u, v, u_norm, v_norm);
     out_px[y * params.size.x + x] = pack_rgba(colorize(sample));
 }

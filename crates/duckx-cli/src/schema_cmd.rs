@@ -143,7 +143,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_node",
-            summary: "Create a built-in processing node (or plugin node). kind \"noise\" is a procedural image (width, height, seed, scale, kind, fractal); kind \"tile\" repeats an image in a grid (size_mode: expand|keep_size, columns, rows, mirror_x, mirror_y, offset_x, offset_y); kind \"math\" (41 Blender ops, optional clamp, accepts Numbers or Images per pixel), \"vector_math\" (27 3D ops, space: unit|signed for normal maps), \"map_range\" (linear|stepped|smoothstep|smootherstep), and \"clamp\" (min_max|range) support both scalar and per-pixel image workflows. Wire to image_output and render with render-node.",
+            summary: "Create a built-in processing node (or plugin node). kind \"noise\" is a procedural image (width, height, seed, scale, kind: perlin|simplex|value|worley|clouds|marble|wood|grunge|white|gaussian|film_grain, fractal, color_mode: grayscale|rgb|color_ramp|cell_color); kind \"tile\" repeats an image in a grid (size_mode: expand|keep_size, columns, rows, mirror_x, mirror_y, offset_x, offset_y); kind \"math\" (41 Blender ops, optional clamp, accepts Numbers or Images per pixel), \"vector_math\" (27 3D ops, space: unit|signed for normal maps), \"map_range\" (linear|stepped|smoothstep|smootherstep), and \"clamp\" (min_max|range) support both scalar and per-pixel image workflows. Wire to image_output and render with render-node.",
             required: &["name", "kind"],
             optional: &[
                 "params",
@@ -157,7 +157,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_custom_node",
-            summary: "Create a CustomNodeData node.",
+            summary: "Create a CustomNodeData node (supports `model_file` params and tagged `Handle` sockets).",
             required: &["name", "custom"],
             optional: &["x", "y", "parent_key", "as"],
         },
@@ -561,6 +561,7 @@ fn socket_infos_for_payload(payload: &Payload) -> Vec<SocketInfo> {
             dir: def.dir,
             multi: def.multi,
             mask: def.mask,
+            handle_tag: def.handle_tag.map(|t| t.as_str().to_string()),
         })
         .collect()
 }
@@ -657,11 +658,17 @@ pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
     } else {
         let mut out = String::new();
         for s in sockets {
+            let tag = s
+                .handle_tag
+                .as_deref()
+                .map(|t| format!(": {t}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  {} ({:?}, {:?}{}{})\n",
+                "  {} ({:?}, {:?}{}{}{})\n",
                 s.key,
                 s.dir,
                 s.ty,
+                tag,
                 if s.multi { ", multi" } else { "" },
                 if s.mask { ", mask" } else { "" }
             ));

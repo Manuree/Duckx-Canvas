@@ -999,6 +999,7 @@ enum WireSocketTypeV1 {
     Style,
     Object,
     Any,
+    Handle,
 }
 
 impl From<SocketType> for WireSocketTypeV1 {
@@ -1013,6 +1014,7 @@ impl From<SocketType> for WireSocketTypeV1 {
             SocketType::Path => Self::Path,
             SocketType::Style => Self::Style,
             SocketType::Object => Self::Object,
+            SocketType::Handle => Self::Handle,
             SocketType::Any => Self::Any,
         }
     }
@@ -1030,6 +1032,7 @@ impl From<WireSocketTypeV1> for SocketType {
             WireSocketTypeV1::Path => Self::Path,
             WireSocketTypeV1::Style => Self::Style,
             WireSocketTypeV1::Object => Self::Object,
+            WireSocketTypeV1::Handle => Self::Handle,
             WireSocketTypeV1::Any => Self::Any,
         }
     }
@@ -2934,6 +2937,7 @@ fn wire_params_into_node(
                     dir: s.dir,
                     multi: s.multi,
                     mask: s.mask,
+                    handle_tag: s.handle_tag,
                 })
                 .collect();
             NodeParams::Custom(custom)
@@ -3307,6 +3311,8 @@ mod tests {
                 "Custom Node",
                 NodeParams::Custom(CustomNodeData {
                     type_id: "acme.halftone".into(),
+                    plugin_id: String::new(),
+                    plugin_name: String::new(),
                     title: "Halftone".into(),
                     schema_version: 2,
                     sockets: vec![SocketDef {
@@ -3315,6 +3321,7 @@ mod tests {
                         dir: SocketDir::In,
                         multi: false,
                         mask: false,
+                        handle_tag: None,
                     }],
                     param_defs: vec![CustomNodeParamDef {
                         key: "dot_size".into(),
@@ -4041,6 +4048,54 @@ mod tests {
                 true_value: GroupPortValue::Text("yes".into()),
                 false_value: GroupPortValue::Text("no".into()),
             }
+        );
+    }
+
+    #[test]
+    fn noise_v1_share_round_trips_white_gaussian_film_grain_and_rgb() {
+        let mut doc = Document::new();
+        let mut ids = Vec::new();
+        for (name, kind, color_mode) in [
+            ("White Noise (RGB)", NoiseKind::White, NoiseColorMode::Rgb),
+            ("Monochrome Noise", NoiseKind::Gaussian, NoiseColorMode::Grayscale),
+            ("Film Grain", NoiseKind::FilmGrain, NoiseColorMode::Grayscale),
+        ] {
+            let id = doc
+                .add_node(
+                    name,
+                    NodePayload::from_params(
+                        NodeParams::Noise(NoiseParams {
+                            kind,
+                            color_mode,
+                            scale: 256.0,
+                            ..NoiseParams::default()
+                        }),
+                        false,
+                    ),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        let encoded = encode_nodes_share_code(&doc, &ids, ShareEncodeOptions::default()).unwrap();
+        let decoded = decode_node_share_code(&encoded.code).unwrap();
+        assert_eq!(decoded.nodes.len(), 3);
+        let got: Vec<_> = decoded
+            .nodes
+            .iter()
+            .map(|n| match &n.payload.params {
+                NodeParams::Noise(p) => (n.name.as_str(), p.kind, p.color_mode),
+                other => panic!("expected noise, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("White Noise (RGB)", NoiseKind::White, NoiseColorMode::Rgb),
+                ("Monochrome Noise", NoiseKind::Gaussian, NoiseColorMode::Grayscale),
+                ("Film Grain", NoiseKind::FilmGrain, NoiseColorMode::Grayscale),
+            ]
         );
     }
 

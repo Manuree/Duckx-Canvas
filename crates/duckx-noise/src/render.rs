@@ -6,8 +6,8 @@ use rayon::prelude::*;
 
 use crate::math::unit_to_u8;
 use crate::{
-    ExternalWarp, NoiseColorMode, NoiseDimension, NoiseError, NoiseRenderRequest, NoiseSample,
-    NoiseSettings, eval_prepared,
+    NoiseColorMode, NoiseDimension, NoiseError, NoiseRenderRequest, NoiseSample, NoiseSettings,
+    eval_prepared_uv, render_uv,
 };
 
 const STRIP_ROWS: usize = 64;
@@ -47,10 +47,12 @@ pub(crate) fn render_rgba8(
             let y0 = strip * STRIP_ROWS;
             for row in 0..rows {
                 let y = y0 + row;
-                let v = (y as f32 + 0.5) / req.height as f32;
+                let v_norm = (y as f32 + 0.5) / req.height as f32;
                 for x in 0..width {
-                    let u = (x as f32 + 0.5) / req.width as f32;
-                    let sample = sample_uv(u, v, z, dim3, &settings, warp);
+                    let u_norm = (x as f32 + 0.5) / req.width as f32;
+                    let (u, v) =
+                        render_uv(x as u32, y as u32, req.width, req.height, settings.tileable);
+                    let sample = eval_prepared_uv(u, v, z, u_norm, v_norm, &settings, dim3, warp);
                     let px = colorize(&sample, &settings);
                     let i = row * row_bytes + x * 4;
                     dst[i..i + 4].copy_from_slice(&px);
@@ -63,17 +65,6 @@ pub(crate) fn render_rgba8(
     } else {
         Ok(Some(out))
     }
-}
-
-fn sample_uv(
-    u: f32,
-    v: f32,
-    z: f32,
-    dim3: bool,
-    settings: &NoiseSettings,
-    warp: Option<ExternalWarp<'_>>,
-) -> NoiseSample {
-    eval_prepared(u, v, z, settings, dim3, warp)
 }
 
 fn colorize(sample: &NoiseSample, settings: &NoiseSettings) -> [u8; 4] {
@@ -96,7 +87,7 @@ fn colorize(sample: &NoiseSample, settings: &NoiseSettings) -> [u8; 4] {
                 ch(color_a[3], color_b[3]),
             ]
         }
-        NoiseColorMode::CellColor => [
+        NoiseColorMode::CellColor | NoiseColorMode::Rgb => [
             sample.cell_rgb[0],
             sample.cell_rgb[1],
             sample.cell_rgb[2],

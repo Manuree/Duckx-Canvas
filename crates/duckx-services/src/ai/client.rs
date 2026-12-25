@@ -340,6 +340,62 @@ impl Default for CompleteOptions<'_> {
     }
 }
 
+/// Image attachment passed to multimodal completion calls.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageInput<'a> {
+    pub bytes: &'a [u8],
+    pub mime_type: &'a str,
+}
+
+impl<'a> ImageInput<'a> {
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            mime_type: detect_image_mime(bytes),
+        }
+    }
+}
+
+/// Detects common raster image MIME types from magic bytes (falls back to `image/png`).
+pub fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+/// Standard RFC 4648 base64 encoder (pure Rust, no external dependency).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Sends a single non-streaming chat completion using `config`.
 #[allow(dead_code)]
 pub fn complete(
@@ -355,6 +411,27 @@ pub fn complete_with_options(
     config: &AiConfig,
     system: Option<&str>,
     user_prompt: &str,
+    opts: CompleteOptions<'_>,
+) -> Result<AiReply, String> {
+    complete_internal(config, system, user_prompt, &[], opts)
+}
+
+/// Sends a single non-streaming multimodal (text + images) chat completion.
+pub fn complete_vision_with_options(
+    config: &AiConfig,
+    system: Option<&str>,
+    user_prompt: &str,
+    images: &[ImageInput<'_>],
+    opts: CompleteOptions<'_>,
+) -> Result<AiReply, String> {
+    complete_internal(config, system, user_prompt, images, opts)
+}
+
+fn complete_internal(
+    config: &AiConfig,
+    system: Option<&str>,
+    user_prompt: &str,
+    images: &[ImageInput<'_>],
     opts: CompleteOptions<'_>,
 ) -> Result<AiReply, String> {
     if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -384,9 +461,18 @@ pub fn complete_with_options(
     if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
         messages.push(json!({ "role": "system", "content": sys }));
     }
-    messages.push(json!({ "role": "user", "content": user_prompt }));
 
     if config.provider == AiProviderKind::Ollama {
+        if images.is_empty() {
+            messages.push(json!({ "role": "user", "content": user_prompt }));
+        } else {
+            let encoded: Vec<String> = images.iter().map(|img| encode_base64(img.bytes)).collect();
+            messages.push(json!({
+                "role": "user",
+                "content": user_prompt,
+                "images": encoded,
+            }));
+        }
         let url = ollama_chat_url(&endpoint);
         let mut try_think: Option<bool> = match opts.think_override {
             Some(v) => Some(v),
@@ -454,6 +540,20 @@ pub fn complete_with_options(
                 usage: usage_of(&parsed),
             });
         }
+    }
+
+    if images.is_empty() {
+        messages.push(json!({ "role": "user", "content": user_prompt }));
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": user_prompt })];
+        for img in images {
+            let data_url = format!("data:{};base64,{}", img.mime_type, encode_base64(img.bytes));
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": data_url },
+            }));
+        }
+        messages.push(json!({ "role": "user", "content": parts }));
     }
 
     let url = completions_url(&endpoint, config.provider);
@@ -671,10 +771,12 @@ mod tests {
             ),
         }
         });
-        let mut cfg = AiConfig::default();
-        cfg.server = base; // bare base without /v1 -> auto-appends /v1 for LmStudio
-        cfg.model = "qwen3-8b".into();
-        cfg.retries = 1;
+        let cfg = AiConfig {
+            server: base, // bare base without /v1 -> auto-appends /v1 for LmStudio
+            model: "qwen3-8b".into(),
+            retries: 1,
+            ..Default::default()
+        };
 
         let reply = complete(&cfg, Some("Be brief."), "Hi").unwrap();
         let seen = server.join().unwrap();
@@ -693,9 +795,11 @@ mod tests {
                 r#"{"choices":[{"message":{"content":"สวัสดี"}}]}"#.to_string(),
             )
         });
-        let mut cfg = AiConfig::default();
-        cfg.server = base;
-        cfg.model = "qwen3-32b".into();
+        let cfg = AiConfig {
+            server: base,
+            model: "qwen3-32b".into(),
+            ..Default::default()
+        };
 
         let reply = complete_with_options(
             &cfg,
@@ -757,5 +861,84 @@ mod tests {
         assert_eq!(reply.content, "Bonjour");
         assert!(seen[0].contains(r#""think":false"#), "{}", seen[0]);
         assert!(!seen[1].contains("think"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn base64_and_mime_detection_work_for_common_formats() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");
+        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+        assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP"), "image/webp");
+        assert_eq!(detect_image_mime(b"GIF89a"), "image/gif");
+    }
+
+    #[test]
+    fn complete_vision_sends_image_url_for_openai_and_images_for_ollama() {
+        let png_stub = b"\x89PNG\r\n\x1a\nhello";
+        let expected_b64 = encode_base64(png_stub);
+
+        // OpenAI-compatible (LmStudio)
+        let (base, server) = spawn_mock(1, |_, _| {
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"Invoice #42"}}]}"#.to_string(),
+            )
+        });
+        let cfg = AiConfig {
+            server: base,
+            model: "qwen2.5-vl-7b".into(),
+            ..Default::default()
+        };
+        let reply = complete_vision_with_options(
+            &cfg,
+            Some("Extract text"),
+            "Read image",
+            &[ImageInput::from_bytes(png_stub)],
+            CompleteOptions::default(),
+        )
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(reply.content, "Invoice #42");
+        assert!(
+            seen[0].contains(&format!("data:image/png;base64,{expected_b64}")),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains(r#""type":"image_url""#), "{}", seen[0]);
+
+        // Ollama
+        let (base, server) = spawn_mock(1, |_, _| {
+            (
+                "200 OK",
+                r#"{"message":{"content":"ใบเสร็จ #42"}}"#.to_string(),
+            )
+        });
+        let mut ollama_cfg = AiConfig::default();
+        ollama_cfg.switch_provider(AiProviderKind::Ollama);
+        ollama_cfg.server = base;
+        ollama_cfg.model = "qwen2.5vl:7b".into();
+        let reply = complete_vision_with_options(
+            &ollama_cfg,
+            Some("Extract text"),
+            "Read image",
+            &[ImageInput::from_bytes(png_stub)],
+            CompleteOptions {
+                think_override: Some(false),
+                ..CompleteOptions::default()
+            },
+        )
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(reply.content, "ใบเสร็จ #42");
+        assert!(
+            seen[0].contains(&format!(r#""images":["{expected_b64}"]"#)),
+            "{}",
+            seen[0]
+        );
     }
 }

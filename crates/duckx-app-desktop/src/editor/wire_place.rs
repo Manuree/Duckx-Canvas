@@ -432,6 +432,7 @@ impl Editor {
         self.nodes.hovered_wire = None;
         self.nodes.tool_mode = NodeToolMode::Idle;
         self.nodes.open_category = None;
+        self.nodes.addons_menu_open = false;
         cx.notify();
         Some(id)
     }
@@ -589,6 +590,7 @@ fn socket_ui_to_core(ty: gpui_duckx::SocketTypeUi) -> SocketType {
         gpui_duckx::SocketTypeUi::Path => SocketType::Path,
         gpui_duckx::SocketTypeUi::Style => SocketType::Style,
         gpui_duckx::SocketTypeUi::Object => SocketType::Object,
+        gpui_duckx::SocketTypeUi::Handle => SocketType::Handle,
         gpui_duckx::SocketTypeUi::Any => SocketType::Any,
     }
 }

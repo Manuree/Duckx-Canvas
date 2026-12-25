@@ -22,6 +22,11 @@ const MAX_PERIOD: u32 = 8388608u;
 const F32_MAX_BITS: u32 = 0x7f7fffffu;
 const TAU_BITS: u32 = 0x40c90fdbu;
 const INV_2_24_BITS: u32 = 0x33800000u;
+const HALF_INV_2_24_BITS: u32 = 0x33000000u;
+const INV_6_BITS: u32 = 0x3e2aaaabu;
+const INV_5_BITS: u32 = 0x3e4ccccdu;
+const RGB_SEED_G: u32 = 0x9e3779b9u;
+const RGB_SEED_B: u32 = 0x3c6ef372u;
 
 fn is_finite_f(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7fffffffu) < 0x7f800000u;
@@ -187,6 +192,12 @@ fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
 
 fn hash_to_unit(h: u32) -> f32 {
     return f32(h >> 8u) * bitcast<f32>(INV_2_24_BITS);
+}
+
+fn hash_to_gaussian(h: u32) -> f32 {
+    let u1 = min(hash_to_unit(mix_hash(h ^ 0x517cc1b7u)) + bitcast<f32>(HALF_INV_2_24_BITS), 1.0);
+    let u2 = hash_to_unit(mix_hash(h ^ 0x9e3779b9u));
+    return sqrt(-2.0 * log(u1)) * cos(u2 * bitcast<f32>(TAU_BITS));
 }
 
 fn unit_channel(h: u32, salt: u32) -> f32 {

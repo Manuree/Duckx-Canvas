@@ -16,6 +16,10 @@ pub struct AppPaths {
 impl AppPaths {
     /// Environment variable that overrides the base configuration directory.
     pub const CONFIG_DIR_ENV: &'static str = "DUCKX_CONFIG_DIR";
+    /// Subdirectory under [`Self::plugins_dir`] for official built-in plugins synced from the repo.
+    pub const BUILTIN_PLUGINS_DIR_NAME: &'static str = "built-in-plugins";
+    /// Subdirectory under [`Self::plugins_dir`] for user-installed external plugins.
+    pub const EXTERNAL_PLUGINS_DIR_NAME: &'static str = "external-plugins";
 
     /// Resolves the standard application paths, honoring `DUCKX_CONFIG_DIR` if set.
     pub fn resolve() -> Self {
@@ -46,6 +50,30 @@ impl AppPaths {
 
     pub fn plugins_dir(&self) -> PathBuf {
         self.config_dir.join("plugins")
+    }
+
+    pub fn builtin_plugins_dir(&self) -> PathBuf {
+        self.plugins_dir().join(Self::BUILTIN_PLUGINS_DIR_NAME)
+    }
+
+    pub fn external_plugins_dir(&self) -> PathBuf {
+        self.plugins_dir().join(Self::EXTERNAL_PLUGINS_DIR_NAME)
+    }
+
+    pub fn plugins_config_path(&self) -> PathBuf {
+        self.config_dir.join("plugins_config.json")
+    }
+
+    pub fn plugins_schema_cache_path(&self) -> PathBuf {
+        self.config_dir.join("plugins_schema_cache.json")
+    }
+
+    pub fn presets_dir(&self) -> PathBuf {
+        self.config_dir.join("presets")
+    }
+
+    pub fn python_runtime_dir(&self) -> PathBuf {
+        self.config_dir.join("runtime").join("python")
     }
 
     pub fn ai_config_path(&self) -> PathBuf {
@@ -156,6 +184,26 @@ mod tests {
         assert_eq!(paths.themes_dir(), base.join("themes"));
         assert_eq!(paths.models_dir(), base.join("models"));
         assert_eq!(paths.plugins_dir(), base.join("plugins"));
+        assert_eq!(
+            paths.builtin_plugins_dir(),
+            base.join("plugins").join("built-in-plugins")
+        );
+        assert_eq!(
+            paths.external_plugins_dir(),
+            base.join("plugins").join("external-plugins")
+        );
+        assert_eq!(
+            paths.plugins_config_path(),
+            base.join("plugins_config.json")
+        );
+        assert_eq!(
+            paths.plugins_schema_cache_path(),
+            base.join("plugins_schema_cache.json")
+        );
+        assert_eq!(
+            paths.python_runtime_dir(),
+            base.join("runtime").join("python")
+        );
         assert_eq!(paths.ai_config_path(), base.join("ai_providers.json"));
         assert_eq!(paths.recent_docs_path(), base.join("recent_documents.json"));
         assert_eq!(paths.recovery_dir(), base.join("recovery"));

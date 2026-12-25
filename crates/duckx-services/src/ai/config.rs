@@ -21,6 +21,11 @@ pub const DEFAULT_OPENROUTER_APP_NAME: &str = "Duckx Canvas";
 pub const DEFAULT_OPENROUTER_REFERER: &str = "https://github.com/Manuree/Duckx-Canvas";
 pub const DEFAULT_TRANSLATE_SOURCE: &str = "auto";
 pub const DEFAULT_TRANSLATE_TARGET: &str = "en";
+pub const TOOL_OCR: &str = "ocr";
+pub const TOOL_TRANSLATE: &str = "translate";
+pub const TOOL_UPSCALE: &str = "upscale";
+pub const TOOL_REMOVE_BG: &str = "remove-bg";
+pub const NATIVE_ENGINE_OCRS: &str = "ocrs";
 
 fn default_translate_source() -> String {
     DEFAULT_TRANSLATE_SOURCE.to_string()
@@ -295,6 +300,166 @@ impl AiTranslatePrefs {
     }
 }
 
+/// Unified backend/model target assigned to a tool (OCR, Translate, future plugins).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ModelTarget {
+    /// Built-in native Rust engine (e.g. `"ocrs"` for local offline OCR).
+    Native {
+        engine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// HTTP AI provider + model (uses active provider / main model when omitted).
+    Provider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Local weight file inside `AppPaths::models_dir()` or `extra_model_paths`
+    /// (for ONNX / Comfy-style Python plugin execution).
+    LocalFile { category: String, path: String },
+    /// Saved reusable Node Graph workflow preset (`AppPaths::presets_dir()`).
+    WorkflowPreset { preset_id: String },
+}
+
+impl ModelTarget {
+    pub fn native_ocrs() -> Self {
+        Self::Native {
+            engine: NATIVE_ENGINE_OCRS.to_string(),
+            model: None,
+        }
+    }
+
+    pub fn provider(provider_id: Option<String>, model: Option<String>) -> Self {
+        let mut target = Self::Provider { provider_id, model };
+        target.sanitize();
+        target
+    }
+
+    pub fn local_file(category: impl Into<String>, path: impl Into<String>) -> Self {
+        let mut target = Self::LocalFile {
+            category: category.into(),
+            path: path.into(),
+        };
+        target.sanitize();
+        target
+    }
+
+    pub fn workflow_preset(preset_id: impl Into<String>) -> Self {
+        let mut target = Self::WorkflowPreset {
+            preset_id: preset_id.into(),
+        };
+        target.sanitize();
+        target
+    }
+
+    pub fn is_native_ocrs(&self) -> bool {
+        matches!(
+            self,
+            Self::Native { engine, model }
+                if engine.eq_ignore_ascii_case(NATIVE_ENGINE_OCRS)
+                    && model.as_deref().map(str::trim).unwrap_or("").is_empty()
+        )
+    }
+
+    pub fn sanitize(&mut self) {
+        match self {
+            Self::Native { engine, model } => {
+                *engine = engine.trim().to_ascii_lowercase();
+                if let Some(m) = model {
+                    let trimmed = m.trim().to_string();
+                    if trimmed.is_empty() {
+                        *model = None;
+                    } else {
+                        *m = trimmed;
+                    }
+                }
+            }
+            Self::Provider { provider_id, model } => {
+                if let Some(id) = provider_id {
+                    let trimmed = id.trim().to_string();
+                    if trimmed.is_empty() {
+                        *provider_id = None;
+                    } else {
+                        *id = trimmed;
+                    }
+                }
+                if let Some(m) = model {
+                    let trimmed = m.trim().to_string();
+                    if trimmed.is_empty() {
+                        *model = None;
+                    } else {
+                        *m = trimmed;
+                    }
+                }
+            }
+            Self::LocalFile { category, path } => {
+                *category = category.trim().to_ascii_lowercase();
+                *path = path.trim().replace('\\', "/");
+            }
+            Self::WorkflowPreset { preset_id } => {
+                *preset_id = preset_id.trim().to_ascii_lowercase();
+            }
+        }
+    }
+}
+
+/// Output formatting mode for Extract Text / OCR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum OcrOutputMode {
+    #[default]
+    PlainText,
+    Markdown,
+}
+
+impl OcrOutputMode {
+    pub const ALL: [Self; 2] = [Self::PlainText, Self::Markdown];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlainText => "plain-text",
+            Self::Markdown => "markdown",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PlainText => "Plain text",
+            Self::Markdown => "Preserve layout (Markdown)",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "plain" | "plain-text" | "plain_text" | "text" => Some(Self::PlainText),
+            "md" | "markdown" | "layout" => Some(Self::Markdown),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted preferences for Extract Text / OCR.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiOcrPrefs {
+    #[serde(default)]
+    pub output_mode: OcrOutputMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_prompt: String,
+}
+
+impl AiOcrPrefs {
+    pub fn is_default(&self) -> bool {
+        self.output_mode == OcrOutputMode::PlainText && self.custom_prompt.trim().is_empty()
+    }
+
+    fn sanitize(&mut self) {
+        self.custom_prompt = self.custom_prompt.trim().to_string();
+    }
+}
+
 /// Persisted AI provider settings (`ai_providers.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiConfig {
@@ -332,6 +497,15 @@ pub struct AiConfig {
     pub active: String,
     #[serde(default, skip_serializing_if = "AiTranslatePrefs::is_default")]
     pub translate: AiTranslatePrefs,
+    #[serde(default, skip_serializing_if = "AiOcrPrefs::is_default")]
+    pub ocr: AiOcrPrefs,
+    /// Per-tool backend/model routing (e.g. `"ocr"`, `"translate"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_models: BTreeMap<String, ModelTarget>,
+    /// Additional user-configured directories scanned by [`crate::models::ModelRegistry`],
+    /// keyed by category name (e.g. `"checkpoints"`, `"ocr"`, `"upscale"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_model_paths: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for AiConfig {
@@ -354,6 +528,9 @@ impl Default for AiConfig {
             named: Vec::new(),
             active: String::new(),
             translate: AiTranslatePrefs::default(),
+            ocr: AiOcrPrefs::default(),
+            tool_models: BTreeMap::new(),
+            extra_model_paths: BTreeMap::new(),
         }
     }
 }
@@ -419,6 +596,37 @@ impl AiConfig {
             self.active.clear();
         }
         self.translate.sanitize();
+        self.ocr.sanitize();
+        let cleaned_tools: BTreeMap<String, ModelTarget> = std::mem::take(&mut self.tool_models)
+            .into_iter()
+            .filter_map(|(k, mut v)| {
+                let k = k.trim().to_ascii_lowercase();
+                if k.is_empty() {
+                    return None;
+                }
+                v.sanitize();
+                Some((k, v))
+            })
+            .collect();
+        self.tool_models = cleaned_tools;
+        let cleaned_paths: BTreeMap<String, Vec<String>> =
+            std::mem::take(&mut self.extra_model_paths)
+                .into_iter()
+                .filter_map(|(k, dirs)| {
+                    let k = k.trim().to_ascii_lowercase();
+                    if k.is_empty() {
+                        return None;
+                    }
+                    let mut seen_dirs = BTreeSet::new();
+                    let cleaned: Vec<String> = dirs
+                        .into_iter()
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty() && seen_dirs.insert(d.clone()))
+                        .collect();
+                    (!cleaned.is_empty()).then_some((k, cleaned))
+                })
+                .collect();
+        self.extra_model_paths = cleaned_paths;
     }
 
     /// Effective endpoint URL (falls back to the active kind's default server).
@@ -577,7 +785,17 @@ impl AiConfig {
         let old_key = format!("named:{}", self.named[index].name);
         let new_key = format!("named:{name}");
         if let Some(model) = self.translate.model_by_provider.remove(&old_key) {
-            self.translate.model_by_provider.insert(new_key, model);
+            self.translate.model_by_provider.insert(new_key.clone(), model);
+        }
+        for target in self.tool_models.values_mut() {
+            if let ModelTarget::Provider {
+                provider_id: Some(pid),
+                ..
+            } = target
+                && pid == &old_key
+            {
+                *pid = new_key.clone();
+            }
         }
         self.named[index].name = name.to_string();
         self.active = name.to_string();
@@ -604,9 +822,19 @@ impl AiConfig {
     pub fn delete_named(&mut self) -> Option<String> {
         let index = self.active_named()?;
         let removed = self.named.remove(index);
-        self.translate
-            .model_by_provider
-            .remove(&format!("named:{}", removed.name));
+        let removed_key = format!("named:{}", removed.name);
+        self.translate.model_by_provider.remove(&removed_key);
+        for target in self.tool_models.values_mut() {
+            if let ModelTarget::Provider {
+                provider_id,
+                model,
+            } = target
+                && provider_id.as_deref() == Some(removed_key.as_str())
+            {
+                *provider_id = None;
+                *model = None;
+            }
+        }
         self.active.clear();
         let arriving = self.profiles.remove(&removed.kind).unwrap_or_default();
         self.server = arriving.server;
@@ -711,6 +939,136 @@ impl AiConfig {
         }
     }
 
+    pub fn tool_target(&self, tool_id: &str) -> Option<&ModelTarget> {
+        self.tool_models.get(&tool_id.trim().to_ascii_lowercase())
+    }
+
+    pub fn set_tool_target(&mut self, tool_id: &str, target: Option<ModelTarget>) {
+        let key = tool_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        match target {
+            Some(mut target) => {
+                target.sanitize();
+                self.tool_models.insert(key, target);
+            }
+            None => {
+                self.tool_models.remove(&key);
+            }
+        }
+    }
+
+    /// Returns the configured OCR target, defaulting to built-in local `ocrs`.
+    pub fn ocr_target(&self) -> ModelTarget {
+        self.tool_target(TOOL_OCR)
+            .cloned()
+            .unwrap_or_else(ModelTarget::native_ocrs)
+    }
+
+    pub fn set_ocr_target(&mut self, mut target: ModelTarget) {
+        target.sanitize();
+        if target.is_native_ocrs() {
+            self.tool_models.remove(TOOL_OCR);
+        } else {
+            self.tool_models.insert(TOOL_OCR.to_string(), target);
+        }
+    }
+
+    /// Appends a ComfyUI-style external model directory for `category` (deduplicated).
+    pub fn add_extra_model_path(&mut self, category: &str, raw_path: &str) -> bool {
+        let cat = category.trim().to_ascii_lowercase();
+        let path = raw_path.trim().to_string();
+        if cat.is_empty() || path.is_empty() {
+            return false;
+        }
+        let list = self.extra_model_paths.entry(cat).or_default();
+        if list.iter().any(|existing| existing.eq_ignore_ascii_case(&path)) {
+            return false;
+        }
+        list.push(path);
+        true
+    }
+
+    /// Removes a configured external model directory for `category`.
+    pub fn remove_extra_model_path(&mut self, category: &str, raw_path: &str) -> bool {
+        let cat = category.trim().to_ascii_lowercase();
+        let target = raw_path.trim();
+        let Some(list) = self.extra_model_paths.get_mut(&cat) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|existing| !existing.eq_ignore_ascii_case(target));
+        let changed = list.len() != before;
+        if list.is_empty() {
+            self.extra_model_paths.remove(&cat);
+        }
+        changed
+    }
+
+    /// Clones `self` switched to `provider_id` without mutating `self`.
+    /// When `provider_id` is `None` or blank, returns the active provider config as-is.
+    pub fn resolve_provider(&self, provider_id: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = provider_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(self.clone());
+        };
+        let mut resolved = self.clone();
+        if resolved.select_by_id(raw) {
+            return Ok(resolved);
+        }
+        // Also allow matching a named provider by bare name (e.g. CLI `--provider "Lab GPU"`).
+        if resolved.switch_named(raw) {
+            return Ok(resolved);
+        }
+        Err(format!("Unknown AI provider `{raw}`"))
+    }
+
+    pub fn provider_label_for(&self, provider_id: Option<&str>) -> String {
+        let resolved = self
+            .resolve_provider(provider_id)
+            .unwrap_or_else(|_| self.clone());
+        resolved
+            .active_named()
+            .map(|idx| resolved.named[idx].name.clone())
+            .unwrap_or_else(|| resolved.provider.label().to_string())
+    }
+
+    pub fn recent_models_for(&self, provider_id: Option<&str>) -> Vec<String> {
+        let Ok(resolved) = self.resolve_provider(provider_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |m: &str| {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        };
+        if let Some(idx) = resolved.active_named() {
+            for m in &resolved.named[idx].models {
+                push(m);
+            }
+        }
+        for m in resolved.recent_models() {
+            push(m);
+        }
+        push(&resolved.model);
+        out
+    }
+
+    pub fn remember_model_for(&mut self, provider_id: Option<&str>, model: &str) -> bool {
+        let model = model.trim();
+        if model.is_empty() {
+            return false;
+        }
+        let Ok(resolved) = self.resolve_provider(provider_id) else {
+            return false;
+        };
+        let key = AiRecent::model_key(resolved.provider, &resolved.endpoint());
+        AiRecent::push(self.recent.models.entry(key).or_default(), model)
+    }
+
     pub fn resolved_max_tokens(&self) -> Option<u32> {
         let raw = self.max_tokens.trim();
         if raw.is_empty() {
@@ -782,9 +1140,11 @@ mod tests {
 
     #[test]
     fn switching_providers_preserves_each_profile() {
-        let mut cfg = AiConfig::default();
-        cfg.model = "qwen3-8b".into();
-        cfg.server = "http://127.0.0.1:1234/v1".into();
+        let mut cfg = AiConfig {
+            model: "qwen3-8b".into(),
+            server: "http://127.0.0.1:1234/v1".into(),
+            ..Default::default()
+        };
 
         cfg.switch_provider(AiProviderKind::OpenRouter);
         assert_eq!(cfg.provider, AiProviderKind::OpenRouter);
@@ -935,5 +1295,72 @@ mod tests {
         assert_eq!(cfg.translate.target_lang, "en");
         assert!(cfg.translate.model_by_provider.is_empty());
         assert_eq!(cfg.effective_translate_model(), "qwen3:8b");
+        assert!(cfg.ocr_target().is_native_ocrs());
+    }
+
+    #[test]
+    fn ocr_target_routing_and_provider_resolution() {
+        let mut cfg = AiConfig {
+            model: "qwen3-8b".into(),
+            ..Default::default()
+        };
+        cfg.switch_provider(AiProviderKind::Ollama);
+        cfg.model = "qwen2.5vl:7b".into();
+        cfg.switch_provider(AiProviderKind::LmStudio);
+
+        // Default OCR target is native ocrs and omits from JSON.
+        assert!(cfg.ocr_target().is_native_ocrs());
+        assert!(!cfg.tool_models.contains_key(TOOL_OCR));
+
+        // Assign OCR to Ollama without changing active provider (LmStudio).
+        cfg.set_ocr_target(ModelTarget::provider(
+            Some("builtin:ollama".into()),
+            Some("qwen2.5vl:7b".into()),
+        ));
+        assert_eq!(cfg.provider, AiProviderKind::LmStudio);
+
+        let resolved = cfg.resolve_provider(Some("builtin:ollama")).unwrap();
+        assert_eq!(resolved.provider, AiProviderKind::Ollama);
+        assert_eq!(resolved.model, "qwen2.5vl:7b");
+
+        // Round-trip serialization preserves tool_models and extra_model_paths.
+        cfg.extra_model_paths
+            .insert("checkpoints".into(), vec!["D:/ComfyUI/models/checkpoints".into()]);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut back: AiConfig = serde_json::from_str(&json).unwrap();
+        back.sanitize();
+        assert_eq!(back, cfg);
+
+        // Resetting back to native ocrs removes the entry cleanly.
+        back.set_ocr_target(ModelTarget::native_ocrs());
+        assert!(!back.tool_models.contains_key(TOOL_OCR));
+    }
+
+    #[test]
+    fn tool_models_follow_named_provider_rename_and_delete() {
+        let mut cfg = AiConfig::default();
+        cfg.add_named("Vision Box").unwrap();
+        cfg.set_ocr_target(ModelTarget::provider(
+            Some("named:Vision Box".into()),
+            Some("qwen2.5-vl".into()),
+        ));
+
+        assert_eq!(cfg.rename_named("GPU Box"), Ok(true));
+        assert_eq!(
+            cfg.ocr_target(),
+            ModelTarget::Provider {
+                provider_id: Some("named:GPU Box".into()),
+                model: Some("qwen2.5-vl".into()),
+            }
+        );
+
+        assert_eq!(cfg.delete_named().as_deref(), Some("GPU Box"));
+        assert_eq!(
+            cfg.ocr_target(),
+            ModelTarget::Provider {
+                provider_id: None,
+                model: None,
+            }
+        );
     }
 }

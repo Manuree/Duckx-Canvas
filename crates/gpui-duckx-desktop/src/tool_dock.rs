@@ -11,8 +11,8 @@ use gpui::{
     Styled, Window, div, img, point, px,
 };
 use gpui_duckx_primitives::{
-    Button, Column, Divider, Frame, PopoverPlacement, ScrollEdgeFade, Submenu, SubmenuAction,
-    SubmenuItem, SurfaceKind, resolve_theme,
+    Button, Column, Divider, Frame, PopoverPlacement, ScrollEdgeFade, ScrollEdgeOpacity, Submenu,
+    SubmenuAction, SubmenuItem, SurfaceKind, resolve_theme,
 };
 use gpui_duckx_theme::{Density, FrameTier, Theme, layout};
 
@@ -444,6 +444,7 @@ impl ToolDock {
         set_open_submenu: &ToolSubmenuCallback,
         theme: &Theme,
         density: Density,
+        edge_opacity: Option<(ScrollEdgeOpacity, &mut f32)>,
     ) -> Column {
         let mut col = Column::new()
             .gap_medium()
@@ -451,7 +452,19 @@ impl ToolDock {
             .theme(theme.clone())
             .density(density);
 
-        for item in items {
+        let item_h = density.sizes().icon_button;
+        let item_gap = theme.frame.gap(FrameTier::Medium);
+        let item_count = items.len();
+        let mut edge_opacity = edge_opacity;
+
+        for (item_ix, item) in items.into_iter().enumerate() {
+            let item_op = if let Some((eo, y)) = edge_opacity.as_mut() {
+                let op = eo.content_span_opacity(**y, **y + item_h);
+                **y += item_h + if item_ix + 1 < item_count { item_gap } else { 0.0 };
+                op
+            } else {
+                1.0
+            };
             let has_submenu = item.has_submenu();
             let is_sub_open = has_submenu && open_submenu.as_deref() == Some(item.id.as_ref());
             let selected = item.is_selected(active.as_ref(), also_active, open_submenu.as_deref());
@@ -494,11 +507,17 @@ impl ToolDock {
                     }
                 });
 
+                let trigger: gpui::AnyElement = if item_op < 0.999 {
+                    div().opacity(item_op).child(btn).into_any_element()
+                } else {
+                    btn.into_any_element()
+                };
+
                 let mut submenu = Submenu::new(
                     SharedString::from(format!("{dock_id}-{group_id}-{}-submenu", item.id)),
                     item.submenu,
                 )
-                .trigger(btn)
+                .trigger(trigger)
                 .open(is_sub_open)
                 .active_id(Some(active.clone()))
                 .placement(PopoverPlacement::RightTop)
@@ -536,7 +555,11 @@ impl ToolDock {
                         f(id_for_cb.clone(), w, cx);
                     }
                 });
-                col = col.child(btn);
+                if item_op < 0.999 {
+                    col = col.child(div().opacity(item_op).child(btn));
+                } else {
+                    col = col.child(btn);
+                }
             }
         }
         col
@@ -611,6 +634,7 @@ impl RenderOnce for ToolDock {
                 &set_open_submenu,
                 &theme,
                 density,
+                None,
             ));
             if !self.groups.is_empty() || !self.footer.is_empty() {
                 dock = dock.child(Divider::horizontal().theme(theme.clone()));
@@ -647,8 +671,14 @@ impl RenderOnce for ToolDock {
                 });
 
             let last_ix = self.groups.len().saturating_sub(1);
+            let edge_opacity = scroll_handle
+                .as_ref()
+                .map(|h| ScrollEdgeOpacity::vertical(h, &theme, SurfaceKind::Panel));
+            let mut cursor_y = 0.0f32;
+            let group_gap = theme.frame.gap(FrameTier::Large);
             for (ix, grp) in self.groups.into_iter().enumerate() {
                 let grp_id = grp.id.clone();
+                let group_edge = edge_opacity.map(|eo| (eo, &mut cursor_y));
                 tools_col = tools_col.child(Self::render_group(
                     &self.id,
                     grp_id.as_ref(),
@@ -660,9 +690,20 @@ impl RenderOnce for ToolDock {
                     &set_open_submenu,
                     &theme,
                     density,
+                    group_edge,
                 ));
                 if ix < last_ix {
-                    tools_col = tools_col.child(Divider::horizontal().theme(theme.clone()));
+                    cursor_y += group_gap;
+                    let div_op = edge_opacity
+                        .map(|eo| eo.content_span_opacity(cursor_y, cursor_y + 1.0))
+                        .unwrap_or(1.0);
+                    let sep = Divider::horizontal().theme(theme.clone());
+                    if div_op < 0.999 {
+                        tools_col = tools_col.child(div().w_full().opacity(div_op).child(sep));
+                    } else {
+                        tools_col = tools_col.child(sep);
+                    }
+                    cursor_y += 1.0 + group_gap;
                 }
             }
 
@@ -702,6 +743,7 @@ impl RenderOnce for ToolDock {
                 &set_open_submenu,
                 &theme,
                 density,
+                None,
             ));
         }
 

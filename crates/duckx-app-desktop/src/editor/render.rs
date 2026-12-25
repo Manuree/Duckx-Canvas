@@ -1266,6 +1266,7 @@ impl Render for Editor {
                 .unwrap_or_else(|| SettingsModal::default_geometry(viewport));
             let mut settings_props = self.themes.settings_props();
             settings_props.ai_providers = self.ai.props();
+            settings_props.models_plugins = self.models_plugins_props();
             settings_props.about = self.update.about_props();
             workspace = workspace.overlay(
                 SettingsModal::new(settings_props)
@@ -1296,6 +1297,8 @@ impl Render for Editor {
                                 this.themes.settings_tab = tab;
                                 if tab == gpui_duckx::SettingsTab::AiProviders {
                                     this.maybe_auto_probe_ai_provider(cx);
+                                } else if tab == gpui_duckx::SettingsTab::ModelsPlugins {
+                                    this.refresh_models_plugins_snapshot();
                                 }
                                 cx.notify();
                             });
@@ -1371,6 +1374,14 @@ impl Render for Editor {
                             view.update(cx, |this, cx| this.on_ai_provider_event(event, cx));
                         }
                     })
+                    .on_models_plugins_event({
+                        let view = cx.entity();
+                        move |event, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.on_models_plugins_event(event, window, cx);
+                            });
+                        }
+                    })
                     .on_check_update({
                         let view = cx.entity();
                         move |_, cx| {
@@ -1384,6 +1395,8 @@ impl Render for Editor {
         } else if let Some(translate_modal) = self.text_translate_modal_overlay(&theme, density, cx)
         {
             workspace = workspace.overlay(translate_modal);
+        } else if let Some(extract_modal) = self.text_extract_modal_overlay(&theme, density, cx) {
+            workspace = workspace.overlay(extract_modal);
         } else if let Some(copy_files_modal) =
             self.copy_files_modal_overlay(window.viewport_size(), &theme, density, cx)
         {

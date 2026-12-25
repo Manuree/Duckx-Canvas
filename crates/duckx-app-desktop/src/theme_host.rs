@@ -117,6 +117,7 @@ impl ThemeHost {
             bento_gap: self.bento_gap,
             motion_preference: self.motion_preference,
             ai_providers: Default::default(),
+            models_plugins: Default::default(),
             accent_picker_open: false,
             theme_editor: self.editor_props(),
             about: Default::default(),

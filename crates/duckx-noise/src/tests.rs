@@ -7,7 +7,7 @@ use super::{
     NoiseDimension, NoiseError, NoiseKind, NoiseRenderRequest, NoiseSettings, WorleyFeature,
 };
 
-const KINDS: [NoiseKind; 8] = [
+const KINDS: [NoiseKind; 11] = [
     NoiseKind::Value,
     NoiseKind::Perlin,
     NoiseKind::Simplex,
@@ -16,6 +16,9 @@ const KINDS: [NoiseKind; 8] = [
     NoiseKind::Marble,
     NoiseKind::Wood,
     NoiseKind::Grunge,
+    NoiseKind::White,
+    NoiseKind::Gaussian,
+    NoiseKind::FilmGrain,
 ];
 
 const MODES: [FractalMode; 5] = [
@@ -33,11 +36,12 @@ const BASES: [NoiseKind; 4] = [
     NoiseKind::Worley,
 ];
 
-const PATTERNS: [NoiseKind; 4] = [
+const PATTERNS: [NoiseKind; 5] = [
     NoiseKind::Clouds,
     NoiseKind::Marble,
     NoiseKind::Wood,
     NoiseKind::Grunge,
+    NoiseKind::FilmGrain,
 ];
 
 fn field(kind: NoiseKind, mode: FractalMode) -> NoiseSettings {
@@ -560,4 +564,298 @@ fn render_threads(threads: usize, width: u32, height: u32, settings: &NoiseSetti
 #[test]
 fn gpu_fallback_is_none_without_the_feature() {
     assert!(super::last_gpu_fallback().is_none());
+}
+
+#[test]
+fn white_and_gaussian_wrap_periodically_when_tileable() {
+    let samples = [-0.4_f32, 0.0, 0.2, 0.55, 1.0, 1.35];
+    let eps = 1.0 / 64.0;
+    for kind in [NoiseKind::White, NoiseKind::Gaussian] {
+        let settings = field(kind, FractalMode::Single);
+        for &dim3 in &[false, true] {
+            for &t in &samples {
+                let z = 0.35;
+                close(
+                    at(&settings, 0.0, t, z, dim3),
+                    at(&settings, 1.0, t, z, dim3),
+                    &format!("{kind:?}"),
+                );
+                close(
+                    at(&settings, t, 0.0, z, dim3),
+                    at(&settings, t, 1.0, z, dim3),
+                    &format!("{kind:?}"),
+                );
+                close(
+                    at(&settings, 1.0 - eps, t, z, dim3),
+                    at(&settings, -eps, t, z, dim3),
+                    &format!("{kind:?}"),
+                );
+                close(
+                    at(&settings, 0.75, t, z, dim3),
+                    at(&settings, -0.25, t, z, dim3),
+                    &format!("{kind:?}"),
+                );
+                if dim3 {
+                    close(
+                        at(&settings, t, 0.4, 0.0, true),
+                        at(&settings, t, 0.4, 1.0, true),
+                        &format!("{kind:?}"),
+                    );
+                    close(
+                        at(&settings, t, 0.4, 1.0 - eps, true),
+                        at(&settings, t, 0.4, -eps, true),
+                        &format!("{kind:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn white_noise_cells_are_uncorrelated_and_uniform() {
+    let settings = NoiseSettings {
+        kind: NoiseKind::White,
+        fractal: FractalMode::Single,
+        scale: 64.0,
+        seed: 7,
+        ..NoiseSettings::default()
+    };
+    let mut min_v = 1.0_f32;
+    let mut max_v = 0.0_f32;
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    let mut prev = 0.0_f32;
+    let mut diff_sum = 0.0_f64;
+    for y in 0..64 {
+        for x in 0..64 {
+            let v = super::eval_2d((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 64.0, &settings);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            sum += f64::from(v);
+            if count > 0 {
+                diff_sum += f64::from((v - prev).abs());
+            }
+            prev = v;
+            count += 1;
+        }
+    }
+    let mean = sum / count as f64;
+    let mean_abs_diff = diff_sum / (count - 1) as f64;
+    assert!(min_v < 0.02 && max_v > 0.98, "range [{min_v}, {max_v}]");
+    assert!((mean - 0.5).abs() < 0.03, "mean {mean}");
+    // For i.i.d. Uniform(0,1), E[|X - Y|] = 1/3 ≈ 0.333.
+    assert!((mean_abs_diff - 1.0 / 3.0).abs() < 0.04, "mean_abs_diff {mean_abs_diff}");
+}
+
+#[test]
+fn gaussian_noise_is_centered_bell_curve() {
+    let settings = NoiseSettings {
+        kind: NoiseKind::Gaussian,
+        fractal: FractalMode::Single,
+        scale: 64.0,
+        seed: 13,
+        ..NoiseSettings::default()
+    };
+    let mut vals = Vec::with_capacity(64 * 64);
+    for y in 0..64 {
+        for x in 0..64 {
+            vals.push(f64::from(super::eval_2d(
+                (x as f32 + 0.5) / 64.0,
+                (y as f32 + 0.5) / 64.0,
+                &settings,
+            )));
+        }
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / vals.len() as f64;
+    let std_dev = var.sqrt();
+    assert!((mean - 0.5).abs() < 0.02, "mean {mean}");
+    assert!((std_dev - 1.0 / 6.0).abs() < 0.025, "std_dev {std_dev}");
+}
+
+#[test]
+fn film_grain_keeps_uniform_variance_across_cell_centers_and_octaves() {
+    let single = NoiseSettings {
+        kind: NoiseKind::FilmGrain,
+        fractal: FractalMode::Single,
+        scale: 1.0,
+        seed: 19,
+        ..NoiseSettings::default()
+    };
+    let variance_at_frac = |fx: f32, fy: f32| -> f64 {
+        let mut vals = Vec::with_capacity(40 * 40);
+        for iy in 0..40 {
+            for ix in 0..40 {
+                vals.push(f64::from(super::eval_2d(
+                    ix as f32 + fx,
+                    iy as f32 + fy,
+                    &single,
+                )));
+            }
+        }
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / vals.len() as f64
+    };
+    let corner_var = variance_at_frac(0.0, 0.0);
+    let center_var = variance_at_frac(0.5, 0.5);
+    let ratio = center_var / corner_var;
+    assert!(
+        (0.75..=1.25).contains(&ratio),
+        "corner_var={corner_var:.5}, center_var={center_var:.5}, ratio={ratio:.3}"
+    );
+
+    let fbm = NoiseSettings {
+        kind: NoiseKind::FilmGrain,
+        fractal: FractalMode::Fbm,
+        octaves: 4,
+        lacunarity: 2.3,
+        persistence: 0.55,
+        scale: 32.0,
+        seed: 19,
+        ..NoiseSettings::default()
+    };
+    let mut single_scaled = single;
+    single_scaled.scale = 32.0;
+    let spread = |s: &NoiseSettings| -> f64 {
+        let mut vals = Vec::with_capacity(64 * 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                vals.push(f64::from(super::eval_2d(
+                    (x as f32 + 0.5) / 64.0,
+                    (y as f32 + 0.5) / 64.0,
+                    s,
+                )));
+            }
+        }
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        (vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / vals.len() as f64).sqrt()
+    };
+    let std1 = spread(&single_scaled);
+    let std4 = spread(&fbm);
+    let octave_ratio = std4 / std1;
+    assert!(
+        (0.75..=1.25).contains(&octave_ratio),
+        "std1={std1:.4}, std4={std4:.4}, ratio={octave_ratio:.3}"
+    );
+}
+
+#[test]
+fn rgb_color_mode_produces_independent_channels() {
+    for kind in [NoiseKind::White, NoiseKind::Gaussian, NoiseKind::FilmGrain] {
+        let mut s = NoiseSettings {
+            kind,
+            fractal: FractalMode::Single,
+            scale: 16.0,
+            seed: 5,
+            color_mode: NoiseColorMode::Rgb,
+            ..NoiseSettings::default()
+        };
+        let rgba_rgb = render(16, 16, &s, None);
+        let mut distinct = 0usize;
+        for px in rgba_rgb.as_chunks::<4>().0 {
+            assert_eq!(px[3], 255);
+            if px[0] != px[1] || px[1] != px[2] {
+                distinct += 1;
+            }
+        }
+        assert!(distinct > 200, "{kind:?} RGB had only {distinct}/256 non-gray pixels");
+
+        s.color_mode = NoiseColorMode::Grayscale;
+        let rgba_gray = render(16, 16, &s, None);
+        for px in rgba_gray.as_chunks::<4>().0 {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
+    }
+}
+
+#[test]
+fn non_square_render_keeps_square_cells_and_tiles_seamlessly() {
+    // White noise at scale=8 on 128x64 must produce 8x8 px square cells (not 16x8).
+    let white = NoiseSettings {
+        kind: NoiseKind::White,
+        fractal: FractalMode::Single,
+        scale: 8.0,
+        seed: 7,
+        tileable: false,
+        color_mode: NoiseColorMode::Rgb,
+        ..NoiseSettings::default()
+    };
+    let img = render(128, 64, &white, None);
+    let px = |x: usize, y: usize| -> &[u8] {
+        let i = (y * 128 + x) * 4;
+        &img[i..i + 4]
+    };
+    let origin = px(0, 0);
+    for x in 1..8 {
+        assert_eq!(px(x, 0), origin, "cell stretched/split horizontally at x={x}");
+    }
+    assert_ne!(px(8, 0), origin, "expected new cell boundary at x=8");
+    for y in 1..8 {
+        assert_eq!(px(0, y), origin, "cell stretched/split vertically at y={y}");
+    }
+    assert_ne!(px(0, 8), origin, "expected new cell boundary at y=8");
+
+    // Tileable Perlin on 2:1 (128x64) and 16:9 (96x54) wraps smoothly on both axes.
+    for &(w, h) in &[(128_u32, 64_u32), (96, 54)] {
+        let s = NoiseSettings {
+            kind: NoiseKind::Perlin,
+            fractal: FractalMode::Fbm,
+            scale: 4.0,
+            seed: 11,
+            tileable: true,
+            ..NoiseSettings::default()
+        };
+        let t = render(w, h, &s, None);
+        let at = |x: u32, y: u32| -> i16 { i16::from(t[((y * w + x) * 4) as usize]) };
+        let mut max_seam_x = 0_i16;
+        for y in 0..h {
+            max_seam_x = max_seam_x.max((at(0, y) - at(w - 1, y)).abs());
+        }
+        let mut max_seam_y = 0_i16;
+        for x in 0..w {
+            max_seam_y = max_seam_y.max((at(x, 0) - at(x, h - 1)).abs());
+        }
+        assert!(max_seam_x < 40, "{w}x{h} x seam too large: {max_seam_x}");
+        assert!(max_seam_y < 40, "{w}x{h} y seam too large: {max_seam_y}");
+    }
+
+    // External warp on 64x32 must affect both left and right halves using normalized UV.
+    let mut warp_rgba = vec![128_u8; 64 * 32 * 4];
+    for y in 0..32 {
+        for x in 32..64 {
+            let i = (y * 64 + x) * 4;
+            warp_rgba[i] = 255;
+            warp_rgba[i + 1] = 255;
+            warp_rgba[i + 2] = 128;
+            warp_rgba[i + 3] = 255;
+        }
+    }
+    let s = NoiseSettings {
+        kind: NoiseKind::Perlin,
+        fractal: FractalMode::Fbm,
+        scale: 4.0,
+        seed: 5,
+        tileable: false,
+        ..NoiseSettings::default()
+    };
+    let plain = render(64, 32, &s, None);
+    let warped = render(
+        64,
+        32,
+        &s,
+        Some(ExternalWarp {
+            width: 64,
+            height: 32,
+            rgba: &warp_rgba,
+            strength: 0.4,
+        }),
+    );
+    let right_diff = (32..64).any(|x| {
+        let i = (16 * 64 + x) * 4;
+        plain[i..i + 4] != warped[i..i + 4]
+    });
+    assert!(right_diff, "external warp should affect right half of non-square image");
 }

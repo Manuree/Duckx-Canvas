@@ -19,7 +19,7 @@ use crate::icon::{Icon, IconVariant};
 use crate::layout::{Divider, Row};
 use crate::panel::{Frame, SurfaceKind};
 use crate::popover::{Popover, PopoverPlacement};
-use crate::scroll_edge_fade::ScrollEdgeFade;
+use crate::scroll_edge_fade::{ScrollEdgeFade, ScrollEdgeOpacity};
 use crate::text::Text;
 use crate::theme_ext::{resolve_theme, to_hsla};
 
@@ -544,27 +544,36 @@ impl Submenu {
             .flex_col()
             .gap(px(theme.frame.gap(FrameTier::Medium)));
 
+        let edge_opacity = ScrollEdgeOpacity::vertical(scroll_handle, theme, SurfaceKind::Floating);
         for (ix, item) in items.into_iter().enumerate() {
+            let item_op = edge_opacity.item_opacity(scroll_handle, ix);
             match item {
                 SubmenuItem::Separator => {
-                    list = list.child(Divider::horizontal().theme(theme.clone()));
+                    let sep = Divider::horizontal().theme(theme.clone());
+                    if item_op < 0.999 {
+                        list = list.child(div().w_full().opacity(item_op).child(sep));
+                    } else {
+                        list = list.child(sep);
+                    }
                 }
                 SubmenuItem::Section(title) => {
-                    list = list.child(
-                        div()
-                            .w_full()
-                            .px(px(sizes.inset_x_compact))
-                            .pt(px(theme.frame.radius_min))
-                            .child(
-                                Text::new(title)
-                                    .xs()
-                                    .semibold()
-                                    .muted()
-                                    .nowrap()
-                                    .truncate()
-                                    .theme(theme.clone()),
-                            ),
-                    );
+                    let mut sec = div()
+                        .w_full()
+                        .px(px(sizes.inset_x_compact))
+                        .pt(px(theme.frame.radius_min))
+                        .child(
+                            Text::new(title)
+                                .xs()
+                                .semibold()
+                                .muted()
+                                .nowrap()
+                                .truncate()
+                                .theme(theme.clone()),
+                        );
+                    if item_op < 0.999 {
+                        sec = sec.opacity(item_op);
+                    }
+                    list = list.child(sec);
                 }
                 SubmenuItem::Action(action) => {
                     list = list.child(Self::render_action_row(
@@ -573,6 +582,7 @@ impl Submenu {
                         action,
                         active_id,
                         row_h,
+                        item_op,
                         close_on_select,
                         on_select,
                         on_close,
@@ -626,6 +636,7 @@ impl Submenu {
         action: SubmenuAction,
         active_id: Option<&SharedString>,
         row_h: f32,
+        edge_opacity: f32,
         close_on_select: bool,
         on_select: &Option<SubmenuSelectCallback>,
         on_close: &Option<SubmenuCloseCallback>,
@@ -732,7 +743,17 @@ impl Submenu {
                 gpui::transparent_black()
             })
             .when(is_selected && !action.danger, |d| d.bg(active_bg))
-            .when(action.disabled, |d| d.opacity(0.42))
+            .when_some(
+                {
+                    let op = if action.disabled {
+                        0.42 * edge_opacity
+                    } else {
+                        edge_opacity
+                    };
+                    (op < 0.999).then_some(op)
+                },
+                |d, op| d.opacity(op),
+            )
             .when(interactive, |d| {
                 let mut d = d.cursor_pointer().group(row_group.clone());
                 if action.danger {
@@ -908,27 +929,37 @@ impl RenderOnce for Submenu {
                     ),
             );
         } else {
+            let edge_opacity =
+                ScrollEdgeOpacity::vertical(&root_scroll_handle, &theme, SurfaceKind::Floating);
             for (ix, item) in self.items.into_iter().enumerate() {
+                let item_op = edge_opacity.item_opacity(&root_scroll_handle, ix);
                 match item {
                     SubmenuItem::Separator => {
-                        list = list.child(Divider::horizontal().theme(theme.clone()));
+                        let sep = Divider::horizontal().theme(theme.clone());
+                        if item_op < 0.999 {
+                            list = list.child(div().w_full().opacity(item_op).child(sep));
+                        } else {
+                            list = list.child(sep);
+                        }
                     }
                     SubmenuItem::Section(title) => {
-                        list = list.child(
-                            div()
-                                .w_full()
-                                .px(px(sizes.inset_x_compact))
-                                .pt(px(theme.frame.radius_min))
-                                .child(
-                                    Text::new(title)
-                                        .xs()
-                                        .semibold()
-                                        .muted()
-                                        .nowrap()
-                                        .truncate()
-                                        .theme(theme.clone()),
-                                ),
-                        );
+                        let mut sec = div()
+                            .w_full()
+                            .px(px(sizes.inset_x_compact))
+                            .pt(px(theme.frame.radius_min))
+                            .child(
+                                Text::new(title)
+                                    .xs()
+                                    .semibold()
+                                    .muted()
+                                    .nowrap()
+                                    .truncate()
+                                    .theme(theme.clone()),
+                            );
+                        if item_op < 0.999 {
+                            sec = sec.opacity(item_op);
+                        }
+                        list = list.child(sec);
                     }
                     SubmenuItem::Action(action) => {
                         if !action.submenu.is_empty() {
@@ -1014,7 +1045,17 @@ impl RenderOnce for Submenu {
                                     gpui::transparent_black()
                                 })
                                 .when(is_selected || is_open, |d| d.bg(active_bg))
-                                .when(action.disabled, |d| d.opacity(0.42))
+                                .when_some(
+                                    {
+                                        let op = if action.disabled {
+                                            0.42 * item_op
+                                        } else {
+                                            item_op
+                                        };
+                                        (op < 0.999).then_some(op)
+                                    },
+                                    |d, op| d.opacity(op),
+                                )
                                 .when(interactive, |d| {
                                     let bg = if is_selected || is_open {
                                         active_bg
@@ -1126,6 +1167,7 @@ impl RenderOnce for Submenu {
                                 action,
                                 self.active_id.as_ref(),
                                 row_h,
+                                item_op,
                                 self.close_on_select,
                                 &self.on_select,
                                 &self.on_close,

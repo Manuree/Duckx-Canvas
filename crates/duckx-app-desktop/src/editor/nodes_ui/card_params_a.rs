@@ -1091,11 +1091,6 @@ impl Editor {
                             b.round().clamp(0.0, 255.0) as u8,
                         ))
                     };
-                    let default_fill = if gradient_mode {
-                        ColorFill::from(blank_gradient_to_linear(&BlankGradient::default()))
-                    } else {
-                        ColorFill::from(Color::rgb8(255, 255, 255))
-                    };
                     let (field_key, field_label, field_tip) = if gradient_mode {
                         (
                             "gradient",
@@ -1111,9 +1106,9 @@ impl Editor {
                     };
                     card = card.child(
                         NodeField::color_fill(field_key, fill)
+                            .state_key("fill")
                             .label(field_label)
                             .tooltip(field_tip)
-                            .default_value(default_fill)
                             .custom_colors(self.themes.custom_palette_colors())
                             .custom_gradients(self.themes.custom_palette_gradients())
                             .on_add_color({

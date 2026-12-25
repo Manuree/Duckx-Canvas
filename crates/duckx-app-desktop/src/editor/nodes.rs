@@ -330,8 +330,11 @@ pub(crate) struct NodeParamContextMenu {
 
 pub(crate) struct NodeRuntimeState {
     pub(crate) tool_mode: NodeToolMode,
+    /// Optional plugin/custom template armed when `tool_mode == NodeToolMode::Place(NodeKind::Custom)`.
+    pub(crate) pending_custom_node: Option<duckx_core::CustomNodeData>,
     pub(crate) open_category: Option<NodeCategory>,
     pub(crate) open_subcategory: Option<SharedString>,
+    pub(crate) addons_menu_open: bool,
     pub(crate) engine: NodeEvalEngine,
     pub(crate) sinks: HashMap<ObjectId, SinkRuntimeState>,
     pub(crate) output_popover: Option<(ObjectId, OutputPopoverKind)>,
@@ -362,6 +365,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) outline_status: HashMap<ObjectId, String>,
     pub(crate) fill_stroke_cache: HashMap<ObjectId, u64>,
     pub(crate) fill_stroke_status: HashMap<ObjectId, String>,
+    pub(crate) node_errors: HashMap<ObjectId, String>,
     pub(crate) last_sync_epoch: Option<u64>,
     pub(crate) has_any_node: bool,
     pub(crate) suppress_initial_eval: bool,
@@ -414,8 +418,10 @@ impl NodeRuntimeState {
     pub(crate) fn new() -> Self {
         Self {
             tool_mode: NodeToolMode::default(),
+            pending_custom_node: None,
             open_category: None,
             open_subcategory: None,
+            addons_menu_open: false,
             engine: NodeEvalEngine::new(),
             sinks: HashMap::new(),
             output_popover: None,
@@ -439,6 +445,7 @@ impl NodeRuntimeState {
             outline_status: HashMap::new(),
             fill_stroke_cache: HashMap::new(),
             fill_stroke_status: HashMap::new(),
+            node_errors: HashMap::new(),
             last_sync_epoch: None,
             has_any_node: false,
             suppress_initial_eval: true,
@@ -452,6 +459,7 @@ impl NodeRuntimeState {
     pub(crate) fn close_popovers(&mut self) {
         self.open_category = None;
         self.open_subcategory = None;
+        self.addons_menu_open = false;
         self.output_popover = None;
         self.color_ramp_tools_popover = None;
         self.flow.cancel();
@@ -469,6 +477,7 @@ impl NodeRuntimeState {
         self.sinks.clear();
         self.open_category = None;
         self.open_subcategory = None;
+        self.addons_menu_open = false;
         self.output_popover = None;
         self.color_ramp_selected_stop.clear();
         self.color_ramp_tools_popover = None;
@@ -489,12 +498,14 @@ impl NodeRuntimeState {
         self.outline_status.clear();
         self.fill_stroke_cache.clear();
         self.fill_stroke_status.clear();
+        self.node_errors.clear();
         self.last_sync_epoch = None;
         self.has_any_node = false;
         self.suppress_initial_eval = true;
         self.fs_meta_cache.clear();
         self.auto_save_dir_cache.clear();
         self.tool_mode = NodeToolMode::default();
+        self.pending_custom_node = None;
         self.pins.clear();
         self.pin_drag = None;
     }
@@ -720,6 +731,7 @@ pub(crate) fn socket_type_to_ui(ty: SocketType) -> SocketTypeUi {
         SocketType::Path => SocketTypeUi::Path,
         SocketType::Style => SocketTypeUi::Style,
         SocketType::Object => SocketTypeUi::Object,
+        SocketType::Handle => SocketTypeUi::Handle,
         SocketType::Any => SocketTypeUi::Any,
     }
 }
@@ -846,6 +858,9 @@ pub(crate) fn object_sockets_ui(doc: &Document, id: ObjectId) -> Vec<SocketDefUi
         }
         if def.mask {
             ui = ui.also_accepts(SocketTypeUi::Image);
+        }
+        if let Some(tag) = def.handle_tag {
+            ui = ui.handle_tag(tag.as_str());
         }
         defs.push(ui);
     }
@@ -1074,6 +1089,7 @@ impl Editor {
                         Vec::new()
                     };
                     let mut apply_fresh: Option<(DecodedImage, Option<Arc<RenderImage>>)> = None;
+                    let mut clear_errors_for: Option<ObjectId> = None;
                     if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
                         match lane {
                             NodeJobLane::Preview => {
@@ -1103,6 +1119,7 @@ impl Editor {
                                 sink.last_elapsed_ms = Some(elapsed_ms);
                                 sink.dirty = false;
                                 sink.eval_state = SinkEvalUiState::Idle;
+                                clear_errors_for = Some(sink_id);
                                 if targets.is_empty() {
                                     sink.preview_image = rendered;
                                     if let Some(bytes) = preview_cache {
@@ -1152,6 +1169,9 @@ impl Editor {
                     if let Some(fresh) = apply_fresh {
                         self.apply_sink_preview_to_targets(sink_id, &targets, Some(fresh));
                     }
+                    if let Some(sid) = clear_errors_for {
+                        self.clear_upstream_node_errors(sid);
+                    }
                 }
                 NodeEvalEvent::Cancelled {
                     sink_id,
@@ -1194,6 +1214,7 @@ impl Editor {
                     sink_id,
                     job_id,
                     lane,
+                    failed_node_id,
                     error,
                 } => {
                     // The edit is already in the document. A job started against the
@@ -1229,6 +1250,11 @@ impl Editor {
                                         }
                                     }
                                     sink.dirty = true;
+                                    if !superseded
+                                        && let Some(nid) = failed_node_id
+                                    {
+                                        self.nodes.node_errors.insert(nid, error.clone());
+                                    }
                                     sink.eval_state = if superseded {
                                         SinkEvalUiState::Idle
                                     } else {
@@ -1259,6 +1285,9 @@ impl Editor {
                                         }
                                     }
                                     if !superseded {
+                                        if let Some(nid) = failed_node_id {
+                                            self.nodes.node_errors.insert(nid, error.clone());
+                                        }
                                         sink.auto_save_error = Some(error);
                                     }
                                 }
@@ -2366,8 +2395,32 @@ impl Editor {
             return;
         }
         node.params = params;
+        self.nodes.node_errors.remove(&id);
         let _ = self.session.exec(SetNode { id, node, coalesce });
         cx.notify();
+    }
+
+    fn clear_upstream_node_errors(&mut self, sink_id: ObjectId) {
+        if self.nodes.node_errors.is_empty() {
+            return;
+        }
+        let doc = self.session.document();
+        let mut stack = vec![sink_id];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            self.nodes.node_errors.remove(&cur);
+            for def in doc.object_sockets(cur).iter() {
+                if def.dir != SocketDir::In {
+                    continue;
+                }
+                if let Some((_, conn)) = doc.connection_to_input(cur, def.key) {
+                    stack.push(conn.from_object);
+                }
+            }
+        }
     }
 
     /// Live slider or color drag. One history step on release via [`Self::confirm_node_param_gesture`].
@@ -2587,12 +2640,24 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ObjectId> {
-        let node = NodePayload::new(kind);
+        let (node, title) = if kind == NodeKind::Custom
+            && let Some(custom) = self.nodes.pending_custom_node.take()
+        {
+            let title = if custom.title.trim().is_empty() {
+                custom.type_id.clone()
+            } else {
+                custom.title.clone()
+            };
+            let mut n = NodePayload::new(NodeKind::Custom);
+            n.params = NodeParams::Custom(custom);
+            (n, title)
+        } else {
+            (NodePayload::new(kind), kind.default_title().to_string())
+        };
         let translation = Vec2::new(
             world_center.x - node.width * 0.5,
             world_center.y - node.height * 0.5,
         );
-        let title = kind.default_title().to_string();
         let OpResult::Done(id) = self.session.exec(AddObject {
             name: title,
             object: NewObject::Node(node),
@@ -2610,6 +2675,7 @@ impl Editor {
         self.nodes.tool_mode = NodeToolMode::Idle;
         self.nodes.open_category = None;
         self.nodes.open_subcategory = None;
+        self.nodes.addons_menu_open = false;
         cx.notify();
         Some(id)
     }
@@ -2626,13 +2692,15 @@ impl Editor {
         match self.nodes.tool_mode {
             NodeToolMode::Idle => {
                 self.nodes.open_category = None;
-        self.nodes.open_subcategory = None;
+                self.nodes.open_subcategory = None;
+                self.nodes.addons_menu_open = false;
                 // Left click selects or marquees. Slash-cutting wires is a right-drag.
                 self.begin_select(pointer, window, cx);
             }
             NodeToolMode::GetSocket => {
                 self.nodes.open_category = None;
-        self.nodes.open_subcategory = None;
+                self.nodes.open_subcategory = None;
+                self.nodes.addons_menu_open = false;
                 if let Some(id) = hit_id {
                     self.open_output_picker(id, Some(pointer.position), cx);
                 } else {
@@ -2643,6 +2711,7 @@ impl Editor {
             NodeToolMode::Place(kind) => {
                 self.nodes.open_category = None;
                 self.nodes.open_subcategory = None;
+                self.nodes.addons_menu_open = false;
                 if let Some(id) = hit_id {
                     self.nodes.tool_mode = NodeToolMode::Idle;
                     self.session.select_only(id);

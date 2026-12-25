@@ -99,8 +99,8 @@ pub use node_payload::{
     sanitize_raster_scale, tile_count_from_number, tile_output_size,
 };
 pub use nodes::{
-    Connection, SocketDef, SocketDir, SocketKey, SocketType, input_accepts, node_socket_defs,
-    socket_defs, types_compatible,
+    Connection, HandleTag, SocketDef, SocketDir, SocketKey, SocketType, handle_tags_compatible,
+    input_accepts, node_socket_defs, socket_defs, socket_defs_compatible, types_compatible,
 };
 pub use noise::{
     NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric, NoiseParams,

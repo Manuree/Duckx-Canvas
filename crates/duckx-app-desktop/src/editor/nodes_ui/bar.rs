@@ -139,6 +139,7 @@ impl Editor {
                         view.update(cx, |this, cx| {
                             this.nodes.open_category = None;
                             this.nodes.open_subcategory = None;
+                            this.nodes.addons_menu_open = false;
                             this.nodes.tool_mode =
                                 if this.nodes.tool_mode == NodeToolMode::GetSocket {
                                     NodeToolMode::Idle
@@ -151,7 +152,7 @@ impl Editor {
                     }
                 })]);
 
-        let category_items: Vec<ObjectBarItem> = NodeCategory::ALL
+        let mut category_items: Vec<ObjectBarItem> = NodeCategory::ALL
             .into_iter()
             .map(|cat| {
                 let is_open = self.nodes.open_category == Some(cat);
@@ -181,6 +182,7 @@ impl Editor {
                                     } else {
                                         Some(cat)
                                     };
+                                this.nodes.addons_menu_open = false;
                                 this.nodes.open_subcategory = None;
                                 this.nodes.flow = NodeConnectFlow::Idle;
                                 this.nodes.output_popover = None;
@@ -253,9 +255,11 @@ impl Editor {
                         .on_select(move |id, _, cx| {
                             if let Some(kind) = NodeKind::parse(id.as_ref()) {
                                 view_select.update(cx, |this, cx| {
+                                    this.nodes.pending_custom_node = None;
                                     this.nodes.tool_mode = NodeToolMode::Place(kind);
                                     this.nodes.open_category = None;
                                     this.nodes.open_subcategory = None;
+                                    this.nodes.addons_menu_open = false;
                                     this.nodes.flow = NodeConnectFlow::Idle;
                                     cx.notify();
                                 });
@@ -276,19 +280,189 @@ impl Editor {
             })
             .collect();
 
+        if !self.ai.plugin_nodes.is_empty() {
+            let addons_open = self.nodes.addons_menu_open;
+            let active_custom_type_id = if active_place_kind == Some(NodeKind::Custom) {
+                self.nodes
+                    .pending_custom_node
+                    .as_ref()
+                    .map(|c| c.type_id.clone())
+            } else {
+                None
+            };
+            let active_custom = active_custom_type_id.is_some();
+            let open_sub = self.nodes.open_subcategory.clone();
+            let schemas = self.ai.plugin_nodes.clone();
+            let view_click = view.clone();
+            let view_close = view.clone();
+            let view_select = view.clone();
+            let view_sub = view.clone();
+            category_items.push(
+                ObjectBarItem::custom_with(move |bar_theme, bar_density| {
+                    let trigger = Button::new("Add-ons")
+                        .id(ElementId::Name("node-cat-addons".into()))
+                        .icon("puzzle")
+                        .small()
+                        .selected(addons_open || active_custom)
+                        .tooltip("Browse installed Python Add-on nodes")
+                        .theme(bar_theme.clone())
+                        .density(bar_density)
+                        .on_click(move |_, cx| {
+                            view_click.update(cx, |this, cx| {
+                                this.nodes.addons_menu_open = !this.nodes.addons_menu_open;
+                                this.nodes.open_category = None;
+                                this.nodes.open_subcategory = None;
+                                this.nodes.flow = NodeConnectFlow::Idle;
+                                this.nodes.output_popover = None;
+                                cx.notify();
+                            });
+                        });
+
+                    let mut grouped: std::collections::BTreeMap<
+                        String,
+                        Vec<&duckx_services::plugins::PluginNodeSchema>,
+                    > = std::collections::BTreeMap::new();
+                    for schema in &schemas {
+                        let cat_name = {
+                            let t = schema.category.trim();
+                            if t.is_empty() { "Add-ons" } else { t }
+                        };
+                        grouped.entry(cat_name.to_string()).or_default().push(schema);
+                    }
+
+                    let items: Vec<SubmenuItem> = if grouped.len() == 1 {
+                        grouped
+                            .into_values()
+                            .next()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|schema| {
+                                let desc = if schema.description.trim().is_empty() {
+                                    schema.plugin_id.clone()
+                                } else {
+                                    schema.description.clone()
+                                };
+                                SubmenuItem::action(schema.type_id.clone(), schema.title.clone())
+                                    .icon("puzzle")
+                                    .tooltip(desc)
+                                    .selected(
+                                        active_custom_type_id.as_deref()
+                                            == Some(schema.type_id.as_str()),
+                                    )
+                            })
+                            .collect()
+                    } else {
+                        grouped
+                            .into_iter()
+                            .map(|(cat_label, group_schemas)| {
+                                let sub_selected = group_schemas.iter().any(|s| {
+                                    active_custom_type_id.as_deref() == Some(s.type_id.as_str())
+                                });
+                                let children: Vec<SubmenuItem> = group_schemas
+                                    .into_iter()
+                                    .map(|schema| {
+                                        let desc = if schema.description.trim().is_empty() {
+                                            schema.plugin_id.clone()
+                                        } else {
+                                            schema.description.clone()
+                                        };
+                                        SubmenuItem::action(
+                                            schema.type_id.clone(),
+                                            schema.title.clone(),
+                                        )
+                                        .icon("puzzle")
+                                        .tooltip(desc)
+                                        .selected(
+                                            active_custom_type_id.as_deref()
+                                                == Some(schema.type_id.as_str()),
+                                        )
+                                    })
+                                    .collect();
+                                let sub_id = format!(
+                                    "addon-cat-{}",
+                                    cat_label.to_ascii_lowercase().replace(' ', "-")
+                                );
+                                SubmenuItem::submenu(sub_id, cat_label, children)
+                                    .icon("puzzle")
+                                    .selected(sub_selected)
+                            })
+                            .collect()
+                    };
+
+                    Submenu::new("node-cat-menu-addons", items)
+                        .trigger(trigger)
+                        .open(addons_open)
+                        .open_submenu(if addons_open { open_sub } else { None })
+                        .placement(PopoverPlacement::BottomLeft)
+                        .width(px(208.0))
+                        .submenu_width(px(208.0))
+                        .frame_tier(FrameTier::Medium)
+                        .compact()
+                        .theme(bar_theme.clone())
+                        .density(bar_density)
+                        .on_submenu_change(move |next, _, cx| {
+                            view_sub.update(cx, |this, cx| {
+                                if this.nodes.addons_menu_open {
+                                    this.nodes.open_subcategory = next;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_select(move |id, _, cx| {
+                            view_select.update(cx, |this, cx| {
+                                if let Some(schema) = this
+                                    .ai
+                                    .plugin_nodes
+                                    .iter()
+                                    .find(|n| n.type_id == id.as_ref())
+                                    .cloned()
+                                {
+                                    this.nodes.pending_custom_node =
+                                        Some(this.ai.custom_node_data_for_schema(&schema));
+                                    this.nodes.tool_mode = NodeToolMode::Place(NodeKind::Custom);
+                                    this.nodes.addons_menu_open = false;
+                                    this.nodes.open_category = None;
+                                    this.nodes.open_subcategory = None;
+                                    this.nodes.flow = NodeConnectFlow::Idle;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_close(move |_, cx| {
+                            view_close.update(cx, |this, cx| {
+                                if this.nodes.addons_menu_open {
+                                    this.nodes.addons_menu_open = false;
+                                    this.nodes.open_subcategory = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .into_any_element()
+                })
+                .into(),
+            );
+        }
+
         bar = bar.section(category_items);
 
         if let Some(kind) = active_place_kind {
             let cancel_view = view.clone();
-            let badge: ObjectBarItem =
-                ObjectBarItem::badge(format!("Place: {}", kind.default_title()))
-                    .icon(kind.icon())
-                    .into();
+            let (badge_label, badge_icon) = if kind == NodeKind::Custom
+                && let Some(custom) = &self.nodes.pending_custom_node
+            {
+                (format!("Place: {}", custom.title), "puzzle")
+            } else {
+                (format!("Place: {}", kind.default_title()), kind.icon())
+            };
+            let badge: ObjectBarItem = ObjectBarItem::badge(badge_label)
+                .icon(badge_icon)
+                .into();
             let cancel_btn: ObjectBarItem = ObjectBarItem::icon_button("node-place-cancel", "x")
                 .tooltip("Cancel placement (Esc)")
                 .on_click(move |_, cx| {
                     cancel_view.update(cx, |this, cx| {
                         this.nodes.tool_mode = NodeToolMode::Idle;
+                        this.nodes.pending_custom_node = None;
                         cx.notify();
                     });
                 })

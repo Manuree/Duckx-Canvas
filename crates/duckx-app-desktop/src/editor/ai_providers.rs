@@ -1,6 +1,6 @@
 //! Settings → AI Providers editor state and live connection probe.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{Context, SharedString};
 use gpui_duckx::{
@@ -9,10 +9,26 @@ use gpui_duckx::{
 };
 
 use super::Editor;
+use super::models_plugins::ModelsPluginsUiState;
 use crate::ai::{self, AiConfig, AiProviderKind, KeySource};
+use duckx_services::models::ModelRegistry;
+use duckx_services::plugins::{
+    InstalledPlugin, PluginConfig, PluginNodeSchema, PluginSchemaCache, SharedPythonWorker,
+    SyncPluginsResponse, discover_default_plugins, ensure_plugin_dirs,
+    seed_builtin_plugins_if_empty,
+};
+use std::sync::Arc;
 
 pub(crate) struct AiProvidersUiState {
     pub(crate) config: AiConfig,
+    pub(crate) model_registry: ModelRegistry,
+    pub(crate) plugin_config: PluginConfig,
+    pub(crate) installed_plugins: Vec<InstalledPlugin>,
+    pub(crate) plugin_schema_cache: PluginSchemaCache,
+    pub(crate) plugin_nodes: Vec<PluginNodeSchema>,
+    pub(crate) plugin_load_errors: BTreeMap<String, String>,
+    pub(crate) python_worker: Arc<SharedPythonWorker>,
+    pub(crate) models_plugins: ModelsPluginsUiState,
     api_key_revealed: bool,
     add_provider_open: bool,
     add_provider_draft: String,
@@ -28,12 +44,34 @@ pub(crate) struct AiProvidersUiState {
 impl AiProvidersUiState {
     pub(crate) fn load() -> Self {
         let config = AiConfig::load();
+        let model_registry = ModelRegistry::scan_default(&config.extra_model_paths);
+        let mut plugin_config = PluginConfig::load();
+        let plugins_dir = duckx_core::AppPaths::resolve().plugins_dir();
+        let _ = ensure_plugin_dirs(&plugins_dir);
+        if seed_builtin_plugins_if_empty(&plugins_dir, &mut plugin_config).is_some() {
+            let _ = plugin_config.save();
+        }
+        let installed_plugins = discover_default_plugins(&plugin_config);
+        let plugin_schema_cache = PluginSchemaCache::load();
+        let plugin_nodes = plugin_schema_cache.collect_enabled_nodes(&installed_plugins);
+        let python_worker = Arc::new(SharedPythonWorker::from_default_paths(
+            config.extra_model_paths.clone(),
+        ));
+        let models_plugins = ModelsPluginsUiState::load(plugin_config.python_path.as_deref());
         let custom_name_draft = config
             .active_named()
             .map(|idx| config.named[idx].name.clone())
             .unwrap_or_default();
         Self {
             config,
+            model_registry,
+            plugin_config,
+            installed_plugins,
+            plugin_schema_cache,
+            plugin_nodes,
+            plugin_load_errors: BTreeMap::new(),
+            python_worker,
+            models_plugins,
             api_key_revealed: false,
             add_provider_open: false,
             add_provider_draft: String::new(),
@@ -45,6 +83,67 @@ impl AiProvidersUiState {
             status: None,
             auto_probed_endpoint: None,
         }
+    }
+
+    pub(crate) fn refresh_model_registry(&mut self) {
+        self.model_registry = ModelRegistry::scan_default(&self.config.extra_model_paths);
+        self.refresh_plugins();
+    }
+
+    pub(crate) fn refresh_plugins(&mut self) {
+        self.plugin_config = PluginConfig::load();
+        self.installed_plugins = discover_default_plugins(&self.plugin_config);
+        self.plugin_nodes = self
+            .plugin_schema_cache
+            .collect_enabled_nodes(&self.installed_plugins);
+        self.python_worker
+            .set_extra_model_paths(self.config.extra_model_paths.clone());
+        self.python_worker.mark_plugins_dirty();
+    }
+
+    pub(crate) fn apply_worker_sync(&mut self, sync: &SyncPluginsResponse) {
+        self.plugin_load_errors = sync.errors.clone();
+        self.plugin_schema_cache.apply_sync(
+            &self.installed_plugins,
+            &sync.nodes,
+            &sync.tools,
+            &sync.objects,
+            &sync.errors,
+        );
+        let _ = self.plugin_schema_cache.save();
+        self.plugin_nodes = self
+            .plugin_schema_cache
+            .collect_enabled_nodes(&self.installed_plugins);
+    }
+
+    pub(crate) fn prune_removed_plugin_cache(&mut self, plugin_id: &str) {
+        self.plugin_load_errors
+            .retain(|k, _| !k.eq_ignore_ascii_case(plugin_id));
+        self.plugin_schema_cache.remove_plugin(plugin_id);
+        let _ = self.plugin_schema_cache.save();
+        self.plugin_nodes = self
+            .plugin_schema_cache
+            .collect_enabled_nodes(&self.installed_plugins);
+    }
+
+    pub(crate) fn custom_node_data_for_schema(
+        &self,
+        schema: &PluginNodeSchema,
+    ) -> duckx_core::CustomNodeData {
+        let plugin_name = self
+            .installed_plugins
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(&schema.plugin_id))
+            .map(|p| p.manifest.name.as_str())
+            .unwrap_or("");
+        schema.to_custom_node_data_with_plugin(plugin_name)
+    }
+
+    pub(crate) fn plugin_schemas_stale(&self) -> bool {
+        !self.installed_plugins.is_empty()
+            && self
+                .plugin_schema_cache
+                .needs_sync(&self.installed_plugins)
     }
 
     pub(crate) fn probe_key(&self) -> String {
@@ -427,5 +526,285 @@ impl Editor {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn addon_node_fault(
+        &self,
+        obj_id: duckx_core::ObjectId,
+        custom: &duckx_core::CustomNodeData,
+    ) -> Option<AddonNodeFault> {
+        let runtime_err = self.nodes.node_errors.get(&obj_id).map(String::as_str);
+        classify_addon_node_fault(
+            custom,
+            &self.ai.installed_plugins,
+            &self.ai.plugin_nodes,
+            &self.ai.plugin_schema_cache,
+            &self.ai.plugin_load_errors,
+            self.ai.plugin_schemas_stale(),
+            runtime_err,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AddonFaultKind {
+    Missing,
+    Disabled { plugin_id: String },
+    LoadError(String),
+    RuntimeError(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AddonNodeFault {
+    pub(crate) addon_name: String,
+    pub(crate) kind: AddonFaultKind,
+}
+
+impl AddonNodeFault {
+    pub(crate) fn badge_label(&self) -> &'static str {
+        match &self.kind {
+            AddonFaultKind::Missing => "Missing",
+            AddonFaultKind::Disabled { .. } => "Disabled",
+            AddonFaultKind::LoadError(_) | AddonFaultKind::RuntimeError(_) => "Error",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match &self.kind {
+            AddonFaultKind::Missing => {
+                "Add-on not installed or node type unavailable".to_string()
+            }
+            AddonFaultKind::Disabled { .. } => "Add-on is currently disabled".to_string(),
+            AddonFaultKind::LoadError(err) => format!("Add-on failed to load: {err}"),
+            AddonFaultKind::RuntimeError(err) => err.clone(),
+        }
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        matches!(
+            self.kind,
+            AddonFaultKind::Missing
+                | AddonFaultKind::Disabled { .. }
+                | AddonFaultKind::LoadError(_)
+        )
+    }
+}
+
+pub(crate) fn classify_addon_node_fault(
+    custom: &duckx_core::CustomNodeData,
+    installed_plugins: &[InstalledPlugin],
+    plugin_nodes: &[PluginNodeSchema],
+    schema_cache: &duckx_services::plugins::PluginSchemaCache,
+    load_errors: &BTreeMap<String, String>,
+    schemas_stale: bool,
+    runtime_error: Option<&str>,
+) -> Option<AddonNodeFault> {
+    let plugin_id = if !custom.plugin_id.trim().is_empty() {
+        custom.plugin_id.trim().to_string()
+    } else if let Some(n) = plugin_nodes.iter().find(|n| n.type_id == custom.type_id) {
+        n.plugin_id.clone()
+    } else if let Some((pid, _)) = schema_cache
+        .entries
+        .iter()
+        .find(|(_, entry)| entry.nodes.iter().any(|n| n.type_id == custom.type_id))
+    {
+        pid.clone()
+    } else {
+        String::new()
+    };
+
+    let matched_plugin = if !plugin_id.is_empty() {
+        installed_plugins
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(&plugin_id))
+    } else {
+        None
+    };
+
+    let addon_name = if let Some(p) = matched_plugin {
+        p.manifest.name.clone()
+    } else if !custom.plugin_name.trim().is_empty() {
+        custom.plugin_name.trim().to_string()
+    } else if !plugin_id.is_empty() {
+        plugin_id.clone()
+    } else if !custom.title.trim().is_empty() {
+        custom.title.trim().to_string()
+    } else {
+        custom.type_id.clone()
+    };
+
+    if !plugin_id.is_empty()
+        && let Some((_, err)) = load_errors
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&plugin_id))
+    {
+        return Some(AddonNodeFault {
+            addon_name,
+            kind: AddonFaultKind::LoadError(err.clone()),
+        });
+    }
+
+    let node_available = plugin_nodes.iter().any(|n| n.type_id == custom.type_id);
+    if let Some(p) = matched_plugin {
+        if !p.enabled {
+            return Some(AddonNodeFault {
+                addon_name,
+                kind: AddonFaultKind::Disabled {
+                    plugin_id: p.manifest.id.clone(),
+                },
+            });
+        }
+        if !node_available && !schemas_stale {
+            return Some(AddonNodeFault {
+                addon_name,
+                kind: AddonFaultKind::Missing,
+            });
+        }
+    } else if !node_available
+        && (!schemas_stale || !plugin_id.is_empty() || installed_plugins.is_empty())
+    {
+        return Some(AddonNodeFault {
+            addon_name,
+            kind: AddonFaultKind::Missing,
+        });
+    }
+
+    if let Some(err) = runtime_error {
+        return Some(AddonNodeFault {
+            addon_name,
+            kind: AddonFaultKind::RuntimeError(err.to_string()),
+        });
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_services::plugins::{PluginManifest, PluginSchemaCache, PluginSource};
+    use std::path::PathBuf;
+
+    fn sample_plugin(id: &str, name: &str, enabled: bool) -> InstalledPlugin {
+        InstalledPlugin {
+            manifest: PluginManifest {
+                id: id.to_string(),
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                author: String::new(),
+                description: String::new(),
+                category: "Examples".to_string(),
+                entry: "__init__.py".to_string(),
+                python_requires: String::new(),
+                requirements: Vec::new(),
+                capabilities: Vec::new(),
+            },
+            source: PluginSource::SingleFile {
+                entry: PathBuf::from(format!("{id}.py")),
+            },
+            origin: duckx_services::plugins::PluginOrigin::External,
+            enabled,
+            warning: None,
+        }
+    }
+
+    fn sample_schema(plugin_id: &str, type_id: &str) -> PluginNodeSchema {
+        PluginNodeSchema {
+            type_id: type_id.to_string(),
+            title: "Hello".to_string(),
+            category: "Examples".to_string(),
+            description: String::new(),
+            schema_version: 1,
+            sockets: Vec::new(),
+            param_defs: Vec::new(),
+            default_params: serde_json::json!({}),
+            plugin_id: plugin_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn classify_addon_node_fault_covers_all_states() {
+        let custom = duckx_core::CustomNodeData {
+            type_id: "demo.hello.palette".into(),
+            plugin_id: "demo.hello_plugin".into(),
+            plugin_name: "Hello Plugin".into(),
+            title: "Hello Palette".into(),
+            schema_version: 1,
+            sockets: Vec::new(),
+            param_defs: Vec::new(),
+            params: serde_json::json!({}),
+        };
+        let cache = PluginSchemaCache::default();
+        let no_errs = BTreeMap::new();
+
+        // 1. Missing when not installed
+        let missing =
+            classify_addon_node_fault(&custom, &[], &[], &cache, &no_errs, false, None).unwrap();
+        assert_eq!(missing.addon_name, "Hello Plugin");
+        assert_eq!(missing.badge_label(), "Missing");
+        assert!(missing.is_disconnected());
+
+        // 2. Disabled when installed with enabled = false
+        let disabled_plugins = vec![sample_plugin("demo.hello_plugin", "Hello Plugin", false)];
+        let disabled = classify_addon_node_fault(
+            &custom,
+            &disabled_plugins,
+            &[],
+            &cache,
+            &no_errs,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(disabled.badge_label(), "Disabled");
+        assert!(disabled.is_disconnected());
+
+        // 3. LoadError takes precedence over enabled state
+        let enabled_plugins = vec![sample_plugin("demo.hello_plugin", "Hello Plugin", true)];
+        let mut load_errs = BTreeMap::new();
+        load_errs.insert("demo.hello_plugin".into(), "SyntaxError".into());
+        let load_fault = classify_addon_node_fault(
+            &custom,
+            &enabled_plugins,
+            &[],
+            &cache,
+            &load_errs,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(load_fault.badge_label(), "Error");
+        assert!(load_fault.is_disconnected());
+        assert!(load_fault.message().contains("SyntaxError"));
+
+        // 4. RuntimeError when healthy but execution failed
+        let schemas = vec![sample_schema("demo.hello_plugin", "demo.hello.palette")];
+        let rt = classify_addon_node_fault(
+            &custom,
+            &enabled_plugins,
+            &schemas,
+            &cache,
+            &no_errs,
+            false,
+            Some("boom"),
+        )
+        .unwrap();
+        assert_eq!(rt.badge_label(), "Error");
+        assert!(!rt.is_disconnected());
+        assert_eq!(rt.message(), "boom");
+
+        // 5. Healthy returns None
+        assert!(
+            classify_addon_node_fault(
+                &custom,
+                &enabled_plugins,
+                &schemas,
+                &cache,
+                &no_errs,
+                false,
+                None,
+            )
+            .is_none()
+        );
     }
 }

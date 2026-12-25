@@ -1352,6 +1352,7 @@ impl Editor {
             | SocketType::Path
             | SocketType::Object
             | SocketType::Style
+            | SocketType::Handle
             | SocketType::Any => {
                 col = col.child(
                     div().pt(px(2.0)).child(

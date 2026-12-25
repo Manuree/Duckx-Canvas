@@ -10,9 +10,13 @@ pub mod translate;
 
 #[allow(unused_imports)]
 pub use client::{
-    AiReply, CompleteOptions, complete, complete_with_options, completions_url, list_models,
+    AiReply, CompleteOptions, ImageInput, complete, complete_vision_with_options,
+    complete_with_options, completions_url, detect_image_mime, encode_base64, list_models,
     list_models_at, models_url, normalize_openai_base, ollama_chat_url, parse_model_names,
     split_think_tags,
 };
 #[allow(unused_imports)]
-pub use config::{AiConfig, AiProviderKind, AiTranslatePrefs, KeySource};
+pub use config::{
+    AiConfig, AiOcrPrefs, AiProviderKind, AiTranslatePrefs, KeySource, ModelTarget,
+    NATIVE_ENGINE_OCRS, OcrOutputMode, TOOL_OCR, TOOL_REMOVE_BG, TOOL_TRANSLATE, TOOL_UPSCALE,
+};

@@ -183,6 +183,7 @@ impl Document {
                     mask: socket_dir == SocketDir::In
                         && matches!(port.ty, SocketType::Number | SocketType::Vec2)
                         && port.number.mask,
+                    handle_tag: None,
                 })
                 .collect(),
         )

@@ -25,6 +25,7 @@ mod inline_edit;
 mod interaction;
 mod media_import;
 mod menu_styles;
+mod models_plugins;
 mod node_group_ui;
 mod nodes;
 mod nodes_ui;
@@ -36,6 +37,7 @@ mod path_transform;
 mod package_recovery;
 mod pip;
 mod place_search;
+mod python_executor;
 pub(crate) mod rasterize;
 mod rect_from_bounds;
 mod render;
@@ -1232,6 +1234,13 @@ impl Editor {
         let themes = ThemeHost::load();
         gpui_duckx::init_with(cx, themes.theme.clone(), Density::Desktop);
         gpui_duckx::apply_motion_preference(cx, themes.motion_preference);
+        let ai = ai_providers::AiProvidersUiState::load();
+        let mut nodes = nodes::NodeRuntimeState::new();
+        nodes
+            .engine
+            .set_custom_executor(Some(std::sync::Arc::new(
+                python_executor::PythonNodeExecutor::new(std::sync::Arc::clone(&ai.python_worker)),
+            )));
         let mut editor = Self {
             session: Session::new(Vec2::new(1.0, 1.0)),
             drag: None,
@@ -1269,7 +1278,7 @@ impl Editor {
             ascii: AsciiEditState::new(),
             comic: ComicEditState::default(),
             copy_files: CopyFilesRuntime::new(),
-            nodes: nodes::NodeRuntimeState::new(),
+            nodes,
             flow: flow::FlowEditState::new(cx.focus_handle(), cx.focus_handle()),
             place_search: place_search::PlaceSearchUi::default(),
             frame_join_epoch: 0,
@@ -1281,7 +1290,7 @@ impl Editor {
             drag_poll: false,
             last_drag_sample: None,
             update: update::UpdateUiState::load(),
-            ai: ai_providers::AiProvidersUiState::load(),
+            ai,
             text_translate: text_translate::TextTranslateState::default(),
             dialogs: dialogs::DialogQueue::default(),
             frame_sync: frame_sync::FrameSyncState::default(),
@@ -1299,6 +1308,9 @@ impl Editor {
         };
         editor.register_close_handler(window, cx);
         editor.start_startup_update_check(cx);
+        if editor.ai.plugin_schemas_stale() {
+            editor.spawn_plugin_schema_sync(None, cx);
+        }
         editor.sync_window_title(window);
         let bundled_fonts = rasterize::collect_bundled_fonts(cx);
         std::thread::spawn(move || {
@@ -1724,6 +1736,9 @@ impl Editor {
         if tool == ToolKind::Node {
             self.nodes.tool_mode = nodes::NodeToolMode::Idle;
             self.nodes.open_category = None;
+            self.nodes.open_subcategory = None;
+            self.nodes.addons_menu_open = false;
+            self.nodes.pending_custom_node = None;
         }
         if tool == ToolKind::Path && self.selected_path().is_some() {
             self.exit_ascii_edit_mode();
@@ -1902,6 +1917,7 @@ impl Editor {
             }
             TaskKind::AiRequest => {
                 self.cancel_text_translation_task(task_id);
+                self.cancel_text_extraction_task(task_id);
             }
             TaskKind::ImageImport | TaskKind::DocumentIo => {}
         }

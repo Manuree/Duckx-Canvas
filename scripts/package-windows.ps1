@@ -34,6 +34,7 @@ $CliZipName = "duckx-cli-windows-x64.zip"
 $BuiltExe = Join-Path $RepoRoot "target\release\duckx-app-desktop.exe"
 $BuiltCliExe = Join-Path $RepoRoot "target\release\duckx-cli.exe"
 $AssetsDir = Join-Path $RepoRoot "assets"
+$BuiltinPluginsDir = Join-Path $RepoRoot "built-in-plugins"
 $LicenseFiles = @("LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.md")
 
 function Get-WorkspaceVersion {
@@ -166,6 +167,11 @@ if (-not $CliOnly) {
         Copy-Item -LiteralPath $BuiltExe -Destination (Join-Path $fullStage "duckx-canvas.exe")
         Copy-Item -LiteralPath $BuiltCliExe -Destination (Join-Path $fullStage "duckx-cli.exe")
         Copy-Item -LiteralPath $AssetsDir -Destination (Join-Path $fullStage "assets") -Recurse
+        if (Test-Path -LiteralPath $BuiltinPluginsDir -PathType Container) {
+            $stageBuiltin = Join-Path $fullStage "built-in-plugins"
+            Copy-Item -LiteralPath $BuiltinPluginsDir -Destination $stageBuiltin -Recurse
+            Get-ChildItem -Path $stageBuiltin -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+        }
         foreach ($licenseFile in $LicenseFiles) {
             Copy-Item -LiteralPath (Join-Path $RepoRoot $licenseFile) -Destination (Join-Path $fullStage $licenseFile)
         }

@@ -1019,7 +1019,7 @@ impl Editor {
             }
             "extract_text" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
-                    self.start_text_extraction(target, window, cx);
+                    self.open_text_extract_modal(target, cx);
                 }
                 return;
             }

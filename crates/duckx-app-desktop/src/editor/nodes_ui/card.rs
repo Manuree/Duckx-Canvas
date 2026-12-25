@@ -91,10 +91,17 @@ impl Editor {
         {
             flow_state = NodeFlowState::PickingInput(socket_type_to_ui(band.ty).color(theme));
         }
+        let addon_fault = match &node.params {
+            NodeParams::Custom(custom) => self.addon_node_fault(obj_id, custom),
+            _ => None,
+        };
         if flow_state == NodeFlowState::Idle
             && let Some(sink) = self.nodes.sinks.get(&obj_id)
             && matches!(sink.eval_state, SinkEvalUiState::Error(_))
         {
+            flow_state = NodeFlowState::Error;
+        }
+        if addon_fault.is_some() {
             flow_state = NodeFlowState::Error;
         }
 
@@ -105,7 +112,11 @@ impl Editor {
                 && self.nodes.tool_mode == NodeToolMode::GetSocket);
 
         let mut card = NodeCard::new(node_id_str.clone(), title)
-            .icon(node.kind().icon())
+            .icon(if addon_fault.is_some() {
+                "alert-triangle"
+            } else {
+                node.kind().icon()
+            })
             .width(px(pin_layout
                 .as_ref()
                 .map(|layout| layout.card_width)
@@ -124,6 +135,26 @@ impl Editor {
             )
             .sockets(sockets)
             .driven_sources(driven_sources);
+        if let Some(ref fault) = addon_fault {
+            card = card.accent(theme.status.error);
+            if !pinned && zoom < gpui_duckx::NODE_COLLAPSED_ZOOM_THRESHOLD {
+                card = card.subtitle(fault.badge_label());
+            } else {
+                let header_theme = if pinned {
+                    theme.clone()
+                } else {
+                    theme.scaled(zoom * node.content_scale)
+                };
+                card = card.header_action(
+                    gpui_duckx::Badge::new(fault.badge_label())
+                        .icon("alert-triangle")
+                        .color(header_theme.status.error)
+                        .filled(true)
+                        .theme(header_theme)
+                        .density(density),
+                );
+            }
+        }
         let editable = pinned
             || self
                 .session
@@ -142,10 +173,14 @@ impl Editor {
         }
         if !pinned && !self.is_zoom_settling() {
             let current_h = node.height;
+            let preserve_height = addon_fault.as_ref().is_some_and(|f| f.is_disconnected());
             let measure_view = view.clone();
             card = card.on_measure(move |measured, cx| {
                 let z = zoom.max(0.05);
-                let world_h = (measured.height.as_f32() / z).clamp(24.0, 2000.0);
+                let mut world_h = (measured.height.as_f32() / z).clamp(24.0, 2000.0);
+                if preserve_height {
+                    world_h = world_h.max(current_h);
+                }
                 if (world_h - current_h).abs() > 0.75 {
                     let v = measure_view.clone();
                     cx.defer(move |cx| {

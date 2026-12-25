@@ -153,16 +153,6 @@ impl Editor {
         } else {
             ColorFill::Solid(Color { r, g, b, a })
         };
-        let default_fill = if is_gradient {
-            ColorFill::from(blank_gradient_to_linear(&BlankGradient::default()))
-        } else {
-            ColorFill::Solid(Color {
-                r: 0.5,
-                g: 0.5,
-                b: 0.5,
-                a: 1.0,
-            })
-        };
         let (field_key, field_label) = if is_gradient {
             ("gradient", "Gradient")
         } else {
@@ -170,10 +160,10 @@ impl Editor {
         };
 
         let fill_field = NodeField::color_fill(field_key, fill)
+            .state_key("fill")
             .socket_key(None)
             .label(field_label)
             .tooltip("Solid color or linear gradient fill")
-            .default_value(default_fill)
             .custom_colors(self.themes.custom_palette_colors())
             .custom_gradients(self.themes.custom_palette_gradients())
             .on_add_color({
