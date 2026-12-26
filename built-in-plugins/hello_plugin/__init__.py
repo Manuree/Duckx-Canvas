@@ -59,12 +59,15 @@ def _write_rgba_png(path: Path, width: int, height: int, rgba: bytes) -> None:
 # ---------------------------------------------------------------------------
 
 
+# `category` supports `/` separators for nested Add-ons submenus (e.g. "Examples/Color").
+
+
 class HelloPalette(duckx.Node):
     """Creates a cached color palette object and outputs an opaque MODEL handle."""
 
     id = "demo.hello.palette"
     title = "Hello Palette"
-    category = "Examples"
+    category = "Examples/Color"
     outputs = [duckx.HandleOut("model", tag="MODEL")]
     params = [
         duckx.Enum("theme", ["sunset", "ocean", "forest"], label="Theme", default="sunset"),
@@ -92,7 +95,7 @@ class HelloGradient(duckx.Node):
 
     id = "demo.hello.gradient"
     title = "Hello Gradient"
-    category = "Examples"
+    category = "Examples/Image"
     inputs = [duckx.HandleIn("model", tag="MODEL")]
     outputs = [duckx.ImageOut("image")]
     params = [

@@ -4,6 +4,7 @@
 
 pub mod models;
 pub mod presets;
+pub mod thai_norm;
 
 #[cfg(feature = "ai")]
 pub mod ai;
@@ -11,5 +12,7 @@ pub mod ai;
 pub mod copy_files_scan;
 #[cfg(feature = "ocr")]
 pub mod ocr;
+#[cfg(feature = "ocr")]
+mod ocr_onnx;
 #[cfg(feature = "plugins")]
 pub mod plugins;

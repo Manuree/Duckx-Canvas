@@ -460,7 +460,7 @@ impl StoryId {
                 "Theme Manager (Built-in vs User), live tokens, opacity/blur/shadow & Global Frame System"
             }
             StoryId::SettingsModal => {
-                "Floating & resizable tabbed SettingsModal (Appearance, Canvas, AI Providers, Shortcuts, About)"
+                "Floating & resizable tabbed SettingsModal (General, Appearance, AI, Add-ons, Shortcuts, About)"
             }
             StoryId::UpdateModal => {
                 "Release-notes Markdown preview, download/install progress & UpdateModalPhase lifecycle"
@@ -869,7 +869,7 @@ impl StoryState {
     }
 
     pub fn default_settings_modal_geometry() -> ModalGeometry {
-        ModalGeometry::new(point(px(20.0), px(16.0)), size(px(780.0), px(560.0)))
+        ModalGeometry::new(point(px(20.0), px(16.0)), size(px(600.0), px(560.0)))
             .min_size(size(px(440.0), px(420.0)))
     }
 

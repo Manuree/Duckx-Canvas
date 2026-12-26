@@ -1,7 +1,9 @@
 //! Extract Text (OCR) for image objects.
 //!
 //! Supports switchable backends configured via [`crate::ai::ModelTarget`]:
-//! - Built-in local `ocrs` / `rten` (offline, zero-config, cached under `models/ocr/ocrs/`)
+//! - Built-in local `openthaiv2` (OpenThai 2.2 OCR Text, Thai + English, Apache-2.0)
+//! - Built-in local `ppocrv6` (PP-OCRv6 Tiny, 50 languages, Apache-2.0)
+//! - Built-in local `ocrs` / `rten` (legacy English/Latin, cached under `models/ocr/ocrs/`)
 //! - Vision LLM via any configured AI provider (`Bionic LMStudio`, `Ollama`,
 //!   `OpenAI-compatible`, `OpenRouter`, or custom named providers)
 //!
@@ -15,7 +17,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
-use duckx_services::ocr::{OcrOptions, OcrOutcome, ocr_models_cached, run_ocr_with_options};
+use duckx_services::ocr::{NativeOcrEngine, OcrOptions, OcrOutcome, run_ocr_with_options};
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
@@ -31,8 +33,11 @@ use crate::tasks::{TaskId, TaskKind, TaskStart};
 
 const EXTRACT_MODAL_WIDTH: f32 = 440.0;
 const EXTRACT_GAP: f32 = 16.0;
-const ENGINE_LOCAL_OCRS: &str = "native:ocrs";
 const ENGINE_AI_VISION: &str = "ai";
+
+fn native_engine_key(engine: NativeOcrEngine) -> String {
+    format!("native:{}", engine.id())
+}
 
 struct ExtractJob {
     task_id: TaskId,
@@ -127,26 +132,34 @@ pub(super) fn extracted_text_transform(
     next
 }
 
-fn engine_items(cached: bool) -> Vec<DropdownItem> {
-    let local_desc = if cached {
-        "Offline · Cached locally"
-    } else {
-        "Offline · Downloads weights on first run"
-    };
-    vec![
-        DropdownItem::Option(
-            DropdownOption::new(ENGINE_LOCAL_OCRS, "Built-in Local (ocrs)")
+fn engine_items() -> Vec<DropdownItem> {
+    let mut items = Vec::with_capacity(NativeOcrEngine::ALL.len() + 1);
+    for engine in NativeOcrEngine::ALL {
+        let state = if engine.is_bundled() {
+            "Bundled offline"
+        } else if engine.is_ready() {
+            "Cached locally"
+        } else {
+            match engine {
+                NativeOcrEngine::OpenThaiV2 => "Downloads ~6 MB on first run",
+                NativeOcrEngine::PpOcrV6 => "Downloads ~6 MB on first run",
+                NativeOcrEngine::Ocrs => "Downloads weights on first run",
+            }
+        };
+        items.push(DropdownItem::Option(
+            DropdownOption::new(native_engine_key(engine), engine.label())
                 .icon("cpu")
-                .description(local_desc)
-                .trailing("Offline"),
-        ),
-        DropdownItem::Option(
-            DropdownOption::new(ENGINE_AI_VISION, "AI Vision Model")
-                .icon("sparkles")
-                .description("Multilingual, tables & layout via AI provider")
-                .trailing("VLM"),
-        ),
-    ]
+                .description(format!("{} · {state}", engine.description()))
+                .trailing(engine.trailing()),
+        ));
+    }
+    items.push(DropdownItem::Option(
+        DropdownOption::new(ENGINE_AI_VISION, "AI Vision Model")
+            .icon("sparkles")
+            .description("Tables, handwriting & layout via AI provider")
+            .trailing("VLM"),
+    ));
+    items
 }
 
 fn ocr_provider_items(config: &ai::AiConfig, active_label: &str) -> Vec<DropdownItem> {
@@ -255,7 +268,10 @@ impl Editor {
 
     pub(crate) fn text_extract_engine_summary(&self) -> String {
         match self.ai.config.ocr_target() {
-            ModelTarget::Native { .. } => "Local (ocrs)".to_string(),
+            ModelTarget::Native { engine, .. } => {
+                let parsed = NativeOcrEngine::parse(&engine).unwrap_or(NativeOcrEngine::OpenThaiV2);
+                format!("Local ({})", parsed.short_label())
+            }
             ModelTarget::Provider { provider_id, model } => {
                 let resolved = self
                     .ai
@@ -427,12 +443,19 @@ impl Editor {
         let view = cx.entity();
         let target = self.ai.config.ocr_target();
         let is_ai = matches!(target, ModelTarget::Provider { .. });
-        let selected_engine = if is_ai {
-            ENGINE_AI_VISION
-        } else {
-            ENGINE_LOCAL_OCRS
+        let selected_native = match &target {
+            ModelTarget::Native { engine, .. } => {
+                NativeOcrEngine::parse(engine).unwrap_or(NativeOcrEngine::OpenThaiV2)
+            }
+            _ => NativeOcrEngine::OpenThaiV2,
         };
-        let local_cached = ocr_models_cached();
+        let selected_engine = if is_ai {
+            ENGINE_AI_VISION.to_string()
+        } else {
+            native_engine_key(selected_native)
+        };
+        let local_bundled = selected_native.is_bundled();
+        let local_ready = selected_native.is_ready();
 
         let (selected_provider_id, selected_model_override) = match &target {
             ModelTarget::Provider { provider_id, model } => (
@@ -462,7 +485,7 @@ impl Editor {
         let subtitle = if is_ai {
             format!("AI Vision · {selected_provider_label}")
         } else {
-            "Built-in Local · ocrs".to_string()
+            format!("Built-in Local · {}", selected_native.short_label())
         };
 
         let active_job = self
@@ -473,7 +496,7 @@ impl Editor {
 
         let engine_dd = Dropdown::from_items(
             "text-extract-engine",
-            engine_items(local_cached),
+            engine_items(),
             Some(selected_engine.into()),
         )
         .fill_width()
@@ -489,8 +512,18 @@ impl Editor {
                             this.ai.config.save();
                         }
                         this.maybe_probe_ocr_provider(cx);
+                    } else if let Some(native_id) = engine.as_ref().strip_prefix("native:") {
+                        let parsed = NativeOcrEngine::parse(native_id)
+                            .unwrap_or(NativeOcrEngine::OpenThaiV2);
+                        this.ai
+                            .config
+                            .set_ocr_target(ModelTarget::native(parsed.id()));
+                        this.ai.config.save();
+                        this.text_extract.custom_model_input = false;
                     } else {
-                        this.ai.config.set_ocr_target(ModelTarget::native_ocrs());
+                        this.ai
+                            .config
+                            .set_ocr_target(ModelTarget::native_default_ocr());
                         this.ai.config.save();
                         this.text_extract.custom_model_input = false;
                     }
@@ -771,10 +804,32 @@ impl Editor {
 
             body = body.child(ai_card).child(format_card);
         } else {
-            let status_text = if local_cached {
-                "Local weights are cached and ready to run offline."
+            let status_text = if local_bundled {
+                format!(
+                    "{} weights are bundled and ready to run offline.",
+                    selected_native.short_label()
+                )
+            } else if local_ready {
+                format!(
+                    "{} weights are cached locally and ready to run offline.",
+                    selected_native.short_label()
+                )
             } else {
-                "Weights will download once into models/ocr/ocrs/ on first run."
+                format!(
+                    "Weights will download once into {} on first run.",
+                    selected_native.cache_subdir()
+                )
+            };
+            let tip_text = match selected_native {
+                NativeOcrEngine::OpenThaiV2 => {
+                    "Tip: Switch to PP-OCRv6 Tiny for CJK/50 languages, or AI Vision for tables/handwriting."
+                }
+                NativeOcrEngine::PpOcrV6 => {
+                    "Tip: Switch to OpenThai 2.2 for Thai, or AI Vision for tables/handwriting."
+                }
+                NativeOcrEngine::Ocrs => {
+                    "Tip: Switch to OpenThai 2.2 for Thai, PP-OCRv6 Tiny for CJK, or AI Vision for tables."
+                }
             };
             let local_card = Frame::medium()
                 .surface(SurfaceKind::Panel)
@@ -790,7 +845,7 @@ impl Editor {
                         .density(density),
                 )
                 .child(
-                    UiText::new("Tip: Switch to AI Vision for Thai, CJK, tables, or handwriting.")
+                    UiText::new(tip_text)
                         .xs()
                         .muted()
                         .theme(theme.clone())
@@ -836,7 +891,9 @@ impl Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         this.close_text_extract_modal(cx);
-                        this.themes.settings_tab = SettingsTab::AiProviders;
+                        this.themes.settings_tab = SettingsTab::Ai;
+                        this.ai.models_plugins.active_section =
+                            gpui_duckx::ModelsPluginsSection::Providers;
                         this.chrome.new_doc_modal_open = false;
                         this.chrome.open_doc_modal_open = false;
                         this.chrome.settings_open = true;
@@ -962,13 +1019,14 @@ impl Editor {
         };
 
         let (status, detail) = match &target {
-            ModelTarget::Native { .. } => {
-                let s = if ocr_models_cached() {
-                    "Extracting text (local)…".to_string()
+            ModelTarget::Native { engine, .. } => {
+                let parsed = NativeOcrEngine::parse(engine).unwrap_or(NativeOcrEngine::OpenThaiV2);
+                let s = if parsed.is_ready() {
+                    format!("Extracting text ({})…", parsed.short_label())
                 } else {
-                    "Downloading OCR model…".to_string()
+                    format!("Downloading {} OCR model…", parsed.short_label())
                 };
-                (s, Some("Local · ocrs".to_string()))
+                (s, Some(format!("Local · {}", parsed.short_label())))
             }
             ModelTarget::Provider { provider_id, model } => {
                 let resolved = match self.ai.config.resolve_provider(provider_id.as_deref()) {

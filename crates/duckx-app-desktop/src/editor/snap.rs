@@ -133,15 +133,15 @@ impl Editor {
         raw_delta: Vec2,
         shift: bool,
         alt: bool,
-    ) -> (Vec2, Option<Axis>) {
+    ) -> Vec2 {
         self.snap.bypass = alt;
         let cfg = self.snap_config();
         if alt || !cfg.enabled {
             self.snap.last_guides.clear();
-            return (raw_delta, None);
+            return raw_delta;
         }
         let Some(targets) = self.snap.targets.as_ref() else {
-            return (raw_delta, None);
+            return raw_delta;
         };
         let (sign_x, sign_y): (i8, i8) = match handle {
             ScaleHandle::North => (0, -1),
@@ -176,68 +176,60 @@ impl Editor {
         let allow_x = sign_x != 0 && base_w > 1e-3;
         let allow_y = sign_y != 0 && base_h > 1e-3;
         let lock_aspect = allow_x && allow_y && !shift;
-        let (cand_x, cand_y) = if lock_aspect {
-            let next_w = (base_w + f32::from(sign_x) * raw_delta.x).max(1.0);
-            let next_h = (base_h + f32::from(sign_y) * raw_delta.y).max(1.0);
-            let fx = next_w / base_w;
-            let fy = next_h / base_h;
-            let chosen = if (fx - 1.0).abs() >= (fy - 1.0).abs() {
-                fx
-            } else {
-                fy
-            };
-            let f0 = chosen.max(1.0 / base_w.max(base_h));
-            let piv_x = if sign_x > 0 {
-                start_aabb.min.x
-            } else {
-                start_aabb.max.x
-            };
-            let piv_y = if sign_y > 0 {
-                start_aabb.min.y
-            } else {
-                start_aabb.max.y
-            };
-            (piv_x + (edge_x - piv_x) * f0, piv_y + (edge_y - piv_y) * f0)
-        } else {
-            (
-                edge_x + if allow_x { raw_delta.x } else { 0.0 },
-                edge_y + if allow_y { raw_delta.y } else { 0.0 },
-            )
-        };
-        let result = SnapQuery::resolve_point_with_centers(
-            SnapPoint::new(f64::from(cand_x), f64::from(cand_y)),
-            targets,
-            &[],
-            &[],
-            &cfg,
-            allow_x,
-            allow_y,
-            lock_aspect,
-        );
-        self.snap.last_guides = result.guides.clone();
         if lock_aspect {
-            let snapped_axis = result.guides.iter().find_map(|g| match g {
-                SnapGuideOverlay::AlignmentLine { axis, .. } => Some(*axis),
-                _ => None,
-            });
-            match snapped_axis {
-                Some(Axis::X) => {
-                    let snapped_x = cand_x + result.snapped_delta.x as f32;
-                    (Vec2::new(snapped_x - edge_x, raw_delta.y), Some(Axis::X))
-                }
-                Some(Axis::Y) => {
-                    let snapped_y = cand_y + result.snapped_delta.y as f32;
-                    (Vec2::new(raw_delta.x, snapped_y - edge_y), Some(Axis::Y))
-                }
-                None => (raw_delta, None),
+            let anchor = Vec2::new(
+                if sign_x > 0 {
+                    start_aabb.min.x
+                } else {
+                    start_aabb.max.x
+                },
+                if sign_y > 0 {
+                    start_aabb.min.y
+                } else {
+                    start_aabb.max.y
+                },
+            );
+            let edge = Vec2::new(edge_x, edge_y);
+            let diag = Vec2::new(edge.x - anchor.x, edge.y - anchor.y);
+            let min_factor = (1.0 / base_w).max(1.0 / base_h).min(1.0);
+            let from_anchor = Vec2::new(
+                edge.x + raw_delta.x - anchor.x,
+                edge.y + raw_delta.y - anchor.y,
+            );
+            let len2 = diag.x * diag.x + diag.y * diag.y;
+            let raw_k = if len2 > 1e-8 {
+                (from_anchor.x * diag.x + from_anchor.y * diag.y) / len2
+            } else {
+                1.0
+            };
+            let k = raw_k.max(min_factor);
+            let free_corner = Vec2::new(anchor.x + diag.x * k, anchor.y + diag.y * k);
+            if let Some((landing, guides)) =
+                snap_corner_along_diagonal(anchor, diag, free_corner, min_factor, targets, &cfg)
+            {
+                self.snap.last_guides = guides;
+                Vec2::new(landing.x - edge.x, landing.y - edge.y)
+            } else {
+                self.snap.last_guides.clear();
+                raw_delta
             }
         } else {
-            (
-                Vec2::new(
-                    raw_delta.x + result.snapped_delta.x as f32,
-                    raw_delta.y + result.snapped_delta.y as f32,
-                ),
-                None,
+            let cand_x = edge_x + if allow_x { raw_delta.x } else { 0.0 };
+            let cand_y = edge_y + if allow_y { raw_delta.y } else { 0.0 };
+            let result = SnapQuery::resolve_point_with_centers(
+                SnapPoint::new(f64::from(cand_x), f64::from(cand_y)),
+                targets,
+                &[],
+                &[],
+                &cfg,
+                allow_x,
+                allow_y,
+                false,
+            );
+            self.snap.last_guides = result.guides;
+            Vec2::new(
+                raw_delta.x + result.snapped_delta.x as f32,
+                raw_delta.y + result.snapped_delta.y as f32,
             )
         }
     }
@@ -318,7 +310,7 @@ impl Editor {
                     self.snap.last_guides.clear();
                     screen
                 } else {
-                    self.snapped_scale_screen(screen, keys.shift)
+                    self.snapped_scale_screen(screen, keys)
                 };
                 let _ = self.session.modal_update_keys(screen, effective);
             }
@@ -393,41 +385,72 @@ impl Editor {
         Some(rect)
     }
 
-    fn snapped_scale_screen(&mut self, screen: Vec2, shift: bool) -> Vec2 {
-        let Some(handle) = self.session.active_scale_handle() else {
+    fn snapped_scale_screen(&mut self, screen: Vec2, keys: GestureKeys) -> Vec2 {
+        let Some(info) = self.session.active_scale_snap() else {
             return screen;
         };
-        let rotation = self
-            .session
-            .selection_group_frame()
-            .map(|frame| frame.rotation)
-            .unwrap_or(0.0);
-        if rotation.abs() > 1e-3 {
+        if info.rotation.abs() > 1e-3 {
             self.snap.last_guides.clear();
             return screen;
         }
-        let (allow_x, allow_y, lock_aspect) = scale_axis_mask(handle, shift);
+        let (allow_x, allow_y, lock_aspect) = scale_axis_mask(info.handle, keys.shift);
         let viewport = self.session.context().viewport();
-        let world = viewport.screen_to_world(screen);
-        let result = {
-            let Some(targets) = self.snap.targets.as_ref() else {
-                return screen;
+        let raw_world = viewport.screen_to_world(screen);
+        let effective = Vec2::new(
+            raw_world.x + info.grab_offset.x,
+            raw_world.y + info.grab_offset.y,
+        );
+        let cfg = self.snap_config();
+        let Some(targets) = self.snap.targets.as_ref() else {
+            return screen;
+        };
+        if lock_aspect {
+            let diag = Vec2::new(
+                info.start_handle.x - info.pin.x,
+                info.start_handle.y - info.pin.y,
+            );
+            let min_factor = if keys.control {
+                info.min_factor_ctrl
+            } else {
+                info.min_factor
             };
-            SnapQuery::resolve_point_with(
-                SnapPoint::new(f64::from(world.x), f64::from(world.y)),
+            let from_anchor = Vec2::new(effective.x - info.pin.x, effective.y - info.pin.y);
+            let len2 = diag.x * diag.x + diag.y * diag.y;
+            let raw_k = if len2 > 1e-8 {
+                (from_anchor.x * diag.x + from_anchor.y * diag.y) / len2
+            } else {
+                1.0
+            };
+            let k = raw_k.max(min_factor);
+            let free_corner = Vec2::new(info.pin.x + diag.x * k, info.pin.y + diag.y * k);
+            if let Some((landing, guides)) =
+                snap_corner_along_diagonal(info.pin, diag, free_corner, min_factor, targets, &cfg)
+            {
+                self.snap.last_guides = guides;
+                viewport.world_to_screen(Vec2::new(
+                    landing.x - info.grab_offset.x,
+                    landing.y - info.grab_offset.y,
+                ))
+            } else {
+                self.snap.last_guides.clear();
+                screen
+            }
+        } else {
+            let result = SnapQuery::resolve_point_with(
+                SnapPoint::new(f64::from(effective.x), f64::from(effective.y)),
                 targets,
                 &[],
-                &self.snap_config(),
+                &cfg,
                 allow_x,
                 allow_y,
-                lock_aspect,
-            )
-        };
-        self.snap.last_guides = result.guides;
-        viewport.world_to_screen(Vec2::new(
-            world.x + result.snapped_delta.x as f32,
-            world.y + result.snapped_delta.y as f32,
-        ))
+                false,
+            );
+            self.snap.last_guides = result.guides;
+            viewport.world_to_screen(Vec2::new(
+                effective.x + result.snapped_delta.x as f32 - info.grab_offset.x,
+                effective.y + result.snapped_delta.y as f32 - info.grab_offset.y,
+            ))
+        }
     }
 
     /// Snaps `world` against targets, sibling anchors, and sibling edge midpoints.
@@ -773,6 +796,61 @@ fn guide_color(kind: SnapKind, grid_color: Hsla, accent_color: Hsla) -> Hsla {
     }
 }
 
+fn snap_corner_along_diagonal(
+    anchor: Vec2,
+    diag: Vec2,
+    free_corner: Vec2,
+    min_factor: f32,
+    targets: &SnapTargets,
+    cfg: &SnapConfig,
+) -> Option<(Vec2, Vec<SnapGuideOverlay>)> {
+    let max_dist = (cfg.threshold_world as f32) * 3.0;
+    let probe = SnapPoint::new(f64::from(free_corner.x), f64::from(free_corner.y));
+    let x_res = SnapQuery::resolve_point_with(probe, targets, &[], cfg, true, false, false);
+    let y_res = SnapQuery::resolve_point_with(probe, targets, &[], cfg, false, true, false);
+
+    let x_candidate = (!x_res.guides.is_empty() && diag.x.abs() > 1e-6).then(|| {
+        let target_x = free_corner.x + x_res.snapped_delta.x as f32;
+        let k = (target_x - anchor.x) / diag.x;
+        if k < min_factor - 1e-5 {
+            return None;
+        }
+        let k = k.max(min_factor);
+        let landing = Vec2::new(anchor.x + diag.x * k, anchor.y + diag.y * k);
+        let dist = (landing.x - free_corner.x).hypot(landing.y - free_corner.y);
+        (dist <= max_dist).then_some((dist, landing, x_res.guides))
+    }).flatten();
+
+    let y_candidate = (!y_res.guides.is_empty() && diag.y.abs() > 1e-6).then(|| {
+        let target_y = free_corner.y + y_res.snapped_delta.y as f32;
+        let k = (target_y - anchor.y) / diag.y;
+        if k < min_factor - 1e-5 {
+            return None;
+        }
+        let k = k.max(min_factor);
+        let landing = Vec2::new(anchor.x + diag.x * k, anchor.y + diag.y * k);
+        let dist = (landing.x - free_corner.x).hypot(landing.y - free_corner.y);
+        (dist <= max_dist).then_some((dist, landing, y_res.guides))
+    }).flatten();
+
+    match (x_candidate, y_candidate) {
+        (Some((dx, lx, mut gx)), Some((dy, ly, gy))) => {
+            let gap = (lx.x - ly.x).hypot(lx.y - ly.y);
+            if gap <= 1e-2 {
+                gx.extend(gy);
+                Some((lx, gx))
+            } else if dx <= dy {
+                Some((lx, gx))
+            } else {
+                Some((ly, gy))
+            }
+        }
+        (Some((_, lx, gx)), None) => Some((lx, gx)),
+        (None, Some((_, ly, gy))) => Some((ly, gy)),
+        (None, None) => None,
+    }
+}
+
 fn scale_axis_mask(handle: ResizeHandle, shift: bool) -> (bool, bool, bool) {
     let (x, y) = match handle {
         ResizeHandle::North | ResizeHandle::South => (false, true),
@@ -894,5 +972,70 @@ fn stroke_line(origin: Point<Pixels>, from: Vec2, to: Vec2, accent: Hsla, window
     path.line_to(point(origin.x + px(to.x), origin.y + px(to.y)));
     if let Ok(built) = path.build() {
         window.paint_path(built, accent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_core::{AddObject, NewObject, OpResult, Session, VectorPath};
+
+    fn targets_with_box(min: Vec2, max: Vec2) -> SnapTargets {
+        let mut session = Session::new(Vec2::new(1200.0, 800.0));
+        let path = VectorPath::rectangle(max.x - min.x, max.y - min.y, 0.0);
+        let OpResult::Done(_) = session.exec(AddObject {
+            name: "target".into(),
+            object: NewObject::Path(path),
+            transform: Transform2D {
+                translation: min,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add target failed");
+        };
+        let region = Aabb {
+            min: Vec2::new(-100.0, -100.0),
+            max: Vec2::new(1200.0, 800.0),
+        };
+        SnapTargets::collect(session.document(), region, min, &[], 64)
+    }
+
+    #[test]
+    fn snap_corner_along_diagonal_intersects_x_and_y_guides_cleanly() {
+        let cfg = SnapConfig {
+            threshold_world: 6.0,
+            grid: None,
+            enabled: true,
+            smart_guides: true,
+            snap_to_point: true,
+        };
+        // Wide 3:1 box anchored at (0, 0) with diagonal (600, 200).
+        let anchor = Vec2::ZERO;
+        let diag = Vec2::new(600.0, 200.0);
+        let targets = targets_with_box(Vec2::new(660.0, 0.0), Vec2::new(760.0, 300.0));
+
+        // Free corner near x=660 snaps onto the exact diagonal point (660, 220).
+        let free = Vec2::new(657.0, 219.0);
+        let (landing, guides) =
+            snap_corner_along_diagonal(anchor, diag, free, 0.05, &targets, &cfg).expect("hit");
+        assert!((landing.x - 660.0).abs() < 1e-3);
+        assert!((landing.y - 220.0).abs() < 1e-3);
+        assert!(!guides.is_empty());
+
+        // Y-axis snap that would teleport too far (> 3 * threshold_world) is rejected.
+        let y_targets = targets_with_box(Vec2::new(0.0, 220.0), Vec2::new(100.0, 300.0));
+        let far_free = Vec2::new(642.0, 214.0);
+        // k = 220/200 = 1.1 -> landing (660, 220), distance = hypot(18, 6) ≈ 18.97 > 18.0
+        assert!(
+            snap_corner_along_diagonal(anchor, diag, far_free, 0.05, &y_targets, &cfg).is_none()
+        );
+
+        // Snap line below min_factor is rejected.
+        let low_targets = targets_with_box(Vec2::new(60.0, 0.0), Vec2::new(120.0, 100.0));
+        let low_free = Vec2::new(58.0, 19.33);
+        assert!(
+            snap_corner_along_diagonal(anchor, diag, low_free, 0.2, &low_targets, &cfg).is_none()
+        );
     }
 }

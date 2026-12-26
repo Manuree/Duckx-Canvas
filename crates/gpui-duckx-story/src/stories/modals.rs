@@ -205,6 +205,20 @@ pub fn build_settings_modal_widget(
         .on_ai_provider_event(bind(cx, |this, ev, w, cx| {
             this.handle_ai_provider_event(ev, w, cx);
         }))
+        .on_models_plugins_event(bind(cx, |this, ev, _, cx| match ev {
+            gpui_duckx::ModelsPluginsEvent::SelectSection(sec) => {
+                this.state.settings_props.models_plugins.active_section = sec;
+                cx.notify();
+            }
+            gpui_duckx::ModelsPluginsEvent::SelectAddonsSection(sec) => {
+                this.state
+                    .settings_props
+                    .models_plugins
+                    .active_addons_section = sec;
+                cx.notify();
+            }
+            _ => {}
+        }))
         .theme(theme.clone())
         .density(density)
 }
@@ -460,7 +474,7 @@ pub fn render_settings_modal(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<
         ),
         section_card(
             "SettingsModal (Floating & Resizable)",
-            "Appearance hosts ThemeEditor (fill-height scroll); switch tabs for Canvas, AI & Shortcuts",
+            "General, Appearance, AI (Providers / Models & VRAM / Tools & Presets), Add-ons, Shortcuts & About",
             theme,
             density,
             stage,

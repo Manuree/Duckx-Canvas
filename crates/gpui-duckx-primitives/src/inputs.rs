@@ -871,6 +871,8 @@ pub struct Slider {
     unit: SharedString,
     precision: usize,
     width: Option<Pixels>,
+    track_gradient: Option<Vec<Color>>,
+    bipolar: bool,
     disabled: bool,
     driven: bool,
     force_state: Option<InteractionState>,
@@ -889,6 +891,8 @@ impl Slider {
             unit: "".into(),
             precision: 2,
             width: None,
+            track_gradient: None,
+            bipolar: false,
             disabled: false,
             driven: false,
             force_state: None,
@@ -896,6 +900,16 @@ impl Slider {
             theme: None,
             density: None,
         }
+    }
+
+    pub fn track_gradient(mut self, stops: Vec<Color>) -> Self {
+        self.track_gradient = if stops.len() >= 2 { Some(stops) } else { None };
+        self
+    }
+
+    pub fn bipolar(mut self, enabled: bool) -> Self {
+        self.bipolar = enabled;
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -975,6 +989,28 @@ impl RenderOnce for Slider {
         } else {
             theme.slider.active_bg
         };
+        let is_bipolar = self.bipolar && min < 0.0 && max > 0.0;
+        let zero_ratio = if is_bipolar {
+            (-min / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_left = zero_ratio.min(ratio);
+        let fill_width = (ratio - zero_ratio).abs();
+        let gradient_def = self.track_gradient.as_ref().map(|cols| {
+            let last = (cols.len() - 1).max(1) as f32;
+            let stops = cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| gpui_duckx_theme::GradientStop {
+                    position: i as f32 / last,
+                    color: *c,
+                })
+                .collect();
+            gpui_duckx_theme::LinearGradient { angle: 90.0, stops }
+        });
+        let grad_radius = px(theme.frame.radius_min);
+        let has_gradient = gradient_def.is_some();
         let thumb_size = sizes.slider_thumb;
         let rail_h = sizes.slider_rail;
         let hit_h = thumb_size.max(sizes.min_hit_target);
@@ -1054,6 +1090,7 @@ impl RenderOnce for Slider {
             .child(div().absolute().inset_0().child(tracker))
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(px(rail_h))
                     .rounded(px(theme.frame.radius_min))
@@ -1065,12 +1102,37 @@ impl RenderOnce for Slider {
                         theme.border
                     }))
                     .overflow_hidden()
+                    .when_some(gradient_def, |d, grad| {
+                        d.child(
+                            div().absolute().inset_0().child(
+                                canvas(
+                                    move |bounds, _, _| bounds,
+                                    move |bounds, _, window, _| {
+                                        crate::color_picker::paint_linear_gradient(
+                                            window,
+                                            bounds,
+                                            grad_radius,
+                                            &grad,
+                                        );
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                        )
+                    })
                     .child(
                         div()
-                            .h_full()
-                            .w(relative(ratio))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(fill_left))
+                            .w(relative(fill_width))
                             .rounded(px(theme.frame.radius_min))
-                            .bg(to_hsla(fill_color)),
+                            .bg(to_hsla(if has_gradient {
+                                theme.slider.thumb_bg.opacity(0.45)
+                            } else {
+                                fill_color
+                            })),
                     ),
             )
             .child(

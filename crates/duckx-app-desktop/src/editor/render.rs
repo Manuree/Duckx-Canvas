@@ -778,10 +778,20 @@ impl Render for Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         this.chrome.toggle_settings();
-                        if this.chrome.settings_open
-                            && this.themes.settings_tab == gpui_duckx::SettingsTab::AiProviders
-                        {
-                            this.maybe_auto_probe_ai_provider(cx);
+                        if this.chrome.settings_open {
+                            match this.themes.settings_tab {
+                                gpui_duckx::SettingsTab::Ai => {
+                                    this.maybe_auto_probe_ai_provider(cx);
+                                    this.refresh_models_plugins_snapshot();
+                                }
+                                gpui_duckx::SettingsTab::Addons => {
+                                    this.refresh_addons_from_disk(cx);
+                                    this.refresh_models_plugins_snapshot();
+                                    this.maybe_check_builtin_addons(cx);
+                                    this.maybe_probe_runtime_health(cx);
+                                }
+                                _ => {}
+                            }
                         }
                         cx.notify();
                     });
@@ -1176,6 +1186,26 @@ impl Render for Editor {
                             });
                         }
                     })
+                    .on_copy({
+                        let view = cx.entity();
+                        move |_, _, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.show_toast(SnackbarKind::Info, "Copied process log", cx);
+                            });
+                        }
+                    })
+                    .on_copy_all({
+                        let view = cx.entity();
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.show_toast(
+                                    SnackbarKind::Info,
+                                    "Copied all process logs",
+                                    cx,
+                                );
+                            });
+                        }
+                    })
                     .theme(theme.clone())
                     .density(density),
             );
@@ -1299,10 +1329,18 @@ impl Render for Editor {
                         move |tab, _, cx| {
                             view.update(cx, |this, cx| {
                                 this.themes.settings_tab = tab;
-                                if tab == gpui_duckx::SettingsTab::AiProviders {
-                                    this.maybe_auto_probe_ai_provider(cx);
-                                } else if tab == gpui_duckx::SettingsTab::ModelsPlugins {
-                                    this.refresh_models_plugins_snapshot();
+                                match tab {
+                                    gpui_duckx::SettingsTab::Ai => {
+                                        this.maybe_auto_probe_ai_provider(cx);
+                                        this.refresh_models_plugins_snapshot();
+                                    }
+                                    gpui_duckx::SettingsTab::Addons => {
+                                        this.refresh_addons_from_disk(cx);
+                                        this.refresh_models_plugins_snapshot();
+                                        this.maybe_check_builtin_addons(cx);
+                                        this.maybe_probe_runtime_health(cx);
+                                    }
+                                    _ => {}
                                 }
                                 cx.notify();
                             });

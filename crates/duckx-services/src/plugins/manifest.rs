@@ -121,7 +121,8 @@ pub struct PluginNodeSchema {
     pub type_id: String,
     /// Display title shown in Place Search (`Shift+A`) and on the `NodeCard` header.
     pub title: String,
-    /// Menu category (e.g. `"AI"`, `"OCR"`, `"Upscale"`).
+    /// Menu category (e.g. `"AI"`, `"OCR"`, `"Upscale"`). Supports `/` separators for nested
+    /// Add-ons submenus (e.g. `"AI/Upscale"`, `"Examples/Color"`).
     #[serde(default = "default_plugin_category")]
     pub category: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

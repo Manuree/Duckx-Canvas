@@ -854,6 +854,234 @@ fn configure_port_from_member(
         NodeParams::Filters { radius, .. } if socket == SocketKey::RADIUS => {
             set_num(port, *radius, 0.0, 64.0, 0.5, 1, "", true, false);
         }
+        NodeParams::Light(p) => match socket {
+            s if s == SocketKey::EXPOSURE => {
+                set_num(port, p.exposure, -5.0, 5.0, 0.05, 2, "EV", true, false)
+            }
+            s if s == SocketKey::CONTRAST => {
+                set_num(port, p.contrast, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::HIGHLIGHTS => {
+                set_num(port, p.highlights, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::SHADOWS => {
+                set_num(port, p.shadows, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::WHITES => {
+                set_num(port, p.whites, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::BLACKS => {
+                set_num(port, p.blacks, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::WhiteBalance(p) => match socket {
+            s if s == SocketKey::TEMPERATURE => {
+                set_num(port, p.temperature, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::TINT => {
+                set_num(port, p.tint, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::VIBRANCE => {
+                set_num(port, p.vibrance, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::SATURATION => {
+                set_num(port, p.saturation, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Presence(p) => match socket {
+            s if s == SocketKey::TEXTURE => {
+                set_num(port, p.texture, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::CLARITY => {
+                set_num(port, p.clarity, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::DEHAZE => {
+                set_num(port, p.dehaze, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Vignette(p) => match socket {
+            s if s == SocketKey::AMOUNT => {
+                set_num(port, p.amount, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::MIDPOINT => {
+                set_num(port, p.midpoint, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::ROUNDNESS => {
+                set_num(port, p.roundness, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::FEATHER => {
+                set_num(port, p.feather, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::HIGHLIGHTS => {
+                set_num(port, p.highlights, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::CENTER_X => {
+                set_num(port, p.center_x, 0.0, 1.0, 0.01, 2, "", true, false)
+            }
+            s if s == SocketKey::CENTER_Y => {
+                set_num(port, p.center_y, 0.0, 1.0, 0.01, 2, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::FilmGrain(p) => match socket {
+            s if s == SocketKey::AMOUNT => {
+                set_num(port, p.amount, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::SIZE => {
+                set_num(port, p.size, 1.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::ROUGHNESS => {
+                set_num(port, p.roughness, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::SEED => {
+                set_num(port, p.seed as f32, -9999.0, 9999.0, 1.0, 0, "", false, true)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Glow(p) => match socket {
+            s if s == SocketKey::AMOUNT => {
+                set_num(port, p.amount, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::THRESHOLD => {
+                set_num(port, p.threshold, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::RADIUS => {
+                set_num(port, p.radius, 1.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::SPREAD => {
+                set_num(port, p.spread, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::HALATION => {
+                set_num(port, p.halation, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::ToneCurve(p) if socket == SocketKey::STRENGTH => {
+            set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false);
+        }
+        NodeParams::ColorMixer(p) if socket == SocketKey::STRENGTH => {
+            set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false);
+        }
+        NodeParams::ColorGrading(p) => match socket {
+            s if s == SocketKey::BLENDING => {
+                set_num(port, p.blending, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::BALANCE => {
+                set_num(port, p.balance, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Sharpen(p) => match socket {
+            s if s == SocketKey::AMOUNT => {
+                set_num(port, p.amount, 0.0, 150.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::RADIUS => {
+                set_num(port, p.radius, 0.5, 5.0, 0.1, 1, "", true, false)
+            }
+            s if s == SocketKey::DETAIL => {
+                set_num(port, p.detail, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::MASKING => {
+                set_num(port, p.masking, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Denoise(p) => match socket {
+            s if s == SocketKey::LUMINANCE_NR => {
+                set_num(port, p.luminance, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::COLOR_NR => {
+                set_num(port, p.color, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::DETAIL => {
+                set_num(port, p.detail, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Lut3d(p) => match socket {
+            s if s == SocketKey::INTENSITY => {
+                set_num(port, p.intensity, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            s if s == SocketKey::STRENGTH => {
+                set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::CropStraighten(p) if socket == SocketKey::STRAIGHTEN => {
+            set_num(port, p.straighten, -45.0, 45.0, 0.1, 1, "°", true, false);
+        }
+        NodeParams::LensCorrection(p) => match socket {
+            s if s == SocketKey::DISTORTION => {
+                set_num(port, p.distortion, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::CHROMATIC_ABERRATION => {
+                set_num(port, p.chromatic_aberration, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::VERTICAL => {
+                set_num(port, p.vertical, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::HORIZONTAL => {
+                set_num(port, p.horizontal, -100.0, 100.0, 1.0, 0, "", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::Offset(p) => match socket {
+            s if s == SocketKey::OFFSET_X => {
+                set_num(port, p.offset_x, -4096.0, 4096.0, 1.0, 0, "px", false, false)
+            }
+            s if s == SocketKey::OFFSET_Y => {
+                set_num(port, p.offset_y, -4096.0, 4096.0, 1.0, 0, "px", false, false)
+            }
+            _ => {}
+        },
+        NodeParams::PhotoMask(p) => match socket {
+            s if s == SocketKey::FEATHER => {
+                set_num(port, p.feather, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::TOLERANCE => {
+                set_num(port, p.tolerance, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            s if s == SocketKey::SOFTNESS => {
+                set_num(port, p.softness, 0.0, 100.0, 1.0, 0, "", true, false)
+            }
+            _ => {}
+        },
+        NodeParams::BlackAndWhite(p) if socket == SocketKey::STRENGTH => {
+            set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false);
+        }
+        NodeParams::ColorCalibration(p) if socket == SocketKey::STRENGTH => {
+            set_num(port, p.strength, 0.0, 100.0, 1.0, 0, "%", true, false);
+        }
         NodeParams::ResizeImage { width, height, .. } => match socket {
             s if s == SocketKey::OUT_W => {
                 set_num(port, *width as f32, 1.0, 16_384.0, 1.0, 0, "", false, true)

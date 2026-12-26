@@ -147,7 +147,7 @@ pub fn render_process_manager(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec
         items.push(
             ProcessItem::new("node-eval", "Upscale Node #4")
                 .icon("alert-triangle")
-                .detail("Input socket disconnected")
+                .detail("Python plugin worker error: RuntimeError: operator torchvision::nms does not exist")
                 .status(ProcessStatus::Failed),
         );
     }
@@ -220,7 +220,7 @@ pub fn render_process_manager(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec
         ),
         section_card(
             "Floating Panel & Status Pill",
-            "ProcessManager shows indeterminate & determinate ProgressBars with per-task cancel/dismiss actions",
+            "ProcessManager shows indeterminate & determinate ProgressBars with per-task copy log, cancel, and dismiss actions",
             theme,
             density,
             stage,

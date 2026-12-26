@@ -31,6 +31,7 @@ impl Editor {
         self.scheduled.color_picker = None;
         self.nodes.param_context_menu = None;
         self.nodes.output_popover = None;
+        self.nodes.model_info_popover = None;
         self.nodes.flow.cancel();
         true
     }

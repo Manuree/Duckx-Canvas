@@ -10,7 +10,7 @@ description = "Headless domain services for Duckx Canvas (AI providers/translate
 [features]
 default = ["ai", "ocr", "copy-files", "plugins"]
 ai = ["dep:reqwest"]
-ocr = ["dep:ocrs", "dep:rten", "dep:reqwest", "dep:image"]
+ocr = ["dep:ocrs", "dep:rten", "dep:rten-tensor", "dep:sha2", "dep:reqwest", "dep:image"]
 copy-files = []
 plugins = ["dep:reqwest", "dep:zip"]
 
@@ -22,7 +22,9 @@ serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 ocrs = { version = "0.14", optional = true }
-rten = { version = "0.28", features = ["rten_format"], optional = true }
+rten = { version = "0.28", features = ["rten_format", "onnx_format"], optional = true }
+rten-tensor = { version = "0.28", optional = true }
+sha2 = { version = "0.11", optional = true }
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr", "tga", "hdr", "qoi", "pnm", "ff", "dds"], optional = true }
 
 [lints]

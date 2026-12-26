@@ -17,6 +17,7 @@ pub use client::{
 };
 #[allow(unused_imports)]
 pub use config::{
-    AiConfig, AiOcrPrefs, AiProviderKind, AiTranslatePrefs, KeySource, ModelTarget,
-    NATIVE_ENGINE_OCRS, OcrOutputMode, TOOL_OCR, TOOL_REMOVE_BG, TOOL_TRANSLATE, TOOL_UPSCALE,
+    AiConfig, AiOcrPrefs, AiProviderKind, AiTranslatePrefs, DEFAULT_NATIVE_OCR_ENGINE, KeySource,
+    ModelTarget, NATIVE_ENGINE_OCRS, NATIVE_ENGINE_OPENTHAI, NATIVE_ENGINE_PPOCRV6, OcrOutputMode,
+    TOOL_OCR, TOOL_REMOVE_BG, TOOL_TRANSLATE, TOOL_UPSCALE,
 };

@@ -26,6 +26,7 @@ pub mod object_bar;
 pub mod object_bar_items;
 pub mod process_manager;
 pub mod selection;
+pub mod shortcuts;
 pub mod theme_editor;
 pub mod title_bar;
 pub mod tool_dock;
@@ -78,9 +79,10 @@ pub use modals::{
     SettingsTab, UpdateStatusTone,
 };
 pub use models_plugins::{
-    ExtraModelPathProps, InstalledAddonProps, LoadedVramModelProps, ModelEntryProps,
-    ModelsPluginsEvent, ModelsPluginsEventCallback, ModelsPluginsPanel, ModelsPluginsProps,
-    ModelsPluginsSection, ToolBindingOption, ToolBindingProps, WorkflowPresetProps,
+    AddonHealthUi, AddonsPanel, AddonsSection, ExtraModelPathProps, InstalledAddonProps,
+    LoadedVramModelProps, ModelEntryProps, ModelsPluginsEvent, ModelsPluginsEventCallback,
+    ModelsPluginsPanel, ModelsPluginsProps, ModelsPluginsSection, PackageHealthUi,
+    RuntimePackageProps, ToolBindingOption, ToolBindingProps, WorkflowPresetProps,
 };
 pub use node_card::{NodeCard, NodeFlowState, NodeFrameResize};
 pub use node_fields::{
@@ -114,6 +116,7 @@ pub use process_manager::{ProcessItem, ProcessManager, ProcessStatus};
 pub use selection::{
     CanvasHandle, HandleShape, ScaleHandle, SelectionHandle, SelectionMarquee, SelectionOverlay,
 };
+pub use shortcuts::{ShortcutEntry, default_shortcuts};
 pub use theme_editor::{
     ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection, ThemeEditorStatus,
     ThemeListItem,

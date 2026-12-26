@@ -25,18 +25,22 @@ use zip::ZipArchive;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::data::{
-    AxialFringe, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit, BlendLayer,
-    BlendMode, BokehShape, ChannelMode, ClampMode, ColorRampColorMode, ColorRampHueInterpolation,
-    ColorRampInterpolation, ColorRampParams, ColorRampStop, CompareDataType, CompareOp,
-    CompareVecMode, CustomNodeData,
-    DEFAULT_COLOR_RAMP_FACTOR, DEFAULT_COMPARE_EPSILON, Document, FilterMode, GroupPort,
-    GroupPortNumberConfig, GroupPortValue, LensEffects, LogicOp, MapRangeInterpolation, MathOp,
-    NodeGroupData, NodeKind,
-    NodeParams, NodePayload, NoiseColorMode, NoiseDimension, NoiseFractal, NoiseKind, NoiseMetric,
-    NoiseParams, OutputSettings, Payload, PreviewResolution, RASTER_SCALE_DEFAULT, ResizeFilter,
-    ResizeFit, SocketDir, SocketKey, SocketType, TileSizeMode, VectorMathOp, VectorSpace,
-    VectorXyMode, WorleyFeature,
-    default_blend_layer_name, sanitize_compare_epsilon, sanitize_raster_scale,
+    AxialFringe, BlackAndWhiteParams, BlankBackground, BlankGradient, BlankGradientStop, BlankUnit,
+    BlendLayer, BlendMode, BokehShape, ChannelMode, ClampMode, ColorBand, ColorBandAdjust,
+    ColorCalibrationParams, ColorGradingParams, ColorMixerParams, ColorRampColorMode,
+    ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams, ColorRampStop,
+    ColorWheelAdjust, CompareDataType, CompareOp, CompareVecMode, CropAspect,
+    CropStraightenParams, CurveChannel, CustomNodeData, DEFAULT_COLOR_RAMP_FACTOR,
+    DEFAULT_COMPARE_EPSILON, DenoiseParams, Document, FilmGrainParams, FilterMode, GlowParams,
+    GradingWheelView, GroupPort, GroupPortNumberConfig, GroupPortValue, LensCorrectionParams,
+    LensEffects, LightParams, LogicOp, Lut3dParams, LutInterpolation, MapRangeInterpolation,
+    MathOp, NodeGroupData, NodeKind, NodeParams, NodePayload, NoiseColorMode, NoiseDimension,
+    NoiseFractal, NoiseKind, NoiseMetric, NoiseParams, OffsetParams, OffsetWrapMode,
+    OutputSettings, Payload, PhotoMaskMode, PhotoMaskParams, PresenceParams, PreviewResolution,
+    RASTER_SCALE_DEFAULT, ResizeFilter, ResizeFit, ScopeMode, ScopesParams, SharpenParams,
+    SocketDir, SocketKey, SocketType, TileSizeMode, ToneCurveParams, VectorMathOp, VectorSpace,
+    VectorXyMode, VignetteParams, WhiteBalanceParams, WorleyFeature, default_blend_layer_name,
+    default_curve_points, sanitize_compare_epsilon, sanitize_raster_scale,
 };
 use crate::io::{
     DocumentMeta, FileComicNode, FilePayload, IoError, SavedView, file_payload_into_payload,
@@ -611,6 +615,466 @@ pub(crate) struct V2FilterParams {
     pub(crate) radius: f32,
 }
 
+fn default_photo_strength() -> f32 {
+    100.0
+}
+fn default_photo_fifty() -> f32 {
+    50.0
+}
+fn default_photo_half() -> f32 {
+    0.5
+}
+fn default_photo_one() -> f32 {
+    1.0
+}
+fn default_grain_amount() -> f32 {
+    25.0
+}
+fn default_glow_amount() -> f32 {
+    30.0
+}
+fn default_glow_threshold() -> f32 {
+    65.0
+}
+fn default_glow_radius() -> f32 {
+    24.0
+}
+fn default_sharpen_amount() -> f32 {
+    40.0
+}
+fn default_sharpen_radius() -> f32 {
+    1.2
+}
+fn default_sharpen_detail() -> f32 {
+    25.0
+}
+fn default_denoise_color() -> f32 {
+    35.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_curve_channel() -> String {
+    "master".to_string()
+}
+fn default_color_band() -> String {
+    "red".to_string()
+}
+fn default_wheel_view() -> String {
+    "three_way".to_string()
+}
+fn default_lut_interp() -> String {
+    "tetrahedral".to_string()
+}
+fn default_crop_aspect() -> String {
+    "free".to_string()
+}
+fn default_wrap_mode() -> String {
+    "wrap_around".to_string()
+}
+fn default_mask_mode() -> String {
+    "linear_gradient".to_string()
+}
+fn default_scope_mode() -> String {
+    "histogram".to_string()
+}
+fn default_mask_radius() -> f32 {
+    0.35
+}
+fn default_range_min() -> f32 {
+    0.3
+}
+fn default_range_max() -> f32 {
+    0.8
+}
+fn default_falloff() -> f32 {
+    20.0
+}
+fn default_mask_g_b() -> f32 {
+    0.2
+}
+fn default_bw_tint_hue() -> f32 {
+    38.0
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2LightParams {
+    #[serde(default)]
+    pub(crate) exposure: f32,
+    #[serde(default)]
+    pub(crate) contrast: f32,
+    #[serde(default)]
+    pub(crate) highlights: f32,
+    #[serde(default)]
+    pub(crate) shadows: f32,
+    #[serde(default)]
+    pub(crate) whites: f32,
+    #[serde(default)]
+    pub(crate) blacks: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2WhiteBalanceParams {
+    #[serde(default)]
+    pub(crate) temperature: f32,
+    #[serde(default)]
+    pub(crate) tint: f32,
+    #[serde(default)]
+    pub(crate) vibrance: f32,
+    #[serde(default)]
+    pub(crate) saturation: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2PresenceParams {
+    #[serde(default)]
+    pub(crate) texture: f32,
+    #[serde(default)]
+    pub(crate) clarity: f32,
+    #[serde(default)]
+    pub(crate) dehaze: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2VignetteParams {
+    #[serde(default)]
+    pub(crate) amount: f32,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) midpoint: f32,
+    #[serde(default)]
+    pub(crate) roundness: f32,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) feather: f32,
+    #[serde(default)]
+    pub(crate) highlights: f32,
+    #[serde(default = "default_photo_half")]
+    pub(crate) center_x: f32,
+    #[serde(default = "default_photo_half")]
+    pub(crate) center_y: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2FilmGrainParams {
+    #[serde(default = "default_grain_amount")]
+    pub(crate) amount: f32,
+    #[serde(default = "default_grain_amount")]
+    pub(crate) size: f32,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) roughness: f32,
+    #[serde(default)]
+    pub(crate) chromatic: bool,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) shadow_weight: f32,
+    #[serde(default)]
+    pub(crate) seed: i32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2GlowParams {
+    #[serde(default = "default_glow_amount")]
+    pub(crate) amount: f32,
+    #[serde(default = "default_glow_threshold")]
+    pub(crate) threshold: f32,
+    #[serde(default = "default_glow_radius")]
+    pub(crate) radius: f32,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) spread: f32,
+    #[serde(default)]
+    pub(crate) halation: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ToneCurveParams {
+    #[serde(default = "default_curve_channel")]
+    pub(crate) active_channel: String,
+    #[serde(default = "default_curve_points")]
+    pub(crate) master: Vec<[f32; 2]>,
+    #[serde(default = "default_curve_points")]
+    pub(crate) red: Vec<[f32; 2]>,
+    #[serde(default = "default_curve_points")]
+    pub(crate) green: Vec<[f32; 2]>,
+    #[serde(default = "default_curve_points")]
+    pub(crate) blue: Vec<[f32; 2]>,
+    #[serde(default = "default_curve_points")]
+    pub(crate) luma: Vec<[f32; 2]>,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorBandAdjust {
+    #[serde(default)]
+    pub(crate) hue: f32,
+    #[serde(default)]
+    pub(crate) saturation: f32,
+    #[serde(default)]
+    pub(crate) luminance: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorMixerParams {
+    #[serde(default = "default_color_band")]
+    pub(crate) active_band: String,
+    #[serde(default)]
+    pub(crate) bands: [V2ColorBandAdjust; 8],
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorWheelAdjust {
+    #[serde(default)]
+    pub(crate) hue: f32,
+    #[serde(default)]
+    pub(crate) saturation: f32,
+    #[serde(default)]
+    pub(crate) luminance: f32,
+    #[serde(default = "default_true")]
+    pub(crate) enabled: bool,
+}
+
+impl Default for V2ColorWheelAdjust {
+    fn default() -> Self {
+        Self {
+            hue: 0.0,
+            saturation: 0.0,
+            luminance: 0.0,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorGradingParams {
+    #[serde(default = "default_wheel_view")]
+    pub(crate) view_mode: String,
+    #[serde(default)]
+    pub(crate) shadows: V2ColorWheelAdjust,
+    #[serde(default)]
+    pub(crate) midtones: V2ColorWheelAdjust,
+    #[serde(default)]
+    pub(crate) highlights: V2ColorWheelAdjust,
+    #[serde(default)]
+    pub(crate) global: V2ColorWheelAdjust,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) blending: f32,
+    #[serde(default)]
+    pub(crate) balance: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2SharpenParams {
+    #[serde(default = "default_sharpen_amount")]
+    pub(crate) amount: f32,
+    #[serde(default = "default_sharpen_radius")]
+    pub(crate) radius: f32,
+    #[serde(default = "default_sharpen_detail")]
+    pub(crate) detail: f32,
+    #[serde(default)]
+    pub(crate) masking: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2DenoiseParams {
+    #[serde(default = "default_grain_amount")]
+    pub(crate) luminance: f32,
+    #[serde(default = "default_denoise_color")]
+    pub(crate) color: f32,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) detail: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2Lut3dParams {
+    #[serde(default)]
+    pub(crate) path: String,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) intensity: f32,
+    #[serde(default = "default_lut_interp")]
+    pub(crate) interpolation: String,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2CropStraightenParams {
+    #[serde(default = "default_crop_aspect")]
+    pub(crate) aspect: String,
+    #[serde(default)]
+    pub(crate) left: f32,
+    #[serde(default)]
+    pub(crate) top: f32,
+    #[serde(default = "default_photo_one")]
+    pub(crate) right: f32,
+    #[serde(default = "default_photo_one")]
+    pub(crate) bottom: f32,
+    #[serde(default)]
+    pub(crate) straighten: f32,
+    #[serde(default)]
+    pub(crate) flip_h: bool,
+    #[serde(default)]
+    pub(crate) flip_v: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2LensCorrectionParams {
+    #[serde(default)]
+    pub(crate) distortion: f32,
+    #[serde(default)]
+    pub(crate) chromatic_aberration: f32,
+    #[serde(default)]
+    pub(crate) defringe_purple: f32,
+    #[serde(default)]
+    pub(crate) vertical: f32,
+    #[serde(default)]
+    pub(crate) horizontal: f32,
+    #[serde(default = "default_true")]
+    pub(crate) auto_crop: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2OffsetParams {
+    #[serde(default)]
+    pub(crate) offset_x: f32,
+    #[serde(default)]
+    pub(crate) offset_y: f32,
+    #[serde(default = "default_wrap_mode")]
+    pub(crate) wrap_mode: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2PhotoMaskParams {
+    #[serde(default = "default_mask_mode")]
+    pub(crate) mode: String,
+    #[serde(default = "default_photo_half")]
+    pub(crate) start_x: f32,
+    #[serde(default)]
+    pub(crate) start_y: f32,
+    #[serde(default = "default_photo_half")]
+    pub(crate) end_x: f32,
+    #[serde(default = "default_photo_one")]
+    pub(crate) end_y: f32,
+    #[serde(default = "default_photo_half")]
+    pub(crate) center_x: f32,
+    #[serde(default = "default_photo_half")]
+    pub(crate) center_y: f32,
+    #[serde(default = "default_mask_radius")]
+    pub(crate) radius_x: f32,
+    #[serde(default = "default_mask_radius")]
+    pub(crate) radius_y: f32,
+    #[serde(default = "default_photo_fifty")]
+    pub(crate) feather: f32,
+    #[serde(default = "default_range_min")]
+    pub(crate) range_min: f32,
+    #[serde(default = "default_range_max")]
+    pub(crate) range_max: f32,
+    #[serde(default = "default_falloff")]
+    pub(crate) falloff: f32,
+    #[serde(default = "default_photo_one")]
+    pub(crate) target_r: f32,
+    #[serde(default = "default_mask_g_b")]
+    pub(crate) target_g: f32,
+    #[serde(default = "default_mask_g_b")]
+    pub(crate) target_b: f32,
+    #[serde(default = "default_grain_amount")]
+    pub(crate) tolerance: f32,
+    #[serde(default = "default_grain_amount")]
+    pub(crate) softness: f32,
+    #[serde(default)]
+    pub(crate) invert: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2BlackAndWhiteParams {
+    #[serde(default)]
+    pub(crate) red: f32,
+    #[serde(default)]
+    pub(crate) orange: f32,
+    #[serde(default)]
+    pub(crate) yellow: f32,
+    #[serde(default)]
+    pub(crate) green: f32,
+    #[serde(default)]
+    pub(crate) aqua: f32,
+    #[serde(default)]
+    pub(crate) blue: f32,
+    #[serde(default)]
+    pub(crate) purple: f32,
+    #[serde(default)]
+    pub(crate) magenta: f32,
+    #[serde(default)]
+    pub(crate) tint_amount: f32,
+    #[serde(default = "default_bw_tint_hue")]
+    pub(crate) tint_hue: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ColorCalibrationParams {
+    #[serde(default)]
+    pub(crate) shadow_tint: f32,
+    #[serde(default)]
+    pub(crate) red_hue: f32,
+    #[serde(default)]
+    pub(crate) red_sat: f32,
+    #[serde(default)]
+    pub(crate) green_hue: f32,
+    #[serde(default)]
+    pub(crate) green_sat: f32,
+    #[serde(default)]
+    pub(crate) blue_hue: f32,
+    #[serde(default)]
+    pub(crate) blue_sat: f32,
+    #[serde(default = "default_photo_strength")]
+    pub(crate) strength: f32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ScopesParams {
+    #[serde(default = "default_scope_mode")]
+    pub(crate) mode: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct V2ResizeParams {
@@ -943,9 +1407,7 @@ fn default_blend_opacity() -> f32 {
     100.0
 }
 
-fn default_true() -> bool {
-    true
-}
+
 
 fn is_true(value: &bool) -> bool {
     *value
@@ -1386,6 +1848,256 @@ pub(crate) fn node_to_serde_parts(
                 radius: *radius,
             })
             .expect("serialize filters"),
+            None,
+        ),
+        NodeParams::Light(p) => (
+            serde_json::to_value(V2LightParams {
+                exposure: p.exposure,
+                contrast: p.contrast,
+                highlights: p.highlights,
+                shadows: p.shadows,
+                whites: p.whites,
+                blacks: p.blacks,
+                strength: p.strength,
+            })
+            .expect("serialize light"),
+            None,
+        ),
+        NodeParams::WhiteBalance(p) => (
+            serde_json::to_value(V2WhiteBalanceParams {
+                temperature: p.temperature,
+                tint: p.tint,
+                vibrance: p.vibrance,
+                saturation: p.saturation,
+                strength: p.strength,
+            })
+            .expect("serialize white_balance"),
+            None,
+        ),
+        NodeParams::Presence(p) => (
+            serde_json::to_value(V2PresenceParams {
+                texture: p.texture,
+                clarity: p.clarity,
+                dehaze: p.dehaze,
+                strength: p.strength,
+            })
+            .expect("serialize presence"),
+            None,
+        ),
+        NodeParams::Vignette(p) => (
+            serde_json::to_value(V2VignetteParams {
+                amount: p.amount,
+                midpoint: p.midpoint,
+                roundness: p.roundness,
+                feather: p.feather,
+                highlights: p.highlights,
+                center_x: p.center_x,
+                center_y: p.center_y,
+                strength: p.strength,
+            })
+            .expect("serialize vignette"),
+            None,
+        ),
+        NodeParams::FilmGrain(p) => (
+            serde_json::to_value(V2FilmGrainParams {
+                amount: p.amount,
+                size: p.size,
+                roughness: p.roughness,
+                chromatic: p.chromatic,
+                shadow_weight: p.shadow_weight,
+                seed: p.seed,
+                strength: p.strength,
+            })
+            .expect("serialize film_grain"),
+            None,
+        ),
+        NodeParams::Glow(p) => (
+            serde_json::to_value(V2GlowParams {
+                amount: p.amount,
+                threshold: p.threshold,
+                radius: p.radius,
+                spread: p.spread,
+                halation: p.halation,
+                strength: p.strength,
+            })
+            .expect("serialize glow"),
+            None,
+        ),
+        NodeParams::ToneCurve(p) => (
+            serde_json::to_value(V2ToneCurveParams {
+                active_channel: p.active_channel.as_str().to_string(),
+                master: p.master.clone(),
+                red: p.red.clone(),
+                green: p.green.clone(),
+                blue: p.blue.clone(),
+                luma: p.luma.clone(),
+                strength: p.strength,
+            })
+            .expect("serialize tone_curve"),
+            None,
+        ),
+        NodeParams::ColorMixer(p) => (
+            serde_json::to_value(V2ColorMixerParams {
+                active_band: p.active_band.as_str().to_string(),
+                bands: p.bands.map(|b| V2ColorBandAdjust {
+                    hue: b.hue,
+                    saturation: b.saturation,
+                    luminance: b.luminance,
+                }),
+                strength: p.strength,
+            })
+            .expect("serialize color_mixer"),
+            None,
+        ),
+        NodeParams::ColorGrading(p) => {
+            let w = |a: ColorWheelAdjust| V2ColorWheelAdjust {
+                hue: a.hue,
+                saturation: a.saturation,
+                luminance: a.luminance,
+                enabled: a.enabled,
+            };
+            (
+                serde_json::to_value(V2ColorGradingParams {
+                    view_mode: p.view_mode.as_str().to_string(),
+                    shadows: w(p.shadows),
+                    midtones: w(p.midtones),
+                    highlights: w(p.highlights),
+                    global: w(p.global),
+                    blending: p.blending,
+                    balance: p.balance,
+                    strength: p.strength,
+                })
+                .expect("serialize color_grading"),
+                None,
+            )
+        }
+        NodeParams::Sharpen(p) => (
+            serde_json::to_value(V2SharpenParams {
+                amount: p.amount,
+                radius: p.radius,
+                detail: p.detail,
+                masking: p.masking,
+                strength: p.strength,
+            })
+            .expect("serialize sharpen"),
+            None,
+        ),
+        NodeParams::Denoise(p) => (
+            serde_json::to_value(V2DenoiseParams {
+                luminance: p.luminance,
+                color: p.color,
+                detail: p.detail,
+                strength: p.strength,
+            })
+            .expect("serialize denoise"),
+            None,
+        ),
+        NodeParams::Lut3d(p) => (
+            serde_json::to_value(V2Lut3dParams {
+                path: p.path.clone(),
+                intensity: p.intensity,
+                interpolation: p.interpolation.as_str().to_string(),
+                strength: p.strength,
+            })
+            .expect("serialize lut_3d"),
+            None,
+        ),
+        NodeParams::CropStraighten(p) => (
+            serde_json::to_value(V2CropStraightenParams {
+                aspect: p.aspect.as_str().to_string(),
+                left: p.left,
+                top: p.top,
+                right: p.right,
+                bottom: p.bottom,
+                straighten: p.straighten,
+                flip_h: p.flip_h,
+                flip_v: p.flip_v,
+            })
+            .expect("serialize crop_straighten"),
+            None,
+        ),
+        NodeParams::LensCorrection(p) => (
+            serde_json::to_value(V2LensCorrectionParams {
+                distortion: p.distortion,
+                chromatic_aberration: p.chromatic_aberration,
+                defringe_purple: p.defringe_purple,
+                vertical: p.vertical,
+                horizontal: p.horizontal,
+                auto_crop: p.auto_crop,
+            })
+            .expect("serialize lens_correction"),
+            None,
+        ),
+        NodeParams::Offset(p) => (
+            serde_json::to_value(V2OffsetParams {
+                offset_x: p.offset_x,
+                offset_y: p.offset_y,
+                wrap_mode: p.wrap_mode.as_str().to_string(),
+            })
+            .expect("serialize offset"),
+            None,
+        ),
+        NodeParams::PhotoMask(p) => (
+            serde_json::to_value(V2PhotoMaskParams {
+                mode: p.mode.as_str().to_string(),
+                start_x: p.start_x,
+                start_y: p.start_y,
+                end_x: p.end_x,
+                end_y: p.end_y,
+                center_x: p.center_x,
+                center_y: p.center_y,
+                radius_x: p.radius_x,
+                radius_y: p.radius_y,
+                feather: p.feather,
+                range_min: p.range_min,
+                range_max: p.range_max,
+                falloff: p.falloff,
+                target_r: p.target_r,
+                target_g: p.target_g,
+                target_b: p.target_b,
+                tolerance: p.tolerance,
+                softness: p.softness,
+                invert: p.invert,
+            })
+            .expect("serialize photo_mask"),
+            None,
+        ),
+        NodeParams::BlackAndWhite(p) => (
+            serde_json::to_value(V2BlackAndWhiteParams {
+                red: p.red,
+                orange: p.orange,
+                yellow: p.yellow,
+                green: p.green,
+                aqua: p.aqua,
+                blue: p.blue,
+                purple: p.purple,
+                magenta: p.magenta,
+                tint_amount: p.tint_amount,
+                tint_hue: p.tint_hue,
+                strength: p.strength,
+            })
+            .expect("serialize black_and_white"),
+            None,
+        ),
+        NodeParams::ColorCalibration(p) => (
+            serde_json::to_value(V2ColorCalibrationParams {
+                shadow_tint: p.shadow_tint,
+                red_hue: p.red_hue,
+                red_sat: p.red_sat,
+                green_hue: p.green_hue,
+                green_sat: p.green_sat,
+                blue_hue: p.blue_hue,
+                blue_sat: p.blue_sat,
+                strength: p.strength,
+            })
+            .expect("serialize color_calibration"),
+            None,
+        ),
+        NodeParams::Scopes(p) => (
+            serde_json::to_value(V2ScopesParams {
+                mode: p.mode.as_str().to_string(),
+            })
+            .expect("serialize scopes"),
             None,
         ),
         NodeParams::ResizeImage {
@@ -1878,6 +2590,249 @@ pub(crate) fn node_from_serde_parts(
                 filter,
                 radius: p.radius,
             }
+        }
+        NodeKind::Light => {
+            let p: V2LightParams = serde_json::from_value(params_val)?;
+            NodeParams::Light(LightParams {
+                exposure: p.exposure,
+                contrast: p.contrast,
+                highlights: p.highlights,
+                shadows: p.shadows,
+                whites: p.whites,
+                blacks: p.blacks,
+                strength: p.strength,
+            })
+        }
+        NodeKind::WhiteBalance => {
+            let p: V2WhiteBalanceParams = serde_json::from_value(params_val)?;
+            NodeParams::WhiteBalance(WhiteBalanceParams {
+                temperature: p.temperature,
+                tint: p.tint,
+                vibrance: p.vibrance,
+                saturation: p.saturation,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Presence => {
+            let p: V2PresenceParams = serde_json::from_value(params_val)?;
+            NodeParams::Presence(PresenceParams {
+                texture: p.texture,
+                clarity: p.clarity,
+                dehaze: p.dehaze,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Vignette => {
+            let p: V2VignetteParams = serde_json::from_value(params_val)?;
+            NodeParams::Vignette(VignetteParams {
+                amount: p.amount,
+                midpoint: p.midpoint,
+                roundness: p.roundness,
+                feather: p.feather,
+                highlights: p.highlights,
+                center_x: p.center_x,
+                center_y: p.center_y,
+                strength: p.strength,
+            })
+        }
+        NodeKind::FilmGrain => {
+            let p: V2FilmGrainParams = serde_json::from_value(params_val)?;
+            NodeParams::FilmGrain(FilmGrainParams {
+                amount: p.amount,
+                size: p.size,
+                roughness: p.roughness,
+                chromatic: p.chromatic,
+                shadow_weight: p.shadow_weight,
+                seed: p.seed,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Glow => {
+            let p: V2GlowParams = serde_json::from_value(params_val)?;
+            NodeParams::Glow(GlowParams {
+                amount: p.amount,
+                threshold: p.threshold,
+                radius: p.radius,
+                spread: p.spread,
+                halation: p.halation,
+                strength: p.strength,
+            })
+        }
+        NodeKind::ToneCurve => {
+            let p: V2ToneCurveParams = serde_json::from_value(params_val)?;
+            let active_channel = CurveChannel::parse(&p.active_channel)
+                .ok_or(IoError::Invalid("unknown curve channel"))?;
+            NodeParams::ToneCurve(ToneCurveParams {
+                active_channel,
+                master: p.master,
+                red: p.red,
+                green: p.green,
+                blue: p.blue,
+                luma: p.luma,
+                strength: p.strength,
+            })
+        }
+        NodeKind::ColorMixer => {
+            let p: V2ColorMixerParams = serde_json::from_value(params_val)?;
+            let active_band =
+                ColorBand::parse(&p.active_band).ok_or(IoError::Invalid("unknown color band"))?;
+            NodeParams::ColorMixer(ColorMixerParams {
+                active_band,
+                bands: p.bands.map(|b| ColorBandAdjust {
+                    hue: b.hue,
+                    saturation: b.saturation,
+                    luminance: b.luminance,
+                }),
+                strength: p.strength,
+            })
+        }
+        NodeKind::ColorGrading => {
+            let p: V2ColorGradingParams = serde_json::from_value(params_val)?;
+            let view_mode = GradingWheelView::parse(&p.view_mode)
+                .ok_or(IoError::Invalid("unknown grading view mode"))?;
+            let w = |a: V2ColorWheelAdjust| ColorWheelAdjust {
+                hue: a.hue,
+                saturation: a.saturation,
+                luminance: a.luminance,
+                enabled: a.enabled,
+            };
+            NodeParams::ColorGrading(ColorGradingParams {
+                view_mode,
+                shadows: w(p.shadows),
+                midtones: w(p.midtones),
+                highlights: w(p.highlights),
+                global: w(p.global),
+                blending: p.blending,
+                balance: p.balance,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Sharpen => {
+            let p: V2SharpenParams = serde_json::from_value(params_val)?;
+            NodeParams::Sharpen(SharpenParams {
+                amount: p.amount,
+                radius: p.radius,
+                detail: p.detail,
+                masking: p.masking,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Denoise => {
+            let p: V2DenoiseParams = serde_json::from_value(params_val)?;
+            NodeParams::Denoise(DenoiseParams {
+                luminance: p.luminance,
+                color: p.color,
+                detail: p.detail,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Lut3d => {
+            let p: V2Lut3dParams = serde_json::from_value(params_val)?;
+            let interpolation = LutInterpolation::parse(&p.interpolation)
+                .ok_or(IoError::Invalid("unknown lut interpolation"))?;
+            NodeParams::Lut3d(Lut3dParams {
+                path: p.path,
+                intensity: p.intensity,
+                interpolation,
+                strength: p.strength,
+            })
+        }
+        NodeKind::CropStraighten => {
+            let p: V2CropStraightenParams = serde_json::from_value(params_val)?;
+            let aspect =
+                CropAspect::parse(&p.aspect).ok_or(IoError::Invalid("unknown crop aspect"))?;
+            NodeParams::CropStraighten(CropStraightenParams {
+                aspect,
+                left: p.left,
+                top: p.top,
+                right: p.right,
+                bottom: p.bottom,
+                straighten: p.straighten,
+                flip_h: p.flip_h,
+                flip_v: p.flip_v,
+            })
+        }
+        NodeKind::LensCorrection => {
+            let p: V2LensCorrectionParams = serde_json::from_value(params_val)?;
+            NodeParams::LensCorrection(LensCorrectionParams {
+                distortion: p.distortion,
+                chromatic_aberration: p.chromatic_aberration,
+                defringe_purple: p.defringe_purple,
+                vertical: p.vertical,
+                horizontal: p.horizontal,
+                auto_crop: p.auto_crop,
+            })
+        }
+        NodeKind::Offset => {
+            let p: V2OffsetParams = serde_json::from_value(params_val)?;
+            let wrap_mode = OffsetWrapMode::parse(&p.wrap_mode)
+                .ok_or(IoError::Invalid("unknown offset wrap mode"))?;
+            NodeParams::Offset(OffsetParams {
+                offset_x: p.offset_x,
+                offset_y: p.offset_y,
+                wrap_mode,
+            })
+        }
+        NodeKind::PhotoMask => {
+            let p: V2PhotoMaskParams = serde_json::from_value(params_val)?;
+            let mode = PhotoMaskMode::parse(&p.mode)
+                .ok_or(IoError::Invalid("unknown photo mask mode"))?;
+            NodeParams::PhotoMask(PhotoMaskParams {
+                mode,
+                start_x: p.start_x,
+                start_y: p.start_y,
+                end_x: p.end_x,
+                end_y: p.end_y,
+                center_x: p.center_x,
+                center_y: p.center_y,
+                radius_x: p.radius_x,
+                radius_y: p.radius_y,
+                feather: p.feather,
+                range_min: p.range_min,
+                range_max: p.range_max,
+                falloff: p.falloff,
+                target_r: p.target_r,
+                target_g: p.target_g,
+                target_b: p.target_b,
+                tolerance: p.tolerance,
+                softness: p.softness,
+                invert: p.invert,
+            })
+        }
+        NodeKind::BlackAndWhite => {
+            let p: V2BlackAndWhiteParams = serde_json::from_value(params_val)?;
+            NodeParams::BlackAndWhite(BlackAndWhiteParams {
+                red: p.red,
+                orange: p.orange,
+                yellow: p.yellow,
+                green: p.green,
+                aqua: p.aqua,
+                blue: p.blue,
+                purple: p.purple,
+                magenta: p.magenta,
+                tint_amount: p.tint_amount,
+                tint_hue: p.tint_hue,
+                strength: p.strength,
+            })
+        }
+        NodeKind::ColorCalibration => {
+            let p: V2ColorCalibrationParams = serde_json::from_value(params_val)?;
+            NodeParams::ColorCalibration(ColorCalibrationParams {
+                shadow_tint: p.shadow_tint,
+                red_hue: p.red_hue,
+                red_sat: p.red_sat,
+                green_hue: p.green_hue,
+                green_sat: p.green_sat,
+                blue_hue: p.blue_hue,
+                blue_sat: p.blue_sat,
+                strength: p.strength,
+            })
+        }
+        NodeKind::Scopes => {
+            let p: V2ScopesParams = serde_json::from_value(params_val)?;
+            let mode =
+                ScopeMode::parse(&p.mode).ok_or(IoError::Invalid("unknown scope mode"))?;
+            NodeParams::Scopes(ScopesParams { mode })
         }
         NodeKind::ResizeImage => {
             let p: V2ResizeParams = serde_json::from_value(params_val)?;

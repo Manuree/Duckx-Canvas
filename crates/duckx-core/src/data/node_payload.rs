@@ -12,11 +12,21 @@ use super::bool_nodes::{
 use super::color_ramp::ColorRampParams;
 pub(crate) use super::math_nodes::{ClampMode, MapRangeInterpolation, MathOp, VectorMathOp, VectorSpace};
 use super::noise::NoiseParams;
+use super::photo_nodes::{
+    BlackAndWhiteParams, ColorCalibrationParams, ColorGradingParams, ColorMixerParams,
+    CropStraightenParams, DenoiseParams, FilmGrainParams, GlowParams, LensCorrectionParams,
+    LightParams, Lut3dParams, OffsetParams, PhotoMaskParams, PresenceParams, ScopesParams,
+    SharpenParams, ToneCurveParams, VignetteParams, WhiteBalanceParams,
+};
 use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
 
 /// Toolbar subcategory grouping for nested flyout menus under a [`NodeCategory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeSubcategory {
+    ColorTone,
+    DetailEffects,
+    GeometryLens,
+    CompositeMatte,
     MathScalar,
     Vector,
     BooleanLogic,
@@ -25,6 +35,10 @@ pub enum NodeSubcategory {
 impl NodeSubcategory {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ColorTone => "color_tone",
+            Self::DetailEffects => "detail_effects",
+            Self::GeometryLens => "geometry_lens",
+            Self::CompositeMatte => "composite_matte",
             Self::MathScalar => "math_scalar",
             Self::Vector => "vector",
             Self::BooleanLogic => "boolean_logic",
@@ -33,6 +47,10 @@ impl NodeSubcategory {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::ColorTone => "Color & Tone",
+            Self::DetailEffects => "Detail & Effects",
+            Self::GeometryLens => "Geometry & Lens",
+            Self::CompositeMatte => "Composite & Matte",
             Self::MathScalar => "Math",
             Self::Vector => "Vector",
             Self::BooleanLogic => "Boolean & Logic",
@@ -41,6 +59,10 @@ impl NodeSubcategory {
 
     pub const fn icon(self) -> &'static str {
         match self {
+            Self::ColorTone => "palette",
+            Self::DetailEffects => "sparkles",
+            Self::GeometryLens => "crop",
+            Self::CompositeMatte => "stack-2",
             Self::MathScalar => "math-function",
             Self::Vector => "vector-triangle",
             Self::BooleanLogic => "git-branch",
@@ -91,6 +113,12 @@ impl NodeCategory {
 
     pub const fn subcategories(self) -> &'static [NodeSubcategory] {
         match self {
+            Self::ImageProcessing => &[
+                NodeSubcategory::ColorTone,
+                NodeSubcategory::DetailEffects,
+                NodeSubcategory::GeometryLens,
+                NodeSubcategory::CompositeMatte,
+            ],
             Self::Math => &[
                 NodeSubcategory::MathScalar,
                 NodeSubcategory::Vector,
@@ -226,10 +254,13 @@ pub enum FilterMode {
     Sobel,
     Laplace,
     EdgeDetect,
+    HighPass,
+    Maximum,
+    Minimum,
 }
 
 impl FilterMode {
-    pub const ALL: [FilterMode; 7] = [
+    pub const ALL: [FilterMode; 10] = [
         FilterMode::GaussianBlur,
         FilterMode::BoxBlur,
         FilterMode::Sharpen,
@@ -237,6 +268,9 @@ impl FilterMode {
         FilterMode::Sobel,
         FilterMode::Laplace,
         FilterMode::EdgeDetect,
+        FilterMode::HighPass,
+        FilterMode::Maximum,
+        FilterMode::Minimum,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -248,6 +282,9 @@ impl FilterMode {
             Self::Sobel => "sobel",
             Self::Laplace => "laplace",
             Self::EdgeDetect => "edge_detect",
+            Self::HighPass => "high_pass",
+            Self::Maximum => "maximum",
+            Self::Minimum => "minimum",
         }
     }
 
@@ -260,6 +297,9 @@ impl FilterMode {
             "sobel" => Some(Self::Sobel),
             "laplace" => Some(Self::Laplace),
             "edge_detect" => Some(Self::EdgeDetect),
+            "high_pass" => Some(Self::HighPass),
+            "maximum" => Some(Self::Maximum),
+            "minimum" => Some(Self::Minimum),
             _ => None,
         }
     }
@@ -273,6 +313,9 @@ impl FilterMode {
             Self::Sobel => "Sobel",
             Self::Laplace => "Laplace",
             Self::EdgeDetect => "Edge Detect",
+            Self::HighPass => "High Pass",
+            Self::Maximum => "Maximum",
+            Self::Minimum => "Minimum",
         }
     }
 }
@@ -1011,23 +1054,45 @@ pub enum NodeKind {
     ImageInput,
     Blank,
     Color,
-    // Image Processing
+    // Image Processing — Color & Tone
+    Light,
+    WhiteBalance,
+    ToneCurve,
+    ColorMixer,
+    ColorGrading,
+    ColorCalibration,
+    BlackAndWhite,
+    Lut3d,
     ColorRamp,
     Invert,
     Levels,
-    Channels,
     Hsl,
     Threshold,
-    ChromaKey,
+    // Image Processing — Detail & Effects
+    Presence,
+    Sharpen,
+    Denoise,
+    Vignette,
+    FilmGrain,
+    Glow,
+    DepthOfField,
     Filters,
+    Noise,
+    // Image Processing — Geometry & Lens
+    CropStraighten,
+    LensCorrection,
+    Offset,
     ResizeImage,
-    BlendingEffect,
-    Mix,
     Transform,
     Tile,
-    DepthOfField,
-    Noise,
+    // Image Processing — Composite & Matte
+    BlendingEffect,
+    Mix,
+    ChromaKey,
+    Channels,
+    PhotoMask,
     Rasterize,
+    Scopes,
     // Path
     CreateOutline,
     FillStroke,
@@ -1055,31 +1120,56 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 36] = [
+    pub const ALL: [NodeKind; 55] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
         NodeKind::ImageInput,
         NodeKind::Blank,
         NodeKind::Color,
+        // Color & Tone
+        NodeKind::Light,
+        NodeKind::WhiteBalance,
+        NodeKind::ToneCurve,
+        NodeKind::ColorMixer,
+        NodeKind::ColorGrading,
+        NodeKind::ColorCalibration,
+        NodeKind::BlackAndWhite,
+        NodeKind::Lut3d,
         NodeKind::ColorRamp,
         NodeKind::Invert,
         NodeKind::Levels,
-        NodeKind::Channels,
         NodeKind::Hsl,
         NodeKind::Threshold,
-        NodeKind::ChromaKey,
+        // Detail & Effects
+        NodeKind::Presence,
+        NodeKind::Sharpen,
+        NodeKind::Denoise,
+        NodeKind::Vignette,
+        NodeKind::FilmGrain,
+        NodeKind::Glow,
+        NodeKind::DepthOfField,
         NodeKind::Filters,
+        NodeKind::Noise,
+        // Geometry & Lens
+        NodeKind::CropStraighten,
+        NodeKind::LensCorrection,
+        NodeKind::Offset,
         NodeKind::ResizeImage,
-        NodeKind::BlendingEffect,
-        NodeKind::Mix,
         NodeKind::Transform,
         NodeKind::Tile,
-        NodeKind::DepthOfField,
-        NodeKind::Noise,
+        // Composite & Matte
+        NodeKind::BlendingEffect,
+        NodeKind::Mix,
+        NodeKind::ChromaKey,
+        NodeKind::Channels,
+        NodeKind::PhotoMask,
         NodeKind::Rasterize,
+        NodeKind::Scopes,
+        // Path
         NodeKind::CreateOutline,
         NodeKind::FillStroke,
+        // Math & Logic
         NodeKind::Math,
         NodeKind::VectorMath,
         NodeKind::MapRange,
@@ -1090,6 +1180,7 @@ impl NodeKind {
         NodeKind::Logic,
         NodeKind::Compare,
         NodeKind::IfElse,
+        // Utilities
         NodeKind::NodeGroup,
         NodeKind::Reroute,
     ];
@@ -1106,6 +1197,41 @@ impl NodeKind {
 
     pub const fn subcategory(self) -> Option<NodeSubcategory> {
         match self {
+            Self::Light
+            | Self::WhiteBalance
+            | Self::ToneCurve
+            | Self::ColorMixer
+            | Self::ColorGrading
+            | Self::ColorCalibration
+            | Self::BlackAndWhite
+            | Self::Lut3d
+            | Self::ColorRamp
+            | Self::Invert
+            | Self::Levels
+            | Self::Hsl
+            | Self::Threshold => Some(NodeSubcategory::ColorTone),
+            Self::Presence
+            | Self::Sharpen
+            | Self::Denoise
+            | Self::Vignette
+            | Self::FilmGrain
+            | Self::Glow
+            | Self::DepthOfField
+            | Self::Filters
+            | Self::Noise => Some(NodeSubcategory::DetailEffects),
+            Self::CropStraighten
+            | Self::LensCorrection
+            | Self::Offset
+            | Self::ResizeImage
+            | Self::Transform
+            | Self::Tile => Some(NodeSubcategory::GeometryLens),
+            Self::BlendingEffect
+            | Self::Mix
+            | Self::ChromaKey
+            | Self::Channels
+            | Self::PhotoMask
+            | Self::Rasterize
+            | Self::Scopes => Some(NodeSubcategory::CompositeMatte),
             Self::Math | Self::MapRange | Self::Clamp | Self::Sum => {
                 Some(NodeSubcategory::MathScalar)
             }
@@ -1125,14 +1251,31 @@ impl NodeKind {
             | Self::ImageInput
             | Self::Blank
             | Self::Color => NodeCategory::InputOutput,
-            Self::ColorRamp
+            Self::Light
+            | Self::WhiteBalance
+            | Self::ToneCurve
+            | Self::ColorMixer
+            | Self::ColorGrading
+            | Self::ColorCalibration
+            | Self::BlackAndWhite
+            | Self::Lut3d
+            | Self::ColorRamp
             | Self::Invert
             | Self::Levels
             | Self::Channels
             | Self::Hsl
             | Self::Threshold
+            | Self::Presence
+            | Self::Sharpen
+            | Self::Denoise
+            | Self::Vignette
+            | Self::FilmGrain
+            | Self::Glow
             | Self::ChromaKey
             | Self::Filters
+            | Self::CropStraighten
+            | Self::LensCorrection
+            | Self::Offset
             | Self::ResizeImage
             | Self::BlendingEffect
             | Self::Mix
@@ -1140,7 +1283,9 @@ impl NodeKind {
             | Self::Tile
             | Self::DepthOfField
             | Self::Noise
-            | Self::Rasterize => NodeCategory::ImageProcessing,
+            | Self::PhotoMask
+            | Self::Rasterize
+            | Self::Scopes => NodeCategory::ImageProcessing,
             Self::CreateOutline | Self::FillStroke => NodeCategory::Path,
             Self::Math
             | Self::VectorMath
@@ -1165,14 +1310,31 @@ impl NodeKind {
             Self::ImageInput => "image_input",
             Self::Blank => "blank",
             Self::Color => "color",
+            Self::Light => "light",
+            Self::WhiteBalance => "white_balance",
+            Self::ToneCurve => "tone_curve",
+            Self::ColorMixer => "color_mixer",
+            Self::ColorGrading => "color_grading",
+            Self::ColorCalibration => "color_calibration",
+            Self::BlackAndWhite => "black_and_white",
+            Self::Lut3d => "lut_3d",
             Self::ColorRamp => "color_ramp",
             Self::Invert => "invert",
             Self::Levels => "levels",
             Self::Channels => "channels",
             Self::Hsl => "hsl",
             Self::Threshold => "threshold",
+            Self::Presence => "presence",
+            Self::Sharpen => "sharpen",
+            Self::Denoise => "denoise",
+            Self::Vignette => "vignette",
+            Self::FilmGrain => "film_grain",
+            Self::Glow => "glow",
             Self::ChromaKey => "chroma_key",
             Self::Filters => "filters",
+            Self::CropStraighten => "crop_straighten",
+            Self::LensCorrection => "lens_correction",
+            Self::Offset => "offset",
             Self::ResizeImage => "resize_image",
             Self::BlendingEffect => "blending_effect",
             Self::Mix => "mix",
@@ -1180,7 +1342,9 @@ impl NodeKind {
             Self::Tile => "tile",
             Self::DepthOfField => "depth_of_field",
             Self::Noise => "noise",
+            Self::PhotoMask => "photo_mask",
             Self::Rasterize => "rasterize",
+            Self::Scopes => "scopes",
             Self::Math => "math",
             Self::VectorMath => "vector_math",
             Self::MapRange => "map_range",
@@ -1209,14 +1373,31 @@ impl NodeKind {
             "image_input" => Some(Self::ImageInput),
             "blank" => Some(Self::Blank),
             "color" => Some(Self::Color),
+            "light" | "exposure" => Some(Self::Light),
+            "white_balance" | "wb" => Some(Self::WhiteBalance),
+            "tone_curve" | "curves" | "curve" => Some(Self::ToneCurve),
+            "color_mixer" | "selective_hsl" => Some(Self::ColorMixer),
+            "color_grading" => Some(Self::ColorGrading),
+            "color_calibration" | "calibration" => Some(Self::ColorCalibration),
+            "black_and_white" | "bw" | "bw_mix" => Some(Self::BlackAndWhite),
+            "lut_3d" | "lut" | "3d_lut" => Some(Self::Lut3d),
             "color_ramp" => Some(Self::ColorRamp),
             "invert" => Some(Self::Invert),
             "levels" => Some(Self::Levels),
             "channels" => Some(Self::Channels),
             "hsl" => Some(Self::Hsl),
             "threshold" => Some(Self::Threshold),
+            "presence" => Some(Self::Presence),
+            "sharpen" => Some(Self::Sharpen),
+            "denoise" | "noise_reduction" => Some(Self::Denoise),
+            "vignette" => Some(Self::Vignette),
+            "film_grain" => Some(Self::FilmGrain),
+            "glow" | "bloom" => Some(Self::Glow),
             "chroma_key" => Some(Self::ChromaKey),
             "filters" => Some(Self::Filters),
+            "crop_straighten" | "crop" => Some(Self::CropStraighten),
+            "lens_correction" => Some(Self::LensCorrection),
+            "offset" => Some(Self::Offset),
             "resize_image" => Some(Self::ResizeImage),
             "blending_effect" => Some(Self::BlendingEffect),
             "mix" => Some(Self::Mix),
@@ -1224,7 +1405,9 @@ impl NodeKind {
             "tile" => Some(Self::Tile),
             "depth_of_field" => Some(Self::DepthOfField),
             "noise" => Some(Self::Noise),
+            "photo_mask" => Some(Self::PhotoMask),
             "rasterize" => Some(Self::Rasterize),
+            "scopes" | "histogram" => Some(Self::Scopes),
             "math" => Some(Self::Math),
             "vector_math" => Some(Self::VectorMath),
             "map_range" => Some(Self::MapRange),
@@ -1254,14 +1437,31 @@ impl NodeKind {
             Self::ImageInput => "Image Input",
             Self::Blank => "Blank",
             Self::Color => "Color",
+            Self::Light => "Light",
+            Self::WhiteBalance => "White Balance",
+            Self::ToneCurve => "Curve",
+            Self::ColorMixer => "Color Mixer",
+            Self::ColorGrading => "Color Grading",
+            Self::ColorCalibration => "Color Calibration",
+            Self::BlackAndWhite => "B&W Mix",
+            Self::Lut3d => "3D LUT",
             Self::ColorRamp => "Color Ramp",
             Self::Invert => "Invert",
             Self::Levels => "Levels",
             Self::Channels => "Channels",
             Self::Hsl => "HSL",
             Self::Threshold => "Threshold",
+            Self::Presence => "Presence",
+            Self::Sharpen => "Sharpen",
+            Self::Denoise => "Denoise",
+            Self::Vignette => "Vignette",
+            Self::FilmGrain => "Film Grain",
+            Self::Glow => "Glow",
             Self::ChromaKey => "Chroma Key",
             Self::Filters => "Filters",
+            Self::CropStraighten => "Crop & Straighten",
+            Self::LensCorrection => "Lens Correction",
+            Self::Offset => "Offset",
             Self::ResizeImage => "Resize Image",
             Self::BlendingEffect => "Layers",
             Self::Mix => "Mix",
@@ -1269,7 +1469,9 @@ impl NodeKind {
             Self::Tile => "Tile",
             Self::DepthOfField => "Depth of Field",
             Self::Noise => "Noise",
+            Self::PhotoMask => "Photo Mask",
             Self::Rasterize => "Rasterize",
+            Self::Scopes => "Scopes",
             Self::Math => "Math",
             Self::VectorMath => "Vector Math",
             Self::MapRange => "Map Range",
@@ -1298,14 +1500,31 @@ impl NodeKind {
             Self::ImageInput => "file-import",
             Self::Blank => "file",
             Self::Color => "palette",
+            Self::Light => "exposure",
+            Self::WhiteBalance => "temperature",
+            Self::ToneCurve => "chart-line",
+            Self::ColorMixer => "color-swatch",
+            Self::ColorGrading => "color-filter",
+            Self::ColorCalibration => "adjustments-horizontal",
+            Self::BlackAndWhite => "contrast-2",
+            Self::Lut3d => "cube",
             Self::ColorRamp => "rainbow",
             Self::Invert => "contrast-2",
             Self::Levels => "adjustments",
             Self::Channels => "color-filter",
             Self::Hsl => "palette",
             Self::Threshold => "contrast",
+            Self::Presence => "contrast",
+            Self::Sharpen => "focus-2",
+            Self::Denoise => "droplet-half-2",
+            Self::Vignette => "circle-dashed",
+            Self::FilmGrain => "grain",
+            Self::Glow => "sun-high",
             Self::ChromaKey => "color-picker",
             Self::Filters => "grid-dots",
+            Self::CropStraighten => "crop",
+            Self::LensCorrection => "lens-convex",
+            Self::Offset => "arrows-move",
             Self::ResizeImage => "resize",
             Self::BlendingEffect => "stack-2",
             Self::Mix => "stack",
@@ -1313,7 +1532,9 @@ impl NodeKind {
             Self::Tile => "grid-pattern",
             Self::DepthOfField => "aperture",
             Self::Noise => "grain",
+            Self::PhotoMask => "mask",
             Self::Rasterize => "photo",
+            Self::Scopes => "chart-histogram",
             Self::Math => "math-function",
             Self::VectorMath => "vector-triangle",
             Self::MapRange => "arrows-diff",
@@ -1348,6 +1569,14 @@ impl NodeKind {
                 "Blank page. Width, height, unit, resolution, and background can be driven and read back. Background is a flat color or a linear gradient. Pixels outputs the bitmap size. Inches and centimeters become pixels through PPI."
             }
             Self::Color => "Solid color or linear gradient fill. Outputs a Color value and an RGBA image that automatically matches the target canvas size.",
+            Self::Light => "Linear exposure (EV), perceptual contrast, and edge-preserving highlights, shadows, whites, and blacks recovery.",
+            Self::WhiteBalance => "Adjust color temperature, tint, skin-aware vibrance, and saturation.",
+            Self::ToneCurve => "Interactive monotone cubic spline curves for RGB, R, G, B, and Luma channels.",
+            Self::ColorMixer => "Selective 8-band HSL mixer for hue, saturation, and luminance adjustments.",
+            Self::ColorGrading => "3-way Shadows, Midtones, Highlights, and Global color grading wheels with blending and balance.",
+            Self::ColorCalibration => "Shadow tint and RGB primary hue/saturation calibration matrix.",
+            Self::BlackAndWhite => "Monochrome conversion with 8-band color filter weights and optional split tint.",
+            Self::Lut3d => "Apply an Adobe/Resolve .cube 3D LUT using tetrahedral or trilinear interpolation.",
             Self::ColorRamp => {
                 "Maps scalar or image luminance values to colors and alpha along a multi-stop gradient (RGB, HSV, or HSL)."
             }
@@ -1358,10 +1587,19 @@ impl NodeKind {
             }
             Self::Hsl => "Adjust Hue, Saturation, and Lightness.",
             Self::Threshold => "Convert image to binary black/white by luminance cutoff.",
+            Self::Presence => "Micro-texture, midtone clarity, and atmospheric dehaze adjustments.",
+            Self::Sharpen => "Luminance unsharp mask with radius, detail emphasis, and edge masking.",
+            Self::Denoise => "Edge-preserving luminance and chroma noise reduction.",
+            Self::Vignette => "Radial edge darkening or brightening with midpoint, roundness, feather, and highlight protection.",
+            Self::FilmGrain => "Deterministic halide film grain with size, roughness, chromatic toggle, and tonal weighting.",
+            Self::Glow => "Linear-light highlight bloom with threshold, radius, spread, and warm film halation.",
             Self::ChromaKey => {
                 "Keys out a target color in YCbCr space with generalized despill and matte refinement. Outputs straight RGBA and a BW matte."
             }
-            Self::Filters => "Apply blur, sharpen, emboss, or edge kernels.",
+            Self::Filters => "Apply blur, sharpen, emboss, edge, high pass, maximum, or minimum kernels.",
+            Self::CropStraighten => "Crop with aspect presets, straighten horizon with auto-inscribed bounds, and flip H/V.",
+            Self::LensCorrection => "Correct barrel/pincushion distortion, chromatic aberration, purple fringing, and keystone perspective.",
+            Self::Offset => "Shift image horizontally and vertically with wrap-around, repeat edge, or transparent fill.",
             Self::ResizeImage => {
                 "Resize an image. The connected image supplies the size. New W and New H set the Pixels output and can be wired from another image. Scale and Long edge use that image size."
             }
@@ -1383,9 +1621,11 @@ impl NodeKind {
             Self::Noise => {
                 "Procedural noise image. Kind, fractal, and color stay on the node. Number sockets drive scale, seed, and the rest. A wired image sets the size and can warp the field."
             }
+            Self::PhotoMask => "Generates linear gradient, radial gradient, luminosity range, or color range grayscale masks.",
             Self::Rasterize => {
                 "Bakes one connected canvas object into an RGBA image. Scale is pixels per canvas unit, from 0.25 to 64. The long edge still stops at 4096. This does not use the context menu's automatic photo density."
             }
+            Self::Scopes => "Pass-through image monitor displaying Histogram, Waveform, RGB Parade, or Vectorscope.",
             Self::Math => {
                 "Blender-style scalar math (41 ops). Accepts Numbers or Images per pixel (optional 0–1 clamp)."
             }
@@ -1465,10 +1705,27 @@ impl NodeKind {
             | Self::GroupInput
             | Self::GroupOutput => 200.0,
             Self::MapRange | Self::Compare | Self::IfElse => 248.0,
-            Self::ChromaKey | Self::VectorMath => 260.0,
-            Self::ImageOutput => 264.0,
-            Self::Blank | Self::BlendingEffect => 280.0,
+            Self::ChromaKey
+            | Self::VectorMath
+            | Self::Light
+            | Self::WhiteBalance
+            | Self::Presence
+            | Self::Vignette
+            | Self::FilmGrain
+            | Self::Glow
+            | Self::Sharpen
+            | Self::Denoise
+            | Self::Lut3d
+            | Self::BlackAndWhite
+            | Self::ColorCalibration
+            | Self::Offset => 260.0,
+            Self::ImageOutput
+            | Self::CropStraighten
+            | Self::LensCorrection
+            | Self::PhotoMask => 264.0,
+            Self::Blank | Self::BlendingEffect | Self::ToneCurve | Self::ColorMixer | Self::Scopes => 280.0,
             Self::ColorRamp => 288.0,
+            Self::ColorGrading => 292.0,
             Self::Tile => 300.0,
             Self::DepthOfField => 320.0,
             _ => 240.0,
@@ -2265,11 +2522,21 @@ pub enum CustomParamKind {
     Enum { options: Vec<String> },
     Color,
     /// Local model weight selector resolved against `AppPaths::models_dir()`
-    /// (plus `extra_model_paths`) for `category` (e.g. `"ocr"`, `"checkpoints"`, `"upscale"`).
+    /// (plus `extra_model_paths`) for `category` (e.g. `"ocr"`, `"checkpoints"`,
+    /// `"diffusion_models"`, `"vae"`, `"upscale"`).
     ModelFile {
         category: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         extensions: Vec<String>,
+        /// Optional URL where the user can download the model weights manually.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+        /// Optional example weight filename(s) (e.g. `["lotus-depth-d-v1-1.safetensors"]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        example_files: Vec<String>,
+        /// Optional short guidance note for this model slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
 }
 
@@ -3016,6 +3283,25 @@ pub enum NodeParams {
         /// Pixels per canvas unit of the source bounds.
         scale: f32,
     },
+    Light(LightParams),
+    WhiteBalance(WhiteBalanceParams),
+    Presence(PresenceParams),
+    Vignette(VignetteParams),
+    FilmGrain(FilmGrainParams),
+    Glow(GlowParams),
+    ToneCurve(ToneCurveParams),
+    ColorMixer(ColorMixerParams),
+    ColorGrading(ColorGradingParams),
+    Sharpen(SharpenParams),
+    Denoise(DenoiseParams),
+    Lut3d(Lut3dParams),
+    CropStraighten(CropStraightenParams),
+    LensCorrection(LensCorrectionParams),
+    Offset(OffsetParams),
+    PhotoMask(PhotoMaskParams),
+    BlackAndWhite(BlackAndWhiteParams),
+    ColorCalibration(ColorCalibrationParams),
+    Scopes(ScopesParams),
     Custom(CustomNodeData),
 }
 
@@ -3211,6 +3497,25 @@ impl NodeParams {
             NodeKind::Rasterize => Self::Rasterize {
                 scale: RASTER_SCALE_DEFAULT,
             },
+            NodeKind::Light => Self::Light(LightParams::default()),
+            NodeKind::WhiteBalance => Self::WhiteBalance(WhiteBalanceParams::default()),
+            NodeKind::Presence => Self::Presence(PresenceParams::default()),
+            NodeKind::Vignette => Self::Vignette(VignetteParams::default()),
+            NodeKind::FilmGrain => Self::FilmGrain(FilmGrainParams::default()),
+            NodeKind::Glow => Self::Glow(GlowParams::default()),
+            NodeKind::ToneCurve => Self::ToneCurve(ToneCurveParams::default()),
+            NodeKind::ColorMixer => Self::ColorMixer(ColorMixerParams::default()),
+            NodeKind::ColorGrading => Self::ColorGrading(ColorGradingParams::default()),
+            NodeKind::Sharpen => Self::Sharpen(SharpenParams::default()),
+            NodeKind::Denoise => Self::Denoise(DenoiseParams::default()),
+            NodeKind::Lut3d => Self::Lut3d(Lut3dParams::default()),
+            NodeKind::CropStraighten => Self::CropStraighten(CropStraightenParams::default()),
+            NodeKind::LensCorrection => Self::LensCorrection(LensCorrectionParams::default()),
+            NodeKind::Offset => Self::Offset(OffsetParams::default()),
+            NodeKind::PhotoMask => Self::PhotoMask(PhotoMaskParams::default()),
+            NodeKind::BlackAndWhite => Self::BlackAndWhite(BlackAndWhiteParams::default()),
+            NodeKind::ColorCalibration => Self::ColorCalibration(ColorCalibrationParams::default()),
+            NodeKind::Scopes => Self::Scopes(ScopesParams::default()),
             NodeKind::Custom => Self::Custom(CustomNodeData::default()),
         }
     }
@@ -3290,6 +3595,25 @@ impl NodeParams {
             Self::CreateOutline { .. } => NodeKind::CreateOutline,
             Self::FillStroke { .. } => NodeKind::FillStroke,
             Self::Rasterize { .. } => NodeKind::Rasterize,
+            Self::Light(_) => NodeKind::Light,
+            Self::WhiteBalance(_) => NodeKind::WhiteBalance,
+            Self::Presence(_) => NodeKind::Presence,
+            Self::Vignette(_) => NodeKind::Vignette,
+            Self::FilmGrain(_) => NodeKind::FilmGrain,
+            Self::Glow(_) => NodeKind::Glow,
+            Self::ToneCurve(_) => NodeKind::ToneCurve,
+            Self::ColorMixer(_) => NodeKind::ColorMixer,
+            Self::ColorGrading(_) => NodeKind::ColorGrading,
+            Self::Sharpen(_) => NodeKind::Sharpen,
+            Self::Denoise(_) => NodeKind::Denoise,
+            Self::Lut3d(_) => NodeKind::Lut3d,
+            Self::CropStraighten(_) => NodeKind::CropStraighten,
+            Self::LensCorrection(_) => NodeKind::LensCorrection,
+            Self::Offset(_) => NodeKind::Offset,
+            Self::PhotoMask(_) => NodeKind::PhotoMask,
+            Self::BlackAndWhite(_) => NodeKind::BlackAndWhite,
+            Self::ColorCalibration(_) => NodeKind::ColorCalibration,
+            Self::Scopes(_) => NodeKind::Scopes,
             Self::Custom(_) => NodeKind::Custom,
         }
     }
@@ -3663,6 +3987,25 @@ impl NodeParams {
             Self::Rasterize { scale } => {
                 *scale = sanitize_raster_scale(*scale);
             }
+            Self::Light(p) => p.sanitize(),
+            Self::WhiteBalance(p) => p.sanitize(),
+            Self::Presence(p) => p.sanitize(),
+            Self::Vignette(p) => p.sanitize(),
+            Self::FilmGrain(p) => p.sanitize(),
+            Self::Glow(p) => p.sanitize(),
+            Self::ToneCurve(p) => p.sanitize(),
+            Self::ColorMixer(p) => p.sanitize(),
+            Self::ColorGrading(p) => p.sanitize(),
+            Self::Sharpen(p) => p.sanitize(),
+            Self::Denoise(p) => p.sanitize(),
+            Self::Lut3d(p) => p.sanitize(),
+            Self::CropStraighten(p) => p.sanitize(),
+            Self::LensCorrection(p) => p.sanitize(),
+            Self::Offset(p) => p.sanitize(),
+            Self::PhotoMask(p) => p.sanitize(),
+            Self::BlackAndWhite(p) => p.sanitize(),
+            Self::ColorCalibration(p) => p.sanitize(),
+            Self::Scopes(p) => p.sanitize(),
             Self::Boolean { .. } => {}
             Self::Compare {
                 epsilon,
@@ -4041,6 +4384,25 @@ impl NodeParams {
             Self::Rasterize { scale } => {
                 scale.to_bits().hash(state);
             }
+            Self::Light(p) => p.hash_eval(state),
+            Self::WhiteBalance(p) => p.hash_eval(state),
+            Self::Presence(p) => p.hash_eval(state),
+            Self::Vignette(p) => p.hash_eval(state),
+            Self::FilmGrain(p) => p.hash_eval(state),
+            Self::Glow(p) => p.hash_eval(state),
+            Self::ToneCurve(p) => p.hash_eval(state),
+            Self::ColorMixer(p) => p.hash_eval(state),
+            Self::ColorGrading(p) => p.hash_eval(state),
+            Self::Sharpen(p) => p.hash_eval(state),
+            Self::Denoise(p) => p.hash_eval(state),
+            Self::Lut3d(p) => p.hash_eval(state),
+            Self::CropStraighten(p) => p.hash_eval(state),
+            Self::LensCorrection(p) => p.hash_eval(state),
+            Self::Offset(p) => p.hash_eval(state),
+            Self::PhotoMask(p) => p.hash_eval(state),
+            Self::BlackAndWhite(p) => p.hash_eval(state),
+            Self::ColorCalibration(p) => p.hash_eval(state),
+            Self::Scopes(p) => p.hash_eval(state),
             Self::Custom(custom) => {
                 custom.type_id.hash(state);
                 custom.schema_version.hash(state);
@@ -4180,6 +4542,89 @@ impl NodeParams {
             Self::CreateOutline { .. } => key == "split_by_color",
             Self::FillStroke { .. } => matches!(key, "fill" | "fill_on" | "stroke" | "width"),
             Self::Rasterize { .. } => key == "scale",
+            Self::Light(_) => matches!(
+                key,
+                "exposure" | "contrast" | "highlights" | "shadows" | "whites" | "blacks" | "strength"
+            ),
+            Self::WhiteBalance(_) => {
+                matches!(key, "temperature" | "tint" | "vibrance" | "saturation" | "strength")
+            }
+            Self::Presence(_) => matches!(key, "texture" | "clarity" | "dehaze" | "strength"),
+            Self::Vignette(_) => matches!(
+                key,
+                "amount"
+                    | "midpoint"
+                    | "roundness"
+                    | "feather"
+                    | "highlights"
+                    | "center_x"
+                    | "center_y"
+                    | "strength"
+            ),
+            Self::FilmGrain(_) => matches!(
+                key,
+                "amount" | "size" | "roughness" | "chromatic" | "shadow_weight" | "seed" | "strength"
+            ),
+            Self::Glow(_) => {
+                matches!(key, "amount" | "threshold" | "radius" | "spread" | "halation" | "strength")
+            }
+            Self::ToneCurve(_) => matches!(key, "master" | "red" | "green" | "blue" | "luma" | "strength"),
+            Self::ColorMixer(_) => matches!(key, "hue" | "saturation" | "luminance" | "strength"),
+            Self::ColorGrading(_) => matches!(key, "blending" | "balance" | "strength"),
+            Self::Sharpen(_) => matches!(key, "amount" | "radius" | "detail" | "masking" | "strength"),
+            Self::Denoise(_) => matches!(key, "luminance_nr" | "color_nr" | "detail" | "strength"),
+            Self::Lut3d(_) => matches!(key, "path" | "intensity" | "interpolation" | "strength"),
+            Self::CropStraighten(_) => matches!(
+                key,
+                "aspect" | "left" | "top" | "right" | "bottom" | "straighten" | "flip_h" | "flip_v"
+            ),
+            Self::LensCorrection(_) => matches!(
+                key,
+                "distortion"
+                    | "chromatic_aberration"
+                    | "defringe_purple"
+                    | "vertical"
+                    | "horizontal"
+                    | "auto_crop"
+            ),
+            Self::Offset(_) => matches!(key, "offset_x" | "offset_y" | "wrap_mode"),
+            Self::PhotoMask(_) => matches!(
+                key,
+                "mode"
+                    | "feather"
+                    | "range_min"
+                    | "range_max"
+                    | "falloff"
+                    | "tolerance"
+                    | "softness"
+                    | "invert"
+            ),
+            Self::BlackAndWhite(_) => matches!(
+                key,
+                "red"
+                    | "orange"
+                    | "yellow"
+                    | "green"
+                    | "aqua"
+                    | "blue"
+                    | "purple"
+                    | "magenta"
+                    | "tint_amount"
+                    | "tint_hue"
+                    | "strength"
+            ),
+            Self::ColorCalibration(_) => matches!(
+                key,
+                "shadow_tint"
+                    | "red_hue"
+                    | "red_sat"
+                    | "green_hue"
+                    | "green_sat"
+                    | "blue_hue"
+                    | "blue_sat"
+                    | "strength"
+            ),
+            Self::Scopes(_) => key == "mode",
             Self::Custom(custom) => custom.param_defs.iter().any(|d| d.key == key),
             Self::Output
             | Self::Sum
@@ -4816,6 +5261,168 @@ impl NodeParams {
                 .find(|d| d.key == key)
                 .is_none_or(|d| custom.params.get(&d.key).is_none_or(|v| v == &d.default)),
             (Self::Noise(noise), Self::Noise(_)) => noise.is_key_default(key),
+            (Self::Light(p), Self::Light(d)) => match key {
+                "exposure" => f32_eq(p.exposure, d.exposure),
+                "contrast" => f32_eq(p.contrast, d.contrast),
+                "highlights" => f32_eq(p.highlights, d.highlights),
+                "shadows" => f32_eq(p.shadows, d.shadows),
+                "whites" => f32_eq(p.whites, d.whites),
+                "blacks" => f32_eq(p.blacks, d.blacks),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::WhiteBalance(p), Self::WhiteBalance(d)) => match key {
+                "temperature" => f32_eq(p.temperature, d.temperature),
+                "tint" => f32_eq(p.tint, d.tint),
+                "vibrance" => f32_eq(p.vibrance, d.vibrance),
+                "saturation" => f32_eq(p.saturation, d.saturation),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Presence(p), Self::Presence(d)) => match key {
+                "texture" => f32_eq(p.texture, d.texture),
+                "clarity" => f32_eq(p.clarity, d.clarity),
+                "dehaze" => f32_eq(p.dehaze, d.dehaze),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Vignette(p), Self::Vignette(d)) => match key {
+                "amount" => f32_eq(p.amount, d.amount),
+                "midpoint" => f32_eq(p.midpoint, d.midpoint),
+                "roundness" => f32_eq(p.roundness, d.roundness),
+                "feather" => f32_eq(p.feather, d.feather),
+                "highlights" => f32_eq(p.highlights, d.highlights),
+                "center_x" => f32_eq(p.center_x, d.center_x),
+                "center_y" => f32_eq(p.center_y, d.center_y),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::FilmGrain(p), Self::FilmGrain(d)) => match key {
+                "amount" => f32_eq(p.amount, d.amount),
+                "size" => f32_eq(p.size, d.size),
+                "roughness" => f32_eq(p.roughness, d.roughness),
+                "chromatic" => p.chromatic == d.chromatic,
+                "shadow_weight" => f32_eq(p.shadow_weight, d.shadow_weight),
+                "seed" => p.seed == d.seed,
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Glow(p), Self::Glow(d)) => match key {
+                "amount" => f32_eq(p.amount, d.amount),
+                "threshold" => f32_eq(p.threshold, d.threshold),
+                "radius" => f32_eq(p.radius, d.radius),
+                "spread" => f32_eq(p.spread, d.spread),
+                "halation" => f32_eq(p.halation, d.halation),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::ToneCurve(p), Self::ToneCurve(d)) => match key {
+                "master" => p.master == d.master,
+                "red" => p.red == d.red,
+                "green" => p.green == d.green,
+                "blue" => p.blue == d.blue,
+                "luma" => p.luma == d.luma,
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::ColorMixer(p), Self::ColorMixer(d)) => match key {
+                "hue" => f32_eq(p.bands[p.active_band.index()].hue, 0.0),
+                "saturation" => f32_eq(p.bands[p.active_band.index()].saturation, 0.0),
+                "luminance" => f32_eq(p.bands[p.active_band.index()].luminance, 0.0),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::ColorGrading(p), Self::ColorGrading(d)) => match key {
+                "blending" => f32_eq(p.blending, d.blending),
+                "balance" => f32_eq(p.balance, d.balance),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Sharpen(p), Self::Sharpen(d)) => match key {
+                "amount" => f32_eq(p.amount, d.amount),
+                "radius" => f32_eq(p.radius, d.radius),
+                "detail" => f32_eq(p.detail, d.detail),
+                "masking" => f32_eq(p.masking, d.masking),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Denoise(p), Self::Denoise(d)) => match key {
+                "luminance_nr" => f32_eq(p.luminance, d.luminance),
+                "color_nr" => f32_eq(p.color, d.color),
+                "detail" => f32_eq(p.detail, d.detail),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Lut3d(p), Self::Lut3d(d)) => match key {
+                "path" => p.path == d.path,
+                "intensity" => f32_eq(p.intensity, d.intensity),
+                "interpolation" => p.interpolation == d.interpolation,
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::CropStraighten(p), Self::CropStraighten(d)) => match key {
+                "aspect" => p.aspect == d.aspect,
+                "left" => f32_eq(p.left, d.left),
+                "top" => f32_eq(p.top, d.top),
+                "right" => f32_eq(p.right, d.right),
+                "bottom" => f32_eq(p.bottom, d.bottom),
+                "straighten" => f32_eq(p.straighten, d.straighten),
+                "flip_h" => p.flip_h == d.flip_h,
+                "flip_v" => p.flip_v == d.flip_v,
+                _ => true,
+            },
+            (Self::LensCorrection(p), Self::LensCorrection(d)) => match key {
+                "distortion" => f32_eq(p.distortion, d.distortion),
+                "chromatic_aberration" => f32_eq(p.chromatic_aberration, d.chromatic_aberration),
+                "defringe_purple" => f32_eq(p.defringe_purple, d.defringe_purple),
+                "vertical" => f32_eq(p.vertical, d.vertical),
+                "horizontal" => f32_eq(p.horizontal, d.horizontal),
+                "auto_crop" => p.auto_crop == d.auto_crop,
+                _ => true,
+            },
+            (Self::Offset(p), Self::Offset(d)) => match key {
+                "offset_x" => f32_eq(p.offset_x, d.offset_x),
+                "offset_y" => f32_eq(p.offset_y, d.offset_y),
+                "wrap_mode" => p.wrap_mode == d.wrap_mode,
+                _ => true,
+            },
+            (Self::PhotoMask(p), Self::PhotoMask(d)) => match key {
+                "mode" => p.mode == d.mode,
+                "feather" => f32_eq(p.feather, d.feather),
+                "range_min" => f32_eq(p.range_min, d.range_min),
+                "range_max" => f32_eq(p.range_max, d.range_max),
+                "falloff" => f32_eq(p.falloff, d.falloff),
+                "tolerance" => f32_eq(p.tolerance, d.tolerance),
+                "softness" => f32_eq(p.softness, d.softness),
+                "invert" => p.invert == d.invert,
+                _ => true,
+            },
+            (Self::BlackAndWhite(p), Self::BlackAndWhite(d)) => match key {
+                "red" => f32_eq(p.red, d.red),
+                "orange" => f32_eq(p.orange, d.orange),
+                "yellow" => f32_eq(p.yellow, d.yellow),
+                "green" => f32_eq(p.green, d.green),
+                "aqua" => f32_eq(p.aqua, d.aqua),
+                "blue" => f32_eq(p.blue, d.blue),
+                "purple" => f32_eq(p.purple, d.purple),
+                "magenta" => f32_eq(p.magenta, d.magenta),
+                "tint_amount" => f32_eq(p.tint_amount, d.tint_amount),
+                "tint_hue" => f32_eq(p.tint_hue, d.tint_hue),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::ColorCalibration(p), Self::ColorCalibration(d)) => match key {
+                "shadow_tint" => f32_eq(p.shadow_tint, d.shadow_tint),
+                "red_hue" => f32_eq(p.red_hue, d.red_hue),
+                "red_sat" => f32_eq(p.red_sat, d.red_sat),
+                "green_hue" => f32_eq(p.green_hue, d.green_hue),
+                "green_sat" => f32_eq(p.green_sat, d.green_sat),
+                "blue_hue" => f32_eq(p.blue_hue, d.blue_hue),
+                "blue_sat" => f32_eq(p.blue_sat, d.blue_sat),
+                "strength" => f32_eq(p.strength, d.strength),
+                _ => true,
+            },
+            (Self::Scopes(p), Self::Scopes(d)) => key != "mode" || p.mode == d.mode,
             _ => true,
         }
     }
@@ -5442,6 +6049,172 @@ impl NodeParams {
                 }
             }
             (Self::Noise(noise), Self::Noise(_)) => noise.reset_key(key),
+            (Self::Light(p), Self::Light(d)) => match key {
+                "exposure" => p.exposure = d.exposure,
+                "contrast" => p.contrast = d.contrast,
+                "highlights" => p.highlights = d.highlights,
+                "shadows" => p.shadows = d.shadows,
+                "whites" => p.whites = d.whites,
+                "blacks" => p.blacks = d.blacks,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::WhiteBalance(p), Self::WhiteBalance(d)) => match key {
+                "temperature" => p.temperature = d.temperature,
+                "tint" => p.tint = d.tint,
+                "vibrance" => p.vibrance = d.vibrance,
+                "saturation" => p.saturation = d.saturation,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Presence(p), Self::Presence(d)) => match key {
+                "texture" => p.texture = d.texture,
+                "clarity" => p.clarity = d.clarity,
+                "dehaze" => p.dehaze = d.dehaze,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Vignette(p), Self::Vignette(d)) => match key {
+                "amount" => p.amount = d.amount,
+                "midpoint" => p.midpoint = d.midpoint,
+                "roundness" => p.roundness = d.roundness,
+                "feather" => p.feather = d.feather,
+                "highlights" => p.highlights = d.highlights,
+                "center_x" => p.center_x = d.center_x,
+                "center_y" => p.center_y = d.center_y,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::FilmGrain(p), Self::FilmGrain(d)) => match key {
+                "amount" => p.amount = d.amount,
+                "size" => p.size = d.size,
+                "roughness" => p.roughness = d.roughness,
+                "chromatic" => p.chromatic = d.chromatic,
+                "shadow_weight" => p.shadow_weight = d.shadow_weight,
+                "seed" => p.seed = d.seed,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Glow(p), Self::Glow(d)) => match key {
+                "amount" => p.amount = d.amount,
+                "threshold" => p.threshold = d.threshold,
+                "radius" => p.radius = d.radius,
+                "spread" => p.spread = d.spread,
+                "halation" => p.halation = d.halation,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::ToneCurve(p), Self::ToneCurve(d)) => match key {
+                "master" => p.master = d.master.clone(),
+                "red" => p.red = d.red.clone(),
+                "green" => p.green = d.green.clone(),
+                "blue" => p.blue = d.blue.clone(),
+                "luma" => p.luma = d.luma.clone(),
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::ColorMixer(p), Self::ColorMixer(d)) => match key {
+                "hue" => p.bands[p.active_band.index()].hue = 0.0,
+                "saturation" => p.bands[p.active_band.index()].saturation = 0.0,
+                "luminance" => p.bands[p.active_band.index()].luminance = 0.0,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::ColorGrading(p), Self::ColorGrading(d)) => match key {
+                "blending" => p.blending = d.blending,
+                "balance" => p.balance = d.balance,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Sharpen(p), Self::Sharpen(d)) => match key {
+                "amount" => p.amount = d.amount,
+                "radius" => p.radius = d.radius,
+                "detail" => p.detail = d.detail,
+                "masking" => p.masking = d.masking,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Denoise(p), Self::Denoise(d)) => match key {
+                "luminance_nr" => p.luminance = d.luminance,
+                "color_nr" => p.color = d.color,
+                "detail" => p.detail = d.detail,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Lut3d(p), Self::Lut3d(d)) => match key {
+                "path" => p.path = d.path.clone(),
+                "intensity" => p.intensity = d.intensity,
+                "interpolation" => p.interpolation = d.interpolation,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::CropStraighten(p), Self::CropStraighten(d)) => match key {
+                "aspect" => p.aspect = d.aspect,
+                "left" => p.left = d.left,
+                "top" => p.top = d.top,
+                "right" => p.right = d.right,
+                "bottom" => p.bottom = d.bottom,
+                "straighten" => p.straighten = d.straighten,
+                "flip_h" => p.flip_h = d.flip_h,
+                "flip_v" => p.flip_v = d.flip_v,
+                _ => {}
+            },
+            (Self::LensCorrection(p), Self::LensCorrection(d)) => match key {
+                "distortion" => p.distortion = d.distortion,
+                "chromatic_aberration" => p.chromatic_aberration = d.chromatic_aberration,
+                "defringe_purple" => p.defringe_purple = d.defringe_purple,
+                "vertical" => p.vertical = d.vertical,
+                "horizontal" => p.horizontal = d.horizontal,
+                "auto_crop" => p.auto_crop = d.auto_crop,
+                _ => {}
+            },
+            (Self::Offset(p), Self::Offset(d)) => match key {
+                "offset_x" => p.offset_x = d.offset_x,
+                "offset_y" => p.offset_y = d.offset_y,
+                "wrap_mode" => p.wrap_mode = d.wrap_mode,
+                _ => {}
+            },
+            (Self::PhotoMask(p), Self::PhotoMask(d)) => match key {
+                "mode" => p.mode = d.mode,
+                "feather" => p.feather = d.feather,
+                "range_min" => p.range_min = d.range_min,
+                "range_max" => p.range_max = d.range_max,
+                "falloff" => p.falloff = d.falloff,
+                "tolerance" => p.tolerance = d.tolerance,
+                "softness" => p.softness = d.softness,
+                "invert" => p.invert = d.invert,
+                _ => {}
+            },
+            (Self::BlackAndWhite(p), Self::BlackAndWhite(d)) => match key {
+                "red" => p.red = d.red,
+                "orange" => p.orange = d.orange,
+                "yellow" => p.yellow = d.yellow,
+                "green" => p.green = d.green,
+                "aqua" => p.aqua = d.aqua,
+                "blue" => p.blue = d.blue,
+                "purple" => p.purple = d.purple,
+                "magenta" => p.magenta = d.magenta,
+                "tint_amount" => p.tint_amount = d.tint_amount,
+                "tint_hue" => p.tint_hue = d.tint_hue,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::ColorCalibration(p), Self::ColorCalibration(d)) => match key {
+                "shadow_tint" => p.shadow_tint = d.shadow_tint,
+                "red_hue" => p.red_hue = d.red_hue,
+                "red_sat" => p.red_sat = d.red_sat,
+                "green_hue" => p.green_hue = d.green_hue,
+                "green_sat" => p.green_sat = d.green_sat,
+                "blue_hue" => p.blue_hue = d.blue_hue,
+                "blue_sat" => p.blue_sat = d.blue_sat,
+                "strength" => p.strength = d.strength,
+                _ => {}
+            },
+            (Self::Scopes(p), Self::Scopes(d)) => {
+                if key == "mode" {
+                    p.mode = d.mode;
+                }
+            }
             _ => {}
         }
         &before != self
@@ -6102,6 +6875,294 @@ impl NodeParams {
                 return false;
             }
             (Self::Noise(noise), Self::Noise(_)) => noise.reset_undriven(&is_driven),
+            (Self::Light(p), Self::Light(d)) => {
+                if !is_driven(SocketKey::EXPOSURE) {
+                    p.exposure = d.exposure;
+                }
+                if !is_driven(SocketKey::CONTRAST) {
+                    p.contrast = d.contrast;
+                }
+                if !is_driven(SocketKey::HIGHLIGHTS) {
+                    p.highlights = d.highlights;
+                }
+                if !is_driven(SocketKey::SHADOWS) {
+                    p.shadows = d.shadows;
+                }
+                if !is_driven(SocketKey::WHITES) {
+                    p.whites = d.whites;
+                }
+                if !is_driven(SocketKey::BLACKS) {
+                    p.blacks = d.blacks;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::WhiteBalance(p), Self::WhiteBalance(d)) => {
+                if !is_driven(SocketKey::TEMPERATURE) {
+                    p.temperature = d.temperature;
+                }
+                if !is_driven(SocketKey::TINT) {
+                    p.tint = d.tint;
+                }
+                if !is_driven(SocketKey::VIBRANCE) {
+                    p.vibrance = d.vibrance;
+                }
+                if !is_driven(SocketKey::SATURATION) {
+                    p.saturation = d.saturation;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Presence(p), Self::Presence(d)) => {
+                if !is_driven(SocketKey::TEXTURE) {
+                    p.texture = d.texture;
+                }
+                if !is_driven(SocketKey::CLARITY) {
+                    p.clarity = d.clarity;
+                }
+                if !is_driven(SocketKey::DEHAZE) {
+                    p.dehaze = d.dehaze;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Vignette(p), Self::Vignette(d)) => {
+                if !is_driven(SocketKey::AMOUNT) {
+                    p.amount = d.amount;
+                }
+                if !is_driven(SocketKey::MIDPOINT) {
+                    p.midpoint = d.midpoint;
+                }
+                if !is_driven(SocketKey::ROUNDNESS) {
+                    p.roundness = d.roundness;
+                }
+                if !is_driven(SocketKey::FEATHER) {
+                    p.feather = d.feather;
+                }
+                if !is_driven(SocketKey::HIGHLIGHTS) {
+                    p.highlights = d.highlights;
+                }
+                if !is_driven(SocketKey::CENTER_X) {
+                    p.center_x = d.center_x;
+                }
+                if !is_driven(SocketKey::CENTER_Y) {
+                    p.center_y = d.center_y;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::FilmGrain(p), Self::FilmGrain(d)) => {
+                if !is_driven(SocketKey::AMOUNT) {
+                    p.amount = d.amount;
+                }
+                if !is_driven(SocketKey::SIZE) {
+                    p.size = d.size;
+                }
+                if !is_driven(SocketKey::ROUGHNESS) {
+                    p.roughness = d.roughness;
+                }
+                p.chromatic = d.chromatic;
+                p.shadow_weight = d.shadow_weight;
+                if !is_driven(SocketKey::SEED) {
+                    p.seed = d.seed;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Glow(p), Self::Glow(d)) => {
+                if !is_driven(SocketKey::AMOUNT) {
+                    p.amount = d.amount;
+                }
+                if !is_driven(SocketKey::THRESHOLD) {
+                    p.threshold = d.threshold;
+                }
+                if !is_driven(SocketKey::RADIUS) {
+                    p.radius = d.radius;
+                }
+                if !is_driven(SocketKey::SPREAD) {
+                    p.spread = d.spread;
+                }
+                if !is_driven(SocketKey::HALATION) {
+                    p.halation = d.halation;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::ToneCurve(p), Self::ToneCurve(d)) => {
+                // Preserve UI-only active_channel tab.
+                p.master = d.master.clone();
+                p.red = d.red.clone();
+                p.green = d.green.clone();
+                p.blue = d.blue.clone();
+                p.luma = d.luma.clone();
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::ColorMixer(p), Self::ColorMixer(d)) => {
+                // Preserve UI-only active_band tab.
+                p.bands = d.bands;
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::ColorGrading(p), Self::ColorGrading(d)) => {
+                // Preserve UI-only view_mode tab.
+                p.shadows = d.shadows;
+                p.midtones = d.midtones;
+                p.highlights = d.highlights;
+                p.global = d.global;
+                if !is_driven(SocketKey::BLENDING) {
+                    p.blending = d.blending;
+                }
+                if !is_driven(SocketKey::BALANCE) {
+                    p.balance = d.balance;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Sharpen(p), Self::Sharpen(d)) => {
+                if !is_driven(SocketKey::AMOUNT) {
+                    p.amount = d.amount;
+                }
+                if !is_driven(SocketKey::RADIUS) {
+                    p.radius = d.radius;
+                }
+                if !is_driven(SocketKey::DETAIL) {
+                    p.detail = d.detail;
+                }
+                if !is_driven(SocketKey::MASKING) {
+                    p.masking = d.masking;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Denoise(p), Self::Denoise(d)) => {
+                if !is_driven(SocketKey::LUMINANCE_NR) {
+                    p.luminance = d.luminance;
+                }
+                if !is_driven(SocketKey::COLOR_NR) {
+                    p.color = d.color;
+                }
+                if !is_driven(SocketKey::DETAIL) {
+                    p.detail = d.detail;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Lut3d(p), Self::Lut3d(d)) => {
+                p.path = d.path.clone();
+                p.interpolation = d.interpolation;
+                if !is_driven(SocketKey::INTENSITY) {
+                    p.intensity = d.intensity;
+                }
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::CropStraighten(p), Self::CropStraighten(d)) => {
+                p.aspect = d.aspect;
+                p.left = d.left;
+                p.top = d.top;
+                p.right = d.right;
+                p.bottom = d.bottom;
+                p.flip_h = d.flip_h;
+                p.flip_v = d.flip_v;
+                if !is_driven(SocketKey::STRAIGHTEN) {
+                    p.straighten = d.straighten;
+                }
+            }
+            (Self::LensCorrection(p), Self::LensCorrection(d)) => {
+                p.defringe_purple = d.defringe_purple;
+                p.auto_crop = d.auto_crop;
+                if !is_driven(SocketKey::DISTORTION) {
+                    p.distortion = d.distortion;
+                }
+                if !is_driven(SocketKey::CHROMATIC_ABERRATION) {
+                    p.chromatic_aberration = d.chromatic_aberration;
+                }
+                if !is_driven(SocketKey::VERTICAL) {
+                    p.vertical = d.vertical;
+                }
+                if !is_driven(SocketKey::HORIZONTAL) {
+                    p.horizontal = d.horizontal;
+                }
+            }
+            (Self::Offset(p), Self::Offset(d)) => {
+                p.wrap_mode = d.wrap_mode;
+                if !is_driven(SocketKey::OFFSET_X) {
+                    p.offset_x = d.offset_x;
+                }
+                if !is_driven(SocketKey::OFFSET_Y) {
+                    p.offset_y = d.offset_y;
+                }
+            }
+            (Self::PhotoMask(p), Self::PhotoMask(d)) => {
+                p.mode = d.mode;
+                p.start_x = d.start_x;
+                p.start_y = d.start_y;
+                p.end_x = d.end_x;
+                p.end_y = d.end_y;
+                p.center_x = d.center_x;
+                p.center_y = d.center_y;
+                p.radius_x = d.radius_x;
+                p.radius_y = d.radius_y;
+                p.range_min = d.range_min;
+                p.range_max = d.range_max;
+                p.falloff = d.falloff;
+                p.target_r = d.target_r;
+                p.target_g = d.target_g;
+                p.target_b = d.target_b;
+                p.invert = d.invert;
+                if !is_driven(SocketKey::FEATHER) {
+                    p.feather = d.feather;
+                }
+                if !is_driven(SocketKey::TOLERANCE) {
+                    p.tolerance = d.tolerance;
+                }
+                if !is_driven(SocketKey::SOFTNESS) {
+                    p.softness = d.softness;
+                }
+            }
+            (Self::BlackAndWhite(p), Self::BlackAndWhite(d)) => {
+                p.red = d.red;
+                p.orange = d.orange;
+                p.yellow = d.yellow;
+                p.green = d.green;
+                p.aqua = d.aqua;
+                p.blue = d.blue;
+                p.purple = d.purple;
+                p.magenta = d.magenta;
+                p.tint_amount = d.tint_amount;
+                p.tint_hue = d.tint_hue;
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::ColorCalibration(p), Self::ColorCalibration(d)) => {
+                p.shadow_tint = d.shadow_tint;
+                p.red_hue = d.red_hue;
+                p.red_sat = d.red_sat;
+                p.green_hue = d.green_hue;
+                p.green_sat = d.green_sat;
+                p.blue_hue = d.blue_hue;
+                p.blue_sat = d.blue_sat;
+                if !is_driven(SocketKey::STRENGTH) {
+                    p.strength = d.strength;
+                }
+            }
+            (Self::Scopes(p), Self::Scopes(d)) => {
+                p.mode = d.mode;
+            }
             _ => {}
         }
         &before != self
@@ -6336,6 +7397,25 @@ impl NodePayload {
             NodeKind::Levels => 206.0,
             NodeKind::ChromaKey => 508.0,
             NodeKind::ImageOutput => 196.0,
+            NodeKind::Light => 286.0,
+            NodeKind::WhiteBalance => 218.0,
+            NodeKind::Presence => 186.0,
+            NodeKind::Vignette => 236.0,
+            NodeKind::FilmGrain => 236.0,
+            NodeKind::Glow => 256.0,
+            NodeKind::ToneCurve => 300.0,
+            NodeKind::ColorMixer => 256.0,
+            NodeKind::ColorGrading => 332.0,
+            NodeKind::Sharpen => 218.0,
+            NodeKind::Denoise => 186.0,
+            NodeKind::Lut3d => 192.0,
+            NodeKind::CropStraighten => 296.0,
+            NodeKind::LensCorrection => 256.0,
+            NodeKind::Offset => 168.0,
+            NodeKind::PhotoMask => 226.0,
+            NodeKind::BlackAndWhite => 356.0,
+            NodeKind::ColorCalibration => 308.0,
+            NodeKind::Scopes => 240.0,
             NodeKind::Custom => match params {
                 NodeParams::Custom(custom) => {
                     let rows = custom.param_defs.len().max(custom.sockets.len());
@@ -7369,5 +8449,68 @@ mod tests {
                 offset_y: 0.0,
             }
         );
+    }
+
+    #[test]
+    fn photo_nodes_reset_undriven_params_and_preserve_ui_tabs() {
+        let mut wb = NodeParams::WhiteBalance(WhiteBalanceParams {
+            temperature: 45.0,
+            tint: -20.0,
+            vibrance: 10.0,
+            saturation: -15.0,
+            strength: 80.0,
+        });
+        assert!(wb.has_non_default_undriven_params(|_| false));
+        // Driven temperature stays untouched while other fields reset.
+        assert!(wb.reset_undriven_params(|sk| sk == SocketKey::TEMPERATURE));
+        assert_eq!(
+            wb,
+            NodeParams::WhiteBalance(WhiteBalanceParams {
+                temperature: 45.0,
+                ..Default::default()
+            })
+        );
+        assert!(!wb.has_non_default_undriven_params(|sk| sk == SocketKey::TEMPERATURE));
+
+        // Switching UI-only tab does not count as non-default and is preserved on reset.
+        let mut tc = NodeParams::ToneCurve(ToneCurveParams {
+            active_channel: crate::CurveChannel::Red,
+            ..Default::default()
+        });
+        assert!(!tc.has_non_default_undriven_params(|_| false));
+        if let NodeParams::ToneCurve(ref mut p) = tc {
+            p.master = vec![[0.0, 0.1], [1.0, 0.9]];
+        }
+        assert!(tc.has_non_default_undriven_params(|_| false));
+        assert!(tc.reset_undriven_params(|_| false));
+        if let NodeParams::ToneCurve(ref p) = tc {
+            assert_eq!(p.active_channel, crate::CurveChannel::Red);
+            assert!(crate::is_identity_curve(&p.master));
+        }
+
+        // All 19 photo kinds report resettable params.
+        for kind in [
+            NodeKind::Light,
+            NodeKind::WhiteBalance,
+            NodeKind::Presence,
+            NodeKind::Vignette,
+            NodeKind::FilmGrain,
+            NodeKind::Glow,
+            NodeKind::ToneCurve,
+            NodeKind::ColorMixer,
+            NodeKind::ColorGrading,
+            NodeKind::Sharpen,
+            NodeKind::Denoise,
+            NodeKind::Lut3d,
+            NodeKind::CropStraighten,
+            NodeKind::LensCorrection,
+            NodeKind::Offset,
+            NodeKind::PhotoMask,
+            NodeKind::BlackAndWhite,
+            NodeKind::ColorCalibration,
+            NodeKind::Scopes,
+        ] {
+            assert!(NodeParams::default_for(kind).has_resettable_params(), "{kind:?}");
+        }
     }
 }

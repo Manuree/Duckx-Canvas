@@ -10,30 +10,34 @@ use duckx_core::{AppPaths, ImportSharedNodes, ObjectId, Payload, ToolKind};
 use duckx_services::ai::{
     AiProviderKind, ModelTarget, TOOL_OCR, TOOL_REMOVE_BG, TOOL_TRANSLATE, TOOL_UPSCALE,
 };
-use duckx_services::models::{ModelCategory, ModelRegistry, format_bytes};
+use duckx_services::models::{ModelCategory, ModelRegistry, format_bytes, is_root_extra_path_key};
 use duckx_services::plugins::{
     BuiltinPluginRepo, BuiltinPluginSyncState, BuiltinSyncSource, BuiltinUpdateCheck,
-    LoadedModelInfo, PluginOrigin, PluginSource, check_builtin_plugins_update, detect_python,
+    ComputeBackend, LoadedModelInfo, PluginOrigin, PluginSource, check_builtin_plugins_update,
     install_plugin_from_path, load_builtin_sync_state, remove_plugin, update_builtin_plugins,
 };
 use duckx_services::presets::{
     WorkflowPreset, create_preset_from_document, delete_preset_in, list_default_presets,
     load_preset_in, save_preset_in,
 };
-use gpui::{Context, PathPromptOptions, Window};
+use gpui::{Context, PathPromptOptions, Subscription, Window};
 use gpui_duckx::{
-    ExtraModelPathProps, InstalledAddonProps, LoadedVramModelProps, ModelEntryProps,
+    AddonsSection, ExtraModelPathProps, InstalledAddonProps, LoadedVramModelProps, ModelEntryProps,
     ModelsPluginsEvent, ModelsPluginsProps, ModelsPluginsSection, SnackbarKind, ToolBindingOption,
     ToolBindingProps, WorkflowPresetProps,
 };
 
 use super::Editor;
+use super::runtime_setup::{
+    RuntimeSetupUiState, build_runtime_package_props, map_addon_health_ui,
+};
 use crate::picker::{PickerOutcome, picker_outcome};
 
 const TOOL_DEFAULT_VALUE: &str = "default";
 
 pub(crate) struct ModelsPluginsUiState {
     pub(crate) active_section: ModelsPluginsSection,
+    pub(crate) active_addons_section: AddonsSection,
     pub(crate) selected_category: String,
     pub(crate) search_query: String,
     pub(crate) extra_path_category: String,
@@ -53,16 +57,19 @@ pub(crate) struct ModelsPluginsUiState {
     pub(crate) builtin_update_available: bool,
     pub(crate) builtin_latest_sha: Option<String>,
     pub(crate) builtin_check_attempted: bool,
+    pub(crate) runtime: RuntimeSetupUiState,
+    pub(crate) window_activation_sub: Option<Subscription>,
 }
 
 impl ModelsPluginsUiState {
     pub(crate) fn load(python_path: Option<&str>) -> Self {
         let builtin_sync_state = load_builtin_sync_state(&AppPaths::resolve().plugins_dir());
         Self {
-            active_section: ModelsPluginsSection::Models,
+            active_section: ModelsPluginsSection::Providers,
+            active_addons_section: AddonsSection::Builtin,
             selected_category: "all".to_string(),
             search_query: String::new(),
-            extra_path_category: "checkpoints".to_string(),
+            extra_path_category: "all".to_string(),
             extra_path_draft: String::new(),
             python_path_draft: python_path.unwrap_or("").to_string(),
             worker_running: false,
@@ -79,6 +86,8 @@ impl ModelsPluginsUiState {
             builtin_update_available: false,
             builtin_latest_sha: None,
             builtin_check_attempted: false,
+            runtime: RuntimeSetupUiState::default(),
+            window_activation_sub: None,
         }
     }
 
@@ -91,7 +100,7 @@ fn encode_tool_target_value(tool_id: &str, target: Option<&ModelTarget>) -> Stri
     match target {
         None => {
             if tool_id == TOOL_OCR {
-                "native:ocrs".to_string()
+                format!("native:{}", duckx_services::ai::DEFAULT_NATIVE_OCR_ENGINE)
             } else {
                 TOOL_DEFAULT_VALUE.to_string()
             }
@@ -147,6 +156,48 @@ impl Editor {
             .iter()
             .filter(|&id| matches!(doc.object_payload(id), Some(Payload::Node(_))))
             .collect()
+    }
+
+    pub(crate) fn refresh_addons_from_disk(&mut self, cx: &mut Context<Self>) -> bool {
+        let prev_plugins = self.ai.installed_plugins.clone();
+        let prev_sync_state = self.ai.models_plugins.builtin_sync_state.clone();
+        self.ai.refresh_plugins();
+        self.ai.models_plugins.builtin_sync_state =
+            load_builtin_sync_state(&AppPaths::resolve().plugins_dir());
+        let plugins_changed = self.ai.installed_plugins != prev_plugins;
+        let sync_state_changed = self.ai.models_plugins.builtin_sync_state != prev_sync_state;
+        let schemas_stale = self.ai.plugin_schemas_stale();
+        if plugins_changed || schemas_stale {
+            self.nodes.node_errors.clear();
+            self.nodes.engine.invalidate_cache();
+            if schemas_stale || (plugins_changed && self.ai.python_worker.is_running()) {
+                self.spawn_plugin_schema_sync(None, cx);
+            }
+            if plugins_changed && !self.ai.models_plugins.runtime.busy {
+                self.spawn_runtime_health_probe(false, false, cx);
+            }
+        }
+        plugins_changed || sync_state_changed || schemas_stale
+    }
+
+    pub(crate) fn register_window_activation_handler(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            if this.chrome.settings_open
+                && this.themes.settings_tab == gpui_duckx::SettingsTab::Addons
+                && !this.ai.models_plugins.builtin_updating
+                && this.refresh_addons_from_disk(cx)
+            {
+                cx.notify();
+            }
+        });
+        self.ai.models_plugins.window_activation_sub = Some(sub);
     }
 
     pub(crate) fn refresh_models_plugins_snapshot(&mut self) {
@@ -210,16 +261,18 @@ impl Editor {
 
         tool_specs
             .into_iter()
-            .map(|(tool_id, label, desc, local_cat, has_native_ocrs)| {
+            .map(|(tool_id, label, desc, local_cat, has_native_ocr)| {
                 let mut options = Vec::new();
-                if has_native_ocrs {
-                    options.push(ToolBindingOption {
-                        value: "native:ocrs".into(),
-                        label: "Built-in Local (ocrs)".into(),
-                        group: "Built-in Engine".into(),
-                        description: Some("Fast offline Rust OCR (zero config)".into()),
-                        icon: "cpu".into(),
-                    });
+                if has_native_ocr {
+                    for engine in duckx_services::ocr::NativeOcrEngine::ALL {
+                        options.push(ToolBindingOption {
+                            value: format!("native:{}", engine.id()).into(),
+                            label: engine.label().into(),
+                            group: "Built-in Engine".into(),
+                            description: Some(format!("{} · Offline Rust OCR", engine.description()).into()),
+                            icon: "cpu".into(),
+                        });
+                    }
                 } else {
                     options.push(ToolBindingOption {
                         value: TOOL_DEFAULT_VALUE.into(),
@@ -347,9 +400,13 @@ impl Editor {
 
         let mut extra_paths = Vec::new();
         for (cat_key, list) in &self.ai.config.extra_model_paths {
-            let cat_label = ModelCategory::parse(cat_key)
-                .map(|c| c.label())
-                .unwrap_or(cat_key.as_str());
+            let cat_label = if is_root_extra_path_key(cat_key) {
+                "All Categories"
+            } else {
+                ModelCategory::parse(cat_key)
+                    .map(|c| c.label())
+                    .unwrap_or(cat_key.as_str())
+            };
             for p in list {
                 extra_paths.push(ExtraModelPathProps {
                     category: cat_key.clone().into(),
@@ -372,30 +429,62 @@ impl Editor {
             .ai
             .installed_plugins
             .iter()
-            .map(|p| InstalledAddonProps {
-                id: p.manifest.id.clone().into(),
-                name: p.manifest.name.clone().into(),
-                version: p.manifest.version.clone().into(),
-                category: p.manifest.category.clone().into(),
-                author: p.manifest.author.clone().into(),
-                description: p.manifest.description.clone().into(),
-                enabled: p.enabled,
-                is_builtin: p.origin == PluginOrigin::BuiltIn,
-                is_single_file: matches!(p.source, PluginSource::SingleFile { .. }),
-                node_names: self
-                    .ai
-                    .plugin_schema_cache
-                    .plugin_nodes_for(p)
-                    .into_iter()
-                    .map(|n| n.title.into())
-                    .collect(),
-                tools: self
-                    .ai
-                    .plugin_schema_cache
-                    .plugin_tools_for(p)
-                    .into_iter()
-                    .map(|t| t.capability.into())
-                    .collect(),
+            .map(|p| {
+                let nodes = self.ai.plugin_schema_cache.plugin_nodes_for(p);
+                let needs_model_files = nodes.iter().any(|n| {
+                    n.param_defs
+                        .iter()
+                        .any(|d| matches!(d.kind, duckx_core::CustomParamKind::ModelFile { .. }))
+                });
+                let health_report = mp.runtime.health.as_ref().and_then(|h| h.addon(&p.manifest.id));
+                let load_error = self.ai.plugin_load_errors.get(&p.manifest.id);
+                let (health_status, health_label, health_detail, can_install_deps) =
+                    if let Some(err) = load_error {
+                        (
+                            gpui_duckx::AddonHealthUi::Error,
+                            "Error".into(),
+                            err.clone().into(),
+                            false,
+                        )
+                    } else if let Some(hr) = health_report {
+                        (
+                            map_addon_health_ui(hr.kind),
+                            hr.label.clone().into(),
+                            hr.detail.clone().into(),
+                            !hr.missing_specs.is_empty(),
+                        )
+                    } else {
+                        (
+                            gpui_duckx::AddonHealthUi::Unknown,
+                            "".into(),
+                            "".into(),
+                            false,
+                        )
+                    };
+                InstalledAddonProps {
+                    id: p.manifest.id.clone().into(),
+                    name: p.manifest.name.clone().into(),
+                    version: p.manifest.version.clone().into(),
+                    category: p.manifest.category.clone().into(),
+                    author: p.manifest.author.clone().into(),
+                    description: p.manifest.description.clone().into(),
+                    enabled: p.enabled,
+                    is_builtin: p.origin == PluginOrigin::BuiltIn,
+                    is_single_file: matches!(p.source, PluginSource::SingleFile { .. }),
+                    node_names: nodes.into_iter().map(|n| n.title.into()).collect(),
+                    tools: self
+                        .ai
+                        .plugin_schema_cache
+                        .plugin_tools_for(p)
+                        .into_iter()
+                        .map(|t| t.capability.into())
+                        .collect(),
+                    health_status,
+                    health_label,
+                    health_detail,
+                    can_install_deps,
+                    needs_model_files,
+                }
             })
             .collect();
 
@@ -450,6 +539,7 @@ impl Editor {
 
         ModelsPluginsProps {
             active_section: mp.active_section,
+            active_addons_section: mp.active_addons_section,
             busy: mp.busy,
             models_root_dir: paths.models_dir().to_string_lossy().into_owned().into(),
             total_disk_label: format_bytes(self.ai.model_registry.total_size_bytes()).into(),
@@ -481,6 +571,46 @@ impl Editor {
             python_path: mp.python_path_draft.clone().into(),
             max_loaded_models: self.ai.plugin_config.max_loaded_models as u32,
             addons,
+            runtime_probed: mp.runtime.health.is_some(),
+            runtime_checking: mp.runtime.checking,
+            runtime_busy: mp.runtime.busy,
+            runtime_task_label: mp.runtime.task_label.clone().into(),
+            runtime_python_found: mp
+                .runtime
+                .health
+                .as_ref()
+                .is_some_and(|h| h.python_found),
+            runtime_python_summary: mp
+                .runtime
+                .health
+                .as_ref()
+                .map(|h| h.summary_line())
+                .unwrap_or_default()
+                .into(),
+            runtime_is_managed_venv: mp
+                .runtime
+                .health
+                .as_ref()
+                .is_some_and(|h| h.is_managed_venv),
+            runtime_managed_venv_exists: mp
+                .runtime
+                .health
+                .as_ref()
+                .is_some_and(|h| h.managed_venv_exists),
+            runtime_error: mp
+                .runtime
+                .health
+                .as_ref()
+                .and_then(|h| h.error.clone())
+                .unwrap_or_default()
+                .into(),
+            runtime_backend: mp.runtime.backend.as_str().into(),
+            runtime_cpu_torch_on_gpu: mp
+                .runtime
+                .health
+                .as_ref()
+                .is_some_and(|h| h.is_cpu_torch_on_nvidia_gpu()),
+            runtime_packages: build_runtime_package_props(mp.runtime.health.as_ref()),
             tool_bindings: self.build_tool_bindings(),
             presets,
             selected_canvas_nodes: self.selected_node_ids_for_preset().len(),
@@ -774,6 +904,14 @@ impl Editor {
         .detach();
     }
 
+    pub(crate) fn maybe_check_builtin_addons(&mut self, cx: &mut Context<Self>) {
+        if !self.ai.models_plugins.builtin_check_attempted
+            && std::env::var_os(crate::updater::DISABLE_STARTUP_CHECK_ENV).is_none()
+        {
+            self.spawn_builtin_plugins_check(false, cx);
+        }
+    }
+
     pub(crate) fn on_models_plugins_event(
         &mut self,
         event: ModelsPluginsEvent,
@@ -783,12 +921,19 @@ impl Editor {
         match event {
             ModelsPluginsEvent::SelectSection(sec) => {
                 self.ai.models_plugins.active_section = sec;
+                if sec == ModelsPluginsSection::Providers {
+                    self.maybe_auto_probe_ai_provider(cx);
+                } else {
+                    self.refresh_models_plugins_snapshot();
+                }
+            }
+            ModelsPluginsEvent::SelectAddonsSection(sec) => {
+                self.ai.models_plugins.active_addons_section = sec;
+                self.refresh_addons_from_disk(cx);
                 self.refresh_models_plugins_snapshot();
-                if sec == ModelsPluginsSection::Addons
-                    && !self.ai.models_plugins.builtin_check_attempted
-                    && std::env::var_os(crate::updater::DISABLE_STARTUP_CHECK_ENV).is_none()
-                {
-                    self.spawn_builtin_plugins_check(false, cx);
+                self.maybe_probe_runtime_health(cx);
+                if sec == AddonsSection::Builtin {
+                    self.maybe_check_builtin_addons(cx);
                 }
             }
 
@@ -847,8 +992,26 @@ impl Editor {
                     let _ = this.update(cx, |this, cx| {
                         match outcome {
                             PickerOutcome::Picked(path) => {
-                                this.ai.models_plugins.extra_path_draft =
-                                    path.to_string_lossy().into_owned();
+                                let path_str = path.to_string_lossy().into_owned();
+                                let cat = this.ai.models_plugins.extra_path_category.clone();
+                                if this.ai.config.add_extra_model_path(&cat, &path_str) {
+                                    this.ai.config.save();
+                                    this.ai.models_plugins.extra_path_draft.clear();
+                                    this.refresh_models_plugins_snapshot();
+                                    let count = this.ai.model_registry.entries().len();
+                                    this.show_toast(
+                                        SnackbarKind::Success,
+                                        format!("Added model folder: {path_str} ({count} model(s) found)"),
+                                        cx,
+                                    );
+                                } else {
+                                    this.ai.models_plugins.extra_path_draft = path_str;
+                                    this.show_toast(
+                                        SnackbarKind::Info,
+                                        "That folder is already configured for this category.",
+                                        cx,
+                                    );
+                                }
                             }
                             PickerOutcome::Failed(msg) => {
                                 this.show_toast(SnackbarKind::Error, msg, cx);
@@ -1021,6 +1184,7 @@ impl Editor {
                 cx.reveal_path(&dir);
             }
             ModelsPluginsEvent::CheckBuiltinUpdates => {
+                self.refresh_addons_from_disk(cx);
                 self.spawn_builtin_plugins_check(true, cx);
             }
             ModelsPluginsEvent::UpdateBuiltinAddons => {
@@ -1028,51 +1192,99 @@ impl Editor {
             }
             ModelsPluginsEvent::ReloadAddons => {
                 self.refresh_models_plugins_snapshot();
+                self.nodes.node_errors.clear();
                 self.nodes.engine.invalidate_cache();
+                if !self.ai.models_plugins.runtime.busy {
+                    self.spawn_runtime_health_probe(false, false, cx);
+                }
                 self.spawn_plugin_schema_sync(Some("Reloaded add-ons".to_string()), cx);
             }
             ModelsPluginsEvent::CheckPython => {
-                let configured = self.ai.plugin_config.python_path.clone();
-                self.ai.models_plugins.busy = true;
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let res = detect_python(configured.as_deref());
-                    let _ = tx.send(res);
-                });
-                cx.spawn(async move |this, cx| {
-                    let res = loop {
-                        match rx.try_recv() {
-                            Ok(r) => break r,
-                            Err(mpsc::TryRecvError::Empty) => {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_millis(30))
-                                    .await;
-                            }
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                break Err(duckx_services::plugins::PluginError::Worker(
-                                    "Python check cancelled".into(),
-                                ));
-                            }
-                        }
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.ai.models_plugins.busy = false;
-                        match res {
-                            Ok(info) => {
-                                this.show_toast(
-                                    SnackbarKind::Success,
-                                    format!("Ready · {} ({})", info.version, info.executable),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                this.show_toast(SnackbarKind::Error, err.to_string(), cx);
-                            }
-                        }
-                        cx.notify();
+                self.spawn_runtime_health_probe(false, true, cx);
+            }
+            ModelsPluginsEvent::RuntimeBackendChanged(raw) => {
+                if let Some(backend) = ComputeBackend::parse(raw.as_ref()) {
+                    self.ai.models_plugins.runtime.backend = backend;
+                }
+            }
+            ModelsPluginsEvent::SetupManagedVenv => {
+                self.spawn_setup_managed_venv(cx);
+            }
+            ModelsPluginsEvent::UseManagedVenv => {
+                self.ai.models_plugins.python_path_draft.clear();
+                self.ai.plugin_config.python_path = None;
+                let _ = self.ai.plugin_config.save();
+                self.ai.python_worker.shutdown();
+                self.refresh_models_plugins_snapshot();
+                self.spawn_runtime_health_probe(false, true, cx);
+                self.spawn_plugin_schema_sync(None, cx);
+            }
+            ModelsPluginsEvent::ReinstallTorchBackend => {
+                self.spawn_reinstall_torch_backend(cx);
+            }
+            ModelsPluginsEvent::CheckPackageUpdates => {
+                self.spawn_runtime_health_probe(true, true, cx);
+            }
+            ModelsPluginsEvent::InstallAllMissingDeps => {
+                let specs = self
+                    .ai
+                    .models_plugins
+                    .runtime
+                    .health
+                    .as_ref()
+                    .map(|h| h.missing_specs())
+                    .unwrap_or_default();
+                if specs.is_empty() {
+                    self.show_toast(SnackbarKind::Info, "No missing packages to install.", cx);
+                } else {
+                    self.spawn_install_requirements(specs, false, cx);
+                }
+            }
+            ModelsPluginsEvent::UpdateOutdatedPackages => {
+                let specs = self
+                    .ai
+                    .models_plugins
+                    .runtime
+                    .health
+                    .as_ref()
+                    .map(|h| h.outdated_specs())
+                    .unwrap_or_default();
+                if specs.is_empty() {
+                    self.show_toast(SnackbarKind::Info, "All packages are up to date.", cx);
+                } else {
+                    self.spawn_install_requirements(specs, true, cx);
+                }
+            }
+            ModelsPluginsEvent::InstallAddonDeps(plugin_id) => {
+                let specs = self
+                    .ai
+                    .models_plugins
+                    .runtime
+                    .health
+                    .as_ref()
+                    .and_then(|h| h.addon(plugin_id.as_ref()))
+                    .map(|a| a.missing_specs.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        self.ai
+                            .installed_plugins
+                            .iter()
+                            .find(|p| p.manifest.id.eq_ignore_ascii_case(plugin_id.as_ref()))
+                            .map(|p| p.manifest.requirements.clone())
+                            .unwrap_or_default()
                     });
-                })
-                .detach();
+                if specs.is_empty() {
+                    self.show_toast(
+                        SnackbarKind::Info,
+                        format!("No packages needed for `{plugin_id}`."),
+                        cx,
+                    );
+                } else {
+                    self.spawn_install_requirements(specs, false, cx);
+                }
+            }
+            ModelsPluginsEvent::InstallSinglePackage { spec, upgrade } => {
+                self.spawn_install_requirements(vec![spec.to_string()], upgrade, cx);
             }
             ModelsPluginsEvent::PythonPathChanged(raw) => {
                 self.ai.models_plugins.python_path_draft = raw.clone();
@@ -1082,6 +1294,7 @@ impl Editor {
                 let _ = self.ai.plugin_config.save();
                 self.ai.python_worker.shutdown();
                 self.refresh_models_plugins_snapshot();
+                self.spawn_runtime_health_probe(false, false, cx);
             }
             ModelsPluginsEvent::BrowsePythonPath => {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -1165,7 +1378,7 @@ impl Editor {
                 if tool_id.as_ref() == TOOL_OCR {
                     self.ai
                         .config
-                        .set_ocr_target(target.unwrap_or_else(ModelTarget::native_ocrs));
+                        .set_ocr_target(target.unwrap_or_else(ModelTarget::native_default_ocr));
                 } else {
                     self.ai.config.set_tool_target(tool_id.as_ref(), target);
                 }
@@ -1261,7 +1474,7 @@ mod tests {
     fn tool_target_value_round_trips_every_variant() {
         assert_eq!(
             encode_tool_target_value(TOOL_OCR, None),
-            "native:ocrs"
+            "native:openthaiv2"
         );
         assert_eq!(
             encode_tool_target_value(TOOL_TRANSLATE, None),

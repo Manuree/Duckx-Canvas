@@ -4,10 +4,11 @@
 //! the same [`ScrollHandle`], fading edges dynamically where more content remains.
 
 use gpui::{
-    App, Bounds, IntoElement, Pixels, RenderOnce, ScrollHandle, Styled, Window, canvas, fill,
-    linear_color_stop, linear_gradient, point, px, size,
+    App, BorderStyle, Bounds, Corners, Edges, IntoElement, PaintQuad, Pixels, RenderOnce,
+    ScrollHandle, Styled, Window, canvas, fill, linear_color_stop, linear_gradient, point, px,
+    size,
 };
-use gpui_duckx_theme::{Color, Density, Theme};
+use gpui_duckx_theme::{Color, Density, FrameTier, Theme};
 
 use crate::panel::SurfaceKind;
 use crate::scrollbar::ScrollbarAxis;
@@ -264,96 +265,211 @@ impl ScrollEdgeOpacity {
     }
 }
 
+fn edge_corners(angle: f32, radius: Pixels) -> Corners<Pixels> {
+    let zero = px(0.0);
+    match angle as i32 {
+        180 => Corners {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: zero,
+            bottom_left: zero,
+        },
+        0 => Corners {
+            top_left: zero,
+            top_right: zero,
+            bottom_right: radius,
+            bottom_left: radius,
+        },
+        90 => Corners {
+            top_left: radius,
+            top_right: zero,
+            bottom_right: zero,
+            bottom_left: radius,
+        },
+        270 => Corners {
+            top_left: zero,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: zero,
+        },
+        _ => Corners::default(),
+    }
+}
+
+fn edge_border_widths(angle: f32, width: Pixels) -> Edges<Pixels> {
+    let zero = px(0.0);
+    match angle as i32 {
+        180 => Edges {
+            top: width,
+            right: zero,
+            bottom: zero,
+            left: zero,
+        },
+        0 => Edges {
+            top: zero,
+            right: zero,
+            bottom: width,
+            left: zero,
+        },
+        90 => Edges {
+            top: zero,
+            right: zero,
+            bottom: zero,
+            left: width,
+        },
+        270 => Edges {
+            top: zero,
+            right: width,
+            bottom: zero,
+            left: zero,
+        },
+        _ => Edges::default(),
+    }
+}
+
+fn rounded_band_metrics(extent: f32, axis_len: f32, cross_len: f32, radius: f32) -> (f32, f32, f32) {
+    if !extent.is_finite() || extent <= 0.0 || !axis_len.is_finite() || axis_len <= 0.0 {
+        return (0.0, 1.0, 0.0);
+    }
+    let r = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    }
+    .min(cross_len.max(0.0) * 0.5)
+    .min(axis_len * 0.5);
+    let band = extent.max(r * 2.0).min(axis_len);
+    let stop_end = if band > 0.0 {
+        (extent / band).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (band, stop_end, r)
+}
+
+fn edge_band_bounds(container: Bounds<Pixels>, angle: f32, band: f32) -> Bounds<Pixels> {
+    match angle as i32 {
+        180 => Bounds::new(container.origin, size(container.size.width, px(band))),
+        0 => Bounds::new(
+            point(container.origin.x, container.bottom() - px(band)),
+            size(container.size.width, px(band)),
+        ),
+        90 => Bounds::new(container.origin, size(px(band), container.size.height)),
+        270 => Bounds::new(
+            point(container.right() - px(band), container.origin.y),
+            size(px(band), container.size.height),
+        ),
+        _ => container,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_translucent_edge_cue(
     window: &mut Window,
-    bounds: Bounds<Pixels>,
+    container: Bounds<Pixels>,
     angle: f32,
+    extent: f32,
+    radius: f32,
     border_color: Color,
     is_dark: bool,
     strength: f32,
 ) {
-    if strength <= STRENGTH_EPSILON || bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0)
+    if strength <= STRENGTH_EPSILON
+        || extent <= 0.0
+        || container.size.width <= px(0.0)
+        || container.size.height <= px(0.0)
     {
         return;
     }
-    let shadow_alpha = if is_dark { 0.18 } else { 0.06 } * strength;
+    let (axis_len, cross_len) = match angle as i32 {
+        180 | 0 => (
+            container.size.height.as_f32(),
+            container.size.width.as_f32(),
+        ),
+        90 | 270 => (
+            container.size.width.as_f32(),
+            container.size.height.as_f32(),
+        ),
+        _ => (0.0, 0.0),
+    };
+    let (band, stop_end, eff_r) = rounded_band_metrics(extent, axis_len, cross_len, radius);
+    if band <= 0.0 {
+        return;
+    }
+    let band_bounds = edge_band_bounds(container, angle, band);
+    let shadow_alpha = if is_dark { 0.16 } else { 0.055 } * strength;
+    let hairline_alpha = if is_dark { 0.50 } else { 0.38 } * strength;
     let recess = linear_gradient(
         angle,
         linear_color_stop(to_hsla(Color::BLACK.with_alpha(shadow_alpha)), 0.0),
-        linear_color_stop(to_hsla(Color::BLACK.with_alpha(0.0)), 1.0),
+        linear_color_stop(to_hsla(Color::BLACK.with_alpha(0.0)), stop_end),
     );
-    window.paint_quad(fill(bounds, recess));
-
-    let hairline_bounds = match angle as i32 {
-        180 => Bounds::new(bounds.origin, size(bounds.size.width, px(1.0))),
-        0 => Bounds::new(
-            point(bounds.origin.x, bounds.bottom() - px(1.0)),
-            size(bounds.size.width, px(1.0)),
-        ),
-        90 => Bounds::new(bounds.origin, size(px(1.0), bounds.size.height)),
-        270 => Bounds::new(
-            point(bounds.right() - px(1.0), bounds.origin.y),
-            size(px(1.0), bounds.size.height),
-        ),
-        _ => bounds,
-    };
-    let hairline_alpha = if is_dark { 0.55 } else { 0.45 } * strength;
-    window.paint_quad(fill(
-        hairline_bounds,
-        to_hsla(border_color.opacity(hairline_alpha)),
-    ));
+    window.paint_quad(PaintQuad {
+        bounds: band_bounds,
+        corner_radii: edge_corners(angle, px(eff_r)),
+        background: recess,
+        border_widths: edge_border_widths(angle, px(1.0)),
+        border_color: to_hsla(border_color.opacity(hairline_alpha)),
+        border_style: BorderStyle::Solid,
+    });
 }
 
 fn paint_edge_fade(
     window: &mut Window,
-    bounds: Bounds<Pixels>,
+    container: Bounds<Pixels>,
     angle: f32,
+    extent: f32,
+    radius: f32,
     base: Color,
     strength: f32,
 ) {
-    if strength <= STRENGTH_EPSILON || bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0)
+    if strength <= STRENGTH_EPSILON
+        || extent <= 0.0
+        || container.size.width <= px(0.0)
+        || container.size.height <= px(0.0)
     {
+        return;
+    }
+    let (axis_len, cross_len) = match angle as i32 {
+        180 | 0 => (
+            container.size.height.as_f32(),
+            container.size.width.as_f32(),
+        ),
+        90 | 270 => (
+            container.size.width.as_f32(),
+            container.size.height.as_f32(),
+        ),
+        _ => (0.0, 0.0),
+    };
+    let (soft_band, soft_stop, soft_r) = rounded_band_metrics(extent, axis_len, cross_len, radius);
+    if soft_band <= 0.0 {
         return;
     }
     // Two-layer soft ease-out fade so content melts smoothly into the surface.
     let soft = linear_gradient(
         angle,
         linear_color_stop(to_hsla(base.with_alpha(0.85 * strength)), 0.0),
-        linear_color_stop(to_hsla(base.with_alpha(0.0)), 1.0),
+        linear_color_stop(to_hsla(base.with_alpha(0.0)), soft_stop),
     );
-    window.paint_quad(fill(bounds, soft));
+    window.paint_quad(
+        fill(edge_band_bounds(container, angle, soft_band), soft)
+            .corner_radii(edge_corners(angle, px(soft_r))),
+    );
 
-    let inner_bounds = match angle as i32 {
-        180 => Bounds::new(
-            bounds.origin,
-            size(bounds.size.width, bounds.size.height * 0.45),
-        ),
-        0 => {
-            let h = bounds.size.height * 0.45;
-            Bounds::new(
-                point(bounds.origin.x, bounds.bottom() - h),
-                size(bounds.size.width, h),
-            )
-        }
-        90 => Bounds::new(
-            bounds.origin,
-            size(bounds.size.width * 0.45, bounds.size.height),
-        ),
-        270 => {
-            let w = bounds.size.width * 0.45;
-            Bounds::new(
-                point(bounds.right() - w, bounds.origin.y),
-                size(w, bounds.size.height),
-            )
-        }
-        _ => bounds,
-    };
+    let (core_band, core_stop, core_r) =
+        rounded_band_metrics(extent * 0.45, axis_len, cross_len, radius);
+    if core_band <= 0.0 {
+        return;
+    }
     let core = linear_gradient(
         angle,
         linear_color_stop(to_hsla(base.with_alpha(0.65 * strength)), 0.0),
-        linear_color_stop(to_hsla(base.with_alpha(0.0)), 1.0),
+        linear_color_stop(to_hsla(base.with_alpha(0.0)), core_stop),
     );
-    window.paint_quad(fill(inner_bounds, core));
+    window.paint_quad(
+        fill(edge_band_bounds(container, angle, core_band), core)
+            .corner_radii(edge_corners(angle, px(core_r))),
+    );
 }
 
 /// Click-through gradient edge fade bound to a [`ScrollHandle`] inside a `.relative()` container.
@@ -364,6 +480,8 @@ pub struct ScrollEdgeFade {
     surface: SurfaceKind,
     color: Option<Color>,
     fade_size: Option<Pixels>,
+    corner_radius: Option<Pixels>,
+    frame_tier: FrameTier,
     ramp: Pixels,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -377,6 +495,8 @@ impl ScrollEdgeFade {
             surface: SurfaceKind::Panel,
             color: None,
             fade_size: None,
+            corner_radius: None,
+            frame_tier: FrameTier::Small,
             ramp: px(DEFAULT_RAMP_PX),
             theme: None,
             density: None,
@@ -417,6 +537,16 @@ impl ScrollEdgeFade {
         self
     }
 
+    pub fn corner_radius(mut self, radius: Pixels) -> Self {
+        self.corner_radius = Some(radius);
+        self
+    }
+
+    pub fn frame_tier(mut self, tier: FrameTier) -> Self {
+        self.frame_tier = tier;
+        self
+    }
+
     pub fn ramp(mut self, ramp: Pixels) -> Self {
         self.ramp = ramp;
         self
@@ -442,6 +572,10 @@ impl RenderOnce for ScrollEdgeFade {
         let translucent = is_translucent_color(base_color);
         let cue_border = theme.border;
         let is_dark = theme.appearance.is_dark();
+        let corner_r = self
+            .corner_radius
+            .map(|r| r.as_f32())
+            .unwrap_or_else(|| theme.frame.radius(self.frame_tier));
         let handle = self.scroll_handle;
         let axis = self.axis;
         let explicit_size = self.fade_size;
@@ -465,35 +599,43 @@ impl RenderOnce for ScrollEdgeFade {
                         compute_fade_extent(bounds.size.height.as_f32(), explicit_size)
                     };
                     if fade_h > 0.0 {
-                        let top_bounds =
-                            Bounds::new(bounds.origin, size(bounds.size.width, px(fade_h)));
-                        let bottom_bounds = Bounds::new(
-                            point(bounds.origin.x, bounds.bottom() - px(fade_h)),
-                            size(bounds.size.width, px(fade_h)),
-                        );
                         if translucent {
                             paint_translucent_edge_cue(
                                 window,
-                                top_bounds,
+                                bounds,
                                 180.0,
+                                fade_h,
+                                corner_r,
                                 cue_border,
                                 is_dark,
                                 top_strength,
                             );
                             paint_translucent_edge_cue(
                                 window,
-                                bottom_bounds,
+                                bounds,
                                 0.0,
+                                fade_h,
+                                corner_r,
                                 cue_border,
                                 is_dark,
                                 bottom_strength,
                             );
                         } else {
-                            paint_edge_fade(window, top_bounds, 180.0, base_color, top_strength);
                             paint_edge_fade(
                                 window,
-                                bottom_bounds,
+                                bounds,
+                                180.0,
+                                fade_h,
+                                corner_r,
+                                base_color,
+                                top_strength,
+                            );
+                            paint_edge_fade(
+                                window,
+                                bounds,
                                 0.0,
+                                fade_h,
+                                corner_r,
                                 base_color,
                                 bottom_strength,
                             );
@@ -513,35 +655,43 @@ impl RenderOnce for ScrollEdgeFade {
                         compute_fade_extent(bounds.size.width.as_f32(), explicit_size)
                     };
                     if fade_w > 0.0 {
-                        let left_bounds =
-                            Bounds::new(bounds.origin, size(px(fade_w), bounds.size.height));
-                        let right_bounds = Bounds::new(
-                            point(bounds.right() - px(fade_w), bounds.origin.y),
-                            size(px(fade_w), bounds.size.height),
-                        );
                         if translucent {
                             paint_translucent_edge_cue(
                                 window,
-                                left_bounds,
+                                bounds,
                                 90.0,
+                                fade_w,
+                                corner_r,
                                 cue_border,
                                 is_dark,
                                 left_strength,
                             );
                             paint_translucent_edge_cue(
                                 window,
-                                right_bounds,
+                                bounds,
                                 270.0,
+                                fade_w,
+                                corner_r,
                                 cue_border,
                                 is_dark,
                                 right_strength,
                             );
                         } else {
-                            paint_edge_fade(window, left_bounds, 90.0, base_color, left_strength);
                             paint_edge_fade(
                                 window,
-                                right_bounds,
+                                bounds,
+                                90.0,
+                                fade_w,
+                                corner_r,
+                                base_color,
+                                left_strength,
+                            );
+                            paint_edge_fade(
+                                window,
+                                bounds,
                                 270.0,
+                                fade_w,
+                                corner_r,
                                 base_color,
                                 right_strength,
                             );
@@ -563,8 +713,9 @@ mod tests {
     use crate::panel::SurfaceKind;
 
     use super::{
-        compute_fade_extent, compute_translucent_cue_extent, is_translucent_color,
-        is_translucent_surface, scroll_edge_fade_strengths, scroll_edge_item_opacity,
+        compute_fade_extent, compute_translucent_cue_extent, edge_border_widths, edge_corners,
+        is_translucent_color, is_translucent_surface, rounded_band_metrics,
+        scroll_edge_fade_strengths, scroll_edge_item_opacity,
     };
 
     #[test]
@@ -642,5 +793,50 @@ mod tests {
         // Non-finite inputs fail open to 1.0.
         assert_eq!(scroll_edge_item_opacity(f32::NAN, 32.0, 200.0, 1.0, 1.0), 1.0);
         assert_eq!(scroll_edge_item_opacity(0.0, 32.0, f32::INFINITY, 1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn rounded_band_metrics_preserves_full_corner_radius_and_stop_ratio() {
+        // Extent smaller than 2 * radius expands band so full radius survives clamping.
+        let (band, stop_end, eff_r) = rounded_band_metrics(10.0, 200.0, 120.0, 10.0);
+        assert_eq!(band, 20.0);
+        assert!((stop_end - 0.5).abs() < 0.001);
+        assert_eq!(eff_r, 10.0);
+
+        // Zero radius keeps exact extent and full stop_end = 1.0.
+        assert_eq!(rounded_band_metrics(12.0, 200.0, 120.0, 0.0), (12.0, 1.0, 0.0));
+
+        // Radius clamps to half of cross_len and half of axis_len.
+        let (band2, stop2, eff_r2) = rounded_band_metrics(10.0, 16.0, 20.0, 30.0);
+        assert_eq!(eff_r2, 8.0);
+        assert_eq!(band2, 16.0);
+        assert!((stop2 - 0.625).abs() < 0.001);
+    }
+
+    #[test]
+    fn edge_corners_and_borders_target_only_the_active_edge() {
+        let r = px(6.0);
+        let w = px(1.0);
+        let z = px(0.0);
+
+        let top_c = edge_corners(180.0, r);
+        assert_eq!((top_c.top_left, top_c.top_right, top_c.bottom_right, top_c.bottom_left), (r, r, z, z));
+        let top_b = edge_border_widths(180.0, w);
+        assert_eq!((top_b.top, top_b.right, top_b.bottom, top_b.left), (w, z, z, z));
+
+        let bot_c = edge_corners(0.0, r);
+        assert_eq!((bot_c.top_left, bot_c.top_right, bot_c.bottom_right, bot_c.bottom_left), (z, z, r, r));
+        let bot_b = edge_border_widths(0.0, w);
+        assert_eq!((bot_b.top, bot_b.right, bot_b.bottom, bot_b.left), (z, z, w, z));
+
+        let left_c = edge_corners(90.0, r);
+        assert_eq!((left_c.top_left, left_c.top_right, left_c.bottom_right, left_c.bottom_left), (r, z, z, r));
+        let left_b = edge_border_widths(90.0, w);
+        assert_eq!((left_b.top, left_b.right, left_b.bottom, left_b.left), (z, z, z, w));
+
+        let right_c = edge_corners(270.0, r);
+        assert_eq!((right_c.top_left, right_c.top_right, right_c.bottom_right, right_c.bottom_left), (z, r, r, z));
+        let right_b = edge_border_widths(270.0, w);
+        assert_eq!((right_b.top, right_b.right, right_b.bottom, right_b.left), (z, w, z, z));
     }
 }

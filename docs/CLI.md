@@ -219,10 +219,10 @@ Evaluates the node graph at full resolution (`EvalResolution::Full`) into an `im
 ### `ocr` — Extract Text from an Image *(requires `ocr`)*
 
 ```bash
-duckx-cli ocr <image-path> [--json]
+duckx-cli ocr <image-path> [--engine <auto|openthaiv2|ppocrv6|ocrs|ai>] [--provider <id>] [--model <id>] [--mode <plain|markdown>] [--prompt <text>] [--json]
 ```
 
-Runs local blocking OCR on `<image-path>` and prints extracted text (or `{"ok": true, "text": "..."}` with `--json`).
+Runs local offline OCR (`openthaiv2` OpenThai 2.2 default for Thai + English, `ppocrv6` PP-OCRv6 Tiny for 50 languages, or legacy `ocrs` for English/Latin) or AI Vision OCR on `<image-path>` and prints extracted text (or JSON with `ok`, `engine`, `provider_id`, `model`, `text`).
 
 ### `mcp` — Start the Stdio MCP Server
 

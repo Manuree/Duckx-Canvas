@@ -194,7 +194,7 @@ impl Editor {
             )
         } else {
             let edge_opacity =
-                ScrollEdgeOpacity::vertical(&self.emoji.grid_scroll, theme, SurfaceKind::Floating);
+                ScrollEdgeOpacity::vertical(&self.emoji.grid_scroll, theme, SurfaceKind::Panel);
             let spacer_gap = if top_spacer > 0.0 { gap } else { 0.0 };
             div()
                 .w_full()

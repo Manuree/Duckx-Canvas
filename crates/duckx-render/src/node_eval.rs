@@ -31,6 +31,7 @@ use crate::decode::{DecodedImage, ExtraChannel};
 use crate::document_raster::{collect_document_raster_items, is_rasterizable};
 use crate::image_export::{ImageEncodeOptions, save_image_atomic_no_mkdir};
 use crate::node_ops::{self, COLOR_DEFAULT_SIZE, PixelRequest, RGB_NATIVE_SIZE};
+use crate::photo_ops::{self, LinearRgbaBuffer, NodeScopeTelemetry};
 use crate::rasterize::{RasterItem, RasterTextFont, rasterize_items_exact};
 
 const STRIP_ROWS: u32 = 64;
@@ -705,6 +706,7 @@ pub enum NodeEvalEvent {
         encoded_asset: Option<Vec<u8>>,
         preview_cache: Option<Vec<u8>>,
         saved_path: Option<PathBuf>,
+        node_telemetry: HashMap<ObjectId, Arc<NodeScopeTelemetry>>,
         elapsed_ms: u64,
     },
     Cancelled {
@@ -746,10 +748,13 @@ struct CustomCacheKey {
     input_fp: u64,
     params_fp: u64,
     model_fp: u64,
+    runtime_epoch: u64,
 }
 
 struct CachedImage {
     image: Arc<DecodedImage>,
+    linear: Option<Arc<LinearRgbaBuffer>>,
+    telemetry: Option<Arc<NodeScopeTelemetry>>,
     fingerprint: u64,
     bytes: usize,
 }
@@ -778,8 +783,43 @@ impl NodeImageCache {
         Some(out)
     }
 
+    fn get_photo(
+        &mut self,
+        key: &CacheKey,
+    ) -> Option<(
+        Arc<DecodedImage>,
+        Option<Arc<LinearRgbaBuffer>>,
+        Option<Arc<NodeScopeTelemetry>>,
+        u64,
+    )> {
+        let entry = self.entries.get(key)?;
+        let out = (
+            Arc::clone(&entry.image),
+            entry.linear.clone(),
+            entry.telemetry.clone(),
+            entry.fingerprint,
+        );
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key.clone());
+        Some(out)
+    }
+
     fn insert(&mut self, key: CacheKey, image: Arc<DecodedImage>, fingerprint: u64) {
-        let bytes = image.byte_len();
+        self.insert_full(key, image, None, None, fingerprint);
+    }
+
+    fn insert_full(
+        &mut self,
+        key: CacheKey,
+        image: Arc<DecodedImage>,
+        linear: Option<Arc<LinearRgbaBuffer>>,
+        telemetry: Option<Arc<NodeScopeTelemetry>>,
+        fingerprint: u64,
+    ) {
+        let lin_bytes = linear.as_ref().map(|l| l.rgba.len() * 4).unwrap_or(0);
+        let bytes = image.byte_len() + lin_bytes;
         if bytes > CACHE_MAX_BYTES {
             return;
         }
@@ -803,6 +843,8 @@ impl NodeImageCache {
             key,
             CachedImage {
                 image,
+                linear,
+                telemetry,
                 fingerprint,
                 bytes,
             },
@@ -967,6 +1009,13 @@ pub trait CustomNodeExecutor: Send + Sync {
     /// so replacing weights on disk invalidates the content-addressed node cache automatically.
     fn model_fingerprint(&self, _category: &str, _relative_path: &str) -> Option<u64> {
         None
+    }
+
+    /// Monotonic runtime epoch incremented whenever opaque worker handles are cleared
+    /// (e.g. worker restart or VRAM unload). Included in `CustomCacheKey` so stale handles
+    /// are never reused across worker lifecycles.
+    fn runtime_epoch(&self) -> u64 {
+        0
     }
 }
 
@@ -1238,7 +1287,7 @@ fn worker_loop(
         let executor = custom_executor.lock().ok().and_then(|g| g.clone());
         match classify_terminal(
             cancel,
-            execute_snapshot_inner(
+            execute_snapshot_with_epoch_retry(
                 &job.snapshot,
                 job.lane,
                 &job.cancel,
@@ -1247,7 +1296,7 @@ fn worker_loop(
                 Some((tx, job.job_id)),
             ),
         ) {
-            Ok(Some((image, full_dims, bgra, encoded_asset, preview_cache, saved_path))) => {
+            Ok(Some((image, full_dims, bgra, encoded_asset, preview_cache, saved_path, node_telemetry))) => {
                 let _ = tx.send(NodeEvalEvent::Finished {
                     sink_id: job.snapshot.sink_id,
                     job_id: job.job_id,
@@ -1258,6 +1307,7 @@ fn worker_loop(
                     encoded_asset,
                     preview_cache,
                     saved_path,
+                    node_telemetry,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 });
             }
@@ -1290,7 +1340,7 @@ pub fn eval_snapshot_blocking(
 ) -> Result<DecodedImage, String> {
     let cache = Arc::new(Mutex::new(NodeImageCache::default()));
     let cancel = AtomicBool::new(false);
-    let Some((image, _, _, _, _, _)) = execute_snapshot_inner(
+    let Some((image, _, _, _, _, _, _)) = execute_snapshot_with_epoch_retry(
         snapshot,
         NodeJobLane::FullSave,
         &cancel,
@@ -1305,6 +1355,29 @@ pub fn eval_snapshot_blocking(
     Ok(image)
 }
 
+/// Runs `execute_snapshot_inner` and retries once if a `CustomNodeExecutor`'s
+/// `runtime_epoch()` advanced mid-flight (e.g. sidecar worker crashed/restarted
+/// and cleared upstream opaque `handle:*` values).
+fn execute_snapshot_with_epoch_retry(
+    snapshot: &NodeEvalSnapshot,
+    lane: NodeJobLane,
+    cancel: &AtomicBool,
+    cache: &Arc<Mutex<NodeImageCache>>,
+    custom_executor: Option<&dyn CustomNodeExecutor>,
+    progress: Option<(&mpsc::Sender<NodeEvalEvent>, u64)>,
+) -> Result<Option<JobOutput>, EvalFailure> {
+    let epoch_before = custom_executor.map(|e| e.runtime_epoch()).unwrap_or(0);
+    match execute_snapshot_inner(snapshot, lane, cancel, cache, custom_executor, progress) {
+        Err(_err)
+            if !cancel.load(Ordering::Relaxed)
+                && custom_executor.is_some_and(|e| e.runtime_epoch() != epoch_before) =>
+        {
+            execute_snapshot_inner(snapshot, lane, cancel, cache, custom_executor, progress)
+        }
+        other => other,
+    }
+}
+
 type JobOutput = (
     DecodedImage,
     (u32, u32),
@@ -1312,6 +1385,7 @@ type JobOutput = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<PathBuf>,
+    HashMap<ObjectId, Arc<NodeScopeTelemetry>>,
 );
 
 fn encode_preview_cache_cancellable(
@@ -1437,6 +1511,11 @@ fn execute_snapshot_inner(
 
     let mut resolved: HashMap<(ObjectId, SocketKey), (Arc<DecodedImage>, u64)> =
         HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
+    // Linear-light f32 sidecar buffers propagated directly between chained photo nodes.
+    let mut resolved_linear: HashMap<(ObjectId, SocketKey), Arc<LinearRgbaBuffer>> =
+        HashMap::new();
+    // Live scope/histogram telemetry collected for Scopes and ToneCurve nodes.
+    let mut node_telemetry: HashMap<ObjectId, Arc<NodeScopeTelemetry>> = HashMap::new();
     // Resolved non-image (and mirrored image) typed outputs for hybrid Custom/Python subgraphs.
     let mut resolved_values: HashMap<(ObjectId, SocketKey), (CustomSocketValue, u64)> =
         HashMap::new();
@@ -1527,6 +1606,7 @@ fn execute_snapshot_inner(
             return Ok(None);
         }
         let mut images: HashMap<SocketKey, Arc<DecodedImage>> = HashMap::new();
+        let mut linear_images: HashMap<SocketKey, Arc<LinearRgbaBuffer>> = HashMap::new();
         let mut input_fp_hasher = std::collections::hash_map::DefaultHasher::new();
         snap.resolution.hash(&mut input_fp_hasher);
         let mut wires = node.image_wires.clone();
@@ -1547,6 +1627,9 @@ fn execute_snapshot_inner(
             wire.to_socket.hash(&mut input_fp_hasher);
             fp.hash(&mut input_fp_hasher);
             images.insert(wire.to_socket, Arc::clone(img));
+            if let Some(lin) = resolved_linear.get(&(wire.from_object, wire.from_socket)) {
+                linear_images.insert(wire.to_socket, Arc::clone(lin));
+            }
         }
         let input_fp = input_fp_hasher.finish();
         let effective_params = resolve_node_params(node);
@@ -1554,7 +1637,9 @@ fn execute_snapshot_inner(
         let rgb_size = scale_dims(RGB_NATIVE_SIZE, RGB_NATIVE_SIZE, snap.resolution);
         let is_fill_node = matches!(effective_params, NodeParams::Color { .. })
             || (matches!(effective_params, NodeParams::ColorRamp(_))
-                && !images.contains_key(&SocketKey::FACTOR));
+                && !images.contains_key(&SocketKey::FACTOR))
+            || (matches!(effective_params, NodeParams::PhotoMask(_))
+                && !images.contains_key(&SocketKey::IMAGE));
         let fill_native = is_fill_node
             .then(|| resolve_fill_native_size(node.id, snap, &full_sizes));
         let color_size = fill_native
@@ -1619,7 +1704,65 @@ fn execute_snapshot_inner(
                 let Some(img) = images.get(&SocketKey::IMAGE) else {
                     return Err(EvalFailure::at(node.id, "No image connected"));
                 };
+                if let Some(lin) = linear_images.get(&SocketKey::IMAGE) {
+                    resolved_linear.insert((node.id, SocketKey::IMAGE), Arc::clone(lin));
+                }
                 vec![(SocketKey::IMAGE, Arc::clone(img))]
+            }
+            p if photo_ops::is_photo_node(p) => {
+                let key = CacheKey::Node {
+                    node_id: node.id,
+                    input_fp,
+                    params_fp,
+                    socket: SocketKey::IMAGE,
+                    width: planned.0,
+                    height: planned.1,
+                };
+                let cached = cache.lock().ok().and_then(|mut c| c.get_photo(&key));
+                if let Some((hit, lin, tel, _)) = cached {
+                    if let Some(lin_arc) = lin {
+                        resolved_linear.insert((node.id, SocketKey::IMAGE), lin_arc);
+                    }
+                    if let Some(tel_arc) = tel {
+                        node_telemetry.insert(node.id, tel_arc);
+                    }
+                    vec![(SocketKey::IMAGE, hit)]
+                } else {
+                    let Some(out) = photo_ops::apply_photo_node(
+                        p,
+                        &images,
+                        &linear_images,
+                        color_size,
+                        pixel_scale,
+                        buffer_scale,
+                        cancel,
+                    )
+                    .map_err(|msg| EvalFailure::at(node.id, msg))?
+                    else {
+                        return Ok(None);
+                    };
+                    let arc = Arc::new(out.decoded);
+                    if let Some(ref lin_arc) = out.linear {
+                        resolved_linear.insert((node.id, SocketKey::IMAGE), Arc::clone(lin_arc));
+                    }
+                    if let Some(ref tel_arc) = out.telemetry {
+                        node_telemetry.insert(node.id, Arc::clone(tel_arc));
+                    }
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    input_fp.hash(&mut h);
+                    params_fp.hash(&mut h);
+                    SocketKey::IMAGE.hash(&mut h);
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.insert_full(
+                            key,
+                            Arc::clone(&arc),
+                            out.linear,
+                            out.telemetry,
+                            h.finish(),
+                        );
+                    }
+                    vec![(SocketKey::IMAGE, arc)]
+                }
             }
             NodeParams::Invert { .. } | NodeParams::Levels { .. } => {
                 let Some(img) = images.get(&SocketKey::IMAGE) else {
@@ -1745,11 +1888,13 @@ fn execute_snapshot_inner(
                 }
                 let model_fp = model_fp_hasher.finish();
 
+                let runtime_epoch = executor.runtime_epoch();
                 let cache_key = CustomCacheKey {
                     type_id: custom.type_id.clone(),
                     input_fp: custom_input_fp,
                     params_fp,
                     model_fp,
+                    runtime_epoch,
                 };
 
                 let produced_values = if let Some(hit) =
@@ -2008,6 +2153,7 @@ fn execute_snapshot_inner(
         encoded_asset,
         preview_cache,
         saved_path,
+        node_telemetry,
     )))
 }
 
@@ -2112,6 +2258,97 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             }
         }
         NodeParams::Filters { radius, .. } => take(radius, SocketKey::RADIUS),
+        NodeParams::Light(p) => {
+            take(&mut p.exposure, SocketKey::EXPOSURE);
+            take(&mut p.contrast, SocketKey::CONTRAST);
+            take(&mut p.highlights, SocketKey::HIGHLIGHTS);
+            take(&mut p.shadows, SocketKey::SHADOWS);
+            take(&mut p.whites, SocketKey::WHITES);
+            take(&mut p.blacks, SocketKey::BLACKS);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::WhiteBalance(p) => {
+            take(&mut p.temperature, SocketKey::TEMPERATURE);
+            take(&mut p.tint, SocketKey::TINT);
+            take(&mut p.vibrance, SocketKey::VIBRANCE);
+            take(&mut p.saturation, SocketKey::SATURATION);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::Presence(p) => {
+            take(&mut p.texture, SocketKey::TEXTURE);
+            take(&mut p.clarity, SocketKey::CLARITY);
+            take(&mut p.dehaze, SocketKey::DEHAZE);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::Vignette(p) => {
+            take(&mut p.amount, SocketKey::AMOUNT);
+            take(&mut p.midpoint, SocketKey::MIDPOINT);
+            take(&mut p.roundness, SocketKey::ROUNDNESS);
+            take(&mut p.feather, SocketKey::FEATHER);
+            take(&mut p.highlights, SocketKey::HIGHLIGHTS);
+            take(&mut p.center_x, SocketKey::CENTER_X);
+            take(&mut p.center_y, SocketKey::CENTER_Y);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::FilmGrain(p) => {
+            take(&mut p.amount, SocketKey::AMOUNT);
+            take(&mut p.size, SocketKey::SIZE);
+            take(&mut p.roughness, SocketKey::ROUGHNESS);
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::SEED) {
+                p.seed = v.round() as i32;
+            }
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::Glow(p) => {
+            take(&mut p.amount, SocketKey::AMOUNT);
+            take(&mut p.threshold, SocketKey::THRESHOLD);
+            take(&mut p.radius, SocketKey::RADIUS);
+            take(&mut p.spread, SocketKey::SPREAD);
+            take(&mut p.halation, SocketKey::HALATION);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::ToneCurve(p) => take(&mut p.strength, SocketKey::STRENGTH),
+        NodeParams::ColorMixer(p) => take(&mut p.strength, SocketKey::STRENGTH),
+        NodeParams::ColorGrading(p) => {
+            take(&mut p.blending, SocketKey::BLENDING);
+            take(&mut p.balance, SocketKey::BALANCE);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::Sharpen(p) => {
+            take(&mut p.amount, SocketKey::AMOUNT);
+            take(&mut p.radius, SocketKey::RADIUS);
+            take(&mut p.detail, SocketKey::DETAIL);
+            take(&mut p.masking, SocketKey::MASKING);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::Denoise(p) => {
+            take(&mut p.luminance, SocketKey::LUMINANCE_NR);
+            take(&mut p.color, SocketKey::COLOR_NR);
+            take(&mut p.detail, SocketKey::DETAIL);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::Lut3d(p) => {
+            take(&mut p.intensity, SocketKey::INTENSITY);
+            take(&mut p.strength, SocketKey::STRENGTH);
+        }
+        NodeParams::CropStraighten(p) => take(&mut p.straighten, SocketKey::STRAIGHTEN),
+        NodeParams::LensCorrection(p) => {
+            take(&mut p.distortion, SocketKey::DISTORTION);
+            take(&mut p.chromatic_aberration, SocketKey::CHROMATIC_ABERRATION);
+            take(&mut p.vertical, SocketKey::VERTICAL);
+            take(&mut p.horizontal, SocketKey::HORIZONTAL);
+        }
+        NodeParams::Offset(p) => {
+            take(&mut p.offset_x, SocketKey::OFFSET_X);
+            take(&mut p.offset_y, SocketKey::OFFSET_Y);
+        }
+        NodeParams::PhotoMask(p) => {
+            take(&mut p.feather, SocketKey::FEATHER);
+            take(&mut p.tolerance, SocketKey::TOLERANCE);
+            take(&mut p.softness, SocketKey::SOFTNESS);
+        }
+        NodeParams::BlackAndWhite(p) => take(&mut p.strength, SocketKey::STRENGTH),
+        NodeParams::ColorCalibration(p) => take(&mut p.strength, SocketKey::STRENGTH),
         NodeParams::BlendingEffect { layers } => {
             for (idx, layer) in layers.iter_mut().take(MAX_BLEND_LAYERS).enumerate() {
                 take(&mut layer.opacity, SocketKey::BLEND_LAYER_OPACITIES[idx]);
@@ -2344,6 +2581,12 @@ fn native_output_size(
         NodeParams::ResizeImage { .. } => {
             resize_full_target(node, wires, images, full_sizes, params).unwrap_or((1, 1))
         }
+        NodeParams::CropStraighten(p) => wired_full_size(wires, SocketKey::IMAGE, full_sizes, images)
+            .map(|(w, h)| p.output_dims(w, h))
+            .unwrap_or((1, 1)),
+        NodeParams::PhotoMask(_) => wired_full_size(wires, SocketKey::IMAGE, full_sizes, images)
+            .or(fill_native)
+            .unwrap_or((COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE)),
         NodeParams::Transform {
             x,
             y,
@@ -4083,6 +4326,9 @@ mod tests {
                 kind: duckx_core::CustomParamKind::ModelFile {
                     category: "checkpoints".to_string(),
                     extensions: vec!["safetensors".to_string()],
+                    source_url: None,
+                    example_files: Vec::new(),
+                    hint: None,
                 },
                 default: serde_json::json!("flux.safetensors"),
             }],
@@ -4202,6 +4448,194 @@ mod tests {
         assert_eq!(img3.rgba[0], 115); // 90 (fresh v2) + 25
         assert_eq!(exec.load_calls.load(Ordering::Relaxed), 2);
         assert_eq!(exec.gen_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn custom_node_runtime_epoch_invalidates_handles_and_retries_once() {
+        struct EpochExecutor {
+            epoch: std::sync::atomic::AtomicU64,
+            load_calls: std::sync::atomic::AtomicUsize,
+            gen_calls: std::sync::atomic::AtomicUsize,
+            fail_once_and_bump: std::sync::atomic::AtomicBool,
+        }
+
+        impl CustomNodeExecutor for EpochExecutor {
+            fn evaluate(
+                &self,
+                _input: CustomNodeEvalInput<'_>,
+            ) -> Result<Vec<(SocketKey, Arc<DecodedImage>)>, String> {
+                unreachable!("evaluate_hybrid should be invoked")
+            }
+
+            fn evaluate_hybrid(
+                &self,
+                input: CustomNodeEvalInput<'_>,
+            ) -> Result<Vec<(SocketKey, CustomSocketValue)>, String> {
+                let model_sock = SocketKey::intern("model").unwrap();
+                match input.data.type_id.as_str() {
+                    "ai.epoch_loader" => {
+                        let n = self.load_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                        let ep = self.epoch.load(Ordering::Relaxed);
+                        Ok(vec![(
+                            model_sock,
+                            CustomSocketValue::Handle(format!("handle:MODEL:ep{ep}_n{n}")),
+                        )])
+                    }
+                    "ai.epoch_gen" => {
+                        let call = self.gen_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                        if self.fail_once_and_bump.swap(false, Ordering::Relaxed) {
+                            let _ = self.epoch.fetch_add(1, Ordering::AcqRel);
+                            return Err("worker restarted mid-flight".to_string());
+                        }
+                        let Some(CustomSocketValue::Handle(hid)) = input.values.get(&model_sock)
+                        else {
+                            return Err("Missing handle".to_string());
+                        };
+                        let val: u8 = if hid.contains("ep1") {
+                            120
+                        } else if hid.contains("ep2") {
+                            200
+                        } else {
+                            40 + (call as u8)
+                        };
+                        let img = DecodedImage {
+                            width: 1,
+                            height: 1,
+                            rgba: vec![val, val, val, 255].into(),
+                            extra_channels: Vec::new(),
+                        };
+                        Ok(vec![(SocketKey::IMAGE, CustomSocketValue::Image(Arc::new(img)))])
+                    }
+                    other => Err(format!("Unknown custom node `{other}`")),
+                }
+            }
+
+            fn runtime_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::Acquire)
+            }
+        }
+
+        let model_sock = SocketKey::intern("model").unwrap();
+        let mut doc = Document::new();
+        let loader_custom = CustomNodeData {
+            type_id: "ai.epoch_loader".to_string(),
+            plugin_id: String::new(),
+            plugin_name: String::new(),
+            title: "Epoch Loader".to_string(),
+            schema_version: 1,
+            sockets: vec![duckx_core::SocketDef::handle_out(
+                model_sock,
+                Some(duckx_core::HandleTag::MODEL),
+            )],
+            param_defs: Vec::new(),
+            params: serde_json::json!({}),
+        };
+        let gen_custom = CustomNodeData {
+            type_id: "ai.epoch_gen".to_string(),
+            plugin_id: String::new(),
+            plugin_name: String::new(),
+            title: "Epoch Gen".to_string(),
+            schema_version: 1,
+            sockets: vec![
+                duckx_core::SocketDef::handle_in(model_sock, Some(duckx_core::HandleTag::MODEL)),
+                duckx_core::SocketDef {
+                    key: SocketKey::IMAGE,
+                    ty: SocketType::Image,
+                    dir: SocketDir::Out,
+                    multi: false,
+                    mask: false,
+                    handle_tag: None,
+                },
+            ],
+            param_defs: Vec::new(),
+            params: serde_json::json!({}),
+        };
+
+        let loader = doc
+            .add_node(
+                "Loader",
+                NodePayload::from_params(NodeParams::Custom(loader_custom), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let generator = doc
+            .add_node(
+                "Gen",
+                NodePayload::from_params(NodeParams::Custom(gen_custom), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let sink = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(loader, model_sock, generator, model_sock)
+            .unwrap();
+        doc.connect(generator, SocketKey::IMAGE, sink, SocketKey::IMAGE)
+            .unwrap();
+
+        let exec = Arc::new(EpochExecutor {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            load_calls: std::sync::atomic::AtomicUsize::new(0),
+            gen_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_once_and_bump: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let mut engine = NodeEvalEngine::new();
+        engine.set_custom_executor(Some(exec.clone()));
+
+        let run_engine = |engine: &mut NodeEvalEngine, doc: &Document| -> DecodedImage {
+            let snap =
+                NodeEvalSnapshot::capture(doc, sink, EvalResolution::Full, None, |_| None).unwrap();
+            let _ = engine.submit(NodeJobLane::Preview, snap);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                for ev in engine.poll() {
+                    match ev {
+                        NodeEvalEvent::Finished { image, .. } => return image,
+                        NodeEvalEvent::Failed { error, .. } => panic!("eval failed: {error}"),
+                        NodeEvalEvent::Cancelled { .. } => panic!("unexpected cancel"),
+                        NodeEvalEvent::Progress { .. } => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("timed out waiting for epoch eval");
+        };
+
+        // Run 1: epoch 0 populates cache.
+        let img1 = run_engine(&mut engine, &doc);
+        assert_eq!(img1.rgba[0], 41);
+        assert_eq!(exec.load_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(exec.gen_calls.load(Ordering::Relaxed), 1);
+
+        // Run 2: same epoch -> both loader and generator hit cache.
+        let img2 = run_engine(&mut engine, &doc);
+        assert_eq!(img2.rgba[0], 41);
+        assert_eq!(exec.load_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(exec.gen_calls.load(Ordering::Relaxed), 1);
+
+        // Run 3: bumping epoch invalidates cached handle outputs -> both re-run cleanly.
+        let _ = exec.epoch.fetch_add(1, Ordering::AcqRel);
+        let img3 = run_engine(&mut engine, &doc);
+        assert_eq!(img3.rgba[0], 120);
+        assert_eq!(exec.load_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(exec.gen_calls.load(Ordering::Relaxed), 2);
+
+        // Run 4: downstream fails & bumps epoch mid-flight -> blocking eval retries once from loader.
+        exec.fail_once_and_bump.store(true, Ordering::Relaxed);
+        let snap =
+            NodeEvalSnapshot::capture(&doc, sink, EvalResolution::Full, None, |_| None).unwrap();
+        let img4 = eval_snapshot_blocking(&snap, Some(exec.as_ref())).unwrap();
+        assert_eq!(img4.rgba[0], 200);
+        assert_eq!(exec.load_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(exec.gen_calls.load(Ordering::Relaxed), 4);
     }
 
     #[test]

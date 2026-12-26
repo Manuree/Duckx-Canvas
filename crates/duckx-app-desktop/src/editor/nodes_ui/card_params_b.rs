@@ -2283,12 +2283,10 @@ fn populate_custom_node_params(
                             .icon("puzzle")
                             .on_click(move |_, cx| {
                                 v.update(cx, |this, cx| {
-                                    this.themes.settings_tab =
-                                        gpui_duckx::SettingsTab::ModelsPlugins;
-                                    this.ai.models_plugins.active_section =
-                                        gpui_duckx::ModelsPluginsSection::Addons;
+                                    this.themes.settings_tab = gpui_duckx::SettingsTab::Addons;
                                     this.chrome.settings_open = true;
                                     this.refresh_models_plugins_snapshot();
+                                    this.maybe_check_builtin_addons(cx);
                                     cx.notify();
                                 });
                             }),
@@ -2414,6 +2412,7 @@ fn populate_custom_node_params(
             CustomParamKind::ModelFile {
                 category,
                 extensions,
+                ..
             } => {
                 has_model_file = true;
                 let cat = duckx_services::models::ModelCategory::parse(category)
@@ -2444,14 +2443,17 @@ fn populate_custom_node_params(
                 if is_missing {
                     opts.push(
                         DropdownOption::new(current_path.clone(), current_path.clone())
-                            .trailing("Missing"),
+                            .description("Missing file"),
                     );
                 }
                 for entry in &discovered {
                     opts.push(
                         DropdownOption::new(entry.relative_path.clone(), entry.name.clone())
-                            .description(format_model_size(entry.size_bytes))
-                            .trailing(entry.extension.to_ascii_uppercase()),
+                            .description(format!(
+                                "{} · .{}",
+                                format_model_size(entry.size_bytes),
+                                entry.extension
+                            )),
                     );
                 }
 
@@ -2465,6 +2467,7 @@ fn populate_custom_node_params(
                 card = card.child(
                     NodeField::dropdown_options(key.clone(), opts, selected)
                         .label(label)
+                        .searchable(discovered.len() >= 6)
                         .on_select(move |next, _, cx| {
                             let updated =
                                 with_custom_param(&base, &key, serde_json::json!(next.as_ref()));

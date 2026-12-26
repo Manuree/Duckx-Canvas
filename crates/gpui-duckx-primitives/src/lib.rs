@@ -6,7 +6,9 @@
 mod activatable_press;
 pub mod button;
 pub mod color_picker;
+pub mod color_wheel;
 pub mod combobox;
+pub mod curve_editor;
 pub mod dialog;
 pub mod dropdown;
 pub mod feedback;
@@ -34,10 +36,12 @@ pub use color_picker::{
     ColorPicker, FillPreview, PALETTE_NEUTRALS, PALETTE_PASTELS, PALETTE_VIVID, SwatchGrid,
     paint_color_fill, paint_linear_gradient,
 };
+pub use color_wheel::ColorWheel;
 pub use combobox::{
     Combobox, ComboboxCancelCallback, ComboboxDynamicItemsCallback, ComboboxFavoriteCallback,
     ComboboxOpenCallback, ComboboxSelectCallback,
 };
+pub use curve_editor::{CurveEditor, CurveHistogram};
 pub use dialog::{
     Dialog, DialogButton, DialogButtonRole, DialogFooterLayout, DialogIndexCallback,
     DialogKeyAction, DialogLevel, ModalBackdrop, cycle_focus, dialog_key_action,

@@ -1,7 +1,7 @@
 //! Path Edit mode transform handles (scale & rotate selected points) and path-point clipboard helpers.
 
 use duckx_core::{
-    Aabb, AnchorRef, Axis, ClipboardBundle, ClipboardObject, DeletePathPoints,
+    Aabb, AnchorRef, ClipboardBundle, ClipboardObject, DeletePathPoints,
     DeletePathPointsResult, EditorMode, ObjectId, OpResult, PathData, Payload, SubPath,
     Transform2D, TransformPathPoints, Vec2, VectorPath, extract_path_subpaths_world,
     hit_path_fill_contours, path_contours_fill_contains, path_points_world_aabb,
@@ -128,7 +128,6 @@ fn compute_scale_params(
     delta_world: Vec2,
     shift: bool,
     alt: bool,
-    snapped_axis: Option<Axis>,
 ) -> (Vec2, Vec2) {
     let base_w = start_aabb.width();
     let base_h = start_aabb.height();
@@ -138,34 +137,31 @@ fn compute_scale_params(
     );
     let (sign_x, sign_y) = scale_handle_signs(handle);
     let extent_mul = if alt { 2.0 } else { 1.0 };
-    let next_w = if sign_x != 0 && base_w > 1e-3 {
-        (base_w + extent_mul * f32::from(sign_x) * delta_world.x).max(MIN_POINT_TRANSFORM_EXTENT)
-    } else {
-        base_w
-    };
-    let next_h = if sign_y != 0 && base_h > 1e-3 {
-        (base_h + extent_mul * f32::from(sign_y) * delta_world.y).max(MIN_POINT_TRANSFORM_EXTENT)
-    } else {
-        base_h
-    };
     let (sx, sy) = if sign_x != 0 && sign_y != 0 && base_w > 1e-3 && base_h > 1e-3 && !shift {
-        let fx = next_w / base_w;
-        let fy = next_h / base_h;
-        let min_factor = MIN_POINT_TRANSFORM_EXTENT / base_w.max(base_h);
-        let chosen = match snapped_axis {
-            Some(Axis::X) => fx,
-            Some(Axis::Y) => fy,
-            None => {
-                if (fx - 1.0).abs() >= (fy - 1.0).abs() {
-                    fx
-                } else {
-                    fy
-                }
-            }
-        };
-        let factor = chosen.max(min_factor);
+        let diag = Vec2::new(f32::from(sign_x) * base_w, f32::from(sign_y) * base_h);
+        let from_anchor = Vec2::new(
+            diag.x + extent_mul * delta_world.x,
+            diag.y + extent_mul * delta_world.y,
+        );
+        let min_factor = (MIN_POINT_TRANSFORM_EXTENT / base_w)
+            .max(MIN_POINT_TRANSFORM_EXTENT / base_h)
+            .min(1.0);
+        let len2 = diag.x * diag.x + diag.y * diag.y;
+        let factor = ((from_anchor.x * diag.x + from_anchor.y * diag.y) / len2).max(min_factor);
         (factor, factor)
     } else {
+        let next_w = if sign_x != 0 && base_w > 1e-3 {
+            (base_w + extent_mul * f32::from(sign_x) * delta_world.x)
+                .max(MIN_POINT_TRANSFORM_EXTENT)
+        } else {
+            base_w
+        };
+        let next_h = if sign_y != 0 && base_h > 1e-3 {
+            (base_h + extent_mul * f32::from(sign_y) * delta_world.y)
+                .max(MIN_POINT_TRANSFORM_EXTENT)
+        } else {
+            base_h
+        };
         let sx = if base_w > 1e-3 {
             next_w / base_w
         } else {
@@ -569,21 +565,15 @@ impl Editor {
         match kind {
             PointTransformKind::Scale { handle } => {
                 let raw_delta = Vec2::new(world.x - start_world.x, world.y - start_world.y);
-                let (delta, snapped_axis) = self.snap_point_transform_scale(
+                let delta = self.snap_point_transform_scale(
                     start_aabb,
                     handle,
                     raw_delta,
                     keys.shift,
                     keys.alt,
                 );
-                let (pivot_world, scale) = compute_scale_params(
-                    start_aabb,
-                    handle,
-                    delta,
-                    keys.shift,
-                    keys.alt,
-                    snapped_axis,
-                );
+                let (pivot_world, scale) =
+                    compute_scale_params(start_aabb, handle, delta, keys.shift, keys.alt);
                 let Some(Drag::PointTransform(drag)) = self.drag.as_mut() else {
                     return false;
                 };
@@ -941,30 +931,29 @@ mod tests {
             min: Vec2::new(10.0, 20.0),
             max: Vec2::new(110.0, 70.0),
         };
-        // Corner SE with locked aspect (shift=false, alt=false).
+        // Corner SE with locked aspect uses diagonal projection:
+        // diag = (100, 50), from_anchor = (200, 60) -> (20000 + 3000) / 12500 = 1.84.
         let (pivot, scale) = compute_scale_params(
             aabb,
             ScaleHandle::SouthEast,
             Vec2::new(100.0, 10.0),
             false,
             false,
-            None,
         );
         assert_eq!(pivot, Vec2::new(10.0, 20.0));
-        assert!((scale.x - 2.0).abs() < 1e-4);
-        assert!((scale.y - 2.0).abs() < 1e-4);
+        assert!((scale.x - 1.84).abs() < 1e-4);
+        assert!((scale.y - 1.84).abs() < 1e-4);
 
-        // Snapped axis overrides the larger delta on aspect-locked corner drags.
-        let (_, y_snapped_scale) = compute_scale_params(
+        // On-diagonal corner drag gives exact 2.0x.
+        let (_, diag_scale) = compute_scale_params(
             aabb,
             ScaleHandle::SouthEast,
-            Vec2::new(100.0, 25.0),
+            Vec2::new(100.0, 50.0),
             false,
             false,
-            Some(Axis::Y),
         );
-        assert!((y_snapped_scale.x - 1.5).abs() < 1e-4);
-        assert!((y_snapped_scale.y - 1.5).abs() < 1e-4);
+        assert!((diag_scale.x - 2.0).abs() < 1e-4);
+        assert!((diag_scale.y - 2.0).abs() < 1e-4);
 
         // Free corner (shift=true, alt=false).
         let (_, free_scale) = compute_scale_params(
@@ -973,7 +962,6 @@ mod tests {
             Vec2::new(100.0, 50.0),
             true,
             false,
-            None,
         );
         assert!((free_scale.x - 2.0).abs() < 1e-4);
         assert!((free_scale.y - 2.0).abs() < 1e-4);
@@ -985,7 +973,6 @@ mod tests {
             Vec2::new(25.0, 0.0),
             false,
             true,
-            None,
         );
         assert_eq!(alt_pivot, Vec2::new(60.0, 45.0));
         assert!((alt_scale.x - 1.5).abs() < 1e-4);

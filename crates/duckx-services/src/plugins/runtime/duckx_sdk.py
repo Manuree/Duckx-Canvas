@@ -233,6 +233,9 @@ def ModelFile(
     *,
     category: str = "checkpoints",
     extensions: Optional[Sequence[str]] = None,
+    source_url: Optional[str] = None,
+    example_files: Optional[Sequence[str]] = None,
+    hint: Optional[str] = None,
     label: Optional[str] = None,
     default: str = "",
 ) -> Dict[str, Any]:
@@ -240,6 +243,18 @@ def ModelFile(
     kind: Dict[str, Any] = {"type": "model_file", "category": str(category).lower()}
     if extensions:
         kind["extensions"] = [str(e).lstrip(".").lower() for e in extensions]
+    if source_url:
+        src = str(source_url).strip()
+        if src:
+            kind["source_url"] = src
+    if example_files:
+        examples = [str(f).strip() for f in example_files if str(f).strip()]
+        if examples:
+            kind["example_files"] = examples
+    if hint:
+        h = str(hint).strip()
+        if h:
+            kind["hint"] = h
     return {
         "key": key,
         "label": label or key.replace("_", " ").title(),
@@ -424,6 +439,28 @@ class HandleStore:
             return len(self._handles)
 
 
+def _normalize_model_category(category: str) -> str:
+    """Normalizes a model category name/alias identically to Rust `ModelCategory::parse`."""
+    token = str(category or "").strip().lower()
+    if token == "ocr":
+        return "ocr"
+    if token in ("checkpoint", "checkpoints"):
+        return "checkpoints"
+    if token in ("diffusion_models", "diffusion-models", "diffusion", "unet", "unets"):
+        return "diffusion_models"
+    if token in ("vae", "vaes"):
+        return "vae"
+    if token in ("lora", "loras"):
+        return "loras"
+    if token in ("upscale", "upscalers", "esrgan"):
+        return "upscale"
+    if token in ("vlm", "vision", "multimodal"):
+        return "vlm"
+    if token in ("embedding", "embeddings"):
+        return "embeddings"
+    return "custom"
+
+
 # ---------------------------------------------------------------------------
 # Execution Context passed to every duckx.Node and duckx.Tool method
 # ---------------------------------------------------------------------------
@@ -480,18 +517,54 @@ class Context:
         direct = Path(raw)
         if direct.is_absolute() and direct.is_file():
             return direct
-        cat = str(category).strip().lower()
-        candidates = [
-            self.models_dir / cat / raw,
-            self.models_dir / raw,
-        ]
-        for extra_root in self.extra_model_paths.get(cat, []):
-            candidates.append(Path(extra_root) / raw)
+        raw_cat = str(category or "").strip().lower()
+        norm_cat = _normalize_model_category(raw_cat)
+
+        raw_posix = raw.replace("\\", "/").lstrip("./")
+        rel_candidates: List[str] = [raw_posix]
+        for prefix in (f"{raw_cat}/", f"{norm_cat}/"):
+            if prefix != "/" and raw_posix.lower().startswith(prefix):
+                stripped = raw_posix[len(prefix) :]
+                if stripped and stripped not in rel_candidates:
+                    rel_candidates.append(stripped)
+
+        candidates: List[Path] = []
+        cats_to_check: List[str] = []
+        if raw_cat:
+            cats_to_check.append(raw_cat)
+        if norm_cat not in cats_to_check:
+            cats_to_check.append(norm_cat)
+
+        for cat_dir in cats_to_check:
+            for rel in rel_candidates:
+                candidates.append(self.models_dir / cat_dir / rel)
+        candidates.append(self.models_dir / raw_posix)
+
+        root_keys = {"all", "root", "base", "models"}
+        for extra_key, extra_roots in self.extra_model_paths.items():
+            key_lower = str(extra_key or "").strip().lower()
+            is_root_key = key_lower in root_keys
+            key_matches = is_root_key or key_lower == raw_cat or _normalize_model_category(key_lower) == norm_cat
+            for extra_root in extra_roots:
+                root_path = Path(extra_root)
+                has_cat_subdir = (root_path / norm_cat).is_dir() or (
+                    bool(raw_cat) and (root_path / raw_cat).is_dir()
+                )
+                if not key_matches and not has_cat_subdir:
+                    continue
+                if is_root_key or has_cat_subdir:
+                    for cat_dir in cats_to_check:
+                        for rel in rel_candidates:
+                            candidates.append(root_path / cat_dir / rel)
+                for rel in rel_candidates:
+                    candidates.append(root_path / rel)
+
         for cand in candidates:
             if cand.is_file():
                 return cand
+        searched = ", ".join(f"`{self.models_dir / c}`" for c in cats_to_check)
         raise FileNotFoundError(
-            f"Model `{raw}` not found in `{self.models_dir / cat}` or extra_model_paths"
+            f"Model `{raw}` not found in {searched} or extra_model_paths"
         )
 
     def load_cached(
@@ -555,7 +628,11 @@ def _flatten_items(items: Sequence[Any]) -> List[Any]:
 # ---------------------------------------------------------------------------
 
 class Node:
-    """Base class for a Duckx Canvas node declared in Python."""
+    """Base class for a Duckx Canvas node declared in Python.
+
+    `category` supports `/` separators for nested submenus in the Add-ons menu
+    (e.g. `"AI/Upscale"`, `"Examples/Color"`).
+    """
 
     id: str = ""
     title: str = ""

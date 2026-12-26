@@ -3,6 +3,8 @@
 //! Icons are fetched into `assets/icons/tabler/` by `scripts/fetch-icons.ps1` and
 //! never committed to the repository.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
     App, ElementId, IntoElement, Pixels, RenderOnce, SharedString, Styled, TimedTransformation,
@@ -64,6 +66,10 @@ pub struct Icon {
 }
 
 impl Icon {
+    /// Default full-turn period for [`Icon::spin`].
+    pub const DEFAULT_SPIN_PERIOD: Duration = Duration::from_millis(900);
+    const SPIN_MAX_FPS: f32 = 60.0;
+
     pub fn new(name: impl Into<SharedString>) -> Self {
         Self {
             name: name.into(),
@@ -154,6 +160,25 @@ impl Icon {
         self
     }
 
+    /// Spins the icon clockwise in the scene using [`Self::DEFAULT_SPIN_PERIOD`]
+    /// capped at 60 FPS when `spinning` is `true` (automatically paused under reduced motion).
+    pub fn spin(self, spinning: bool) -> Self {
+        if spinning {
+            self.spin_period(Self::DEFAULT_SPIN_PERIOD)
+        } else {
+            self
+        }
+    }
+
+    /// Spins the icon clockwise in the scene with a custom full-turn `period`,
+    /// capped at 60 FPS (automatically paused under reduced motion).
+    pub fn spin_period(self, period: Duration) -> Self {
+        self.timed_transformation(
+            TimedTransformation::rotation(period, Transformation::default())
+                .with_max_fps(Self::SPIN_MAX_FPS),
+        )
+    }
+
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = Some(theme);
         self
@@ -216,7 +241,6 @@ impl RenderOnce for Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn icon_stores_static_and_timed_transformations() {
@@ -230,5 +254,29 @@ mod tests {
             .alternate();
         let animated = Icon::new("plug").timed_transformation(timed_tf);
         assert_eq!(animated.transformation, Some(timed_tf));
+    }
+
+    #[test]
+    fn icon_spin_helpers_configure_rotation_transformation() {
+        assert_eq!(Icon::new("loader").spin(false).transformation, None);
+
+        let expected = TimedTransformation::rotation(
+            Icon::DEFAULT_SPIN_PERIOD,
+            Transformation::default(),
+        )
+        .with_max_fps(60.0);
+        assert_eq!(
+            Icon::new("loader").spin(true).transformation,
+            Some(expected)
+        );
+
+        let custom_period = Duration::from_millis(1200);
+        let expected_custom =
+            TimedTransformation::rotation(custom_period, Transformation::default())
+                .with_max_fps(60.0);
+        assert_eq!(
+            Icon::new("loader").spin_period(custom_period).transformation,
+            Some(expected_custom)
+        );
     }
 }

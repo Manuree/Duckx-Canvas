@@ -5,9 +5,10 @@
 //! finished background processes with individual stop/dismiss controls.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    App, ClipboardItem, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
 };
 use gpui_duckx_primitives::{
@@ -19,6 +20,7 @@ use gpui_duckx_theme::{Density, Elevation, FrameTier, MotionDuration, Theme, lay
 const PANEL_WIDTH: f32 = 320.0;
 const LIST_MAX_HEIGHT: f32 = 260.0;
 const PILL_MINI_BAR_WIDTH: f32 = 56.0;
+const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 /// Lifecycle state of one [`ProcessItem`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,10 +82,50 @@ impl ProcessItem {
         self.cancellable = cancellable;
         self
     }
+
+    /// Formats this item as plain-text log output suitable for copying to the clipboard.
+    pub fn log_text(&self) -> String {
+        let status = match self.status {
+            ProcessStatus::Running => match self.progress {
+                Some(p) => format!("Running ({}%)", (p * 100.0).round() as u32),
+                None => "Running".to_string(),
+            },
+            ProcessStatus::Completed => "Done".to_string(),
+            ProcessStatus::Cancelled => "Stopped".to_string(),
+            ProcessStatus::Failed => "Failed".to_string(),
+        };
+        if let Some(detail) = self.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            format!("[{status}] {}\n{detail}", self.title)
+        } else {
+            format!("[{status}] {}", self.title)
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProcessCopyFeedback {
+    key: Option<SharedString>,
+    copied_at: Option<Instant>,
+}
+
+impl ProcessCopyFeedback {
+    fn is_copied(&self, key: &str) -> bool {
+        self.key.as_deref() == Some(key)
+            && self
+                .copied_at
+                .is_some_and(|t| t.elapsed() < COPIED_FEEDBACK_DURATION)
+    }
+
+    fn mark_copied(&mut self, key: SharedString) {
+        self.key = Some(key);
+        self.copied_at = Some(Instant::now());
+    }
 }
 
 type RcAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type RcItemAction = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+type RcCopyAction = Rc<dyn Fn(SharedString, SharedString, &mut Window, &mut App)>;
+type RcCopyAllAction = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 /// Bottom-right Floating Island Process Manager showing background tasks.
 ///
@@ -98,6 +140,8 @@ pub struct ProcessManager {
     on_cancel_all: Option<RcAction>,
     on_dismiss: Option<RcItemAction>,
     on_clear_finished: Option<RcAction>,
+    on_copy: Option<RcCopyAction>,
+    on_copy_all: Option<RcCopyAllAction>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
@@ -113,9 +157,20 @@ impl ProcessManager {
             on_cancel_all: None,
             on_dismiss: None,
             on_clear_finished: None,
+            on_copy: None,
+            on_copy_all: None,
             theme: None,
             density: None,
         }
+    }
+
+    /// Formats a slice of [`ProcessItem`] entries into a single clipboard log string.
+    pub fn format_logs(items: &[ProcessItem]) -> String {
+        items
+            .iter()
+            .map(ProcessItem::log_text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     pub fn expanded(mut self, expanded: bool) -> Self {
@@ -153,6 +208,24 @@ impl ProcessManager {
 
     pub fn on_clear_finished(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_clear_finished = Some(Rc::new(cb));
+        self
+    }
+
+    /// Optional callback invoked after an item's log text is copied to the clipboard.
+    pub fn on_copy(
+        mut self,
+        cb: impl Fn(SharedString, SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_copy = Some(Rc::new(cb));
+        self
+    }
+
+    /// Optional callback invoked after all process logs are copied to the clipboard.
+    pub fn on_copy_all(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_copy_all = Some(Rc::new(cb));
         self
     }
 
@@ -210,6 +283,12 @@ impl RenderOnce for ProcessManager {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
+        let copy_state = window.use_keyed_state(
+            SharedString::from("process-manager-copy-feedback"),
+            cx,
+            |_, _| ProcessCopyFeedback::default(),
+        );
+
         let panel_presence = use_presence(
             "process-manager-panel-presence",
             self.expanded,
@@ -258,6 +337,51 @@ impl RenderOnce for ProcessManager {
                 .align_center()
                 .theme(theme.clone())
                 .density(density);
+
+            if self.items.len() > 1 {
+                let all_key = SharedString::from("all");
+                let all_copied = copy_state.read(cx).is_copied(&all_key);
+                let all_text = SharedString::from(Self::format_logs(&self.items));
+                let state_for_copy = copy_state.clone();
+                let on_copy_all = self.on_copy_all.clone();
+                let copy_all_btn = Button::icon_square(if all_copied { "check" } else { "copy" })
+                    .id("process-manager-copy-all")
+                    .small()
+                    .selected(all_copied)
+                    .tooltip(if all_copied {
+                        "Copied!"
+                    } else {
+                        "Copy all logs"
+                    })
+                    .on_click(move |window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(all_text.to_string()));
+                        state_for_copy.update(cx, |st, cx| {
+                            st.mark_copied(all_key.clone());
+                            cx.notify();
+                        });
+                        window.refresh();
+                        let weak = state_for_copy.downgrade();
+                        let window_handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(COPIED_FEEDBACK_DURATION)
+                                .await;
+                            cx.update(|cx| {
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                                let _ = window_handle.update(cx, |_, window, _| {
+                                    window.refresh();
+                                });
+                            });
+                        })
+                        .detach();
+                        if let Some(cb) = &on_copy_all {
+                            cb(all_text.clone(), window, cx);
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+                header_actions = header_actions.child(copy_all_btn);
+            }
 
             if cancellable_running > 1 {
                 let mut stop_all = Button::new("Stop all")
@@ -391,6 +515,47 @@ impl RenderOnce for ProcessManager {
                             .nowrap()
                             .theme(theme.clone()),
                     );
+
+                let copy_key = SharedString::from(format!("item:{}", item.id));
+                let is_copied = copy_state.read(cx).is_copied(&copy_key);
+                let log_text = SharedString::from(item.log_text());
+                let state_for_copy = copy_state.clone();
+                let on_copy = self.on_copy.clone();
+                let item_id_for_copy = item.id.clone();
+                let copy_btn = Button::icon_square(if is_copied { "check" } else { "copy" })
+                    .id(SharedString::from(format!("proc-copy-{}", item.id)))
+                    .small()
+                    .ghost()
+                    .selected(is_copied)
+                    .tooltip(if is_copied { "Copied!" } else { "Copy log" })
+                    .on_click(move |window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(log_text.to_string()));
+                        state_for_copy.update(cx, |st, cx| {
+                            st.mark_copied(copy_key.clone());
+                            cx.notify();
+                        });
+                        window.refresh();
+                        let weak = state_for_copy.downgrade();
+                        let window_handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(COPIED_FEEDBACK_DURATION)
+                                .await;
+                            cx.update(|cx| {
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                                let _ = window_handle.update(cx, |_, window, _| {
+                                    window.refresh();
+                                });
+                            });
+                        })
+                        .detach();
+                        if let Some(cb) = &on_copy {
+                            cb(item_id_for_copy.clone(), log_text.clone(), window, cx);
+                        }
+                    })
+                    .theme(theme.clone())
+                    .density(density);
+                right = right.child(copy_btn);
 
                 if item.status == ProcessStatus::Running && item.cancellable {
                     let mut stop = Button::icon_square("player-stop")
@@ -622,5 +787,56 @@ impl RenderOnce for ProcessManager {
         }
 
         container.child(pill_trigger).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_text_formats_all_statuses_and_details() {
+        let running_indeterminate = ProcessItem::new("a", "Indexing files");
+        assert_eq!(running_indeterminate.log_text(), "[Running] Indexing files");
+
+        let running_determinate = ProcessItem::new("b", "Exporting")
+            .progress(Some(0.42))
+            .detail("Frame 21 / 50");
+        assert_eq!(
+            running_determinate.log_text(),
+            "[Running (42%)] Exporting\nFrame 21 / 50"
+        );
+
+        let completed = ProcessItem::new("c", "Build cache")
+            .status(ProcessStatus::Completed)
+            .detail("   ");
+        assert_eq!(completed.log_text(), "[Done] Build cache");
+
+        let cancelled = ProcessItem::new("d", "Upscale").status(ProcessStatus::Cancelled);
+        assert_eq!(cancelled.log_text(), "[Stopped] Upscale");
+
+        let failed = ProcessItem::new("e", "Node: Output Image")
+            .status(ProcessStatus::Failed)
+            .detail("RuntimeError: operator torchvision::nms does not exist");
+        assert_eq!(
+            failed.log_text(),
+            "[Failed] Node: Output Image\nRuntimeError: operator torchvision::nms does not exist"
+        );
+    }
+
+    #[test]
+    fn format_logs_joins_entries_with_blank_line() {
+        assert_eq!(ProcessManager::format_logs(&[]), "");
+
+        let items = vec![
+            ProcessItem::new("1", "Task A").status(ProcessStatus::Completed),
+            ProcessItem::new("2", "Task B")
+                .status(ProcessStatus::Failed)
+                .detail("Timeout"),
+        ];
+        assert_eq!(
+            ProcessManager::format_logs(&items),
+            "[Done] Task A\n\n[Failed] Task B\nTimeout"
+        );
     }
 }

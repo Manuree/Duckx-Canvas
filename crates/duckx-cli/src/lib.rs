@@ -171,9 +171,9 @@ USAGE:
   duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
   duckx-cli share decode <code> [--json]
   duckx-cli share import <file.duckx> <code> [--x <f32>] [--y <f32>] [--out <out.duckx>] [--create] [--json]
-  duckx-cli ocr <image-path> [--engine <auto|ocrs|ai>] [--provider <id>] [--model <id>] [--mode <plain|markdown>] [--prompt <text>] [--json]
-  duckx-cli models [--category <ocr|checkpoints|loras|upscale|vlm|embeddings|custom>] [--root <dir>] [--json]
-  duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin> [...] [--json]
+  duckx-cli ocr <image-path> [--engine <auto|openthaiv2|ppocrv6|ocrs|ai>] [--provider <id>] [--model <id>] [--mode <plain|markdown>] [--prompt <text>] [--json]
+  duckx-cli models [--category <ocr|checkpoints|diffusion_models|vae|loras|upscale|vlm|embeddings|custom>] [--root <dir>] [--json]
+  duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
   duckx-cli presets <list|save|apply|remove> [...] [--json]
   duckx-cli mcp [--file <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
   duckx-cli --help
@@ -1956,7 +1956,10 @@ fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
         image_path.ok_or_else(|| CliError::usage("Missing <image-path> for `ocr`"))?;
     let ai_config = AiConfig::load();
     let target = match engine.as_deref() {
-        Some("ocrs") | Some("local") | Some("native") => ModelTarget::native_ocrs(),
+        Some("openthaiv2") | Some("openthai") | Some("thai") => ModelTarget::native_openthaiv2(),
+        Some("ppocrv6") | Some("ppocr") | Some("pp-ocrv6") => ModelTarget::native_ppocrv6(),
+        Some("ocrs") => ModelTarget::native_ocrs(),
+        Some("local") | Some("native") => ModelTarget::native_default_ocr(),
         Some("ai") | Some("vision") | Some("vlm") => {
             ModelTarget::provider(provider.clone(), model.clone())
         }
@@ -1969,7 +1972,7 @@ fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "Unknown OCR engine `{other}` (expected `auto`, `ocrs`, or `ai`)"
+                "Unknown OCR engine `{other}` (expected `auto`, `openthaiv2`, `ppocrv6`, `ocrs`, or `ai`)"
             )));
         }
     };
@@ -2027,7 +2030,7 @@ fn cmd_models(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing value for `--category`"))?;
                 let parsed = ModelCategory::parse(v).ok_or_else(|| {
                     CliError::usage(format!(
-                        "Unknown model category `{v}` (expected ocr, checkpoints, loras, upscale, vlm, embeddings, or custom)"
+                        "Unknown model category `{v}` (expected ocr, checkpoints, diffusion_models, vae, loras, upscale, vlm, embeddings, or custom)"
                     ))
                 })?;
                 category = Some(parsed);
@@ -3819,14 +3822,59 @@ mod tests {
 
     #[cfg(feature = "ocr")]
     #[test]
+    fn cli_plugins_runtime_reports_lotus_depth_requirements() {
+        let dir = temp_dir("plugins_runtime_cli");
+        let plugins_dir = dir.join("plugins");
+        let cfg_path = dir.join("plugins_config.json");
+        let lotus_target = plugins_dir.join("built-in-plugins").join("lotus_depth");
+        std::fs::create_dir_all(&lotus_target).unwrap();
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let lotus_src = repo_root.join("built-in-plugins").join("lotus_depth");
+        for f in ["__init__.py", "conditioning.py", "requirements.txt"] {
+            std::fs::copy(lotus_src.join(f), lotus_target.join(f)).unwrap();
+        }
+
+        let out = run_args(&[
+            "plugins".into(),
+            "runtime".into(),
+            "--dir".into(),
+            plugins_dir.display().to_string(),
+            "--config".into(),
+            cfg_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["ok"], true);
+        let pkgs = val["runtime"]["packages"].as_array().unwrap();
+        assert!(pkgs.iter().any(|p| p["name"] == "torch"));
+        assert!(pkgs.iter().any(|p| p["name"] == "diffusers"));
+        assert!(pkgs.iter().any(|p| p["name"] == "safetensors"));
+        let addons = val["runtime"]["addons"].as_array().unwrap();
+        assert!(addons.iter().any(|a| a["plugin_id"] == "duckx.lotus_depth"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
     fn cli_models_lists_and_filters_local_models() {
         let dir = temp_dir("models_cli");
         let ocr_dir = dir.join("ocr").join("ocrs");
         let ckpt_dir = dir.join("checkpoints");
+        let diff_dir = dir.join("diffusion_models");
+        let vae_dir = dir.join("vae");
         std::fs::create_dir_all(&ocr_dir).unwrap();
         std::fs::create_dir_all(&ckpt_dir).unwrap();
+        std::fs::create_dir_all(&diff_dir).unwrap();
+        std::fs::create_dir_all(&vae_dir).unwrap();
         std::fs::write(ocr_dir.join("text-detection.rten"), b"abc").unwrap();
         std::fs::write(ckpt_dir.join("sdxl.safetensors"), b"12345").unwrap();
+        std::fs::write(diff_dir.join("lotus-depth-d-v1-1.safetensors"), b"lotus").unwrap();
+        std::fs::write(vae_dir.join("vae-ft-mse.safetensors"), b"vae").unwrap();
 
         let all_json = run_args(&[
             "models".into(),
@@ -3837,7 +3885,7 @@ mod tests {
         .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&all_json).unwrap();
         assert_eq!(parsed["ok"], true);
-        assert!(parsed["count"].as_u64().unwrap() >= 2);
+        assert!(parsed["count"].as_u64().unwrap() >= 4);
 
         let ckpt_json = run_args(&[
             "models".into(),
@@ -3853,6 +3901,38 @@ mod tests {
         assert!(models
             .iter()
             .any(|m| m["id"] == "checkpoints/sdxl.safetensors"));
+
+        let diff_json = run_args(&[
+            "models".into(),
+            "--root".into(),
+            dir.display().to_string(),
+            "--category".into(),
+            "diffusion_models".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let diff_val: serde_json::Value = serde_json::from_str(&diff_json).unwrap();
+        assert!(diff_val["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "diffusion_models/lotus-depth-d-v1-1.safetensors"));
+
+        let vae_json = run_args(&[
+            "models".into(),
+            "--root".into(),
+            dir.display().to_string(),
+            "--category".into(),
+            "vae".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let vae_val: serde_json::Value = serde_json::from_str(&vae_json).unwrap();
+        assert!(vae_val["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "vae/vae-ft-mse.safetensors"));
 
         let err = run_args_structured(&["models".into(), "--category".into(), "bogus".into()])
             .unwrap_err();
@@ -3907,7 +3987,14 @@ mod tests {
                         {
                             "key": "ckpt",
                             "label": "Checkpoint",
-                            "kind": { "type": "model_file", "category": "checkpoints", "extensions": ["safetensors"] },
+                            "kind": {
+                                "type": "model_file",
+                                "category": "checkpoints",
+                                "extensions": ["safetensors"],
+                                "source_url": "https://huggingface.co/Comfy-Org/lotus",
+                                "example_files": ["lotus-depth-d-v1-1.safetensors"],
+                                "hint": "Place in models/checkpoints/"
+                            },
                             "default": "sdxl_base.safetensors"
                         }
                     ],
@@ -3969,6 +4056,32 @@ mod tests {
         assert_eq!(arr[0]["ty"], "handle");
         assert_eq!(arr[0]["handle_tag"], "MODEL");
         assert_eq!(arr[1]["handle_tag"], "VAE");
+
+        // Inspect full JSON preserves ModelFile guide metadata.
+        let full_json = run_args(&[
+            "inspect".into(),
+            doc_path.display().to_string(),
+            "--full".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let full: serde_json::Value = serde_json::from_str(&full_json).unwrap();
+        let loader_kind = full["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == "CheckpointLoader")
+            .unwrap()["data"]["params"]["param_defs"][0]["kind"]
+            .clone();
+        assert_eq!(
+            loader_kind["source_url"],
+            "https://huggingface.co/Comfy-Org/lotus"
+        );
+        assert_eq!(
+            loader_kind["example_files"],
+            serde_json::json!(["lotus-depth-d-v1-1.safetensors"])
+        );
+        assert_eq!(loader_kind["hint"], "Place in models/checkpoints/");
 
         // Mismatched Handle tags (VAE -> MODEL) must be rejected.
         let loaded = load_package_from_path(&doc_path).unwrap();
@@ -4599,6 +4712,145 @@ def main(addon: duckx.Addon):
         .unwrap();
         let after: serde_json::Value = serde_json::from_str(&after_json).unwrap();
         assert_eq!(after["count"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_photo_nodes_schema_sockets_and_lut_fs_policy() {
+        let dir = temp_dir("photo_nodes_schema");
+        let doc_path = dir.join("photo.duckx");
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+
+        // Schema & sockets expose the new photo editing nodes.
+        let schema_json = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "node:light".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let schema: serde_json::Value = serde_json::from_str(&schema_json).unwrap();
+        assert_eq!(schema["kind"], "node");
+        assert_eq!(schema["default_data"]["kind"], "light");
+
+        let sockets_json = run_args(&[
+            "sockets".into(),
+            "--kind".into(),
+            "light".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let sockets: serde_json::Value = serde_json::from_str(&sockets_json).unwrap();
+        let arr = sockets.as_array().expect("sockets array");
+        assert!(
+            arr.iter()
+                .any(|s| s["key"] == "strength" && s["mask"] == true)
+        );
+
+        // FsPolicy blocks lut_3d path when --no-fs is enabled.
+        let bad_cmds = dir.join("bad_lut.json");
+        std::fs::write(
+            &bad_cmds,
+            serde_json::json!([
+                { "cmd": "add_node", "name": "Lut", "kind": "lut_3d", "params": { "path": "C:/outside/film.cube" } }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let err = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            bad_cmds.display().to_string(),
+            "--no-fs".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("fs") || err.to_lowercase().contains("disabled") || err.to_lowercase().contains("path"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_render_node_chains_photo_pipeline_and_extended_filters() {
+        let dir = temp_dir("photo_nodes_render");
+        let doc_path = dir.join("photo_graph.duckx");
+        let cmds_path = dir.join("photo_cmds.json");
+        let out_png = dir.join("photo_out.png");
+        let lut_path = dir.join("identity.cube");
+
+        let mut lut_txt = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    lut_txt.push_str(&format!("{r}.0 {g}.0 {b}.0\n"));
+                }
+            }
+        }
+        std::fs::write(&lut_path, lut_txt).unwrap();
+
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+        let batch = serde_json::json!([
+            { "cmd": "add_node", "name": "Src", "kind": "color", "params": { "r": 0.4, "g": 0.5, "b": 0.6, "a": 1.0 }, "as": "src" },
+            { "cmd": "add_node", "name": "Mask", "kind": "photo_mask", "params": { "mode": "linear_gradient" }, "as": "mask" },
+            { "cmd": "add_node", "name": "Light", "kind": "light", "params": { "exposure": 0.5, "highlights": -15.0, "shadows": 20.0 }, "as": "light" },
+            { "cmd": "add_node", "name": "WB", "kind": "white_balance", "params": { "temperature": 15.0, "vibrance": 20.0 }, "as": "wb" },
+            { "cmd": "add_node", "name": "Curve", "kind": "tone_curve", "params": { "master": [[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]] }, "as": "curve" },
+            { "cmd": "add_node", "name": "Mixer", "kind": "color_mixer", "as": "mixer" },
+            { "cmd": "add_node", "name": "Grade", "kind": "color_grading", "as": "grade" },
+            { "cmd": "add_node", "name": "Lut", "kind": "lut_3d", "params": { "path": lut_path.display().to_string(), "intensity": 100.0 }, "as": "lut" },
+            { "cmd": "add_node", "name": "Presence", "kind": "presence", "params": { "clarity": 10.0 }, "as": "presence" },
+            { "cmd": "add_node", "name": "Sharpen", "kind": "sharpen", "params": { "amount": 30.0 }, "as": "sharpen" },
+            { "cmd": "add_node", "name": "Denoise", "kind": "denoise", "params": { "luminance": 15.0 }, "as": "denoise" },
+            { "cmd": "add_node", "name": "HP", "kind": "filters", "params": { "filter": "high_pass", "radius": 2.0 }, "as": "hp" },
+            { "cmd": "add_node", "name": "Off", "kind": "offset", "params": { "offset_x": 8.0, "offset_y": 4.0, "wrap_mode": "wrap_around" }, "as": "off" },
+            { "cmd": "add_node", "name": "Scopes", "kind": "scopes", "params": { "mode": "histogram" }, "as": "scopes" },
+            { "cmd": "add_node", "name": "Out", "kind": "image_output", "as": "sink" },
+            { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "image", "to_key": "$light", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$mask", "from_socket": "image", "to_key": "$light", "to_socket": "strength" },
+            { "cmd": "connect_by_keys", "from_key": "$light", "from_socket": "image", "to_key": "$wb", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$wb", "from_socket": "image", "to_key": "$curve", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$curve", "from_socket": "image", "to_key": "$mixer", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$mixer", "from_socket": "image", "to_key": "$grade", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$grade", "from_socket": "image", "to_key": "$lut", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$lut", "from_socket": "image", "to_key": "$presence", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$presence", "from_socket": "image", "to_key": "$sharpen", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$sharpen", "from_socket": "image", "to_key": "$denoise", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$denoise", "from_socket": "image", "to_key": "$hp", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$hp", "from_socket": "image", "to_key": "$off", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$off", "from_socket": "image", "to_key": "$scopes", "to_socket": "image" },
+            { "cmd": "connect_by_keys", "from_key": "$scopes", "from_socket": "image", "to_key": "$sink", "to_socket": "image" }
+        ]);
+        std::fs::write(&cmds_path, batch.to_string()).unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--allow-dir".into(),
+            dir.display().to_string(),
+            "--atomic".into(),
+        ])
+        .unwrap();
+
+        let rendered_json = run_args(&[
+            "render-node".into(),
+            doc_path.display().to_string(),
+            "--sink".into(),
+            "Out".into(),
+            "--out".into(),
+            out_png.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&rendered_json).unwrap();
+        assert!(out_png.exists());
+        assert!(meta["width"].as_u64().unwrap() > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

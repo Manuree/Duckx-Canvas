@@ -57,6 +57,14 @@ function Invoke-FetchIcons {
     }
 }
 
+function Invoke-FetchOcrModels {
+    $script = Join-Path $PSScriptRoot "fetch-ocr-models.ps1"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
+    if ($LASTEXITCODE -ne 0) {
+        throw "fetch-ocr-models.ps1 failed with exit code $LASTEXITCODE"
+    }
+}
+
 function New-VerifiedZip {
     param(
         [string]$StageDir,
@@ -116,6 +124,8 @@ $version = Get-WorkspaceVersion -CargoTomlPath (Join-Path $RepoRoot "Cargo.toml"
 if (-not $CliOnly) {
     Write-Host "Fetching Tabler icons..."
     Invoke-FetchIcons
+    Write-Host "Fetching built-in OCR models..."
+    Invoke-FetchOcrModels
 }
 
 if (-not $SkipBuild) {
@@ -145,6 +155,15 @@ if (-not $CliOnly) {
     }
     if (-not (Test-Path -LiteralPath (Join-Path $AssetsDir "icons\tabler") -PathType Container)) {
         throw "assets/icons/tabler is missing. Run scripts/fetch-icons.ps1."
+    }
+    foreach ($ocrRel in @(
+        "models\ocr\shared\det.onnx",
+        "models\ocr\openthaiv2\rec.onnx",
+        "models\ocr\ppocrv6\rec.onnx"
+    )) {
+        if (-not (Test-Path -LiteralPath (Join-Path $AssetsDir $ocrRel) -PathType Leaf)) {
+            throw "assets/$($ocrRel -replace '\\', '/') is missing. Run scripts/fetch-ocr-models.ps1."
+        }
     }
 }
 
@@ -180,7 +199,13 @@ if (-not $CliOnly) {
             -StageDir $fullStage `
             -OutDir $OutDir `
             -ZipName $FullZipName `
-            -ExpectedExactFiles (@("duckx-canvas.exe", "duckx-cli.exe") + $LicenseFiles) `
+            -ExpectedExactFiles (@(
+                "duckx-canvas.exe",
+                "duckx-cli.exe",
+                "assets/models/ocr/shared/det.onnx",
+                "assets/models/ocr/openthaiv2/rec.onnx",
+                "assets/models/ocr/ppocrv6/rec.onnx"
+            ) + $LicenseFiles) `
             -RequireThemes
     } finally {
         if (Test-Path -LiteralPath $fullStage) {

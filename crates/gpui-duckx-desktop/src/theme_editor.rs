@@ -197,6 +197,7 @@ pub enum ThemeEditorEvent {
 pub struct ThemeEditor {
     props: ThemeEditorProps,
     framed: bool,
+    available_width: Option<Pixels>,
     body_height: Pixels,
     fill_height: bool,
     name_focus: Option<FocusHandle>,
@@ -205,11 +206,25 @@ pub struct ThemeEditor {
     density: Option<Density>,
 }
 
+fn resolved_list_width(available_width: Option<Pixels>, density: Density) -> f32 {
+    match density {
+        Density::Desktop => match available_width {
+            None => 196.0,
+            Some(w) => (w.as_f32() * 0.34).clamp(144.0, 196.0),
+        },
+        Density::Touch => match available_width {
+            None => 220.0,
+            Some(w) => (w.as_f32() * 0.36).clamp(168.0, 224.0),
+        },
+    }
+}
+
 impl ThemeEditor {
     pub fn new(props: ThemeEditorProps) -> Self {
         Self {
             props,
             framed: true,
+            available_width: None,
             body_height: px(480.0),
             fill_height: false,
             name_focus: None,
@@ -217,6 +232,13 @@ impl ThemeEditor {
             theme: None,
             density: None,
         }
+    }
+
+    /// Sets the available container width so the theme list column narrows smoothly
+    /// inside compact dialogs while leaving room for the token editor.
+    pub fn available_width(mut self, width: Pixels) -> Self {
+        self.available_width = Some(width);
+        self
     }
 
     /// Wraps the editor in a [`Frame::large()`] island (default `true`).
@@ -362,16 +384,24 @@ fn color_token_row(
 
     Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_medium()
         .theme(theme.clone())
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w(px(110.0)).overflow_hidden().child(
                 Column::new()
                     .gap_none()
                     .theme(theme.clone())
                     .child(Text::new(label).sm().primary().theme(theme.clone()))
-                    .child(Text::new(path).xs().mono().muted().theme(theme.clone())),
+                    .child(
+                        Text::new(path)
+                            .xs()
+                            .mono()
+                            .muted()
+                            .truncate()
+                            .theme(theme.clone()),
+                    ),
             ),
         )
         .child(
@@ -511,7 +541,12 @@ fn theme_list_card(
         swatches.text_secondary,
     ];
 
-    let mut swatch_row = div().flex().flex_row().items_center().gap(small_gap);
+    let mut swatch_row = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap(small_gap);
     for c in swatch_colors {
         swatch_row = swatch_row.child(
             div()
@@ -562,6 +597,7 @@ fn theme_list_card(
 
     let bottom_row = div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_row()
         .items_center()
@@ -570,6 +606,7 @@ fn theme_list_card(
         .child(
             Text::new(card_theme.appearance.label())
                 .xs()
+                .nowrap()
                 .color(colors.meta_fg)
                 .theme(card_theme.clone()),
         )
@@ -634,13 +671,14 @@ fn render_overview_section(
                 .border_color(to_hsla(theme.accent.opacity(0.35)))
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(theme.frame.gap(FrameTier::Medium)))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(150.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1535,7 +1573,7 @@ fn render_shadows_section(
     );
     items.push(subsection_header("Live Elevation Preview", None, theme));
 
-    let mut preview_row = Row::new().fill().gap_large().theme(theme.clone());
+    let mut preview_row = Row::new().fill().wrap().gap_large().theme(theme.clone());
     for (label, elev, spec) in [
         ("Dock", Elevation::Dock, theme.shadow(Elevation::Dock)),
         (
@@ -1546,7 +1584,7 @@ fn render_shadows_section(
         ("Modal", Elevation::Modal, theme.shadow(Elevation::Modal)),
     ] {
         preview_row = preview_row.child(
-            div().flex_1().child(
+            div().flex_1().min_w(px(110.0)).child(
                 Frame::large()
                     .surface(match elev {
                         Elevation::Dock => SurfaceKind::Panel,
@@ -1639,11 +1677,12 @@ fn render_frame_section(
                 .border_color(to_hsla(theme.status.warning.opacity(0.5)))
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(theme.frame.gap(FrameTier::Medium)))
                 .child(
-                    div().flex_1().min_w_0().child(
+                    div().flex_1().min_w(px(150.0)).child(
                         Column::new()
                             .fill()
                             .gap_none()
@@ -1762,6 +1801,8 @@ fn render_frame_section(
         items.push(
             Row::new()
                 .fill()
+                .wrap()
+                .gap_small()
                 .justify_between()
                 .theme(theme.clone())
                 .child(Text::new(tier).sm().primary().theme(theme.clone()))
@@ -1958,10 +1999,11 @@ impl RenderOnce for ThemeEditor {
 
         let top_identity_row = Row::new()
             .fill()
+            .wrap()
             .justify_between()
             .gap_medium()
             .theme(theme.clone())
-            .child(div().flex_1().min_w_0().child(name_input))
+            .child(div().flex_1().min_w(px(140.0)).child(name_input))
             .child(
                 Row::new()
                     .gap_small()
@@ -2159,7 +2201,7 @@ impl RenderOnce for ThemeEditor {
         let mut left_col = Frame::medium()
             .surface(SurfaceKind::Field)
             .bordered(true)
-            .width(px(244.0))
+            .width(px(resolved_list_width(self.available_width, density)))
             .fill_height()
             .min_h_0()
             .theme(theme.clone())
@@ -2313,10 +2355,11 @@ impl RenderOnce for ThemeEditor {
 
         let mut body_row = div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .gap(px(theme.frame.gap(FrameTier::Large)))
-            .child(left_col)
+            .child(div().flex_shrink_0().h_full().min_h_0().child(left_col))
             .child(right_col);
         if self.fill_height {
             body_row = body_row.flex_1().min_h_0();
@@ -2416,9 +2459,26 @@ impl RenderOnce for ThemeEditor {
 
 #[cfg(test)]
 mod tests {
-    use gpui_duckx_theme::{Color, ThemeCatalog, builtin_presets};
+    use gpui::px;
+    use gpui_duckx_theme::{Color, Density, ThemeCatalog, builtin_presets};
 
-    use super::{ThemeEditorProps, ThemeListItem, resolve_theme_card_colors};
+    use super::{
+        ThemeEditorProps, ThemeListItem, resolve_theme_card_colors, resolved_list_width,
+    };
+
+    #[test]
+    fn resolved_list_width_narrows_for_compact_dialogs() {
+        assert_eq!(resolved_list_width(None, Density::Desktop), 196.0);
+        assert_eq!(resolved_list_width(Some(px(422.0)), Density::Desktop), 144.0);
+        assert!(422.0 - resolved_list_width(Some(px(422.0)), Density::Desktop) >= 260.0);
+        assert!(resolved_list_width(Some(px(520.0)), Density::Desktop) < 244.0);
+        assert_eq!(resolved_list_width(Some(px(862.0)), Density::Desktop), 196.0);
+
+        assert_eq!(resolved_list_width(None, Density::Touch), 220.0);
+        assert_eq!(resolved_list_width(Some(px(422.0)), Density::Touch), 168.0);
+        assert!(resolved_list_width(Some(px(520.0)), Density::Touch) < 244.0);
+        assert_eq!(resolved_list_width(Some(px(862.0)), Density::Touch), 224.0);
+    }
 
     #[test]
     fn theme_editor_props_defaults_to_duckx_light() {

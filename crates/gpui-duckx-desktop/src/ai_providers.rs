@@ -351,6 +351,7 @@ impl RenderOnce for AiProvidersPanel {
 
         let provider_header = Row::new()
             .fill()
+            .wrap()
             .justify_between()
             .gap_small()
             .theme(theme.clone())
@@ -443,10 +444,11 @@ impl RenderOnce for AiProvidersPanel {
 
             let add_row = Row::new()
                 .fill()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
-                .child(div().flex_1().min_w_0().child(name_input))
+                .child(div().flex_1().min_w(px(140.0)).child(name_input))
                 .child(create_btn)
                 .child(cancel_btn);
 
@@ -529,10 +531,11 @@ impl RenderOnce for AiProvidersPanel {
                 .child(
                     Row::new()
                         .fill()
+                        .wrap()
                         .gap_small()
                         .theme(theme.clone())
                         .density(density)
-                        .child(div().flex_1().min_w_0().child(custom_name))
+                        .child(div().flex_1().min_w(px(130.0)).child(custom_name))
                         .child(proto_dd)
                         .child(del_btn),
                 )
@@ -671,10 +674,11 @@ impl RenderOnce for AiProvidersPanel {
 
         let model_row = Row::new()
             .fill()
+            .wrap()
             .gap_small()
             .theme(theme.clone())
             .density(density)
-            .child(div().flex_1().min_w_0().child(model_input))
+            .child(div().flex_1().min_w(px(150.0)).child(model_input))
             .child(model_dd);
 
         conn_card = conn_card.child(model_header).child(model_row);
@@ -877,6 +881,7 @@ impl RenderOnce for AiProvidersPanel {
             .child(
                 Row::new()
                     .fill()
+                    .wrap()
                     .justify_between()
                     .gap_small()
                     .theme(theme.clone())
@@ -892,6 +897,7 @@ impl RenderOnce for AiProvidersPanel {
             .child(
                 Row::new()
                     .fill()
+                    .wrap()
                     .justify_between()
                     .gap_small()
                     .theme(theme.clone())
@@ -907,6 +913,7 @@ impl RenderOnce for AiProvidersPanel {
             .child(
                 Row::new()
                     .fill()
+                    .wrap()
                     .justify_between()
                     .gap_small()
                     .theme(theme.clone())
@@ -944,6 +951,7 @@ impl RenderOnce for AiProvidersPanel {
                 .child(
                     Row::new()
                         .fill()
+                        .wrap()
                         .justify_between()
                         .gap_small()
                         .theme(theme.clone())
@@ -993,6 +1001,7 @@ impl RenderOnce for AiProvidersPanel {
                 .child(
                     Row::new()
                         .fill()
+                        .wrap()
                         .justify_between()
                         .gap_small()
                         .theme(theme.clone())
@@ -1008,6 +1017,7 @@ impl RenderOnce for AiProvidersPanel {
                 .child(
                     Row::new()
                         .fill()
+                        .wrap()
                         .justify_between()
                         .gap_small()
                         .theme(theme.clone())

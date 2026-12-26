@@ -718,6 +718,7 @@ impl RenderOnce for ToolDock {
                     .child(
                         ScrollEdgeFade::vertical(&handle)
                             .surface(SurfaceKind::Panel)
+                            .frame_tier(FrameTier::Medium)
                             .theme(theme.clone())
                             .density(density),
                     );

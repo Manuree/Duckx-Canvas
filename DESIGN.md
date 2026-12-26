@@ -211,7 +211,7 @@ Theme files are designer-owned JSON in `assets/themes/*.json` (`kind: "duckx-the
 
 | Tier | Token Keys | Use |
 |------|------------|-----|
-| `dock` | `shadow.dock_x`, `shadow.dock_y`, `shadow.dock_blur` | Tool dock |
+| `dock` | `shadow.dock_x`, `shadow.dock_y`, `shadow.dock_blur` | Tool dock, Assets panel |
 | `floating` | `shadow.floating_x`, `shadow.floating_y`, `shadow.floating_blur` | Object bar, menus, popovers |
 | `modal` | `shadow.modal_x`, `shadow.modal_y`, `shadow.modal_blur` | Dialogs, Settings, Modals |
 
@@ -278,7 +278,7 @@ Layout (pill / square / toolbar / row / tab) controls geometry only — never co
 | `CanvasDocument` / `CanvasTodoList` / `CanvasScheduledTasks` / `CanvasCopyFiles` / `CanvasAsciiArtboard` / `CanvasComicGrid` | Core-agnostic canvas card view models, layouts, hit-testers, and renderers mounted on `CanvasStage` (`CanvasDocument` covers Code & Markdown blocks) |
 | `ThemeEditor` | Built-in vs User `ThemeCatalog` manager with swatch previews, duplicate/rename/delete/load/save, live colors/opacity/blur/shadow & Global Frame System editing |
 | `AiProvidersPanel` | Settings AI Providers configuration UI (`Bionic LMStudio` default, `Ollama`, `OpenAI-compatible`, `OpenRouter`, and custom providers with endpoint, model picker, connection test, and key/header controls) |
-| `SettingsModal` | Tabs + sections (`Appearance · Canvas · AI Providers · Shortcuts · About`, About always last); Appearance hosts `ThemeEditor` (`framed(false)`) and AI Providers hosts `AiProvidersPanel`; About shows app name/version, the update check button and status, and the repository link; supports floating move & resize via `ModalGeometry` |
+| `SettingsModal` | Tabs + sections (`General · Appearance · AI · Add-ons · Shortcuts · About`, General first and About always last); `General` groups settings into Canvas & Grid, Workspace Chrome, and Interface & Motion cards; `Appearance` hosts `ThemeEditor` (`framed(false)`); `AI` merges `AiProvidersPanel` with `ModelsPluginsPanel` (`Providers · Models & VRAM · Tools & Presets`); `Add-ons` hosts `AddonsPanel` (`Built-in · External · Runtime`, grouped by category); `Shortcuts` renders the searchable categorized shortcut reference (`ShortcutEntry`, `default_shortcuts`); `About` shows app name/version, the update check button and status, and the repository link; supports floating move & resize via `ModalGeometry` |
 | `UpdateModal` | Centered `560px` modal over the shared backdrop: installed → new version badges, release notes rendered as Markdown (same block parser as the Markdown card) in a scrollable Field frame, progress/status line, footer `Cancel` + primary `Update` (label follows `UpdateModalPhase`: Update / Downloading… / Installing… / Restart Now / Open Release Page / Retry). Cannot be dismissed while busy |
 | `ProcessManager` | Bottom-right `Large` Floating Island (or collapsed `Small` status pill) monitoring background tasks (`ProcessItem`) with progress bars and cancel/dismiss callbacks |
 | `NewDocumentModal` / `OpenDocumentModal` | Centered document launcher modals on `ModalBackdrop` listing recent documents (`RecentDocumentEntry`) alongside new-canvas or open-from-disk actions |

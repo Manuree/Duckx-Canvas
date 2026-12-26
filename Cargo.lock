@@ -1539,8 +1539,10 @@ dependencies = [
  "ocrs",
  "reqwest",
  "rten",
+ "rten-tensor",
  "serde",
  "serde_json",
+ "sha2",
  "zip",
 ]
 

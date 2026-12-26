@@ -11,7 +11,7 @@ Windows zip (`duckx-canvas-windows-x64.zip`) is planned for **v0.5.4**; the curr
 
 1. [Assets](#1-assets) (icons, fonts, theme colors)
 2. [Rust crates in the shipped Windows build](#2-rust-crates-in-the-shipped-windows-build)
-3. [Runtime downloads (OCR models)](#3-runtime-downloads-ocr-models)
+3. [Runtime downloads & optional add-ons](#3-runtime-downloads--optional-add-ons) (OCR models, built-in AI add-ons)
 4. [Full license texts](#4-full-license-texts)
    - Catppuccin (MIT)
 
@@ -23,6 +23,8 @@ Windows zip (`duckx-canvas-windows-x64.zip`) is planned for **v0.5.4**; the curr
 | CaskaydiaMono Nerd Font Mono | SIL OFL 1.1 | [ryanoasis/nerd-fonts](https://github.com/ryanoasis/nerd-fonts) v3.4.0 (patched [Cascadia Code](https://github.com/microsoft/cascadia-code)) | Bundled monospace font (`assets/fonts/CaskaydiaMono/*.ttf`, code blocks & ASCII Artboard) | `assets/fonts/CaskaydiaMono/OFL.txt` |
 | Google Sans | SIL OFL 1.1 | [googlefonts/googlesans](https://github.com/googlefonts/googlesans) (Google Fonts) | Bundled UI font (`assets/fonts/Google_Sans/*.ttf`, includes Thai glyphs) | `assets/fonts/Google_Sans/OFL.txt` |
 | Catppuccin Mocha palette | MIT | [catppuccin/catppuccin](https://github.com/catppuccin/catppuccin) | Theme preset colors | MIT notice below |
+| OpenThai 2.2 OCR Text (`openthaiv2`) | Apache-2.0 | [iapp/OpenThai2.2-OCR-Text-20261127](https://huggingface.co/iapp/OpenThai2.2-OCR-Text-20261127) (Copyright iApp Technology; derived from PaddlePaddle `PP-OCRv6_tiny` & `th_PP-OCRv5_mobile_rec` character list) | Fetched at build time (`scripts/fetch-ocr-models.ps1`, not committed); bundled in the Windows release zip under `assets/models/ocr/{shared,openthaiv2}/` | `assets/models/ocr/openthaiv2/NOTICE` (fetched) & [`LICENSE`](LICENSE) (Apache-2.0) |
+| PP-OCRv6 Tiny (`ppocrv6`) | Apache-2.0 | [PaddlePaddle/PP-OCRv6_tiny_det_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx), [PaddlePaddle/PP-OCRv6_tiny_rec_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx) (Copyright PaddlePaddle Authors) | Fetched at build time (`scripts/fetch-ocr-models.ps1`, not committed); bundled in the Windows release zip under `assets/models/ocr/{shared,ppocrv6}/` | [`LICENSE`](LICENSE) (Apache-2.0) |
 
 ### Font notes
 
@@ -480,14 +482,25 @@ Configuration: [`about.toml`](about.toml), template: [`about.hbs`](about.hbs). F
 | `zune-inflate` | 0.2.54 | `MIT OR Apache-2.0 OR Zlib` | [crates.io](https://crates.io/crates/zune-inflate) |
 | `zune-jpeg` | 0.5.15 | `MIT OR Apache-2.0 OR Zlib` | [repo](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) |
 
-## 3. Runtime downloads (OCR models)
+## 3. Runtime downloads & optional add-ons
 
-The OCR feature (`ocrs` / `rten`, both MIT OR Apache-2.0) downloads two model files (`text-detection.rten`, `text-recognition.rten`)
+### OCR models
+
+- **Built-in ONNX OCR models (`openthaiv2` & `ppocrv6`, Apache-2.0):** Executed purely in Rust via `rten`. Fetched at package time by `scripts/fetch-ocr-models.ps1` (not committed to Git) and bundled in the Windows release zip under `assets/models/ocr/`. Standalone CLI or dev builds without bundled assets download the same SHA256-verified files once into `models/ocr/` on first use.
+  - **OpenThai 2.2 OCR Text** (`iapp/OpenThai2.2-OCR-Text-20261127`, Copyright iApp Technology, Apache-2.0) — includes `det.onnx` (unmodified `PP-OCRv6_tiny_det`), `rec.onnx` / `rec2.onnx` (fine-tunes of `PP-OCRv6_tiny_rec` with Thai classifier by iApp), `rec_dict.txt`, and upstream `NOTICE`.
+  - **PP-OCRv6 Tiny** (`PaddlePaddle/PP-OCRv6_tiny_det_onnx` & `PP-OCRv6_tiny_rec_onnx`, Copyright PaddlePaddle Authors, Apache-2.0) — shares the byte-identical `det.onnx` with OpenThai 2.2 plus `rec.onnx` and `rec.yml`.
+- **Legacy `ocrs` models (CC BY-SA 4.0):** The optional legacy `ocrs` engine (`ocrs` / `rten`, both MIT OR Apache-2.0) downloads two model files (`text-detection.rten`, `text-recognition.rten`)
 from `https://ocrs-models.s3-accelerate.amazonaws.com/` on first use. These models are licensed **CC BY-SA 4.0**
 (they were trained on the HierText dataset, CC BY-SA 4.0; see [robertknight/ocrs-models LICENSE.md](https://github.com/robertknight/ocrs-models/blob/main/LICENSE.md)).
 **They are not bundled** in the repository or the release zip; they are downloaded by the app when OCR is used.
 Suggested attribution if the models are ever redistributed: "Ocrs models (https://github.com/robertknight/ocrs-models), trained on the
 HierText dataset by Google Research. Licensed under CC BY-SA 4.0."
+
+### Built-in Python Add-ons & user-supplied AI models
+
+- **Lotus Depth (`built-in-plugins/lotus_depth/`)** — Architecture configuration (`UNet2DConditionModel`, `AutoencoderKL`), task embedding formula, and inlined empty-prompt text embedding are derived from **Lotus** ([EnVision-Research/Lotus](https://github.com/EnVision-Research/Lotus), [jingheya/lotus-depth-d-v1-1](https://huggingface.co/jingheya/lotus-depth-d-v1-1)), licensed under **Apache-2.0**.
+- **User-supplied AI model weights** (e.g. `lotus-depth-d-v1-1.safetensors`, Apache-2.0; `vae-ft-mse-840000-ema-pruned`, MIT) are **not bundled** and **never auto-downloaded** by Duckx Canvas. Users obtain them manually from their upstream sources.
+- **Optional Python packages** (`torch`, `diffusers`, `safetensors`, `pillow`, `numpy` — BSD-3-Clause / Apache-2.0 / MIT-CMU) are **not bundled** with the app and are installed into the user's local Python virtual environment only when triggered by the user.
 
 ## 4. Full license texts
 

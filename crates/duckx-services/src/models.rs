@@ -1,9 +1,9 @@
 //! Categorized local AI model store and registry (`AppPaths::models_dir()`).
 //!
 //! Organizes local weights by capability category (`ocr/`, `checkpoints/`,
-//! `loras/`, `upscale/`, `vlm/`, `embeddings/`, `custom/`) and supports
-//! ComfyUI-style `extra_model_paths` so users can share existing model folders
-//! across both one-click tools and future Python plugin nodes.
+//! `diffusion_models/`, `vae/`, `loras/`, `upscale/`, `vlm/`, `embeddings/`,
+//! `custom/`) and supports shared `extra_model_paths` so users can share
+//! existing model folders across both one-click tools and future Python plugin nodes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,6 +35,9 @@ pub enum ModelCategory {
     #[default]
     Ocr,
     Checkpoints,
+    #[serde(rename = "diffusion_models")]
+    DiffusionModels,
+    Vae,
     Loras,
     Upscale,
     Vlm,
@@ -43,9 +46,11 @@ pub enum ModelCategory {
 }
 
 impl ModelCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Ocr,
         Self::Checkpoints,
+        Self::DiffusionModels,
+        Self::Vae,
         Self::Loras,
         Self::Upscale,
         Self::Vlm,
@@ -57,6 +62,8 @@ impl ModelCategory {
         match self {
             Self::Ocr => "ocr",
             Self::Checkpoints => "checkpoints",
+            Self::DiffusionModels => "diffusion_models",
+            Self::Vae => "vae",
             Self::Loras => "loras",
             Self::Upscale => "upscale",
             Self::Vlm => "vlm",
@@ -73,6 +80,8 @@ impl ModelCategory {
         match self {
             Self::Ocr => "OCR",
             Self::Checkpoints => "Checkpoints",
+            Self::DiffusionModels => "Diffusion Models",
+            Self::Vae => "VAE",
             Self::Loras => "LoRAs",
             Self::Upscale => "Upscale",
             Self::Vlm => "Vision / VLM",
@@ -85,6 +94,10 @@ impl ModelCategory {
         match token.trim().to_ascii_lowercase().as_str() {
             "ocr" => Some(Self::Ocr),
             "checkpoint" | "checkpoints" => Some(Self::Checkpoints),
+            "diffusion_models" | "diffusion-models" | "diffusion" | "unet" | "unets" => {
+                Some(Self::DiffusionModels)
+            }
+            "vae" | "vaes" => Some(Self::Vae),
             "lora" | "loras" => Some(Self::Loras),
             "upscale" | "upscalers" | "esrgan" => Some(Self::Upscale),
             "vlm" | "vision" | "multimodal" => Some(Self::Vlm),
@@ -110,6 +123,21 @@ pub struct LocalModelEntry {
     pub extension: String,
     pub size_bytes: u64,
     pub from_extra_path: bool,
+}
+
+/// Returns `true` when an `extra_model_paths` key represents a root directory
+/// containing category subdirectories (`diffusion_models/`, `vae/`, `checkpoints/`, etc.).
+pub fn is_root_extra_path_key(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "all" | "root" | "base" | "models"
+    )
+}
+
+fn has_recognized_category_subdir(dir: &Path) -> bool {
+    ModelCategory::ALL
+        .iter()
+        .any(|cat| dir.join(cat.dir_name()).is_dir())
 }
 
 /// Snapshot of local model files discovered on disk.
@@ -189,18 +217,72 @@ impl ModelRegistry {
         }
 
         for (raw_category, dirs) in extra_paths {
-            let category = ModelCategory::parse(raw_category).unwrap_or(ModelCategory::Custom);
+            let is_root_key = is_root_extra_path_key(raw_category);
+            let fallback_category = ModelCategory::parse(raw_category).unwrap_or(ModelCategory::Custom);
             for raw_dir in dirs {
                 let trimmed = raw_dir.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 let dir = PathBuf::from(trimmed);
-                if dir.is_dir() {
+                if !dir.is_dir() {
+                    continue;
+                }
+                if is_root_key || has_recognized_category_subdir(&dir) {
+                    if let Ok(read_dir) = fs::read_dir(&dir) {
+                        for entry in read_dir.flatten() {
+                            let path = entry.path();
+                            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            if name.starts_with('.') {
+                                continue;
+                            }
+                            if path.is_dir() {
+                                if let Some(cat) = ModelCategory::ALL
+                                    .iter()
+                                    .copied()
+                                    .find(|c| c.dir_name().eq_ignore_ascii_case(name))
+                                {
+                                    scan_dir_recursive(
+                                        &path,
+                                        &path,
+                                        cat,
+                                        true,
+                                        0,
+                                        &mut seen_ids,
+                                        &mut entries,
+                                    );
+                                } else {
+                                    // Arbitrary user-named subfolders (e.g. `Apple DepthPro2/`)
+                                    // are indexed recursively under `fallback_category`.
+                                    scan_dir_recursive(
+                                        &dir,
+                                        &path,
+                                        fallback_category,
+                                        true,
+                                        1,
+                                        &mut seen_ids,
+                                        &mut entries,
+                                    );
+                                }
+                            } else if path.is_file() {
+                                push_entry(
+                                    &path,
+                                    &dir,
+                                    fallback_category,
+                                    true,
+                                    &mut seen_ids,
+                                    &mut entries,
+                                );
+                            }
+                        }
+                    }
+                } else {
                     scan_dir_recursive(
                         &dir,
                         &dir,
-                        category,
+                        fallback_category,
                         true,
                         0,
                         &mut seen_ids,
@@ -447,8 +529,180 @@ mod tests {
     fn category_parse_handles_aliases() {
         assert_eq!(ModelCategory::parse("ocr"), Some(ModelCategory::Ocr));
         assert_eq!(ModelCategory::parse("checkpoint"), Some(ModelCategory::Checkpoints));
+        assert_eq!(
+            ModelCategory::parse("diffusion_models"),
+            Some(ModelCategory::DiffusionModels)
+        );
+        assert_eq!(
+            ModelCategory::parse("diffusion-models"),
+            Some(ModelCategory::DiffusionModels)
+        );
+        assert_eq!(
+            ModelCategory::parse("diffusion"),
+            Some(ModelCategory::DiffusionModels)
+        );
+        assert_eq!(ModelCategory::parse("unet"), Some(ModelCategory::DiffusionModels));
+        assert_eq!(ModelCategory::parse("unets"), Some(ModelCategory::DiffusionModels));
+        assert_eq!(ModelCategory::parse("vae"), Some(ModelCategory::Vae));
+        assert_eq!(ModelCategory::parse("vaes"), Some(ModelCategory::Vae));
         assert_eq!(ModelCategory::parse("LoRAs"), Some(ModelCategory::Loras));
         assert_eq!(ModelCategory::parse("vision"), Some(ModelCategory::Vlm));
         assert_eq!(ModelCategory::parse("unknown"), None);
+    }
+
+    #[test]
+    fn diffusion_models_and_vae_scan_and_serde_match_comfy_names() {
+        assert_eq!(
+            serde_json::to_string(&ModelCategory::DiffusionModels).unwrap(),
+            "\"diffusion_models\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelCategory>("\"diffusion_models\"").unwrap(),
+            ModelCategory::DiffusionModels
+        );
+        assert_eq!(
+            serde_json::to_string(&ModelCategory::Vae).unwrap(),
+            "\"vae\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelCategory>("\"vae\"").unwrap(),
+            ModelCategory::Vae
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "duckx-models-diff-vae-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("models");
+        let extra_unet = base.join("comfy-diffusion");
+        fs::create_dir_all(root.join("vae")).unwrap();
+        fs::create_dir_all(&extra_unet).unwrap();
+
+        fs::write(root.join("vae/vae-ft-mse-840000-ema-pruned.safetensors"), b"vae").unwrap();
+        fs::write(extra_unet.join("lotus-depth-d-v1-1.safetensors"), b"unet").unwrap();
+
+        let mut extra_paths = BTreeMap::new();
+        extra_paths.insert(
+            "diffusion_models".to_string(),
+            vec![extra_unet.to_string_lossy().to_string()],
+        );
+
+        let registry = ModelRegistry::scan(root, &extra_paths);
+        let unets = registry.by_category(ModelCategory::DiffusionModels);
+        assert_eq!(unets.len(), 1);
+        assert!(unets[0].from_extra_path);
+        assert_eq!(
+            unets[0].id,
+            "diffusion_models/lotus-depth-d-v1-1.safetensors"
+        );
+        assert!(registry
+            .find(ModelCategory::DiffusionModels, "lotus-depth-d-v1-1.safetensors")
+            .is_some());
+
+        let vaes = registry.by_category(ModelCategory::Vae);
+        assert_eq!(vaes.len(), 1);
+        assert!(!vaes[0].from_extra_path);
+        assert_eq!(
+            vaes[0].id,
+            "vae/vae-ft-mse-840000-ema-pruned.safetensors"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn root_extra_model_folder_auto_categorizes_subdirectories() {
+        let base = std::env::temp_dir().join(format!(
+            "duckx-models-root-extra-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let empty_root = base.join("empty-models");
+        let shared = base.join("AI Models");
+        fs::create_dir_all(&empty_root).unwrap();
+        fs::create_dir_all(shared.join("diffusion_models")).unwrap();
+        fs::create_dir_all(shared.join("vae")).unwrap();
+        fs::write(
+            shared.join("diffusion_models/lotus-depth-d-v1-1.safetensors"),
+            b"unet",
+        )
+        .unwrap();
+        fs::write(
+            shared.join("vae/vae-ft-mse-840000-ema-pruned.ckpt"),
+            b"vae",
+        )
+        .unwrap();
+
+        // Works both under explicit `"all"` key and even if user selected `"checkpoints"`.
+        for key in ["all", "checkpoints"] {
+            let mut extra_paths = BTreeMap::new();
+            extra_paths.insert(key.to_string(), vec![shared.to_string_lossy().to_string()]);
+            let registry = ModelRegistry::scan(empty_root.clone(), &extra_paths);
+
+            let unets = registry.by_category(ModelCategory::DiffusionModels);
+            assert_eq!(unets.len(), 1, "key={key}");
+            assert_eq!(
+                unets[0].id,
+                "diffusion_models/lotus-depth-d-v1-1.safetensors"
+            );
+            assert!(unets[0].from_extra_path);
+
+            let vaes = registry.by_category(ModelCategory::Vae);
+            assert_eq!(vaes.len(), 1, "key={key}");
+            assert_eq!(vaes[0].id, "vae/vae-ft-mse-840000-ema-pruned.ckpt");
+            assert!(vaes[0].from_extra_path);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn root_extra_model_folder_scans_custom_named_subdirectories() {
+        let base = std::env::temp_dir().join(format!(
+            "duckx-models-custom-subdir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let empty_root = base.join("empty-models");
+        let shared = base.join("AI Models");
+        fs::create_dir_all(&empty_root).unwrap();
+        fs::create_dir_all(shared.join("vae")).unwrap();
+        fs::create_dir_all(shared.join("Apple DepthPro2")).unwrap();
+        fs::write(shared.join("vae/sd.safetensors"), b"vae").unwrap();
+        fs::write(
+            shared.join("Apple DepthPro2/DepthPro2.safetensors"),
+            b"dp2",
+        )
+        .unwrap();
+        fs::write(
+            shared.join("Apple DepthPro2/DepthPro2-focal.safetensors"),
+            b"fov",
+        )
+        .unwrap();
+        fs::write(shared.join("loose.safetensors"), b"loose").unwrap();
+
+        let mut extra_paths = BTreeMap::new();
+        extra_paths.insert("all".to_string(), vec![shared.to_string_lossy().to_string()]);
+        let registry = ModelRegistry::scan(empty_root, &extra_paths);
+
+        let vaes = registry.by_category(ModelCategory::Vae);
+        assert_eq!(vaes.len(), 1);
+        assert_eq!(vaes[0].relative_path, "sd.safetensors");
+        assert!(vaes[0].from_extra_path);
+
+        let custom = registry.by_category(ModelCategory::Custom);
+        let rels: Vec<&str> = custom.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "Apple DepthPro2/DepthPro2-focal.safetensors",
+                "Apple DepthPro2/DepthPro2.safetensors",
+                "loose.safetensors",
+            ]
+        );
+        assert!(custom.iter().all(|e| e.from_extra_path));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1054,6 +1054,15 @@ pub fn render(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElement> {
                 .density(density),
         )
         .child(
+            Badge::new("Working…")
+                .icon("loader")
+                .icon_spin(true)
+                .color(theme.accent)
+                .filled(true)
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
             Badge::new("Driven")
                 .icon("link")
                 .color(theme.node.driven_fg)

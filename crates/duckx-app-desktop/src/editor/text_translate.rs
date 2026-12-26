@@ -579,7 +579,9 @@ impl Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         this.close_text_translate_modal(cx);
-                        this.themes.settings_tab = SettingsTab::AiProviders;
+                        this.themes.settings_tab = SettingsTab::Ai;
+                        this.ai.models_plugins.active_section =
+                            gpui_duckx::ModelsPluginsSection::Providers;
                         this.chrome.new_doc_modal_open = false;
                         this.chrome.open_doc_modal_open = false;
                         this.chrome.settings_open = true;

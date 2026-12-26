@@ -360,6 +360,7 @@ impl PythonWorker {
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
+            .timeout(None)
             .build()
             .map_err(|e| PluginError::Worker(format!("Failed to build HTTP client: {e}")))?;
 
@@ -444,7 +445,7 @@ impl PythonWorker {
             .post(self.url("/v1/plugins/sync"))
             .header("Authorization", self.auth_header())
             .header("Content-Type", "application/json")
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .body(body_bytes)
             .send()
             .map_err(|e| PluginError::Worker(format!("Plugin sync failed: {e}")))?;

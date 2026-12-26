@@ -7,50 +7,124 @@
 //! Nested Curves Frame System (`Frame::medium()` cards inside `Modal`'s
 //! `Frame::large()`).
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{App, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 use gpui_duckx_primitives::{
     Badge, Button, ButtonSize, Column, Divider, Dropdown, DropdownItem, DropdownOption, Frame,
-    NumberInput, Row, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text,
-    TextInput, resolve_theme,
+    Row, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput, resolve_theme,
 };
 use gpui_duckx_theme::{Density, Theme};
 
-/// Sub-section inside Settings → Models & Add-ons.
+#[path = "models_plugins_runtime.rs"]
+mod runtime_ui;
+use runtime_ui::render_python_env_card;
+
+/// Compact health state for one installed Python add-on row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddonHealthUi {
+    Ready,
+    NeedsSetup,
+    UpdateAvailable,
+    Error,
+    #[default]
+    Unknown,
+}
+
+/// Compact health state for one Python package dependency row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackageHealthUi {
+    Installed,
+    UpdateAvailable,
+    NeedsUpgrade,
+    Missing,
+    #[default]
+    Unknown,
+}
+
+/// One Python dependency row displayed under Settings → Add-ons → Runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimePackageProps {
+    pub name: SharedString,
+    pub spec: SharedString,
+    pub installed_version: Option<SharedString>,
+    pub latest_version: Option<SharedString>,
+    pub status: PackageHealthUi,
+    pub required_by: SharedString,
+}
+
+/// Sub-section inside Settings → AI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModelsPluginsSection {
     #[default]
+    Providers,
     Models,
-    Addons,
     ToolsPresets,
 }
 
 impl ModelsPluginsSection {
-    pub const ALL: [Self; 3] = [Self::Models, Self::Addons, Self::ToolsPresets];
+    pub const ALL: [Self; 3] = [Self::Providers, Self::Models, Self::ToolsPresets];
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Providers => "providers",
             Self::Models => "models",
-            Self::Addons => "addons",
             Self::ToolsPresets => "tools-presets",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Providers => "Providers",
             Self::Models => "Models & VRAM",
-            Self::Addons => "Add-ons",
             Self::ToolsPresets => "Tools & Presets",
         }
     }
 
     pub fn from_id(id: &str) -> Self {
         match id {
-            "addons" => Self::Addons,
+            "models" => Self::Models,
             "tools-presets" => Self::ToolsPresets,
-            _ => Self::Models,
+            _ => Self::Providers,
+        }
+    }
+}
+
+/// Sub-section inside Settings → Add-ons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddonsSection {
+    #[default]
+    Builtin,
+    External,
+    Runtime,
+}
+
+impl AddonsSection {
+    pub const ALL: [Self; 3] = [Self::Builtin, Self::External, Self::Runtime];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::External => "external",
+            Self::Runtime => "runtime",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Builtin => "Built-in",
+            Self::External => "External",
+            Self::Runtime => "Runtime",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "external" => Self::External,
+            "runtime" => Self::Runtime,
+            _ => Self::Builtin,
         }
     }
 }
@@ -68,7 +142,7 @@ pub struct ModelEntryProps {
     pub from_extra_path: bool,
 }
 
-/// One configured ComfyUI-style extra model directory row.
+/// One configured shared/extra model directory row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraModelPathProps {
     pub category: SharedString,
@@ -97,6 +171,11 @@ pub struct InstalledAddonProps {
     pub is_single_file: bool,
     pub node_names: Vec<SharedString>,
     pub tools: Vec<SharedString>,
+    pub health_status: AddonHealthUi,
+    pub health_label: SharedString,
+    pub health_detail: SharedString,
+    pub can_install_deps: bool,
+    pub needs_model_files: bool,
 }
 
 /// One selectable backend target inside a tool routing dropdown.
@@ -133,6 +212,7 @@ pub struct WorkflowPresetProps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelsPluginsProps {
     pub active_section: ModelsPluginsSection,
+    pub active_addons_section: AddonsSection,
     pub busy: bool,
 
     // Models & VRAM
@@ -161,6 +241,20 @@ pub struct ModelsPluginsProps {
     pub max_loaded_models: u32,
     pub addons: Vec<InstalledAddonProps>,
 
+    // Runtime setup & dependency health
+    pub runtime_probed: bool,
+    pub runtime_checking: bool,
+    pub runtime_busy: bool,
+    pub runtime_task_label: SharedString,
+    pub runtime_python_found: bool,
+    pub runtime_python_summary: SharedString,
+    pub runtime_is_managed_venv: bool,
+    pub runtime_managed_venv_exists: bool,
+    pub runtime_error: SharedString,
+    pub runtime_backend: SharedString,
+    pub runtime_cpu_torch_on_gpu: bool,
+    pub runtime_packages: Vec<RuntimePackageProps>,
+
     // Tools & Presets
     pub tool_bindings: Vec<ToolBindingProps>,
     pub presets: Vec<WorkflowPresetProps>,
@@ -172,7 +266,8 @@ pub struct ModelsPluginsProps {
 impl Default for ModelsPluginsProps {
     fn default() -> Self {
         Self {
-            active_section: ModelsPluginsSection::Models,
+            active_section: ModelsPluginsSection::Providers,
+            active_addons_section: AddonsSection::Builtin,
             busy: false,
             models_root_dir: SharedString::default(),
             total_disk_label: "0 B".into(),
@@ -180,7 +275,7 @@ impl Default for ModelsPluginsProps {
             search_query: SharedString::default(),
             models: Vec::new(),
             extra_paths: Vec::new(),
-            extra_path_category: "checkpoints".into(),
+            extra_path_category: "all".into(),
             extra_path_draft: SharedString::default(),
             worker_running: false,
             worker_label: "Idle (starts on demand)".into(),
@@ -196,6 +291,18 @@ impl Default for ModelsPluginsProps {
             python_path: SharedString::default(),
             max_loaded_models: 2,
             addons: Vec::new(),
+            runtime_probed: false,
+            runtime_checking: false,
+            runtime_busy: false,
+            runtime_task_label: SharedString::default(),
+            runtime_python_found: false,
+            runtime_python_summary: SharedString::default(),
+            runtime_is_managed_venv: false,
+            runtime_managed_venv_exists: false,
+            runtime_error: SharedString::default(),
+            runtime_backend: "auto".into(),
+            runtime_cpu_torch_on_gpu: false,
+            runtime_packages: Vec::new(),
             tool_bindings: Vec::new(),
             presets: Vec::new(),
             selected_canvas_nodes: 0,
@@ -209,6 +316,7 @@ impl Default for ModelsPluginsProps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelsPluginsEvent {
     SelectSection(ModelsPluginsSection),
+    SelectAddonsSection(AddonsSection),
 
     // Models & VRAM
     RefreshModels,
@@ -245,6 +353,20 @@ pub enum ModelsPluginsEvent {
     },
     RemoveAddon(SharedString),
 
+    // Runtime setup & dependency installer
+    RuntimeBackendChanged(SharedString),
+    SetupManagedVenv,
+    UseManagedVenv,
+    ReinstallTorchBackend,
+    CheckPackageUpdates,
+    InstallAllMissingDeps,
+    UpdateOutdatedPackages,
+    InstallAddonDeps(SharedString),
+    InstallSinglePackage {
+        spec: SharedString,
+        upgrade: bool,
+    },
+
     // Tools & Presets
     SetToolBinding {
         tool_id: SharedString,
@@ -263,6 +385,8 @@ const CATEGORY_FILTER_OPTIONS: &[(&str, &str)] = &[
     ("all", "All Categories"),
     ("ocr", "OCR"),
     ("checkpoints", "Checkpoints"),
+    ("diffusion_models", "Diffusion Models"),
+    ("vae", "VAE"),
     ("loras", "LoRAs"),
     ("upscale", "Upscale"),
     ("vlm", "Vision / VLM"),
@@ -271,7 +395,10 @@ const CATEGORY_FILTER_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const EXTRA_PATH_CATEGORIES: &[(&str, &str)] = &[
+    ("all", "All Categories"),
     ("checkpoints", "Checkpoints"),
+    ("diffusion_models", "Diffusion Models"),
+    ("vae", "VAE"),
     ("loras", "LoRAs"),
     ("upscale", "Upscale"),
     ("ocr", "OCR"),
@@ -288,16 +415,63 @@ const PRESET_TOOL_OPTIONS: &[(&str, &str)] = &[
     ("translate", "Translate"),
 ];
 
-/// Settings → Models & Add-ons body panel.
+/// Settings → AI body panel for Models & VRAM and Tools & Presets.
 #[derive(IntoElement)]
 pub struct ModelsPluginsPanel {
     props: ModelsPluginsProps,
+    show_section_tabs: bool,
     on_event: Option<ModelsPluginsEventCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
 }
 
 impl ModelsPluginsPanel {
+    pub fn new(props: ModelsPluginsProps) -> Self {
+        Self {
+            props,
+            show_section_tabs: true,
+            on_event: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    /// Toggles the internal sub-section `SegmentedControl` (set to `false` when
+    /// embedded under a parent tab switcher such as `SettingsTab::Ai`).
+    pub fn show_section_tabs(mut self, show: bool) -> Self {
+        self.show_section_tabs = show;
+        self
+    }
+
+    pub fn on_event(
+        mut self,
+        cb: impl Fn(ModelsPluginsEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_event = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+/// Standalone Settings → Add-ons body panel (Python runtime + built-in/external add-ons).
+#[derive(IntoElement)]
+pub struct AddonsPanel {
+    props: ModelsPluginsProps,
+    on_event: Option<ModelsPluginsEventCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl AddonsPanel {
     pub fn new(props: ModelsPluginsProps) -> Self {
         Self {
             props,
@@ -323,6 +497,64 @@ impl ModelsPluginsPanel {
     pub fn density(mut self, density: Density) -> Self {
         self.density = Some(density);
         self
+    }
+}
+
+impl RenderOnce for AddonsPanel {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let props = self.props;
+        let on_event = self.on_event;
+
+        let selected_idx = AddonsSection::ALL
+            .iter()
+            .position(|&s| s == props.active_addons_section)
+            .unwrap_or(0);
+        let mut section_control = SegmentedControl::new(
+            "addons-section-tabs",
+            AddonsSection::ALL
+                .iter()
+                .map(|s| SegmentedOption::new(s.label()))
+                .collect(),
+            selected_idx,
+        )
+        .theme(theme.clone())
+        .density(density);
+        if let Some(ref cb) = on_event {
+            let f = cb.clone();
+            section_control = section_control.on_select(move |idx, w, cx| {
+                let sec = AddonsSection::ALL
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(AddonsSection::Builtin);
+                f(ModelsPluginsEvent::SelectAddonsSection(sec), w, cx);
+            });
+        }
+
+        let mut root = Column::new()
+            .fill()
+            .gap_large()
+            .theme(theme.clone())
+            .density(density)
+            .child(section_control);
+
+        match props.active_addons_section {
+            AddonsSection::Builtin => {
+                root = root.child(render_builtin_addons_card(
+                    &props, &on_event, &theme, density,
+                ));
+            }
+            AddonsSection::External => {
+                root = root.child(render_external_addons_card(
+                    &props, &on_event, &theme, density,
+                ));
+            }
+            AddonsSection::Runtime => {
+                root = root.child(render_python_env_card(&props, &on_event, &theme, density));
+            }
+        }
+
+        root
     }
 }
 
@@ -356,51 +588,51 @@ impl RenderOnce for ModelsPluginsPanel {
         let props = self.props;
         let on_event = self.on_event;
 
-        // ── Sub-section selector ──────────────────────────────────────────────
-        let selected_idx = ModelsPluginsSection::ALL
-            .iter()
-            .position(|&s| s == props.active_section)
-            .unwrap_or(0);
-        let mut section_control = SegmentedControl::new(
-            "mp-section-tabs",
-            ModelsPluginsSection::ALL
-                .iter()
-                .map(|s| SegmentedOption::new(s.label()))
-                .collect(),
-            selected_idx,
-        )
-        .theme(theme.clone())
-        .density(density);
-        if let Some(ref cb) = on_event {
-            let f = cb.clone();
-            section_control = section_control.on_select(move |idx, w, cx| {
-                let sec = ModelsPluginsSection::ALL
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(ModelsPluginsSection::Models);
-                f(ModelsPluginsEvent::SelectSection(sec), w, cx);
-            });
-        }
-
         let mut root = Column::new()
             .fill()
             .gap_large()
             .theme(theme.clone())
-            .density(density)
-            .child(section_control);
+            .density(density);
+
+        // ── Sub-section selector (when used standalone) ───────────────────────
+        if self.show_section_tabs {
+            let sections = [
+                ModelsPluginsSection::Models,
+                ModelsPluginsSection::ToolsPresets,
+            ];
+            let selected_idx = sections
+                .iter()
+                .position(|&s| s == props.active_section)
+                .unwrap_or(0);
+            let mut section_control = SegmentedControl::new(
+                "mp-section-tabs",
+                sections
+                    .iter()
+                    .map(|s| SegmentedOption::new(s.label()))
+                    .collect(),
+                selected_idx,
+            )
+            .theme(theme.clone())
+            .density(density);
+            if let Some(ref cb) = on_event {
+                let f = cb.clone();
+                section_control = section_control.on_select(move |idx, w, cx| {
+                    let sec = sections
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(ModelsPluginsSection::Models);
+                    f(ModelsPluginsEvent::SelectSection(sec), w, cx);
+                });
+            }
+            root = root.child(section_control);
+        }
 
         match props.active_section {
-            ModelsPluginsSection::Models => {
+            ModelsPluginsSection::Models | ModelsPluginsSection::Providers => {
                 root = root
                     .child(render_vram_card(&props, &on_event, &theme, density))
                     .child(render_local_models_card(&props, &on_event, &theme, density))
                     .child(render_extra_paths_card(&props, &on_event, &theme, density));
-            }
-            ModelsPluginsSection::Addons => {
-                root = root
-                    .child(render_python_env_card(&props, &on_event, &theme, density))
-                    .child(render_builtin_addons_card(&props, &on_event, &theme, density))
-                    .child(render_external_addons_card(&props, &on_event, &theme, density));
             }
             ModelsPluginsSection::ToolsPresets => {
                 root = root
@@ -463,12 +695,14 @@ fn render_vram_card(
 
     let header = Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_small()
         .theme(theme.clone())
         .density(density)
         .child(
             Row::new()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
@@ -522,18 +756,22 @@ fn render_vram_card(
                     .theme(theme.clone())
                     .density(density)
                     .child(
-                        Text::new(item.key.clone())
-                            .sm()
-                            .mono()
-                            .primary()
-                            .theme(theme.clone()),
+                        div().flex_1().min_w_0().child(
+                            Text::new(item.key.clone())
+                                .sm()
+                                .mono()
+                                .primary()
+                                .theme(theme.clone()),
+                        ),
                     )
                     .child(
-                        Badge::new(item.backend.clone())
-                            .mono()
-                            .filled(true)
-                            .theme(theme.clone())
-                            .density(density),
+                        div().flex_shrink_0().child(
+                            Badge::new(item.backend.clone())
+                                .mono()
+                                .filled(true)
+                                .theme(theme.clone())
+                                .density(density),
+                        ),
                     ),
             );
         }
@@ -575,12 +813,14 @@ fn render_local_models_card(
 
     let header = Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_small()
         .theme(theme.clone())
         .density(density)
         .child(
             Row::new()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
@@ -644,11 +884,12 @@ fn render_local_models_card(
 
     let filter_row = Row::new()
         .fill()
+        .wrap()
         .gap_small()
         .theme(theme.clone())
         .density(density)
         .child(category_dd)
-        .child(div().flex_1().min_w_0().child(search_input));
+        .child(div().flex_1().min_w(px(150.0)).child(search_input));
 
     let mut card = Frame::medium()
         .surface(SurfaceKind::Field)
@@ -700,54 +941,57 @@ fn render_local_models_card(
                 .theme(theme.clone())
                 .density(density)
                 .child(
-                    Column::new()
-                        .gap_small()
-                        .theme(theme.clone())
-                        .density(density)
-                        .child(
-                            Row::new()
-                                .gap_small()
-                                .theme(theme.clone())
-                                .density(density)
-                                .child(
-                                    Text::new(model.name.clone())
-                                        .sm()
-                                        .medium()
-                                        .primary()
-                                        .theme(theme.clone()),
-                                )
-                                .child(
-                                    Badge::new(model.category_label.clone())
+                    div().flex_1().min_w_0().child(
+                        Column::new()
+                            .gap_small()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(
+                                Row::new()
+                                    .wrap()
+                                    .gap_small()
+                                    .theme(theme.clone())
+                                    .density(density)
+                                    .child(
+                                        Text::new(model.name.clone())
+                                            .sm()
+                                            .medium()
+                                            .primary()
+                                            .theme(theme.clone()),
+                                    )
+                                    .child(
+                                        Badge::new(model.category_label.clone())
+                                            .filled(true)
+                                            .theme(theme.clone())
+                                            .density(density),
+                                    )
+                                    .child(
+                                        Badge::new(if model.from_extra_path {
+                                            "Shared"
+                                        } else {
+                                            "Local"
+                                        })
+                                        .color(if model.from_extra_path {
+                                            theme.status.info
+                                        } else {
+                                            theme.status.success
+                                        })
                                         .filled(true)
                                         .theme(theme.clone())
                                         .density(density),
-                                )
-                                .child(
-                                    Badge::new(if model.from_extra_path {
-                                        "Shared"
-                                    } else {
-                                        "Local"
-                                    })
-                                    .color(if model.from_extra_path {
-                                        theme.status.info
-                                    } else {
-                                        theme.status.success
-                                    })
-                                    .filled(true)
-                                    .theme(theme.clone())
-                                    .density(density),
-                                ),
-                        )
-                        .child(
-                            Text::new(format!(
-                                "{} · .{}",
-                                model.relative_path, model.extension
-                            ))
-                            .sm()
-                            .mono()
-                            .muted()
-                            .theme(theme.clone()),
-                        ),
+                                    ),
+                            )
+                            .child(
+                                Text::new(format!(
+                                    "{} · .{}",
+                                    model.relative_path, model.extension
+                                ))
+                                .sm()
+                                .mono()
+                                .muted()
+                                .theme(theme.clone()),
+                            ),
+                    ),
                 );
 
             let mut actions = Row::new()
@@ -780,7 +1024,7 @@ fn render_local_models_card(
                 actions = actions.child(del_btn);
             }
 
-            row = row.child(actions);
+            row = row.child(div().flex_shrink_0().child(actions));
             card = card.child(row);
         }
     }
@@ -815,7 +1059,7 @@ fn render_extra_paths_card(
 
     let mut path_input = TextInput::new("mp-extra-path-input", props.extra_path_draft.clone())
         .mono(true)
-        .placeholder("e.g. D:\\ComfyUI\\models\\checkpoints")
+        .placeholder("e.g. D:\\AI Models or D:\\models\\checkpoints")
         .clearable(true)
         .theme(theme.clone())
         .density(density);
@@ -859,7 +1103,7 @@ fn render_extra_paths_card(
         .theme(theme.clone())
         .density(density)
         .child(
-            Text::new("Shared / Extra Model Folders (ComfyUI-Compatible)")
+            Text::new("Shared / Extra Model Folders")
                 .md()
                 .medium()
                 .primary()
@@ -867,7 +1111,7 @@ fn render_extra_paths_card(
         )
         .child(
             Text::new(
-                "Mount existing model directories read-only without copying gigabytes of weights.",
+                "Mount existing local model directories read-only without copying gigabytes of weights.",
             )
             .sm()
             .secondary()
@@ -876,11 +1120,12 @@ fn render_extra_paths_card(
         .child(
             Row::new()
                 .fill()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
                 .child(cat_dd)
-                .child(div().flex_1().min_w_0().child(path_input))
+                .child(div().flex_1().min_w(px(150.0)).child(path_input))
                 .child(browse_btn)
                 .child(add_btn),
         );
@@ -918,25 +1163,28 @@ fn render_extra_paths_card(
                     .theme(theme.clone())
                     .density(density)
                     .child(
-                        Row::new()
-                            .gap_small()
-                            .theme(theme.clone())
-                            .density(density)
-                            .child(
-                                Badge::new(item.category_label.clone())
-                                    .filled(true)
-                                    .theme(theme.clone())
-                                    .density(density),
-                            )
-                            .child(
-                                Text::new(item.path.clone())
-                                    .sm()
-                                    .mono()
-                                    .primary()
-                                    .theme(theme.clone()),
-                            ),
+                        div().flex_1().min_w_0().child(
+                            Row::new()
+                                .wrap()
+                                .gap_small()
+                                .theme(theme.clone())
+                                .density(density)
+                                .child(
+                                    Badge::new(item.category_label.clone())
+                                        .filled(true)
+                                        .theme(theme.clone())
+                                        .density(density),
+                                )
+                                .child(
+                                    Text::new(item.path.clone())
+                                        .sm()
+                                        .mono()
+                                        .primary()
+                                        .theme(theme.clone()),
+                                ),
+                        ),
                     )
-                    .child(rm_btn),
+                    .child(div().flex_shrink_0().child(rm_btn)),
             );
         }
     }
@@ -945,117 +1193,6 @@ fn render_extra_paths_card(
 }
 
 // ── Section 2: Blender-Style Python Add-ons ──────────────────────────────────
-
-fn render_python_env_card(
-    props: &ModelsPluginsProps,
-    on_event: &Option<ModelsPluginsEventCallback>,
-    theme: &Theme,
-    density: Density,
-) -> impl IntoElement {
-    let mut check_btn = Button::new(if props.busy { "Checking…" } else { "Check Python" })
-        .id("mp-py-check")
-        .icon("player-play")
-        .size(ButtonSize::Medium)
-        .disabled(props.busy)
-        .theme(theme.clone())
-        .density(density);
-    if let Some(cb) = on_event {
-        let f = cb.clone();
-        check_btn = check_btn.on_click(move |w, cx| f(ModelsPluginsEvent::CheckPython, w, cx));
-    }
-
-    let mut py_input = TextInput::new("mp-py-path", props.python_path.clone())
-        .mono(true)
-        .placeholder("Auto-detect system python / venv (e.g. .venv/Scripts/python.exe)")
-        .clearable(true)
-        .theme(theme.clone())
-        .density(density);
-    if let Some(cb) = on_event {
-        let f = cb.clone();
-        py_input =
-            py_input.on_change(move |v, w, cx| f(ModelsPluginsEvent::PythonPathChanged(v), w, cx));
-    }
-
-    let mut browse_btn = Button::icon_square("folder-open")
-        .id("mp-py-browse")
-        .size(ButtonSize::Medium)
-        .ghost()
-        .tooltip("Select Python executable…")
-        .theme(theme.clone())
-        .density(density);
-    if let Some(cb) = on_event {
-        let f = cb.clone();
-        browse_btn =
-            browse_btn.on_click(move |w, cx| f(ModelsPluginsEvent::BrowsePythonPath, w, cx));
-    }
-
-    let mut lru_input = NumberInput::new(
-        "mp-py-max-models",
-        props.max_loaded_models as f32,
-        1.0..=16.0,
-    )
-    .step(1.0)
-    .integer()
-    .theme(theme.clone())
-    .density(density);
-    if let Some(cb) = on_event {
-        let f = cb.clone();
-        lru_input = lru_input.on_change(move |v, w, cx| {
-            f(
-                ModelsPluginsEvent::SetMaxLoadedModels(v.round().clamp(1.0, 16.0) as u32),
-                w,
-                cx,
-            );
-        });
-    }
-
-    Frame::medium()
-        .surface(SurfaceKind::Field)
-        .bordered(true)
-        .fill_width()
-        .theme(theme.clone())
-        .density(density)
-        .child(
-            Row::new()
-                .fill()
-                .justify_between()
-                .gap_small()
-                .theme(theme.clone())
-                .density(density)
-                .child(
-                    Text::new("Python Sidecar Runtime")
-                        .md()
-                        .medium()
-                        .primary()
-                        .theme(theme.clone()),
-                )
-                .child(check_btn),
-        )
-        .child(
-            Row::new()
-                .fill()
-                .gap_small()
-                .theme(theme.clone())
-                .density(density)
-                .child(div().flex_1().min_w_0().child(py_input))
-                .child(browse_btn),
-        )
-        .child(
-            Row::new()
-                .fill()
-                .justify_between()
-                .gap_small()
-                .theme(theme.clone())
-                .density(density)
-                .child(
-                    Text::new("Warm Models in VRAM (LRU Limit)")
-                        .sm()
-                        .primary()
-                        .theme(theme.clone()),
-                )
-                .child(lru_input),
-        )
-}
 
 fn render_builtin_addons_card(
     props: &ModelsPluginsProps,
@@ -1084,7 +1221,7 @@ fn render_builtin_addons_card(
         .size(ButtonSize::Medium)
         .ghost()
         .disabled(props.builtin_checking || props.builtin_updating)
-        .tooltip("Check built-in plugin updates")
+        .tooltip("Refresh add-ons & check built-in updates")
         .theme(theme.clone())
         .density(density);
     if let Some(cb) = on_event {
@@ -1114,6 +1251,7 @@ fn render_builtin_addons_card(
     }
 
     let mut title_row = Row::new()
+        .wrap()
         .gap_small()
         .theme(theme.clone())
         .density(density)
@@ -1151,6 +1289,7 @@ fn render_builtin_addons_card(
 
     let header = Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_small()
         .theme(theme.clone())
@@ -1202,18 +1341,16 @@ fn render_builtin_addons_card(
             .theme(theme.clone()),
         );
     } else {
-        card = card.child(Divider::horizontal().theme(theme.clone()));
-        for (idx, addon) in builtin_addons.iter().enumerate() {
-            card = card.child(render_addon_row(
-                "mp-builtin",
-                idx,
-                addon,
-                false,
-                on_event,
-                theme,
-                density,
-            ));
-        }
+        card = append_grouped_addons(
+            card,
+            "mp-builtin",
+            &builtin_addons,
+            false,
+            props.runtime_busy,
+            on_event,
+            theme,
+            density,
+        );
     }
 
     card
@@ -1268,12 +1405,14 @@ fn render_external_addons_card(
 
     let header = Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_small()
         .theme(theme.clone())
         .density(density)
         .child(
             Row::new()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
@@ -1329,20 +1468,102 @@ fn render_external_addons_card(
             .theme(theme.clone()),
         );
     } else {
-        card = card.child(Divider::horizontal().theme(theme.clone()));
-        for (idx, addon) in external_addons.iter().enumerate() {
+        card = append_grouped_addons(
+            card,
+            "mp-external",
+            &external_addons,
+            true,
+            props.runtime_busy,
+            on_event,
+            theme,
+            density,
+        );
+    }
+
+    card
+}
+
+fn group_addons_by_category<'a>(
+    addons: &[&'a InstalledAddonProps],
+) -> Vec<(SharedString, Vec<&'a InstalledAddonProps>)> {
+    let mut groups: BTreeMap<String, (SharedString, Vec<&'a InstalledAddonProps>)> =
+        BTreeMap::new();
+    for &addon in addons {
+        let trimmed = addon.category.trim();
+        let display: SharedString = if trimmed.is_empty() {
+            "General".into()
+        } else {
+            trimmed.to_string().into()
+        };
+        let key = display.to_ascii_lowercase();
+        groups
+            .entry(key)
+            .or_insert_with(|| (display, Vec::new()))
+            .1
+            .push(addon);
+    }
+    groups
+        .into_values()
+        .map(|(label, mut items)| {
+            items.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.id.as_ref().cmp(b.id.as_ref()))
+            });
+            (label, items)
+        })
+        .collect()
+}
+
+fn append_grouped_addons(
+    mut card: Frame,
+    id_prefix: &str,
+    addons: &[&InstalledAddonProps],
+    allow_remove: bool,
+    runtime_busy: bool,
+    on_event: &Option<ModelsPluginsEventCallback>,
+    theme: &Theme,
+    density: Density,
+) -> Frame {
+    for (group_idx, (category_label, group_items)) in
+        group_addons_by_category(addons).into_iter().enumerate()
+    {
+        card = card.child(Divider::horizontal().theme(theme.clone())).child(
+            Row::new()
+                .fill()
+                .justify_between()
+                .gap_small()
+                .theme(theme.clone())
+                .density(density)
+                .child(
+                    Text::new(category_label.to_uppercase())
+                        .xs()
+                        .semibold()
+                        .muted()
+                        .theme(theme.clone()),
+                )
+                .child(
+                    Badge::new(format!("{}", group_items.len()))
+                        .mono()
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+        );
+        let group_prefix = format!("{id_prefix}-{group_idx}");
+        for (idx, addon) in group_items.into_iter().enumerate() {
             card = card.child(render_addon_row(
-                "mp-external",
+                &group_prefix,
                 idx,
                 addon,
-                true,
+                allow_remove,
+                runtime_busy,
                 on_event,
                 theme,
                 density,
             ));
         }
     }
-
     card
 }
 
@@ -1351,6 +1572,7 @@ fn render_addon_row(
     idx: usize,
     addon: &InstalledAddonProps,
     allow_remove: bool,
+    runtime_busy: bool,
     on_event: &Option<ModelsPluginsEventCallback>,
     theme: &Theme,
     density: Density,
@@ -1377,6 +1599,7 @@ fn render_addon_row(
     }
 
     let mut title_row = Row::new()
+        .wrap()
         .gap_small()
         .theme(theme.clone())
         .density(density)
@@ -1390,12 +1613,6 @@ fn render_addon_row(
         .child(
             Badge::new(format!("v{}", addon.version))
                 .mono()
-                .filled(true)
-                .theme(theme.clone())
-                .density(density),
-        )
-        .child(
-            Badge::new(addon.category.clone())
                 .filled(true)
                 .theme(theme.clone())
                 .density(density),
@@ -1420,18 +1637,111 @@ fn render_addon_row(
                 .density(density),
         );
     }
+    if !addon.health_label.trim().is_empty() {
+        let (badge_color, icon_name) = match addon.health_status {
+            AddonHealthUi::Ready => (theme.status.success, "circle-check"),
+            AddonHealthUi::NeedsSetup => (theme.status.warning, "alert-circle"),
+            AddonHealthUi::UpdateAvailable => (theme.accent, "arrow-up"),
+            AddonHealthUi::Error => (theme.status.error, "circle-x"),
+            AddonHealthUi::Unknown => (theme.text.muted, "help-circle"),
+        };
+        title_row = title_row.child(
+            Badge::new(addon.health_label.clone())
+                .icon(icon_name)
+                .color(badge_color)
+                .filled(true)
+                .theme(theme.clone())
+                .density(density),
+        );
+    }
+    if addon.needs_model_files {
+        title_row = title_row.child(
+            Badge::new("Manual models")
+                .icon("info-circle")
+                .theme(theme.clone())
+                .density(density),
+        );
+    }
+
+    let mut header_row = Row::new()
+        .fill()
+        .justify_between()
+        .gap_small()
+        .theme(theme.clone())
+        .density(density)
+        .child(div().flex_1().min_w_0().child(title_row));
+
+    let mut actions = Row::new()
+        .gap_small()
+        .theme(theme.clone())
+        .density(density);
+    let mut has_actions = false;
+
+    if addon.can_install_deps {
+        has_actions = true;
+        let mut deps_btn = Button::new(if runtime_busy { "Installing…" } else { "Install Deps" })
+            .id(SharedString::from(format!("{id_prefix}-deps-{idx}")))
+            .icon("download")
+            .size(ButtonSize::Small)
+            .disabled(runtime_busy)
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = on_event {
+            let f = cb.clone();
+            let id = addon.id.clone();
+            deps_btn = deps_btn.on_click(move |w, cx| {
+                f(ModelsPluginsEvent::InstallAddonDeps(id.clone()), w, cx)
+            });
+        }
+        actions = actions.child(deps_btn);
+    }
+
+    if allow_remove {
+        has_actions = true;
+        let mut rm_btn = Button::icon_square("trash")
+            .id(SharedString::from(format!("{id_prefix}-rm-{idx}")))
+            .size(ButtonSize::Medium)
+            .ghost()
+            .tooltip("Uninstall add-on")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = on_event {
+            let f = cb.clone();
+            let id = addon.id.clone();
+            rm_btn =
+                rm_btn.on_click(move |w, cx| f(ModelsPluginsEvent::RemoveAddon(id.clone()), w, cx));
+        }
+        actions = actions.child(rm_btn);
+    }
+    if has_actions {
+        header_row = header_row.child(div().flex_shrink_0().child(actions));
+    }
 
     let mut meta_col = Column::new()
         .gap_small()
         .theme(theme.clone())
         .density(density)
-        .child(title_row);
+        .child(header_row);
 
     if !addon.description.trim().is_empty() {
         meta_col = meta_col.child(
             Text::new(addon.description.clone())
                 .sm()
                 .secondary()
+                .theme(theme.clone()),
+        );
+    }
+    if addon.health_status != AddonHealthUi::Ready && !addon.health_detail.trim().is_empty() {
+        let detail_color = match addon.health_status {
+            AddonHealthUi::Error => theme.status.error,
+            AddonHealthUi::NeedsSetup => theme.status.warning,
+            AddonHealthUi::UpdateAvailable => theme.accent,
+            _ => theme.text.muted,
+        };
+        meta_col = meta_col.child(
+            Text::new(addon.health_detail.clone())
+                .xs()
+                .color(detail_color)
                 .theme(theme.clone()),
         );
     }
@@ -1472,39 +1782,13 @@ fn render_addon_row(
         );
     }
 
-    let mut row = Row::new()
+    Row::new()
         .fill()
-        .justify_between()
         .gap_small()
         .theme(theme.clone())
         .density(density)
-        .child(
-            Row::new()
-                .gap_small()
-                .theme(theme.clone())
-                .density(density)
-                .child(toggle)
-                .child(div().flex_1().min_w_0().child(meta_col)),
-        );
-
-    if allow_remove {
-        let mut rm_btn = Button::icon_square("trash")
-            .id(SharedString::from(format!("{id_prefix}-rm-{idx}")))
-            .size(ButtonSize::Small)
-            .ghost()
-            .tooltip("Uninstall add-on")
-            .theme(theme.clone())
-            .density(density);
-        if let Some(cb) = on_event {
-            let f = cb.clone();
-            let id = addon.id.clone();
-            rm_btn =
-                rm_btn.on_click(move |w, cx| f(ModelsPluginsEvent::RemoveAddon(id.clone()), w, cx));
-        }
-        row = row.child(rm_btn);
-    }
-
-    row
+        .child(toggle)
+        .child(div().flex_1().min_w_0().child(meta_col))
 }
 
 // ── Section 3: Central Tool Routing & Workflow Presets ───────────────────────
@@ -1544,7 +1828,7 @@ fn render_tool_routing_card(
             items,
             Some(binding.selected_value.clone()),
         )
-        .width(px(260.0))
+        .width(px(240.0))
         .theme(theme.clone())
         .density(density);
         if let Some(cb) = on_event {
@@ -1565,30 +1849,33 @@ fn render_tool_routing_card(
         card = card.child(
             Row::new()
                 .fill()
+                .wrap()
                 .justify_between()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
                 .child(
-                    Column::new()
-                        .gap_small()
-                        .theme(theme.clone())
-                        .density(density)
-                        .child(
-                            Text::new(binding.label.clone())
-                                .sm()
-                                .medium()
-                                .primary()
-                                .theme(theme.clone()),
-                        )
-                        .child(
-                            Text::new(binding.description.clone())
-                                .sm()
-                                .muted()
-                                .theme(theme.clone()),
-                        ),
+                    div().flex_1().min_w(px(160.0)).child(
+                        Column::new()
+                            .gap_small()
+                            .theme(theme.clone())
+                            .density(density)
+                            .child(
+                                Text::new(binding.label.clone())
+                                    .sm()
+                                    .medium()
+                                    .primary()
+                                    .theme(theme.clone()),
+                            )
+                            .child(
+                                Text::new(binding.description.clone())
+                                    .sm()
+                                    .muted()
+                                    .theme(theme.clone()),
+                            ),
+                    ),
                 )
-                .child(dd),
+                .child(div().flex_shrink_0().child(dd)),
         );
     }
 
@@ -1695,10 +1982,11 @@ fn render_presets_card(
         .child(
             Row::new()
                 .fill()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
-                .child(div().flex_1().min_w_0().child(name_input))
+                .child(div().flex_1().min_w(px(150.0)).child(name_input))
                 .child(tool_dd)
                 .child(save_btn),
         );
@@ -1742,6 +2030,7 @@ fn render_presets_card(
             }
 
             let mut title_row = Row::new()
+                .wrap()
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
@@ -1792,16 +2081,71 @@ fn render_presets_card(
                     .density(density)
                     .child(div().flex_1().min_w_0().child(meta))
                     .child(
-                        Row::new()
-                            .gap_small()
-                            .theme(theme.clone())
-                            .density(density)
-                            .child(insert_btn)
-                            .child(del_btn),
+                        div().flex_shrink_0().child(
+                            Row::new()
+                                .gap_small()
+                                .theme(theme.clone())
+                                .density(density)
+                                .child(insert_btn)
+                                .child(del_btn),
+                        ),
                     ),
             );
         }
     }
 
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AddonsSection, InstalledAddonProps, group_addons_by_category};
+
+    fn sample_addon(id: &str, name: &str, category: &str) -> InstalledAddonProps {
+        InstalledAddonProps {
+            id: id.to_string().into(),
+            name: name.to_string().into(),
+            version: "1.0.0".into(),
+            category: category.to_string().into(),
+            author: "Test".into(),
+            description: "".into(),
+            enabled: true,
+            is_builtin: false,
+            is_single_file: false,
+            node_names: Vec::new(),
+            tools: Vec::new(),
+            health_status: super::AddonHealthUi::Unknown,
+            health_label: "".into(),
+            health_detail: "".into(),
+            can_install_deps: false,
+            needs_model_files: false,
+        }
+    }
+
+    #[test]
+    fn addons_section_order_labels_and_round_trip() {
+        assert_eq!(AddonsSection::default(), AddonsSection::Builtin);
+        let labels: Vec<&str> = AddonsSection::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(labels, ["Built-in", "External", "Runtime"]);
+        for sec in AddonsSection::ALL {
+            assert_eq!(AddonsSection::from_id(sec.id()), sec);
+        }
+        assert_eq!(AddonsSection::from_id("unknown"), AddonsSection::Builtin);
+    }
+
+    #[test]
+    fn group_addons_by_category_merges_case_and_defaults_blank() {
+        let a = sample_addon("a", "Zeta", "OCR");
+        let b = sample_addon("b", "Alpha", "ocr");
+        let c = sample_addon("c", "Blank", "   ");
+        let d = sample_addon("d", "Beta", "Examples");
+        let refs = [&a, &b, &c, &d];
+
+        let grouped = group_addons_by_category(&refs);
+        let keys: Vec<&str> = grouped.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(keys, ["Examples", "General", "OCR"]);
+
+        let ocr_names: Vec<&str> = grouped[2].1.iter().map(|x| x.name.as_ref()).collect();
+        assert_eq!(ocr_names, ["Alpha", "Zeta"]);
+    }
 }

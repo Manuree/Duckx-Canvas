@@ -111,16 +111,17 @@ impl Editor {
             || (self.session.context().tool() == ToolKind::Node
                 && self.nodes.tool_mode == NodeToolMode::GetSocket);
 
+        let card_width = pin_layout
+            .as_ref()
+            .map(|layout| layout.card_width)
+            .unwrap_or(node.width);
         let mut card = NodeCard::new(node_id_str.clone(), title)
             .icon(if addon_fault.is_some() {
                 "alert-triangle"
             } else {
                 node.kind().icon()
             })
-            .width(px(pin_layout
-                .as_ref()
-                .map(|layout| layout.card_width)
-                .unwrap_or(node.width)))
+            .width(px(card_width))
             .metrics_scale(if pinned { 1.0 } else { node.content_scale })
             .zoom(if pinned { 1.0 } else { zoom })
             .selected(selected)
@@ -218,6 +219,24 @@ impl Editor {
                         .theme(header_theme)
                         .density(density),
                 );
+            }
+            if let NodeParams::Custom(custom) = &node.params
+                && custom
+                    .param_defs
+                    .iter()
+                    .any(|d| matches!(d.kind, CustomParamKind::ModelFile { .. }))
+            {
+                card = card.header_action(self.build_model_info_header_action(
+                    obj_id,
+                    &node_id_str,
+                    custom,
+                    pinned,
+                    zoom,
+                    node.content_scale,
+                    theme,
+                    density,
+                    &view,
+                ));
             }
             card = card
                 .on_secondary_click({
@@ -556,12 +575,16 @@ impl Editor {
             view: &view,
             stage_bounds,
             zoom: if pinned { 1.0 } else { zoom },
+            card_width,
             pin_preview: pin_layout.as_ref().and_then(|layout| layout.preview_height),
             theme,
             density,
         };
         card = self.populate_node_card_params_a(card, &ctx);
         card = self.populate_node_card_params_b(card, &ctx);
+        card = self.populate_node_card_photo_tone(card, &ctx);
+        card = self.populate_node_card_photo_color(card, &ctx);
+        card = self.populate_node_card_photo_effects(card, &ctx);
 
         let tool = self.session.context().tool();
         if !pinned

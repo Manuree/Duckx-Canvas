@@ -129,6 +129,10 @@ impl CustomNodeExecutor for PythonNodeExecutor {
     fn model_fingerprint(&self, category: &str, relative_path: &str) -> Option<u64> {
         self.worker.model_file_fingerprint(category, relative_path)
     }
+
+    fn runtime_epoch(&self) -> u64 {
+        self.worker.runtime_epoch()
+    }
 }
 
 fn decode_worker_outputs(

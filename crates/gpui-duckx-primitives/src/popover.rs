@@ -4,7 +4,7 @@
 //! anchored to a trigger element (or an explicit window point / bounds) at any of
 //! 12 placements (`TopLeft`, `TopCenter`, `BottomLeft`, `BottomCenter`, etc.).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -291,6 +291,7 @@ pub struct Popover {
     children: Vec<AnyElement>,
     on_close: Option<PopoverCloseCallback>,
     extra_inside_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    extra_inside_bounds_list: Option<Rc<RefCell<Vec<Bounds<Pixels>>>>>,
     dismiss_on_outside_click: bool,
     consume_outside_press: bool,
     theme: Option<Theme>,
@@ -327,6 +328,7 @@ impl Popover {
             children: Vec::new(),
             on_close: None,
             extra_inside_bounds: None,
+            extra_inside_bounds_list: None,
             dismiss_on_outside_click: true,
             consume_outside_press: true,
             theme: None,
@@ -508,6 +510,16 @@ impl Popover {
         self
     }
 
+    /// Registers a shared list of deferred bounds regions (e.g. multi-level nested flyout
+    /// submenus) whose hits should not be treated as outside clicks.
+    pub fn extra_inside_bounds_list(
+        mut self,
+        bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    ) -> Self {
+        self.extra_inside_bounds_list = Some(bounds);
+        self
+    }
+
     /// Controls whether an outside mouse-down invokes `on_close` (defaults to `true`).
     pub fn dismiss_on_outside_click(mut self, dismiss: bool) -> Self {
         self.dismiss_on_outside_click = dismiss;
@@ -611,6 +623,7 @@ impl RenderOnce for Popover {
         let priority = self.priority;
         let on_close = self.on_close.take();
         let extra_inside_bounds = self.extra_inside_bounds.take();
+        let extra_inside_bounds_list = self.extra_inside_bounds_list.take();
         let dismiss_on_outside_click = self.dismiss_on_outside_click;
         let consume_outside_press = self.consume_outside_press;
 
@@ -642,6 +655,7 @@ impl RenderOnce for Popover {
                 if dismiss_on_outside_click {
                     let trigger_bounds_out = trigger_bounds_cell.clone();
                     let extra_bounds_out = extra_inside_bounds;
+                    let extra_bounds_list_out = extra_inside_bounds_list;
                     let close_out = close.clone();
                     popup_wrap = popup_wrap.on_mouse_down_out(move |ev, w, cx| {
                         if trigger_bounds_out
@@ -654,6 +668,12 @@ impl RenderOnce for Popover {
                             .as_ref()
                             .and_then(|c| c.get())
                             .is_some_and(|b| b.contains(&ev.position))
+                        {
+                            return;
+                        }
+                        if extra_bounds_list_out
+                            .as_ref()
+                            .is_some_and(|list| list.borrow().iter().any(|b| b.contains(&ev.position)))
                         {
                             return;
                         }

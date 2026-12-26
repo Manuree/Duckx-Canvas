@@ -8,8 +8,8 @@ use gpui::{
     ScrollHandle, SharedString, Size, Styled, Window, div, img, px, size,
 };
 use gpui_duckx_primitives::{
-    Badge, Button, Column, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput, Row,
-    Scrollbar, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput,
+    Badge, Button, Column, Divider, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput,
+    Row, Scrollbar, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput,
     resolve_theme, to_hsla,
 };
 use gpui_duckx_theme::{
@@ -20,17 +20,19 @@ use crate::ai_providers::{
     AiProvidersEvent, AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps,
 };
 use crate::models_plugins::{
-    ModelsPluginsEvent, ModelsPluginsEventCallback, ModelsPluginsPanel, ModelsPluginsProps,
+    AddonsPanel, ModelsPluginsEvent, ModelsPluginsEventCallback, ModelsPluginsPanel,
+    ModelsPluginsProps, ModelsPluginsSection,
 };
+use crate::shortcuts::{ShortcutEntry, default_shortcuts, render_shortcuts_tab};
 use crate::theme_editor::{ThemeEditor, ThemeEditorEvent, ThemeEditorProps, ThemeEventCallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
+    General,
     Appearance,
-    Canvas,
-    AiProviders,
-    ModelsPlugins,
+    Ai,
+    Addons,
     Shortcuts,
     /// App name, version, update check, and repository link. Always the last tab.
     About,
@@ -38,20 +40,20 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     pub const ALL: [SettingsTab; 6] = [
+        SettingsTab::General,
         SettingsTab::Appearance,
-        SettingsTab::Canvas,
-        SettingsTab::AiProviders,
-        SettingsTab::ModelsPlugins,
+        SettingsTab::Ai,
+        SettingsTab::Addons,
         SettingsTab::Shortcuts,
         SettingsTab::About,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            SettingsTab::General => "General",
             SettingsTab::Appearance => "Appearance",
-            SettingsTab::Canvas => "Canvas",
-            SettingsTab::AiProviders => "AI Providers",
-            SettingsTab::ModelsPlugins => "Models & Add-ons",
+            SettingsTab::Ai => "AI",
+            SettingsTab::Addons => "Add-ons",
             SettingsTab::Shortcuts => "Shortcuts",
             SettingsTab::About => "About",
         }
@@ -119,13 +121,14 @@ pub struct SettingsModalProps {
     pub models_plugins: ModelsPluginsProps,
     pub accent_picker_open: bool,
     pub theme_editor: ThemeEditorProps,
+    pub shortcuts: Vec<ShortcutEntry>,
     pub about: SettingsAboutProps,
 }
 
 impl Default for SettingsModalProps {
     fn default() -> Self {
         Self {
-            active_tab: SettingsTab::Appearance,
+            active_tab: SettingsTab::General,
             show_grid: true,
             grid_style: GridStyle::Lines,
             snap_to_grid: true,
@@ -137,6 +140,7 @@ impl Default for SettingsModalProps {
             models_plugins: ModelsPluginsProps::default(),
             accent_picker_open: false,
             theme_editor: ThemeEditorProps::default(),
+            shortcuts: default_shortcuts(),
             about: SettingsAboutProps::default(),
         }
     }
@@ -187,7 +191,7 @@ impl SettingsModal {
     pub fn default_geometry(viewport: Size<Pixels>) -> ModalGeometry {
         ModalGeometry::centered(
             viewport,
-            size(px(880.0), px(640.0)),
+            size(px(600.0), px(640.0)),
             size(px(440.0), px(420.0)),
         )
     }
@@ -457,7 +461,7 @@ fn render_about_tab(
     } else {
         about.status.clone()
     };
-    let mut status_col = div().flex_1().min_w_0().flex().flex_col();
+    let mut status_col = div().flex_1().min_w(px(140.0)).flex().flex_col();
     status_col = match status_line {
         Some((tone, message)) => {
             let color = match tone {
@@ -494,6 +498,7 @@ fn render_about_tab(
 
     let update_row = Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_medium()
         .theme(theme.clone())
@@ -519,6 +524,7 @@ fn render_about_tab(
     }
     let repo_row = Row::new()
         .fill()
+        .wrap()
         .justify_between()
         .gap_medium()
         .theme(theme.clone())
@@ -566,15 +572,276 @@ fn render_about_tab(
         .into_any_element()
 }
 
+fn general_section_header(
+    icon: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    theme: &Theme,
+    density: Density,
+) -> gpui::Div {
+    let sizes = density.sizes();
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme.frame.gap(FrameTier::Medium)))
+        .child(
+            div().flex_shrink_0().child(
+                Icon::new(icon)
+                    .size(px(sizes.icon_small))
+                    .color(theme.text.secondary)
+                    .theme(theme.clone()),
+            ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    Text::new(title)
+                        .md()
+                        .medium()
+                        .primary()
+                        .theme(theme.clone()),
+                )
+                .child(Text::new(subtitle).xs().muted().theme(theme.clone())),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_general_tab(
+    props: &SettingsModalProps,
+    on_toggle_grid: Option<BoolCallback>,
+    on_grid_style: Option<GridStyleCallback>,
+    on_toggle_snap: Option<BoolCallback>,
+    on_toggle_topbar_recent: Option<BoolCallback>,
+    on_bento_gap: Option<FloatCallback>,
+    on_motion_preference: Option<MotionPreferenceCallback>,
+    theme: &Theme,
+    density: Density,
+) -> AnyElement {
+    let mut sw_grid = Switch::new("set-grid", props.show_grid)
+        .label("Show workspace grid")
+        .theme(theme.clone())
+        .density(density);
+    if let Some(cb) = on_toggle_grid {
+        sw_grid = sw_grid.on_toggle(move |v, w, cx| cb(v, w, cx));
+    }
+
+    let mut grid_style_control = SegmentedControl::new(
+        "set-grid-style",
+        GridStyle::ALL
+            .iter()
+            .map(|s| SegmentedOption::new(s.label()))
+            .collect(),
+        props.grid_style.index(),
+    )
+    .disabled(!props.show_grid)
+    .theme(theme.clone())
+    .density(density);
+    if let Some(cb) = on_grid_style {
+        grid_style_control = grid_style_control.on_select(move |ix, w, cx| {
+            if let Some(style) = GridStyle::from_index(ix) {
+                cb(style, w, cx);
+            }
+        });
+    }
+
+    let mut sw_snap = Switch::new("set-snap", props.snap_to_grid)
+        .label("Snap objects to grid")
+        .theme(theme.clone())
+        .density(density);
+    if let Some(cb) = on_toggle_snap {
+        sw_snap = sw_snap.on_toggle(move |v, w, cx| cb(v, w, cx));
+    }
+
+    let mut gap_input = NumberInput::new("set-bento", props.bento_gap, 0.0..=64.0)
+        .step(2.0)
+        .precision(0)
+        .unit("px")
+        .theme(theme.clone())
+        .density(density);
+    if let Some(cb) = on_bento_gap {
+        gap_input = gap_input.on_change(move |v, w, cx| cb(v, w, cx));
+    }
+
+    let canvas_card = Frame::medium()
+        .surface(SurfaceKind::Field)
+        .bordered(true)
+        .fill_width()
+        .theme(theme.clone())
+        .density(density)
+        .child(general_section_header(
+            "grid-dots",
+            "Canvas & Grid",
+            "Workspace grid, snapping, and auto-layout spacing.",
+            theme,
+            density,
+        ))
+        .child(Divider::horizontal().theme(theme.clone()))
+        .child(sw_grid)
+        .child(
+            Row::new()
+                .fill()
+                .wrap()
+                .gap_small()
+                .justify_between()
+                .child(
+                    Text::new("Grid Style")
+                        .md()
+                        .primary()
+                        .theme(theme.clone()),
+                )
+                .child(grid_style_control),
+        )
+        .child(sw_snap)
+        .child(Divider::horizontal().theme(theme.clone()))
+        .child(
+            Row::new()
+                .fill()
+                .wrap()
+                .gap_small()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            Text::new("Bento Auto-Layout Gap")
+                                .md()
+                                .primary()
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            Text::new("Spacing between items arranged with Bento layout")
+                                .xs()
+                                .muted()
+                                .theme(theme.clone()),
+                        ),
+                )
+                .child(gap_input),
+        );
+
+    let mut sw_topbar_recent = Switch::new("set-topbar-recent", props.topbar_recent_enabled)
+        .label("Show recent files in top bar")
+        .theme(theme.clone())
+        .density(density);
+    if let Some(cb) = on_toggle_topbar_recent {
+        sw_topbar_recent = sw_topbar_recent.on_toggle(move |v, w, cx| cb(v, w, cx));
+    }
+
+    let chrome_card = Frame::medium()
+        .surface(SurfaceKind::Field)
+        .bordered(true)
+        .fill_width()
+        .theme(theme.clone())
+        .density(density)
+        .child(general_section_header(
+            "layout-navbar",
+            "Workspace Chrome",
+            "Top bar shortcuts and file navigation.",
+            theme,
+            density,
+        ))
+        .child(Divider::horizontal().theme(theme.clone()))
+        .child(sw_topbar_recent);
+
+    let mut motion_control = SegmentedControl::new(
+        "set-motion-pref",
+        MotionPreference::ALL
+            .iter()
+            .map(|p| SegmentedOption::new(p.label()))
+            .collect(),
+        props.motion_preference.index(),
+    )
+    .theme(theme.clone())
+    .density(density);
+    if let Some(cb) = on_motion_preference {
+        motion_control = motion_control.on_select(move |ix, w, cx| {
+            if let Some(pref) = MotionPreference::from_index(ix) {
+                cb(pref, w, cx);
+            }
+        });
+    }
+
+    let motion_card = Frame::medium()
+        .surface(SurfaceKind::Field)
+        .bordered(true)
+        .fill_width()
+        .theme(theme.clone())
+        .density(density)
+        .child(general_section_header(
+            "sparkles",
+            "Interface & Motion",
+            "Animations, transitions, and reduced-motion behavior.",
+            theme,
+            density,
+        ))
+        .child(Divider::horizontal().theme(theme.clone()))
+        .child(
+            Row::new()
+                .fill()
+                .wrap()
+                .gap_small()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .flex()
+                        .flex_col()
+                        .child(Text::new("UI Motion").md().primary().theme(theme.clone()))
+                        .child(
+                            Text::new("Follow OS setting, force full motion, or reduce animations")
+                                .xs()
+                                .muted()
+                                .theme(theme.clone()),
+                        ),
+                )
+                .child(motion_control),
+        );
+
+    Column::new()
+        .fill()
+        .gap_large()
+        .theme(theme.clone())
+        .density(density)
+        .child(canvas_card)
+        .child(chrome_card)
+        .child(motion_card)
+        .into_any_element()
+}
+
+const SETTINGS_COMPACT_TAB_WIDTH: f32 = 560.0;
+
+fn settings_uses_compact_tabs(modal_width: Pixels) -> bool {
+    modal_width.as_f32() < SETTINGS_COMPACT_TAB_WIDTH
+}
+
 impl RenderOnce for SettingsModal {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
         let props = self.props;
 
+        let modal_width = if let Some(geom) = self.geometry {
+            geom.size.width
+        } else {
+            self.width.unwrap_or(px(600.0))
+        };
+        let inner_width = (modal_width - px(theme.frame.large.padding * 2.0 + 2.0)).max(px(0.0));
+        let compact_tabs = settings_uses_compact_tabs(modal_width);
+
         let mut tab_row = Frame::medium()
             .transparent()
             .row()
+            .wrap()
             .fill_width()
+            .min_w_0()
             .theme(theme.clone())
             .density(density);
 
@@ -584,6 +851,9 @@ impl RenderOnce for SettingsModal {
                 .selected(props.active_tab == tab)
                 .theme(theme.clone())
                 .density(density);
+            if compact_tabs {
+                btn = btn.medium();
+            }
             if let Some(ref cb) = self.on_tab {
                 let f = cb.clone();
                 btn = btn.on_click(move |w, cx| f(tab, w, cx));
@@ -597,6 +867,7 @@ impl RenderOnce for SettingsModal {
             SettingsTab::Appearance => {
                 let mut editor = ThemeEditor::new(props.theme_editor)
                     .framed(false)
+                    .available_width(inner_width)
                     .body_height(px(460.0))
                     .fill_height(is_floating)
                     .theme(theme.clone())
@@ -633,141 +904,82 @@ impl RenderOnce for SettingsModal {
 
                 editor.into_any_element()
             }
+            SettingsTab::Shortcuts => {
+                render_shortcuts_tab(&props.shortcuts, is_floating, &theme, density, window, cx)
+            }
             other_tab => {
                 let inner: gpui::AnyElement = match other_tab {
-                    SettingsTab::Canvas => {
-                        let mut sw_grid = Switch::new("set-grid", props.show_grid)
-                            .label("Show workspace grid")
-                            .theme(theme.clone())
-                            .density(density);
-                        if let Some(cb) = self.on_toggle_grid {
-                            sw_grid = sw_grid.on_toggle(move |v, w, cx| cb(v, w, cx));
-                        }
-
-                        let mut grid_style_control = SegmentedControl::new(
-                            "set-grid-style",
-                            GridStyle::ALL
+                    SettingsTab::General => render_general_tab(
+                        &props,
+                        self.on_toggle_grid,
+                        self.on_grid_style,
+                        self.on_toggle_snap,
+                        self.on_toggle_topbar_recent,
+                        self.on_bento_gap,
+                        self.on_motion_preference,
+                        &theme,
+                        density,
+                    ),
+                    SettingsTab::Ai => {
+                        let active_section = props.models_plugins.active_section;
+                        let selected_idx = ModelsPluginsSection::ALL
+                            .iter()
+                            .position(|&s| s == active_section)
+                            .unwrap_or(0);
+                        let mut section_control = SegmentedControl::new(
+                            "ai-section-tabs",
+                            ModelsPluginsSection::ALL
                                 .iter()
                                 .map(|s| SegmentedOption::new(s.label()))
                                 .collect(),
-                            props.grid_style.index(),
-                        )
-                        .disabled(!props.show_grid)
-                        .theme(theme.clone())
-                        .density(density);
-                        if let Some(cb) = self.on_grid_style {
-                            grid_style_control = grid_style_control.on_select(move |ix, w, cx| {
-                                if let Some(style) = GridStyle::from_index(ix) {
-                                    cb(style, w, cx);
-                                }
-                            });
-                        }
-
-                        let mut sw_snap = Switch::new("set-snap", props.snap_to_grid)
-                            .label("Snap objects to grid")
-                            .theme(theme.clone())
-                            .density(density);
-                        if let Some(cb) = self.on_toggle_snap {
-                            sw_snap = sw_snap.on_toggle(move |v, w, cx| cb(v, w, cx));
-                        }
-
-                        let mut sw_topbar_recent =
-                            Switch::new("set-topbar-recent", props.topbar_recent_enabled)
-                                .label("Show recent files in top bar")
-                                .theme(theme.clone())
-                                .density(density);
-                        if let Some(cb) = self.on_toggle_topbar_recent {
-                            sw_topbar_recent =
-                                sw_topbar_recent.on_toggle(move |v, w, cx| cb(v, w, cx));
-                        }
-
-                        let mut gap_input =
-                            NumberInput::new("set-bento", props.bento_gap, 0.0..=64.0)
-                                .step(2.0)
-                                .precision(0)
-                                .unit("px")
-                                .theme(theme.clone())
-                                .density(density);
-                        if let Some(cb) = self.on_bento_gap {
-                            gap_input = gap_input.on_change(move |v, w, cx| cb(v, w, cx));
-                        }
-
-                        let mut motion_control = SegmentedControl::new(
-                            "set-motion-pref",
-                            MotionPreference::ALL
-                                .iter()
-                                .map(|p| SegmentedOption::new(p.label()))
-                                .collect(),
-                            props.motion_preference.index(),
+                            selected_idx,
                         )
                         .theme(theme.clone())
                         .density(density);
-                        if let Some(cb) = self.on_motion_preference {
-                            motion_control = motion_control.on_select(move |ix, w, cx| {
-                                if let Some(pref) = MotionPreference::from_index(ix) {
-                                    cb(pref, w, cx);
-                                }
+                        if let Some(ref cb) = self.on_models_plugins_event {
+                            let f = cb.clone();
+                            section_control = section_control.on_select(move |idx, w, cx| {
+                                let sec = ModelsPluginsSection::ALL
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(ModelsPluginsSection::Providers);
+                                f(ModelsPluginsEvent::SelectSection(sec), w, cx);
                             });
                         }
 
-                        Frame::medium()
-                            .surface(SurfaceKind::Field)
-                            .bordered(true)
-                            .fill_width()
+                        let body: gpui::AnyElement = match active_section {
+                            ModelsPluginsSection::Providers => {
+                                let mut panel = AiProvidersPanel::new(props.ai_providers)
+                                    .theme(theme.clone())
+                                    .density(density);
+                                if let Some(cb) = self.on_ai_provider_event {
+                                    panel = panel.on_event(move |ev, w, cx| cb(ev, w, cx));
+                                }
+                                panel.into_any_element()
+                            }
+                            ModelsPluginsSection::Models | ModelsPluginsSection::ToolsPresets => {
+                                let mut panel = ModelsPluginsPanel::new(props.models_plugins)
+                                    .show_section_tabs(false)
+                                    .theme(theme.clone())
+                                    .density(density);
+                                if let Some(cb) = self.on_models_plugins_event {
+                                    panel = panel.on_event(move |ev, w, cx| cb(ev, w, cx));
+                                }
+                                panel.into_any_element()
+                            }
+                        };
+
+                        Column::new()
+                            .fill()
+                            .gap_large()
                             .theme(theme.clone())
                             .density(density)
-                            .child(sw_grid)
-                            .child(
-                                Row::new()
-                                    .fill()
-                                    .justify_between()
-                                    .child(
-                                        Text::new("Grid Style")
-                                            .md()
-                                            .primary()
-                                            .theme(theme.clone()),
-                                    )
-                                    .child(grid_style_control),
-                            )
-                            .child(sw_snap)
-                            .child(sw_topbar_recent)
-                            .child(
-                                Row::new()
-                                    .fill()
-                                    .justify_between()
-                                    .child(
-                                        Text::new("Bento Auto-Layout Gap")
-                                            .md()
-                                            .primary()
-                                            .theme(theme.clone()),
-                                    )
-                                    .child(gap_input),
-                            )
-                            .child(
-                                Row::new()
-                                    .fill()
-                                    .justify_between()
-                                    .child(
-                                        Text::new("UI Motion")
-                                            .md()
-                                            .primary()
-                                            .theme(theme.clone()),
-                                    )
-                                    .child(motion_control),
-                            )
+                            .child(section_control)
+                            .child(body)
                             .into_any_element()
                     }
-                    SettingsTab::AiProviders => {
-                        let mut panel = AiProvidersPanel::new(props.ai_providers)
-                            .theme(theme.clone())
-                            .density(density);
-                        if let Some(cb) = self.on_ai_provider_event {
-                            panel = panel.on_event(move |ev, w, cx| cb(ev, w, cx));
-                        }
-                        panel.into_any_element()
-                    }
-                    SettingsTab::ModelsPlugins => {
-                        let mut panel = ModelsPluginsPanel::new(props.models_plugins)
+                    SettingsTab::Addons => {
+                        let mut panel = AddonsPanel::new(props.models_plugins)
                             .theme(theme.clone())
                             .density(density);
                         if let Some(cb) = self.on_models_plugins_event {
@@ -775,37 +987,6 @@ impl RenderOnce for SettingsModal {
                         }
                         panel.into_any_element()
                     }
-                    SettingsTab::Shortcuts => Frame::medium()
-                        .surface(SurfaceKind::Field)
-                        .bordered(true)
-                        .fill_width()
-                        .theme(theme.clone())
-                        .density(density)
-                        .child(
-                            Button::list_row("Select Tool", "V")
-                                .id("sc-v")
-                                .theme(theme.clone())
-                                .density(density),
-                        )
-                        .child(
-                            Button::list_row("Connect Output Socket", "K")
-                                .id("sc-k")
-                                .theme(theme.clone())
-                                .density(density),
-                        )
-                        .child(
-                            Button::list_row("Find on Canvas", "Ctrl+F")
-                                .id("sc-f")
-                                .theme(theme.clone())
-                                .density(density),
-                        )
-                        .child(
-                            Button::list_row("Quick Look", "Space")
-                                .id("sc-space")
-                                .theme(theme.clone())
-                                .density(density),
-                        )
-                        .into_any_element(),
                     SettingsTab::About => render_about_tab(
                         props.about.clone(),
                         self.on_check_update.clone(),
@@ -813,7 +994,7 @@ impl RenderOnce for SettingsModal {
                         &theme,
                         density,
                     ),
-                    SettingsTab::Appearance => unreachable!(),
+                    SettingsTab::Appearance | SettingsTab::Shortcuts => unreachable!(),
                 };
                 if is_floating {
                     let handle = window
@@ -888,11 +1069,7 @@ impl RenderOnce for SettingsModal {
                 modal = modal.on_geometry_change(move |g, w, cx| cb(g, w, cx));
             }
         } else {
-            let modal_w = self.width.unwrap_or_else(|| match props.active_tab {
-                SettingsTab::Appearance => px(880.0),
-                _ => px(540.0),
-            });
-            modal = modal.width(modal_w);
+            modal = modal.width(modal_width);
         }
 
         if let Some(cb) = self.on_close {
@@ -1366,7 +1543,7 @@ impl RenderOnce for AssetsPanel {
                 )
                 .child(
                     gpui_duckx_primitives::ScrollEdgeFade::vertical(&body_scroll)
-                        .surface(SurfaceKind::Floating)
+                        .surface(SurfaceKind::Panel)
                         .theme(theme.clone())
                         .density(density),
                 )
@@ -1408,7 +1585,7 @@ impl RenderOnce for AssetsPanel {
         shell
             .child(
                 div().w_full().flex_shrink_0().child(
-                    Frame::floating()
+                    Frame::dock()
                         .fill_width()
                         .theme(theme.clone())
                         .density(density)
@@ -1417,7 +1594,7 @@ impl RenderOnce for AssetsPanel {
             )
             .child(
                 div().w_full().flex_1().min_h_0().child(
-                    Frame::floating()
+                    Frame::dock()
                         .fill_width()
                         .fill_height()
                         .min_h_0()
@@ -2136,5 +2313,47 @@ impl RenderOnce for OpenDocumentModal {
             .theme(theme)
             .child(modal)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{px, size};
+
+    use super::{SettingsModal, SettingsTab, settings_uses_compact_tabs};
+
+    #[test]
+    fn settings_default_geometry_uses_600px_width() {
+        let geom = SettingsModal::default_geometry(size(px(1280.0), px(800.0)));
+        assert_eq!(geom.size.width, px(600.0));
+    }
+
+    #[test]
+    fn settings_tabs_order_and_labels() {
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::General,
+                SettingsTab::Appearance,
+                SettingsTab::Ai,
+                SettingsTab::Addons,
+                SettingsTab::Shortcuts,
+                SettingsTab::About,
+            ]
+        );
+        let labels: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(
+            labels,
+            ["General", "Appearance", "AI", "Add-ons", "Shortcuts", "About"]
+        );
+    }
+
+    #[test]
+    fn settings_compact_tabs_activate_only_below_threshold() {
+        assert!(settings_uses_compact_tabs(px(440.0)));
+        assert!(settings_uses_compact_tabs(px(559.0)));
+        assert!(!settings_uses_compact_tabs(px(560.0)));
+        assert!(!settings_uses_compact_tabs(px(880.0)));
     }
 }

@@ -7,6 +7,7 @@
 //!   SDK), authenticated loopback HTTP/NDJSON streaming, LRU VRAM/model cache, and opaque handles.
 
 pub mod builtin;
+pub mod env;
 pub mod manager;
 pub mod manifest;
 pub mod worker;
@@ -17,6 +18,13 @@ pub use builtin::{
     DEFAULT_BUILTIN_REPO_OWNER, DEFAULT_BUILTIN_REPO_SUBDIR, check_builtin_plugins_update,
     find_local_builtin_plugins_source, load_builtin_sync_state, save_builtin_sync_state,
     seed_builtin_plugins_if_empty, sync_builtin_plugins_from_local_dir, update_builtin_plugins,
+};
+pub use env::{
+    AddonHealthKind, AddonHealthReport, ComputeBackend, GpuProbeInfo, PackageHealthEntry,
+    PackageStatus, ParsedRequirement, RuntimeHealthReport, canonicalize_pkg_name,
+    compare_versions, detect_gpu_hardware, evaluate_health_from_snapshot, inspect_runtime_health,
+    install_requirements, managed_venv_dir, managed_venv_python, parse_requirement,
+    reinstall_torch_backend, setup_managed_venv, version_satisfies,
 };
 pub use manager::SharedPythonWorker;
 pub use manifest::{

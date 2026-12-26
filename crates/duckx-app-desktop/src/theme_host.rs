@@ -90,7 +90,7 @@ impl ThemeHost {
             section: ThemeEditorSection::Overview,
             open_color_token: None,
             status: None,
-            settings_tab: SettingsTab::Appearance,
+            settings_tab: SettingsTab::General,
             show_grid: config.show_grid,
             grid_style: config.grid_style,
             snap_enabled: config.snap_enabled,
@@ -123,6 +123,7 @@ impl ThemeHost {
             models_plugins: Default::default(),
             accent_picker_open: false,
             theme_editor: self.editor_props(),
+            shortcuts: gpui_duckx::default_shortcuts(),
             about: Default::default(),
         }
     }

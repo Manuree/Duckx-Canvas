@@ -52,9 +52,9 @@ duckx-cli share decode "https://duckx.app/#<code>" [--json]
 duckx-cli share import board.duckx <code> [--x 200 --y 150] [--out updated.duckx] [--json]
 duckx-cli schema [--kind node:levels] --json
 duckx-cli sockets --kind image --json
-duckx-cli ocr image.png [--engine auto|ocrs|ai] [--provider <id>] [--model <id>] [--mode plain|markdown] [--json]
-duckx-cli models [--category ocr|checkpoints|loras|upscale|vlm|embeddings|custom] [--root <dir>] [--json]
-duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin> [...] [--json]
+duckx-cli ocr image.png [--engine auto|openthaiv2|ppocrv6|ocrs|ai] [--provider <id>] [--model <id>] [--mode plain|markdown] [--json]
+duckx-cli models [--category ocr|checkpoints|diffusion_models|vae|loras|upscale|vlm|embeddings|custom] [--root <dir>] [--json]
+duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
 duckx-cli presets <list|save|apply|remove> [...] [--json]
 ```
 
@@ -112,6 +112,15 @@ All four live under category `math` (`"Math & Logic"`), subcategory `boolean_log
 - `kind: "compare"` — `{ "data_type": "number"|"vec2"|"color"|"text", "op": "less_than"|"less_equal"|"greater_than"|"greater_equal"|"equal"|"not_equal", "vec_mode": "element_wise"|"length"|"average", "epsilon": f32, "a_num", "b_num", "a_vec", "b_vec", "a_color", "b_color", "a_text", "b_text" }`. Outputs `result` (`Bool`). Exposes `epsilon` socket when `op` is `equal`/`not_equal` on `number`/`vec2`/`color`.
 - `kind: "if_else"` — `{ "data_type": "image"|"number"|"bool"|"text"|"color"|"vec2"|"path"|"object", "condition": bool, "true_value", "false_value" }`. Routes `condition` (`Bool`) between `true` and `false` onto `result`. Only the active branch is collected and evaluated during `render_node`.
 
+### Photo Editing & Extended Filter Nodes
+
+Image Processing nodes are organized into 4 subcategories (`color_tone`, `detail_effects`, `geometry_lens`, `composite_matte`) and propagate an internal `f32` linear-light buffer across chained photo stages:
+
+- **Color & Tone:** `light` (`exposure`, `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `strength`), `white_balance` (`temperature`, `tint`, `vibrance`, `saturation`, `strength`), `tone_curve` (`master`/`red`/`green`/`blue`/`luma` spline points, `strength`), `color_mixer` (8-band HSL `bands`, `strength`), `color_grading` (`shadows`/`midtones`/`highlights`/`global` wheels, `blending`, `balance`, `strength`), `color_calibration` (`shadow_tint`, RGB primary hue/sat, `strength`), `black_and_white` (8-band filter weights, `tint_amount`, `tint_hue`, `strength`), `lut_3d` (`.cube` `path` checked against `FsPolicy`, `intensity`, `interpolation: "tetrahedral"|"trilinear"`, `strength`).
+- **Detail & Effects:** `presence` (`texture`, `clarity`, `dehaze`, `strength`), `sharpen` (`amount`, `radius`, `detail`, `masking`, `strength`), `denoise` (`luminance`, `color`, `detail`, `strength`), `vignette`, `film_grain`, `glow` (incl. warm `halation`), plus `filters` extended with `"high_pass"`, `"maximum"` (circular dilate), and `"minimum"` (circular erode).
+- **Geometry & Lens:** `crop_straighten` (`aspect`, `left`/`top`/`right`/`bottom`, `straighten`, `flip_h`, `flip_v`), `lens_correction` (`distortion`, `chromatic_aberration`, `defringe_purple`, `vertical`, `horizontal`, `auto_crop`), `offset` (`offset_x`, `offset_y`, `wrap_mode: "wrap_around"|"repeat_edge"|"transparent"`).
+- **Composite & Matte:** `photo_mask` (`mode: "linear_gradient"|"radial_gradient"|"luminosity_range"|"color_range"`, `invert` — wire directly into any photo node's mask-capable `strength` socket), `scopes` (pass-through monitor: `"histogram"|"waveform"|"parade"|"vectorscope"`).
+
 ### Reroute Wire Hub (`reroute` + `dissolve_reroute`)
 
 - `kind: "reroute"` (category `utilities`, aliases `"junction"` / `"hub"`) — compact auto-typed pass-through hub with `input` and `output` sockets (`SocketType::Any` until wired; automatically inherits upstream or downstream type constraints, including `Image` + mask sockets and tagged `Handle` sockets). Swap its single `input` wire to redirect all downstream connections without rewiring every consumer.
@@ -119,7 +128,7 @@ All four live under category `math` (`"Math & Logic"`), subcategory `boolean_log
 
 ### Custom Nodes: `model_file` Params & Typed `Handle` Sockets (`add_custom_node`)
 
-- `CustomParamKind::ModelFile` serializes as `{ "type": "model_file", "category": "<ocr|checkpoints|loras|upscale|vlm|embeddings|custom>", "extensions": ["safetensors", "onnx"] }` inside `custom.param_defs`, letting custom/plugin nodes bind local weights discovered by `duckx-cli models`.
+- `CustomParamKind::ModelFile` serializes as `{ "type": "model_file", "category": "<ocr|checkpoints|diffusion_models|vae|loras|upscale|vlm|embeddings|custom>", "extensions": ["safetensors", "onnx"], "source_url": "https://...", "example_files": ["model.safetensors"], "hint": "..." }` inside `custom.param_defs`, letting custom/plugin nodes bind local weights discovered by `duckx-cli models` and expose optional manual-download guide metadata (shown via the node's `info-circle` popover in Desktop; `source_url`, `example_files`, and `hint` are optional).
 - `SocketType::Handle` sockets inside `custom.sockets` serialize as `{ "key": "model", "ty": "handle", "dir": "in"|"out", "handle_tag": "MODEL" }` with an optional normalized uppercase `handle_tag` (e.g. `"MODEL"`, `"CLIP"`, `"VAE"`, `"CONDITIONING"`, `"LATENT"`, `"CONTROL_NET"`, `"OCR_ENGINE"`). `connect_by_keys` enforces matching tags when both endpoints specify one (and propagates tags through `reroute` hubs); `sockets --json` reports `handle_tag`.
 
 ### Color & Color Ramp nodes (`color`, `color_ramp`)

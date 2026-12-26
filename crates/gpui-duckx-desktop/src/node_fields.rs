@@ -1289,6 +1289,8 @@ pub struct NodeFloat {
     compact_digits: Option<usize>,
     signed: bool,
     scrub_speed: f32,
+    track_gradient: Option<Vec<Color>>,
+    bipolar: bool,
     focus_handle: Option<FocusHandle>,
     on_change: Option<FloatCallback>,
 }
@@ -1308,6 +1310,8 @@ impl NodeFloat {
             compact_digits: None,
             signed: false,
             scrub_speed: 1.0,
+            track_gradient: None,
+            bipolar: false,
             focus_handle: None,
             on_change: None,
         }
@@ -1365,6 +1369,16 @@ impl NodeFloat {
 
     pub fn scrub_speed(mut self, speed: f32) -> Self {
         self.scrub_speed = speed;
+        self
+    }
+
+    pub fn track_gradient(mut self, stops: Vec<Color>) -> Self {
+        self.track_gradient = if stops.len() >= 2 { Some(stops) } else { None };
+        self
+    }
+
+    pub fn bipolar(mut self, enabled: bool) -> Self {
+        self.bipolar = enabled;
         self
     }
 
@@ -1448,10 +1462,14 @@ impl NodeFloat {
     ) -> Slider {
         let mut s = Slider::new(id, self.value, self.range.clone())
             .precision(self.precision)
+            .bipolar(self.bipolar)
             .disabled(disabled)
             .driven(driven)
             .theme(ctx.theme.clone())
             .density(ctx.density);
+        if let Some(ref grad) = self.track_gradient {
+            s = s.track_gradient(grad.clone());
+        }
         if !self.unit.is_empty() {
             s = s.unit(self.unit.clone());
         }

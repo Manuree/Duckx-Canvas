@@ -57,7 +57,11 @@ mod card_color_ramp;
 mod card_math;
 mod card_params_a;
 mod card_params_b;
+mod card_photo_color;
+mod card_photo_effects;
+mod card_photo_tone;
 mod card_reroute;
+mod model_info;
 mod card_tile;
 mod pin;
 mod popovers;
@@ -71,6 +75,7 @@ pub(super) struct NodeCardParamCtx<'a> {
     pub view: &'a gpui::Entity<Editor>,
     pub stage_bounds: &'a Rc<Cell<Option<Bounds<Pixels>>>>,
     pub zoom: f32,
+    pub card_width: f32,
     /// Preview height for a pinned image card. `None` on canvas cards.
     pub pin_preview: Option<f32>,
     pub theme: &'a Theme,

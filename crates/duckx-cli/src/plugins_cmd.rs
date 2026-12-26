@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use duckx_core::AppPaths;
 use duckx_services::plugins::{
-    BuiltinPluginRepo, BuiltinUpdateCheck, PluginConfig, PluginOrigin, PythonWorker,
-    builtin_plugins_dir, check_builtin_plugins_update, detect_python, discover_plugins,
-    external_plugins_dir, install_plugin_from_path, remove_plugin,
-    sync_builtin_plugins_from_local_dir, update_builtin_plugins,
+    BuiltinPluginRepo, BuiltinUpdateCheck, ComputeBackend, PluginConfig, PluginOrigin,
+    PythonWorker, builtin_plugins_dir, check_builtin_plugins_update, detect_python,
+    discover_plugins, external_plugins_dir, inspect_runtime_health, install_plugin_from_path,
+    install_requirements, managed_venv_dir, reinstall_torch_backend, remove_plugin,
+    setup_managed_venv, sync_builtin_plugins_from_local_dir, update_builtin_plugins,
 };
 
 use crate::CliError;
@@ -16,7 +17,7 @@ use crate::CliError;
 pub(crate) fn cmd_plugins(args: &[String]) -> Result<String, CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(CliError::usage(
-            "Missing subcommand for `plugins`: expected `list`, `install`, `enable`, `disable`, `remove`, `check`, `run`, `check-builtin`, or `update-builtin`",
+            "Missing subcommand for `plugins`: expected `list`, `install`, `enable`, `disable`, `remove`, `check`, `run`, `check-builtin`, `update-builtin`, `runtime`, `setup-venv`, or `install-deps`",
         ));
     };
     match sub {
@@ -29,8 +30,11 @@ pub(crate) fn cmd_plugins(args: &[String]) -> Result<String, CliError> {
         "run" => cmd_plugins_run(&args[1..]),
         "check-builtin" => cmd_plugins_check_builtin(&args[1..]),
         "update-builtin" => cmd_plugins_update_builtin(&args[1..]),
+        "runtime" => cmd_plugins_runtime(&args[1..]),
+        "setup-venv" => cmd_plugins_setup_venv(&args[1..]),
+        "install-deps" => cmd_plugins_install_deps(&args[1..]),
         other => Err(CliError::usage(format!(
-            "Unknown `plugins` subcommand `{other}` (expected list, install, enable, disable, remove, check, run, check-builtin, update-builtin)"
+            "Unknown `plugins` subcommand `{other}` (expected list, install, enable, disable, remove, check, run, check-builtin, update-builtin, runtime, setup-venv, install-deps)"
         ))),
     }
 }
@@ -48,6 +52,12 @@ struct CommonOpts {
     inputs_json: Option<String>,
     params_json: Option<String>,
     as_tool: bool,
+    check_updates: bool,
+    upgrade: bool,
+    install_all: bool,
+    reinstall_torch: bool,
+    backend: ComputeBackend,
+    venv_override: Option<PathBuf>,
 }
 
 fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
@@ -64,6 +74,12 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
     let mut inputs_json = None;
     let mut params_json = None;
     let mut as_tool = false;
+    let mut check_updates = false;
+    let mut upgrade = false;
+    let mut install_all = false;
+    let mut reinstall_torch = false;
+    let mut backend = ComputeBackend::Auto;
+    let mut venv_override = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -132,6 +148,28 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
                 params_json = Some(v.clone());
             }
             "--tool" => as_tool = true,
+            "--check-updates" => check_updates = true,
+            "--upgrade" => upgrade = true,
+            "--all" => install_all = true,
+            "--reinstall-torch" => reinstall_torch = true,
+            "--backend" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--backend`"))?;
+                backend = ComputeBackend::parse(v).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "Unknown `--backend` value `{v}` (expected auto, cuda128, cuda124, cuda121, or cpu)"
+                    ))
+                })?;
+            }
+            "--venv" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--venv`"))?;
+                venv_override = Some(PathBuf::from(v));
+            }
             "--json" => as_json = true,
             flag if flag.starts_with('-') => {
                 return Err(CliError::usage(format!(
@@ -156,6 +194,12 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
         inputs_json,
         params_json,
         as_tool,
+        check_updates,
+        upgrade,
+        install_all,
+        reinstall_torch,
+        backend,
+        venv_override,
     })
 }
 
@@ -519,6 +563,165 @@ fn cmd_plugins_run(args: &[String]) -> Result<String, CliError> {
     }
 }
 
+fn cmd_plugins_runtime(args: &[String]) -> Result<String, CliError> {
+    let opts = parse_plugin_args(args)?;
+    let mut cfg = PluginConfig::load_from(&opts.config_path);
+    if let Some(py) = opts.python_override.clone() {
+        cfg.python_path = Some(py);
+    }
+    if opts.reinstall_torch {
+        let interp = detect_python(opts.python_override.as_deref().or(cfg.python_path.as_deref()))
+            .map_err(|e| CliError::exec(e.to_string()))?;
+        let msg = reinstall_torch_backend(&interp, opts.backend, |line| {
+            if !opts.as_json {
+                eprintln!("{line}");
+            }
+        })
+        .map_err(|e| CliError::exec(e.to_string()))?;
+        return if opts.as_json {
+            let payload = serde_json::json!({
+                "ok": true,
+                "message": msg,
+                "python": interp,
+                "backend": opts.backend.as_str(),
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+        } else {
+            Ok(msg)
+        };
+    }
+    let plugins = discover_plugins(&opts.plugins_dir, &cfg);
+    let report = inspect_runtime_health(&cfg, &plugins, &BTreeMap::new(), opts.check_updates);
+    if opts.as_json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "summary": report.summary_line(),
+            "runtime": report,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        let mut lines = vec![report.summary_line()];
+        if let Some(err) = report.error.as_deref() {
+            lines.push(format!("  Error: {err}"));
+        }
+        lines.push(format!(
+            "  Packages ({}): {} missing/outdated, {} update(s)",
+            report.packages.len(),
+            report.missing_specs().len(),
+            report.outdated_specs().len()
+        ));
+        for pkg in &report.packages {
+            lines.push(format!(
+                "    - {} ({}) [{:?}]",
+                pkg.spec,
+                pkg.installed_version.as_deref().unwrap_or("not installed"),
+                pkg.status
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+fn cmd_plugins_setup_venv(args: &[String]) -> Result<String, CliError> {
+    let opts = parse_plugin_args(args)?;
+    let venv_dir = opts.venv_override.unwrap_or_else(managed_venv_dir);
+    let interp = setup_managed_venv(opts.python_override.as_deref(), &venv_dir, |line| {
+        if !opts.as_json {
+            eprintln!("{line}");
+        }
+    })
+    .map_err(|e| CliError::exec(e.to_string()))?;
+
+    if opts.as_json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "venv_dir": venv_dir.display().to_string(),
+            "python": interp,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(format!(
+            "Managed Python {} venv ready at {} ({})",
+            interp.version,
+            venv_dir.display(),
+            interp.executable
+        ))
+    }
+}
+
+fn cmd_plugins_install_deps(args: &[String]) -> Result<String, CliError> {
+    let opts = parse_plugin_args(args)?;
+    let mut cfg = PluginConfig::load_from(&opts.config_path);
+    if let Some(py) = opts.python_override.clone() {
+        cfg.python_path = Some(py);
+    }
+    if opts.reinstall_torch {
+        let interp = detect_python(opts.python_override.as_deref().or(cfg.python_path.as_deref()))
+            .map_err(|e| CliError::exec(e.to_string()))?;
+        let msg = reinstall_torch_backend(&interp, opts.backend, |line| {
+            if !opts.as_json {
+                eprintln!("{line}");
+            }
+        })
+        .map_err(|e| CliError::exec(e.to_string()))?;
+        return if opts.as_json {
+            let payload = serde_json::json!({
+                "ok": true,
+                "message": msg,
+                "python": interp,
+                "backend": opts.backend.as_str(),
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+        } else {
+            Ok(msg)
+        };
+    }
+    let plugins = discover_plugins(&opts.plugins_dir, &cfg);
+    let mut specs = Vec::new();
+    if opts.install_all {
+        for p in &plugins {
+            specs.extend(p.manifest.requirements.clone());
+        }
+    } else if let Some(target_id) = opts.positionals.first() {
+        let Some(plugin) = plugins
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(target_id))
+        else {
+            return Err(CliError::not_found(format!(
+                "No installed plugin with id `{target_id}`"
+            )));
+        };
+        specs.extend(plugin.manifest.requirements.clone());
+    } else {
+        return Err(CliError::usage(
+            "Provide <plugin-id> or `--all` for `plugins install-deps`",
+        ));
+    }
+
+    let interp = detect_python(opts.python_override.as_deref().or(cfg.python_path.as_deref()))
+        .map_err(|e| CliError::exec(e.to_string()))?;
+    let msg = install_requirements(&interp, &specs, opts.backend, opts.upgrade, |line| {
+        if !opts.as_json {
+            eprintln!("{line}");
+        }
+    })
+    .map_err(|e| CliError::exec(e.to_string()))?;
+
+    if opts.as_json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "message": msg,
+            "python": interp,
+            "backend": opts.backend.as_str(),
+            "upgrade": opts.upgrade,
+            "specs": specs,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(msg)
+    }
+}
+
 /// Bridges `duckx_render::CustomNodeExecutor` to `SharedPythonWorker` for headless `render-node`.
 #[cfg(feature = "render")]
 pub(crate) struct CliPythonNodeExecutor {
@@ -685,5 +888,9 @@ impl duckx_render::CustomNodeExecutor for CliPythonNodeExecutor {
 
     fn model_fingerprint(&self, category: &str, relative_path: &str) -> Option<u64> {
         self.worker.model_file_fingerprint(category, relative_path)
+    }
+
+    fn runtime_epoch(&self) -> u64 {
+        self.worker.runtime_epoch()
     }
 }

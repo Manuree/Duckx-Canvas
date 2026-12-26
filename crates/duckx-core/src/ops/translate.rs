@@ -328,6 +328,19 @@ enum ScaleTarget {
     Group(SelectionGroupFrame),
 }
 
+/// Snapshot of the active scale gesture needed for diagonal-ray snapping in the shell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveScaleSnap {
+    pub handle: ResizeHandle,
+    pub pin: Vec2,
+    pub center: Vec2,
+    pub start_handle: Vec2,
+    pub grab_offset: Vec2,
+    pub rotation: f32,
+    pub min_factor: f32,
+    pub min_factor_ctrl: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleModal {
     handle: ResizeHandle,
@@ -335,6 +348,9 @@ pub struct ScaleModal {
     baselines: Vec<ScaleBaseline>,
     /// Invisible group frame rewritten to the gesture box after members scale.
     fit_group: Option<ObjectId>,
+    /// World-space offset `start_handle - origin_world` so clicking off-center of a handle
+    /// does not cause a jump on the first drag tick.
+    grab_offset: Vec2,
 }
 
 impl ScaleModal {
@@ -361,47 +377,62 @@ impl ScaleModal {
         let baseline = ref_entry.transform;
         let size = ref_entry.size;
         let pointer = viewport.screen_to_world(screen);
+        let effective = Vec2::new(
+            pointer.x + self.grab_offset.x,
+            pointer.y + self.grab_offset.y,
+        );
         let (axis_x, axis_y) = axes(baseline.rotation);
         let (sign_x, sign_y) = self.handle.signs();
-        let half_w = size.x * baseline.scale.x.abs() * 0.5;
-        let half_h = size.y * baseline.scale.y.abs() * 0.5;
+        let base_w = size.x * baseline.scale.x.abs();
+        let base_h = size.y * baseline.scale.y.abs();
+        let half_w = base_w * 0.5;
+        let half_h = base_h * 0.5;
         let center = center_of(baseline, size);
-        let pin = Vec2::new(
-            center.x
-                - f32::from(sign_x) * axis_x.x * half_w
-                - f32::from(sign_y) * axis_y.x * half_h,
-            center.y
-                - f32::from(sign_x) * axis_x.y * half_w
-                - f32::from(sign_y) * axis_y.y * half_h,
-        );
-        let (from_anchor, extent_mul) = if keys.alt {
-            (
-                Vec2::new(pointer.x - center.x, pointer.y - center.y),
-                2.0_f32,
-            )
+        let pin = pin_world_point(center, half_w, half_h, baseline.rotation, self.handle);
+        let (anchor, extent_mul) = if keys.alt {
+            (center, 2.0_f32)
         } else {
-            (Vec2::new(pointer.x - pin.x, pointer.y - pin.y), 1.0_f32)
+            (pin, 1.0_f32)
         };
+        let from_anchor = Vec2::new(effective.x - anchor.x, effective.y - anchor.y);
+        let corner = sign_x != 0 && sign_y != 0;
         let mut new_scale = baseline.scale;
         let mut used_half_w = half_w;
         let mut used_half_h = half_h;
-        if sign_x != 0 && size.x.abs() > 1e-4 {
-            let full = (extent_mul * f32::from(sign_x) * dot(from_anchor, axis_x)).max(MIN_EXTENT);
-            new_scale.x = full / size.x;
-            used_half_w = full * 0.5;
-        }
-        if sign_y != 0 && size.y.abs() > 1e-4 {
-            let full = (extent_mul * f32::from(sign_y) * dot(from_anchor, axis_y)).max(MIN_EXTENT);
-            new_scale.y = full / size.y;
-            used_half_h = full * 0.5;
-        }
-        let corner = sign_x != 0 && sign_y != 0;
         if corner && !keys.shift {
-            let factor = uniform_factor(baseline.scale, new_scale, sign_x, sign_y);
+            let diag_mul = if keys.alt { 0.5_f32 } else { 1.0_f32 };
+            let diag = Vec2::new(
+                (f32::from(sign_x) * axis_x.x * base_w + f32::from(sign_y) * axis_y.x * base_h)
+                    * diag_mul,
+                (f32::from(sign_x) * axis_x.y * base_w + f32::from(sign_y) * axis_y.y * base_h)
+                    * diag_mul,
+            );
+            let min_size = if keys.control {
+                Vec2::new(MIN_EXTENT, MIN_EXTENT)
+            } else {
+                ref_entry.payload.min_frame_size()
+            };
+            let min_factor = min_uniform_factor(base_w, base_h, min_size);
+            let factor = project_diagonal_factor(from_anchor, diag, min_factor);
             new_scale.x = baseline.scale.x * factor;
             new_scale.y = baseline.scale.y * factor;
-            used_half_w = size.x * new_scale.x.abs() * 0.5;
-            used_half_h = size.y * new_scale.y.abs() * 0.5;
+            used_half_w = base_w * factor * 0.5;
+            used_half_h = base_h * factor * 0.5;
+        } else {
+            let sign_base_x = if baseline.scale.x < 0.0 { -1.0 } else { 1.0 };
+            let sign_base_y = if baseline.scale.y < 0.0 { -1.0 } else { 1.0 };
+            if sign_x != 0 && size.x.abs() > 1e-4 {
+                let full =
+                    (extent_mul * f32::from(sign_x) * dot(from_anchor, axis_x)).max(MIN_EXTENT);
+                new_scale.x = (full / size.x) * sign_base_x;
+                used_half_w = full * 0.5;
+            }
+            if sign_y != 0 && size.y.abs() > 1e-4 {
+                let full =
+                    (extent_mul * f32::from(sign_y) * dot(from_anchor, axis_y)).max(MIN_EXTENT);
+                new_scale.y = (full / size.y) * sign_base_y;
+                used_half_h = full * 0.5;
+            }
         }
         let new_center = if keys.alt {
             center
@@ -505,45 +536,52 @@ impl ScaleModal {
         keys: HandleKeys,
     ) {
         let pointer = viewport.screen_to_world(screen);
+        let effective = Vec2::new(
+            pointer.x + self.grab_offset.x,
+            pointer.y + self.grab_offset.y,
+        );
         let (axis_x, axis_y) = axes(frame.rotation);
         let (sign_x, sign_y) = self.handle.signs();
         let half_w = frame.size.x * 0.5;
         let half_h = frame.size.y * 0.5;
-        let pin = Vec2::new(
-            frame.center.x
-                - f32::from(sign_x) * axis_x.x * half_w
-                - f32::from(sign_y) * axis_y.x * half_h,
-            frame.center.y
-                - f32::from(sign_x) * axis_x.y * half_w
-                - f32::from(sign_y) * axis_y.y * half_h,
-        );
-        let (from_anchor, extent_mul) = if keys.alt {
-            (
-                Vec2::new(pointer.x - frame.center.x, pointer.y - frame.center.y),
-                2.0_f32,
-            )
+        let pin = pin_world_point(frame.center, half_w, half_h, frame.rotation, self.handle);
+        let (anchor, extent_mul) = if keys.alt {
+            (frame.center, 2.0_f32)
         } else {
-            (Vec2::new(pointer.x - pin.x, pointer.y - pin.y), 1.0_f32)
+            (pin, 1.0_f32)
         };
-        let mut next_w = if sign_x != 0 {
-            (extent_mul * f32::from(sign_x) * dot(from_anchor, axis_x)).max(MIN_EXTENT)
-        } else {
-            frame.size.x
-        };
-        let mut next_h = if sign_y != 0 {
-            (extent_mul * f32::from(sign_y) * dot(from_anchor, axis_y)).max(MIN_EXTENT)
-        } else {
-            frame.size.y
-        };
+        let from_anchor = Vec2::new(effective.x - anchor.x, effective.y - anchor.y);
         let corner = sign_x != 0 && sign_y != 0;
-        if corner && !keys.shift {
-            let fx = next_w / frame.size.x.max(1e-4);
-            let fy = next_h / frame.size.y.max(1e-4);
-            let min_factor = MIN_EXTENT / frame.size.x.max(frame.size.y).max(1e-4);
-            let factor = fx.max(fy).max(min_factor);
-            next_w = (frame.size.x * factor).max(MIN_EXTENT);
-            next_h = (frame.size.y * factor).max(MIN_EXTENT);
-        }
+        let (next_w, next_h) = if corner && !keys.shift {
+            let diag_mul = if keys.alt { 0.5_f32 } else { 1.0_f32 };
+            let diag = Vec2::new(
+                (f32::from(sign_x) * axis_x.x * frame.size.x
+                    + f32::from(sign_y) * axis_y.x * frame.size.y)
+                    * diag_mul,
+                (f32::from(sign_x) * axis_x.y * frame.size.x
+                    + f32::from(sign_y) * axis_y.y * frame.size.y)
+                    * diag_mul,
+            );
+            let min_factor = min_uniform_factor(
+                frame.size.x,
+                frame.size.y,
+                Vec2::new(MIN_EXTENT, MIN_EXTENT),
+            );
+            let factor = project_diagonal_factor(from_anchor, diag, min_factor);
+            (frame.size.x * factor, frame.size.y * factor)
+        } else {
+            let w = if sign_x != 0 {
+                (extent_mul * f32::from(sign_x) * dot(from_anchor, axis_x)).max(MIN_EXTENT)
+            } else {
+                frame.size.x
+            };
+            let h = if sign_y != 0 {
+                (extent_mul * f32::from(sign_y) * dot(from_anchor, axis_y)).max(MIN_EXTENT)
+            } else {
+                frame.size.y
+            };
+            (w, h)
+        };
         let new_center = if keys.alt {
             frame.center
         } else {
@@ -911,20 +949,67 @@ fn style_scale_factor(ratio_x: f32, ratio_y: f32) -> f32 {
     ((ratio_x.abs() + ratio_y.abs()) * 0.5).max(0.0)
 }
 
-/// Corner drags follow the axis that moved further, then apply that factor to both axes.
-fn uniform_factor(baseline: Vec2, next: Vec2, sign_x: i8, sign_y: i8) -> f32 {
-    let axis = |next: f32, base: f32| {
-        if base.abs() < 1e-6 { 1.0 } else { next / base }
-    };
-    let fx = axis(next.x, baseline.x);
-    let fy = axis(next.y, baseline.y);
-    if sign_x != 0 && sign_y != 0 {
-        if fx.abs() >= fy.abs() { fx } else { fy }
-    } else if sign_x != 0 {
-        fx
+fn handle_world_point(
+    center: Vec2,
+    half_w: f32,
+    half_h: f32,
+    rotation: f32,
+    handle: ResizeHandle,
+) -> Vec2 {
+    let (axis_x, axis_y) = axes(rotation);
+    let (sign_x, sign_y) = handle.signs();
+    Vec2::new(
+        center.x
+            + f32::from(sign_x) * axis_x.x * half_w
+            + f32::from(sign_y) * axis_y.x * half_h,
+        center.y
+            + f32::from(sign_x) * axis_x.y * half_w
+            + f32::from(sign_y) * axis_y.y * half_h,
+    )
+}
+
+fn pin_world_point(
+    center: Vec2,
+    half_w: f32,
+    half_h: f32,
+    rotation: f32,
+    handle: ResizeHandle,
+) -> Vec2 {
+    let (axis_x, axis_y) = axes(rotation);
+    let (sign_x, sign_y) = handle.signs();
+    Vec2::new(
+        center.x
+            - f32::from(sign_x) * axis_x.x * half_w
+            - f32::from(sign_y) * axis_y.x * half_h,
+        center.y
+            - f32::from(sign_x) * axis_x.y * half_w
+            - f32::from(sign_y) * axis_y.y * half_h,
+    )
+}
+
+fn min_uniform_factor(base_w: f32, base_h: f32, min_size: Vec2) -> f32 {
+    let fx = if base_w > 1e-4 {
+        (min_size.x / base_w).min(1.0)
     } else {
-        fy
-    }
+        1.0
+    };
+    let fy = if base_h > 1e-4 {
+        (min_size.y / base_h).min(1.0)
+    } else {
+        1.0
+    };
+    fx.max(fy)
+}
+
+/// Orthogonal projection of `from_anchor` onto the diagonal vector `diag`, clamped to `min_factor`.
+fn project_diagonal_factor(from_anchor: Vec2, diag: Vec2, min_factor: f32) -> f32 {
+    let len2 = diag.x * diag.x + diag.y * diag.y;
+    let raw = if len2 > 1e-8 {
+        dot(from_anchor, diag) / len2
+    } else {
+        1.0
+    };
+    raw.max(min_factor)
 }
 
 fn pointer_angle(viewport: Viewport, pivot_world: Vec2, screen: Vec2) -> f32 {
@@ -1067,12 +1152,31 @@ fn expand_selected_group_scales(
     baselines
 }
 
+fn grab_offset_for(
+    viewport: Viewport,
+    origin_screen: Option<Vec2>,
+    start_handle: Vec2,
+) -> Vec2 {
+    match origin_screen {
+        Some(origin) => {
+            let origin_world = viewport.screen_to_world(origin);
+            Vec2::new(
+                start_handle.x - origin_world.x,
+                start_handle.y - origin_world.y,
+            )
+        }
+        None => Vec2::ZERO,
+    }
+}
+
 /// Scales a group's members around their own bounds. Returns `None` when
 /// `reference` is not a group or it has no members.
 fn group_unit_scale(
     document: &Document,
+    viewport: Viewport,
     handle: ResizeHandle,
     reference: ObjectId,
+    origin_screen: Option<Vec2>,
     mut baselines: Vec<ScaleBaseline>,
 ) -> Option<ScaleModal> {
     if !is_group(document, reference) {
@@ -1086,6 +1190,14 @@ fn group_unit_scale(
         return None;
     }
     let frame = frame_of_objects(document, &member_ids)?;
+    let start_handle = handle_world_point(
+        frame.center,
+        frame.size.x * 0.5,
+        frame.size.y * 0.5,
+        frame.rotation,
+        handle,
+    );
+    let grab_offset = grab_offset_for(viewport, origin_screen, start_handle);
     for id in member_ids {
         if baselines.iter().any(|entry| entry.id == id) {
             continue;
@@ -1105,6 +1217,7 @@ fn group_unit_scale(
         target: ScaleTarget::Group(frame),
         baselines,
         fit_group: Some(reference),
+        grab_offset,
     })
 }
 
@@ -1214,6 +1327,25 @@ impl Session {
     /// A group scales its members around the member bounds and refits its frame
     /// to that box. The stored group rectangle is not the gesture frame.
     pub fn invoke_scale(&mut self, handle: ResizeHandle, reference: ObjectId) -> OpResult<()> {
+        self.invoke_scale_inner(handle, reference, None)
+    }
+
+    /// Starts a scale gesture with grab-offset compensation from `origin_screen`.
+    pub fn invoke_scale_at(
+        &mut self,
+        handle: ResizeHandle,
+        reference: ObjectId,
+        origin_screen: Vec2,
+    ) -> OpResult<()> {
+        self.invoke_scale_inner(handle, reference, Some(origin_screen))
+    }
+
+    fn invoke_scale_inner(
+        &mut self,
+        handle: ResizeHandle,
+        reference: ObjectId,
+        origin_screen: Option<Vec2>,
+    ) -> OpResult<()> {
         if self.modal.is_some() {
             return OpResult::Rejected(OpReject::ModalBusy);
         }
@@ -1224,24 +1356,60 @@ impl Session {
         if !ref_entry.payload.supports_resize() {
             return OpResult::Rejected(OpReject::PollFailed);
         }
+        let viewport = self.context.viewport();
         if is_group(&self.document, reference)
-            && let Some(modal) =
-                group_unit_scale(&self.document, handle, reference, baselines.clone())
+            && let Some(modal) = group_unit_scale(
+                &self.document,
+                viewport,
+                handle,
+                reference,
+                origin_screen,
+                baselines.clone(),
+            )
         {
             self.modal = Some(ActiveModalOp::Scale(modal));
             return OpResult::Done(());
         }
+        let center = center_of(ref_entry.transform, ref_entry.size);
+        let half_w = ref_entry.size.x * ref_entry.transform.scale.x.abs() * 0.5;
+        let half_h = ref_entry.size.y * ref_entry.transform.scale.y.abs() * 0.5;
+        let start_handle = handle_world_point(
+            center,
+            half_w,
+            half_h,
+            ref_entry.transform.rotation,
+            handle,
+        );
+        let grab_offset = grab_offset_for(viewport, origin_screen, start_handle);
         self.modal = Some(ActiveModalOp::Scale(ScaleModal {
             handle,
             target: ScaleTarget::Reference(reference),
             baselines,
             fit_group: None,
+            grab_offset,
         }));
         OpResult::Done(())
     }
 
     /// Starts a scale gesture over the entire selection's oriented group frame.
     pub fn invoke_group_scale(&mut self, handle: ResizeHandle) -> OpResult<()> {
+        self.invoke_group_scale_inner(handle, None)
+    }
+
+    /// Starts a group scale gesture with grab-offset compensation from `origin_screen`.
+    pub fn invoke_group_scale_at(
+        &mut self,
+        handle: ResizeHandle,
+        origin_screen: Vec2,
+    ) -> OpResult<()> {
+        self.invoke_group_scale_inner(handle, Some(origin_screen))
+    }
+
+    fn invoke_group_scale_inner(
+        &mut self,
+        handle: ResizeHandle,
+        origin_screen: Option<Vec2>,
+    ) -> OpResult<()> {
         if self.modal.is_some() {
             return OpResult::Rejected(OpReject::ModalBusy);
         }
@@ -1253,19 +1421,40 @@ impl Session {
         {
             return OpResult::Rejected(OpReject::PollFailed);
         }
+        let viewport = self.context.viewport();
         if baselines.len() == 1 {
             let id = baselines[0].id;
             if is_group(&self.document, id)
-                && let Some(modal) = group_unit_scale(&self.document, handle, id, baselines.clone())
+                && let Some(modal) = group_unit_scale(
+                    &self.document,
+                    viewport,
+                    handle,
+                    id,
+                    origin_screen,
+                    baselines.clone(),
+                )
             {
                 self.modal = Some(ActiveModalOp::Scale(modal));
                 return OpResult::Done(());
             }
+            let entry = &baselines[0];
+            let center = center_of(entry.transform, entry.size);
+            let half_w = entry.size.x * entry.transform.scale.x.abs() * 0.5;
+            let half_h = entry.size.y * entry.transform.scale.y.abs() * 0.5;
+            let start_handle = handle_world_point(
+                center,
+                half_w,
+                half_h,
+                entry.transform.rotation,
+                handle,
+            );
+            let grab_offset = grab_offset_for(viewport, origin_screen, start_handle);
             self.modal = Some(ActiveModalOp::Scale(ScaleModal {
                 handle,
                 target: ScaleTarget::Reference(id),
                 baselines,
                 fit_group: None,
+                grab_offset,
             }));
             return OpResult::Done(());
         }
@@ -1273,11 +1462,20 @@ impl Session {
         let Some(frame) = self.selection_group_frame() else {
             return OpResult::Rejected(OpReject::PollFailed);
         };
+        let start_handle = handle_world_point(
+            frame.center,
+            frame.size.x * 0.5,
+            frame.size.y * 0.5,
+            frame.rotation,
+            handle,
+        );
+        let grab_offset = grab_offset_for(viewport, origin_screen, start_handle);
         self.modal = Some(ActiveModalOp::Scale(ScaleModal {
             handle,
             target: ScaleTarget::Group(frame),
             baselines,
             fit_group: None,
+            grab_offset,
         }));
         OpResult::Done(())
     }
@@ -1496,6 +1694,80 @@ impl Session {
         match self.modal.as_ref() {
             Some(ActiveModalOp::Scale(modal)) => Some(modal.handle),
             _ => None,
+        }
+    }
+
+    /// Baseline geometry of the active scale gesture for diagonal-ray snapping.
+    pub fn active_scale_snap(&self) -> Option<ActiveScaleSnap> {
+        let Some(ActiveModalOp::Scale(modal)) = self.modal.as_ref() else {
+            return None;
+        };
+        match modal.target {
+            ScaleTarget::Reference(reference) => {
+                let entry = modal.baselines.iter().find(|entry| entry.id == reference)?;
+                let base_w = entry.size.x * entry.transform.scale.x.abs();
+                let base_h = entry.size.y * entry.transform.scale.y.abs();
+                let center = center_of(entry.transform, entry.size);
+                let pin = pin_world_point(
+                    center,
+                    base_w * 0.5,
+                    base_h * 0.5,
+                    entry.transform.rotation,
+                    modal.handle,
+                );
+                let start_handle = handle_world_point(
+                    center,
+                    base_w * 0.5,
+                    base_h * 0.5,
+                    entry.transform.rotation,
+                    modal.handle,
+                );
+                let min_factor =
+                    min_uniform_factor(base_w, base_h, entry.payload.min_frame_size());
+                let min_factor_ctrl =
+                    min_uniform_factor(base_w, base_h, Vec2::new(MIN_EXTENT, MIN_EXTENT));
+                Some(ActiveScaleSnap {
+                    handle: modal.handle,
+                    pin,
+                    center,
+                    start_handle,
+                    grab_offset: modal.grab_offset,
+                    rotation: entry.transform.rotation,
+                    min_factor,
+                    min_factor_ctrl,
+                })
+            }
+            ScaleTarget::Group(frame) => {
+                let pin = pin_world_point(
+                    frame.center,
+                    frame.size.x * 0.5,
+                    frame.size.y * 0.5,
+                    frame.rotation,
+                    modal.handle,
+                );
+                let start_handle = handle_world_point(
+                    frame.center,
+                    frame.size.x * 0.5,
+                    frame.size.y * 0.5,
+                    frame.rotation,
+                    modal.handle,
+                );
+                let min_factor = min_uniform_factor(
+                    frame.size.x,
+                    frame.size.y,
+                    Vec2::new(MIN_EXTENT, MIN_EXTENT),
+                );
+                Some(ActiveScaleSnap {
+                    handle: modal.handle,
+                    pin,
+                    center: frame.center,
+                    start_handle,
+                    grab_offset: modal.grab_offset,
+                    rotation: frame.rotation,
+                    min_factor,
+                    min_factor_ctrl: min_factor,
+                })
+            }
         }
     }
 
@@ -1787,8 +2059,9 @@ mod tests {
             .world_to_screen(Vec2::new(20.0, 14.0));
         assert!(session.modal_update(pointer).is_done());
         let locked = session.document().object(id).unwrap().transform();
-        assert!((locked.scale.x - 2.0).abs() < 1e-3);
-        assert!((locked.scale.y - 2.0).abs() < 1e-3);
+        // Diagonal projection of (20, 14) onto (10, 10): (200 + 140) / 200 = 1.7.
+        assert!((locked.scale.x - 1.7).abs() < 1e-3);
+        assert!((locked.scale.y - 1.7).abs() < 1e-3);
 
         assert!(
             session
@@ -2044,8 +2317,10 @@ mod tests {
         let Payload::Text(locked) = session.document().object_payload(id).unwrap() else {
             panic!("expected text");
         };
-        assert!((locked.width - 80.0).abs() < 1e-3);
-        assert!((locked.height - 40.0).abs() < 1e-3);
+        // Corner handle keeps aspect via diagonal projection:
+        // (80*40 + 28*20) / (40^2 + 20^2) = 3760 / 2000 = 1.88 => 75.2 x 37.6.
+        assert!((locked.width - 75.2).abs() < 1e-3);
+        assert!((locked.height - 37.6).abs() < 1e-3);
         assert!((locked.font_size - orig_font_size).abs() < 1e-3);
         assert!((locked.padding - orig_padding).abs() < 1e-3);
 
@@ -3159,18 +3434,20 @@ mod tests {
         );
         let vp = session.context().viewport();
 
-        // Corner drag without Shift keeps aspect (fx = 2.0, fy = 1.25 -> 2.0x => 200x80).
+        // Corner drag without Shift keeps aspect via diagonal projection:
+        // (200*100 + 50*40) / (100^2 + 40^2) = 22000 / 11600 ≈ 1.89655.
         let corner_pt = vp.world_to_screen(Vec2::new(200.0, 50.0));
+        let proj = 22000.0_f32 / 11600.0_f32;
         assert!(session.modal_update(corner_pt).is_done());
         let rect_aabb = session.document().world_aabb(rect_id).unwrap();
         near_vec(rect_aabb.min, Vec2::new(0.0, 0.0));
-        near_vec(rect_aabb.max, Vec2::new(40.0, 40.0));
+        near_vec(rect_aabb.max, Vec2::new(20.0 * proj, 20.0 * proj));
         let (l_from, l_to) = line_endpoints(&session, line_id);
-        near_vec(l_from, Vec2::new(40.0, 20.0));
-        near_vec(l_to, Vec2::new(120.0, 20.0));
+        near_vec(l_from, Vec2::new(20.0 * proj, 10.0 * proj));
+        near_vec(l_to, Vec2::new(60.0 * proj, 10.0 * proj));
         let text_aabb = session.document().world_aabb(text_id).unwrap();
-        near_vec(text_aabb.min, Vec2::new(120.0, 0.0));
-        near_vec(text_aabb.max, Vec2::new(200.0, 80.0));
+        near_vec(text_aabb.min, Vec2::new(60.0 * proj, 0.0));
+        near_vec(text_aabb.max, Vec2::new(100.0 * proj, 40.0 * proj));
         let Payload::Path(p_plain) = session.document().object_payload(rect_id).unwrap() else {
             panic!("expected path");
         };
@@ -4146,8 +4423,9 @@ mod tests {
         let corner_pt = vp.world_to_screen(Vec2::new(15.0, 11.0));
         assert!(session.modal_update_keys(corner_pt, alt_only).is_done());
         let t = session.document().object(id).unwrap().transform();
-        assert!((t.scale.x - 2.0).abs() < 1e-3);
-        assert!((t.scale.y - 2.0).abs() < 1e-3);
+        // From center (5, 5), pointer (15, 11) gives (10, 6) projected onto (5, 5) = 1.6.
+        assert!((t.scale.x - 1.6).abs() < 1e-3);
+        assert!((t.scale.y - 1.6).abs() < 1e-3);
         assert!((t.translation.x - 0.0).abs() < 1e-3);
         assert!((t.translation.y - 0.0).abs() < 1e-3);
 
@@ -4169,7 +4447,8 @@ mod tests {
             alt: true,
         };
         let history_before = session.history().len();
-        assert!(session.modal_update_keys(corner_pt, alt_ctrl).is_done());
+        let corner_2x = vp.world_to_screen(Vec2::new(15.0, 15.0));
+        assert!(session.modal_update_keys(corner_2x, alt_ctrl).is_done());
         let Payload::Path(p) = session.document().object_payload(id).unwrap() else {
             panic!("expected path");
         };
@@ -4321,7 +4600,8 @@ mod tests {
         assert!((t_c.x - 70.0).abs() < 1e-3);
         assert!((t_c.y - 10.0).abs() < 1e-3);
 
-        // Without Shift, aspect stays locked (2x on both axes) around (30, 10).
+        // Without Shift, aspect stays locked via diagonal projection around (30, 10):
+        // from_anchor = (60, 10), diag = (30, 10) -> (1800 + 100) / (900 + 100) = 1.9.
         let alt_only = HandleKeys {
             shift: false,
             control: false,
@@ -4329,10 +4609,10 @@ mod tests {
         };
         assert!(session.modal_update_keys(target, alt_only).is_done());
         let r_t = session.document().object(rect_id).unwrap().transform();
-        assert!((r_t.scale.x - 2.0).abs() < 1e-3);
-        assert!((r_t.scale.y - 2.0).abs() < 1e-3);
+        assert!((r_t.scale.x - 1.9).abs() < 1e-3);
+        assert!((r_t.scale.y - 1.9).abs() < 1e-3);
         let r_c = center_of(r_t, Vec2::new(20.0, 20.0));
-        assert!((r_c.x - (-10.0)).abs() < 1e-3);
+        assert!((r_c.x - (30.0 - 20.0 * 1.9)).abs() < 1e-3);
         assert!((r_c.y - 10.0).abs() < 1e-3);
         assert!(session.modal_confirm().is_done());
         assert!(session.undo());
@@ -4717,5 +4997,200 @@ mod tests {
             before_objects + 1 + before_children
         );
         assert_eq!(session.document().children(dup_group).len(), before_children);
+    }
+
+    #[test]
+    fn wide_object_corner_drag_projects_smoothly_onto_diagonal() {
+        let mut session = Session::new(Vec2::new(1200.0, 800.0));
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "wide".into(),
+            object: NewObject::Image {
+                width: 600.0,
+                height: 200.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add wide image failed");
+        };
+        let vp = session.context().viewport();
+        assert!(session.invoke_scale(ResizeHandle::SouthEast, id).is_done());
+
+        // Off-diagonal expand (+50, +50): old max(fx, fy) gave 1.25x; projection gives 1.10x.
+        let expand_pt = vp.world_to_screen(Vec2::new(650.0, 250.0));
+        assert!(session.modal_update(expand_pt).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - 1.1).abs() < 1e-3, "got {}", t.scale.x);
+        assert!((t.scale.y - 1.1).abs() < 1e-3, "got {}", t.scale.y);
+
+        // Off-diagonal shrink (-150, -10): old max(fx, fy) stuck near 0.95x; projection gives 0.77x.
+        let shrink_pt = vp.world_to_screen(Vec2::new(450.0, 190.0));
+        assert!(session.modal_update(shrink_pt).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - 0.77).abs() < 1e-3, "got {}", t.scale.x);
+        assert!((t.scale.y - 0.77).abs() < 1e-3, "got {}", t.scale.y);
+
+        // Dragging past the West edge (-10, 190) smoothly shrinks instead of stalling at 1.0x.
+        let past_west = vp.world_to_screen(Vec2::new(-10.0, 190.0));
+        assert!(session.modal_update(past_west).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        let expected = ((-10.0_f32 * 600.0 + 190.0 * 200.0) / 400_000.0).max(MIN_EXTENT / 200.0);
+        assert!((t.scale.x - expected).abs() < 1e-3, "got {}", t.scale.x);
+        assert!((t.scale.y - expected).abs() < 1e-3, "got {}", t.scale.y);
+    }
+
+    #[test]
+    fn invoke_scale_at_compensates_grab_offset_for_single_and_group_handles() {
+        let mut session = Session::new(Vec2::new(1200.0, 800.0));
+        let OpResult::Done(id1) = session.exec(AddObject {
+            name: "wide".into(),
+            object: NewObject::Path(VectorPath::rectangle(600.0, 200.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add rect failed");
+        };
+        let vp = session.context().viewport();
+
+        // Click 5px off-center from the SE corner (600, 200).
+        let click = vp.world_to_screen(Vec2::new(605.0, 196.0));
+        assert!(
+            session
+                .invoke_scale_at(ResizeHandle::SouthEast, id1, click)
+                .is_done()
+        );
+        // Updating at the exact click position yields zero jump (scale remains 1.0).
+        assert!(session.modal_update(click).is_done());
+        let t0 = session.document().object(id1).unwrap().transform();
+        assert!((t0.scale.x - 1.0).abs() < 1e-4);
+        assert!((t0.scale.y - 1.0).abs() < 1e-4);
+        // Moving (+60, +20) from the click point yields exact 1.10x.
+        let moved = vp.world_to_screen(Vec2::new(665.0, 216.0));
+        assert!(session.modal_update(moved).is_done());
+        let t1 = session.document().object(id1).unwrap().transform();
+        assert!((t1.scale.x - 1.1).abs() < 1e-3);
+        assert!((t1.scale.y - 1.1).abs() < 1e-3);
+        assert!(session.modal_cancel().is_done());
+
+        // Same grab-offset compensation for group scale.
+        let OpResult::Done(id2) = session.exec(AddObject {
+            name: "second".into(),
+            object: NewObject::Path(VectorPath::rectangle(100.0, 100.0, 0.0)),
+            transform: Transform2D {
+                translation: Vec2::new(0.0, 100.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add second rect failed");
+        };
+        session.select_set([id1, id2]);
+        assert!(
+            session
+                .invoke_group_scale_at(ResizeHandle::SouthEast, click)
+                .is_done()
+        );
+        assert!(session.modal_update(click).is_done());
+        let g0 = session.document().object(id1).unwrap().transform();
+        assert!((g0.scale.x - 1.0).abs() < 1e-4);
+        assert!((g0.scale.y - 1.0).abs() < 1e-4);
+        assert!(session.modal_update(moved).is_done());
+        let g1 = session.document().object(id1).unwrap().transform();
+        assert!((g1.scale.x - 1.1).abs() < 1e-3);
+        assert!((g1.scale.y - 1.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn negative_baseline_scale_preserves_sign_during_corner_and_edge_drag() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "flipped".into(),
+            object: NewObject::Image {
+                width: 100.0,
+                height: 100.0,
+                bytes: b"px".to_vec(),
+            },
+            transform: Transform2D {
+                translation: Vec2::ZERO,
+                rotation: 0.0,
+                scale: Vec2::new(-1.0, 1.0),
+            },
+            parent: None,
+        }) else {
+            panic!("add flipped image failed");
+        };
+        let vp = session.context().viewport();
+        assert!(session.invoke_scale(ResizeHandle::SouthEast, id).is_done());
+        let corner_pt = vp.world_to_screen(Vec2::new(200.0, 160.0));
+        assert!(session.modal_update(corner_pt).is_done());
+        let t = session.document().object(id).unwrap().transform();
+        assert!((t.scale.x - (-1.8)).abs() < 1e-3);
+        assert!((t.scale.y - 1.8).abs() < 1e-3);
+
+        // Shift free-axis edge/corner also preserves negative baseline X sign.
+        assert!(
+            session
+                .modal_update_keys(
+                    corner_pt,
+                    HandleKeys {
+                        shift: true,
+                        control: false,
+                        alt: false,
+                    },
+                )
+                .is_done()
+        );
+        let t_shift = session.document().object(id).unwrap().transform();
+        assert!((t_shift.scale.x - (-2.0)).abs() < 1e-3);
+        assert!((t_shift.scale.y - 1.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn frame_bounds_corner_shrink_stops_proportionally_at_min_frame_size() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut cf = crate::CopyFiles::new();
+        cf.width = 360.0;
+        cf.height = 240.0;
+        let OpResult::Done(id) = session.exec(AddObject {
+            name: "Copy Files".into(),
+            object: NewObject::CopyFiles(cf),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add copy files failed");
+        };
+        let vp = session.context().viewport();
+        assert!(session.invoke_scale(ResizeHandle::SouthEast, id).is_done());
+
+        // Shrink far past minimum: min_w/360 = 180/360 = 0.5, min_h/240 = 120/240 = 0.5.
+        // Use a wider starting aspect (480x240) so height hits min_h (0.5) before width (0.375).
+        assert!(session.modal_cancel().is_done());
+        let mut wide_cf = crate::CopyFiles::new();
+        wide_cf.width = 480.0;
+        wide_cf.height = 240.0;
+        let OpResult::Done(wide_id) = session.exec(AddObject {
+            name: "Wide Copy Files".into(),
+            object: NewObject::CopyFiles(wide_cf),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add wide copy files failed");
+        };
+        session.select_only(wide_id);
+        assert!(
+            session
+                .invoke_scale(ResizeHandle::SouthEast, wide_id)
+                .is_done()
+        );
+        let tiny = vp.world_to_screen(Vec2::new(20.0, 20.0));
+        assert!(session.modal_update(tiny).is_done());
+        let Payload::CopyFiles(clamped) = session.document().object_payload(wide_id).unwrap()
+        else {
+            panic!("expected copy files");
+        };
+        // Both axes stop together at factor 0.5 => 240x120 (preserves 2:1 aspect ratio).
+        assert!((clamped.width - 240.0).abs() < 1e-2, "got {}", clamped.width);
+        assert!((clamped.height - 120.0).abs() < 1e-2, "got {}", clamped.height);
     }
 }

@@ -1950,6 +1950,70 @@ impl Payload {
         }
     }
 
+    /// Minimum local frame dimensions for [`ResizeMode::FrameBounds`] objects.
+    ///
+    /// Width-only nodes return `MIN_FRAME_EXTENT` for `y` because `set_frame_size`
+    /// ignores their height, preventing height from blocking width resizing.
+    pub fn min_frame_size(&self) -> Vec2 {
+        match self {
+            Payload::Text(_) | Payload::Placeholder(_) | Payload::Group(_) => {
+                Vec2::new(MIN_FRAME_EXTENT, MIN_FRAME_EXTENT)
+            }
+            Payload::CodeBlock(_) => Vec2::new(
+                crate::data::CodeBlock::MIN_WIDTH,
+                crate::data::CodeBlock::MIN_HEIGHT,
+            ),
+            Payload::Markdown(_) => Vec2::new(
+                crate::data::Markdown::MIN_WIDTH,
+                crate::data::Markdown::MIN_HEIGHT,
+            ),
+            Payload::Bookmark(_) => Vec2::new(
+                crate::data::Bookmark::MIN_WIDTH,
+                crate::data::Bookmark::MIN_HEIGHT,
+            ),
+            Payload::TodoList(todo) => Vec2::new(todo.min_width(), todo.needed_height()),
+            Payload::ScheduledTasks(grid) => Vec2::new(grid.min_width(), grid.needed_height()),
+            Payload::CopyFiles(_) => Vec2::new(
+                crate::data::CopyFiles::MIN_WIDTH,
+                crate::data::CopyFiles::MIN_HEIGHT,
+            ),
+            Payload::AsciiArtboard(ascii) => {
+                let b = ascii.border_width.max(0.5);
+                Vec2::new(
+                    b * 2.0 + ascii.cell_width.max(1.0),
+                    ascii.header_height + b * 2.0 + ascii.cell_height.max(1.0),
+                )
+            }
+            Payload::ComicGrid(_) => Vec2::new(
+                crate::data::ComicGrid::MIN_SIZE,
+                crate::data::ComicGrid::MIN_SIZE,
+            ),
+            Payload::Frame(_) => Vec2::new(
+                crate::data::Frame::MIN_EXTENT,
+                crate::data::Frame::MIN_EXTENT,
+            ),
+            Payload::Node(node) => {
+                if node.kind() == super::NodeKind::Reroute {
+                    Vec2::new(24.0, 24.0)
+                } else if node.kind() == super::NodeKind::ImageOutput {
+                    Vec2::new(
+                        node.kind().default_width(),
+                        crate::data::NodePayload::computed_height(&node.params, node.collapsed),
+                    )
+                } else {
+                    Vec2::new(node.kind().default_width(), MIN_FRAME_EXTENT)
+                }
+            }
+            Payload::Path(_)
+            | Payload::Image(_)
+            | Payload::AnimatedImage(_)
+            | Payload::Svg(_)
+            | Payload::Draw(_)
+            | Payload::Line(_)
+            | Payload::Flow(_) => Vec2::new(MIN_FRAME_EXTENT, MIN_FRAME_EXTENT),
+        }
+    }
+
     /// Updates the local frame dimensions for [`ResizeMode::FrameBounds`] objects.
     pub fn set_frame_size(&mut self, width: f32, height: f32) {
         match self {

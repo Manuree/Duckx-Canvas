@@ -1247,6 +1247,9 @@ enum WireFilterModeV1 {
     Sobel,
     Laplace,
     EdgeDetect,
+    HighPass,
+    Maximum,
+    Minimum,
 }
 
 impl From<FilterMode> for WireFilterModeV1 {
@@ -1259,6 +1262,9 @@ impl From<FilterMode> for WireFilterModeV1 {
             FilterMode::Sobel => Self::Sobel,
             FilterMode::Laplace => Self::Laplace,
             FilterMode::EdgeDetect => Self::EdgeDetect,
+            FilterMode::HighPass => Self::HighPass,
+            FilterMode::Maximum => Self::Maximum,
+            FilterMode::Minimum => Self::Minimum,
         }
     }
 }
@@ -1273,6 +1279,9 @@ impl From<WireFilterModeV1> for FilterMode {
             WireFilterModeV1::Sobel => Self::Sobel,
             WireFilterModeV1::Laplace => Self::Laplace,
             WireFilterModeV1::EdgeDetect => Self::EdgeDetect,
+            WireFilterModeV1::HighPass => Self::HighPass,
+            WireFilterModeV1::Maximum => Self::Maximum,
+            WireFilterModeV1::Minimum => Self::Minimum,
         }
     }
 }
@@ -1886,6 +1895,10 @@ enum WireNodeParamsV1 {
     Rasterize {
         scale: f32,
     },
+    PhotoJson {
+        kind: String,
+        json: String,
+    },
     Custom {
         json: String,
     },
@@ -2421,6 +2434,32 @@ fn wire_params_from_node(
             stroke_width: *stroke_width,
         },
         NodeParams::Rasterize { scale } => WireNodeParamsV1::Rasterize { scale: *scale },
+        NodeParams::Light(_)
+        | NodeParams::WhiteBalance(_)
+        | NodeParams::Presence(_)
+        | NodeParams::Vignette(_)
+        | NodeParams::FilmGrain(_)
+        | NodeParams::Glow(_)
+        | NodeParams::ToneCurve(_)
+        | NodeParams::ColorMixer(_)
+        | NodeParams::ColorGrading(_)
+        | NodeParams::Sharpen(_)
+        | NodeParams::Denoise(_)
+        | NodeParams::Lut3d(_)
+        | NodeParams::CropStraighten(_)
+        | NodeParams::LensCorrection(_)
+        | NodeParams::Offset(_)
+        | NodeParams::PhotoMask(_)
+        | NodeParams::BlackAndWhite(_)
+        | NodeParams::ColorCalibration(_)
+        | NodeParams::Scopes(_) => {
+            let tmp = NodePayload::from_params(params.clone(), false);
+            let (kind, _, val, _) = crate::io_v2::node_to_serde_parts(&tmp);
+            WireNodeParamsV1::PhotoJson {
+                kind,
+                json: serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string()),
+            }
+        }
         NodeParams::Custom(custom) => {
             let json = serde_json::to_string(custom).map_err(|_| ShareError::DecodeFailed)?;
             if json.len() > MAX_CUSTOM_NODE_JSON_BYTES {
@@ -2922,6 +2961,13 @@ fn wire_params_into_node(
             stroke_width,
         },
         WireNodeParamsV1::Rasterize { scale } => NodeParams::Rasterize { scale },
+        WireNodeParamsV1::PhotoJson { kind, json } => {
+            let val: serde_json::Value = serde_json::from_str(&json)
+                .map_err(|_| ShareError::DecodeFailed)?;
+            let node = crate::io_v2::node_from_serde_parts(&kind, false, val, None)
+                .map_err(|_| ShareError::InvalidGraph("invalid photo node params"))?;
+            node.params
+        }
         WireNodeParamsV1::Custom { json } => {
             if json.len() > MAX_CUSTOM_NODE_JSON_BYTES {
                 return Err(ShareError::PayloadTooLarge);

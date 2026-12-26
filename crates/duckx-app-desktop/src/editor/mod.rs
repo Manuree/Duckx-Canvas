@@ -29,6 +29,7 @@ mod models_plugins;
 mod node_group_ui;
 mod nodes;
 mod nodes_ui;
+mod runtime_setup;
 mod nudge;
 mod output_place;
 mod path_edit;
@@ -1307,6 +1308,7 @@ impl Editor {
             render_sync: RenderSyncCache::default(),
         };
         editor.register_close_handler(window, cx);
+        editor.register_window_activation_handler(window, cx);
         editor.start_startup_update_check(cx);
         if editor.ai.plugin_schemas_stale() {
             editor.spawn_plugin_schema_sync(None, cx);

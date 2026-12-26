@@ -620,6 +620,7 @@ impl Editor {
         if self.nodes.open_category.take().is_some()
             || std::mem::take(&mut self.nodes.addons_menu_open)
             || self.nodes.output_popover.take().is_some()
+            || self.nodes.model_info_popover.take().is_some()
             || self.nodes.wire_cut.take().is_some()
             || self.nodes.flow.cancel()
         {
@@ -856,14 +857,15 @@ impl Editor {
                 }
             }
             CanvasGesture::Scale { id, handle, at } => {
+                let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
                 if let Some(id) = parse_object_key(id.as_ref())
                     && self
                         .session
-                        .invoke_scale(resize_handle(handle), id)
+                        .invoke_scale_at(resize_handle(handle), id, screen)
                         .is_done()
                 {
                     self.drag = Some(Drag::Move(MoveDrag {
-                        origin: Vec2::new(at.x.as_f32(), at.y.as_f32()),
+                        origin: screen,
                         active: true,
                         duplicate: false,
                         key_candidate: None,
@@ -899,13 +901,14 @@ impl Editor {
                 }
             }
             CanvasGesture::GroupScale { handle, at } => {
+                let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
                 if self
                     .session
-                    .invoke_group_scale(resize_handle(handle))
+                    .invoke_group_scale_at(resize_handle(handle), screen)
                     .is_done()
                 {
                     self.drag = Some(Drag::Move(MoveDrag {
-                        origin: Vec2::new(at.x.as_f32(), at.y.as_f32()),
+                        origin: screen,
                         active: true,
                         duplicate: false,
                         key_candidate: None,

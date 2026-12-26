@@ -605,12 +605,17 @@ impl RenderOnce for Frame {
             }
             wrap = wrap.child(inner.children(self.children));
             if self.scroll_fade {
+                let inner_tier = match self.tier {
+                    FrameTier::Large => FrameTier::Medium,
+                    FrameTier::Medium | FrameTier::Small => FrameTier::Small,
+                };
                 let mut fade = match axis {
                     ScrollbarAxis::Vertical => ScrollEdgeFade::vertical(&handle),
                     ScrollbarAxis::Horizontal => ScrollEdgeFade::horizontal(&handle),
                     ScrollbarAxis::Both => ScrollEdgeFade::both(&handle),
                 }
                 .surface(self.surface)
+                .frame_tier(inner_tier)
                 .theme(theme)
                 .density(density);
                 if let Some(fill) = self.fill {

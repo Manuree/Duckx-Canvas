@@ -662,6 +662,7 @@ pub struct Badge {
     label: SharedString,
     icon: Option<SharedString>,
     icon_variant: IconVariant,
+    icon_spin: bool,
     color: Option<Color>,
     filled: bool,
     mono: bool,
@@ -675,6 +676,7 @@ impl Badge {
             label: label.into(),
             icon: None,
             icon_variant: IconVariant::Outline,
+            icon_spin: false,
             color: None,
             filled: false,
             mono: false,
@@ -690,6 +692,12 @@ impl Badge {
 
     pub fn icon_variant(mut self, variant: IconVariant) -> Self {
         self.icon_variant = variant;
+        self
+    }
+
+    /// Spins the badge's leading icon clockwise in the scene (honoring reduced motion).
+    pub fn icon_spin(mut self, spin: bool) -> Self {
+        self.icon_spin = spin;
         self
     }
 
@@ -749,6 +757,7 @@ impl RenderOnce for Badge {
                 div().flex_shrink_0().child(
                     Icon::new(ic)
                         .variant(self.icon_variant)
+                        .spin(self.icon_spin)
                         .size(px(sizes.icon_xs))
                         .color(fg)
                         .theme(theme.clone()),
@@ -1531,7 +1540,14 @@ impl RenderOnce for Modal {
 
         if let Some(tabs) = self.tab_bar {
             shell = shell
-                .child(div().w_full().flex_shrink_0().child(tabs))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(tabs),
+                )
                 .child(
                     div()
                         .w_full()
@@ -1544,6 +1560,7 @@ impl RenderOnce for Modal {
             let body_wrap = div()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .w_full()
                 .flex()
                 .flex_col()
@@ -1732,7 +1749,10 @@ mod tests {
     use gpui::{point, px, size};
     use gpui_duckx_theme::{FrameTier, layout};
 
-    use super::{ModalDragKind, ModalGeometry, ProgressBar, Snackbar, SnackbarKind, Tooltip, TooltipPlacement};
+    use super::{
+        Badge, ModalDragKind, ModalGeometry, ProgressBar, Snackbar, SnackbarKind, Tooltip,
+        TooltipPlacement,
+    };
 
     #[test]
     fn tooltip_defaults_to_medium_frame_and_supports_overrides() {
@@ -1919,5 +1939,14 @@ mod tests {
             .exiting(true);
         assert!(sb.id.is_some());
         assert!(sb.exiting);
+    }
+
+    #[test]
+    fn badge_icon_spin_defaults_false_and_toggles() {
+        let ready = Badge::new("Ready");
+        assert!(!ready.icon_spin);
+
+        let working = Badge::new("Working…").icon("loader").icon_spin(true);
+        assert!(working.icon_spin);
     }
 }

@@ -95,7 +95,8 @@ pub use style::ApplyPayloads;
 pub use text::SetText;
 pub use todo::SetTodoList;
 pub use translate::{
-    ActiveModalOp, HandleKeys, LineEndpoint, ModalKind, ResizeHandle, SelectionGroupFrame,
+    ActiveModalOp, ActiveScaleSnap, HandleKeys, LineEndpoint, ModalKind, ResizeHandle,
+    SelectionGroupFrame,
 };
 pub use url::SetObjectUrl;
 pub use view_state::CopyFilesRuntimePatch;

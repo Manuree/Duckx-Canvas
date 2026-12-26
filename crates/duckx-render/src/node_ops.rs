@@ -71,6 +71,14 @@ pub(crate) fn planned_output_size(
     match params {
         NodeParams::ResizeImage { .. } => resize_to.unwrap_or((1, 1)),
         NodeParams::Tile { .. } => tile_target.unwrap_or((1, 1)),
+        NodeParams::CropStraighten(p) => images
+            .get(&SocketKey::IMAGE)
+            .map(|img| p.output_dims(img.width, img.height))
+            .unwrap_or((1, 1)),
+        NodeParams::PhotoMask(_) => images
+            .get(&SocketKey::IMAGE)
+            .map(|img| (img.width.max(1), img.height.max(1)))
+            .unwrap_or(color_size),
         NodeParams::Color { .. } => color_size,
         NodeParams::Math { .. } => crate::math_ops::planned_math_size(
             images,
@@ -1238,7 +1246,105 @@ fn apply_filter(
         FilterMode::Sobel => sobel_luma(src, cancel),
         FilterMode::Laplace => convolve_rgb(src, &LAPLACE_3, 0.0, true, cancel),
         FilterMode::EdgeDetect => convolve_rgb(src, &EDGE_3, 0.0, true, cancel),
+        FilterMode::HighPass => high_pass_rgb(src, radius, cancel),
+        FilterMode::Maximum => morph_disk_rgb(src, radius, true, cancel),
+        FilterMode::Minimum => morph_disk_rgb(src, radius, false, cancel),
     }
+}
+
+fn high_pass_rgb(src: &DecodedImage, radius: f32, cancel: &AtomicBool) -> Option<DecodedImage> {
+    let blurred = blur_separable(src, radius.max(0.5), true, cancel)?;
+    let mut dst = vec![0u8; src.rgba.len()];
+    let w = src.width;
+    let h = src.height;
+    let mut y = 0u32;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y_end = (y + STRIP_ROWS).min(h);
+        let start = (y as usize) * (w as usize) * 4;
+        let end = (y_end as usize) * (w as usize) * 4;
+        for ((s, b), d) in src.rgba[start..end]
+            .chunks_exact(4)
+            .zip(blurred.rgba[start..end].chunks_exact(4))
+            .zip(dst[start..end].chunks_exact_mut(4))
+        {
+            d[0] = (128.0 + s[0] as f32 - b[0] as f32).round().clamp(0.0, 255.0) as u8;
+            d[1] = (128.0 + s[1] as f32 - b[1] as f32).round().clamp(0.0, 255.0) as u8;
+            d[2] = (128.0 + s[2] as f32 - b[2] as f32).round().clamp(0.0, 255.0) as u8;
+            d[3] = s[3];
+        }
+        y = y_end;
+    }
+    Some(DecodedImage {
+        width: w,
+        height: h,
+        rgba: std::sync::Arc::from(dst),
+        extra_channels: src.extra_channels.clone(),
+    })
+}
+
+fn morph_disk_rgb(
+    src: &DecodedImage,
+    radius: f32,
+    is_max: bool,
+    cancel: &AtomicBool,
+) -> Option<DecodedImage> {
+    let r = radius.round().clamp(0.0, 32.0) as i32;
+    if r <= 0 {
+        return Some(clone_image(src));
+    }
+    let r2 = r * r;
+    let mut offsets = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r2 {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    let w = src.width as i32;
+    let h = src.height as i32;
+    let mut dst = vec![0u8; src.rgba.len()];
+    let mut y = 0i32;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let y_end = (y + STRIP_ROWS as i32).min(h);
+        for row in y..y_end {
+            for x in 0..w {
+                let mut acc = if is_max { [0u8; 3] } else { [255u8; 3] };
+                for &(dx, dy) in &offsets {
+                    let sx = (x + dx).clamp(0, w - 1) as usize;
+                    let sy = (row + dy).clamp(0, h - 1) as usize;
+                    let idx = (sy * w as usize + sx) * 4;
+                    if is_max {
+                        acc[0] = acc[0].max(src.rgba[idx]);
+                        acc[1] = acc[1].max(src.rgba[idx + 1]);
+                        acc[2] = acc[2].max(src.rgba[idx + 2]);
+                    } else {
+                        acc[0] = acc[0].min(src.rgba[idx]);
+                        acc[1] = acc[1].min(src.rgba[idx + 1]);
+                        acc[2] = acc[2].min(src.rgba[idx + 2]);
+                    }
+                }
+                let out_i = (row as usize * w as usize + x as usize) * 4;
+                dst[out_i] = acc[0];
+                dst[out_i + 1] = acc[1];
+                dst[out_i + 2] = acc[2];
+                dst[out_i + 3] = src.rgba[out_i + 3];
+            }
+        }
+        y = y_end;
+    }
+    Some(DecodedImage {
+        width: src.width,
+        height: src.height,
+        rgba: std::sync::Arc::from(dst),
+        extra_channels: src.extra_channels.clone(),
+    })
 }
 
 const SHARPEN_3: [f32; 9] = [0.0, -1.0, 0.0, -1.0, 5.0, -1.0, 0.0, -1.0, 0.0];

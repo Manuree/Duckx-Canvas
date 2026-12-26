@@ -21,6 +21,7 @@ mod noise;
 mod object;
 pub(crate) use object::new_object_key;
 mod payload;
+mod photo_nodes;
 mod scheduled_tasks;
 mod spatial;
 mod state;
@@ -111,6 +112,15 @@ pub use payload::{
     AnimatedImage, DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState,
     Placeholder, ResizeMode, Rgba, Svg, Text, TextAlign, TextRunStyle, TextSpan, VectorPath,
     normalize_open_url, sanitize_embedded_url,
+};
+pub use photo_nodes::{
+    BlackAndWhiteParams, ColorBand, ColorBandAdjust, ColorCalibrationParams, ColorGradingParams,
+    ColorMixerParams, ColorWheelAdjust, CropAspect, CropStraightenParams, CurveChannel,
+    DenoiseParams, FilmGrainParams, GlowParams, GradingWheelView, LensCorrectionParams,
+    LightParams, Lut3dParams, LutInterpolation, OffsetParams, OffsetWrapMode, PhotoMaskMode,
+    PhotoMaskParams, PresenceParams, ScopeMode, ScopesParams, SharpenParams, ToneCurveParams,
+    VignetteParams, WhiteBalanceParams, build_curve_lut, default_curve_points,
+    evaluate_monotone_spline, is_identity_curve, sanitize_curve_points,
 };
 pub use scheduled_tasks::{
     ALL_TIME_GRANULARITIES, ScheduledBar, ScheduledTask, ScheduledTasks, TimeColumn,

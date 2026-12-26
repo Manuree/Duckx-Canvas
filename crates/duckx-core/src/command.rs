@@ -1779,6 +1779,12 @@ impl Session {
                     spec.insert("output".to_string(), out);
                 }
                 let node = node_from_json(serde_json::Value::Object(spec))?;
+                if let NodeParams::Lut3d(ref lut) = node.params {
+                    let trimmed = lut.path.trim();
+                    if !trimmed.is_empty() {
+                        let _ = fs_policy.check_read(std::path::Path::new(trimmed))?;
+                    }
+                }
                 let id = match self.exec(AddObject {
                     name,
                     object: NewObject::Node(node),
@@ -1983,6 +1989,14 @@ impl Session {
                     return Err(format!("missing payload for `{key}`"));
                 };
                 let after = patch_existing_payload(&before, patch, self.document())?;
+                if let Payload::Node(ref node) = after
+                    && let NodeParams::Lut3d(ref lut) = node.params
+                {
+                    let trimmed = lut.path.trim();
+                    if !trimmed.is_empty() {
+                        let _ = fs_policy.check_read(std::path::Path::new(trimmed))?;
+                    }
+                }
                 if after == before {
                     return Ok(CommandResult::Changed { changed: false });
                 }

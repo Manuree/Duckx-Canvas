@@ -292,7 +292,17 @@ impl Editor {
             };
             let active_custom = active_custom_type_id.is_some();
             let open_sub = self.nodes.open_subcategory.clone();
-            let schemas = self.ai.plugin_nodes.clone();
+            let plugin_names: std::collections::HashMap<&str, &str> = self
+                .ai
+                .installed_plugins
+                .iter()
+                .map(|p| (p.manifest.id.as_str(), p.manifest.name.as_str()))
+                .collect();
+            let addon_items = build_addon_submenu_items(
+                &self.ai.plugin_nodes,
+                &plugin_names,
+                active_custom_type_id.as_deref(),
+            );
             let view_click = view.clone();
             let view_close = view.clone();
             let view_select = view.clone();
@@ -318,78 +328,7 @@ impl Editor {
                             });
                         });
 
-                    let mut grouped: std::collections::BTreeMap<
-                        String,
-                        Vec<&duckx_services::plugins::PluginNodeSchema>,
-                    > = std::collections::BTreeMap::new();
-                    for schema in &schemas {
-                        let cat_name = {
-                            let t = schema.category.trim();
-                            if t.is_empty() { "Add-ons" } else { t }
-                        };
-                        grouped.entry(cat_name.to_string()).or_default().push(schema);
-                    }
-
-                    let items: Vec<SubmenuItem> = if grouped.len() == 1 {
-                        grouped
-                            .into_values()
-                            .next()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|schema| {
-                                let desc = if schema.description.trim().is_empty() {
-                                    schema.plugin_id.clone()
-                                } else {
-                                    schema.description.clone()
-                                };
-                                SubmenuItem::action(schema.type_id.clone(), schema.title.clone())
-                                    .icon("puzzle")
-                                    .tooltip(desc)
-                                    .selected(
-                                        active_custom_type_id.as_deref()
-                                            == Some(schema.type_id.as_str()),
-                                    )
-                            })
-                            .collect()
-                    } else {
-                        grouped
-                            .into_iter()
-                            .map(|(cat_label, group_schemas)| {
-                                let sub_selected = group_schemas.iter().any(|s| {
-                                    active_custom_type_id.as_deref() == Some(s.type_id.as_str())
-                                });
-                                let children: Vec<SubmenuItem> = group_schemas
-                                    .into_iter()
-                                    .map(|schema| {
-                                        let desc = if schema.description.trim().is_empty() {
-                                            schema.plugin_id.clone()
-                                        } else {
-                                            schema.description.clone()
-                                        };
-                                        SubmenuItem::action(
-                                            schema.type_id.clone(),
-                                            schema.title.clone(),
-                                        )
-                                        .icon("puzzle")
-                                        .tooltip(desc)
-                                        .selected(
-                                            active_custom_type_id.as_deref()
-                                                == Some(schema.type_id.as_str()),
-                                        )
-                                    })
-                                    .collect();
-                                let sub_id = format!(
-                                    "addon-cat-{}",
-                                    cat_label.to_ascii_lowercase().replace(' ', "-")
-                                );
-                                SubmenuItem::submenu(sub_id, cat_label, children)
-                                    .icon("puzzle")
-                                    .selected(sub_selected)
-                            })
-                            .collect()
-                    };
-
-                    Submenu::new("node-cat-menu-addons", items)
+                    Submenu::new("node-cat-menu-addons", addon_items.clone())
                         .trigger(trigger)
                         .open(addons_open)
                         .open_submenu(if addons_open { open_sub } else { None })
@@ -471,5 +410,332 @@ impl Editor {
         }
 
         Some(bar)
+    }
+}
+
+fn parse_addon_category_path(raw: &str) -> Vec<&str> {
+    let parts: Vec<&str> = raw
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        vec!["Add-ons"]
+    } else {
+        parts
+    }
+}
+
+struct AddonCategoryNode<'a> {
+    label: String,
+    children: std::collections::BTreeMap<String, AddonCategoryNode<'a>>,
+    nodes: Vec<&'a duckx_services::plugins::PluginNodeSchema>,
+}
+
+impl<'a> AddonCategoryNode<'a> {
+    fn new(label: String) -> Self {
+        Self {
+            label,
+            children: std::collections::BTreeMap::new(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+fn resolved_plugin_name<'a>(
+    plugin_id: &'a str,
+    plugin_names: &'a std::collections::HashMap<&str, &str>,
+) -> &'a str {
+    plugin_names
+        .get(plugin_id)
+        .copied()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(plugin_id)
+}
+
+fn addon_node_submenu_item(
+    schema: &duckx_services::plugins::PluginNodeSchema,
+    plugin_names: &std::collections::HashMap<&str, &str>,
+    active_type_id: Option<&str>,
+) -> (SubmenuItem, bool) {
+    let is_active = active_type_id == Some(schema.type_id.as_str());
+    let desc = if schema.description.trim().is_empty() {
+        resolved_plugin_name(schema.plugin_id.as_str(), plugin_names).to_string()
+    } else {
+        schema.description.clone()
+    };
+    let item = SubmenuItem::action(schema.type_id.clone(), schema.title.clone())
+        .icon("puzzle")
+        .tooltip(desc)
+        .selected(is_active);
+    (item, is_active)
+}
+
+fn build_direct_node_items(
+    mut nodes: Vec<&duckx_services::plugins::PluginNodeSchema>,
+    plugin_names: &std::collections::HashMap<&str, &str>,
+    active_type_id: Option<&str>,
+) -> (Vec<SubmenuItem>, bool) {
+    nodes.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+            .then_with(|| a.type_id.cmp(&b.type_id))
+    });
+
+    let distinct_plugins: std::collections::BTreeSet<&str> =
+        nodes.iter().map(|s| s.plugin_id.as_str()).collect();
+    let mut items = Vec::new();
+    let mut has_active = false;
+
+    if distinct_plugins.len() >= 2 {
+        let mut by_plugin: std::collections::BTreeMap<
+            String,
+            (String, Vec<&duckx_services::plugins::PluginNodeSchema>),
+        > = std::collections::BTreeMap::new();
+        for schema in nodes {
+            let label = resolved_plugin_name(schema.plugin_id.as_str(), plugin_names).to_string();
+            let key = label.to_ascii_lowercase();
+            by_plugin
+                .entry(key)
+                .or_insert_with(|| (label, Vec::new()))
+                .1
+                .push(schema);
+        }
+        for (_, (plugin_label, plugin_nodes)) in by_plugin {
+            items.push(SubmenuItem::section(plugin_label));
+            for schema in plugin_nodes {
+                let (item, is_active) =
+                    addon_node_submenu_item(schema, plugin_names, active_type_id);
+                has_active |= is_active;
+                items.push(item);
+            }
+        }
+    } else {
+        for schema in nodes {
+            let (item, is_active) = addon_node_submenu_item(schema, plugin_names, active_type_id);
+            has_active |= is_active;
+            items.push(item);
+        }
+    }
+
+    (items, has_active)
+}
+
+fn build_category_node_items(
+    node: AddonCategoryNode<'_>,
+    path_prefix: &str,
+    plugin_names: &std::collections::HashMap<&str, &str>,
+    active_type_id: Option<&str>,
+) -> (Vec<SubmenuItem>, bool) {
+    let has_children = !node.children.is_empty();
+    let has_nodes = !node.nodes.is_empty();
+    let mut items = Vec::new();
+    let mut has_active = false;
+
+    for (seg_key, child) in node.children {
+        let path_key = if path_prefix.is_empty() {
+            seg_key
+        } else {
+            format!("{path_prefix}/{seg_key}")
+        };
+        let label = child.label.clone();
+        let (child_items, child_active) =
+            build_category_node_items(child, &path_key, plugin_names, active_type_id);
+        has_active |= child_active;
+        let sub_id = format!("addon-cat-{path_key}");
+        items.push(
+            SubmenuItem::submenu(sub_id, label, child_items)
+                .icon("folder")
+                .selected(child_active),
+        );
+    }
+
+    if has_children && has_nodes {
+        items.push(SubmenuItem::separator());
+    }
+
+    if has_nodes {
+        let (node_items, nodes_active) =
+            build_direct_node_items(node.nodes, plugin_names, active_type_id);
+        has_active |= nodes_active;
+        items.extend(node_items);
+    }
+
+    (items, has_active)
+}
+
+fn build_addon_submenu_items(
+    schemas: &[duckx_services::plugins::PluginNodeSchema],
+    plugin_names: &std::collections::HashMap<&str, &str>,
+    active_type_id: Option<&str>,
+) -> Vec<SubmenuItem> {
+    let mut root = AddonCategoryNode::new(String::new());
+    for schema in schemas {
+        let segments = parse_addon_category_path(&schema.category);
+        let mut cursor = &mut root;
+        for seg in segments {
+            let key = seg.to_ascii_lowercase();
+            cursor = cursor
+                .children
+                .entry(key)
+                .or_insert_with(|| AddonCategoryNode::new(seg.to_string()));
+        }
+        cursor.nodes.push(schema);
+    }
+
+    // Flatten when there is only one flat category from at most one plugin.
+    if root.children.len() == 1 {
+        let only = root.children.values().next().expect("checked len == 1");
+        if only.children.is_empty() {
+            let distinct_plugins: std::collections::BTreeSet<&str> =
+                only.nodes.iter().map(|s| s.plugin_id.as_str()).collect();
+            if distinct_plugins.len() <= 1 {
+                let only = root
+                    .children
+                    .into_values()
+                    .next()
+                    .expect("checked len == 1");
+                return build_direct_node_items(only.nodes, plugin_names, active_type_id).0;
+            }
+        }
+    }
+
+    build_category_node_items(root, "", plugin_names, active_type_id).0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use duckx_services::plugins::PluginNodeSchema;
+    use gpui_duckx::primitives::SubmenuItem;
+
+    use super::{build_addon_submenu_items, parse_addon_category_path};
+
+    fn sample_schema(
+        type_id: &str,
+        title: &str,
+        category: &str,
+        plugin_id: &str,
+    ) -> PluginNodeSchema {
+        PluginNodeSchema {
+            type_id: type_id.into(),
+            title: title.into(),
+            category: category.into(),
+            description: String::new(),
+            schema_version: 1,
+            sockets: Vec::new(),
+            param_defs: Vec::new(),
+            default_params: serde_json::Value::Null,
+            plugin_id: plugin_id.into(),
+        }
+    }
+
+    #[test]
+    fn parse_addon_category_path_trims_and_falls_back() {
+        assert_eq!(parse_addon_category_path("Examples"), vec!["Examples"]);
+        assert_eq!(
+            parse_addon_category_path("Examples/Color"),
+            vec!["Examples", "Color"]
+        );
+        assert_eq!(
+            parse_addon_category_path(" AI / Upscale / Anime "),
+            vec!["AI", "Upscale", "Anime"]
+        );
+        assert_eq!(parse_addon_category_path(""), vec!["Add-ons"]);
+        assert_eq!(parse_addon_category_path(" / / "), vec!["Add-ons"]);
+    }
+
+    #[test]
+    fn single_flat_category_from_one_plugin_flattens() {
+        let schemas = vec![
+            sample_schema("p.a", "Node A", "Examples", "plugin.one"),
+            sample_schema("p.b", "Node B", "Examples", "plugin.one"),
+        ];
+        let names = HashMap::from([("plugin.one", "Plugin One")]);
+        let items = build_addon_submenu_items(&schemas, &names, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_action().unwrap().id.as_ref(), "p.a");
+        assert_eq!(items[1].as_action().unwrap().id.as_ref(), "p.b");
+        assert!(items[0].as_action().unwrap().submenu.is_empty());
+    }
+
+    #[test]
+    fn nested_paths_build_unique_ids_and_propagate_selected() {
+        let schemas = vec![
+            sample_schema("p.palette", "Hello Palette", "Examples/Color", "demo.hello"),
+            sample_schema("p.gradient", "Hello Gradient", "Examples/Image", "demo.hello"),
+        ];
+        let names = HashMap::from([("demo.hello", "Hello Plugin")]);
+        let items = build_addon_submenu_items(&schemas, &names, Some("p.gradient"));
+
+        assert_eq!(items.len(), 1);
+        let examples = items[0].as_action().unwrap();
+        assert_eq!(examples.id.as_ref(), "addon-cat-examples");
+        assert_eq!(examples.label.as_ref(), "Examples");
+        assert_eq!(examples.icon.as_deref(), Some("folder"));
+        assert!(examples.selected);
+        assert_eq!(examples.submenu.len(), 2);
+
+        let color = examples.submenu[0].as_action().unwrap();
+        assert_eq!(color.id.as_ref(), "addon-cat-examples/color");
+        assert!(!color.selected);
+        assert_eq!(color.submenu[0].as_action().unwrap().id.as_ref(), "p.palette");
+
+        let image = examples.submenu[1].as_action().unwrap();
+        assert_eq!(image.id.as_ref(), "addon-cat-examples/image");
+        assert!(image.selected);
+        assert!(image.submenu[0].as_action().unwrap().selected);
+    }
+
+    #[test]
+    fn case_insensitive_categories_merge() {
+        let schemas = vec![
+            sample_schema("p.a", "Alpha", "AI/Upscale", "plugin.a"),
+            sample_schema("p.b", "Beta", "ai/upscale", "plugin.a"),
+        ];
+        let names = HashMap::from([("plugin.a", "Plugin A")]);
+        let items = build_addon_submenu_items(&schemas, &names, None);
+        assert_eq!(items.len(), 1);
+        let ai = items[0].as_action().unwrap();
+        assert_eq!(ai.submenu.len(), 1);
+        let upscale = ai.submenu[0].as_action().unwrap();
+        assert_eq!(upscale.submenu.len(), 2);
+    }
+
+    #[test]
+    fn mixed_subcategories_and_direct_nodes_emit_separator() {
+        let schemas = vec![
+            sample_schema("p.sub", "Sub Node", "AI/Upscale", "plugin.a"),
+            sample_schema("p.direct", "Direct Node", "AI", "plugin.a"),
+        ];
+        let names = HashMap::from([("plugin.a", "Plugin A")]);
+        let items = build_addon_submenu_items(&schemas, &names, None);
+        let ai = items[0].as_action().unwrap();
+        assert_eq!(ai.submenu.len(), 3);
+        assert!(!ai.submenu[0].as_action().unwrap().submenu.is_empty());
+        assert!(matches!(ai.submenu[1], SubmenuItem::Separator));
+        assert_eq!(ai.submenu[2].as_action().unwrap().id.as_ref(), "p.direct");
+    }
+
+    #[test]
+    fn multiple_plugins_in_same_category_emit_sections() {
+        let schemas = vec![
+            sample_schema("p.z", "Z Node", "Tools", "plugin.beta"),
+            sample_schema("p.a", "A Node", "Tools", "plugin.alpha"),
+        ];
+        let names = HashMap::from([
+            ("plugin.alpha", "Alpha Pack"),
+            ("plugin.beta", "Beta Pack"),
+        ]);
+        let items = build_addon_submenu_items(&schemas, &names, None);
+        assert_eq!(items.len(), 1);
+        let tools = items[0].as_action().unwrap();
+        assert_eq!(tools.submenu.len(), 4);
+        assert!(matches!(&tools.submenu[0], SubmenuItem::Section(s) if s.as_ref() == "Alpha Pack"));
+        assert_eq!(tools.submenu[1].as_action().unwrap().id.as_ref(), "p.a");
+        assert!(matches!(&tools.submenu[2], SubmenuItem::Section(s) if s.as_ref() == "Beta Pack"));
+        assert_eq!(tools.submenu[3].as_action().unwrap().id.as_ref(), "p.z");
     }
 }

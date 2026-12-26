@@ -119,6 +119,40 @@ impl SocketKey {
     pub const FEATHER: Self = Self("feather");
     pub const INVERT_MATTE: Self = Self("invert_matte");
     pub const OBJECT: Self = Self("object");
+    // Photo editing sockets
+    pub const STRENGTH: Self = Self("strength");
+    pub const EXPOSURE: Self = Self("exposure");
+    pub const HIGHLIGHTS: Self = Self("highlights");
+    pub const SHADOWS: Self = Self("shadows");
+    pub const WHITES: Self = Self("whites");
+    pub const BLACKS: Self = Self("blacks");
+    pub const TEMPERATURE: Self = Self("temperature");
+    pub const TINT: Self = Self("tint");
+    pub const VIBRANCE: Self = Self("vibrance");
+    pub const TEXTURE: Self = Self("texture");
+    pub const CLARITY: Self = Self("clarity");
+    pub const DEHAZE: Self = Self("dehaze");
+    pub const MIDPOINT: Self = Self("midpoint");
+    pub const ROUNDNESS: Self = Self("roundness");
+    pub const CENTER_X: Self = Self("center_x");
+    pub const CENTER_Y: Self = Self("center_y");
+    pub const ROUGHNESS: Self = Self("roughness");
+    pub const SPREAD: Self = Self("spread");
+    pub const HALATION: Self = Self("halation");
+    pub const DETAIL: Self = Self("detail");
+    pub const MASKING: Self = Self("masking");
+    pub const LUMINANCE_NR: Self = Self("luminance_nr");
+    pub const COLOR_NR: Self = Self("color_nr");
+    pub const INTENSITY: Self = Self("intensity");
+    pub const STRAIGHTEN: Self = Self("straighten");
+    pub const DISTORTION: Self = Self("distortion");
+    pub const CHROMATIC_ABERRATION: Self = Self("chromatic_aberration");
+    pub const VERTICAL: Self = Self("vertical");
+    pub const HORIZONTAL: Self = Self("horizontal");
+    pub const TOLERANCE: Self = Self("tolerance");
+    pub const SOFTNESS: Self = Self("softness");
+    pub const BLENDING: Self = Self("blending");
+    pub const BALANCE: Self = Self("balance");
     pub const CUSTOM_0: Self = Self("custom_0");
     pub const CUSTOM_1: Self = Self("custom_1");
     pub const CUSTOM_2: Self = Self("custom_2");
@@ -312,6 +346,39 @@ impl SocketKey {
             "feather" => "Feather",
             "invert_matte" => "Invert",
             "object" => "Object",
+            "strength" => "Strength",
+            "exposure" => "Exposure",
+            "highlights" => "Highlights",
+            "shadows" => "Shadows",
+            "whites" => "Whites",
+            "blacks" => "Blacks",
+            "temperature" => "Temp",
+            "tint" => "Tint",
+            "vibrance" => "Vibrance",
+            "texture" => "Texture",
+            "clarity" => "Clarity",
+            "dehaze" => "Dehaze",
+            "midpoint" => "Midpoint",
+            "roundness" => "Roundness",
+            "center_x" => "Center X",
+            "center_y" => "Center Y",
+            "roughness" => "Roughness",
+            "spread" => "Spread",
+            "halation" => "Halation",
+            "detail" => "Detail",
+            "masking" => "Masking",
+            "luminance_nr" => "Luminance",
+            "color_nr" => "Color",
+            "intensity" => "Intensity",
+            "straighten" => "Straighten",
+            "distortion" => "Distortion",
+            "chromatic_aberration" => "CA",
+            "vertical" => "Vertical",
+            "horizontal" => "Horizontal",
+            "tolerance" => "Tolerance",
+            "softness" => "Softness",
+            "blending" => "Blending",
+            "balance" => "Balance",
             "custom_0" => "Alpha 1",
             "custom_1" => "Alpha 2",
             "custom_2" => "Alpha 3",
@@ -429,6 +496,39 @@ impl SocketKey {
             "feather" => Some(Self::FEATHER),
             "invert_matte" => Some(Self::INVERT_MATTE),
             "object" => Some(Self::OBJECT),
+            "strength" => Some(Self::STRENGTH),
+            "exposure" => Some(Self::EXPOSURE),
+            "highlights" => Some(Self::HIGHLIGHTS),
+            "shadows" => Some(Self::SHADOWS),
+            "whites" => Some(Self::WHITES),
+            "blacks" => Some(Self::BLACKS),
+            "temperature" => Some(Self::TEMPERATURE),
+            "tint" => Some(Self::TINT),
+            "vibrance" => Some(Self::VIBRANCE),
+            "texture" => Some(Self::TEXTURE),
+            "clarity" => Some(Self::CLARITY),
+            "dehaze" => Some(Self::DEHAZE),
+            "midpoint" => Some(Self::MIDPOINT),
+            "roundness" => Some(Self::ROUNDNESS),
+            "center_x" => Some(Self::CENTER_X),
+            "center_y" => Some(Self::CENTER_Y),
+            "roughness" => Some(Self::ROUGHNESS),
+            "spread" => Some(Self::SPREAD),
+            "halation" => Some(Self::HALATION),
+            "detail" => Some(Self::DETAIL),
+            "masking" => Some(Self::MASKING),
+            "luminance_nr" => Some(Self::LUMINANCE_NR),
+            "color_nr" => Some(Self::COLOR_NR),
+            "intensity" => Some(Self::INTENSITY),
+            "straighten" => Some(Self::STRAIGHTEN),
+            "distortion" => Some(Self::DISTORTION),
+            "chromatic_aberration" => Some(Self::CHROMATIC_ABERRATION),
+            "vertical" => Some(Self::VERTICAL),
+            "horizontal" => Some(Self::HORIZONTAL),
+            "tolerance" => Some(Self::TOLERANCE),
+            "softness" => Some(Self::SOFTNESS),
+            "blending" => Some(Self::BLENDING),
+            "balance" => Some(Self::BALANCE),
             "custom_0" => Some(Self::CUSTOM_0),
             "custom_1" => Some(Self::CUSTOM_1),
             "custom_2" => Some(Self::CUSTOM_2),
@@ -1164,6 +1264,148 @@ const NODE_RASTERIZE: &[SocketDef] = &[
     s_out(SocketKey::HEIGHT, SocketType::Number),
 ];
 
+const NODE_LIGHT: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::EXPOSURE, SocketType::Number),
+    s_in(SocketKey::CONTRAST, SocketType::Number),
+    s_in(SocketKey::HIGHLIGHTS, SocketType::Number),
+    s_in(SocketKey::SHADOWS, SocketType::Number),
+    s_in(SocketKey::WHITES, SocketType::Number),
+    s_in(SocketKey::BLACKS, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_WHITE_BALANCE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::TEMPERATURE, SocketType::Number),
+    s_in(SocketKey::TINT, SocketType::Number),
+    s_in(SocketKey::VIBRANCE, SocketType::Number),
+    s_in(SocketKey::SATURATION, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_PRESENCE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::TEXTURE, SocketType::Number),
+    s_in(SocketKey::CLARITY, SocketType::Number),
+    s_in(SocketKey::DEHAZE, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_VIGNETTE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::AMOUNT, SocketType::Number),
+    s_in(SocketKey::MIDPOINT, SocketType::Number),
+    s_in(SocketKey::ROUNDNESS, SocketType::Number),
+    s_in(SocketKey::FEATHER, SocketType::Number),
+    s_in(SocketKey::HIGHLIGHTS, SocketType::Number),
+    s_in(SocketKey::CENTER_X, SocketType::Number),
+    s_in(SocketKey::CENTER_Y, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_FILM_GRAIN: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::AMOUNT, SocketType::Number),
+    s_in(SocketKey::SIZE, SocketType::Number),
+    s_in(SocketKey::ROUGHNESS, SocketType::Number),
+    s_in(SocketKey::SEED, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_GLOW: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::AMOUNT, SocketType::Number),
+    s_in(SocketKey::THRESHOLD, SocketType::Number),
+    s_in(SocketKey::RADIUS, SocketType::Number),
+    s_in(SocketKey::SPREAD, SocketType::Number),
+    s_in(SocketKey::HALATION, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_PHOTO_STRENGTH_ONLY: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_COLOR_GRADING: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::BLENDING, SocketType::Number),
+    s_in(SocketKey::BALANCE, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_SHARPEN: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::AMOUNT, SocketType::Number),
+    s_in(SocketKey::RADIUS, SocketType::Number),
+    s_in(SocketKey::DETAIL, SocketType::Number),
+    s_in(SocketKey::MASKING, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_DENOISE: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::LUMINANCE_NR, SocketType::Number),
+    s_in(SocketKey::COLOR_NR, SocketType::Number),
+    s_in(SocketKey::DETAIL, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_LUT_3D: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::INTENSITY, SocketType::Number),
+    s_in_mask(SocketKey::STRENGTH),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_CROP_STRAIGHTEN: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::STRAIGHTEN, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+];
+
+const NODE_LENS_CORRECTION: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::DISTORTION, SocketType::Number),
+    s_in(SocketKey::CHROMATIC_ABERRATION, SocketType::Number),
+    s_in(SocketKey::VERTICAL, SocketType::Number),
+    s_in(SocketKey::HORIZONTAL, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_OFFSET: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::OFFSET_X, SocketType::Number),
+    s_in(SocketKey::OFFSET_Y, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_PHOTO_MASK: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::FEATHER, SocketType::Number),
+    s_in(SocketKey::TOLERANCE, SocketType::Number),
+    s_in(SocketKey::SOFTNESS, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
+const NODE_SCOPES: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+];
+
 const OBJECT_OUT: &[SocketDef] = &[s_out(SocketKey::OBJECT, SocketType::Object)];
 
 /// Schema for `payload`'s kind.
@@ -1310,6 +1552,25 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::CreateOutline { .. } => Cow::Borrowed(NODE_CREATE_OUTLINE),
         NodeParams::FillStroke { .. } => Cow::Borrowed(NODE_FILL_STROKE),
         NodeParams::Rasterize { .. } => Cow::Borrowed(NODE_RASTERIZE),
+        NodeParams::Light(_) => Cow::Borrowed(NODE_LIGHT),
+        NodeParams::WhiteBalance(_) => Cow::Borrowed(NODE_WHITE_BALANCE),
+        NodeParams::Presence(_) => Cow::Borrowed(NODE_PRESENCE),
+        NodeParams::Vignette(_) => Cow::Borrowed(NODE_VIGNETTE),
+        NodeParams::FilmGrain(_) => Cow::Borrowed(NODE_FILM_GRAIN),
+        NodeParams::Glow(_) => Cow::Borrowed(NODE_GLOW),
+        NodeParams::ToneCurve(_)
+        | NodeParams::ColorMixer(_)
+        | NodeParams::BlackAndWhite(_)
+        | NodeParams::ColorCalibration(_) => Cow::Borrowed(NODE_PHOTO_STRENGTH_ONLY),
+        NodeParams::ColorGrading(_) => Cow::Borrowed(NODE_COLOR_GRADING),
+        NodeParams::Sharpen(_) => Cow::Borrowed(NODE_SHARPEN),
+        NodeParams::Denoise(_) => Cow::Borrowed(NODE_DENOISE),
+        NodeParams::Lut3d(_) => Cow::Borrowed(NODE_LUT_3D),
+        NodeParams::CropStraighten(_) => Cow::Borrowed(NODE_CROP_STRAIGHTEN),
+        NodeParams::LensCorrection(_) => Cow::Borrowed(NODE_LENS_CORRECTION),
+        NodeParams::Offset(_) => Cow::Borrowed(NODE_OFFSET),
+        NodeParams::PhotoMask(_) => Cow::Borrowed(NODE_PHOTO_MASK),
+        NodeParams::Scopes(_) => Cow::Borrowed(NODE_SCOPES),
         NodeParams::Custom(custom) => Cow::Owned(custom.sockets.clone()),
     }
 }

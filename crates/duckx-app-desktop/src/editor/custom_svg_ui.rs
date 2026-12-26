@@ -364,7 +364,7 @@ impl Editor {
             let edge_opacity = ScrollEdgeOpacity::vertical(
                 &self.custom_svg.grid_scroll,
                 theme,
-                SurfaceKind::Floating,
+                SurfaceKind::Panel,
             );
             let is_collapsed = !search_active && collapsed.contains(&group.name);
             let group_name_toggle = group.name.clone();
@@ -1311,6 +1311,8 @@ pub(super) fn library_scrollable_body(
                 .w_full()
                 .flex_1()
                 .min_h_0()
+                .overflow_hidden()
+                .rounded(px(theme.frame.radius(FrameTier::Small)))
                 .child(
                     div()
                         .id(scroll_id)
@@ -1326,7 +1328,7 @@ pub(super) fn library_scrollable_body(
                 )
                 .child(
                     gpui_duckx::ScrollEdgeFade::vertical(handle)
-                        .surface(SurfaceKind::Floating)
+                        .surface(SurfaceKind::Panel)
                         .theme(theme.clone())
                         .density(density),
                 )

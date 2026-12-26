@@ -233,15 +233,8 @@ pub(crate) fn compute_corner_resize_clamped(
         PipCorner::NorthWest => (sw - dx, sh - dy),
     };
 
-    let start_diag = (sw * sw + sh * sh).sqrt().max(1.0);
-    let clamped_w = cw.max(1.0);
-    let clamped_h = ch.max(1.0);
-    let current_diag = (clamped_w * clamped_w + clamped_h * clamped_h).sqrt();
-    let ratio = if cw <= 1.0 && ch <= 1.0 {
-        0.01
-    } else {
-        (current_diag / start_diag).max(0.01)
-    };
+    let diag_len2 = (sw * sw + sh * sh).max(1.0);
+    let ratio = ((cw * sw + ch * sh) / diag_len2).max(0.01);
 
     let next_scale = clamp_pip_scale(start_scale * ratio, base_size, max_size);
     let next_size = pip_display_size_clamped(base_size, next_scale, max_size);
@@ -1215,6 +1208,17 @@ mod tests {
                 < 0.01
         );
         assert!((sw_origin.y - start.origin.y).as_f32().abs() < 0.01);
+
+        // Wide 200x100 window shrinks smoothly under off-diagonal projection.
+        // cw = 150, ch = 100 -> (150*200 + 100*100) / (40000 + 10000) = 40000 / 50000 = 0.8.
+        let (_, _, shrink_scale) = compute_corner_resize(
+            PipCorner::SouthEast,
+            start,
+            base,
+            1.0,
+            point(px(-50.0), px(0.0)),
+        );
+        assert!((shrink_scale - 0.8).abs() < 0.01);
     }
 
     #[test]

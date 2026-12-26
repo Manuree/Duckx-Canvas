@@ -25,7 +25,10 @@ pub const TOOL_OCR: &str = "ocr";
 pub const TOOL_TRANSLATE: &str = "translate";
 pub const TOOL_UPSCALE: &str = "upscale";
 pub const TOOL_REMOVE_BG: &str = "remove-bg";
+pub const NATIVE_ENGINE_OPENTHAI: &str = "openthaiv2";
+pub const NATIVE_ENGINE_PPOCRV6: &str = "ppocrv6";
 pub const NATIVE_ENGINE_OCRS: &str = "ocrs";
+pub const DEFAULT_NATIVE_OCR_ENGINE: &str = NATIVE_ENGINE_OPENTHAI;
 
 fn default_translate_source() -> String {
     DEFAULT_TRANSLATE_SOURCE.to_string()
@@ -325,11 +328,29 @@ pub enum ModelTarget {
 }
 
 impl ModelTarget {
-    pub fn native_ocrs() -> Self {
-        Self::Native {
-            engine: NATIVE_ENGINE_OCRS.to_string(),
+    pub fn native(engine: impl Into<String>) -> Self {
+        let mut target = Self::Native {
+            engine: engine.into(),
             model: None,
-        }
+        };
+        target.sanitize();
+        target
+    }
+
+    pub fn native_openthaiv2() -> Self {
+        Self::native(NATIVE_ENGINE_OPENTHAI)
+    }
+
+    pub fn native_ppocrv6() -> Self {
+        Self::native(NATIVE_ENGINE_PPOCRV6)
+    }
+
+    pub fn native_ocrs() -> Self {
+        Self::native(NATIVE_ENGINE_OCRS)
+    }
+
+    pub fn native_default_ocr() -> Self {
+        Self::native(DEFAULT_NATIVE_OCR_ENGINE)
     }
 
     pub fn provider(provider_id: Option<String>, model: Option<String>) -> Self {
@@ -360,6 +381,15 @@ impl ModelTarget {
             self,
             Self::Native { engine, model }
                 if engine.eq_ignore_ascii_case(NATIVE_ENGINE_OCRS)
+                    && model.as_deref().map(str::trim).unwrap_or("").is_empty()
+        )
+    }
+
+    pub fn is_default_native_ocr(&self) -> bool {
+        matches!(
+            self,
+            Self::Native { engine, model }
+                if engine.eq_ignore_ascii_case(DEFAULT_NATIVE_OCR_ENGINE)
                     && model.as_deref().map(str::trim).unwrap_or("").is_empty()
         )
     }
@@ -959,16 +989,16 @@ impl AiConfig {
         }
     }
 
-    /// Returns the configured OCR target, defaulting to built-in local `ocrs`.
+    /// Returns the configured OCR target, defaulting to built-in local `openthaiv2`.
     pub fn ocr_target(&self) -> ModelTarget {
         self.tool_target(TOOL_OCR)
             .cloned()
-            .unwrap_or_else(ModelTarget::native_ocrs)
+            .unwrap_or_else(ModelTarget::native_default_ocr)
     }
 
     pub fn set_ocr_target(&mut self, mut target: ModelTarget) {
         target.sanitize();
-        if target.is_native_ocrs() {
+        if target.is_default_native_ocr() {
             self.tool_models.remove(TOOL_OCR);
         } else {
             self.tool_models.insert(TOOL_OCR.to_string(), target);
@@ -1295,7 +1325,7 @@ mod tests {
         assert_eq!(cfg.translate.target_lang, "en");
         assert!(cfg.translate.model_by_provider.is_empty());
         assert_eq!(cfg.effective_translate_model(), "qwen3:8b");
-        assert!(cfg.ocr_target().is_native_ocrs());
+        assert!(cfg.ocr_target().is_default_native_ocr());
     }
 
     #[test]
@@ -1308,9 +1338,20 @@ mod tests {
         cfg.model = "qwen2.5vl:7b".into();
         cfg.switch_provider(AiProviderKind::LmStudio);
 
-        // Default OCR target is native ocrs and omits from JSON.
-        assert!(cfg.ocr_target().is_native_ocrs());
+        // Default OCR target is native openthaiv2 and omits from JSON.
+        assert!(cfg.ocr_target().is_default_native_ocr());
         assert!(!cfg.tool_models.contains_key(TOOL_OCR));
+
+        // Legacy & alternate native engines round-trip cleanly through JSON.
+        cfg.set_ocr_target(ModelTarget::native_ocrs());
+        let ocrs_json = serde_json::to_string(&cfg).unwrap();
+        let ocrs_back: AiConfig = serde_json::from_str(&ocrs_json).unwrap();
+        assert!(ocrs_back.ocr_target().is_native_ocrs());
+
+        cfg.set_ocr_target(ModelTarget::native_ppocrv6());
+        let v6_json = serde_json::to_string(&cfg).unwrap();
+        let v6_back: AiConfig = serde_json::from_str(&v6_json).unwrap();
+        assert_eq!(v6_back.ocr_target(), ModelTarget::native_ppocrv6());
 
         // Assign OCR to Ollama without changing active provider (LmStudio).
         cfg.set_ocr_target(ModelTarget::provider(
@@ -1331,8 +1372,8 @@ mod tests {
         back.sanitize();
         assert_eq!(back, cfg);
 
-        // Resetting back to native ocrs removes the entry cleanly.
-        back.set_ocr_target(ModelTarget::native_ocrs());
+        // Resetting back to default native OCR removes the entry cleanly.
+        back.set_ocr_target(ModelTarget::native_default_ocr());
         assert!(!back.tool_models.contains_key(TOOL_OCR));
     }
 

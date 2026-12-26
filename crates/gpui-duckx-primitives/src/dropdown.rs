@@ -22,6 +22,7 @@ use crate::text::Text;
 use crate::theme_ext::{InteractionState, resolve_theme, to_hsla, transparent_hsla};
 
 const DEFAULT_MIN_MENU_WIDTH: f32 = 160.0;
+const DEFAULT_MAX_AUTO_MENU_WIDTH: f32 = 360.0;
 const DEFAULT_FALLBACK_MENU_WIDTH: f32 = 200.0;
 const DEFAULT_MAX_MENU_HEIGHT_DESKTOP: f32 = 260.0;
 const DEFAULT_MAX_MENU_HEIGHT_TOUCH: f32 = 320.0;
@@ -517,6 +518,52 @@ fn initial_highlight_for_items(
         }
     }
     selected_ix.or_else(|| first_enabled_index(&enabled))
+}
+
+fn estimate_menu_min_width(
+    items: &[DropdownItem],
+    sizes: &gpui_duckx_theme::ControlSizes,
+    theme: &Theme,
+) -> f32 {
+    let scale = theme.ui_scale.max(0.5);
+    let min_w = DEFAULT_MIN_MENU_WIDTH * scale;
+    let max_w = DEFAULT_MAX_AUTO_MENU_WIDTH * scale;
+    let gap = theme.frame.gap(FrameTier::Small);
+    let chrome = 2.0 * theme.frame.padding(FrameTier::Large)
+        + 2.0 * theme.frame.padding(FrameTier::Medium)
+        + 2.0 * sizes.inset_x_compact
+        + sizes.icon_xs
+        + gap
+        + 8.0;
+
+    let mut max_row_w = min_w;
+    for item in items {
+        let DropdownItem::Option(opt) = item else {
+            continue;
+        };
+        let label_w = opt.label.chars().count() as f32 * (theme.typography.md * 0.60);
+        let desc_w = opt
+            .description
+            .as_ref()
+            .map_or(0.0, |d| d.chars().count() as f32 * (theme.typography.xs * 0.56));
+        let left_prefix = (if opt.color_dot.is_some() {
+            COLOR_DOT_SIZE + gap
+        } else {
+            0.0
+        }) + (if opt.icon.is_some() {
+            sizes.icon_small + gap
+        } else {
+            0.0
+        });
+        let trailing_w = opt.trailing.as_ref().map_or(0.0, |t| {
+            t.chars().count() as f32 * (theme.typography.xs * 0.64) + gap * 2.0
+        });
+        let row_w = chrome + left_prefix + label_w.max(desc_w) + trailing_w;
+        if row_w > max_row_w {
+            max_row_w = row_w;
+        }
+    }
+    max_row_w.clamp(min_w, max_w)
 }
 
 fn estimate_menu_height(
@@ -1201,7 +1248,7 @@ impl RenderOnce for Dropdown {
                                             })
                                     })
                                     .child(left)
-                                    .child(right);
+                                    .child(div().flex_shrink_0().child(right));
 
                                 list_container = list_container.child(row);
                             }
@@ -1223,7 +1270,10 @@ impl RenderOnce for Dropdown {
                         .map(|b| b.size.width.as_f32())
                         .or_else(|| self.width.map(|w| w.as_f32()))
                         .unwrap_or(DEFAULT_FALLBACK_MENU_WIDTH);
-                    px(measured.max(DEFAULT_MIN_MENU_WIDTH))
+                    let content_min_w = estimate_menu_min_width(&filtered_items, &sizes, &theme);
+                    let vp_max = (window.viewport_size().width.as_f32() - layout::CHROME_GAP * 2.0)
+                        .max(DEFAULT_MIN_MENU_WIDTH);
+                    px(measured.max(content_min_w).min(vp_max))
                 });
 
                 let mut panel = Frame::floating()
@@ -1312,6 +1362,7 @@ impl RenderOnce for Dropdown {
                     .child(
                         crate::scroll_edge_fade::ScrollEdgeFade::vertical(&scroll_handle)
                             .surface(crate::panel::SurfaceKind::Floating)
+                            .frame_tier(FrameTier::Medium)
                             .theme(theme.clone())
                             .density(density),
                     );
@@ -1747,5 +1798,37 @@ mod tests {
             px(5.0),
             px(4.0)
         ));
+    }
+
+    #[test]
+    fn estimate_menu_min_width_expands_for_long_model_labels_and_clamps() {
+        use super::{
+            DEFAULT_MAX_AUTO_MENU_WIDTH, DEFAULT_MIN_MENU_WIDTH, Density, Theme,
+            estimate_menu_min_width,
+        };
+        let theme = Theme::duckx_dark();
+        let sizes = theme.control_sizes(Density::Desktop);
+
+        let short_items = vec![DropdownItem::Option(DropdownOption::new("a", "A"))];
+        assert_eq!(
+            estimate_menu_min_width(&short_items, &sizes, &theme),
+            DEFAULT_MIN_MENU_WIDTH
+        );
+
+        let model_items = vec![DropdownItem::Option(
+            DropdownOption::new("lotus-depth-d-v1-1.safetensors", "lotus-depth-d-v1-1")
+                .description("1.6 GB")
+                .trailing("SAFETENSORS"),
+        )];
+        let w = estimate_menu_min_width(&model_items, &sizes, &theme);
+        assert!(w > 220.0, "expected widened menu width for model row, got {w}");
+        assert!(w <= DEFAULT_MAX_AUTO_MENU_WIDTH);
+
+        let huge_label = "a".repeat(200);
+        let huge_items = vec![DropdownItem::Option(DropdownOption::new("x", huge_label))];
+        assert_eq!(
+            estimate_menu_min_width(&huge_items, &sizes, &theme),
+            DEFAULT_MAX_AUTO_MENU_WIDTH
+        );
     }
 }

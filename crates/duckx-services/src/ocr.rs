@@ -1,5 +1,7 @@
 //! Headless OCR service supporting switchable backends:
-//! - Built-in local `ocrs` / `rten` (offline, zero-config; cached under `models/ocr/ocrs/`)
+//! - Built-in local `openthaiv2` (OpenThai 2.2 OCR Text, Thai + English, Apache-2.0, `rten` ONNX)
+//! - Built-in local `ppocrv6` (PP-OCRv6 Tiny, 50 languages, Apache-2.0, `rten` ONNX)
+//! - Built-in local `ocrs` / `rten` (legacy English/Latin, cached under `models/ocr/ocrs/`)
 //! - Vision LLM via [`crate::ai`] (`Bionic LMStudio`, `Ollama`, `OpenAI-compatible`, `OpenRouter`)
 //! - Forward-compatible `ModelTarget::LocalFile` hook for Stage 3 Python Plugin Worker
 
@@ -16,11 +18,114 @@ use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 
 #[cfg(feature = "ai")]
 use crate::ai::{
-    AiConfig, CompleteOptions, ImageInput, ModelTarget, NATIVE_ENGINE_OCRS, OcrOutputMode,
-    complete_vision_with_options,
+    AiConfig, CompleteOptions, ImageInput, ModelTarget, NATIVE_ENGINE_OCRS,
+    NATIVE_ENGINE_OPENTHAI, NATIVE_ENGINE_PPOCRV6, OcrOutputMode, complete_vision_with_options,
 };
 #[cfg(feature = "ai")]
 use crate::models::{ModelCategory, ModelRegistry};
+use crate::ocr_onnx::{OnnxOcrPack, is_pack_bundled, is_pack_ready, run_onnx_ocr_blocking};
+
+/// Built-in local OCR engines running purely in Rust on `rten`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeOcrEngine {
+    /// OpenThai 2.2 OCR Text (`iapp/OpenThai2.2-OCR-Text-20261127`, Apache-2.0) — Thai + English.
+    OpenThaiV2,
+    /// PP-OCRv6 Tiny (`PaddlePaddle/PP-OCRv6_tiny_*_onnx`, Apache-2.0) — 50 languages.
+    PpOcrV6,
+    /// Legacy `ocrs` (`robertknight/ocrs`, CC BY-SA 4.0 weights) — English/Latin.
+    Ocrs,
+}
+
+impl NativeOcrEngine {
+    pub const ALL: [Self; 3] = [Self::OpenThaiV2, Self::PpOcrV6, Self::Ocrs];
+
+    pub fn parse(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "" | "openthaiv2" | "openthai" | "thai" => Some(Self::OpenThaiV2),
+            "ppocrv6" | "ppocr" | "pp-ocrv6" => Some(Self::PpOcrV6),
+            "ocrs" => Some(Self::Ocrs),
+            _ => None,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OpenThaiV2 => "openthaiv2",
+            Self::PpOcrV6 => "ppocrv6",
+            Self::Ocrs => "ocrs",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenThaiV2 => "Built-in Local · OpenThai 2.2",
+            Self::PpOcrV6 => "Built-in Local · PP-OCRv6 Tiny",
+            Self::Ocrs => "Built-in Local · Legacy (ocrs)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::OpenThaiV2 => "OpenThai 2.2",
+            Self::PpOcrV6 => "PP-OCRv6 Tiny",
+            Self::Ocrs => "ocrs",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::OpenThaiV2 => "Thai & English",
+            Self::PpOcrV6 => "50 languages (EN, CJK, Latin)",
+            Self::Ocrs => "English & Latin",
+        }
+    }
+
+    pub const fn cache_subdir(self) -> &'static str {
+        match self {
+            Self::OpenThaiV2 => "models/ocr/openthaiv2/",
+            Self::PpOcrV6 => "models/ocr/ppocrv6/",
+            Self::Ocrs => "models/ocr/ocrs/",
+        }
+    }
+
+    pub const fn trailing(self) -> &'static str {
+        match self {
+            Self::OpenThaiV2 => "TH + EN",
+            Self::PpOcrV6 => "50 Langs",
+            Self::Ocrs => "Legacy",
+        }
+    }
+
+    pub fn is_bundled(self) -> bool {
+        match self {
+            Self::OpenThaiV2 => is_pack_bundled(OnnxOcrPack::OpenThaiV2),
+            Self::PpOcrV6 => is_pack_bundled(OnnxOcrPack::PpOcrV6),
+            Self::Ocrs => false,
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        match self {
+            Self::OpenThaiV2 => is_pack_ready(OnnxOcrPack::OpenThaiV2),
+            Self::PpOcrV6 => is_pack_ready(OnnxOcrPack::PpOcrV6),
+            Self::Ocrs => ocr_models_cached(),
+        }
+    }
+}
+
+/// Returns whether the specified built-in native OCR engine has all weights available locally.
+pub fn native_ocr_ready(engine: NativeOcrEngine) -> bool {
+    engine.is_ready()
+}
+
+/// Extracts recognized text from encoded image bytes using the specified built-in native engine.
+pub fn run_native_ocr_blocking(engine: NativeOcrEngine, bytes: &[u8]) -> Result<String, String> {
+    match engine {
+        NativeOcrEngine::OpenThaiV2 => run_onnx_ocr_blocking(OnnxOcrPack::OpenThaiV2, bytes),
+        NativeOcrEngine::PpOcrV6 => run_onnx_ocr_blocking(OnnxOcrPack::PpOcrV6, bytes),
+        NativeOcrEngine::Ocrs => run_ocr_blocking(bytes),
+    }
+}
 
 const DETECTION_MODEL_FILE: &str = "text-detection.rten";
 const RECOGNITION_MODEL_FILE: &str = "text-recognition.rten";
@@ -208,20 +313,20 @@ pub fn run_ocr_with_options(
 
     match target {
         ModelTarget::Native { engine, .. } => {
-            if !engine.is_empty() && !engine.eq_ignore_ascii_case(NATIVE_ENGINE_OCRS) {
-                return Err(format!(
-                    "Unsupported built-in OCR engine `{engine}` (available: `{NATIVE_ENGINE_OCRS}`)"
-                ));
-            }
-            let text = run_ocr_blocking(bytes)?;
+            let native_engine = NativeOcrEngine::parse(engine).ok_or_else(|| {
+                format!(
+                    "Unsupported built-in OCR engine `{engine}` (available: `{NATIVE_ENGINE_OPENTHAI}`, `{NATIVE_ENGINE_PPOCRV6}`, `{NATIVE_ENGINE_OCRS}`)"
+                )
+            })?;
+            let text = run_native_ocr_blocking(native_engine, bytes)?;
             if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err("Cancelled".to_string());
             }
             Ok(OcrOutcome {
                 text: text.trim().to_string(),
-                engine: NATIVE_ENGINE_OCRS.to_string(),
+                engine: native_engine.id().to_string(),
                 provider_id: None,
-                model: Some(NATIVE_ENGINE_OCRS.to_string()),
+                model: Some(native_engine.id().to_string()),
             })
         }
         ModelTarget::Provider { provider_id, model } => {

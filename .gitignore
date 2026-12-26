@@ -10,6 +10,9 @@
 !/assets/icons/duckx/Duckx-Logo-Dark.svg
 !/assets/icons/duckx/Duckx-Logo-Light.svg
 
+# Built-in OCR models: fetched by scripts/fetch-ocr-models.ps1, never committed
+/assets/models/ocr/
+
 # OS / editor
 Thumbs.db
 .DS_Store
@@ -18,3 +21,6 @@ Thumbs.db
 /PATHS.md
 /PLAN.md
 /.herdr-orchestrator/
+
+# Local / non-Apache external add-ons (never commit to the Apache-2.0 repo)
+/external-plugins/

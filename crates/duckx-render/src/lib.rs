@@ -22,6 +22,7 @@ mod multichannel;
 mod node_eval;
 mod node_ops;
 mod noise;
+pub mod photo_ops;
 mod rasterize;
 mod svg;
 mod tessellate;
@@ -72,6 +73,7 @@ pub use node_eval::{
     NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SourceImageInput,
     encode_decoded_asset, eval_snapshot_blocking,
 };
+pub use photo_ops::{LinearRgbaBuffer, NodeScopeTelemetry};
 pub use rasterize::{
     ComicRasterSource, RasterCompositeOptions, RasterFormat, RasterItem, RasterItemKind,
     RasterOutput, RasterTextFont, rasterize_items, rasterize_items_exact,

@@ -1836,6 +1836,17 @@ impl Document {
                     NodeParams::Reroute => {
                         self.eval_wired_image_full_dims(id, SocketKey::INPUT, stack)
                     }
+                    NodeParams::CropStraighten(p) => {
+                        let (w, h) = self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)?;
+                        Some(p.output_dims(w, h))
+                    }
+                    NodeParams::PhotoMask(_) => {
+                        if self.effective_input(id, SocketKey::IMAGE).is_some() {
+                            self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)
+                        } else {
+                            None
+                        }
+                    }
                     NodeParams::ImageOutput(_)
                     | NodeParams::Invert { .. }
                     | NodeParams::Levels { .. }
@@ -1844,6 +1855,23 @@ impl Document {
                     | NodeParams::ChromaKey { .. }
                     | NodeParams::Filters { .. }
                     | NodeParams::DepthOfField { .. }
+                    | NodeParams::Light(_)
+                    | NodeParams::WhiteBalance(_)
+                    | NodeParams::Presence(_)
+                    | NodeParams::Vignette(_)
+                    | NodeParams::FilmGrain(_)
+                    | NodeParams::Glow(_)
+                    | NodeParams::ToneCurve(_)
+                    | NodeParams::ColorMixer(_)
+                    | NodeParams::ColorGrading(_)
+                    | NodeParams::Sharpen(_)
+                    | NodeParams::Denoise(_)
+                    | NodeParams::Lut3d(_)
+                    | NodeParams::LensCorrection(_)
+                    | NodeParams::Offset(_)
+                    | NodeParams::BlackAndWhite(_)
+                    | NodeParams::ColorCalibration(_)
+                    | NodeParams::Scopes(_)
                     | NodeParams::Channels {
                         mode: ChannelMode::Separate,
                         ..
@@ -3764,6 +3792,9 @@ use crate::data::node_payload::{BlankBackground, BlankUnit};
                             kind: CustomParamKind::ModelFile {
                                 category: "checkpoints".into(),
                                 extensions: vec!["safetensors".into(), "ckpt".into()],
+                                source_url: Some("https://huggingface.co/Comfy-Org/lotus".into()),
+                                example_files: vec!["lotus-depth-d-v1-1.safetensors".into()],
+                                hint: Some("Place in models/checkpoints/".into()),
                             },
                             default: serde_json::json!(""),
                         }],
@@ -3858,8 +3889,17 @@ use crate::data::node_payload::{BlankBackground, BlankUnit};
         assert_eq!(custom.params["ckpt_name"], "flux1-dev.safetensors");
         assert!(matches!(
             &custom.param_defs[0].kind,
-            CustomParamKind::ModelFile { category, extensions }
-                if category == "checkpoints" && extensions == &["safetensors", "ckpt"]
+            CustomParamKind::ModelFile {
+                category,
+                extensions,
+                source_url,
+                example_files,
+                hint,
+            } if category == "checkpoints"
+                && extensions == &["safetensors", "ckpt"]
+                && source_url.as_deref() == Some("https://huggingface.co/Comfy-Org/lotus")
+                && example_files == &["lotus-depth-d-v1-1.safetensors"]
+                && hint.as_deref() == Some("Place in models/checkpoints/")
         ));
     }
 

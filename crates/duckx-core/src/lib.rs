@@ -84,6 +84,13 @@ pub use data::{
     NoiseDimension, NoiseFractal,
     NoiseKind, NoiseMetric, NoiseParams, Object, OutputImageFormat, OutputSettings, PathPoint,
     Payload, PipState, PreviewResolution, RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN,
+    BlackAndWhiteParams, ColorBand, ColorBandAdjust, ColorCalibrationParams, ColorGradingParams,
+    ColorMixerParams, ColorWheelAdjust, CropAspect, CropStraightenParams, CurveChannel,
+    DenoiseParams, FilmGrainParams, GlowParams, GradingWheelView, LensCorrectionParams,
+    LightParams, Lut3dParams, LutInterpolation, OffsetParams, OffsetWrapMode, PhotoMaskMode,
+    PhotoMaskParams, PresenceParams, ScopeMode, ScopesParams, SharpenParams, ToneCurveParams,
+    VignetteParams, WhiteBalanceParams, build_curve_lut, default_curve_points,
+    evaluate_monotone_spline, is_identity_curve, sanitize_curve_points,
     ResizeFilter, ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask,
     ScheduledTasks, SocketDef, SocketDir, SocketKey, SocketType, Svg, TILE_COUNT_MAX,
     TILE_COUNT_MIN, TILE_MAX_EDGE, Text, TextAlign, TextRunStyle, TextSpan, TileSizeMode,
@@ -142,7 +149,7 @@ pub use legacy::{LegacyImport, SkipReason, SkippedObject, load_legacy_v4};
 pub use lint::{LintCode, LintFinding, LintOptions, LintReport, LintSeverity, lint_document};
 pub use math::{Aabb, Affine2, Transform2D, Vec2};
 pub use ops::{
-    AddFlow, AddObject, AddObjectsBatch, AlignKind, AlignObjectIds, AlignObjects, AlignPathPoints,
+    ActiveScaleSnap, AddFlow, AddObject, AddObjectsBatch, AlignKind, AlignObjectIds, AlignObjects, AlignPathPoints,
     AlignTarget, ApplyPayloads, ApplyTransforms, AssignComicPanelImages, Cardinal, CommittedEdit,
     ConnectSockets, ConvertSvgToPaths, ConvertTextToPaths, CopyFilesRuntimePatch, DeleteObjectIds,
     DeleteObjects, DeletePathPoints, DeletePathPointsResult, DeletePointsOutcome,

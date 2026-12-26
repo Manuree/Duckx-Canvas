@@ -428,7 +428,7 @@ impl Editor {
             let edge_opacity = ScrollEdgeOpacity::vertical(
                 &self.custom_png.grid_scroll,
                 theme,
-                SurfaceKind::Floating,
+                SurfaceKind::Panel,
             );
             let is_collapsed = !search_active && collapsed.contains(&group.name);
             let group_name_toggle = group.name.clone();

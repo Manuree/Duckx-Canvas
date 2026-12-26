@@ -93,6 +93,11 @@ impl AiProvidersUiState {
     pub(crate) fn refresh_plugins(&mut self) {
         self.plugin_config = PluginConfig::load();
         self.installed_plugins = discover_default_plugins(&self.plugin_config);
+        self.plugin_load_errors.retain(|id, _| {
+            self.installed_plugins
+                .iter()
+                .any(|p| p.manifest.id.eq_ignore_ascii_case(id))
+        });
         self.plugin_nodes = self
             .plugin_schema_cache
             .collect_enabled_nodes(&self.installed_plugins);

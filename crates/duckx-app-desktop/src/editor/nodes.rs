@@ -340,6 +340,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) output_popover: Option<(ObjectId, OutputPopoverKind)>,
     pub(crate) color_ramp_selected_stop: HashMap<ObjectId, usize>,
     pub(crate) color_ramp_tools_popover: Option<ObjectId>,
+    pub(crate) model_info_popover: Option<ObjectId>,
     pub(crate) output_place: Option<OutputImagePlace>,
     /// Selected node(s) armed for Duplicate with Wire. The ghosts follow the
     /// cursor until a click places the copies and reconnects their wires.
@@ -366,6 +367,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) fill_stroke_cache: HashMap<ObjectId, u64>,
     pub(crate) fill_stroke_status: HashMap<ObjectId, String>,
     pub(crate) node_errors: HashMap<ObjectId, String>,
+    pub(crate) scope_telemetry: HashMap<ObjectId, Arc<duckx_render::NodeScopeTelemetry>>,
     pub(crate) last_sync_epoch: Option<u64>,
     pub(crate) has_any_node: bool,
     pub(crate) suppress_initial_eval: bool,
@@ -427,6 +429,7 @@ impl NodeRuntimeState {
             output_popover: None,
             color_ramp_selected_stop: HashMap::new(),
             color_ramp_tools_popover: None,
+            model_info_popover: None,
             output_place: None,
             wire_duplicate: None,
             flow: NodeConnectFlow::Idle,
@@ -446,6 +449,7 @@ impl NodeRuntimeState {
             fill_stroke_cache: HashMap::new(),
             fill_stroke_status: HashMap::new(),
             node_errors: HashMap::new(),
+            scope_telemetry: HashMap::new(),
             last_sync_epoch: None,
             has_any_node: false,
             suppress_initial_eval: true,
@@ -462,6 +466,7 @@ impl NodeRuntimeState {
         self.addons_menu_open = false;
         self.output_popover = None;
         self.color_ramp_tools_popover = None;
+        self.model_info_popover = None;
         self.flow.cancel();
         self.picker_cursor = None;
         self.hover_target = None;
@@ -481,6 +486,7 @@ impl NodeRuntimeState {
         self.output_popover = None;
         self.color_ramp_selected_stop.clear();
         self.color_ramp_tools_popover = None;
+        self.model_info_popover = None;
         self.output_place = None;
         self.wire_duplicate = None;
         self.flow.cancel();
@@ -499,6 +505,7 @@ impl NodeRuntimeState {
         self.fill_stroke_cache.clear();
         self.fill_stroke_status.clear();
         self.node_errors.clear();
+        self.scope_telemetry.clear();
         self.last_sync_epoch = None;
         self.has_any_node = false;
         self.suppress_initial_eval = true;
@@ -1074,8 +1081,12 @@ impl Editor {
                     encoded_asset,
                     preview_cache,
                     saved_path,
+                    node_telemetry,
                     elapsed_ms,
                 } => {
+                    for (nid, tel) in node_telemetry {
+                        self.nodes.scope_telemetry.insert(nid, tel);
+                    }
                     if lane == NodeJobLane::Place {
                         self.finish_output_place_job(sink_id, job_id, image, cx);
                         continue;
@@ -2513,6 +2524,7 @@ impl Editor {
             || self.styles.preset_context_menu.take().is_some()
             || self.nodes.output_popover.take().is_some()
             || self.nodes.color_ramp_tools_popover.take().is_some()
+            || self.nodes.model_info_popover.take().is_some()
             || self.nodes.param_context_menu.take().is_some();
         self.nodes.flow.cancel();
 
@@ -2787,6 +2799,7 @@ impl Editor {
             return;
         }
         self.nodes.output_popover = None;
+        self.nodes.model_info_popover = None;
         self.nodes.wire_cut = None;
         self.nodes.hovered_wire = None;
         self.nodes.picker_cursor = cursor;
@@ -2809,6 +2822,7 @@ impl Editor {
             return;
         };
         self.nodes.output_popover = None;
+        self.nodes.model_info_popover = None;
         self.nodes.wire_cut = None;
         self.nodes.hovered_wire = None;
         let out_label = socket_display_label(self.session.document(), source_obj, out_key);
@@ -2924,6 +2938,7 @@ impl Editor {
             return;
         }
         self.nodes.output_popover = None;
+        self.nodes.model_info_popover = None;
         self.nodes.wire_cut = None;
         self.nodes.hovered_wire = None;
         self.nodes.flow.cancel();
@@ -3092,6 +3107,7 @@ impl Editor {
             || self.nodes.param_context_menu.is_some()
             || self.nodes.output_popover.is_some()
             || self.nodes.color_ramp_tools_popover.is_some()
+            || self.nodes.model_info_popover.is_some()
             || self.nodes.place_picker.is_some()
             || self.nodes.wire_move_picker.is_some()
             || self.chrome.settings_open
@@ -3369,6 +3385,46 @@ impl Editor {
                     false,
                     cx,
                 );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_lut_3d_file(
+        &mut self,
+        node_id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(rx) = cx.update(|_, cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Choose 3D LUT (.cube)".into()),
+                })
+            }) else {
+                return;
+            };
+            let path = match picker_outcome(rx.await).map_picked(|paths| paths.into_iter().next()) {
+                PickerOutcome::Picked(path) => path,
+                PickerOutcome::Cancelled => return,
+                PickerOutcome::Failed(message) => {
+                    let _ = this.update(cx, |this, cx| this.report_picker_error(message, cx));
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(Payload::Node(node)) = this.session.document().object_payload(node_id)
+                else {
+                    return;
+                };
+                let NodeParams::Lut3d(mut p) = node.params else {
+                    return;
+                };
+                p.path = path.to_string_lossy().into_owned();
+                this.set_node_params(node_id, NodeParams::Lut3d(p), false, cx);
             });
         })
         .detach();
