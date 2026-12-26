@@ -8,8 +8,8 @@ use gpui::{
     AnyElement, Bounds, CursorStyle, FontWeight, Pixels, Point, SharedString, Styled, div, point,
     px, size,
 };
-use gpui_duckx_primitives::{Icon, to_hsla};
-use gpui_duckx_theme::{Color, Theme, UI_FONT_FAMILY};
+use gpui_duckx_primitives::{Icon, elevation_shadows, to_hsla};
+use gpui_duckx_theme::{Color, Elevation, FrameTier, Theme, UI_FONT_FAMILY};
 
 use crate::canvas::CanvasShape;
 
@@ -210,59 +210,80 @@ impl ScheduledTasksLayout {
         let inner_w = (card_bounds.size.width - border * 2.0).max(px(0.0));
         let inner_h = (card_bounds.size.height - border * 2.0).max(px(0.0));
 
+        let scale = (grid.header_height / 40.0).clamp(0.25, 8.0);
+        let shell_pad = px(4.0 * z * scale);
         let header_h = px(grid.header_height * z).min(inner_h);
-        let axis_h = px(grid.axis_header_height * z).min((inner_h - header_h).max(px(0.0)));
-        let footer_h = px(grid.footer_height * z).min((inner_h - header_h - axis_h).max(px(0.0)));
+        let pill_h = (header_h - shell_pad * 3.0).max(px(16.0 * z));
+        let pill_x = inner_x + shell_pad;
+        let pill_y = inner_y + shell_pad;
+        let pill_w = (inner_w - shell_pad * 2.0).max(px(0.0));
 
-        let padding_x = px(8.0 * z);
+        let table_x = inner_x + shell_pad;
+        let table_y = pill_y + pill_h + shell_pad;
+        let table_w = pill_w;
+        let table_h = (inner_y + inner_h - shell_pad - table_y).max(px(0.0));
+        let tx = table_x + border;
+        let ty = table_y + border;
+        let tw = (table_w - border * 2.0).max(px(0.0));
+        let th = (table_h - border * 2.0).max(px(0.0));
+
+        let axis_h = px(grid.axis_header_height * z).min(th);
+        let footer_h = px(grid.footer_height * z).min((th - axis_h).max(px(0.0)));
+        let footer_inner_h = footer_h;
+
+        let pill_pl = px(8.0 * z * scale);
+        let pill_pr = px(4.0 * z * scale);
+        let icon_w = px(12.0 * z * scale);
+        let small_gap = px(4.0 * z * scale);
         let header_bounds = Bounds {
-            origin: point(inner_x, inner_y),
-            size: size(inner_w, header_h),
+            origin: point(pill_x, pill_y),
+            size: size(pill_w, pill_h),
         };
         let gran_w = px(granularity_button_width_local(
             grid.granularity_label.as_ref(),
             grid.small_font_size,
         ) * z)
-        .min((inner_w - padding_x * 2.0).max(px(0.0)));
-        let gran_h = px(20.0 * z).min(header_h);
+        .min((pill_w - pill_pl - pill_pr).max(px(0.0)));
+        let gran_h = px(20.0 * z).min((pill_h - px(4.0 * z)).max(px(12.0 * z)));
         let granularity_button_bounds = Bounds {
             origin: point(
-                inner_x + inner_w - padding_x - gran_w,
-                inner_y + (header_h - gran_h) * 0.5,
+                pill_x + pill_w - pill_pr - gran_w,
+                pill_y + (pill_h - gran_h) * 0.5,
             ),
             size: size(gran_w, gran_h),
         };
+        let title_x = pill_x + pill_pl + icon_w + small_gap;
         let title_w =
-            (granularity_button_bounds.origin.x - px(8.0 * z) - (inner_x + padding_x)).max(px(0.0));
+            (granularity_button_bounds.origin.x - px(6.0 * z) - title_x).max(px(0.0));
         let title_bounds = Bounds {
-            origin: point(inner_x + padding_x, inner_y),
-            size: size(title_w, (header_h - border).max(px(0.0))),
+            origin: point(title_x, pill_y),
+            size: size(title_w, pill_h),
         };
 
-        let label_w = px(grid.label_col_width * z).min(inner_w);
-        let timeline_x = inner_x + label_w;
-        let timeline_w = (inner_w - label_w).max(px(0.0));
+        let label_w = px(grid.label_col_width * z).min(tw);
+        let timeline_x = tx + label_w;
+        let timeline_w = (tw - label_w).max(px(0.0));
         let axis_bounds = Bounds {
-            origin: point(inner_x, inner_y + header_h),
-            size: size(inner_w, axis_h),
+            origin: point(tx, ty),
+            size: size(tw, axis_h),
         };
         let timeline_viewport_bounds = Bounds {
-            origin: point(timeline_x, inner_y + header_h),
-            size: size(timeline_w, (inner_h - header_h - footer_h).max(px(0.0))),
+            origin: point(timeline_x, ty),
+            size: size(timeline_w, (th - footer_inner_h).max(px(0.0))),
         };
 
-        let footer_y = inner_y + inner_h - footer_h;
+        let footer_y = ty + th - footer_inner_h;
         let footer_bounds = Bounds {
-            origin: point(inner_x, footer_y),
-            size: size(inner_w, footer_h),
+            origin: point(tx, footer_y),
+            size: size(tw, footer_inner_h),
         };
         let add_task_button_bounds = Bounds {
-            origin: point(inner_x, footer_y),
-            size: size(label_w, footer_h),
+            origin: point(tx, footer_y),
+            size: size(label_w, footer_inner_h),
         };
         let scrollbar_track_bounds = Bounds {
             origin: point(timeline_x, footer_y),
-            size: size(timeline_w, footer_h),
+            size: size(timeline_w, footer_inner_h),
         };
 
         let viewport_local = timeline_w.as_f32() / z;
@@ -277,7 +298,7 @@ impl ScheduledTasksLayout {
             let thumb_left = travel * scroll_ratio;
             Bounds {
                 origin: point(timeline_x + thumb_left, footer_y),
-                size: size(thumb_w, footer_h),
+                size: size(thumb_w, footer_inner_h),
             }
         });
 
@@ -292,23 +313,23 @@ impl ScheduledTasksLayout {
         let edge_w_base = px(14.0 * z);
         let del_bar_size = px((grid.small_font_size + 7.0) * z);
 
-        let mut y = inner_y + header_h + axis_h;
+        let mut y = ty + axis_h;
         let mut rows = Vec::with_capacity(grid.tasks.len());
         for task in &grid.tasks {
             let row_h = row_unit_h * task.lane_count.max(1) as f32;
             let row_bounds = Bounds {
-                origin: point(inner_x, y),
-                size: size(inner_w, row_h),
+                origin: point(tx, y),
+                size: size(tw, row_h),
             };
             let label_col_bounds = Bounds {
-                origin: point(inner_x, y),
+                origin: point(tx, y),
                 size: size(label_w, row_h),
             };
             let color_chip_bounds = Bounds {
-                origin: point(inner_x + row_px, y + (row_h - chip_size) * 0.5),
+                origin: point(tx + row_px, y + (row_h - chip_size) * 0.5),
                 size: size(chip_size, chip_size),
             };
-            let del_x = (inner_x + label_w - row_px - del_btn_size).max(inner_x + row_px);
+            let del_x = (tx + label_w - row_px - del_btn_size).max(tx + row_px);
             let delete_button_bounds = Bounds {
                 origin: point(del_x, y + (row_h - del_btn_size) * 0.5),
                 size: size(del_btn_size, del_btn_size),
@@ -523,10 +544,21 @@ pub(crate) fn render_canvas_scheduled_tasks(
     };
     let layout = ScheduledTasksLayout::from_view(card_bounds, grid);
     let z = grid.zoom.max(0.05);
+    let content_scale = (grid.header_height / 40.0).clamp(0.25, 8.0);
+    let scaled_theme = theme.scaled(z * content_scale);
+    let med_radius = px(scaled_theme.frame.radius(FrameTier::Medium));
+    let small_radius = px(scaled_theme.frame.radius(FrameTier::Small));
+    let shell_pad = px(4.0 * z * content_scale);
+    let pill_pl = px(8.0 * z * content_scale);
+    let pill_pr = px(4.0 * z * content_scale);
+    let pill_icon = px(12.0 * z * content_scale);
+    let small_gap = px(4.0 * z * content_scale);
 
-    let outer_bg = to_hsla(theme.modal.bg.with_alpha(theme.modal.opacity));
-    let outer_border = to_hsla(theme.modal.border.with_alpha(theme.modal.border_opacity));
-    let panel_bg = to_hsla(theme.panel.bg.with_alpha(theme.panel.opacity));
+    let outer_bg = to_hsla(theme.panel.bg);
+    let outer_border = to_hsla(theme.border);
+    let field_bg = to_hsla(theme.field.bg);
+    let field_border = to_hsla(theme.field.border);
+    let panel_bg = to_hsla(theme.panel.bg);
     let text_primary = to_hsla(theme.text.primary);
     let text_secondary = to_hsla(theme.text.secondary);
     let accent = to_hsla(theme.accent);
@@ -537,13 +569,8 @@ pub(crate) fn render_canvas_scheduled_tasks(
             .with_alpha(theme.button.hover_bg_opacity),
     );
     let danger_fg = to_hsla(theme.button.danger_fg);
-    let scrollbar_track = to_hsla(
-        theme
-            .panel
-            .border
-            .with_alpha((theme.panel.border_opacity * 0.45).clamp(0.0, 1.0)),
-    );
-    let scrollbar_thumb = to_hsla(theme.text.secondary.with_alpha(0.55));
+    let scrollbar_track = to_hsla(theme.scrollbar.track);
+    let scrollbar_thumb = to_hsla(theme.scrollbar.thumb);
     let on_accent_text = {
         let light_fg = theme.button.danger_hover_fg;
         let dark_fg = theme.text.primary;
@@ -573,35 +600,55 @@ pub(crate) fn render_canvas_scheduled_tasks(
         .bg(outer_bg)
         .border_1()
         .border_color(outer_border)
-        .rounded(shape.corner_radius)
-        .overflow_hidden()
+        .rounded(med_radius)
+        .shadow(elevation_shadows(&scaled_theme, Elevation::Dock))
         .font_family(UI_FONT_FAMILY);
 
     if layout.zoom_collapsed {
-        let collapsed_pad = px(16.0 * z);
         return shell
+            .p(shell_pad)
             .flex()
             .items_center()
             .justify_center()
-            .px(collapsed_pad)
-            .child(if grid.editing_title {
-                div().flex_1().min_w(px(0.0)).into_any_element()
-            } else {
+            .child(
                 div()
-                    .max_w_full()
-                    .text_size(title_font)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(text_primary)
-                    .overflow_x_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(title_text)
-                    .into_any_element()
-            })
+                    .size_full()
+                    .rounded(small_radius)
+                    .bg(field_bg)
+                    .px(pill_pl)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(small_gap)
+                    .overflow_hidden()
+                    .when(pill_icon >= px(4.0), |el| {
+                        el.child(
+                            div().flex_shrink_0().child(
+                                Icon::new("calendar")
+                                    .size(crate::canvas::quantize_canvas_icon_px(pill_icon))
+                                    .color(theme.accent),
+                            ),
+                        )
+                    })
+                    .child(if grid.editing_title {
+                        div().flex_1().min_w(px(0.0)).into_any_element()
+                    } else {
+                        div()
+                            .max_w_full()
+                            .text_size(title_font)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .overflow_x_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(title_text)
+                            .into_any_element()
+                    }),
+            )
             .into_any_element();
     }
 
-    let header_h = layout.header_bounds.size.height;
+    let pill_h = layout.header_bounds.size.height;
     let axis_h = layout.axis_bounds.size.height;
     let footer_h = layout.footer_bounds.size.height;
     let label_col_w = layout.add_task_button_bounds.size.width;
@@ -641,8 +688,10 @@ pub(crate) fn render_canvas_scheduled_tasks(
         .w(gran_w)
         .h(gran_h)
         .px(px(6.0 * z))
-        .rounded(px(4.0 * z))
+        .rounded(small_radius)
         .bg(panel_bg)
+        .border_1()
+        .border_color(field_border)
         .flex()
         .items_center()
         .justify_between()
@@ -675,14 +724,33 @@ pub(crate) fn render_canvas_scheduled_tasks(
     let header_row = div()
         .flex_shrink_0()
         .w_full()
-        .h(header_h)
-        .px(padding_x)
+        .h(pill_h)
+        .pl(pill_pl)
+        .pr(pill_pr)
+        .rounded(small_radius)
+        .bg(field_bg)
         .flex()
         .items_center()
-        .gap(px(8.0 * z))
-        .border_b_1()
-        .border_color(outer_border)
-        .child(title_cell)
+        .gap(px(6.0 * z))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(small_gap)
+                .when(pill_icon >= px(4.0), |el| {
+                    el.child(
+                        div().flex_shrink_0().child(
+                            Icon::new("calendar")
+                                .size(crate::canvas::quantize_canvas_icon_px(pill_icon))
+                                .color(theme.accent),
+                        ),
+                    )
+                })
+                .child(title_cell),
+        )
         .child(granularity_button);
 
     let context_tier_height = if grid.has_context_tier {
@@ -801,6 +869,7 @@ pub(crate) fn render_canvas_scheduled_tasks(
         .w_full()
         .h(axis_h)
         .flex()
+        .bg(field_bg)
         .border_b_1()
         .border_color(outer_border)
         .child(
@@ -1119,6 +1188,7 @@ pub(crate) fn render_canvas_scheduled_tasks(
         .h(footer_h)
         .flex()
         .items_stretch()
+        .bg(field_bg)
         .border_t_1()
         .border_color(outer_border)
         .child(
@@ -1146,18 +1216,34 @@ pub(crate) fn render_canvas_scheduled_tasks(
                 .flex_none()
                 .w(track_w)
                 .h_full()
+                .px(px(2.0 * z))
                 .flex()
                 .items_center()
                 .child(scrollbar_el),
         );
 
+    let table_well = div()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .rounded(small_radius)
+        .border_1()
+        .border_color(field_border)
+        .bg(panel_bg)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(column_header)
+        .child(body)
+        .child(footer);
+
     shell
+        .p(shell_pad)
+        .gap(shell_pad)
         .flex()
         .flex_col()
         .child(header_row)
-        .child(column_header)
-        .child(body)
-        .child(footer)
+        .child(table_well)
         .into_any_element()
 }
 

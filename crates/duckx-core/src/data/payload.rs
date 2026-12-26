@@ -1764,6 +1764,7 @@ pub enum Payload {
     Line(Line),
     Node(crate::data::NodePayload),
     Flow(crate::data::Flow),
+    PluginObject(crate::data::PluginObject),
     Placeholder(Placeholder),
 }
 
@@ -1789,6 +1790,7 @@ impl Payload {
             Payload::Line(line) => line.size(),
             Payload::Node(node) => Vec2::new(node.width, node.height),
             Payload::Flow(_) => Vec2::ZERO,
+            Payload::PluginObject(obj) => Vec2::new(obj.width, obj.height),
             Payload::Placeholder(placeholder) => Vec2::new(placeholder.width, placeholder.height),
         }
     }
@@ -1815,6 +1817,7 @@ impl Payload {
             Payload::Image(image) => Some(image.asset),
             Payload::AnimatedImage(anim) => Some(anim.asset),
             Payload::Svg(svg) => Some(svg.asset),
+            Payload::PluginObject(obj) => obj.cached_asset,
         }
     }
 
@@ -1825,6 +1828,11 @@ impl Payload {
             Payload::AnimatedImage(anim) => f(anim.asset),
             Payload::Svg(svg) => f(svg.asset),
             Payload::ComicGrid(grid) => grid.for_each_asset(f),
+            Payload::PluginObject(obj) => {
+                if let Some(asset) = obj.cached_asset {
+                    f(asset);
+                }
+            }
             Payload::Frame(_)
             | Payload::Group(_)
             | Payload::Path(_)
@@ -1866,6 +1874,7 @@ impl Payload {
             | Payload::Frame(_)
             | Payload::Group(_)
             | Payload::Node(_)
+            | Payload::PluginObject(_)
             | Payload::Placeholder(_) => ResizeMode::FrameBounds,
         }
     }
@@ -1908,6 +1917,7 @@ impl Payload {
             | Payload::AsciiArtboard(_)
             | Payload::ComicGrid(_)
             | Payload::Frame(_)
+            | Payload::PluginObject(_)
             | Payload::Placeholder(_) => Some(DimensionAxes {
                 width: true,
                 height: true,
@@ -1946,6 +1956,7 @@ impl Payload {
             | Payload::Group(_)
             | Payload::Node(_)
             | Payload::Flow(_)
+            | Payload::PluginObject(_)
             | Payload::Placeholder(_) => false,
         }
     }
@@ -1987,6 +1998,10 @@ impl Payload {
             Payload::ComicGrid(_) => Vec2::new(
                 crate::data::ComicGrid::MIN_SIZE,
                 crate::data::ComicGrid::MIN_SIZE,
+            ),
+            Payload::PluginObject(_) => Vec2::new(
+                crate::data::PluginObject::MIN_WIDTH,
+                crate::data::PluginObject::MIN_HEIGHT,
             ),
             Payload::Frame(_) => Vec2::new(
                 crate::data::Frame::MIN_EXTENT,
@@ -2041,6 +2056,7 @@ impl Payload {
             Payload::Frame(frame) => frame.set_frame_size(width, height),
             Payload::Group(group) => group.set_frame_size(width, height),
             Payload::Node(node) => node.set_frame_size(width, height),
+            Payload::PluginObject(obj) => obj.set_frame_size(width, height),
             Payload::Placeholder(placeholder) => {
                 placeholder.width = width.max(MIN_FRAME_EXTENT);
                 placeholder.height = height.max(MIN_FRAME_EXTENT);
@@ -2106,6 +2122,7 @@ impl Payload {
             Payload::ComicGrid(grid) => grid.scale_metrics(factor),
             Payload::Frame(frame) => frame.scale_metrics(factor),
             Payload::Node(node) => node.scale_metrics(factor),
+            Payload::PluginObject(obj) => obj.scale_metrics(factor),
             Payload::Draw(draw) => {
                 scale_border_style(
                     &mut draw.default_width,

@@ -3,36 +3,84 @@
 use std::collections::HashSet;
 
 use duckx_core::{
-    Document, EnsureGroupInterface, ObjectId, Payload, clip_mask_id, edit_scope_chain,
-    group_ancestors, group_members, is_clip_group, is_group, is_node_group,
+    Document, EnsureGroupInterface, ObjectId, Payload, RenameObject, Session, clip_mask_id,
+    edit_scope_chain, group_ancestors, group_members, is_clip_group, is_group, is_node_group,
 };
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, Window, div, point, px,
-    size,
+    AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, Window, div,
+    point, px, size,
 };
 use gpui_duckx::{
-    Button, Column, Density, Elevation, Frame, Icon, Modal, ModalGeometry, Row, SurfaceKind, Theme,
-    chrome_layout,
+    Button, Column, Density, Elevation, Frame, FrameTier, Icon, Modal, ModalGeometry, Row,
+    SurfaceKind, Text as UiText, TextInput, Theme, Tooltip, chrome_layout, to_hsla,
 };
 
 use super::{Editor, object_key};
 
-#[derive(Default)]
 pub(crate) struct GroupLayersState {
     pub(crate) open: bool,
     pub(crate) geometry: Option<ModalGeometry>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<ObjectId>,
+    pub(crate) rename_target: Option<ObjectId>,
+    pub(crate) rename_draft: String,
+    pub(crate) rename_focus: FocusHandle,
 }
 
 impl GroupLayersState {
+    pub(crate) fn new(rename_focus: FocusHandle) -> Self {
+        Self {
+            open: false,
+            geometry: None,
+            scroll: ScrollHandle::new(),
+            expanded: HashSet::new(),
+            rename_target: None,
+            rename_draft: String::new(),
+            rename_focus,
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         self.open = false;
         self.expanded.clear();
+        self.rename_target = None;
+        self.rename_draft.clear();
     }
 
-    pub(crate) fn close_popovers(&mut self) {}
+    pub(crate) fn close_popovers(&mut self) {
+        self.rename_target = None;
+        self.rename_draft.clear();
+    }
+}
+
+pub(crate) fn is_bar_renamable_object(document: &Document, id: ObjectId) -> bool {
+    matches!(
+        document.object_payload_ref(id),
+        Some(Payload::Group(_) | Payload::Image(_) | Payload::AnimatedImage(_))
+    )
+}
+
+pub(crate) fn apply_object_bar_rename(session: &mut Session, id: ObjectId, draft: &str) -> bool {
+    if !is_bar_renamable_object(session.document(), id) {
+        return false;
+    }
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(current) = session.document().object(id).map(|o| o.name()) else {
+        return false;
+    };
+    if trimmed == current {
+        return false;
+    }
+    session
+        .exec(RenameObject {
+            id,
+            name: trimmed.to_string(),
+        })
+        .is_done()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +120,7 @@ pub(crate) fn layer_display_label(document: &Document, id: ObjectId) -> String {
         Some(Payload::CodeBlock(_)) => "Code".to_string(),
         Some(Payload::Markdown(_)) => "Markdown".to_string(),
         Some(Payload::Bookmark(_)) => "Bookmark".to_string(),
+        Some(Payload::PluginObject(obj)) => obj.display_title().to_string(),
         Some(Payload::TodoList(_)) => "Todo List".to_string(),
         Some(Payload::ScheduledTasks(_)) => "Scheduled Tasks".to_string(),
         Some(Payload::AsciiArtboard(_)) => "Ascii Artboard".to_string(),
@@ -102,6 +151,7 @@ fn layer_icon(document: &Document, id: ObjectId, is_mask: bool) -> &'static str 
         Some(Payload::CodeBlock(_)) => "code",
         Some(Payload::Markdown(_)) => "markdown",
         Some(Payload::Bookmark(_)) => "bookmark",
+        Some(Payload::PluginObject(_)) => "puzzle",
         Some(Payload::TodoList(_)) => "checklist",
         Some(Payload::ScheduledTasks(_)) => "calendar",
         Some(Payload::AsciiArtboard(_)) => "terminal-2",
@@ -255,6 +305,179 @@ impl Editor {
             cx.notify();
         } else {
             self.open_group_layers(focus_group, cx);
+        }
+    }
+
+    pub(crate) fn begin_object_bar_name_edit(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active_modal().is_some() {
+            return;
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        if !is_bar_renamable_object(self.session.document(), id) {
+            return;
+        }
+        if self.session.selection().len() != 1 || self.session.selection().active() != Some(id) {
+            self.session.select_only(id);
+        }
+        if matches!(
+            self.session.document().object_payload_ref(id),
+            Some(Payload::Image(_) | Payload::AnimatedImage(_))
+        ) {
+            self.chrome.assets_open = true;
+        }
+        self.close_transient_popovers();
+        self.group_layers.rename_draft = self
+            .session
+            .document()
+            .object(id)
+            .map(|o| o.name().to_string())
+            .unwrap_or_default();
+        self.group_layers.rename_target = Some(id);
+        let focus = self.group_layers.rename_focus.clone();
+        window.defer(cx, move |window, cx| {
+            focus.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_object_bar_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        refocus_canvas: bool,
+    ) {
+        let Some(id) = self.group_layers.rename_target.take() else {
+            return;
+        };
+        let draft = std::mem::take(&mut self.group_layers.rename_draft);
+        apply_object_bar_rename(&mut self.session, id, &draft);
+        if refocus_canvas {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_object_bar_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.group_layers.rename_target.take().is_some() {
+            self.group_layers.rename_draft.clear();
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn object_info_name_editor(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = self.session.context().selection().active()?;
+        let payload = self.session.document().object_payload_ref(id)?;
+        let placeholder = match payload {
+            Payload::Image(_) => "Image",
+            Payload::AnimatedImage(_) => "Animation",
+            _ => return None,
+        };
+        let editing = self.group_layers.rename_target == Some(id);
+        let view = cx.entity();
+        if editing {
+            let draft = self.group_layers.rename_draft.clone();
+            let focus = self.group_layers.rename_focus.clone();
+            Some(
+                TextInput::new(
+                    SharedString::from(format!("object-info-name-input-{}", id.index())),
+                    draft,
+                )
+                .placeholder(placeholder)
+                .compact()
+                .focus_handle(focus)
+                .select_all_on_focus(true)
+                .on_change({
+                    let view = view.clone();
+                    move |next, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.group_layers.rename_draft = next;
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_submit({
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.commit_object_bar_rename(window, cx, true);
+                        });
+                    }
+                })
+                .on_blur({
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.commit_object_bar_rename(window, cx, false);
+                        });
+                    }
+                })
+                .on_escape(move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.cancel_object_bar_rename(window, cx);
+                    });
+                })
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element(),
+            )
+        } else {
+            let display_name = layer_display_label(self.session.document(), id);
+            let hover_bg = to_hsla(theme.button_hover_bg());
+            let tip_theme = theme.clone();
+            let sizes = theme.control_sizes(density);
+            Some(
+                div()
+                    .id(SharedString::from(format!("object-info-name-{}", id.index())))
+                    .w_full()
+                    .min_w_0()
+                    .h(px(sizes.button_sm))
+                    .px(px(sizes.inset_x_compact))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded(px(theme.frame.radius(FrameTier::Small)))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| {
+                            this.begin_object_bar_name_edit(id, window, cx);
+                        });
+                    })
+                    .tooltip(move |_, cx| {
+                        Tooltip::new("Rename image")
+                            .description("F2")
+                            .theme(tip_theme.clone())
+                            .density(density)
+                            .into_view(cx)
+                    })
+                    .child(
+                        UiText::new(display_name)
+                            .xs()
+                            .primary()
+                            .truncate()
+                            .theme(theme.clone()),
+                    )
+                    .into_any_element(),
+            )
         }
     }
 
@@ -842,6 +1065,82 @@ mod tests {
                 (a, 2, false, false),
                 (c, 1, false, false),
             ]
+        );
+    }
+
+    #[test]
+    fn apply_object_bar_rename_supports_groups_and_images() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add a");
+        };
+        let OpResult::Done(b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Path(VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add b");
+        };
+        let OpResult::Done(group_id) = session.exec(GroupObjects { ids: vec![a, b] }) else {
+            panic!("group");
+        };
+        assert_eq!(layer_display_label(session.document(), group_id), "Group");
+        let len_before = session.history().len();
+
+        assert!(apply_object_bar_rename(
+            &mut session,
+            group_id,
+            "  Header Card  "
+        ));
+        assert_eq!(
+            layer_display_label(session.document(), group_id),
+            "Header Card"
+        );
+        assert_eq!(session.history().len(), len_before + 1);
+
+        assert!(!apply_object_bar_rename(&mut session, group_id, "Header Card"));
+        assert!(!apply_object_bar_rename(&mut session, group_id, "   "));
+        assert_eq!(session.history().len(), len_before + 1);
+
+        assert!(session.undo());
+        assert_eq!(layer_display_label(session.document(), group_id), "Group");
+
+        let OpResult::Done(img_id) = session.exec(AddObject {
+            name: "IMG_001.png".into(),
+            object: NewObject::Image {
+                width: 64.0,
+                height: 64.0,
+                bytes: vec![1, 2, 3, 4],
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let img_len = session.history().len();
+        assert!(apply_object_bar_rename(&mut session, img_id, "  Hero Banner  "));
+        assert_eq!(
+            layer_display_label(session.document(), img_id),
+            "Hero Banner"
+        );
+        assert_eq!(
+            duckx_core::format_object_reference("board.duckx", session.document(), img_id)
+                .as_deref(),
+            Some("board.duckx/Hero Banner")
+        );
+        assert!(!apply_object_bar_rename(&mut session, img_id, "Hero Banner"));
+        assert!(!apply_object_bar_rename(&mut session, img_id, ""));
+        assert_eq!(session.history().len(), img_len + 1);
+        assert!(session.undo());
+        assert_eq!(
+            layer_display_label(session.document(), img_id),
+            "IMG_001.png"
         );
     }
 }

@@ -4,8 +4,9 @@ Duckx Canvas itself is licensed under the **Apache License, Version 2.0** (Apach
 Duckx Canvas also uses the third-party works listed below. Each remains under its own license, and none of them is
 relicensed by the Apache-2.0.
 
-Release packages must include this file plus the full license texts referenced here. Adding these notice files to the
-Windows zip (`duckx-canvas-windows-x64.zip`) is planned for **v0.5.4**; the current packaging script does not add them.
+Release packages must include this file plus the full license texts referenced here. `scripts/package-windows.ps1`
+bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `THIRD_PARTY_LICENSES.md` into both Windows release archives
+(`duckx-canvas-windows-x64.zip` and `duckx-cli-windows-x64.zip`).
 
 ## Contents
 
@@ -498,9 +499,8 @@ HierText dataset by Google Research. Licensed under CC BY-SA 4.0."
 
 ### Built-in Python Add-ons & user-supplied AI models
 
-- **Lotus Depth (`built-in-plugins/lotus_depth/`)** — Architecture configuration (`UNet2DConditionModel`, `AutoencoderKL`), task embedding formula, and inlined empty-prompt text embedding are derived from **Lotus** ([EnVision-Research/Lotus](https://github.com/EnVision-Research/Lotus), [jingheya/lotus-depth-d-v1-1](https://huggingface.co/jingheya/lotus-depth-d-v1-1)), licensed under **Apache-2.0**.
-- **User-supplied AI model weights** (e.g. `lotus-depth-d-v1-1.safetensors`, Apache-2.0; `vae-ft-mse-840000-ema-pruned`, MIT) are **not bundled** and **never auto-downloaded** by Duckx Canvas. Users obtain them manually from their upstream sources.
-- **Optional Python packages** (`torch`, `diffusers`, `safetensors`, `pillow`, `numpy` — BSD-3-Clause / Apache-2.0 / MIT-CMU) are **not bundled** with the app and are installed into the user's local Python virtual environment only when triggered by the user.
+- **User-supplied AI model weights** (e.g. `.safetensors`, `.ckpt`, `.pt`) are **not bundled** and **never auto-downloaded** by Duckx Canvas. Users obtain them manually from their upstream sources and place them under `models/`.
+- **Optional Python packages** (declared by add-on `requirements.txt`, such as `torch`, `diffusers`, `safetensors`, `pillow`, `numpy`) are **not bundled** with the app and are installed into the user's local Python virtual environment only when triggered by the user.
 
 ## 4. Full license texts
 

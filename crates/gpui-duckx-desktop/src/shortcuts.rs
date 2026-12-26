@@ -173,8 +173,7 @@ fn category_icon(category: &str) -> &'static str {
 fn normalize_key_token(token: &str) -> String {
     token
         .replace("cmd", "ctrl")
-        .replace('+', " ")
-        .replace('/', " ")
+        .replace(['+', '/'], " ")
 }
 
 /// Returns `true` when every whitespace-separated token in `query` matches the

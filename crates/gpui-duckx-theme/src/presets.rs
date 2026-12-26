@@ -164,7 +164,7 @@ pub(crate) fn scan_themes_dir(dir: &Path) -> (Vec<LoadedBuiltin>, Vec<BuiltinSca
         found.push((stem.to_string(), path));
     }
 
-    found.sort_by(|a, b| builtin_order_key(&a.0).cmp(&builtin_order_key(&b.0)));
+    found.sort_by_key(|a| builtin_order_key(&a.0));
 
     let mut loaded = Vec::new();
     for (stem, path) in found {

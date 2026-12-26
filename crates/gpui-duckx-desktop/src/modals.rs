@@ -1167,6 +1167,7 @@ impl AssetEntry {
 pub struct AssetsPanel {
     active_tab: AssetsTab,
     object_rows: Vec<(SharedString, SharedString)>,
+    object_name_editor: Option<AnyElement>,
     object_tags: Vec<SharedString>,
     items: Vec<AssetEntry>,
     selected: Option<SharedString>,
@@ -1187,6 +1188,7 @@ impl AssetsPanel {
         Self {
             active_tab,
             object_rows: Vec::new(),
+            object_name_editor: None,
             object_tags: Vec::new(),
             items: Vec::new(),
             selected: None,
@@ -1220,6 +1222,12 @@ impl AssetsPanel {
         tags: impl IntoIterator<Item = impl Into<SharedString>>,
     ) -> Self {
         self.object_tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Optional custom element rendered as the value of the `"Name"` row in Object Info.
+    pub fn object_name_editor(mut self, editor: impl IntoElement) -> Self {
+        self.object_name_editor = Some(editor.into_any_element());
         self
     }
 
@@ -1402,8 +1410,21 @@ impl RenderOnce for AssetsPanel {
                     .child(close),
             );
         if !self.object_rows.is_empty() {
+            let mut name_editor = self.object_name_editor;
             details = details.child(div().w_full().flex().flex_col().gap(row_gap).children(
                 self.object_rows.into_iter().map(|(label, value)| {
+                    let value_el = if label.as_ref() == "Name"
+                        && let Some(editor) = name_editor.take()
+                    {
+                        editor
+                    } else {
+                        Text::new(value)
+                            .xs()
+                            .primary()
+                            .truncate()
+                            .theme(theme.clone())
+                            .into_any_element()
+                    };
                     div()
                         .w_full()
                         .flex()
@@ -1412,15 +1433,7 @@ impl RenderOnce for AssetsPanel {
                         .justify_between()
                         .gap(row_gap)
                         .child(Text::new(label).xs().muted().nowrap().theme(theme.clone()))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Text::new(value)
-                                    .xs()
-                                    .primary()
-                                    .truncate()
-                                    .theme(theme.clone()),
-                            ),
-                        )
+                        .child(div().flex_1().min_w_0().child(value_el))
                 }),
             ));
         }

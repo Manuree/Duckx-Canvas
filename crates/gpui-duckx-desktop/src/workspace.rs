@@ -918,6 +918,7 @@ impl RenderOnce for CanvasWorkspace {
         let title_pill_left = window.use_state::<Option<f32>>(cx, |_, _| None);
         let actions_right = window.use_state::<Option<f32>>(cx, |_, _| None);
         let recent_overflow_open = window.use_state(cx, |_, _| false);
+        let save_menu_open = window.use_state(cx, |_, _| false);
         let title_pill_left_val = *title_pill_left.read(cx);
         let actions_right_val = *actions_right.read(cx);
         let dock_w =
@@ -1023,6 +1024,8 @@ impl RenderOnce for CanvasWorkspace {
                 self.on_new.clone(),
                 self.on_open.clone(),
                 self.on_save.clone(),
+                self.on_save_as.clone(),
+                save_menu_open,
                 visible_recent,
                 shown_recent_count,
                 overflow_pill_width,
@@ -1721,6 +1724,8 @@ fn title_bar_leading(
     on_new: Option<RcAction>,
     on_open: Option<RcAction>,
     on_save: Option<RcAction>,
+    on_save_as: Option<RcAction>,
+    save_menu_open: Entity<bool>,
     recent_files: Vec<RecentDocumentEntry>,
     shown_recent_count: usize,
     overflow_pill_width: f32,
@@ -1771,17 +1776,67 @@ fn title_bar_leading(
         if let Some(cb) = on_open {
             open_btn = open_btn.on_click(move |w, cx| cb(w, cx));
         }
+        let save_is_open = *save_menu_open.read(cx);
         let mut save_btn = Button::icon_square("device-floppy")
             .id("canvas-save")
             .small()
             .icon_variant(IconVariant::Filled)
-            .tooltip("Save")
-            .tooltip_shortcut("Ctrl+S")
             .theme(theme.clone())
             .density(density);
-        if let Some(cb) = on_save {
-            save_btn = save_btn.on_click(move |w, cx| cb(w, cx));
+        if !save_is_open {
+            save_btn = save_btn.tooltip("Save").tooltip_shortcut("Ctrl+S");
         }
+        {
+            let toggle = save_menu_open.clone();
+            save_btn = save_btn.on_click(move |_, cx| {
+                toggle.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                });
+            });
+        }
+        let save_items = vec![
+            SubmenuItem::Action(
+                SubmenuAction::new("save", "Save")
+                    .icon("device-floppy")
+                    .shortcut("Ctrl+S"),
+            ),
+            SubmenuItem::Action(
+                SubmenuAction::new("save-as", "Save As…")
+                    .icon("device-floppy")
+                    .shortcut("Ctrl+Shift+S"),
+            ),
+        ];
+        let close_on_select = save_menu_open.clone();
+        let close_on_dismiss = save_menu_open.clone();
+        let save_menu = Submenu::new("canvas-save-menu", save_items)
+            .trigger(save_btn)
+            .placement(PopoverPlacement::BottomLeft)
+            .open(save_is_open)
+            .on_select(move |id, window, cx| {
+                close_on_select.update(cx, |open, cx| {
+                    *open = false;
+                    cx.notify();
+                });
+                let target = if id.as_ref() == "save-as" {
+                    &on_save_as
+                } else {
+                    &on_save
+                };
+                if let Some(cb) = target {
+                    cb(window, cx);
+                }
+            })
+            .on_close(move |_, cx| {
+                close_on_dismiss.update(cx, |open, cx| {
+                    if *open {
+                        *open = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .theme(theme.clone())
+            .density(density);
         let buttons = Frame::small()
             .transparent()
             .row()
@@ -1790,7 +1845,7 @@ fn title_bar_leading(
             .density(density)
             .child(new_btn)
             .child(open_btn)
-            .child(save_btn);
+            .child(save_menu);
         cluster = cluster.child(with_presence_motion(
             buttons,
             "ws-file-drawer-motion",

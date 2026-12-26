@@ -1422,7 +1422,7 @@ pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
-        Payload::Svg(_) | Payload::Group(_) => Cow::Borrowed(OBJECT_OUT),
+        Payload::Svg(_) | Payload::Group(_) | Payload::PluginObject(_) => Cow::Borrowed(OBJECT_OUT),
         Payload::AnimatedImage(_) | Payload::Frame(_) | Payload::Flow(_) => Cow::Borrowed(&[]),
         Payload::Node(node) => node_socket_defs(&node.params),
         Payload::Placeholder(_) => Cow::Borrowed(PLACEHOLDER_SOCKETS),

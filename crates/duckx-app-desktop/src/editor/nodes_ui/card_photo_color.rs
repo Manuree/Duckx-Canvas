@@ -10,7 +10,8 @@ use gpui::{
     InteractiveElement, MouseButton, ParentElement, SharedString, Styled, div, px,
 };
 use gpui_duckx::{
-    Button, Color, ColorWheel, FrameTier, NodeCard, NodeField, SegmentedOption, to_hsla,
+    Button, Color, ColorWheel, FrameTier, NodeCard, NodeField, SegmentedOption,
+    Text as UiText, Tooltip, to_hsla,
 };
 
 use super::{Editor, NodeCardParamCtx, effective_scalar_input};
@@ -68,28 +69,34 @@ impl Editor {
             NodeParams::ColorMixer(p) => {
                 let p = *p;
                 let active = p.active_band;
+                let min_swatch = (14.0 * ui_scale).max(12.0);
                 let swatch_d = (20.0 * ui_scale)
                     .min(
                         ((inner_w - 7.0 * (3.0 * ctx.zoom).max(1.0)) / 8.0)
                             .floor()
-                            .max(8.0),
+                            .max(min_swatch),
                     )
-                    .max(8.0);
-                let dot_d = (swatch_d * 0.3).clamp(2.5, 8.0);
+                    .max(min_swatch);
+                let dot_d = (swatch_d * 0.3).clamp(3.0, 8.0);
                 let mut band_row = div()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px((2.0 * ui_scale).max(1.0)))
                     .py(px(2.0 * ui_scale));
 
                 for band in ColorBand::ALL {
                     let is_active = band == active;
                     let is_modified = !p.bands[band.index()].is_zero();
                     let col = band_color(band);
+                    let tip_label = SharedString::from(band.label());
+                    let tip_theme = ctx.theme.clone();
+                    let tip_density = ctx.density;
                     let v = view.clone();
                     let btn = div()
                         .id(SharedString::from(format!(
@@ -102,6 +109,12 @@ impl Editor {
                         .items_center()
                         .gap(px(3.0 * ui_scale))
                         .cursor_pointer()
+                        .tooltip(move |_, cx| {
+                            Tooltip::new(tip_label.clone())
+                                .theme(tip_theme.clone())
+                                .density(tip_density)
+                                .into_view(cx)
+                        })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
                             let mut next = p;
@@ -145,7 +158,29 @@ impl Editor {
                     band_row = band_row.child(btn);
                 }
 
-                card = card.child(NodeField::custom("mixer_bands", band_row));
+                let active_label = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0 * ui_scale))
+                    .child(
+                        div()
+                            .w(px(8.0 * ui_scale))
+                            .h(px(8.0 * ui_scale))
+                            .rounded_full()
+                            .bg(to_hsla(band_color(active))),
+                    )
+                    .child(
+                        UiText::new(active.label())
+                            .xs()
+                            .medium()
+                            .theme(scaled_theme.clone()),
+                    );
+
+                card = card
+                    .child(NodeField::custom("mixer_bands", band_row))
+                    .child(NodeField::custom("mixer_active_band", active_label));
 
                 let cur = p.bands[active.index()];
                 let prev_b = ColorBand::ALL[(active.index() + 7) % 8];

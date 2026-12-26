@@ -857,8 +857,18 @@ impl Editor {
                     None => false,
                 }
             }
-            Payload::ComicGrid(_) => {
+            Payload::ComicGrid(grid) => {
+                let hit_leaf = self.session.document().object(id).and_then(|object| {
+                    let local = crate::project::screen_to_comic_local(
+                        &grid,
+                        object.transform(),
+                        self.session.context().viewport(),
+                        at,
+                    );
+                    grid.hit_leaf_id(local)
+                });
                 self.enter_comic_edit_mode(id);
+                self.comic.selected_leaf = hit_leaf;
                 self.focus.focus(window, cx);
                 cx.notify();
                 true

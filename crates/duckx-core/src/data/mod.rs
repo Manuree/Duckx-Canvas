@@ -22,6 +22,7 @@ mod object;
 pub(crate) use object::new_object_key;
 mod payload;
 mod photo_nodes;
+mod plugin_object;
 mod scheduled_tasks;
 mod spatial;
 mod state;
@@ -60,9 +61,9 @@ pub use document_block::{
     sanitize_markdown_filename,
 };
 pub use flow::{
-    Compass4, Compass8, FLOW_HIT_TOLERANCE, Flow, FlowAnchor, FlowAnchorMode, FlowEnd,
-    FlowEndpoint, FlowGeometry, FlowPointer, FlowSide, flow_target_corners, flow_target_edge_point,
-    flow_target_ports, flow_target_uv,
+    Compass4, Compass8, FLOW_HIT_TOLERANCE, Flow, FlowAnchor, FlowAnchorMode, FlowDirection,
+    FlowEnd, FlowEndpoint, FlowGeometry, FlowPointer, FlowSide, flow_target_corners,
+    flow_target_edge_point, flow_target_ports, flow_target_uv,
 };
 pub use frame::{
     Frame, FrameSource, expand_frame_members, frame_members, frames_fully_containing, is_frame,
@@ -122,6 +123,7 @@ pub use photo_nodes::{
     VignetteParams, WhiteBalanceParams, build_curve_lut, default_curve_points,
     evaluate_monotone_spline, is_identity_curve, sanitize_curve_points,
 };
+pub use plugin_object::PluginObject;
 pub use scheduled_tasks::{
     ALL_TIME_GRANULARITIES, ScheduledBar, ScheduledTask, ScheduledTasks, TimeColumn,
     TimeColumnGroup, TimeGranularity, assign_bar_lanes, column_group_label, column_tick_label,

@@ -486,8 +486,324 @@ fn convert_usvg_path(
     ))
 }
 
+/// Output of exporting document objects to SVG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgExportOutput {
+    pub svg: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Returns `true` if `payload` can participate in SVG export directly or as a container.
+pub fn is_svg_exportable_payload(payload: &duckx_core::Payload) -> bool {
+    matches!(
+        payload,
+        duckx_core::Payload::Path(_)
+            | duckx_core::Payload::Svg(_)
+            | duckx_core::Payload::Line(_)
+            | duckx_core::Payload::Draw(_)
+            | duckx_core::Payload::Group(_)
+    )
+}
+
+/// Returns `true` if expanding `ids` produces at least one SVG-exportable leaf object
+/// (`Path`, `Svg`, `Line`, or `Draw`).
+pub fn can_export_objects_to_svg(
+    document: &duckx_core::Document,
+    ids: &[duckx_core::ObjectId],
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    for &id in ids {
+        if object_has_svg_leaf(document, id, &mut visited) {
+            return true;
+        }
+    }
+    false
+}
+
+fn object_has_svg_leaf(
+    document: &duckx_core::Document,
+    id: duckx_core::ObjectId,
+    visited: &mut std::collections::HashSet<duckx_core::ObjectId>,
+) -> bool {
+    let Some(payload) = document.object_payload_ref(id) else {
+        return false;
+    };
+    match payload {
+        duckx_core::Payload::Path(_)
+        | duckx_core::Payload::Svg(_)
+        | duckx_core::Payload::Line(_)
+        | duckx_core::Payload::Draw(_) => true,
+        duckx_core::Payload::Group(_) => {
+            if !visited.insert(id) {
+                return false;
+            }
+            duckx_core::group_members(document, id)
+                .into_iter()
+                .any(|m| object_has_svg_leaf(document, m, visited))
+        }
+        duckx_core::Payload::Frame(_) => {
+            if !visited.insert(id) {
+                return false;
+            }
+            duckx_core::frame_members(document, id)
+                .into_iter()
+                .any(|m| object_has_svg_leaf(document, m, visited))
+        }
+        _ => false,
+    }
+}
+
+/// Exports selected document objects (or all root objects when `target_ids` is empty)
+/// as a standalone SVG document.
+///
+/// Group members store world transforms directly on each member object in Duckx, so parent
+/// group transforms are never composed when descending into groups.
+pub fn export_document_objects_to_svg(
+    document: &duckx_core::Document,
+    target_ids: &[duckx_core::ObjectId],
+    padding: f32,
+    background: Option<Rgba>,
+) -> Result<SvgExportOutput, String> {
+    use std::collections::HashSet;
+
+    let raw_ids: Vec<duckx_core::ObjectId> = if target_ids.is_empty() {
+        document.stack_order()
+    } else {
+        target_ids.to_vec()
+    };
+
+    let mut expanded: Vec<duckx_core::ObjectId> = Vec::new();
+    let mut seen = HashSet::new();
+    for id in raw_ids {
+        if seen.insert(id) {
+            expanded.push(id);
+        }
+        if duckx_core::is_frame(document, id) {
+            for member in duckx_core::frame_members(document, id) {
+                if seen.insert(member) {
+                    expanded.push(member);
+                }
+            }
+        }
+    }
+
+    let candidate_set: HashSet<duckx_core::ObjectId> = expanded.iter().copied().collect();
+    let mut entries: Vec<(i32, u32, u32, duckx_core::ObjectId)> = Vec::new();
+    for id in expanded {
+        if duckx_core::group_ancestors(document, id)
+            .into_iter()
+            .any(|ancestor| candidate_set.contains(&ancestor))
+        {
+            continue;
+        }
+        let Some(obj) = document.object(id) else {
+            continue;
+        };
+        let Some(payload) = document.object_payload_ref(id) else {
+            continue;
+        };
+        if !is_svg_exportable_payload(payload) {
+            continue;
+        }
+        entries.push((obj.z_index(), id.index(), id.generation(), id));
+    }
+    entries.sort_by_key(|&(z, idx, generation, _)| (z, idx, generation));
+    let resolved: Vec<duckx_core::ObjectId> = entries.into_iter().map(|(_, _, _, id)| id).collect();
+
+    if resolved.is_empty() {
+        return Err("No SVG-exportable vector objects found".to_string());
+    }
+
+    let pad = if padding.is_finite() {
+        padding.max(0.0)
+    } else {
+        0.0
+    };
+    let has_bg = background.is_some_and(|c| c.a > 0.001);
+
+    // Single raw SVG passthrough preserves gradients, clipPaths, filters, etc.
+    if resolved.len() == 1
+        && pad == 0.0
+        && !has_bg
+        && let Some(duckx_core::Payload::Svg(svg)) = document.object_payload_ref(resolved[0])
+        && svg.preserve_colors
+        && let Some(bytes) = document.asset_bytes(svg.asset)
+        && let Some((w, h)) = svg_intrinsic_size(&bytes)
+        && let Ok(raw_utf8) = std::str::from_utf8(&bytes)
+    {
+        return Ok(SvgExportOutput {
+            svg: raw_utf8.to_string(),
+            width: w,
+            height: h,
+        });
+    }
+
+    let mut items: Vec<(VectorPath, Transform2D)> = Vec::new();
+    let mut visited = HashSet::new();
+    for id in resolved {
+        collect_svg_export_items(document, id, &mut visited, &mut items)?;
+    }
+
+    if items.is_empty() {
+        return Err("No SVG-exportable vector objects found".to_string());
+    }
+
+    Ok(vector_paths_to_svg_with_options(&items, pad, background))
+}
+
+fn collect_svg_export_items(
+    document: &duckx_core::Document,
+    id: duckx_core::ObjectId,
+    visited: &mut std::collections::HashSet<duckx_core::ObjectId>,
+    out: &mut Vec<(VectorPath, Transform2D)>,
+) -> Result<(), String> {
+    let Some(obj) = document.object(id) else {
+        return Ok(());
+    };
+    let transform = obj.transform();
+    let Some(payload) = document.object_payload_ref(id) else {
+        return Ok(());
+    };
+    match payload {
+        duckx_core::Payload::Path(path) => {
+            out.push((path.clone(), transform));
+        }
+        duckx_core::Payload::Svg(svg) => {
+            let Some(bytes) = document.asset_bytes(svg.asset) else {
+                return Err("SVG asset data missing".to_string());
+            };
+            let tint = (!svg.preserve_colors).then_some(svg.color);
+            let imported = svg_to_vector_in_world(&bytes, svg.width, svg.height, transform, tint)?;
+            for (_, vp, xf) in imported.items {
+                out.push((vp, xf));
+            }
+        }
+        duckx_core::Payload::Line(line) => {
+            push_line_as_svg_paths(line, transform, out);
+        }
+        duckx_core::Payload::Draw(draw) => {
+            push_draw_as_svg_paths(draw, transform, out);
+        }
+        duckx_core::Payload::Group(_) => {
+            if !visited.insert(id) {
+                return Ok(());
+            }
+            for member in duckx_core::group_members(document, id) {
+                collect_svg_export_items(document, member, visited, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn push_line_as_svg_paths(
+    line: &duckx_core::Line,
+    transform: Transform2D,
+    out: &mut Vec<(VectorPath, Transform2D)>,
+) {
+    let affine = transform.to_affine(line.size());
+    let p_from = affine * Point::new(f64::from(line.from.x), f64::from(line.from.y));
+    let p_to = affine * Point::new(f64::from(line.to.x), f64::from(line.to.y));
+    let from = Vec2::new(p_from.x as f32, p_from.y as f32);
+    let to = Vec2::new(p_to.x as f32, p_to.y as f32);
+
+    let mut path = VectorPath::from_parts(
+        vec![
+            duckx_core::PathPoint::corner(from),
+            duckx_core::PathPoint::corner(to),
+        ],
+        false,
+    );
+    path.fill = Some(Rgba::TRANSPARENT);
+    path.stroke = line.stroke;
+    path.stroke_width = line.stroke_width;
+    path.stroke_cap = StrokeCap::Round;
+    path.stroke_join = StrokeJoin::Round;
+    path.border_dashed = line.stroke_dashed;
+    path.border_dash_length = line.stroke_dash_length;
+    path.border_dash_gap = line.stroke_dash_gap;
+    out.push((path, Transform2D::IDENTITY));
+
+    let push_arrow = |tip: Vec2, tail: Vec2, out: &mut Vec<(VectorPath, Transform2D)>| {
+        let dx = tip.x - tail.x;
+        let dy = tip.y - tail.y;
+        let len = dx.hypot(dy);
+        let half_len = line.stroke_width * line.arrow_size_ratio * 0.5;
+        if len <= 0.01 || half_len <= 0.0 || line.stroke.a <= 0.001 {
+            return;
+        }
+        let (ox, oy) = (dx / len, dy / len);
+        let half_w = half_len * 2.0 / 3.0_f32.sqrt();
+        let bx = tip.x - half_len * ox;
+        let by = tip.y - half_len * oy;
+        let mut arrow = VectorPath::from_parts(
+            vec![
+                duckx_core::PathPoint::corner(Vec2::new(
+                    tip.x + half_len * ox,
+                    tip.y + half_len * oy,
+                )),
+                duckx_core::PathPoint::corner(Vec2::new(bx - oy * half_w, by + ox * half_w)),
+                duckx_core::PathPoint::corner(Vec2::new(bx + oy * half_w, by - ox * half_w)),
+            ],
+            true,
+        );
+        arrow.fill = Some(line.stroke);
+        arrow.stroke = Rgba::TRANSPARENT;
+        arrow.stroke_width = 0.0;
+        out.push((arrow, Transform2D::IDENTITY));
+    };
+
+    if line.arrow_start {
+        push_arrow(from, to, out);
+    }
+    if line.arrow_end {
+        push_arrow(to, from, out);
+    }
+}
+
+fn push_draw_as_svg_paths(
+    draw: &duckx_core::Draw,
+    transform: Transform2D,
+    out: &mut Vec<(VectorPath, Transform2D)>,
+) {
+    let affine = transform.to_affine(draw.size);
+    for stroke in &draw.strokes {
+        if stroke.points.len() < 2 {
+            continue;
+        }
+        let pts: Vec<duckx_core::PathPoint> = stroke
+            .points
+            .iter()
+            .map(|p| {
+                let wp = affine * Point::new(f64::from(p.x), f64::from(p.y));
+                duckx_core::PathPoint::corner(Vec2::new(wp.x as f32, wp.y as f32))
+            })
+            .collect();
+        let mut path = VectorPath::from_parts(pts, false);
+        path.fill = Some(Rgba::TRANSPARENT);
+        path.stroke = stroke.color;
+        path.stroke_width = stroke.width;
+        path.stroke_cap = StrokeCap::Round;
+        path.stroke_join = StrokeJoin::Round;
+        path.border_dashed = stroke.dashed;
+        path.border_dash_length = stroke.dash_length;
+        path.border_dash_gap = stroke.dash_gap;
+        out.push((path, Transform2D::IDENTITY));
+    }
+}
+
 /// Exports one or more `(VectorPath, Transform2D)` items as a standalone SVG document.
 pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
+    vector_paths_to_svg_with_options(items, 0.0, None).svg
+}
+
+fn vector_paths_to_svg_with_options(
+    items: &[(VectorPath, Transform2D)],
+    padding: f32,
+    background: Option<Rgba>,
+) -> SvgExportOutput {
     let mut world_geoms: Vec<(PathData, Option<PathData>, &VectorPath)> =
         Vec::with_capacity(items.len());
     let mut bounds: Option<duckx_geom::Rect> = None;
@@ -495,7 +811,14 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
     for (path, transform) in items {
         let affine = transform.to_affine(path.size());
         let world = path.resolved_geometry(transform.scale).transformed(affine);
-        if let Some(b) = world.tight_bounds().or_else(|| world.control_bounds()) {
+        if let Some(mut b) = world.tight_bounds().or_else(|| world.control_bounds()) {
+            if path.stroke_align == StrokeAlign::Center
+                && path.stroke_width > 0.0
+                && path.stroke.a > 0.001
+            {
+                let inflate = f64::from(path.stroke_width * 0.5);
+                b = b.inflate(inflate, inflate);
+            }
             bounds = Some(match bounds {
                 Some(acc) => acc.union(b),
                 None => b,
@@ -521,7 +844,14 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
         world_geoms.push((world, world_stroke, path));
     }
 
-    let vb = bounds.unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let pad = f64::from(if padding.is_finite() {
+        padding.max(0.0)
+    } else {
+        0.0
+    });
+    let vb = bounds
+        .unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, 100.0, 100.0))
+        .inflate(pad, pad);
     let ox = vb.x0;
     let oy = vb.y0;
     let w = vb.width().max(1.0);
@@ -533,6 +863,24 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.4} {h:.4}" width="{w:.4}" height="{h:.4}">"#
     );
+
+    if let Some(bg) = background
+        && bg.a > 0.001
+    {
+        let bg_hex = rgba_hex(bg);
+        if bg.a < 0.999 {
+            let _ = writeln!(
+                svg,
+                r#"  <rect width="100%" height="100%" fill="{bg_hex}" fill-opacity="{:.4}"/>"#,
+                bg.a
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                r#"  <rect width="100%" height="100%" fill="{bg_hex}"/>"#
+            );
+        }
+    }
 
     for (world, world_stroke, style) in world_geoms {
         let shifted = world.transformed(shift);
@@ -624,7 +972,11 @@ pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
     }
 
     svg.push_str("</svg>\n");
-    svg
+    SvgExportOutput {
+        svg,
+        width: w as f32,
+        height: h as f32,
+    }
 }
 
 /// Exports the document as SVG in paint order: frames, flow curves, other objects, then pointer pins.
@@ -633,8 +985,8 @@ pub fn document_scene_svg(document: &duckx_core::Document) -> String {
     let mut ids = document.stack_order();
     ids.sort_by_key(|id| match document.object_payload_ref(*id) {
         Some(Payload::Frame(_)) => 0u8,
-        Some(Payload::Flow(_)) => 1,
-        _ => 2,
+        Some(Payload::Flow(_)) => 2,
+        _ => 1,
     });
     let mut pins = Vec::new();
     let mut body = String::new();
@@ -781,7 +1133,7 @@ mod tests {
     #[test]
     fn document_scene_svg_paints_frames_then_flows_then_objects_then_pins() {
         use duckx_core::{
-            AddObject, Document, Flow, FlowAnchor, FlowEnd, FlowPointer, Group, NewObject,
+            Document, Flow, FlowAnchor, FlowEnd, FlowPointer, Group,
             ObjectId, Payload, Transform2D, Vec2,
         };
         let mut doc = Document::new();
@@ -819,7 +1171,7 @@ mod tests {
         let object_at = svg.find("data-flow=\"object\"").unwrap();
         let pin_at = svg.find("data-flow=\"pin\"").unwrap();
         assert!(
-            frame_at < curve_at && curve_at < object_at && object_at < pin_at,
+            frame_at < object_at && object_at < curve_at && curve_at < pin_at,
             "{svg}"
         );
         let _ = (frame, flow_id, ObjectId::from_parts, Payload::Group);
@@ -991,5 +1343,134 @@ mod tests {
         assert!(outer_svg.contains(r#"viewBox="0 0 116.0000 56.0000""#));
         assert!(outer_svg.contains(r##"fill="#ff0000""##));
         assert!(!outer_svg.contains("stroke="));
+    }
+
+    #[test]
+    fn export_document_objects_to_svg_handles_paths_groups_lines_draw_and_svg_passthrough() {
+        use duckx_core::{Document, Draw, DrawStroke, Group, Line, Transform2D, Vec2};
+
+        let mut doc = Document::new();
+        let path = VectorPath::rectangle(40.0, 20.0, 0.0);
+        let p1 = doc
+            .add_path(
+                "Rect",
+                path,
+                Transform2D {
+                    translation: Vec2::new(10.0, 10.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        assert!(can_export_objects_to_svg(&doc, &[p1]));
+        let single_out =
+            export_document_objects_to_svg(&doc, &[p1], 4.0, Some(Rgba::new(1.0, 1.0, 1.0, 1.0)))
+                .expect("single path export");
+        assert!((single_out.width - 48.0).abs() < 1e-2);
+        assert!((single_out.height - 28.0).abs() < 1e-2);
+        assert!(single_out.svg.contains(r##"fill="#ffffff""##));
+
+        // Raw SVG passthrough when single SVG with preserve_colors, no padding, no bg
+        let raw_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/></linearGradient></defs><circle cx="12" cy="12" r="10" fill="url(#g)"/></svg>"##;
+        let svg_id = doc
+            .add_svg(
+                "Grad",
+                24.0,
+                24.0,
+                Rgba::BLACK,
+                true,
+                raw_svg,
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let pass = export_document_objects_to_svg(&doc, &[svg_id], 0.0, None)
+            .expect("raw svg passthrough");
+        assert!(pass.svg.contains("linearGradient"));
+        assert_eq!((pass.width, pass.height), (24.0, 24.0));
+
+        // Group with nested path (member stores world transform directly)
+        let grp_id = doc
+            .add_group(
+                "Grp",
+                Group::new(100.0, 100.0),
+                Transform2D {
+                    translation: Vec2::new(50.0, 50.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        let mut child_path = VectorPath::rectangle(30.0, 30.0, 0.0);
+        child_path.fill = Some(Rgba::new(0.0, 1.0, 0.0, 1.0));
+        let _child = doc
+            .add_path(
+                "Child",
+                child_path,
+                Transform2D {
+                    translation: Vec2::new(60.0, 60.0),
+                    ..Transform2D::IDENTITY
+                },
+                Some(grp_id),
+            )
+            .unwrap();
+        let grp_out = export_document_objects_to_svg(&doc, &[grp_id], 0.0, None)
+            .expect("group export");
+        assert!(grp_out.svg.contains(r##"fill="#00ff00""##));
+        assert!((grp_out.width - 30.0).abs() < 1e-2);
+
+        // Line with arrow and Draw stroke
+        let (mut line, line_origin) = Line::from_endpoints(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(80.0, 0.0),
+            Rgba::new(0.0, 0.0, 1.0, 1.0),
+            2.0,
+        );
+        line.arrow_end = true;
+        let line_id = doc
+            .add_line(
+                "Line",
+                line,
+                Transform2D {
+                    translation: line_origin,
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+
+        let (draw, draw_origin) = Draw::from_stroke(DrawStroke {
+            points: vec![Vec2::new(0.0, 20.0), Vec2::new(40.0, 40.0), Vec2::new(80.0, 25.0)],
+            color: Rgba::new(1.0, 0.0, 0.0, 1.0),
+            width: 3.0,
+            dashed: false,
+            dash_length: 6.0,
+            dash_gap: 6.0,
+        })
+        .unwrap();
+        let draw_id = doc
+            .add_draw(
+                "Draw",
+                draw,
+                Transform2D {
+                    translation: draw_origin,
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+
+        let mixed = export_document_objects_to_svg(&doc, &[line_id, draw_id], 0.0, None)
+            .expect("line + draw export");
+        assert!(mixed.svg.contains(r##"stroke="#0000ff""##));
+        assert!(mixed.svg.contains(r##"fill="#0000ff""##));
+        assert!(mixed.svg.contains(r##"stroke="#ff0000""##));
+
+        // Empty / non-exportable selection returns Err
+        let text_id = doc
+            .add_text("Label", duckx_core::Text::new("hello"), Transform2D::IDENTITY, None)
+            .unwrap();
+        assert!(!can_export_objects_to_svg(&doc, &[text_id]));
+        assert!(export_document_objects_to_svg(&doc, &[text_id], 0.0, None).is_err());
     }
 }

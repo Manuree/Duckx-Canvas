@@ -547,6 +547,14 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.custom_svg.is_modal_open() {
+            self.close_svg_name_modal(window, cx);
+            return;
+        }
+        if self.custom_svg.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.menu.take().is_some() {
             cx.notify();
             return;

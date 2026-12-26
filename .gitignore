@@ -17,6 +17,10 @@
 Thumbs.db
 .DS_Store
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Local machine notes (never commit)
 /PATHS.md
 /PLAN.md

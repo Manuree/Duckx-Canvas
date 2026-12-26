@@ -210,6 +210,7 @@ impl Editor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_async_image_import(
         &mut self,
         world: Vec2,
@@ -470,9 +471,7 @@ impl Editor {
                 max_y = max_y.max(p.origin.y + p.size.y);
             }
             let collage_origin = Vec2::new(world.x - max_x * 0.5, world.y - max_y * 0.5);
-            for ((name, bytes, _, _), placement) in
-                loaded_images.into_iter().zip(placements.into_iter())
-            {
+            for ((name, bytes, _, _), placement) in loaded_images.into_iter().zip(placements) {
                 let object = if duckx_core::is_animated_image_bytes(&bytes) {
                     NewObject::AnimatedImage {
                         width: placement.size.x,

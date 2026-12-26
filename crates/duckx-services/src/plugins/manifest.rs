@@ -218,6 +218,35 @@ pub struct PluginObjectSchema {
     pub experimental: bool,
 }
 
+impl PluginObjectSchema {
+    /// Converts this schema into a placeable [`duckx_core::PluginObject`] with default size/params.
+    pub fn to_plugin_object(&self, plugin_name: &str) -> duckx_core::PluginObject {
+        let mut params = match &self.default_params {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        for def in &self.param_defs {
+            if !params.contains_key(&def.key) && !def.default.is_null() {
+                params.insert(def.key.clone(), def.default.clone());
+            }
+        }
+        let mut obj = duckx_core::PluginObject::new(
+            self.type_id.clone(),
+            if self.title.trim().is_empty() {
+                self.type_id.clone()
+            } else {
+                self.title.clone()
+            },
+        );
+        obj.plugin_id = self.plugin_id.clone();
+        obj.plugin_name = plugin_name.to_string();
+        obj.set_frame_size(self.default_size[0], self.default_size[1]);
+        obj.param_defs = self.param_defs.clone();
+        obj.params = serde_json::Value::Object(params);
+        obj
+    }
+}
+
 fn default_object_category() -> String {
     "Custom".to_string()
 }
@@ -402,6 +431,33 @@ impl PluginSchemaCache {
         if let Some(entry) = self.find_entry(&plugin.manifest.id) {
             for tool in &entry.tools {
                 let mut copy = tool.clone();
+                if copy.plugin_id.is_empty() {
+                    copy.plugin_id = plugin.manifest.id.clone();
+                }
+                out.push(copy);
+            }
+        }
+        out
+    }
+
+    /// Collects all enabled plugin object schemas (`duckx.Object`).
+    pub fn collect_enabled_objects(&self, plugins: &[InstalledPlugin]) -> Vec<PluginObjectSchema> {
+        let mut out = Vec::new();
+        for plugin in plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            out.extend(self.plugin_objects_for(plugin));
+        }
+        out
+    }
+
+    /// Returns cached object schemas for a single plugin.
+    pub fn plugin_objects_for(&self, plugin: &InstalledPlugin) -> Vec<PluginObjectSchema> {
+        let mut out = Vec::new();
+        if let Some(entry) = self.find_entry(&plugin.manifest.id) {
+            for obj in &entry.objects {
+                let mut copy = obj.clone();
                 if copy.plugin_id.is_empty() {
                     copy.plugin_id = plugin.manifest.id.clone();
                 }

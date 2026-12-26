@@ -133,10 +133,10 @@ fn decode_tool_target_value(value: &str) -> Option<ModelTarget> {
             None,
         ));
     }
-    if let Some(rest) = v.strip_prefix("file:") {
-        if let Some((cat, rel)) = rest.split_once('/') {
-            return Some(ModelTarget::local_file(cat, rel));
-        }
+    if let Some(rest) = v.strip_prefix("file:")
+        && let Some((cat, rel)) = rest.split_once('/')
+    {
+        return Some(ModelTarget::local_file(cat, rel));
     }
     if let Some(preset_id) = v.strip_prefix("preset:") {
         let pid = preset_id.trim();

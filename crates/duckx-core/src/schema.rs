@@ -20,7 +20,7 @@ use crate::io_v2::{
 use crate::math::Vec2;
 use crate::{ObjectId, PayloadId};
 
-const SUPPORTED_PAYLOAD_KINDS: [&str; 20] = [
+const SUPPORTED_PAYLOAD_KINDS: [&str; 21] = [
     "path",
     "image",
     "animated_image",
@@ -40,6 +40,7 @@ const SUPPORTED_PAYLOAD_KINDS: [&str; 20] = [
     "line",
     "node",
     "flow",
+    "plugin_object",
     "placeholder",
 ];
 
@@ -70,6 +71,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::Line(_) => "line",
         Payload::Node(_) => "node",
         Payload::Flow(_) => "flow",
+        Payload::PluginObject(_) => "plugin_object",
         Payload::Placeholder(_) => "placeholder",
     }
 }
@@ -89,6 +91,12 @@ pub fn canonical_kind_name(kind: &str) -> &str {
 pub fn json_merge_patch(base: &mut serde_json::Value, patch: serde_json::Value) {
     match (base, patch) {
         (serde_json::Value::Object(base_map), serde_json::Value::Object(patch_map)) => {
+            if let (Some(bt), Some(pt)) = (base_map.get("type"), patch_map.get("type"))
+                && bt != pt
+            {
+                *base_map = patch_map;
+                return;
+            }
             for (k, v) in patch_map {
                 match base_map.get_mut(&k) {
                     Some(existing) => json_merge_patch(existing, v),
@@ -281,6 +289,7 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
         "placeholder" => Ok(Payload::Placeholder(crate::data::Placeholder::new(
             "Damaged object",
         ))),
+        "plugin_object" => Ok(Payload::PluginObject(crate::data::PluginObject::default())),
         "draw" => Ok(Payload::Draw(Draw {
             strokes: vec![DrawStroke {
                 points: vec![Vec2::ZERO, Vec2::new(1.0, 0.0)],
@@ -460,7 +469,19 @@ pub struct ObjectInspect {
     pub data: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sockets: Vec<SocketInfo>,
+}
+
+/// Options controlling what [`inspect_object_with_options`], [`inspect_subtree_with_options`],
+/// and [`inspect_document_with_options`] populate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InspectOptions {
+    /// Include full payload `data` JSON on each object.
+    pub include_data: bool,
+    /// Always populate `sockets` on every object. When `false`, `sockets` is only
+    /// populated on `Payload::Node(_)` objects and objects participating in a wire.
+    pub include_sockets: bool,
 }
 
 /// Serializable graph wire record using persistent object keys.
@@ -514,8 +535,12 @@ fn sockets_for_payload(payload: &Payload) -> Vec<SocketInfo> {
         .collect()
 }
 
-/// Builds a serializable [`ObjectInspect`] for a live object.
-pub fn inspect_object(doc: &Document, id: ObjectId, include_data: bool) -> Option<ObjectInspect> {
+fn inspect_object_inner(
+    doc: &Document,
+    id: ObjectId,
+    include_data: bool,
+    include_sockets: bool,
+) -> Option<ObjectInspect> {
     let obj = doc.object(id)?;
     let payload = doc.object_payload(id)?;
     let parent_key = obj
@@ -537,7 +562,11 @@ pub fn inspect_object(doc: &Document, id: ObjectId, include_data: bool) -> Optio
     } else {
         None
     };
-    let sockets = sockets_for_payload(&payload);
+    let sockets = if include_sockets {
+        sockets_for_payload(&payload)
+    } else {
+        Vec::new()
+    };
     Some(ObjectInspect {
         key: obj.key().to_string(),
         name: obj.name().to_string(),
@@ -556,15 +585,335 @@ pub fn inspect_object(doc: &Document, id: ObjectId, include_data: bool) -> Optio
     })
 }
 
+/// Builds a serializable [`ObjectInspect`] for a live object (always including `sockets`).
+pub fn inspect_object(doc: &Document, id: ObjectId, include_data: bool) -> Option<ObjectInspect> {
+    inspect_object_inner(doc, id, include_data, true)
+}
+
+/// Builds a serializable [`ObjectInspect`] for a live object using `opts`.
+pub fn inspect_object_with_options(
+    doc: &Document,
+    id: ObjectId,
+    opts: InspectOptions,
+) -> Option<ObjectInspect> {
+    let payload = doc.object_payload_ref(id)?;
+    let show_sockets = opts.include_sockets
+        || matches!(payload, Payload::Node(_))
+        || doc
+            .iter_connections()
+            .any(|(_, c)| c.from_object == id || c.to_object == id);
+    inspect_object_inner(doc, id, opts.include_data, show_sockets)
+}
+
+/// Splits `<file.duckx>/<object>` (or `<file.duckx>\<object>`) into `(file_path, selector)`.
+///
+/// Scans ASCII bytes for `.duckx` (case-insensitive) followed by `/` or `\` so UTF-8
+/// characters (such as Thai file or object names) are never sliced mid-codepoint.
+pub fn split_duckx_reference(raw: &str) -> Option<(&str, &str)> {
+    const EXT: &[u8] = b".duckx";
+    let bytes = raw.as_bytes();
+    if bytes.len() <= EXT.len() + 1 {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let mut i = 0usize;
+    while i + EXT.len() < bytes.len() {
+        let ext_matches = bytes[i..i + EXT.len()].eq_ignore_ascii_case(EXT);
+        let sep = bytes[i + EXT.len()];
+        if ext_matches && (sep == b'/' || sep == b'\\') {
+            let file_end = i + EXT.len();
+            let file_part = &raw[..file_end];
+            let selector = raw[file_end + 1..].trim_end_matches(['/', '\\']);
+            if !file_part.is_empty() && !selector.is_empty() {
+                candidates.push((file_part, selector));
+            }
+        }
+        i += 1;
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() > 1
+        && let Some(&existing) = candidates
+            .iter()
+            .find(|(file_part, _)| std::path::Path::new(file_part).is_file())
+    {
+        return Some(existing);
+    }
+    Some(candidates[0])
+}
+
+fn object_reference_segment(doc: &Document, id: ObjectId) -> Option<String> {
+    let obj = doc.object(id)?;
+    let doc_filename = match doc.object_payload(id) {
+        Some(Payload::CodeBlock(code)) => {
+            let trimmed = code.filename.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(Payload::Markdown(md)) => {
+            let trimmed = md.filename.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    };
+    if let Some(filename) = doc_filename {
+        return Some(filename);
+    }
+    let trimmed = obj.name().trim();
+    Some(if trimmed.is_empty() {
+        obj.key().to_string()
+    } else {
+        trimmed.to_string()
+    })
+}
+
+/// Builds the root-to-object hierarchy segments (`["Group", "Title"]`) for `id`.
+fn object_hierarchy_segments(doc: &Document, id: ObjectId) -> Option<Vec<String>> {
+    doc.object(id)?;
+    let mut segments = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = Some(id);
+    while let Some(oid) = cur {
+        if !visited.insert(oid) {
+            break;
+        }
+        let Some(obj) = doc.object(oid) else {
+            break;
+        };
+        if let Some(seg) = object_reference_segment(doc, oid) {
+            segments.push(seg);
+        }
+        cur = obj.parent();
+    }
+    segments.reverse();
+    Some(segments)
+}
+
+/// Returns `"Parent/Child"` hierarchy path for `id` (falling back to object key when unnamed).
+pub fn object_hierarchy_path(doc: &Document, id: ObjectId) -> Option<String> {
+    object_hierarchy_segments(doc, id).map(|segs| segs.join("/"))
+}
+
+/// Resolves an object selector inside `doc`:
+/// - `"Name#key"` or raw persistent key
+/// - exact hierarchy path `"Parent/Child"` (each segment matches name or key)
+/// - exact object name fallback (`objects_by_name`)
+pub fn resolve_object_reference(doc: &Document, selector: &str) -> Vec<ObjectId> {
+    let trimmed = selector.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some((_, key)) = trimmed.rsplit_once('#')
+        && let Some(id) = doc.object_by_key(key.trim())
+    {
+        return vec![id];
+    }
+    if let Some(id) = doc.object_by_key(trimmed) {
+        return vec![id];
+    }
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !segments.is_empty() {
+        let mut matched = Vec::new();
+        for id in doc.stack_order() {
+            let mut chain = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            let mut cur = Some(id);
+            while let Some(oid) = cur {
+                if !visited.insert(oid) {
+                    break;
+                }
+                let Some(obj) = doc.object(oid) else {
+                    break;
+                };
+                let ref_name = object_reference_segment(doc, oid);
+                chain.push((obj.name().trim(), obj.key(), ref_name));
+                cur = obj.parent();
+            }
+            if chain.len() != segments.len() {
+                continue;
+            }
+            chain.reverse();
+            let matches = chain.iter().zip(segments.iter()).all(
+                |((name, key, ref_name), want)| {
+                    *name == *want || *key == *want || ref_name.as_deref() == Some(*want)
+                },
+            );
+            if matches {
+                matched.push(id);
+            }
+        }
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    doc.objects_by_name(trimmed)
+}
+
+/// Formats an AI-friendly object reference as `<file.duckx>/<Parent>/<Object>`,
+/// appending `#<key>` only when another live object shares the same hierarchy path.
+pub fn format_object_reference(file_name: &str, doc: &Document, id: ObjectId) -> Option<String> {
+    let base = object_hierarchy_path(doc, id)?;
+    let unique = resolve_object_reference(doc, &base).as_slice() == [id];
+    let selector = if unique {
+        base
+    } else {
+        format!("{base}#{}", doc.object(id)?.key())
+    };
+    let trimmed_file = file_name.trim();
+    let normalized_file = if trimmed_file.is_empty() {
+        "Untitled.duckx".to_string()
+    } else if trimmed_file.len() >= 6
+        && trimmed_file.as_bytes()[trimmed_file.len() - 6..].eq_ignore_ascii_case(b".duckx")
+    {
+        trimmed_file.to_string()
+    } else {
+        format!("{trimmed_file}.duckx")
+    };
+    Some(format!("{normalized_file}/{selector}"))
+}
+
+/// Collects `roots` and all of their descendants in document stack order.
+pub fn collect_subtree_ids(doc: &Document, roots: &[ObjectId]) -> Vec<ObjectId> {
+    let mut set = std::collections::HashSet::new();
+    let mut stack: Vec<ObjectId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        if set.insert(id) {
+            stack.extend(doc.children(id));
+        }
+    }
+    doc.stack_order()
+        .into_iter()
+        .filter(|id| set.contains(id))
+        .collect()
+}
+
+fn wired_object_ids(doc: &Document) -> std::collections::HashSet<ObjectId> {
+    let mut wired = std::collections::HashSet::new();
+    for (_, conn) in doc.iter_connections() {
+        wired.insert(conn.from_object);
+        wired.insert(conn.to_object);
+    }
+    wired
+}
+
+/// Builds a [`DocumentInspect`] scoped to `roots`, their descendants, and any wires/flows touching them.
+pub fn inspect_subtree(
+    doc: &Document,
+    roots: &[ObjectId],
+    include_data: bool,
+) -> DocumentInspect {
+    inspect_subtree_with_options(
+        doc,
+        roots,
+        InspectOptions {
+            include_data,
+            include_sockets: true,
+        },
+    )
+}
+
+/// Builds a [`DocumentInspect`] scoped to `roots` using `opts`.
+pub fn inspect_subtree_with_options(
+    doc: &Document,
+    roots: &[ObjectId],
+    opts: InspectOptions,
+) -> DocumentInspect {
+    let subtree_ids = collect_subtree_ids(doc, roots);
+    let subtree_set: std::collections::HashSet<ObjectId> = subtree_ids.iter().copied().collect();
+    let subtree_keys: std::collections::HashSet<String> = subtree_ids
+        .iter()
+        .filter_map(|&id| doc.object(id).map(|o| o.key().to_string()))
+        .collect();
+    let wired_ids = (!opts.include_sockets).then(|| wired_object_ids(doc));
+
+    let mut nodes = 0usize;
+    let mut items = Vec::with_capacity(subtree_ids.len());
+    for id in subtree_ids {
+        let is_node = matches!(doc.object_payload_ref(id), Some(Payload::Node(_)));
+        if is_node {
+            nodes += 1;
+        }
+        let show_sockets = opts.include_sockets
+            || is_node
+            || wired_ids.as_ref().is_some_and(|w| w.contains(&id));
+        if let Some(item) = inspect_object_inner(doc, id, opts.include_data, show_sockets) {
+            items.push(item);
+        }
+    }
+
+    let mut raw_conns: Vec<_> = doc
+        .iter_connections()
+        .filter(|(_, conn)| {
+            subtree_set.contains(&conn.from_object) || subtree_set.contains(&conn.to_object)
+        })
+        .collect();
+    raw_conns.sort_by_key(|(cid, _)| (cid.index(), cid.generation()));
+    let mut wires = Vec::with_capacity(raw_conns.len());
+    for (_, conn) in raw_conns {
+        let Some(from_key) = doc.object(conn.from_object).map(|o| o.key().to_string()) else {
+            continue;
+        };
+        let Some(to_key) = doc.object(conn.to_object).map(|o| o.key().to_string()) else {
+            continue;
+        };
+        wires.push(WireInspect {
+            from_key,
+            from_socket: conn.from_socket.as_str().to_string(),
+            to_key,
+            to_socket: conn.to_socket.as_str().to_string(),
+        });
+    }
+
+    let flows: Vec<FlowInspect> = inspect_flows(doc)
+        .into_iter()
+        .filter(|flow| {
+            subtree_keys.contains(&flow.key)
+                || matches!(&flow.from, FlowEndInspect::Object { key, .. } if subtree_keys.contains(key))
+                || matches!(&flow.to, FlowEndInspect::Object { key, .. } if subtree_keys.contains(key))
+        })
+        .collect();
+
+    DocumentInspect {
+        objects: items.len(),
+        nodes,
+        connections: wires.len(),
+        assets: doc.asset_count(),
+        meta: doc.meta().clone(),
+        items,
+        wires,
+        flows,
+    }
+}
+
 /// Builds a serializable [`DocumentInspect`] across all live objects and wires.
 pub fn inspect_document(doc: &Document, include_data: bool) -> DocumentInspect {
+    inspect_document_with_options(
+        doc,
+        InspectOptions {
+            include_data,
+            include_sockets: true,
+        },
+    )
+}
+
+/// Builds a serializable [`DocumentInspect`] across all live objects and wires using `opts`.
+pub fn inspect_document_with_options(doc: &Document, opts: InspectOptions) -> DocumentInspect {
+    let wired_ids = (!opts.include_sockets).then(|| wired_object_ids(doc));
     let mut nodes = 0usize;
     let mut items = Vec::new();
     for id in doc.stack_order() {
-        if matches!(doc.object_payload(id), Some(Payload::Node(_))) {
+        let is_node = matches!(doc.object_payload_ref(id), Some(Payload::Node(_)));
+        if is_node {
             nodes += 1;
         }
-        if let Some(item) = inspect_object(doc, id, include_data) {
+        let show_sockets = opts.include_sockets
+            || is_node
+            || wired_ids.as_ref().is_some_and(|w| w.contains(&id));
+        if let Some(item) = inspect_object_inner(doc, id, opts.include_data, show_sockets) {
             items.push(item);
         }
     }
@@ -693,12 +1042,7 @@ pub fn inspect_flows(doc: &Document) -> Vec<FlowInspect> {
         flows.push(FlowInspect {
             key: object.key().to_string(),
             label: flow.label.as_deref().map(str::to_owned),
-            direction: match (flow.arrow_start, flow.arrow_end) {
-                (false, true) => "forward",
-                (true, false) => "backward",
-                (true, true) => "both",
-                (false, false) => "none",
-            },
+            direction: flow.direction().as_str(),
             from: end_inspect(crate::data::FlowSide::Start),
             to: end_inspect(crate::data::FlowSide::End),
         });
@@ -1023,5 +1367,208 @@ mod tests {
         assert_eq!(decode_base64("-_8").unwrap(), vec![0xfb, 0xff]);
         assert!(decode_base64("a").is_err());
         assert!(decode_base64("ab*d").is_err());
+    }
+
+    #[test]
+    fn split_duckx_reference_handles_paths_thai_and_keys() {
+        assert_eq!(split_duckx_reference("board.duckx"), None);
+        assert_eq!(split_duckx_reference("E:\\Work\\board.duckx"), None);
+        assert_eq!(
+            split_duckx_reference("board.duckx/Header Card"),
+            Some(("board.duckx", "Header Card"))
+        );
+        assert_eq!(
+            split_duckx_reference("dir/board.duckx/Group/Title/"),
+            Some(("dir/board.duckx", "Group/Title"))
+        );
+        assert_eq!(
+            split_duckx_reference(r"E:\Work\board.duckx/Header Card"),
+            Some((r"E:\Work\board.duckx", "Header Card"))
+        );
+        assert_eq!(
+            split_duckx_reference("งาน.duckx/ส่วนหัว/ปุ่ม#k123"),
+            Some(("งาน.duckx", "ส่วนหัว/ปุ่ม#k123"))
+        );
+    }
+
+    #[test]
+    fn object_reference_round_trips_hierarchy_duplicates_and_subtree() {
+        let mut doc = Document::new();
+        let header = doc
+            .add_group("Header Card", crate::data::Group::new(200.0, 80.0), Transform2D::IDENTITY, None)
+            .unwrap();
+        let title = doc
+            .add_text("Title", crate::data::Text::new("Hi"), Transform2D::IDENTITY, Some(header))
+            .unwrap();
+        let other = doc
+            .add_text("Other", crate::data::Text::new("Bye"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let dup1 = doc
+            .add_text("ปุ่ม", crate::data::Text::new("OK"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let dup2 = doc
+            .add_text("ปุ่ม", crate::data::Text::new("Cancel"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let flow = crate::data::Flow::new(
+            crate::data::FlowEnd::attached(header, crate::data::FlowAnchor::default()),
+            crate::data::FlowEnd::attached(other, crate::data::FlowAnchor::default()),
+        );
+        let _flow_id = doc.add_flow("links", flow).unwrap();
+
+        let ref_header = format_object_reference("board.duckx", &doc, header).unwrap();
+        assert_eq!(ref_header, "board.duckx/Header Card");
+        let ref_title = format_object_reference("board", &doc, title).unwrap();
+        assert_eq!(ref_title, "board.duckx/Header Card/Title");
+
+        assert_eq!(resolve_object_reference(&doc, "Header Card"), vec![header]);
+        assert_eq!(resolve_object_reference(&doc, "Header Card/Title"), vec![title]);
+        assert_eq!(resolve_object_reference(&doc, "Title"), vec![title]);
+
+        let ref_dup1 = format_object_reference("งาน.duckx", &doc, dup1).unwrap();
+        let ref_dup2 = format_object_reference("งาน.duckx", &doc, dup2).unwrap();
+        assert!(ref_dup1.contains('#'));
+        assert_ne!(ref_dup1, ref_dup2);
+        let (_, sel1) = split_duckx_reference(&ref_dup1).unwrap();
+        let (_, sel2) = split_duckx_reference(&ref_dup2).unwrap();
+        assert_eq!(resolve_object_reference(&doc, sel1), vec![dup1]);
+        assert_eq!(resolve_object_reference(&doc, sel2), vec![dup2]);
+
+        let sub = inspect_subtree(&doc, &[header], true);
+        let keys: Vec<&str> = sub.items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&doc.object(header).unwrap().key()));
+        assert!(keys.contains(&doc.object(title).unwrap().key()));
+        assert_eq!(sub.flows.len(), 1);
+    }
+
+    #[test]
+    fn docs_object_reference_uses_filename_and_resolves_back() {
+        let mut session = crate::session::Session::new(Vec2::new(800.0, 600.0));
+        let crate::ops::OpResult::Done(md_id) = session.exec(crate::ops::AddObject {
+            name: "markdown-3".into(),
+            object: crate::ops::NewObject::Markdown(Markdown::new(
+                "# Hello",
+                "Fix_micu_segmenter.md",
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add markdown");
+        };
+        let crate::ops::OpResult::Done(code_id) = session.exec(crate::ops::AddObject {
+            name: "code-1".into(),
+            object: crate::ops::NewObject::CodeBlock(CodeBlock::new(
+                "fn main() {}",
+                "rust",
+                "main.rs",
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add code");
+        };
+
+        let doc = session.document();
+        assert_eq!(
+            format_object_reference("ReportAndFeedback.duckx", doc, md_id).unwrap(),
+            "ReportAndFeedback.duckx/Fix_micu_segmenter.md"
+        );
+        assert_eq!(
+            format_object_reference("ReportAndFeedback.duckx", doc, code_id).unwrap(),
+            "ReportAndFeedback.duckx/main.rs"
+        );
+        assert_eq!(
+            resolve_object_reference(doc, "Fix_micu_segmenter.md"),
+            vec![md_id]
+        );
+        assert_eq!(resolve_object_reference(doc, "markdown-3"), vec![md_id]);
+        assert_eq!(resolve_object_reference(doc, "main.rs"), vec![code_id]);
+    }
+
+    #[test]
+    fn inspect_with_options_omits_sockets_on_unwired_non_nodes() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group("G", crate::data::Group::new(100.0, 100.0), Transform2D::IDENTITY, None)
+            .unwrap();
+        let plain_text = doc
+            .add_text("Plain", crate::data::Text::new("Hello"), Transform2D::IDENTITY, Some(group))
+            .unwrap();
+        let wired_text = doc
+            .add_text("Wired", crate::data::Text::new("Hi"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let src_text = doc
+            .add_text("SrcText", crate::data::Text::new("Source"), Transform2D::IDENTITY, None)
+            .unwrap();
+        let _node = doc
+            .add_node("Val", NodePayload::new(NodeKind::Value), Transform2D::IDENTITY, None)
+            .unwrap();
+        doc.connect(src_text, crate::SocketKey::TEXT, wired_text, crate::SocketKey::TEXT)
+            .unwrap();
+
+        let compact = inspect_document_with_options(
+            &doc,
+            InspectOptions {
+                include_data: false,
+                include_sockets: false,
+            },
+        );
+        let json = serde_json::to_value(&compact).unwrap();
+        let items = json["items"].as_array().unwrap();
+        let by_name = |name: &str| {
+            items
+                .iter()
+                .find(|v| v["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        assert!(by_name("G").get("sockets").is_none());
+        assert!(by_name("Plain").get("sockets").is_none());
+        assert!(by_name("Wired").get("sockets").is_some());
+        assert!(by_name("Val").get("sockets").is_some());
+
+        let sub_compact = inspect_subtree_with_options(
+            &doc,
+            &[group],
+            InspectOptions {
+                include_data: false,
+                include_sockets: false,
+            },
+        );
+        assert!(sub_compact.items.iter().all(|i| i.sockets.is_empty()));
+
+        let full = inspect_document_with_options(
+            &doc,
+            InspectOptions {
+                include_data: false,
+                include_sockets: true,
+            },
+        );
+        assert!(full.items.iter().all(|i| !i.sockets.is_empty()));
+        assert!(
+            inspect_object_with_options(
+                &doc,
+                plain_text,
+                InspectOptions {
+                    include_data: false,
+                    include_sockets: false,
+                }
+            )
+            .unwrap()
+            .sockets
+            .is_empty()
+        );
+        assert!(
+            !inspect_object_with_options(
+                &doc,
+                wired_text,
+                InspectOptions {
+                    include_data: false,
+                    include_sockets: false,
+                }
+            )
+            .unwrap()
+            .sockets
+            .is_empty()
+        );
     }
 }

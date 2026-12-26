@@ -54,12 +54,35 @@ pub fn shown_on_canvas(document: &Document, id: ObjectId, isolated: Option<Objec
     }
 }
 
+/// True when `id` is a root-level [`Payload::Flow`] whose attached targets all belong to `scope`.
+///
+/// Flows always live at the document root, so group isolation checks their targets instead
+/// of `Object::parent`. Strict descendant checks keep external flows attached to the group's
+/// own outer frame out of the group's edit scope.
+pub(crate) fn flow_in_edit_scope(document: &Document, id: ObjectId, scope: ObjectId) -> bool {
+    let Some(Payload::Flow(flow)) = document.object_payload_ref(id) else {
+        return false;
+    };
+    let mut targets = flow.targets().peekable();
+    targets.peek().is_some()
+        && targets.all(|target| {
+            if is_node_group(document, scope) {
+                nearest_node_group_parent(document, target) == Some(scope)
+            } else {
+                crate::data::is_descendant_of_group(document, target, scope)
+            }
+        })
+}
+
 /// Foreground of group isolation.
 ///
-/// Canvas groups keep their subtree. A node group keeps its own members in front.
-/// Every other object stays on the canvas (`shown_on_canvas`) and paints behind the
-/// isolation backdrop.
+/// Canvas groups keep their subtree (plus flows linking members inside the group). A node group
+/// keeps its own members in front. Every other object stays on the canvas (`shown_on_canvas`) and
+/// paints behind the isolation backdrop.
 pub fn in_edit_scope(document: &Document, id: ObjectId, scope: ObjectId) -> bool {
+    if flow_in_edit_scope(document, id, scope) {
+        return true;
+    }
     if is_node_group(document, scope) {
         return nearest_node_group_parent(document, id) == Some(scope);
     }

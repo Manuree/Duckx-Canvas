@@ -90,6 +90,7 @@ pub(super) fn object_info_details(
         Some(Payload::CodeBlock(_)) => "Code",
         Some(Payload::Markdown(_)) => "Markdown",
         Some(Payload::Bookmark(_)) => "Bookmark",
+        Some(Payload::PluginObject(obj)) => obj.display_title(),
         Some(Payload::TodoList(_)) => "Todo List",
         Some(Payload::ScheduledTasks(_)) => "Scheduled Tasks",
         Some(Payload::AsciiArtboard(_)) => "Ascii Artboard",

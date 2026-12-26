@@ -381,6 +381,21 @@ pub enum ModelsPluginsEvent {
 
 pub type ModelsPluginsEventCallback = Rc<dyn Fn(ModelsPluginsEvent, &mut Window, &mut App)>;
 
+pub(super) fn density_width(desktop_px: f32, density: Density) -> gpui::Pixels {
+    match density {
+        Density::Desktop => px(desktop_px),
+        Density::Touch => px(desktop_px * 1.2),
+    }
+}
+
+struct AddonRenderCtx<'a> {
+    allow_remove: bool,
+    runtime_busy: bool,
+    on_event: &'a Option<ModelsPluginsEventCallback>,
+    theme: &'a Theme,
+    density: Density,
+}
+
 const CATEGORY_FILTER_OPTIONS: &[(&str, &str)] = &[
     ("all", "All Categories"),
     ("ocr", "OCR"),
@@ -861,7 +876,7 @@ fn render_local_models_card(
         category_items,
         Some(props.selected_category.clone()),
     )
-    .width(px(170.0))
+    .width(density_width(170.0, density))
     .theme(theme.clone())
     .density(density);
     if let Some(cb) = on_event {
@@ -1047,7 +1062,7 @@ fn render_extra_paths_card(
         cat_items,
         Some(props.extra_path_category.clone()),
     )
-    .width(px(140.0))
+    .width(density_width(140.0, density))
     .theme(theme.clone())
     .density(density);
     if let Some(cb) = on_event {
@@ -1345,11 +1360,13 @@ fn render_builtin_addons_card(
             card,
             "mp-builtin",
             &builtin_addons,
-            false,
-            props.runtime_busy,
-            on_event,
-            theme,
-            density,
+            &AddonRenderCtx {
+                allow_remove: false,
+                runtime_busy: props.runtime_busy,
+                on_event,
+                theme,
+                density,
+            },
         );
     }
 
@@ -1472,11 +1489,13 @@ fn render_external_addons_card(
             card,
             "mp-external",
             &external_addons,
-            true,
-            props.runtime_busy,
-            on_event,
-            theme,
-            density,
+            &AddonRenderCtx {
+                allow_remove: true,
+                runtime_busy: props.runtime_busy,
+                on_event,
+                theme,
+                density,
+            },
         );
     }
 
@@ -1520,48 +1539,35 @@ fn append_grouped_addons(
     mut card: Frame,
     id_prefix: &str,
     addons: &[&InstalledAddonProps],
-    allow_remove: bool,
-    runtime_busy: bool,
-    on_event: &Option<ModelsPluginsEventCallback>,
-    theme: &Theme,
-    density: Density,
+    ctx: &AddonRenderCtx<'_>,
 ) -> Frame {
     for (group_idx, (category_label, group_items)) in
         group_addons_by_category(addons).into_iter().enumerate()
     {
-        card = card.child(Divider::horizontal().theme(theme.clone())).child(
+        card = card.child(Divider::horizontal().theme(ctx.theme.clone())).child(
             Row::new()
                 .fill()
                 .justify_between()
                 .gap_small()
-                .theme(theme.clone())
-                .density(density)
+                .theme(ctx.theme.clone())
+                .density(ctx.density)
                 .child(
                     Text::new(category_label.to_uppercase())
                         .xs()
                         .semibold()
                         .muted()
-                        .theme(theme.clone()),
+                        .theme(ctx.theme.clone()),
                 )
                 .child(
                     Badge::new(format!("{}", group_items.len()))
                         .mono()
-                        .theme(theme.clone())
-                        .density(density),
+                        .theme(ctx.theme.clone())
+                        .density(ctx.density),
                 ),
         );
         let group_prefix = format!("{id_prefix}-{group_idx}");
         for (idx, addon) in group_items.into_iter().enumerate() {
-            card = card.child(render_addon_row(
-                &group_prefix,
-                idx,
-                addon,
-                allow_remove,
-                runtime_busy,
-                on_event,
-                theme,
-                density,
-            ));
+            card = card.child(render_addon_row(&group_prefix, idx, addon, ctx));
         }
     }
     card
@@ -1571,12 +1577,13 @@ fn render_addon_row(
     id_prefix: &str,
     idx: usize,
     addon: &InstalledAddonProps,
-    allow_remove: bool,
-    runtime_busy: bool,
-    on_event: &Option<ModelsPluginsEventCallback>,
-    theme: &Theme,
-    density: Density,
+    ctx: &AddonRenderCtx<'_>,
 ) -> impl IntoElement {
+    let allow_remove = ctx.allow_remove;
+    let runtime_busy = ctx.runtime_busy;
+    let on_event = ctx.on_event;
+    let theme = ctx.theme;
+    let density = ctx.density;
     let mut toggle = Switch::new(
         SharedString::from(format!("{id_prefix}-sw-{idx}")),
         addon.enabled,
@@ -1828,7 +1835,7 @@ fn render_tool_routing_card(
             items,
             Some(binding.selected_value.clone()),
         )
-        .width(px(240.0))
+        .width(density_width(240.0, density))
         .theme(theme.clone())
         .density(density);
         if let Some(cb) = on_event {
@@ -1914,7 +1921,7 @@ fn render_presets_card(
         tool_items,
         Some(props.preset_tool_draft.clone()),
     )
-    .width(px(165.0))
+    .width(density_width(165.0, density))
     .theme(theme.clone())
     .density(density);
     if let Some(cb) = on_event {

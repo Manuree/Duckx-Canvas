@@ -17,7 +17,7 @@
       "active": "#89b4fa"
     },
     "panel": {
-      "bg": "#ffffff",
+      "bg": "#f9f9fc",
       "opacity": 0.9,
       "border": "#ffffff",
       "border_opacity": 1.0,
@@ -25,17 +25,17 @@
     },
     "panel_shadow_opacity": 0.1,
     "modal": {
-      "bg": "#ffffff",
+      "bg": "#f9f9fc",
       "opacity": 0.9,
       "border": "#ffffff",
       "border_opacity": 1.0
     },
     "toolbar": {
-      "bg": "#ffffff"
+      "bg": "#f9f9fc"
     },
     "floating": {
       "opacity": 0.9,
-      "border": "#ffffff",
+      "border": "#f9f9fc",
       "border_opacity": 1.0
     },
     "field": {
@@ -44,7 +44,7 @@
       "hover_bg": "#e4e4ee"
     },
     "snackbar": {
-      "bg": "#ffffff"
+      "bg": "#f9f9fc"
     },
     "overlay": {
       "color": "#181a24",
@@ -56,10 +56,10 @@
     "button": {
       "bg": "#ffffff",
       "bg_opacity": 0.95,
-      "hover_bg": "#f7f7f9",
-      "hover_bg_opacity": 0.7,
+      "hover_bg": "#f2f2f7",
+      "hover_bg_opacity": 0.8,
       "active_bg": "#c7dbfa",
-      "active_bg_opacity": 0.51,
+      "active_bg_opacity": 0.5,
       "border_idle": "#f2f2f7",
       "border_hover": "#ffffff",
       "border_active": "#d0e0fa",

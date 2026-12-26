@@ -358,6 +358,68 @@ mod tests {
     }
 
     #[test]
+    fn packages_store_direction_and_label_at_top_level_of_flow_data() {
+        use std::io::Read as _;
+        use crate::data::FlowDirection;
+
+        let mut s = session();
+        let a = add_box(&mut s, 0.0, 0.0);
+        let b = add_box(&mut s, 400.0, 0.0);
+
+        let mut ids = Vec::new();
+        for dir in [
+            FlowDirection::Forward,
+            FlowDirection::Backward,
+            FlowDirection::Both,
+            FlowDirection::None,
+        ] {
+            let mut flow = pointed_flow(a, b);
+            flow.set_direction(dir);
+            flow.set_label(Some(dir.as_str()));
+            let OpResult::Done(id) = s.exec(AddFlow {
+                name: format!("flow_{}", dir.as_str()),
+                flow,
+            }) else {
+                panic!("add flow");
+            };
+            ids.push((id, dir));
+        }
+
+        let bytes = crate::save_duckx(s.document()).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut saw_flow_json = 0usize;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            let name = file.name().unwrap();
+            if !name.starts_with("objects/flow_") || !name.ends_with(".json") {
+                continue;
+            }
+            let mut buf = String::new();
+            file.read_to_string(&mut buf).unwrap();
+            let obj: serde_json::Value = serde_json::from_str(&buf).unwrap();
+            let data = &obj["data"];
+            assert!(data.get("direction").and_then(|v| v.as_str()).is_some());
+            assert_eq!(data["label"], data["direction"]);
+            assert!(data["style"].get("arrow_start").is_none());
+            assert!(data["style"].get("arrow_end").is_none());
+            assert!(data["style"].get("label").is_none());
+            saw_flow_json += 1;
+        }
+        assert_eq!(saw_flow_json, 4);
+
+        let loaded = crate::load_duckx(&bytes).unwrap();
+        for (id, expected_dir) in ids {
+            let key = s.document().object(id).unwrap().key();
+            let loaded_id = loaded.object_by_key(key).unwrap();
+            let Some(Payload::Flow(flow)) = loaded.object_payload(loaded_id) else {
+                panic!("expected flow");
+            };
+            assert_eq!(flow.direction(), expected_dir);
+            assert_eq!(flow.label.as_deref(), Some(expected_dir.as_str()));
+        }
+    }
+
+    #[test]
     fn copy_paste_brings_flows_between_copied_targets() {
         let mut s = session();
         let a = add_box(&mut s, 0.0, 0.0);
@@ -412,7 +474,9 @@ mod tests {
             &flow,
             serde_json::json!({
                 "end": {"target": key_b, "anchor": "w", "pointer": {"u": 0.5, "v": 0.5, "note": "logo"}},
-                "style": {"label": "uses", "stroke_width": 3.0}
+                "direction": "both",
+                "label": "uses",
+                "style": {"stroke_width": 3.0}
             }),
             doc,
         )
@@ -426,12 +490,14 @@ mod tests {
             patched.end.anchor(),
             Some(FlowAnchor::Four(Some(crate::data::Compass4::W)))
         );
+        assert_eq!(patched.direction(), crate::data::FlowDirection::Both);
+        assert!(patched.arrow_start && patched.arrow_end);
         assert_eq!(patched.label.as_deref(), Some("uses"));
         assert!((patched.stroke_width - 3.0).abs() < 1e-6);
 
         let back = crate::patch_existing_payload(
             &Payload::Flow(patched),
-            serde_json::json!({"end": {"point": [5.0, 6.0]}}),
+            serde_json::json!({"end": {"point": [5.0, 6.0]}, "direction": "none", "label": null}),
             doc,
         )
         .unwrap();
@@ -439,6 +505,9 @@ mod tests {
             panic!("expected flow");
         };
         assert_eq!(back.end, FlowEnd::Canvas(Vec2::new(5.0, 6.0)));
+        assert_eq!(back.direction(), crate::data::FlowDirection::None);
+        assert!(!back.arrow_start && !back.arrow_end);
+        assert_eq!(back.label, None);
         assert!(
             crate::payload_from_kind_and_json(
                 "flow",

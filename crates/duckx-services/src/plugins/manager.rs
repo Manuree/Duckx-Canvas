@@ -118,6 +118,20 @@ impl SharedPythonWorker {
         self.inner.lock().ok().and_then(|g| g.last_sync.clone())
     }
 
+    /// Ensures the worker is running and synced (without forcing a hot-reload when already
+    /// synced), returning the current plugin schema snapshot.
+    pub fn ensure_synced(&self) -> Result<SyncPluginsResponse, PluginError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PluginError::Worker("Worker mutex poisoned".to_string()))?;
+        ensure_ready_locked(&mut guard, &self.epoch)?;
+        guard
+            .last_sync
+            .clone()
+            .ok_or_else(|| PluginError::Worker("Worker sync produced no snapshot".to_string()))
+    }
+
     /// Ensures the worker is running and hot-reloads all enabled addons right now.
     pub fn sync_now(&self) -> Result<SyncPluginsResponse, PluginError> {
         let mut guard = self
@@ -188,6 +202,112 @@ impl SharedPythonWorker {
                     .as_ref()
                     .ok_or_else(|| PluginError::Worker("Worker restart failed".to_string()))?;
                 worker.execute_node(type_id, inputs, params, cancel_flag, on_event)
+            }
+        }
+    }
+
+    /// Executes a registered `duckx.Tool` by tool ID or capability name inside the persistent
+    /// sidecar worker, restarting it once if it crashed.
+    pub fn execute_tool<F>(
+        &self,
+        tool_or_capability: &str,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_event: F,
+    ) -> Result<serde_json::Value, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PluginError::Worker("Worker mutex poisoned".to_string()))?;
+        ensure_ready_locked(&mut guard, &self.epoch)?;
+        let res = {
+            let worker = guard
+                .worker
+                .as_ref()
+                .ok_or_else(|| PluginError::Worker("Worker unavailable".to_string()))?;
+            worker.execute_tool(
+                tool_or_capability,
+                inputs.clone(),
+                params.clone(),
+                cancel_flag.clone(),
+                &mut on_event,
+            )
+        };
+        match res {
+            Ok(out) => Ok(out),
+            Err(PluginError::Cancelled) => Err(PluginError::Cancelled),
+            Err(err) => {
+                let alive = guard.worker.as_ref().is_some_and(|w| w.health().is_ok());
+                if alive {
+                    return Err(err);
+                }
+                if let Some(mut dead) = guard.worker.take() {
+                    dead.shutdown();
+                }
+                guard.needs_sync = true;
+                ensure_ready_locked(&mut guard, &self.epoch)?;
+                let worker = guard
+                    .worker
+                    .as_ref()
+                    .ok_or_else(|| PluginError::Worker("Worker restart failed".to_string()))?;
+                worker.execute_tool(tool_or_capability, inputs, params, cancel_flag, on_event)
+            }
+        }
+    }
+
+    /// Executes a registered `duckx.Object`'s `render()` method inside the persistent sidecar
+    /// worker, restarting it once if it crashed.
+    pub fn execute_object<F>(
+        &self,
+        type_id: &str,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_event: F,
+    ) -> Result<serde_json::Value, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PluginError::Worker("Worker mutex poisoned".to_string()))?;
+        ensure_ready_locked(&mut guard, &self.epoch)?;
+        let res = {
+            let worker = guard
+                .worker
+                .as_ref()
+                .ok_or_else(|| PluginError::Worker("Worker unavailable".to_string()))?;
+            worker.execute_object(
+                type_id,
+                inputs.clone(),
+                params.clone(),
+                cancel_flag.clone(),
+                &mut on_event,
+            )
+        };
+        match res {
+            Ok(out) => Ok(out),
+            Err(PluginError::Cancelled) => Err(PluginError::Cancelled),
+            Err(err) => {
+                let alive = guard.worker.as_ref().is_some_and(|w| w.health().is_ok());
+                if alive {
+                    return Err(err);
+                }
+                if let Some(mut dead) = guard.worker.take() {
+                    dead.shutdown();
+                }
+                guard.needs_sync = true;
+                ensure_ready_locked(&mut guard, &self.epoch)?;
+                let worker = guard
+                    .worker
+                    .as_ref()
+                    .ok_or_else(|| PluginError::Worker("Worker restart failed".to_string()))?;
+                worker.execute_object(type_id, inputs, params, cancel_flag, on_event)
             }
         }
     }
@@ -491,31 +611,94 @@ def main(addon):
     }
 
     #[test]
-    fn lotus_depth_builtin_addon_syncs_lazily_and_exposes_model_info_metadata() {
+    fn sample_model_builtin_addon_syncs_lazily_and_exposes_model_info_metadata() {
         let interp = match detect_python(None) {
             Ok(i) => i,
             Err(_) => return,
         };
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..");
-        let lotus_src = repo_root.join("built-in-plugins").join("lotus_depth");
-        assert!(lotus_src.join("__init__.py").is_file());
-        assert!(lotus_src.join("conditioning.py").is_file());
 
         let base =
-            std::env::temp_dir().join(format!("duckx-lotus-sync-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("duckx-model-addon-sync-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let plugins_dir = base.join("plugins");
-        let builtin_target = plugins_dir.join("built-in-plugins").join("lotus_depth");
+        let builtin_target = plugins_dir
+            .join("built-in-plugins")
+            .join("sample_model_addon");
         let runtime_dir = base.join("runtime");
         let models_dir = base.join("models");
         let config_path = base.join("plugins_config.json");
 
         fs::create_dir_all(&builtin_target).unwrap();
-        for fname in ["__init__.py", "conditioning.py", "requirements.txt"] {
-            fs::copy(lotus_src.join(fname), builtin_target.join(fname)).unwrap();
-        }
+        fs::write(
+            builtin_target.join("__init__.py"),
+            r#"import duckx
+
+duckx_info = {
+    "id": "duckx.sample_model_addon",
+    "name": "Sample Model Add-on",
+    "version": (1, 0, 0),
+    "author": "Test",
+    "category": "AI",
+    "description": "Synthetic add-on exercising ModelFile metadata round-trip.",
+}
+
+class SampleLoadUnet(duckx.Node):
+    id = "duckx.sample.load_unet"
+    title = "Sample Load UNet"
+    category = "AI"
+    outputs = [duckx.HandleOut("unet", tag="UNET")]
+
+    def run(self, ctx: duckx.Context):
+        return {}
+
+class SampleLoadVae(duckx.Node):
+    id = "duckx.sample.load_vae"
+    title = "Sample Load VAE"
+    category = "AI"
+    outputs = [duckx.HandleOut("vae", tag="VAE")]
+
+    def run(self, ctx: duckx.Context):
+        return {}
+
+class SampleDepth(duckx.Node):
+    id = "duckx.sample.depth"
+    title = "Sample Depth"
+    category = "AI"
+    inputs = [duckx.ImageIn("image")]
+    outputs = [duckx.ImageOut("image")]
+    params = [
+        duckx.ModelFile(
+            "unet",
+            label="UNet",
+            category="diffusion_models",
+            extensions=["safetensors"],
+            source_url="https://huggingface.co/example/sample-unet",
+            example_files=["sample-depth.safetensors"],
+            hint="Place the UNet safetensors file in models/diffusion_models/.",
+        ),
+        duckx.ModelFile(
+            "vae",
+            label="VAE",
+            category="vae",
+            extensions=["safetensors", "pt", "ckpt"],
+            source_url="https://huggingface.co/example/sample-vae",
+            example_files=["sample-vae.safetensors"],
+        ),
+    ]
+
+    def run(self, ctx: duckx.Context, image: str = "", unet: str = "", vae: str = ""):
+        return {"image": image}
+
+def main(addon: duckx.Addon):
+    addon.add(SampleLoadUnet, SampleLoadVae, SampleDepth)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            builtin_target.join("requirements.txt"),
+            "torch>=2.1.0\nsafetensors>=0.4.0\n",
+        )
+        .unwrap();
         fs::create_dir_all(&models_dir).unwrap();
 
         let shared = SharedPythonWorker::new(
@@ -528,11 +711,13 @@ def main(addon):
         let sync = shared.sync_now().unwrap();
         assert!(
             sync.errors.is_empty(),
-            "unexpected lotus_depth load errors: {:?}",
+            "unexpected sample_model_addon load errors: {:?}",
             sync.errors
         );
         assert!(
-            sync.loaded_plugins.iter().any(|p| p == "duckx.lotus_depth"),
+            sync.loaded_plugins
+                .iter()
+                .any(|p| p == "duckx.sample_model_addon"),
             "loaded_plugins={:?}",
             sync.loaded_plugins
         );
@@ -540,17 +725,17 @@ def main(addon):
         let depth = sync
             .nodes
             .iter()
-            .find(|n| n.type_id == "duckx.lotus.depth")
-            .expect("duckx.lotus.depth node exported");
+            .find(|n| n.type_id == "duckx.sample.depth")
+            .expect("duckx.sample.depth node exported");
         assert!(
             sync.nodes
                 .iter()
-                .any(|n| n.type_id == "duckx.lotus.load_unet")
+                .any(|n| n.type_id == "duckx.sample.load_unet")
         );
         assert!(
             sync.nodes
                 .iter()
-                .any(|n| n.type_id == "duckx.lotus.load_vae")
+                .any(|n| n.type_id == "duckx.sample.load_vae")
         );
 
         // Verify `unet` ModelFile guide metadata round-trips through worker JSON schema.
@@ -571,9 +756,9 @@ def main(addon):
                 assert_eq!(extensions, &["safetensors"]);
                 assert_eq!(
                     source_url.as_deref(),
-                    Some("https://huggingface.co/Comfy-Org/lotus")
+                    Some("https://huggingface.co/example/sample-unet")
                 );
-                assert_eq!(example_files, &["lotus-depth-d-v1-1.safetensors"]);
+                assert_eq!(example_files, &["sample-depth.safetensors"]);
                 assert!(hint.as_deref().is_some_and(|h| !h.is_empty()));
             }
             other => panic!("expected ModelFile, got {other:?}"),
@@ -597,9 +782,9 @@ def main(addon):
                 assert_eq!(extensions, &["safetensors", "pt", "ckpt"]);
                 assert_eq!(
                     source_url.as_deref(),
-                    Some("https://huggingface.co/stabilityai/sd-vae-ft-mse-original")
+                    Some("https://huggingface.co/example/sample-vae")
                 );
-                assert_eq!(example_files, &["vae-ft-mse-840000-ema-pruned.safetensors"]);
+                assert_eq!(example_files, &["sample-vae.safetensors"]);
             }
             other => panic!("expected ModelFile, got {other:?}"),
         }

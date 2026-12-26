@@ -13,8 +13,8 @@ use super::models_plugins::ModelsPluginsUiState;
 use crate::ai::{self, AiConfig, AiProviderKind, KeySource};
 use duckx_services::models::ModelRegistry;
 use duckx_services::plugins::{
-    InstalledPlugin, PluginConfig, PluginNodeSchema, PluginSchemaCache, SharedPythonWorker,
-    SyncPluginsResponse, discover_default_plugins, ensure_plugin_dirs,
+    InstalledPlugin, PluginConfig, PluginNodeSchema, PluginObjectSchema, PluginSchemaCache,
+    SharedPythonWorker, SyncPluginsResponse, discover_default_plugins, ensure_plugin_dirs,
     seed_builtin_plugins_if_empty,
 };
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub(crate) struct AiProvidersUiState {
     pub(crate) installed_plugins: Vec<InstalledPlugin>,
     pub(crate) plugin_schema_cache: PluginSchemaCache,
     pub(crate) plugin_nodes: Vec<PluginNodeSchema>,
+    pub(crate) plugin_objects: Vec<PluginObjectSchema>,
     pub(crate) plugin_load_errors: BTreeMap<String, String>,
     pub(crate) python_worker: Arc<SharedPythonWorker>,
     pub(crate) models_plugins: ModelsPluginsUiState,
@@ -54,6 +55,7 @@ impl AiProvidersUiState {
         let installed_plugins = discover_default_plugins(&plugin_config);
         let plugin_schema_cache = PluginSchemaCache::load();
         let plugin_nodes = plugin_schema_cache.collect_enabled_nodes(&installed_plugins);
+        let plugin_objects = plugin_schema_cache.collect_enabled_objects(&installed_plugins);
         let python_worker = Arc::new(SharedPythonWorker::from_default_paths(
             config.extra_model_paths.clone(),
         ));
@@ -69,6 +71,7 @@ impl AiProvidersUiState {
             installed_plugins,
             plugin_schema_cache,
             plugin_nodes,
+            plugin_objects,
             plugin_load_errors: BTreeMap::new(),
             python_worker,
             models_plugins,
@@ -101,6 +104,9 @@ impl AiProvidersUiState {
         self.plugin_nodes = self
             .plugin_schema_cache
             .collect_enabled_nodes(&self.installed_plugins);
+        self.plugin_objects = self
+            .plugin_schema_cache
+            .collect_enabled_objects(&self.installed_plugins);
         self.python_worker
             .set_extra_model_paths(self.config.extra_model_paths.clone());
         self.python_worker.mark_plugins_dirty();
@@ -119,6 +125,9 @@ impl AiProvidersUiState {
         self.plugin_nodes = self
             .plugin_schema_cache
             .collect_enabled_nodes(&self.installed_plugins);
+        self.plugin_objects = self
+            .plugin_schema_cache
+            .collect_enabled_objects(&self.installed_plugins);
     }
 
     pub(crate) fn prune_removed_plugin_cache(&mut self, plugin_id: &str) {
@@ -129,6 +138,22 @@ impl AiProvidersUiState {
         self.plugin_nodes = self
             .plugin_schema_cache
             .collect_enabled_nodes(&self.installed_plugins);
+        self.plugin_objects = self
+            .plugin_schema_cache
+            .collect_enabled_objects(&self.installed_plugins);
+    }
+
+    pub(crate) fn plugin_object_for_schema(
+        &self,
+        schema: &PluginObjectSchema,
+    ) -> duckx_core::PluginObject {
+        let plugin_name = self
+            .installed_plugins
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(&schema.plugin_id))
+            .map(|p| p.manifest.name.as_str())
+            .unwrap_or("");
+        schema.to_plugin_object(plugin_name)
     }
 
     pub(crate) fn custom_node_data_for_schema(

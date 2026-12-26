@@ -60,7 +60,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ### 🖼️ 4. Image Workflow Tools
 *   **Crop & Flip:** Crop images in a dedicated modal; flip horizontally or vertically with async progress feedback.
-*   **Extract Text (OCR):** Local OCR via `ocrs` to pull text out of images (models cached on first use).
+*   **Extract Text (OCR):** Built-in offline ONNX OCR (**OpenThai 2.2** for Thai + English and **PP-OCRv6 Tiny** for 50 languages, executed purely in Rust via `rten`), plus optional legacy `ocrs` engine.
 *   **Bento Grid:** Auto-arrange two or more selected images into a balanced bento layout.
 *   **Rectangle from Bounds:** Generate a padded outline rectangle from an image’s bounds.
 *   **Quick Look:** Press `Space` to preview selected images.
@@ -85,7 +85,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 ### 🎨 7. Theme Engine & Modern Design Language
 *   **Floating Island UI:** Floating menus, toolbars, property editors, and dialogs with smooth drop shadows.
 *   **Assets Panel:** Browse and place from **Assets**, **SVG**, and **Emoji** tabs without leaving the canvas.
-*   **Theme Catalog & Customization:** Instantly switch between presets like `Duckx Light`, `Duckx Dark`, `Duckx Dark Deep`, and `Catppuccin Mocha`. Fine-tune specific color, opacity, blur, shadow, or Global Frame System parameters directly within Settings.
+*   **Theme Catalog & Customization:** Instantly switch between presets like `Duckx Light`, `Duckx Light Glass`, `Duckx Dark`, `Duckx Dark Deep`, and `Catppuccin Mocha`. Fine-tune specific color, opacity, blur, shadow, or Global Frame System parameters directly within Settings.
 *   **Nested Curves Rule:** Ensures mathematical visual balance across components following the formula:
     $$R_{\text{outer}} = R_{\text{inner}} + \text{padding}$$
 
@@ -96,7 +96,8 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ### 🧩 9. Node-Based Compositing Editor
 *   **Visual Node Graph:** Place and wire up processing nodes directly on the infinite canvas. Drag connections between input/output sockets, with wired values always overriding a node's own body fields, and multi-input sockets (rendered as squares) that accept more than one incoming connection.
-*   **Image Processing Nodes:** `Image Input`, `Image Output` (with live preview and optional auto-save), `Blank`, `RgbColor`, `Channels` (split/combine RGBA + custom alpha channels), `Resize Image`, `HSL`, `Levels`, `Threshold`, `ChromaKey`, `Filters` (Emboss, Box/Gaussian Blur, Sharpen, Sobel, Laplace, Edge Detect), `Invert`, `Transform`, `Blending Effect` (Normal, Multiply, Screen, Overlay, Darken, Lighten), `Mix` (uniform factor or per-pixel image-mask blend), `Depth of Field`, and `Rasterize`.
+*   **Image Processing & Photo Editing Nodes:** `Image Input`, `Image Output` (with live preview and optional auto-save), `Blank`, `RgbColor`, `Channels`, `Resize Image`, `HSL`, `Levels`, `Threshold`, `ChromaKey`, `Filters`, `Invert`, `Transform`, `Blending Effect`, `Mix`, `Depth of Field`, `Noise` (including Film Grain), `Tile`, `Color Ramp`, and `Rasterize` — plus a full **Photo Editing & Color Grading** suite: `Light`, `White Balance`, `Tone Curve`, `Black & White`, `Color Calibration`, `Color Mixer` (8-band selective HSL), `Color Grading` (3-way + Global color wheels), `Presence`, `Vignette`, `Film Grain`, `Glow` (with Halation), `Sharpen`, `Denoise`, `3D LUT` (`.cube`), `Crop & Straighten`, `Lens Correction`, `Offset`, `Photo Mask`, and real-time **Scopes** (`Histogram`, `Waveform`, `RGB Parade`, `Vectorscope`).
+*   **Python Add-ons & AI Model Registry:** Extend the node graph and tools with built-in (`built-in-plugins/`) and user-installed (`external-plugins/`) Python add-ons powered by an authenticated loopback sidecar worker, managed Python venv & PyTorch compute backend setup (`Auto`, `CUDA`, `CPU`), local AI model registry, and reusable **Workflow Tool Presets** (Settings → AI / Add-ons).
 *   **Path, Math & Utility Nodes:** `Create Outline`, `Fill & Stroke`, `Value`, `Output`, `Math` (add/subtract/multiply/divide), `Vector XY`, `Sum` (totals any number of connected values), `Logic Node`, and `Node Group`.
 *   **Incremental Graph Evaluation:** A topologically scheduled, cache-invalidated engine recomputes only the affected subgraph on each change, with background-threaded preview baking for `Image Output` sinks.
 *   Node graphs are saved and restored as part of the native `.duckx` format.
@@ -143,7 +144,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 *   **wgpu** — GPU compute for Depth of Field and Noise (Vulkan / DX12 / Metal), with automatic CPU fallback. Set `DUCKX_DOF_GPU=off` or `DUCKX_NOISE_GPU=off` to force the CPU.
 *   **resvg, cosmic-text & swash** — SVG rendering, text layout, and vector text outlines.
 *   **image, exr & tiff** — Multi-format image decoding, encoding, and pixel processing (`png`, `jpg`, `webp`, `gif`, `bmp`, `ico`, `tiff`, `exr`).
-*   **ocrs & rten** — On-device OCR for Extract Text.
+*   **rten & ocrs** — Pure-Rust ONNX & legacy OCR inference (`OpenThai 2.2`, `PP-OCRv6 Tiny`, and optional `ocrs`).
 *   **reqwest** — HTTP client for AI providers and GitHub release updates.
 *   **windows-sys** — Low-level Windows OS window behavior integrations (Topmost PIP, Screen Eyedropper, Focus).
 
@@ -152,7 +153,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 
 ## 📥 Installation
 
-You can install Duckx Canvas for the current user with the one-line installer. By default, it downloads `duckx-canvas-windows-x64.zip` and its matching `.sha256` from the latest GitHub release, then installs **`duckx-canvas.exe`**, **`duckx-cli.exe`**, **`assets/`**, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) into `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can update the app, `duckx-cli.exe`, and the bundled license/notice files. Close Duckx Canvas and any running `duckx-cli` / MCP server processes before installing over an existing copy.
+You can install Duckx Canvas for the current user with the one-line installer. By default, it downloads `duckx-canvas-windows-x64.zip` and its matching `.sha256` from the latest GitHub release, then installs **`duckx-canvas.exe`**, **`duckx-cli.exe`**, **`assets/`**, **`built-in-plugins/`**, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) into `%USERPROFILE%\.duckx-canvas\bin`. That folder stays writable so the in-app updater can update the app, `duckx-cli.exe`, `built-in-plugins/`, and the bundled license/notice files. Close Duckx Canvas and any running `duckx-cli` / MCP server processes before installing over an existing copy.
 
 ### 🪟 Windows (GUI + CLI, via PowerShell or curl)
 Open PowerShell and run:
@@ -171,7 +172,7 @@ If you only need `duckx-cli.exe` (downloads the lightweight `duckx-cli-windows-x
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -CliOnly
 
 # Pin a specific release version
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -Version v0.5.3
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -Version v0.6.0
 ```
 
 ---

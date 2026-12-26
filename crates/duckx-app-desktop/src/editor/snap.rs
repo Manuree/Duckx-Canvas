@@ -12,6 +12,7 @@ use gpui_duckx::{Column, Popover, PopoverPlacement, ScaleHandle, Switch};
 
 use super::*;
 
+#[derive(Default)]
 pub(crate) struct SnapState {
     pub targets: Option<SnapTargets>,
     pub last_guides: Vec<SnapGuideOverlay>,
@@ -33,18 +34,6 @@ impl SnapState {
 
     pub fn close_popovers(&mut self) {
         self.options_open = false;
-    }
-}
-
-impl Default for SnapState {
-    fn default() -> Self {
-        Self {
-            targets: None,
-            last_guides: Vec::new(),
-            bypass: false,
-            options_open: false,
-            translate_rect_cache: None,
-        }
     }
 }
 

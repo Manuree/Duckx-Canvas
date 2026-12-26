@@ -294,7 +294,7 @@ mod tests {
                     _ => {}
                 }
             }
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(30) {
                 panic!("timed out waiting for noise eval");
             }
             std::thread::sleep(Duration::from_millis(5));

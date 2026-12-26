@@ -22,7 +22,7 @@
 
 ### Windows Release Package
 
-Running the standard Windows installer (`install.ps1`) places `duckx-cli.exe`, `duckx-canvas.exe`, `assets/`, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) in `%USERPROFILE%\.duckx-canvas\bin` and adds that folder to your User `PATH`.
+Running the standard Windows installer (`install.ps1`) places `duckx-cli.exe`, `duckx-canvas.exe`, `assets/`, `built-in-plugins/`, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) in `%USERPROFILE%\.duckx-canvas\bin` and adds that folder to your User `PATH`.
 
 If you only want `duckx-cli.exe` (downloads the lightweight `duckx-cli-windows-x64.zip` package + `.sha256`, including the license/notice files), pass `-CliOnly` — and optionally `-Version vX.Y.Z`:
 
@@ -31,7 +31,7 @@ If you only want `duckx-cli.exe` (downloads the lightweight `duckx-cli-windows-x
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -CliOnly
 
 # Pin a specific release version
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -CliOnly -Version v0.5.3
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1))) -CliOnly -Version v0.6.0
 ```
 
 ### Build from Source
@@ -51,7 +51,7 @@ cargo build -p duckx-cli --no-default-features --release
 | Feature | Default | Enables |
 |---|---|---|
 | `render` | Yes | `export`, `render-node`, `image` (`flip`/`crop`), `exec --render`, `exec --sync-metrics`, and MCP `export`, `render_node`, `exec.preview`, `exec.sync_metrics` |
-| `ocr` | Yes | `ocr` subcommand (local offline `ocrs`/`rten` engine; downloads `text-detection.rten` & `text-recognition.rten` into the config models directory on first run) |
+| `ocr` | Yes | `ocr` subcommand (built-in offline ONNX OCR via `rten`: `openthaiv2` Thai+English & `ppocrv6` 50 languages, plus optional legacy `ocrs` engine), plus `plugins` and `models` commands |
 | `--no-default-features` | — | Pure `duckx-core` build: `init`, `inspect`, `get`, `query`, `lint`, `sockets`, `schema`, `exec`, and MCP `document`, `exec`, `inspect`, `tx`. Calling gated commands returns `unsupported_feature` (exit code `1`). |
 
 ---

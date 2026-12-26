@@ -1159,6 +1159,7 @@ fn convert_comic_node(node: LegacyComicNode, image_assets: &HashMap<u32, AssetId
                 .and_then(|img_id| image_assets.get(img_id).copied());
             ComicNode::Leaf {
                 id,
+                fill: None,
                 image_asset,
                 content_offset: (content_offset[0], content_offset[1]),
                 content_scale: content_scale.clamp(1.0, 8.0),

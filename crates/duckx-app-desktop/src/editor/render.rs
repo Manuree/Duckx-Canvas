@@ -924,7 +924,7 @@ impl Render for Editor {
                     }
                     (EditTarget::AsciiTitle(_), Payload::AsciiArtboard(ascii)) => {
                         let layout = ascii_artboard_layout_for(&self.session, id, &ascii)?;
-                        let mut paint = ascii_title_paint(&ascii, zoom);
+                        let mut paint = ascii_title_paint(&ascii, zoom, theme.text.primary);
                         paint.padding_y = ((layout.title_bounds.size.height - paint.line_height)
                             * 0.5)
                             .max(px(0.0));
@@ -987,6 +987,7 @@ impl Render for Editor {
         let link_badge_layer = self.link_badge_stage_layer(&theme, density, cx);
         let place_search =
             self.place_search_overlay(&theme, density, size(px(screen.x), px(screen.y)), cx);
+        self.sync_plugin_objects(window, cx);
         let flip_progress = self.flip_progress_overlay(&theme, density);
         let text_extract_progress = self.text_extract_progress_overlay(&theme, density);
         let text_translate_progress = self.text_translate_progress_overlay(&theme, density);
@@ -1099,6 +1100,9 @@ impl Render for Editor {
                 })
                 .theme(theme.clone())
                 .density(density);
+            if let Some(name_editor) = self.object_info_name_editor(&theme, density, cx) {
+                panel = panel.object_name_editor(name_editor);
+            }
             let panel_parts = match tab {
                 AssetsTab::Svg => Some(self.build_svg_panel_parts(window, &theme, density, cx)),
                 AssetsTab::Png => Some(self.build_png_panel_parts(window, &theme, density, cx)),
@@ -1458,6 +1462,12 @@ impl Render for Editor {
             workspace = workspace.overlay(recovery_modal);
         } else if let Some(quick_look) = self.quick_look_overlay(window, &theme, cx) {
             workspace = workspace.overlay(quick_look);
+        } else if let Some(svg_name_modal) =
+            self.svg_name_modal_overlay(window, &theme, density, cx)
+        {
+            workspace = workspace.overlay(svg_name_modal);
+        } else if let Some(svg_menu) = self.custom_svg.context_menu.clone() {
+            workspace = workspace.overlay(self.svg_library_context_menu(&svg_menu, &theme, density, cx));
         } else if let Some(menu) = &self.menu {
             workspace = workspace.overlay(self.context_menu(menu, &theme, density, cx));
         } else if let Some(param_menu) = &self.nodes.param_context_menu {

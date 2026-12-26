@@ -12,8 +12,8 @@ use gpui::{
     FontStyle, FontWeight, Pixels, Point, ShapedLine, SharedString, Styled, TextAlign, TextRun,
     canvas, div, fill, point, px, quad, size,
 };
-use gpui_duckx_primitives::{Icon, to_hsla};
-use gpui_duckx_theme::{Color, MONO_FONT_FAMILY, Theme, UI_FONT_FAMILY};
+use gpui_duckx_primitives::{Icon, elevation_shadows, to_hsla};
+use gpui_duckx_theme::{Appearance, Color, Elevation, FrameTier, MONO_FONT_FAMILY, Theme, UI_FONT_FAMILY};
 
 use crate::canvas::CanvasShape;
 
@@ -67,34 +67,41 @@ pub struct AsciiArtboardLayout {
     pub grid_height: usize,
 }
 
+fn ascii_frame_padding(header_height: f32) -> f32 {
+    (4.0 * (header_height / 28.0)).clamp(1.0, 64.0)
+}
+
 impl AsciiArtboardLayout {
     /// Computes stage-local hit rects from a [`CanvasAsciiArtboard`] view model.
     pub fn from_view(card_bounds: Bounds<Pixels>, ascii: &CanvasAsciiArtboard) -> Self {
         let z = ascii.zoom.max(0.05);
+        let scale = (ascii.header_height / 28.0).clamp(0.25, 8.0);
         let border_w = px((ascii.border_width * z).max(0.5));
+        let pad = px(ascii_frame_padding(ascii.header_height) * z);
         let header_h = px(ascii.header_height * z);
         let cell_w = px(ascii.cell_width.max(1.0) * z);
         let cell_h = px(ascii.cell_height.max(1.0) * z);
 
-        let header_total_h = (header_h + border_w).min(card_bounds.size.height);
+        let inner_x = card_bounds.origin.x + border_w + pad;
+        let inner_y = card_bounds.origin.y + border_w + pad;
+        let inner_w = (card_bounds.size.width - (border_w + pad) * 2.0).max(px(0.0));
         let header_bounds = Bounds {
-            origin: card_bounds.origin,
-            size: size(card_bounds.size.width, header_total_h),
+            origin: point(inner_x, inner_y),
+            size: size(inner_w, header_h),
         };
-        let pad_x = px(8.0 * z);
-        let icon_w = header_h * 0.5;
-        let gap = px(6.0 * z);
-        let title_left = card_bounds.origin.x + pad_x + icon_w + gap;
-        let title_w =
-            (card_bounds.origin.x + card_bounds.size.width - pad_x - title_left).max(px(0.0));
+        let pad_x = px(8.0 * scale * z);
+        let icon_w = px((12.0 * scale).clamp(4.0, 48.0) * z);
+        let gap = px(4.0 * scale * z);
+        let title_left = inner_x + pad_x + icon_w + gap;
+        let title_w = (inner_x + inner_w - pad_x - title_left).max(px(0.0));
         let title_bounds = Bounds {
-            origin: point(title_left, card_bounds.origin.y),
-            size: size(title_w, header_total_h),
+            origin: point(title_left, inner_y),
+            size: size(title_w, header_h),
         };
         let body_bounds = Bounds {
             origin: point(
-                card_bounds.origin.x + border_w,
-                card_bounds.origin.y + header_h + border_w,
+                inner_x + border_w,
+                inner_y + header_h + pad + border_w,
             ),
             size: size(
                 cell_w * ascii.grid_width as f32,
@@ -167,69 +174,98 @@ pub(crate) fn render_canvas_ascii_artboard(
     theme: &Theme,
 ) -> AnyElement {
     let z = ascii.zoom.max(0.05);
+    let scale = (ascii.header_height / 28.0).clamp(0.25, 8.0);
+    let scaled_theme = theme.scaled(z * scale);
+    let med_radius = px(scaled_theme.frame.radius(FrameTier::Medium));
+    let small_radius = px(scaled_theme.frame.radius(FrameTier::Small));
+    let pad = px(ascii_frame_padding(ascii.header_height) * z);
+    let pill_px = px(8.0 * scale * z);
+    let pill_icon = px((12.0 * scale).clamp(4.0, 48.0) * z);
+    let small_gap = px(4.0 * scale * z);
+
     let cell_w = px(ascii.cell_width.max(1.0) * z);
     let cell_h = px(ascii.cell_height.max(1.0) * z);
     let header_h = px(ascii.header_height * z);
     let border_w = px((ascii.border_width * z).max(0.5));
-    let radius = px((ascii.corner_radius * z).max(0.0));
     let grid_w = ascii.grid_width;
     let grid_h = ascii.grid_height;
     let font_size = px(ascii.font_size * z).max(px(4.0));
-    let label_size = header_h * 0.5;
+    let label_size = px(12.0 * scale * z).max(px(4.0));
 
-    let bg = to_hsla(ascii.bg);
-    let border = to_hsla(ascii.border);
-    let header_bg = to_hsla(ascii.header_bg);
-    let text_color = to_hsla(ascii.text_color);
-    let muted_color = ascii.muted_color;
-    let grid_color = to_hsla(ascii.grid_color);
+    let shell_bg = to_hsla(theme.panel.bg);
+    let shell_border = to_hsla(theme.border);
+    let field_bg = to_hsla(theme.field.bg);
+    let field_border = to_hsla(theme.field.border);
+    let title_color = to_hsla(theme.text.primary);
     let accent = to_hsla(theme.accent);
     let mut highlight_bg = accent;
     highlight_bg.a = 0.14;
     let mut selection_bg = accent;
     selection_bg.a = 0.16;
 
+    let canvas_is_dark =
+        (0.299 * ascii.bg.r + 0.587 * ascii.bg.g + 0.114 * ascii.bg.b) < 0.5;
+    let app_is_dark = theme.appearance == Appearance::Dark;
+    let (well_bg, text_color, grid_color) = if canvas_is_dark == app_is_dark {
+        (
+            to_hsla(if app_is_dark {
+                theme.field.bg
+            } else {
+                theme.panel.bg
+            }),
+            to_hsla(theme.text.primary),
+            to_hsla(theme.border.with_alpha(if app_is_dark { 0.35 } else { 0.48 })),
+        )
+    } else {
+        (
+            to_hsla(ascii.bg),
+            to_hsla(ascii.text_color),
+            to_hsla(ascii.grid_color),
+        )
+    };
+
     let outer_border = if ascii.is_selected || ascii.edit_mode {
         accent
     } else {
-        border
+        shell_border
     };
 
+    let inner_w = (shape.size.width - (border_w + pad) * 2.0).max(px(0.0));
     let title_bar = div()
         .absolute()
-        .left(px(0.0))
-        .top(px(0.0))
-        .w(shape.size.width)
-        .h(header_h + border_w)
+        .left(pad)
+        .top(pad)
+        .w(inner_w)
+        .h(header_h)
         .flex()
         .items_center()
-        .px(px(8.0 * z))
-        .gap(px(6.0 * z))
-        .bg(header_bg)
-        .rounded_tl(radius)
-        .rounded_tr(radius)
-        .border_b_1()
-        .border_color(border)
+        .px(pill_px)
+        .gap(small_gap)
+        .bg(field_bg)
+        .rounded(small_radius)
+        .overflow_hidden()
         .font_family(UI_FONT_FAMILY)
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Icon::new("grid-dots")
-                        .size(crate::canvas::quantize_canvas_icon_px(label_size))
-                        .color(muted_color),
-                ),
-        )
+        .when(pill_icon >= px(4.0), |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new("grid-dots")
+                            .size(crate::canvas::quantize_canvas_icon_px(pill_icon))
+                            .color(theme.accent),
+                    ),
+            )
+        })
         .child(if ascii.editing_title {
             div().flex_1().min_w(px(0.0)).into_any_element()
         } else {
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_color(text_color)
+                .text_color(title_color)
                 .text_size(label_size)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_ellipsis()
@@ -247,10 +283,15 @@ pub(crate) fn render_canvas_ascii_artboard(
 
     let body = div()
         .absolute()
-        .left(border_w)
-        .top(header_h + border_w)
-        .w(cell_w * grid_w as f32)
-        .h(cell_h * grid_h as f32)
+        .left(pad)
+        .top(pad + header_h + pad)
+        .w(cell_w * grid_w as f32 + border_w * 2.0)
+        .h(cell_h * grid_h as f32 + border_w * 2.0)
+        .p(border_w)
+        .bg(well_bg)
+        .rounded(small_radius)
+        .border_1()
+        .border_color(field_border)
         .overflow_hidden()
         .when(edit_mode, |el| {
             el.cursor(if ascii.pan_cursor {
@@ -413,11 +454,11 @@ pub(crate) fn render_canvas_ascii_artboard(
         .top(shape.origin.y)
         .w(shape.size.width)
         .h(shape.size.height)
-        .bg(bg)
-        .rounded(radius)
+        .bg(shell_bg)
+        .rounded(med_radius)
         .border_1()
         .border_color(outer_border)
-        .overflow_hidden()
+        .shadow(elevation_shadows(&scaled_theme, Elevation::Dock))
         .child(title_bar)
         .child(body)
         .into_any_element()
@@ -436,9 +477,9 @@ mod tests {
             cell_height: 17.0,
             cells: Arc::new(vec![' '; 50]),
             font_size: 17.0,
-            header_height: 32.0,
+            header_height: 28.0,
             border_width: 1.0,
-            corner_radius: 8.0,
+            corner_radius: 10.0,
             bg: Color::WHITE,
             border: Color::BLACK,
             header_bg: Color::WHITE,
@@ -463,17 +504,18 @@ mod tests {
         let layout = AsciiArtboardLayout::from_view(
             Bounds {
                 origin: point(px(100.0), px(50.0)),
-                size: size(px(102.0), px(119.0)),
+                size: size(px(112.0), px(129.0)),
             },
             &ascii,
         );
+        // Header pill starts at (100+1+4, 50+1+4) = (105, 55), height 28 -> y in [55, 83)
         assert_eq!(
-            layout.hit_test(point(px(120.0), px(65.0))),
+            layout.hit_test(point(px(120.0), px(68.0))),
             Some(AsciiHitZone::Header)
         );
-        // Body starts at x=101, y=50 + 32 + 1 = 83
+        // Body starts at x=100+1+4+1=106, y=50+1+4+28+4+1=88
         assert_eq!(
-            layout.hit_test(point(px(115.0), px(102.0))),
+            layout.hit_test(point(px(120.0), px(108.0))),
             Some(AsciiHitZone::GridCell(1, 1))
         );
         assert_eq!(

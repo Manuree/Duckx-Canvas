@@ -395,11 +395,10 @@ impl Editor {
         moved
     }
 
-    /// Draft curve goes behind objects. Pin hit pads stay in front so a click
-    /// on a numbered ring selects the flow.
+    /// Draft curve and pin hit pads stay in front of objects so connectors stay
+    /// visible and clickable even over overlapping objects.
     pub(super) fn push_flow_chrome(&self, shapes: &mut Vec<CanvasShape>) {
         let screen = self.screen_point();
-        let mut behind = Vec::new();
         if let Some(draft) = &self.flow.draft {
             let end = self.flow_end_at(draft.current, draft.alt, Vec2::ZERO);
             let mut flow = Flow::new(draft.start.clone(), end);
@@ -407,17 +406,13 @@ impl Editor {
             if let Some(geometry) = self.session.document().resolve_flow_payload(&flow) {
                 let zoom = self.session.context().viewport().zoom();
                 let [p0, p1, p2, p3] = geometry.control_points();
-                behind.push(curve_shape(
+                shapes.push(curve_shape(
                     "flow-draft",
                     [screen(p0), screen(p1), screen(p2), screen(p3)],
                     &flow,
                     zoom,
                 ));
             }
-        }
-        if !behind.is_empty() {
-            let at = self.object_tier_index(shapes);
-            shapes.splice(at..at, behind);
         }
         let document = self.session.document();
         let isolated = self.session.isolated_group();
@@ -540,22 +535,6 @@ impl Editor {
         points
     }
 
-    fn object_tier_index(&self, shapes: &[CanvasShape]) -> usize {
-        let document = self.session.document();
-        shapes
-            .iter()
-            .position(|shape| {
-                let Some(id) = super::helpers::parse_object_key(shape.id.as_ref()) else {
-                    return false;
-                };
-                !matches!(
-                    document.object_payload_ref(id),
-                    Some(Payload::Frame(_)) | Some(Payload::Flow(_))
-                )
-            })
-            .unwrap_or(shapes.len())
-    }
-
     pub(crate) fn selected_flow(&self) -> Option<ObjectId> {
         let id = self.session.context().selection().active()?;
         matches!(
@@ -577,9 +556,8 @@ impl Editor {
         mode: FlowAnchorMode,
     ) -> FlowEnd {
         let document = self.session.document();
-        let Some(target) = document
-            .hit_test_in_scope(world, self.session.isolated_group())
-            .filter(|id| document.is_flow_target(*id))
+        let Some(target) =
+            document.hit_test_flow_target_in_scope(world, self.session.isolated_group())
         else {
             return FlowEnd::Canvas(Vec2::new(world.x - origin.x, world.y - origin.y));
         };
@@ -620,9 +598,8 @@ impl Editor {
 
     fn ports_near_with_mode(&self, world: Vec2, mode: FlowAnchorMode) -> Vec<(FlowAnchor, Vec2)> {
         let document = self.session.document();
-        let Some(target) = document
-            .hit_test_in_scope(world, self.session.isolated_group())
-            .filter(|id| document.is_flow_target(*id))
+        let Some(target) =
+            document.hit_test_flow_target_in_scope(world, self.session.isolated_group())
         else {
             return Vec::new();
         };
@@ -759,7 +736,7 @@ fn nearest_port(ports: &[(FlowAnchor, Vec2)], world: Vec2) -> Option<FlowAnchor>
             let db = (b.1.x - world.x).hypot(b.1.y - world.y);
             da.total_cmp(&db)
         })
-        .map(|(anchor, _)| anchor.clone())
+        .map(|(anchor, _)| *anchor)
 }
 
 fn curve_shape(

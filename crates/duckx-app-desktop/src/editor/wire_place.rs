@@ -467,9 +467,7 @@ impl Editor {
         if !matches!(doc.object_payload(node_id), Some(Payload::Node(_))) {
             return None;
         }
-        let Some(cursor) = self.last_cursor_screen else {
-            return None;
-        };
+        let cursor = self.last_cursor_screen?;
         let cursor = point(px(cursor.x), px(cursor.y));
         let mut wires = Vec::new();
         let isolated = self.session.isolated_group();

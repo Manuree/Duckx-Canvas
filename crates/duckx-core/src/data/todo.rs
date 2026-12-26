@@ -61,7 +61,7 @@ impl TodoList {
     pub const DEFAULT_ROW_GAP: f32 = 8.0;
     pub const DEFAULT_HEADER_HEIGHT: f32 = 40.0;
     pub const DEFAULT_FOOTER_HEIGHT: f32 = 40.0;
-    pub const DEFAULT_CORNER_RADIUS: f32 = 12.0;
+    pub const DEFAULT_CORNER_RADIUS: f32 = 10.0;
     pub const DEFAULT_TASK_CORNER_RADIUS: f32 = 6.0;
     pub const DEFAULT_FONT_SIZE: f32 = 14.0;
     pub const DEFAULT_LINE_HEIGHT: f32 = 18.0;

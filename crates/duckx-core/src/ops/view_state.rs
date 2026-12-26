@@ -313,6 +313,20 @@ impl Session {
         }
     }
 
+    /// Updates the cached rendered bytes/format on a [`crate::PluginObject`] without history.
+    pub fn set_plugin_object_cache(
+        &mut self,
+        id: ObjectId,
+        bytes: &[u8],
+        format: impl Into<String>,
+    ) -> Option<AssetId> {
+        if self.is_payload_locked_by_modal(id) {
+            return None;
+        }
+        self.document
+            .replace_plugin_object_cache(id, bytes, format.into())
+    }
+
     /// Updates persisted PIP window state on an [`crate::Image`] without history or epoch bump.
     pub fn set_image_pip_state(&mut self, id: ObjectId, pip_state: Option<PipState>) -> bool {
         if self.is_payload_locked_by_modal(id) {

@@ -1204,7 +1204,6 @@ fn draw_comic_grid(
     let pivot = Vec2::new(size.x * 0.5, size.y * 0.5);
     let grid_center = (pivot.x, pivot.y);
     let eval = grid.evaluate();
-    let draw_fill = grid.fill.a > 0.001;
     let draw_stroke = grid.border_width > 0.0 && grid.stroke.a > 0.001;
     let radius = grid.corner_radius.max(0.0);
 
@@ -1232,10 +1231,10 @@ fn draw_comic_grid(
             &poly_owned
         };
 
-        if draw_fill {
+        if leaf.fill.a > 0.001 {
             if let Some(path) = comic_poly_to_skia_path(ctx, transform, size, draw_poly) {
                 let mut paint = Paint::default();
-                paint.set_color(skia_color(grid.fill));
+                paint.set_color(skia_color(leaf.fill));
                 paint.anti_alias = true;
                 pixmap.fill_path(
                     &path,
@@ -2467,6 +2466,47 @@ mod tests {
             .pixels()
             .any(|p| p[0] < 40 && p[1] < 40 && p[2] < 40 && p[3] > 200);
         assert!(has_stroke, "expected comic border stroke pixels");
+    }
+
+    #[test]
+    fn rasterizes_comic_grid_per_panel_fills_and_transparent_override() {
+        let mut grid = ComicGrid::with_size(120.0, 80.0);
+        grid.fill = Rgba::new(0.2, 0.8, 0.3, 1.0);
+        grid.stroke = Rgba::new(0.0, 0.0, 0.0, 0.0);
+        grid.border_width = 0.0;
+        grid.corner_radius = 0.0;
+        grid.gap = 0.0;
+        grid.root
+            .split_leaf(0, true, 0.0, 0.5, &mut grid.next_node_id)
+            .unwrap();
+        let eval = grid.evaluate();
+        let left_id = eval.leaves[0].node_id;
+        let right_id = eval.leaves[1].node_id;
+        assert!(grid.set_leaf_fill(left_id, Some(Rgba::new(1.0, 0.0, 0.0, 1.0))));
+        assert!(grid.set_leaf_fill(right_id, Some(Rgba::new(0.0, 0.0, 1.0, 0.0))));
+
+        let item = RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::ComicGrid {
+                grid,
+                sources: HashMap::new(),
+            },
+        };
+        let out = rasterize_items(&[item], RasterFormat::Png, &[]).unwrap();
+        let decoded = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let mid_y = decoded.height() / 2;
+        let left_px = decoded.get_pixel(decoded.width() / 4, mid_y);
+        let right_px = decoded.get_pixel(decoded.width() * 3 / 4, mid_y);
+        assert!(
+            left_px[0] > 220 && left_px[1] < 30 && left_px[2] < 30 && left_px[3] > 220,
+            "expected opaque red left panel, got {left_px:?}"
+        );
+        assert_eq!(
+            right_px[3], 0,
+            "expected transparent right panel override, got {right_px:?}"
+        );
     }
 
     #[test]

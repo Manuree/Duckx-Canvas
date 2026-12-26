@@ -54,8 +54,10 @@ fn hsv_to_rgb_u8(h_deg: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
-fn wheel_image_cache() -> &'static Mutex<Vec<(u32, Arc<RenderImage>)>> {
-    static CACHE: OnceLock<Mutex<Vec<(u32, Arc<RenderImage>)>>> = OnceLock::new();
+type WheelImageCache = Mutex<Vec<(u32, Arc<RenderImage>)>>;
+
+fn wheel_image_cache() -> &'static WheelImageCache {
+    static CACHE: OnceLock<WheelImageCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 

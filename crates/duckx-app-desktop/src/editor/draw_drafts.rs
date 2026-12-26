@@ -984,6 +984,7 @@ impl Editor {
             || self.chrome.settings_open
             || self.chrome.new_doc_modal_open
             || self.chrome.open_doc_modal_open
+            || self.custom_svg.is_modal_open()
             || self.frame_sync.has_pending_append()
         {
             return None;

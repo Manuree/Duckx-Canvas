@@ -28,6 +28,7 @@ fn valid_payload_for(document: &Document, existing: &Payload, next: &Payload) ->
         (Payload::CodeBlock(_), Payload::CodeBlock(_)) => true,
         (Payload::Markdown(_), Payload::Markdown(_)) => true,
         (Payload::Bookmark(_), Payload::Bookmark(_)) => true,
+        (Payload::PluginObject(_), Payload::PluginObject(_)) => true,
         (Payload::TodoList(_), Payload::TodoList(_)) => true,
         (Payload::ScheduledTasks(_), Payload::ScheduledTasks(_)) => true,
         (Payload::CopyFiles(_), Payload::CopyFiles(_)) => true,

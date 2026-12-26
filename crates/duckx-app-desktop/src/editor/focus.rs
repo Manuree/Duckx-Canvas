@@ -96,7 +96,7 @@ pub(super) fn asset_entries(session: &Session) -> Vec<AssetEntry> {
                 rows.push(
                     AssetEntry::new(
                         super::object_key(id),
-                        asset_label(object.name(), code.filename.as_ref()),
+                        asset_label(code.filename.as_ref(), object.name()),
                     )
                     .icon("code"),
                 );
@@ -105,7 +105,7 @@ pub(super) fn asset_entries(session: &Session) -> Vec<AssetEntry> {
                 rows.push(
                     AssetEntry::new(
                         super::object_key(id),
-                        asset_label(object.name(), md.filename.as_ref()),
+                        asset_label(md.filename.as_ref(), object.name()),
                     )
                     .icon("markdown"),
                 );
@@ -201,8 +201,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.custom_svg.search_focus.is_focused(window)
+            || self.custom_svg.is_name_input_focused(window)
             || self.custom_png.search_focus.is_focused(window)
             || self.emoji.search_focus.is_focused(window)
+            || self.group_layers.rename_focus.is_focused(window)
         {
             return false;
         }
@@ -234,10 +236,12 @@ impl Editor {
 
     pub(super) fn focus_keys_blocked(&self) -> bool {
         self.inline_edit.target.is_some()
+            || self.group_layers.rename_target.is_some()
             || self.crop.is_open()
             || self.chrome.settings_open
             || self.chrome.new_doc_modal_open
             || self.chrome.open_doc_modal_open
+            || self.custom_svg.is_modal_open()
             || self.frame_sync.has_pending_append()
             || self.package_recovery.open
             || self.doc_io.file_op.is_some()

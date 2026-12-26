@@ -1222,16 +1222,16 @@ impl Editor {
                 );
             }
             NodeParams::Boolean { .. } => {
-                card = self.populate_boolean_card(card, obj_id, &node.params, &view);
+                card = self.populate_boolean_card(card, obj_id, &node.params, view);
             }
             NodeParams::Logic { .. } => {
-                card = self.populate_logic_card(card, obj_id, &node.params, doc, &view);
+                card = self.populate_logic_card(card, obj_id, &node.params, doc, view);
             }
             NodeParams::Compare { .. } => {
-                card = self.populate_compare_card(card, obj_id, &node.params, doc, &view);
+                card = self.populate_compare_card(card, obj_id, &node.params, doc, view);
             }
             NodeParams::IfElse { .. } => {
-                card = self.populate_if_else_card(card, obj_id, &node.params, doc, &view);
+                card = self.populate_if_else_card(card, obj_id, &node.params, doc, view);
             }
             NodeParams::GroupInput | NodeParams::GroupOutput => {
                 let ports = nearest_node_group_parent(doc, obj_id)
@@ -2140,6 +2140,7 @@ impl Editor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn depth_of_field_params(
     bokeh: BokehShape,
     blades: u8,

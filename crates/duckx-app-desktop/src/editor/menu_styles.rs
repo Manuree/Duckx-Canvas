@@ -6,6 +6,53 @@ use super::*;
 use duckx_core::{SocketDir, TextMeasurer};
 
 impl Editor {
+    pub(crate) fn document_reference_filename(&self) -> String {
+        if let Some(path) = &self.doc_io.path {
+            return crate::file_ops::file_display_name(path);
+        }
+        if let Some(path) = &self.doc_io.legacy_source_path {
+            return crate::file_ops::file_display_name(path);
+        }
+        "Untitled.duckx".to_string()
+    }
+
+    pub(crate) fn object_reference_for(&self, id: ObjectId) -> Option<String> {
+        duckx_core::format_object_reference(
+            &self.document_reference_filename(),
+            self.session.document(),
+            id,
+        )
+    }
+
+    pub(crate) fn copy_object_references(&mut self, ids: &[ObjectId], cx: &mut Context<Self>) {
+        let wanted: HashSet<ObjectId> = ids.iter().copied().collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let ordered: Vec<ObjectId> = self
+            .session
+            .document()
+            .stack_order()
+            .into_iter()
+            .filter(|id| wanted.contains(id))
+            .collect();
+        let refs: Vec<String> = ordered
+            .into_iter()
+            .filter_map(|id| self.object_reference_for(id))
+            .collect();
+        if refs.is_empty() {
+            return;
+        }
+        let text = refs.join("\n");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        let message = if refs.len() == 1 {
+            format!("Copied {}", refs[0])
+        } else {
+            format!("Copied {} references", refs.len())
+        };
+        self.show_toast(SnackbarKind::Success, message, cx);
+    }
+
     fn prepare_open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.polygon_pending.is_some() {
             self.apply_polygon_pending();
@@ -19,11 +66,15 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
+        if self.group_layers.rename_target.is_some() {
+            self.commit_object_bar_rename(window, cx, false);
+        }
         self.picker = None;
         self.stroke_dash_open = None;
         self.text_bar.close_popovers();
         self.styles.presets_open = false;
         self.styles.preset_context_menu = None;
+        self.custom_svg.context_menu = None;
         self.bento.popover_open = false;
         self.bento.session = None;
         self.cancel_rectangle_from_bounds();
@@ -734,6 +785,9 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
+        if self.group_layers.rename_target.is_some() {
+            self.commit_object_bar_rename(window, cx, false);
+        }
         let _ = self.session.exec(op);
         self.menu = None;
         cx.notify();
@@ -781,6 +835,14 @@ impl Editor {
     }
 
     pub(super) fn on_menu_select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tool_id) = id.strip_prefix("plugin_tool:") {
+            if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                self.start_plugin_tool(target, tool_id, window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         if let Some(match_key) = id.strip_prefix("same_style_focus:") {
             self.menu = None;
             if let Some(match_id) = parse_object_key(match_key) {
@@ -846,6 +908,17 @@ impl Editor {
             "copy" => {
                 self.menu = None;
                 self.copy_selection(cx);
+                return;
+            }
+            "copy_object_ref" => {
+                let target = self.menu.take().and_then(|m| m.target);
+                let mut ids: Vec<ObjectId> = self.session.selection().iter().collect();
+                if ids.is_empty()
+                    && let Some(id) = target
+                {
+                    ids.push(id);
+                }
+                self.copy_object_references(&ids, cx);
                 return;
             }
             "copy_share_code" => {
@@ -964,6 +1037,12 @@ impl Editor {
                 }
                 return;
             }
+            "rename_group" | "rename_image" => {
+                if let Some(target) = self.menu.take().and_then(|m| m.target) {
+                    self.begin_object_bar_name_edit(target, window, cx);
+                }
+                return;
+            }
             "rename_node" => {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.begin_node_name_edit(target, window, cx);
@@ -998,6 +1077,18 @@ impl Editor {
                 if let Some(target) = self.menu.take().and_then(|m| m.target) {
                     self.save_image_object(target, window, cx);
                 }
+                return;
+            }
+            "save_svg" => {
+                let target = self.menu.take().and_then(|m| m.target);
+                let ids: Vec<ObjectId> = if self.session.selection().len() > 1 {
+                    self.session.selection().iter().collect()
+                } else if let Some(id) = target {
+                    vec![id]
+                } else {
+                    self.session.selection().iter().collect()
+                };
+                self.save_selection_as_svg(ids, window, cx);
                 return;
             }
             "save_animated_image" => {
@@ -1368,6 +1459,17 @@ impl Editor {
                     .with_shortcut("Ctrl+Shift+V"),
             );
         }
+        quick_sec.push(
+            ContextMenuItem::action(
+                "copy_object_ref",
+                if multi {
+                    "Copy References"
+                } else {
+                    "Copy Reference"
+                },
+            )
+            .with_icon("at"),
+        );
         push_section(&mut items, quick_sec);
 
         // 2. Primary object-specific actions (shown only when applicable)
@@ -1375,6 +1477,20 @@ impl Editor {
         if !multi && matches!(payload, Some(Payload::Frame(_))) {
             primary_sec.push(
                 ContextMenuItem::action("rename_frame", "Rename Frame")
+                    .with_icon("pencil")
+                    .with_shortcut("F2"),
+            );
+        }
+        if !multi && matches!(payload, Some(Payload::Group(_))) {
+            primary_sec.push(
+                ContextMenuItem::action("rename_group", "Rename Group")
+                    .with_icon("pencil")
+                    .with_shortcut("F2"),
+            );
+        }
+        if !multi && matches!(payload, Some(Payload::Image(_) | Payload::AnimatedImage(_))) {
+            primary_sec.push(
+                ContextMenuItem::action("rename_image", "Rename Image")
                     .with_icon("pencil")
                     .with_shortcut("F2"),
             );
@@ -1544,6 +1660,7 @@ impl Editor {
                         .with_icon("text-scan-2")
                         .disabled(self.text_extract_busy(target)),
                 );
+                image_sub.extend(self.plugin_tool_menu_items(target));
                 image_sub.push(
                     ContextMenuItem::action("rectangle_from_bounds", "Rectangle from Bounds")
                         .with_icon("rectangle"),
@@ -1656,7 +1773,14 @@ impl Editor {
             );
         }
 
-        if is_single_image || rasterize_count > 0 {
+        let export_target_ids: Vec<ObjectId> = if multi {
+            self.session.selection().iter().collect()
+        } else {
+            vec![target]
+        };
+        let can_export_svg =
+            duckx_render::can_export_objects_to_svg(document, &export_target_ids);
+        if is_single_image || can_export_svg || rasterize_count > 0 {
             let mut rasterize_items: Vec<ContextMenuItem> = if rasterize_count > 0 {
                 let mut rows: Vec<ContextMenuItem> = duckx_render::RasterFormat::ALL
                     .into_iter()
@@ -1672,11 +1796,24 @@ impl Editor {
                 Vec::new()
             };
 
-            if is_single_image {
-                let mut export_sub = vec![
-                    ContextMenuItem::action("copy_image", "Copy Image").with_icon(COPY_IMAGE_ICON),
-                    ContextMenuItem::action("save_image", "Save To…").with_icon("device-floppy"),
-                ];
+            if is_single_image || can_export_svg {
+                let mut export_sub = Vec::new();
+                if is_single_image {
+                    export_sub.push(
+                        ContextMenuItem::action("copy_image", "Copy Image")
+                            .with_icon(COPY_IMAGE_ICON),
+                    );
+                    export_sub.push(
+                        ContextMenuItem::action("save_image", "Save To…")
+                            .with_icon("device-floppy"),
+                    );
+                }
+                if can_export_svg {
+                    export_sub.push(
+                        ContextMenuItem::action("save_svg", "Save as SVG…")
+                            .with_icon("device-floppy"),
+                    );
+                }
                 if !rasterize_items.is_empty() {
                     export_sub.push(ContextMenuItem::Separator);
                     export_sub.append(&mut rasterize_items);

@@ -46,6 +46,7 @@ pub enum NewObject {
     Draw(Draw),
     Line(Line),
     Node(NodePayload),
+    PluginObject(crate::data::PluginObject),
     /// Placed at the root. The transform and parent of the [`AddObject`] are ignored.
     Flow(Flow),
 }
@@ -111,6 +112,9 @@ fn insert_new_object(document: &mut Document, item: AddObject) -> Result<ObjectI
         }
         NewObject::Bookmark(bookmark) => {
             document.add_bookmark(item.name, bookmark, item.transform, item.parent)
+        }
+        NewObject::PluginObject(plugin_object) => {
+            document.add_plugin_object(item.name, plugin_object, item.transform, item.parent)
         }
         NewObject::TodoList(todo_list) => {
             document.add_todo_list(item.name, todo_list, item.transform, item.parent)

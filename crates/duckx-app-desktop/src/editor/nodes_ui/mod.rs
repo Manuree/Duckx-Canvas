@@ -65,6 +65,7 @@ mod model_info;
 mod card_tile;
 mod pin;
 mod popovers;
+mod scope_view;
 
 pub(crate) use card::node_name_edit_spec;
 

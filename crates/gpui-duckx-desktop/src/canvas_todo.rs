@@ -6,8 +6,8 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, FontWeight, Pixels, Point, SharedString, Styled, div, point, px, size,
 };
-use gpui_duckx_primitives::{Icon, to_hsla};
-use gpui_duckx_theme::{Theme, UI_FONT_FAMILY};
+use gpui_duckx_primitives::{Icon, elevation_shadows, to_hsla};
+use gpui_duckx_theme::{Color, Elevation, FrameTier, Theme, UI_FONT_FAMILY};
 
 use crate::canvas::CanvasShape;
 
@@ -158,36 +158,45 @@ impl TodoListLayout {
         let inner_w = (card_bounds.size.width - border * 2.0).max(px(0.0));
         let inner_h = (card_bounds.size.height - border * 2.0).max(px(0.0));
 
+        let scale = (header_height / 40.0).clamp(0.25, 8.0);
+        let shell_pad = px(4.0 * z * scale);
         let header_h = px(header_height * z).min(inner_h);
+        let header_pill_h = (header_h - shell_pad * 2.0).max(px(16.0 * z));
+        let header_pill_x = inner_x + shell_pad;
+        let header_pill_y = inner_y + shell_pad;
+        let header_pill_w = (inner_w - shell_pad * 2.0).max(px(0.0));
         let footer_h = px(footer_height * z).min((inner_h - header_h).max(px(0.0)));
         let pad_x = px(padding * z);
         let pad_y = px(padding * z);
         let gap_y = px(row_gap * z);
 
         let header_bounds = Bounds {
-            origin: point(inner_x, inner_y),
-            size: size(inner_w, header_h),
+            origin: point(header_pill_x, header_pill_y),
+            size: size(header_pill_w, header_pill_h),
         };
+        let pill_px = px(8.0 * z * scale);
+        let icon_w = px(12.0 * z * scale);
+        let small_gap = px(4.0 * z * scale);
         let header_gap = px(8.0 * z);
-        let available_header_w = (inner_w - pad_x * 2.0).max(px(0.0));
+        let available_header_w = (header_pill_w - pill_px * 2.0).max(px(0.0));
         let progress_w = px(progress_label_width_local(tasks.len()) * z).min(available_header_w);
-        let title_w = (available_header_w - progress_w - header_gap).max(px(0.0));
+        let title_x = header_pill_x + pill_px + icon_w + small_gap;
+        let title_right = (header_pill_x + header_pill_w - pill_px - progress_w - header_gap)
+            .max(title_x);
         let title_bounds = Bounds {
-            origin: point(inner_x + pad_x, inner_y),
-            size: size(title_w, (header_h - border).max(px(0.0))),
+            origin: point(title_x, header_pill_y),
+            size: size((title_right - title_x).max(px(0.0)), header_pill_h),
         };
 
+        let footer_y = inner_y + inner_h - footer_h;
         let footer_bounds = Bounds {
-            origin: point(inner_x, inner_y + inner_h - footer_h),
+            origin: point(inner_x, footer_y),
             size: size(inner_w, footer_h),
         };
-        let add_w = px(112.0 * z).min(inner_w);
-        let add_h = px(28.0 * z).min(footer_h);
+        let add_w = (inner_w - shell_pad * 2.0).max(px(0.0));
+        let add_h = (footer_h - shell_pad * 2.0).max(px(16.0 * z));
         let add_button_bounds = Bounds {
-            origin: point(
-                footer_bounds.origin.x + (footer_bounds.size.width - add_w) * 0.5,
-                footer_bounds.origin.y + (footer_bounds.size.height - add_h) * 0.5,
-            ),
+            origin: point(inner_x + shell_pad, footer_y + shell_pad),
             size: size(add_w, add_h),
         };
 
@@ -355,14 +364,34 @@ pub(crate) fn render_canvas_todo_list(
     };
     let layout = TodoListLayout::from_view(card_bounds, todo);
     let z = todo.zoom.max(0.05);
+    let content_scale = (todo.header_height / 40.0).clamp(0.25, 8.0);
+    let scaled_theme = theme.scaled(z * content_scale);
+    let med_radius = px(scaled_theme.frame.radius(FrameTier::Medium));
+    let small_radius = px(scaled_theme.frame.radius(FrameTier::Small));
+    let radius_min = px(scaled_theme.frame.radius_min.max(3.0 * z));
+    let shell_pad = px(4.0 * z * content_scale);
+    let pill_px = px(8.0 * z * content_scale);
+    let pill_icon = px(12.0 * z * content_scale);
+    let small_gap = px(4.0 * z * content_scale);
 
-    let outer_bg = to_hsla(theme.modal.bg.with_alpha(theme.modal.opacity));
-    let outer_border = to_hsla(theme.modal.border.with_alpha(theme.modal.border_opacity));
-    let task_bg = to_hsla(theme.panel.bg.with_alpha(theme.panel.opacity));
-    let task_border = to_hsla(theme.panel.border.with_alpha(theme.panel.border_opacity));
+    let outer_bg = to_hsla(theme.panel.bg);
+    let outer_border = to_hsla(theme.border);
+    let field_bg = to_hsla(theme.field.bg);
+    let field_border = to_hsla(theme.field.border);
     let text_primary = to_hsla(theme.text.primary);
     let text_secondary = to_hsla(theme.text.secondary);
     let accent = to_hsla(theme.accent);
+    let on_accent_fg = {
+        let light_fg = theme.button.danger_hover_fg;
+        let dark_fg = theme.text.primary;
+        if Color::contrast_ratio(light_fg, theme.accent)
+            >= Color::contrast_ratio(dark_fg, theme.accent)
+        {
+            light_fg
+        } else {
+            dark_fg
+        }
+    };
     let hover_bg = to_hsla(
         theme
             .button
@@ -388,46 +417,66 @@ pub(crate) fn render_canvas_todo_list(
         .bg(outer_bg)
         .border_1()
         .border_color(outer_border)
-        .rounded(shape.corner_radius)
-        .overflow_hidden()
+        .rounded(med_radius)
+        .shadow(elevation_shadows(&scaled_theme, Elevation::Dock))
         .font_family(UI_FONT_FAMILY);
 
     if layout.zoom_collapsed {
-        let collapsed_pad = px(16.0 * z);
         return shell
+            .p(shell_pad)
             .flex()
             .items_center()
             .justify_center()
-            .px(collapsed_pad)
-            .child(if todo.editing_title {
-                div().flex_1().min_w(px(0.0)).into_any_element()
-            } else {
+            .child(
                 div()
-                    .max_w_full()
-                    .text_size(title_font)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(text_primary)
-                    .overflow_x_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(title_text)
-                    .into_any_element()
-            })
+                    .size_full()
+                    .rounded(small_radius)
+                    .bg(field_bg)
+                    .px(pill_px)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(small_gap)
+                    .overflow_hidden()
+                    .when(pill_icon >= px(4.0), |el| {
+                        el.child(
+                            div().flex_shrink_0().child(
+                                Icon::new("list-check")
+                                    .size(crate::canvas::quantize_canvas_icon_px(pill_icon))
+                                    .color(theme.accent),
+                            ),
+                        )
+                    })
+                    .child(if todo.editing_title {
+                        div().flex_1().min_w(px(0.0)).into_any_element()
+                    } else {
+                        div()
+                            .max_w_full()
+                            .text_size(title_font)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .overflow_x_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(title_text)
+                            .into_any_element()
+                    }),
+            )
             .into_any_element();
     }
 
     let pad_x = px(todo.padding * z);
-    let header_h = layout.header_bounds.size.height;
+    let pad_y = px(todo.padding * z);
+    let header_h = px(todo.header_height * z);
+    let header_pill_h = layout.header_bounds.size.height;
     let footer_h = layout.footer_bounds.size.height;
     let row_gap = px(todo.row_gap * z);
     let row_px = px(8.0 * z);
     let row_gap_x = px(8.0 * z);
     let check_size = px(18.0 * z);
-    let check_radius = px(4.0 * z);
     let check_icon = px(14.0 * z);
     let icon_btn = px(20.0 * z);
     let icon_size = px(14.0 * z);
-    let task_radius = px(todo.task_corner_radius * z);
     let font_size = px(todo.font_size * z).max(px(4.0));
     let line_height = px(todo.line_height * z).max(px(5.0));
     let detail_font = px((todo.font_size * 0.92).max(10.0) * z).max(px(4.0));
@@ -447,35 +496,61 @@ pub(crate) fn render_canvas_todo_list(
         .flex_shrink_0()
         .w_full()
         .h(header_h)
-        .px(pad_x)
+        .p(shell_pad)
         .flex()
         .items_center()
-        .gap(header_gap)
-        .border_b_1()
-        .border_color(outer_border)
-        .child(if todo.editing_title {
-            div().flex_1().min_w(px(0.0)).into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(title_font)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(text_primary)
-                .overflow_x_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(title_text)
-                .into_any_element()
-        })
         .child(
             div()
-                .flex_none()
-                .text_size(progress_font)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(text_secondary)
-                .whitespace_nowrap()
-                .child(progress_text),
+                .w_full()
+                .h(header_pill_h)
+                .px(pill_px)
+                .rounded(small_radius)
+                .bg(field_bg)
+                .flex()
+                .items_center()
+                .gap(header_gap)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(small_gap)
+                        .when(pill_icon >= px(4.0), |el| {
+                            el.child(
+                                div().flex_shrink_0().child(
+                                    Icon::new("list-check")
+                                        .size(crate::canvas::quantize_canvas_icon_px(pill_icon))
+                                        .color(theme.accent),
+                                ),
+                            )
+                        })
+                        .child(if todo.editing_title {
+                            div().flex_1().min_w(px(0.0)).into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(title_font)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_primary)
+                                .overflow_x_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(title_text)
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(progress_font)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_secondary)
+                        .whitespace_nowrap()
+                        .child(progress_text),
+                ),
         );
 
     let task_rows = todo.tasks.iter().map(|task| {
@@ -515,9 +590,10 @@ pub(crate) fn render_canvas_todo_list(
             .flex_none()
             .w(check_size)
             .h(check_size)
-            .rounded(check_radius)
+            .rounded(radius_min)
             .border_1()
-            .border_color(if task.completed { accent } else { task_border })
+            .bg(if task.completed { accent } else { outer_bg })
+            .border_color(if task.completed { accent } else { field_border })
             .flex()
             .items_center()
             .justify_center()
@@ -526,7 +602,7 @@ pub(crate) fn render_canvas_todo_list(
                 el.child(
                     Icon::new("check")
                         .size(crate::canvas::quantize_canvas_icon_px(check_icon))
-                        .color(theme.accent),
+                        .color(on_accent_fg),
                 )
             });
 
@@ -587,10 +663,10 @@ pub(crate) fn render_canvas_todo_list(
             .w_full()
             .h(row_h)
             .flex_shrink_0()
-            .bg(task_bg)
+            .bg(field_bg)
             .border_1()
-            .border_color(if is_dragging { accent } else { task_border })
-            .rounded(task_radius)
+            .border_color(if is_dragging { accent } else { field_border })
+            .rounded(small_radius)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -615,7 +691,7 @@ pub(crate) fn render_canvas_todo_list(
                         .min_h(px(0.0))
                         .w_full()
                         .border_t_1()
-                        .border_color(task_border)
+                        .border_color(outer_border)
                         .into_any_element()
                 } else {
                     div()
@@ -625,7 +701,7 @@ pub(crate) fn render_canvas_todo_list(
                         .px(detail_px)
                         .py(detail_py)
                         .border_t_1()
-                        .border_color(task_border)
+                        .border_color(outer_border)
                         .text_size(detail_font)
                         .line_height(detail_line)
                         .text_color(text_secondary)
@@ -641,7 +717,8 @@ pub(crate) fn render_canvas_todo_list(
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .p(pad_x)
+        .px(pad_x)
+        .py(pad_y)
         .flex()
         .flex_col()
         .gap(row_gap)
@@ -649,14 +726,15 @@ pub(crate) fn render_canvas_todo_list(
         .children(task_rows);
 
     let add_btn = div()
-        .w(layout.add_button_bounds.size.width)
+        .w_full()
         .h(layout.add_button_bounds.size.height)
-        .rounded(px(6.0 * z))
+        .rounded(small_radius)
         .flex()
         .items_center()
         .justify_center()
         .gap(footer_gap)
         .text_size(footer_font)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(accent)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
@@ -673,12 +751,10 @@ pub(crate) fn render_canvas_todo_list(
         .flex_shrink_0()
         .w_full()
         .h(footer_h)
-        .px(pad_x)
+        .p(shell_pad)
         .flex()
         .items_center()
         .justify_center()
-        .border_t_1()
-        .border_color(outer_border)
         .child(add_btn);
 
     shell

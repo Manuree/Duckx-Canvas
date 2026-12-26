@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -160,15 +160,23 @@ pub type CustomSvgItem = CustomAssetItem;
 pub type CustomSvgGroup = CustomAssetGroup;
 
 pub fn scan_custom_svg_groups(root: &Path) -> Vec<CustomSvgGroup> {
-    scan_asset_groups(root, "svg")
+    scan_asset_groups_with_options(root, "svg", true)
 }
 
 pub(crate) fn scan_asset_groups(root: &Path, extension: &str) -> Vec<CustomAssetGroup> {
+    scan_asset_groups_with_options(root, extension, false)
+}
+
+fn scan_asset_groups_with_options(
+    root: &Path,
+    extension: &str,
+    include_empty_leaf_dirs: bool,
+) -> Vec<CustomAssetGroup> {
     if !root.is_dir() {
         return Vec::new();
     }
     let mut buckets: BTreeMap<String, Vec<CustomAssetItem>> = BTreeMap::new();
-    walk_asset_dir(root, root, extension, &mut buckets);
+    walk_asset_dir(root, root, extension, include_empty_leaf_dirs, &mut buckets);
 
     for items in buckets.values_mut() {
         items.sort_by(|a, b| {
@@ -203,11 +211,14 @@ fn walk_asset_dir(
     dir: &Path,
     root: &Path,
     extension: &str,
+    include_empty_leaf_dirs: bool,
     buckets: &mut BTreeMap<String, Vec<CustomAssetItem>>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut has_child_dir = false;
+    let mut has_matching_file = false;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -217,7 +228,8 @@ fn walk_asset_dir(
             continue;
         }
         if path.is_dir() {
-            walk_asset_dir(&path, root, extension, buckets);
+            has_child_dir = true;
+            walk_asset_dir(&path, root, extension, include_empty_leaf_dirs, buckets);
             continue;
         }
         if !path.is_file()
@@ -228,6 +240,7 @@ fn walk_asset_dir(
         {
             continue;
         }
+        has_matching_file = true;
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
@@ -261,6 +274,131 @@ fn walk_asset_dir(
             mtime_secs,
         });
     }
+    if dir != root
+        && include_empty_leaf_dirs
+        && !has_child_dir
+        && !has_matching_file
+        && let Ok(rel_dir) = dir.strip_prefix(root)
+    {
+        let key = rel_dir.to_string_lossy().replace('\\', "/");
+        if !key.is_empty() {
+            buckets.entry(key).or_default();
+        }
+    }
+}
+
+/// Returns the collection name owning `rel_path`.
+pub fn group_name_from_rel_path(rel_path: &str) -> String {
+    match rel_path.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+        _ => CUSTOM_SVG_UNCATEGORIZED.to_string(),
+    }
+}
+
+/// Validates a single folder or file stem name for cross-platform safety (Windows & Unix).
+pub fn sanitize_library_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty".to_string());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Invalid name".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control()
+    }) {
+        return Err(r#"Name cannot contain \ / : * ? " < > |"#.to_string());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let stem_upper = upper.split('.').next().unwrap_or(upper.as_str());
+    let is_reserved = matches!(
+        stem_upper,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        return Err(format!("`{trimmed}` is a reserved file name"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn strip_svg_extension(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 4 && t[t.len() - 4..].eq_ignore_ascii_case(".svg") {
+        &t[..t.len() - 4]
+    } else {
+        t
+    }
+}
+
+/// Returns `dir/{stem}.svg` if unused, else `dir/{stem}-2.svg`, `dir/{stem}-3.svg`, etc.
+pub fn unique_svg_file_path(dir: &Path, stem: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.svg"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=10_000 {
+        let candidate = dir.join(format!("{stem}-{n}.svg"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(
+        "{stem}-{}.svg",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+fn write_svg_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("Could not create folder {}: {err}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".duckx_svg_{}_{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let res = (|| -> Result<(), String> {
+        fs::write(&tmp, bytes).map_err(|err| format!("Write failed: {err}"))?;
+        if path.exists() {
+            fs::remove_file(path).map_err(|err| format!("Replace failed: {err}"))?;
+        }
+        fs::rename(&tmp, path).map_err(|err| format!("Rename failed: {err}"))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub(crate) fn asset_root_generation(root: &Path) -> u64 {
@@ -445,6 +583,273 @@ impl CustomSvgLibrary {
         }
         save_custom_svg_settings_to(&self.settings_path, &self.settings);
     }
+
+    pub fn collection_dir(&self, group_name: &str) -> PathBuf {
+        if group_name == CUSTOM_SVG_UNCATEGORIZED || group_name.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(group_name)
+        }
+    }
+
+    pub fn collection_names(&mut self) -> Vec<String> {
+        self.ensure_refreshed();
+        self.groups.iter().map(|g| g.name.clone()).collect()
+    }
+
+    pub fn create_collection(&mut self, name: &str) -> Result<String, String> {
+        let clean = sanitize_library_name(name)?;
+        if clean.eq_ignore_ascii_case(CUSTOM_SVG_UNCATEGORIZED) {
+            return Err(format!("`{CUSTOM_SVG_UNCATEGORIZED}` is reserved"));
+        }
+        let target = self.root.join(&clean);
+        if target.exists() {
+            return Err(format!("Collection `{clean}` already exists"));
+        }
+        fs::create_dir_all(&target)
+            .map_err(|err| format!("Could not create collection `{clean}`: {err}"))?;
+        self.settings.collapsed_groups.remove(&clean);
+        self.settings.known_groups.insert(clean.clone());
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        Ok(clean)
+    }
+
+    pub fn rename_collection(
+        &mut self,
+        old_name: &str,
+        new_leaf_name: &str,
+    ) -> Result<String, String> {
+        if old_name == CUSTOM_SVG_UNCATEGORIZED {
+            return Err(format!("Cannot rename `{CUSTOM_SVG_UNCATEGORIZED}`"));
+        }
+        let clean = sanitize_library_name(new_leaf_name)?;
+        let new_name = match old_name.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => format!("{parent}/{clean}"),
+            _ => {
+                if clean.eq_ignore_ascii_case(CUSTOM_SVG_UNCATEGORIZED) {
+                    return Err(format!("`{CUSTOM_SVG_UNCATEGORIZED}` is reserved"));
+                }
+                clean
+            }
+        };
+        if new_name == old_name {
+            return Ok(new_name);
+        }
+        let old_dir = self.root.join(old_name);
+        if !old_dir.is_dir() {
+            return Err(format!("Collection `{old_name}` not found"));
+        }
+        let new_dir = self.root.join(&new_name);
+        if new_dir.exists() {
+            return Err(format!("Collection `{new_name}` already exists"));
+        }
+        fs::rename(&old_dir, &new_dir)
+            .map_err(|err| format!("Could not rename collection: {err}"))?;
+
+        let old_prefix = format!("{old_name}/");
+        let new_prefix = format!("{new_name}/");
+        for item in &mut self.settings.recent {
+            if let Some(rest) = item.strip_prefix(&old_prefix) {
+                *item = format!("{new_prefix}{rest}");
+            }
+        }
+        let rewrite_set = |set: &mut BTreeSet<String>| {
+            let updated: BTreeSet<String> = set
+                .iter()
+                .map(|entry| {
+                    if entry == old_name {
+                        new_name.clone()
+                    } else if let Some(rest) = entry.strip_prefix(&old_prefix) {
+                        format!("{new_prefix}{rest}")
+                    } else {
+                        entry.clone()
+                    }
+                })
+                .collect();
+            *set = updated;
+        };
+        rewrite_set(&mut self.settings.collapsed_groups);
+        rewrite_set(&mut self.settings.known_groups);
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        Ok(new_name)
+    }
+
+    pub fn delete_collection(&mut self, group_name: &str) -> Result<(), String> {
+        if group_name == CUSTOM_SVG_UNCATEGORIZED || group_name.is_empty() {
+            return Err(format!("Cannot delete `{CUSTOM_SVG_UNCATEGORIZED}`"));
+        }
+        let dir = self.root.join(group_name);
+        if !dir.is_dir() {
+            return Err(format!("Collection `{group_name}` not found"));
+        }
+        // Guard against deleting outside `self.root`
+        let root_canon = fs::canonicalize(&self.root)
+            .map_err(|err| format!("Invalid SVG library root: {err}"))?;
+        let dir_canon =
+            fs::canonicalize(&dir).map_err(|err| format!("Could not resolve folder: {err}"))?;
+        if dir_canon == root_canon || !dir_canon.starts_with(&root_canon) {
+            return Err("Refusing to delete folder outside SVG library".to_string());
+        }
+        fs::remove_dir_all(&dir).map_err(|err| format!("Could not delete collection: {err}"))?;
+
+        let prefix = format!("{group_name}/");
+        self.settings.recent.retain(|p| !p.starts_with(&prefix));
+        self.settings
+            .collapsed_groups
+            .retain(|g| g != group_name && !g.starts_with(&prefix));
+        self.settings
+            .known_groups
+            .retain(|g| g != group_name && !g.starts_with(&prefix));
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        Ok(())
+    }
+
+    pub fn save_svg_to_collection(
+        &mut self,
+        group_name: &str,
+        preferred_stem: &str,
+        svg_bytes: &[u8],
+    ) -> Result<CustomSvgItem, String> {
+        let _ = parse_svg_tree(svg_bytes)?;
+        let stem = sanitize_library_name(strip_svg_extension(preferred_stem))?;
+        let dir = self.collection_dir(group_name);
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("Could not create collection folder: {err}"))?;
+        let target = unique_svg_file_path(&dir, &stem);
+        write_svg_file_atomic(&target, svg_bytes)?;
+        self.settings.collapsed_groups.remove(group_name);
+        self.settings.known_groups.insert(group_name.to_string());
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        let rel_path = target
+            .strip_prefix(&self.root)
+            .map_err(|_| "Saved SVG path outside library root".to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.by_rel
+            .get(&rel_path)
+            .cloned()
+            .ok_or_else(|| "Saved SVG could not be indexed".to_string())
+    }
+
+    pub fn import_svg_file_to_collection(
+        &mut self,
+        group_name: &str,
+        src_path: &Path,
+    ) -> Result<CustomSvgItem, String> {
+        let bytes = fs::read(src_path)
+            .map_err(|err| format!("Could not read `{}`: {err}", src_path.display()))?;
+        if bytes.is_empty() || bytes.len() > MAX_SVG_BYTES {
+            return Err("SVG file is empty or too large".to_string());
+        }
+        let raw_stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported SVG");
+        let stem = sanitize_library_name(raw_stem).unwrap_or_else(|_| "Imported SVG".to_string());
+        self.save_svg_to_collection(group_name, &stem, &bytes)
+    }
+
+    pub fn rename_svg(&mut self, rel_path: &str, new_stem: &str) -> Result<String, String> {
+        let item = self
+            .item(rel_path)
+            .cloned()
+            .ok_or_else(|| "SVG file not found".to_string())?;
+        let clean = sanitize_library_name(strip_svg_extension(new_stem))?;
+        let parent = item
+            .abs_path
+            .parent()
+            .ok_or_else(|| "Invalid SVG file path".to_string())?;
+        let new_abs = parent.join(format!("{clean}.svg"));
+        if new_abs == item.abs_path {
+            return Ok(item.rel_path);
+        }
+        if new_abs.exists() && !same_path_case_insensitive(&item.abs_path, &new_abs) {
+            return Err(format!("`{clean}.svg` already exists in this collection"));
+        }
+        fs::rename(&item.abs_path, &new_abs).map_err(|err| format!("Could not rename SVG: {err}"))?;
+        let new_rel = new_abs
+            .strip_prefix(&self.root)
+            .map_err(|_| "Renamed SVG outside library root".to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        for entry in &mut self.settings.recent {
+            if entry == rel_path {
+                *entry = new_rel.clone();
+            }
+        }
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        Ok(new_rel)
+    }
+
+    pub fn move_svg(&mut self, rel_path: &str, target_group: &str) -> Result<String, String> {
+        let item = self
+            .item(rel_path)
+            .cloned()
+            .ok_or_else(|| "SVG file not found".to_string())?;
+        let current_group = group_name_from_rel_path(rel_path);
+        if current_group == target_group {
+            return Ok(item.rel_path);
+        }
+        let target_dir = self.collection_dir(target_group);
+        fs::create_dir_all(&target_dir)
+            .map_err(|err| format!("Could not create target collection: {err}"))?;
+        let new_abs = unique_svg_file_path(&target_dir, &item.display_name);
+        fs::rename(&item.abs_path, &new_abs).map_err(|err| format!("Could not move SVG: {err}"))?;
+        let new_rel = new_abs
+            .strip_prefix(&self.root)
+            .map_err(|_| "Moved SVG outside library root".to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        for entry in &mut self.settings.recent {
+            if entry == rel_path {
+                *entry = new_rel.clone();
+            }
+        }
+        self.settings.collapsed_groups.remove(target_group);
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        Ok(new_rel)
+    }
+
+    pub fn duplicate_svg(&mut self, rel_path: &str) -> Result<CustomSvgItem, String> {
+        let item = self
+            .item(rel_path)
+            .cloned()
+            .ok_or_else(|| "SVG file not found".to_string())?;
+        let bytes =
+            fs::read(&item.abs_path).map_err(|err| format!("Could not read SVG: {err}"))?;
+        let group = group_name_from_rel_path(rel_path);
+        self.save_svg_to_collection(&group, &item.display_name, &bytes)
+    }
+
+    pub fn delete_svg(&mut self, rel_path: &str) -> Result<(), String> {
+        let item = self
+            .item(rel_path)
+            .cloned()
+            .ok_or_else(|| "SVG file not found".to_string())?;
+        fs::remove_file(&item.abs_path).map_err(|err| format!("Could not delete SVG: {err}"))?;
+        self.settings.recent.retain(|p| p != rel_path);
+        save_custom_svg_settings_to(&self.settings_path, &self.settings);
+        self.invalidate();
+        self.ensure_refreshed();
+        Ok(())
+    }
+}
+
+fn same_path_case_insensitive(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -477,9 +882,11 @@ enum ThumbSlot {
     Failed,
 }
 
+type SvgReadyEntry = (SvgThumbKey, (u32, u32, Vec<u8>));
+
 pub struct SvgThumbCache {
     slots: HashMap<SvgThumbKey, ThumbSlot>,
-    ready_queue: VecDeque<(SvgThumbKey, (u32, u32, Vec<u8>))>,
+    ready_queue: VecDeque<SvgReadyEntry>,
     lru: VecDeque<SvgThumbKey>,
     shared: Arc<(Mutex<ThumbQueueState>, Condvar)>,
     rx: Receiver<ThumbResult>,
@@ -552,15 +959,12 @@ impl SvgThumbCache {
     }
 
     pub fn poll_uploads(&mut self, window: &mut Window) -> bool {
-        loop {
-            match self.rx.try_recv() {
-                Ok(res) => match res.bgra {
-                    Some(bgra) => self.ready_queue.push_back((res.key, bgra)),
-                    None => {
-                        self.slots.insert(res.key, ThumbSlot::Failed);
-                    }
-                },
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        while let Ok(res) = self.rx.try_recv() {
+            match res.bgra {
+                Some(bgra) => self.ready_queue.push_back((res.key, bgra)),
+                None => {
+                    self.slots.insert(res.key, ThumbSlot::Failed);
+                }
             }
         }
 
@@ -959,5 +1363,85 @@ mod tests {
             .expect("upgraded frame");
         assert!(!cache.has_deferred());
         assert!(!Arc::ptr_eq(&first.texture, &upgraded.texture));
+    }
+
+    #[test]
+    fn empty_leaf_collections_are_included_without_intermediate_folders() {
+        let root = temp_dir("empty_leaf");
+        fs::create_dir_all(root.join("EmptyPack")).unwrap();
+        fs::create_dir_all(root.join("UI/Arrows")).unwrap();
+        fs::write(root.join("UI/Arrows/left.svg"), "<svg/>").unwrap();
+        fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+
+        let groups = scan_custom_svg_groups(&root);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["EmptyPack", "UI/Arrows"]);
+        assert!(groups[0].items.is_empty());
+        assert_eq!(groups[1].items.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_library_name_rejects_invalid_and_reserved_names() {
+        assert_eq!(sanitize_library_name("  My Shapes  ").unwrap(), "My Shapes");
+        assert!(sanitize_library_name("").is_err());
+        assert!(sanitize_library_name("..").is_err());
+        assert!(sanitize_library_name("a/b").is_err());
+        assert!(sanitize_library_name("bad:name").is_err());
+        assert!(sanitize_library_name("CON").is_err());
+        assert!(sanitize_library_name("nul.svg").is_err());
+    }
+
+    #[test]
+    fn library_collection_and_svg_crud_updates_disk_and_recent() {
+        let dir = temp_dir("crud");
+        let svg_root = dir.join("svg");
+        fs::create_dir_all(&svg_root).unwrap();
+        let settings_path = dir.join("custom_svg.json");
+        let sample = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#;
+
+        let mut lib = CustomSvgLibrary::with_paths(svg_root, settings_path);
+
+        // Create collection
+        assert_eq!(lib.create_collection("My Shapes").unwrap(), "My Shapes");
+        assert!(lib.create_collection("My Shapes").is_err());
+        assert!(lib.create_collection(CUSTOM_SVG_UNCATEGORIZED).is_err());
+        assert!(lib.delete_collection(CUSTOM_SVG_UNCATEGORIZED).is_err());
+
+        // Save & duplicate SVG
+        let saved = lib
+            .save_svg_to_collection("My Shapes", "badge.svg", sample)
+            .unwrap();
+        assert_eq!(saved.rel_path, "My Shapes/badge.svg");
+        lib.note_used(&saved.rel_path);
+
+        let dup = lib.duplicate_svg(&saved.rel_path).unwrap();
+        assert_eq!(dup.rel_path, "My Shapes/badge-2.svg");
+
+        // Rename SVG updates recent list
+        let renamed_rel = lib.rename_svg(&saved.rel_path, "star").unwrap();
+        assert_eq!(renamed_rel, "My Shapes/star.svg");
+        assert_eq!(lib.settings.recent[0], "My Shapes/star.svg");
+
+        // Rename collection updates recent list
+        let renamed_col = lib.rename_collection("My Shapes", "Icons").unwrap();
+        assert_eq!(renamed_col, "Icons");
+        assert_eq!(lib.settings.recent[0], "Icons/star.svg");
+
+        // Move SVG to Uncategorized
+        let moved_rel = lib
+            .move_svg("Icons/star.svg", CUSTOM_SVG_UNCATEGORIZED)
+            .unwrap();
+        assert_eq!(moved_rel, "star.svg");
+        assert_eq!(lib.settings.recent[0], "star.svg");
+
+        // Delete SVG & collection
+        lib.delete_svg("star.svg").unwrap();
+        assert!(lib.settings.recent.is_empty());
+        lib.delete_collection("Icons").unwrap();
+        assert!(lib.groups().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -280,7 +280,7 @@ impl Editor {
         if self.pip.overlays.is_empty() {
             return;
         }
-        let overlays: Vec<_> = self.pip.overlays.drain(..).collect();
+        let overlays = std::mem::take(&mut self.pip.overlays);
         for pip in overlays {
             let mut final_state = None;
             let _ = pip.window.update(cx, |pip_window, window, _| {
@@ -490,7 +490,8 @@ impl Editor {
         let pad_x = density.sizes().inset_x_compact;
         let gap = theme.frame.gap(FrameTier::Small);
 
-        let mut visible: Vec<(ObjectId, [Point<Pixels>; 4], f32, f32, bool)> = Vec::new();
+        type VisiblePipBadge = (ObjectId, [Point<Pixels>; 4], f32, f32, bool);
+        let mut visible: Vec<VisiblePipBadge> = Vec::new();
         for pip in &self.pip.overlays {
             let id = pip.object_id;
             let Some(object) = doc.object(id) else {

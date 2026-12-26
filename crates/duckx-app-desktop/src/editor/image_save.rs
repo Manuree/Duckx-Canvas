@@ -98,7 +98,7 @@ fn write_raw_animation_file(bytes: &[u8], path: &Path) -> Result<(), String> {
     write_replacing(path, bytes)
 }
 
-fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

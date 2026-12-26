@@ -2,7 +2,7 @@
 #
 # By default, downloads duckx-canvas-windows-x64.zip plus its .sha256 from
 # the latest GitHub release, checks the hash, and copies duckx-canvas.exe,
-# duckx-cli.exe, assets/, and license/notice files into %USERPROFILE%\.duckx-canvas\bin.
+# duckx-cli.exe, assets/, built-in-plugins/, and license/notice files into %USERPROFILE%\.duckx-canvas\bin.
 # That folder stays writable so the in-app updater can replace the executable.
 #
 # With -CliOnly, downloads duckx-cli-windows-x64.zip (or extracts duckx-cli.exe
@@ -193,11 +193,12 @@ function Sync-LicenseFiles {
     }
 }
 
-function Sync-AssetsDirectory {
+function Sync-DirectoryAtomic {
     param([string]$Source, [string]$Dest)
     $parent = Split-Path -Parent $Dest
-    $staging = Join-Path $parent "assets.new"
-    $backup = Join-Path $parent "assets.old"
+    $leaf = Split-Path -Leaf $Dest
+    $staging = Join-Path $parent "$leaf.new"
+    $backup = Join-Path $parent "$leaf.old"
     if (Test-Path -LiteralPath $staging) {
         Remove-Item -LiteralPath $staging -Recurse -Force
     }
@@ -206,19 +207,24 @@ function Sync-AssetsDirectory {
         if (Test-Path -LiteralPath $backup) {
             Remove-Item -LiteralPath $backup -Recurse -Force
         }
-        Rename-Item -LiteralPath $Dest -NewName "assets.old"
+        Rename-Item -LiteralPath $Dest -NewName "$leaf.old"
         try {
-            Rename-Item -LiteralPath $staging -NewName "assets"
+            Rename-Item -LiteralPath $staging -NewName $leaf
         } catch {
             if (-not (Test-Path -LiteralPath $Dest) -and (Test-Path -LiteralPath $backup)) {
-                Rename-Item -LiteralPath $backup -NewName "assets"
+                Rename-Item -LiteralPath $backup -NewName $leaf
             }
             throw
         }
         Remove-Item -LiteralPath $backup -Recurse -Force
     } else {
-        Rename-Item -LiteralPath $staging -NewName "assets"
+        Rename-Item -LiteralPath $staging -NewName $leaf
     }
+}
+
+function Sync-AssetsDirectory {
+    param([string]$Source, [string]$Dest)
+    Sync-DirectoryAtomic -Source $Source -Dest $Dest
 }
 
 function Invoke-SelfTest {
@@ -253,9 +259,11 @@ function Invoke-SelfTest {
 
         $payload = Join-Path $root "payload"
         New-Item -ItemType Directory -Force -Path (Join-Path $payload "assets\themes") | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $payload "built-in-plugins\hello_plugin") | Out-Null
         Set-Content -LiteralPath (Join-Path $payload "duckx-canvas.exe") -Value "exe" -NoNewline
         Set-Content -LiteralPath (Join-Path $payload "duckx-cli.exe") -Value "cli" -NoNewline
         Set-Content -LiteralPath (Join-Path $payload "assets\themes\duckx-dark.json") -Value "{}" -NoNewline
+        Set-Content -LiteralPath (Join-Path $payload "built-in-plugins\hello_plugin\__init__.py") -Value "v1" -NoNewline
         foreach ($name in $LicenseFiles) {
             Set-Content -LiteralPath (Join-Path $payload $name) -Value "license-$name" -NoNewline
         }
@@ -325,11 +333,15 @@ function Invoke-SelfTest {
         $install = Join-Path $root "install"
         New-Item -ItemType Directory -Force -Path $install | Out-Null
         Sync-AssetsDirectory -Source (Join-Path $found.Root "assets") -Dest (Join-Path $install "assets")
+        Sync-DirectoryAtomic -Source (Join-Path $found.Root "built-in-plugins") -Dest (Join-Path $install "built-in-plugins")
         Install-StagedBinary -SourceExe $found.Exe -DestExe (Join-Path $install "duckx-canvas.exe")
         Install-StagedBinary -SourceExe $foundCliFromFull.Exe -DestExe (Join-Path $install "duckx-cli.exe")
         Sync-LicenseFiles -SourceRoot $found.Root -DestDir $install
         if (-not (Test-Path -LiteralPath (Join-Path $install "assets\themes\duckx-dark.json"))) {
             throw "assets were not installed beside the executable"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $install "built-in-plugins\hello_plugin\__init__.py"))) {
+            throw "built-in-plugins were not installed beside the executable"
         }
         if (-not (Test-Path -LiteralPath (Join-Path $install "duckx-cli.exe"))) {
             throw "duckx-cli.exe was not installed beside duckx-canvas.exe"
@@ -351,6 +363,17 @@ function Invoke-SelfTest {
         }
         if (Test-Path -LiteralPath (Join-Path $install "assets.old")) {
             throw "assets.old was left behind"
+        }
+        $replacementPlugins = Join-Path $root "replacement-plugins"
+        New-Item -ItemType Directory -Force -Path (Join-Path $replacementPlugins "hello_plugin") | Out-Null
+        Set-Content -LiteralPath (Join-Path $replacementPlugins "hello_plugin\__init__.py") -Value "v2" -NoNewline
+        Sync-DirectoryAtomic -Source $replacementPlugins -Dest (Join-Path $install "built-in-plugins")
+        $installedPluginVal = [System.IO.File]::ReadAllText((Join-Path $install "built-in-plugins\hello_plugin\__init__.py"))
+        if ($installedPluginVal -ne "v2") {
+            throw "new built-in-plugins folder was not swapped in"
+        }
+        if (Test-Path -LiteralPath (Join-Path $install "built-in-plugins.old")) {
+            throw "built-in-plugins.old was left behind"
         }
 
         Write-Host "install.ps1 self-test passed."
@@ -458,6 +481,10 @@ try {
             Sync-AssetsDirectory -Source $assetsSource -Dest (Join-Path $InstallDir "assets")
         } else {
             Write-Host "Archive has no assets folder. Icons and themes beside the app will be missing."
+        }
+        $builtinPluginsSource = Join-Path $payload.Root "built-in-plugins"
+        if (Test-Path -LiteralPath $builtinPluginsSource -PathType Container) {
+            Sync-DirectoryAtomic -Source $builtinPluginsSource -Dest (Join-Path $InstallDir "built-in-plugins")
         }
         Install-StagedBinary -SourceExe $payload.Exe -DestExe $targetExe
         $cliSource = Join-Path $payload.Root "duckx-cli.exe"

@@ -1088,6 +1088,7 @@ impl Editor {
         );
 
         let config = self.ai.config.clone();
+        let python_worker = Arc::clone(&self.ai.python_worker);
         let worker_cancel = Arc::clone(&cancel_flag);
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -1099,6 +1100,7 @@ impl Editor {
                     output_mode,
                     custom_prompt: custom_prompt.as_deref(),
                     cancel: Some(&worker_cancel),
+                    python_worker: Some(&python_worker),
                 },
             );
             let _ = tx.send(result);

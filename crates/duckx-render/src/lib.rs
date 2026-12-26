@@ -71,7 +71,7 @@ pub use node_eval::{
     CustomNodeEvalInput, CustomNodeExecutor, CustomSocketValue, EvalNodeSpec, EvalResolution,
     NodeEvalEngine,
     NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SourceImageInput,
-    encode_decoded_asset, eval_snapshot_blocking,
+    encode_decoded_asset, eval_custom_node_blocking, eval_snapshot_blocking,
 };
 pub use photo_ops::{LinearRgbaBuffer, NodeScopeTelemetry};
 pub use rasterize::{
@@ -80,7 +80,8 @@ pub use rasterize::{
     rasterize_items_masked_rgba, rasterize_items_with_options,
 };
 pub use svg::{
-    MAX_SVG_BYTES, SvgTree, SvgVectorImport, document_scene_svg, parse_svg_tree,
+    MAX_SVG_BYTES, SvgExportOutput, SvgTree, SvgVectorImport, can_export_objects_to_svg,
+    document_scene_svg, export_document_objects_to_svg, is_svg_exportable_payload, parse_svg_tree,
     rasterize_svg_bgra, rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector,
     svg_to_vector_in_world, vector_paths_to_svg,
 };

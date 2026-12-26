@@ -30,12 +30,12 @@ Open PowerShell and run the one-line per-user installer:
 irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/install.ps1 | iex
 ```
 
-The installer downloads `duckx-canvas-windows-x64.zip` and its `.sha256` checksum from GitHub Releases, verifies the archive, extracts `duckx-canvas.exe`, `assets/`, `duckx-cli.exe`, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) into `%USERPROFILE%\.duckx-canvas\bin`, adds that directory to your User `PATH`, and creates a Start Menu shortcut (`Duckx Canvas`). Close Duckx Canvas and any running `duckx-cli` (such as an MCP server) before reinstalling or uninstalling.
+The installer downloads `duckx-canvas-windows-x64.zip` and its `.sha256` checksum from GitHub Releases, verifies the archive, extracts `duckx-canvas.exe`, `assets/`, `built-in-plugins/`, `duckx-cli.exe`, and the license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md`) into `%USERPROFILE%\.duckx-canvas\bin`, adds that directory to your User `PATH`, and creates a Start Menu shortcut (`Duckx Canvas`). Close Duckx Canvas and any running `duckx-cli` (such as an MCP server) before reinstalling or uninstalling.
 
 For custom, pinned-version, or offline installs, download `install.ps1` and pass parameters:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.3
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.6.0
 powershell -ExecutionPolicy Bypass -File install.ps1 -InstallDir "D:\Tools\DuckxCanvas"
 powershell -ExecutionPolicy Bypass -File install.ps1 -ZipPath ".\duckx-canvas-windows-x64.zip" -ChecksumPath ".\duckx-canvas-windows-x64.zip.sha256"
 ```
@@ -68,7 +68,7 @@ duckx-canvas path\to\board.duckx
 
 ### Settings & User Data Locations
 
-User preferences, custom themes, color palettes, AI provider configs, style presets, custom SVG/PNG libraries, cached OCR models, and crash-recovery files are stored locally:
+User preferences, custom themes, color palettes, AI provider configs, Python add-ons (`plugins/`), managed Python runtime (`runtime/`), style presets, custom SVG/PNG libraries, cached OCR/AI models (`models/`), and crash-recovery files are stored locally:
 
 | Platform | Configuration & Data Directory |
 |---|---|

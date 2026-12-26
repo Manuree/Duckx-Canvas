@@ -30,6 +30,8 @@ pub struct CanvasComicPanelImage {
 pub struct CanvasComicPanel {
     pub vertices: Vec<Point<Pixels>>,
     pub corner_radius: Pixels,
+    /// Optional per-panel fill override (`None` inherits [`CanvasComicGrid::fill`]).
+    pub fill: Option<Color>,
     pub image: Option<CanvasComicPanelImage>,
     /// True when the panel references an image that is missing or cannot be decoded.
     pub broken: bool,
@@ -150,15 +152,15 @@ pub(crate) fn paint_canvas_comic_grid(
     comic: &CanvasComicGrid,
     window: &mut Window,
 ) {
-    let fill = to_hsla(comic.fill);
     let stroke = to_hsla(comic.stroke);
-    let draw_fill = comic.fill.a > 0.001;
     let draw_stroke = comic.border_width > px(0.0) && comic.stroke.a > 0.001;
 
     for panel in &comic.panels {
         if panel.vertices.len() < 3 {
             continue;
         }
+        let panel_fill_color = panel.fill.unwrap_or(comic.fill);
+        let draw_fill = panel_fill_color.a > 0.001;
         if draw_fill || panel.broken {
             let mut fill_path = PathBuilder::fill();
             build_rounded_polygon_path(&mut fill_path, stage, &panel.vertices, panel.corner_radius);
@@ -168,7 +170,7 @@ pub(crate) fn paint_canvas_comic_grid(
                     broken.a = 0.28;
                     to_hsla(broken)
                 } else {
-                    fill
+                    to_hsla(panel_fill_color)
                 };
                 window.paint_path(path, panel_fill);
             }

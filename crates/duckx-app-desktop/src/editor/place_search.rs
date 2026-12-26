@@ -461,6 +461,14 @@ impl Editor {
                 self.begin_frame_name_edit(target, window, cx);
                 true
             }
+            Some(
+                duckx_core::Payload::Group(_)
+                | duckx_core::Payload::Image(_)
+                | duckx_core::Payload::AnimatedImage(_),
+            ) => {
+                self.begin_object_bar_name_edit(target, window, cx);
+                true
+            }
             Some(duckx_core::Payload::Node(node))
                 if !matches!(
                     node.params,
@@ -510,6 +518,7 @@ impl Editor {
             && !self.chrome.settings_open
             && !self.chrome.new_doc_modal_open
             && !self.chrome.open_doc_modal_open
+            && !self.custom_svg.is_modal_open()
             && !self.frame_sync.has_pending_append()
             && self.doc_io.file_op.is_none()
             && self.nodes.output_place.is_none()
@@ -575,6 +584,23 @@ impl Editor {
             }
             return;
         }
+        if let Some(type_id) = value.strip_prefix("plugin_obj:") {
+            if let Some(schema) = self
+                .ai
+                .plugin_objects
+                .iter()
+                .find(|o| o.type_id == type_id)
+                .cloned()
+            {
+                self.close_place_search(window, cx);
+                self.place_plugin_object(&schema, window, cx);
+                self.focus.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            self.close_place_search(window, cx);
+            return;
+        }
         if let Some(type_id) = value.strip_prefix("plugin:") {
             if let Some(schema) = self
                 .ai
@@ -629,6 +655,24 @@ impl Editor {
         let view = cx.entity();
         let origin = place_search_origin(self, theme, density, stage_size);
         let mut items = placeable_items();
+        if !self.ai.plugin_objects.is_empty() {
+            items.push(DropdownItem::group("Python Add-on Objects"));
+            for schema in &self.ai.plugin_objects {
+                let desc = if schema.description.trim().is_empty() {
+                    format!("{} · {}", schema.category, schema.plugin_id)
+                } else {
+                    schema.description.clone()
+                };
+                items.push(DropdownItem::from(
+                    DropdownOption::new(
+                        format!("plugin_obj:{}", schema.type_id),
+                        schema.title.clone(),
+                    )
+                    .icon("puzzle")
+                    .description(desc),
+                ));
+            }
+        }
         if !self.ai.plugin_nodes.is_empty() {
             items.push(DropdownItem::group("Python Add-on Nodes"));
             for schema in &self.ai.plugin_nodes {
@@ -674,7 +718,7 @@ impl Editor {
         .max_menu_height(px(MENU_MAX_H))
         .expanded(true)
         .autofocus(true)
-        .dynamic_items(|query| share_code_items(query))
+        .dynamic_items(share_code_items)
         .on_select({
             let view = view.clone();
             move |value, window, cx| {

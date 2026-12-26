@@ -87,6 +87,8 @@ impl CustomNodeExecutor for PythonNodeExecutor {
         let done_arc = Arc::new(AtomicBool::new(false));
         let ext_cancel = input.cancel;
         let progress_cb = input.progress;
+        let preview_cb = input.preview;
+        let log_cb = input.log;
 
         let exec_res = std::thread::scope(|s| {
             let watch_cancel = Arc::clone(&cancel_arc);
@@ -106,11 +108,24 @@ impl CustomNodeExecutor for PythonNodeExecutor {
                 serde_json::Value::Object(json_inputs),
                 input.data.params.clone(),
                 Some(cancel_arc),
-                |ev| {
-                    if let WorkerEvent::Progress { progress, stage } = ev
-                        && let Some(cb) = progress_cb
-                    {
-                        cb(progress, &stage);
+                |ev| match ev {
+                    WorkerEvent::Progress { progress, stage } => {
+                        if let Some(cb) = progress_cb {
+                            cb(progress, &stage);
+                        }
+                    }
+                    WorkerEvent::Preview { path } => {
+                        if let Some(cb) = preview_cb
+                            && let Ok(bytes) = std::fs::read(&path)
+                            && let Ok(decoded) = decode_image_bytes(&bytes)
+                        {
+                            cb(&decoded);
+                        }
+                    }
+                    WorkerEvent::Log { message } => {
+                        if let Some(cb) = log_cb {
+                            cb(&message);
+                        }
                     }
                 },
             );

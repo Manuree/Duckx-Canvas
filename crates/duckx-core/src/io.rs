@@ -617,7 +617,10 @@ pub(crate) enum FilePayload {
         arrow_size_ratio: f32,
     },
     CodeBlock {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset: Option<String>,
         filename: String,
         language: String,
         theme: DocumentTheme,
@@ -633,7 +636,10 @@ pub(crate) enum FilePayload {
         corner_radius: f32,
     },
     Markdown {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         markdown: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset: Option<String>,
         filename: String,
         theme: DocumentTheme,
         #[serde(default)]
@@ -662,6 +668,29 @@ pub(crate) enum FilePayload {
         stroke: FileRgba,
         corner_radius: f32,
         text_color: FileRgba,
+    },
+    PluginObject {
+        type_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        plugin_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        plugin_name: String,
+        #[serde(default)]
+        title: String,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        corner_radius: f32,
+        #[serde(default = "default_opacity")]
+        content_scale: f32,
+        #[serde(default)]
+        param_defs: Vec<crate::data::CustomNodeParamDef>,
+        #[serde(default)]
+        params: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_asset: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        cached_format: String,
     },
     TodoList {
         title: String,
@@ -824,6 +853,10 @@ pub(crate) enum FilePayload {
         start: crate::io_flow::FileFlowEnd,
         end: crate::io_flow::FileFlowEnd,
         #[serde(default)]
+        direction: crate::data::FlowDirection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
         style: crate::io_flow::FileFlowStyle,
     },
     Placeholder {
@@ -854,6 +887,8 @@ pub(crate) enum FileComicNode {
     Leaf {
         id: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<FileRgba>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         image_asset: Option<String>,
         #[serde(default)]
         content_offset: [f32; 2],
@@ -878,11 +913,13 @@ fn comic_node_to_file(node: &ComicNode) -> FileComicNode {
     match node {
         ComicNode::Leaf {
             id,
+            fill,
             image_asset,
             content_offset,
             content_scale,
         } => FileComicNode::Leaf {
             id: *id,
+            fill: fill.map(Into::into),
             image_asset: image_asset.map(|a| a.to_string()),
             content_offset: [content_offset.0, content_offset.1],
             content_scale: *content_scale,
@@ -916,6 +953,7 @@ where
     match node {
         FileComicNode::Leaf {
             id,
+            fill,
             image_asset,
             content_offset,
             content_scale,
@@ -932,6 +970,7 @@ where
             };
             Ok(ComicNode::Leaf {
                 id,
+                fill: fill.map(Into::into),
                 image_asset: asset,
                 content_offset: (content_offset[0], content_offset[1]),
                 content_scale: content_scale.clamp(1.0, 8.0),
@@ -1465,6 +1504,7 @@ where
         }
         FilePayload::CodeBlock {
             code,
+            asset: _,
             filename,
             language,
             theme,
@@ -1503,6 +1543,7 @@ where
         }
         FilePayload::Markdown {
             markdown,
+            asset: _,
             filename,
             theme,
             font_family,
@@ -1561,6 +1602,49 @@ where
             corner_radius,
             text_color: text_color.into(),
         }),
+        FilePayload::PluginObject {
+            type_id,
+            plugin_id,
+            plugin_name,
+            title,
+            width,
+            height,
+            corner_radius,
+            content_scale,
+            param_defs,
+            params,
+            cached_asset,
+            cached_format,
+        } => {
+            let asset = cached_asset
+                .as_deref()
+                .and_then(|raw| parse_asset_name(raw).ok())
+                .filter(|id| {
+                    let ok = has_asset(*id);
+                    if ok {
+                        used_assets.insert(*id);
+                    }
+                    ok
+                });
+            Payload::PluginObject(crate::data::PluginObject {
+                type_id,
+                plugin_id,
+                plugin_name,
+                title,
+                width: width.max(crate::data::PluginObject::MIN_WIDTH),
+                height: height.max(crate::data::PluginObject::MIN_HEIGHT),
+                corner_radius: corner_radius.max(0.0),
+                content_scale: if content_scale.is_finite() && content_scale > 0.0 {
+                    content_scale.clamp(0.25, 4.0)
+                } else {
+                    1.0
+                },
+                param_defs,
+                params,
+                cached_asset: asset,
+                cached_format,
+            })
+        }
         FilePayload::TodoList {
             title,
             tasks,
@@ -1864,13 +1948,21 @@ where
             params,
             output,
         } => Payload::Node(node_from_serde_parts(&kind, collapsed, params, output)?),
-        FilePayload::Flow { start, end, style } => {
+        FilePayload::Flow {
+            start,
+            end,
+            direction,
+            label,
+            style,
+        } => {
             let mut resolve = |raw: &str| crate::io_flow::parse_flow_target_token(raw);
             let start = crate::io_flow::end_from_file(start, &mut resolve)
                 .map_err(|_| IoError::Invalid("flow target is not an id token"))?;
             let end = crate::io_flow::end_from_file(end, &mut resolve)
                 .map_err(|_| IoError::Invalid("flow target is not an id token"))?;
-            Payload::Flow(crate::io_flow::flow_from_parts(start, end, style))
+            Payload::Flow(crate::io_flow::flow_from_parts(
+                start, end, direction, label, style,
+            ))
         }
         FilePayload::Placeholder {
             width,
@@ -2073,6 +2165,8 @@ impl From<Payload> for FilePayload {
                 FilePayload::Flow {
                     start: crate::io_flow::end_to_file(&flow.start, Vec2::ZERO, &mut name),
                     end: crate::io_flow::end_to_file(&flow.end, Vec2::ZERO, &mut name),
+                    direction: flow.direction(),
+                    label: flow.label.as_deref().map(str::to_owned),
                     style: crate::io_flow::style_to_file(&flow),
                 }
             }
@@ -2097,6 +2191,7 @@ impl From<Payload> for FilePayload {
             },
             Payload::CodeBlock(code) => FilePayload::CodeBlock {
                 code: code.code.to_string(),
+                asset: None,
                 filename: code.filename.to_string(),
                 language: code.language.to_string(),
                 theme: code.theme,
@@ -2112,6 +2207,7 @@ impl From<Payload> for FilePayload {
             },
             Payload::Markdown(md) => FilePayload::Markdown {
                 markdown: md.markdown.to_string(),
+                asset: None,
                 filename: md.filename.to_string(),
                 theme: md.theme,
                 font_family: md.font_family.as_ref().map(|family| family.to_string()),
@@ -2139,6 +2235,20 @@ impl From<Payload> for FilePayload {
                 stroke: bm.stroke.into(),
                 corner_radius: bm.corner_radius,
                 text_color: bm.text_color.into(),
+            },
+            Payload::PluginObject(obj) => FilePayload::PluginObject {
+                type_id: obj.type_id.clone(),
+                plugin_id: obj.plugin_id.clone(),
+                plugin_name: obj.plugin_name.clone(),
+                title: obj.title.clone(),
+                width: obj.width,
+                height: obj.height,
+                corner_radius: obj.corner_radius,
+                content_scale: obj.content_scale,
+                param_defs: obj.param_defs.clone(),
+                params: obj.params.clone(),
+                cached_asset: obj.cached_asset.map(|a| a.to_string()),
+                cached_format: obj.cached_format.clone(),
             },
             Payload::TodoList(todo) => FilePayload::TodoList {
                 title: todo.title.to_string(),
@@ -3520,6 +3630,46 @@ mod tests {
             loaded.object_payload(lid),
             session.document().object_payload(id)
         );
+    }
+
+    #[test]
+    fn comic_grid_per_panel_fill_round_trips_and_defaults_none() {
+        let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
+        let mut grid = ComicGrid::with_size(400.0, 400.0);
+        grid.fill = Rgba::new(0.2, 0.8, 0.3, 1.0);
+        grid.root
+            .split_leaf(0, true, 0.0, 0.5, &mut grid.next_node_id)
+            .unwrap();
+        let eval = grid.evaluate();
+        let left_id = eval.leaves[0].node_id;
+        let right_id = eval.leaves[1].node_id;
+        let red = Rgba::new(0.9, 0.1, 0.2, 1.0);
+        assert!(grid.set_leaf_fill(left_id, Some(red)));
+        assert_eq!(grid.leaf_fill(right_id), None);
+
+        let crate::OpResult::Done(id) = session.exec(crate::AddObject {
+            name: "Colored Comic".into(),
+            object: crate::NewObject::ComicGrid(grid),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add comic grid");
+        };
+
+        let pkg = save_duckx(session.document()).unwrap();
+        let loaded = load_duckx(&pkg).unwrap();
+        let lid = find_by_name(&loaded, "Colored Comic");
+        assert_eq!(
+            loaded.object_payload(lid),
+            session.document().object_payload(id)
+        );
+
+        let Payload::ComicGrid(loaded_grid) = loaded.object_payload(lid).unwrap() else {
+            panic!("expected comic grid");
+        };
+        assert_eq!(loaded_grid.leaf_fill(left_id), Some(red));
+        assert_eq!(loaded_grid.leaf_fill(right_id), None);
+        assert_eq!(loaded_grid.effective_leaf_fill(right_id), loaded_grid.fill);
     }
 
     #[test]
@@ -5963,5 +6113,122 @@ mod tests {
             .map(|(_, object)| object.transform().translation)
             .expect("reloaded placeholder");
         assert_eq!(stored, Vec2::ZERO);
+    }
+
+    #[test]
+    fn docs_objects_store_content_as_assets_and_name_json_from_filename() {
+        let mut session = crate::session::Session::new(Vec2::new(800.0, 600.0));
+        let md_body = "# Plan\n\nImprove Python Add-on";
+        let md = Markdown::new(md_body, "Improve_Python_Add-on_Pland.md");
+        let crate::ops::OpResult::Done(md_id) = session.exec(crate::ops::AddObject {
+            name: "markdown-2".into(),
+            object: crate::ops::NewObject::Markdown(md),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("insert markdown");
+        };
+        let md_key = session.document().object(md_id).unwrap().key().to_string();
+
+        let code_body = "fn main() {\n    println!(\"hello\");\n}\n";
+        let code = CodeBlock::new(code_body, "rust", "hello_world.rs");
+        let crate::ops::OpResult::Done(code_id) = session.exec(crate::ops::AddObject {
+            name: "code-1".into(),
+            object: crate::ops::NewObject::CodeBlock(code),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("insert code");
+        };
+        let code_key = session.document().object(code_id).unwrap().key().to_string();
+
+        let bytes = save_duckx(session.document()).expect("save v3");
+        let (names, file_list) = split_v2_package(&bytes);
+        let files: HashMap<String, Vec<u8>> = file_list.into_iter().collect();
+
+        let md_obj_path = format!("objects/markdown_Improve_Python_Add-on_Pland_{md_key}.json");
+        let code_obj_path = format!("objects/code_block_hello_world_{code_key}.json");
+        assert!(
+            names.contains(&md_obj_path),
+            "expected {md_obj_path} in {names:?}"
+        );
+        assert!(
+            names.contains(&code_obj_path),
+            "expected {code_obj_path} in {names:?}"
+        );
+
+        let md_json: serde_json::Value =
+            serde_json::from_slice(&files[&md_obj_path]).expect("parse md json");
+        let md_asset_name = md_json["data"]["asset"].as_str().expect("md asset ref");
+        assert!(
+            md_asset_name.starts_with("Improve_Python_Add-on_Pland_")
+                && md_asset_name.ends_with(".md"),
+            "unexpected md asset name: {md_asset_name}"
+        );
+        assert!(md_json["data"].get("markdown").is_none());
+        assert_eq!(
+            md_json["original_name"].as_str(),
+            Some("Improve_Python_Add-on_Pland.md")
+        );
+        assert_eq!(
+            std::str::from_utf8(&files[&format!("assets/{md_asset_name}")]).unwrap(),
+            md_body
+        );
+
+        let code_json: serde_json::Value =
+            serde_json::from_slice(&files[&code_obj_path]).expect("parse code json");
+        let code_asset_name = code_json["data"]["asset"].as_str().expect("code asset ref");
+        assert!(
+            code_asset_name.starts_with("hello_world_") && code_asset_name.ends_with(".rs"),
+            "unexpected code asset name: {code_asset_name}"
+        );
+        assert!(code_json["data"].get("code").is_none());
+        assert_eq!(code_json["original_name"].as_str(), Some("hello_world.rs"));
+        assert_eq!(
+            std::str::from_utf8(&files[&format!("assets/{code_asset_name}")]).unwrap(),
+            code_body
+        );
+
+        let loaded = load_duckx_package(&bytes).expect("reload v3");
+        assert!(
+            loaded.recovery.unreferenced_assets.is_empty(),
+            "unexpected unreferenced assets: {:?}",
+            loaded.recovery.unreferenced_assets
+        );
+        assert!(
+            loaded.recovery.issues.is_empty(),
+            "unexpected recovery issues: {:?}",
+            loaded.recovery.issues
+        );
+        let reloaded_md_id = loaded.document.object_by_key(&md_key).expect("md id");
+        let Some(Payload::Markdown(reloaded_md)) = loaded.document.object_payload(reloaded_md_id)
+        else {
+            panic!("expected markdown payload");
+        };
+        assert_eq!(reloaded_md.markdown.as_ref(), md_body);
+        assert_eq!(reloaded_md.filename.as_ref(), "Improve_Python_Add-on_Pland.md");
+
+        let reloaded_code_id = loaded.document.object_by_key(&code_key).expect("code id");
+        let Some(Payload::CodeBlock(reloaded_code)) =
+            loaded.document.object_payload(reloaded_code_id)
+        else {
+            panic!("expected code payload");
+        };
+        assert_eq!(reloaded_code.code.as_ref(), code_body);
+        assert_eq!(reloaded_code.filename.as_ref(), "hello_world.rs");
+
+        // Backward compatibility: inline markdown JSON without "asset" still loads.
+        let inline_bytes = rewrite_v2_json(&bytes, &md_obj_path, |value| {
+            value["data"].as_object_mut().unwrap().remove("asset");
+            value["data"]["markdown"] = serde_json::json!("# Inline Legacy");
+        });
+        let loaded_inline = load_duckx_package(&inline_bytes).expect("reload inline md");
+        let inline_md_id = loaded_inline.document.object_by_key(&md_key).expect("md id");
+        let Some(Payload::Markdown(inline_md)) =
+            loaded_inline.document.object_payload(inline_md_id)
+        else {
+            panic!("expected inline markdown payload");
+        };
+        assert_eq!(inline_md.markdown.as_ref(), "# Inline Legacy");
     }
 }

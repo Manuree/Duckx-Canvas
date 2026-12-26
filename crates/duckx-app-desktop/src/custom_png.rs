@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -251,9 +251,11 @@ enum PngThumbSlot {
     Failed,
 }
 
+type PngReadyEntry = (PngThumbKey, (u32, u32, Vec<u8>));
+
 pub struct PngThumbCache {
     slots: HashMap<PngThumbKey, PngThumbSlot>,
-    ready_queue: VecDeque<(PngThumbKey, (u32, u32, Vec<u8>))>,
+    ready_queue: VecDeque<PngReadyEntry>,
     lru: VecDeque<PngThumbKey>,
     shared: Arc<(Mutex<PngThumbQueueState>, Condvar)>,
     rx: Receiver<PngThumbResult>,
@@ -326,15 +328,12 @@ impl PngThumbCache {
     }
 
     pub fn poll_uploads(&mut self, window: &mut Window) -> bool {
-        loop {
-            match self.rx.try_recv() {
-                Ok(res) => match res.bgra {
-                    Some(bgra) => self.ready_queue.push_back((res.key, bgra)),
-                    None => {
-                        self.slots.insert(res.key, PngThumbSlot::Failed);
-                    }
-                },
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        while let Ok(res) = self.rx.try_recv() {
+            match res.bgra {
+                Some(bgra) => self.ready_queue.push_back((res.key, bgra)),
+                None => {
+                    self.slots.insert(res.key, PngThumbSlot::Failed);
+                }
             }
         }
 

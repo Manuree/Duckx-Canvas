@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use duckx_core::{
-    Command, CommandResult, Document, DuckxSaveSnapshot, FsPolicy, LintOptions, ObjectId,
-    Payload, SaveOptions, SavedView, Session, ShareEncodeOptions, Vec2, decode_node_share_code,
-    encode_nodes_share_code, flows_text, inspect_document, inspect_flows, inspect_object,
-    lint_document, load_duckx_package,
-    save_duckx_to_path,
+    Command, CommandResult, Document, DuckxSaveSnapshot, FsPolicy, InspectOptions, LintOptions,
+    ObjectId, Payload, SaveOptions, SavedView, Session, ShareEncodeOptions, Vec2,
+    collect_subtree_ids, decode_node_share_code, encode_nodes_share_code, flows_text,
+    inspect_document_with_options, inspect_flows, inspect_object, inspect_object_with_options,
+    inspect_subtree_with_options, lint_document, load_duckx_package, resolve_object_reference,
+    save_duckx_to_path, split_duckx_reference,
 };
 use serde_json::{Value, json};
 
@@ -319,6 +320,10 @@ impl McpServer {
             "export" => self.tool_export(args),
             #[cfg(feature = "render")]
             "render_node" => self.tool_render_node(args),
+            #[cfg(feature = "plugins")]
+            "plugins" => self.tool_plugins(args),
+            #[cfg(feature = "plugins")]
+            "presets" => self.tool_presets(args),
             other => ToolCallResult::err(format!("Unknown tool `{other}`")),
         }
     }
@@ -542,17 +547,44 @@ impl McpServer {
         ToolCallResult::ok_with_images(payload, images)
     }
 
+    fn resolve_mcp_selector(doc: &Document, raw: &str) -> Result<Vec<ObjectId>, String> {
+        let selector = split_duckx_reference(raw).map_or(raw, |(_, sel)| sel);
+        let ids = resolve_object_reference(doc, selector);
+        if ids.is_empty() {
+            Err(format!("No object matching reference `{raw}`"))
+        } else {
+            Ok(ids)
+        }
+    }
+
     fn tool_inspect(&self, args: &Value) -> ToolCallResult {
         let mode = args
             .get("mode")
             .and_then(Value::as_str)
             .unwrap_or("summary");
+        let include_sockets = args
+            .get("sockets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         match mode {
             "summary" | "full" => {
                 let full = mode == "full"
                     || args.get("full").and_then(Value::as_bool).unwrap_or(false);
-                let report = inspect_document(self.session.document(), full);
+                let opts = InspectOptions {
+                    include_data: full,
+                    include_sockets,
+                };
+                let doc = self.session.document();
+                let report = if let Some(ref_str) = args.get("ref").and_then(Value::as_str) {
+                    let roots = match Self::resolve_mcp_selector(doc, ref_str) {
+                        Ok(ids) => ids,
+                        Err(e) => return ToolCallResult::err(e),
+                    };
+                    inspect_subtree_with_options(doc, &roots, opts)
+                } else {
+                    inspect_document_with_options(doc, opts)
+                };
                 let mut val = match serde_json::to_value(report) {
                     Ok(v) => v,
                     Err(e) => return ToolCallResult::err(e.to_string()),
@@ -561,22 +593,46 @@ impl McpServer {
                 ToolCallResult::ok_json(val)
             }
             "get" => {
-                let Some(keys) = args.get("keys").and_then(Value::as_array) else {
-                    return ToolCallResult::err("Missing `keys` array for `inspect.get`");
-                };
                 let doc = self.session.document();
-                let mut out = Vec::with_capacity(keys.len());
-                for k_val in keys {
-                    let Some(k) = k_val.as_str() else {
-                        return ToolCallResult::err("`keys` entries must be strings");
-                    };
-                    let Some(id) = doc.object_by_key(k) else {
-                        return ToolCallResult::err(format!("Object key `{k}` not found"));
-                    };
-                    if let Some(item) = inspect_object(doc, id, true) {
-                        out.push(item);
+                let mut raw_selectors: Vec<String> = Vec::new();
+                if let Some(ref_str) = args.get("ref").and_then(Value::as_str) {
+                    raw_selectors.push(ref_str.to_string());
+                }
+                if let Some(keys) = args.get("keys").and_then(Value::as_array) {
+                    for k_val in keys {
+                        let Some(k) = k_val.as_str() else {
+                            return ToolCallResult::err("`keys` entries must be strings");
+                        };
+                        raw_selectors.push(k.to_string());
                     }
                 }
+                if raw_selectors.is_empty() {
+                    return ToolCallResult::err("Missing `keys` or `ref` for `inspect.get`");
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut target_ids = Vec::new();
+                for sel in &raw_selectors {
+                    let matched = match Self::resolve_mcp_selector(doc, sel) {
+                        Ok(ids) => ids,
+                        Err(e) => return ToolCallResult::err(e),
+                    };
+                    for id in matched {
+                        if seen.insert(id) {
+                            target_ids.push(id);
+                        }
+                    }
+                }
+                if args.get("tree").and_then(Value::as_bool).unwrap_or(false) {
+                    target_ids = collect_subtree_ids(doc, &target_ids);
+                }
+                let opts = InspectOptions {
+                    include_data: true,
+                    include_sockets,
+                };
+                let out: Vec<_> = target_ids
+                    .into_iter()
+                    .filter_map(|id| inspect_object_with_options(doc, id, opts))
+                    .collect();
                 match serde_json::to_value(out) {
                     Ok(v) => ToolCallResult::ok_json(v),
                     Err(e) => ToolCallResult::err(e.to_string()),
@@ -615,9 +671,13 @@ impl McpServer {
                     Some(r) => doc.query_viewport(r),
                     None => doc.stack_order(),
                 };
+                let opts = InspectOptions {
+                    include_data: full,
+                    include_sockets,
+                };
                 let mut matched = Vec::new();
                 for id in candidates {
-                    let Some(item) = inspect_object(doc, id, full) else {
+                    let Some(item) = inspect_object_with_options(doc, id, opts) else {
                         continue;
                     };
                     if let Some(kf) = kind
@@ -748,7 +808,16 @@ impl McpServer {
                 }
             }
             "flows" => {
-                let flows = inspect_flows(self.session.document());
+                let doc = self.session.document();
+                let flows = if let Some(ref_str) = args.get("ref").and_then(Value::as_str) {
+                    let roots = match Self::resolve_mcp_selector(doc, ref_str) {
+                        Ok(ids) => ids,
+                        Err(e) => return ToolCallResult::err(e),
+                    };
+                    crate::filter_flows_for_subtree(doc, &roots)
+                } else {
+                    inspect_flows(doc)
+                };
                 if args.get("text").and_then(Value::as_bool).unwrap_or(false) {
                     return ToolCallResult::ok_json(json!({ "text": flows_text(&flows) }));
                 }
@@ -854,16 +923,21 @@ impl McpServer {
     #[cfg(feature = "render")]
     fn resolve_export_targets(&self, args: &Value) -> Result<Vec<ObjectId>, String> {
         let mut target_ids = Vec::new();
-        let has_frame = args.get("frame").and_then(Value::as_str).is_some();
-        let has_keys = args.get("keys").and_then(Value::as_array).is_some();
-        if has_frame && has_keys {
-            return Err("`frame` and `keys` are mutually exclusive".to_string());
+        let ref_sel = args.get("ref").and_then(Value::as_str);
+        let frame_sel = args.get("frame").and_then(Value::as_str);
+        let keys = args.get("keys").and_then(Value::as_array);
+        let selector_count =
+            usize::from(ref_sel.is_some()) + usize::from(frame_sel.is_some()) + usize::from(keys.is_some());
+        if selector_count > 1 {
+            return Err("`ref`, `frame`, and `keys` are mutually exclusive".to_string());
         }
-        if let Some(frame_sel) = args.get("frame").and_then(Value::as_str) {
+        if let Some(ref_str) = ref_sel {
+            target_ids.extend(Self::resolve_mcp_selector(self.session.document(), ref_str)?);
+        } else if let Some(frame_sel) = frame_sel {
             let fid = crate::resolve_frame_selector(self.session.document(), frame_sel)
                 .map_err(|e| e.message)?;
             target_ids.push(fid);
-        } else if let Some(keys) = args.get("keys").and_then(Value::as_array) {
+        } else if let Some(keys) = keys {
             for k_val in keys {
                 let k = k_val.as_str().ok_or("`keys` entries must be strings")?;
                 let id = self
@@ -946,54 +1020,102 @@ impl McpServer {
         let mut validated = Vec::with_capacity(out_paths.len());
         for p in &out_paths {
             let safe = self.fs_policy.check_write(Path::new(p))?;
-            let fmt = crate::format_from_path(&safe).map_err(|e| e.message)?;
+            let fmt = crate::export_format_from_path(&safe).map_err(|e| e.message)?;
             validated.push((p.clone(), safe, fmt));
         }
 
         let mut written = Vec::with_capacity(validated.len());
         let mut first_image: Option<InlineImage> = None;
         for (raw, safe, fmt) in validated {
-            let opts = duckx_render::DocumentRasterOptions {
-                format: fmt,
-                extra_fonts: &fonts,
-                scale,
-                padding,
-                background,
-                include_cards_and_frames: true,
-                ..duckx_render::DocumentRasterOptions::default()
-            };
-            let output = duckx_render::rasterize_document_objects(
-                self.session.document(),
-                &target_ids,
-                &opts,
-            )?;
             if let Some(parent) = safe.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            std::fs::write(&safe, &output.encoded_bytes).map_err(|e| e.to_string())?;
-            if inline_image && first_image.is_none() {
-                if matches!(
-                    fmt,
-                    duckx_render::RasterFormat::Png
-                        | duckx_render::RasterFormat::Jpeg
-                        | duckx_render::RasterFormat::WebP
-                ) {
-                    first_image =
-                        Some((mime_for_format(fmt).to_string(), output.encoded_bytes.clone()));
-                } else if let Ok(decoded) = duckx_render::decode_image_bytes(&output.encoded_bytes)
-                    && let Ok(png) = duckx_render::encode_png(&decoded)
-                {
-                    first_image = Some(("image/png".to_string(), png));
+            match fmt {
+                crate::ExportFormat::Svg => {
+                    let output = duckx_render::export_document_objects_to_svg(
+                        self.session.document(),
+                        &target_ids,
+                        padding,
+                        background,
+                    )?;
+                    let byte_len = output.svg.len();
+                    std::fs::write(&safe, output.svg.as_bytes()).map_err(|e| e.to_string())?;
+                    if inline_image
+                        && first_image.is_none()
+                        && let Ok(tree) = duckx_render::parse_svg_tree(output.svg.as_bytes())
+                        && let Some((w, h, bgra)) = duckx_render::rasterize_svg_bgra(
+                            &tree,
+                            output.width,
+                            output.height,
+                            0.0,
+                            None,
+                            1024,
+                        )
+                    {
+                        let mut rgba = bgra;
+                        for px in rgba.as_chunks_mut::<4>().0 {
+                            px.swap(0, 2);
+                        }
+                        let decoded = duckx_render::DecodedImage::new_rgba(
+                            w,
+                            h,
+                            std::sync::Arc::from(rgba),
+                        );
+                        if let Ok(png) = duckx_render::encode_png(&decoded) {
+                            first_image = Some(("image/png".to_string(), png));
+                        }
+                    }
+                    written.push(json!({
+                        "width": output.width.round().max(1.0) as u32,
+                        "height": output.height.round().max(1.0) as u32,
+                        "bytes": byte_len,
+                        "out": raw,
+                    }));
+                }
+                crate::ExportFormat::Raster(raster_fmt) => {
+                    let opts = duckx_render::DocumentRasterOptions {
+                        format: raster_fmt,
+                        extra_fonts: &fonts,
+                        scale,
+                        padding,
+                        background,
+                        include_cards_and_frames: true,
+                        ..duckx_render::DocumentRasterOptions::default()
+                    };
+                    let output = duckx_render::rasterize_document_objects(
+                        self.session.document(),
+                        &target_ids,
+                        &opts,
+                    )?;
+                    std::fs::write(&safe, &output.encoded_bytes).map_err(|e| e.to_string())?;
+                    if inline_image && first_image.is_none() {
+                        if matches!(
+                            raster_fmt,
+                            duckx_render::RasterFormat::Png
+                                | duckx_render::RasterFormat::Jpeg
+                                | duckx_render::RasterFormat::WebP
+                        ) {
+                            first_image = Some((
+                                mime_for_format(raster_fmt).to_string(),
+                                output.encoded_bytes.clone(),
+                            ));
+                        } else if let Ok(decoded) =
+                            duckx_render::decode_image_bytes(&output.encoded_bytes)
+                            && let Ok(png) = duckx_render::encode_png(&decoded)
+                        {
+                            first_image = Some(("image/png".to_string(), png));
+                        }
+                    }
+                    written.push(json!({
+                        "width": output.pixel_width,
+                        "height": output.pixel_height,
+                        "bytes": output.encoded_bytes.len(),
+                        "out": raw,
+                    }));
                 }
             }
-            written.push(json!({
-                "width": output.pixel_width,
-                "height": output.pixel_height,
-                "bytes": output.encoded_bytes.len(),
-                "out": raw,
-            }));
         }
         self.last_rendered_epoch = Some(self.session.epoch());
 
@@ -1016,6 +1138,284 @@ impl McpServer {
                 ToolCallResult::ok_with_images(info, images)
             }
             Err(e) => ToolCallResult::err(e),
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    fn tool_plugins(&self, args: &Value) -> ToolCallResult {
+        use duckx_core::AppPaths;
+        use duckx_services::plugins::{
+            PluginConfig, PythonWorker, detect_python, discover_plugins, remove_plugin,
+        };
+
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let paths = AppPaths::resolve();
+        let plugins_dir = match args.get("plugins_dir").and_then(Value::as_str) {
+            Some(p) => match self.fs_policy.check_read(Path::new(p)) {
+                Ok(safe) => safe,
+                Err(e) => return ToolCallResult::err(e),
+            },
+            None => paths.plugins_dir(),
+        };
+        let config_path = paths.plugins_config_path();
+        let models_dir = match args.get("models_dir").and_then(Value::as_str) {
+            Some(p) => match self.fs_policy.check_read(Path::new(p)) {
+                Ok(safe) => safe,
+                Err(e) => return ToolCallResult::err(e),
+            },
+            None => paths.models_dir(),
+        };
+
+        match action {
+            "list" => {
+                let cfg = PluginConfig::load_from(&config_path);
+                let plugins = discover_plugins(&plugins_dir, &cfg);
+                ToolCallResult::ok_json(json!({
+                    "ok": true,
+                    "plugins_dir": plugins_dir.display().to_string(),
+                    "count": plugins.len(),
+                    "plugins": plugins,
+                }))
+            }
+            "enable" | "disable" => {
+                let Some(id) = args.get("id").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `id` for plugins enable/disable");
+                };
+                let enabled = action == "enable";
+                let mut cfg = PluginConfig::load_from(&config_path);
+                let plugins = discover_plugins(&plugins_dir, &cfg);
+                let Some(found) = plugins.iter().find(|p| p.manifest.id.eq_ignore_ascii_case(id))
+                else {
+                    return ToolCallResult::err(format!("Installed plugin `{id}` not found"));
+                };
+                let canonical = found.manifest.id.clone();
+                cfg.set_enabled(&canonical, enabled);
+                if let Err(e) = cfg.save_to(&config_path) {
+                    return ToolCallResult::err(e.to_string());
+                }
+                ToolCallResult::ok_json(json!({ "ok": true, "id": canonical, "enabled": enabled }))
+            }
+            "remove" | "uninstall" => {
+                let Some(id) = args.get("id").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `id` for plugins remove");
+                };
+                let mut cfg = PluginConfig::load_from(&config_path);
+                if let Err(e) = remove_plugin(id, &plugins_dir, &mut cfg) {
+                    return ToolCallResult::err(e.to_string());
+                }
+                if let Err(e) = cfg.save_to(&config_path) {
+                    return ToolCallResult::err(e.to_string());
+                }
+                ToolCallResult::ok_json(json!({ "ok": true, "removed": id }))
+            }
+            "check" => {
+                let cfg = PluginConfig::load_from(&config_path);
+                let interp = match detect_python(cfg.python_path.as_deref()) {
+                    Ok(i) => i,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                let plugins = discover_plugins(&plugins_dir, &cfg);
+                let runtime_dir = paths.python_runtime_dir();
+                let mut worker = match PythonWorker::start_with_dirs(
+                    &interp,
+                    &runtime_dir,
+                    &models_dir,
+                    cfg.max_loaded_models,
+                ) {
+                    Ok(w) => w,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                let sync = worker.sync_plugins(
+                    &plugins,
+                    &models_dir,
+                    &BTreeMap::new(),
+                    cfg.max_loaded_models,
+                );
+                worker.shutdown();
+                match sync {
+                    Ok(s) => ToolCallResult::ok_json(json!({
+                        "ok": true,
+                        "python": interp,
+                        "sync": s,
+                    })),
+                    Err(e) => ToolCallResult::err(e.to_string()),
+                }
+            }
+            "run" => {
+                let Some(target_id) = args.get("id").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `id` for plugins run");
+                };
+                let target_kind = args
+                    .get("target_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("node");
+                let inputs = args.get("inputs").cloned().unwrap_or_else(|| json!({}));
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                let cfg = PluginConfig::load_from(&config_path);
+                let interp = match detect_python(cfg.python_path.as_deref()) {
+                    Ok(i) => i,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                let plugins = discover_plugins(&plugins_dir, &cfg);
+                let runtime_dir = paths.python_runtime_dir();
+                let mut worker = match PythonWorker::start_with_dirs(
+                    &interp,
+                    &runtime_dir,
+                    &models_dir,
+                    cfg.max_loaded_models,
+                ) {
+                    Ok(w) => w,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                if let Err(e) = worker.sync_plugins(
+                    &plugins,
+                    &models_dir,
+                    &BTreeMap::new(),
+                    cfg.max_loaded_models,
+                ) {
+                    worker.shutdown();
+                    return ToolCallResult::err(e.to_string());
+                }
+                let res = match target_kind {
+                    "object" => worker.execute_object(target_id, inputs, params, None, |_| {}),
+                    "tool" => worker.execute_tool(target_id, inputs, params, None, |_| {}),
+                    _ => worker.execute_node(target_id, inputs, params, None, |_| {}),
+                };
+                worker.shutdown();
+                match res {
+                    Ok(outputs) => ToolCallResult::ok_json(json!({
+                        "ok": true,
+                        "id": target_id,
+                        "target_kind": target_kind,
+                        "outputs": outputs,
+                    })),
+                    Err(e) => ToolCallResult::err(e.to_string()),
+                }
+            }
+            other => ToolCallResult::err(format!(
+                "Unknown `plugins` action `{other}` (expected list, enable, disable, remove, check, or run)"
+            )),
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    fn tool_presets(&mut self, args: &Value) -> ToolCallResult {
+        use duckx_core::AppPaths;
+        use duckx_services::presets::{
+            create_preset_from_document, delete_preset_in, list_presets_in, load_preset_in,
+            save_preset_in,
+        };
+
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let presets_dir = match args.get("dir").and_then(Value::as_str) {
+            Some(p) => match self.fs_policy.check_write(Path::new(p)) {
+                Ok(safe) => safe,
+                Err(e) => return ToolCallResult::err(e),
+            },
+            None => AppPaths::resolve().presets_dir(),
+        };
+
+        match action {
+            "list" => {
+                let presets = list_presets_in(&presets_dir);
+                ToolCallResult::ok_json(json!({
+                    "ok": true,
+                    "count": presets.len(),
+                    "presets": presets,
+                }))
+            }
+            "save" => {
+                let Some(name) = args.get("name").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `name` for presets save");
+                };
+                let tool_id = args.get("tool_id").and_then(Value::as_str);
+                let node_ids: Vec<ObjectId> = match args.get("keys").and_then(Value::as_array) {
+                    Some(arr) => {
+                        let mut out = Vec::new();
+                        for v in arr {
+                            let Some(k) = v.as_str() else { continue };
+                            out.extend(resolve_object_reference(self.session.document(), k));
+                        }
+                        out
+                    }
+                    None => self
+                        .session
+                        .document()
+                        .iter_objects()
+                        .filter_map(|(id, _)| {
+                            matches!(
+                                self.session.document().object_payload(id),
+                                Some(Payload::Node(_))
+                            )
+                            .then_some(id)
+                        })
+                        .collect(),
+                };
+                if node_ids.is_empty() {
+                    return ToolCallResult::err("No nodes found to save as preset");
+                }
+                let preset = match create_preset_from_document(
+                    self.session.document(),
+                    &node_ids,
+                    name,
+                    "",
+                    tool_id.map(ToString::to_string),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                if let Err(e) = save_preset_in(&presets_dir, &preset) {
+                    return ToolCallResult::err(e.to_string());
+                }
+                ToolCallResult::ok_json(json!({ "ok": true, "preset": preset }))
+            }
+            "apply" => {
+                let Some(id) = args.get("id").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `id` for presets apply");
+                };
+                let preset = match load_preset_in(&presets_dir, id) {
+                    Ok(p) => p,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let y = args.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let graph = match decode_node_share_code(&preset.share_code) {
+                    Ok(g) => g,
+                    Err(e) => return ToolCallResult::err(e.to_string()),
+                };
+                match self.session.exec(duckx_core::ImportSharedNodes {
+                    graph,
+                    anchor_center: Vec2::new(x, y),
+                }) {
+                    duckx_core::OpResult::Done(ids) => ToolCallResult::ok_json(json!({
+                        "ok": true,
+                        "preset_id": preset.id,
+                        "created_count": ids.len(),
+                    })),
+                    duckx_core::OpResult::Rejected(r) => {
+                        ToolCallResult::err(format!("Failed to apply preset: {r:?}"))
+                    }
+                }
+            }
+            "remove" | "delete" => {
+                let Some(id) = args.get("id").and_then(Value::as_str) else {
+                    return ToolCallResult::err("Missing `id` for presets remove");
+                };
+                if let Err(e) = delete_preset_in(&presets_dir, id) {
+                    return ToolCallResult::err(e.to_string());
+                }
+                ToolCallResult::ok_json(json!({ "ok": true, "removed": id }))
+            }
+            other => ToolCallResult::err(format!(
+                "Unknown `presets` action `{other}` (expected list, save, apply, or remove)"
+            )),
         }
     }
 
@@ -1087,9 +1487,39 @@ impl McpServer {
         ) else {
             return ToolCallResult::err("Selected node is not a valid ImageOutput sink");
         };
-        let decoded = match duckx_render::eval_snapshot_blocking(&snapshot, None) {
-            Ok(d) => d,
-            Err(e) => return ToolCallResult::err(e),
+        let plugins_dir = match args.get("plugins_dir").and_then(Value::as_str) {
+            Some(p) => match self.fs_policy.check_read(Path::new(p)) {
+                Ok(safe) => Some(safe),
+                Err(e) => return ToolCallResult::err(e),
+            },
+            None => None,
+        };
+        let models_dir = match args.get("models_dir").and_then(Value::as_str) {
+            Some(p) => match self.fs_policy.check_read(Path::new(p)) {
+                Ok(safe) => Some(safe),
+                Err(e) => return ToolCallResult::err(e),
+            },
+            None => None,
+        };
+        let decoded = {
+            #[cfg(feature = "plugins")]
+            {
+                let py_exec = crate::plugins_cmd::CliPythonNodeExecutor::new(plugins_dir, models_dir);
+                let res = duckx_render::eval_snapshot_blocking(&snapshot, Some(&py_exec));
+                py_exec.shutdown();
+                match res {
+                    Ok(d) => d,
+                    Err(e) => return ToolCallResult::err(e),
+                }
+            }
+            #[cfg(not(feature = "plugins"))]
+            {
+                let _ = (plugins_dir, models_dir);
+                match duckx_render::eval_snapshot_blocking(&snapshot, None) {
+                    Ok(d) => d,
+                    Err(e) => return ToolCallResult::err(e),
+                }
+            }
         };
         let encoded = match duckx_render::encode_image(
             &decoded,
@@ -1200,12 +1630,15 @@ fn tool_definitions() -> Vec<Value> {
                         "enum": ["summary", "full", "get", "query", "lint", "schema", "sockets", "flows", "share_encode", "share_decode"]
                     },
                     "text": { "type": "boolean" },
+                    "ref": { "type": "string" },
+                    "tree": { "type": "boolean" },
                     "keys": { "type": "array", "items": { "type": "string" } },
                     "kind": { "type": "string" },
                     "name": { "type": "string" },
                     "parent": { "type": "string" },
                     "in_rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "full": { "type": "boolean" },
+                    "sockets": { "type": "boolean" },
                     "check_overlap": { "type": "boolean" },
                     "check_overflow": { "type": "boolean" },
                     "code": { "type": "string" },
@@ -1233,12 +1666,13 @@ fn tool_definitions() -> Vec<Value> {
     {
         tools.push(json!({
             "name": "export",
-            "description": "Render canvas/Frame to PNG/JPG/WebP/BMP/TGA/QOI/TIFF file(s) and/or inline base64 image block. A Noise node in the document does not block this. Render the noise image with render_node.",
+            "description": "Render canvas, object `ref`, or Frame to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG file(s) and/or inline base64 image block. Internal flows whose endpoints both lie inside the exported subtree are included automatically. A Noise node in the document does not block this. Render the noise image with render_node.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "out": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
+                    "ref": { "type": "string" },
                     "frame": { "type": "string" },
                     "keys": { "type": "array", "items": { "type": "string" } },
                     "scale": { "type": "number" },
@@ -1250,14 +1684,54 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "render_node",
-            "description": "Evaluate an ImageOutput sink, including a Noise node (kind noise), and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, pnm).",
+            "description": "Evaluate an ImageOutput sink, including Python plugin nodes (optional plugins_dir/models_dir) and Noise nodes, and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, pnm).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sink": { "type": "string" },
                     "out": { "type": "string" },
                     "format": { "type": "string", "enum": ["png", "jpeg", "tiff", "exr", "webp", "bmp", "tga", "qoi", "hdr", "pnm"] },
+                    "plugins_dir": { "type": "string" },
+                    "models_dir": { "type": "string" },
                     "inline_image": { "type": "boolean" }
+                }
+            }
+        }));
+    }
+    #[cfg(feature = "plugins")]
+    {
+        tools.push(json!({
+            "name": "plugins",
+            "description": "List, enable, disable, remove, check, or run Python add-ons (nodes, tools, and duckx.Object renderers).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "enable", "disable", "remove", "check", "run"] },
+                    "id": { "type": "string" },
+                    "target_kind": { "type": "string", "enum": ["node", "tool", "object"] },
+                    "inputs": { "type": "object" },
+                    "params": { "type": "object" },
+                    "plugins_dir": { "type": "string" },
+                    "models_dir": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "presets",
+            "description": "List, save, apply, or remove reusable Workflow Tool Presets against the active MCP session.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "save", "apply", "remove"] },
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "tool_id": { "type": "string" },
+                    "keys": { "type": "array", "items": { "type": "string" } },
+                    "dir": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
                 }
             }
         }));
@@ -1503,6 +1977,177 @@ mod tests {
     }
 
     #[test]
+    fn mcp_inspect_supports_object_reference_and_tree() {
+        let mut srv = McpServer::new();
+        let add = call(
+            &mut srv,
+            1,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "add_frame", "name": "Header Card", "x": 0.0, "y": 0.0, "width": 300.0, "height": 100.0, "as": "hdr" },
+                    { "cmd": "add_text", "name": "Title", "text": "Hi", "parent_key": "$hdr", "x": 20.0, "y": 20.0, "as": "t" },
+                    { "cmd": "add_rect", "name": "Other", "x": 500.0, "y": 0.0, "width": 80.0, "height": 80.0, "as": "o" },
+                    { "cmd": "add_flow", "from": { "key": "$hdr" }, "to": { "key": "$o" }, "label": "next" }
+                ]
+            }),
+        );
+        assert_eq!(add["result"]["isError"], false, "{add}");
+
+        let sub = call(
+            &mut srv,
+            2,
+            "inspect",
+            json!({ "mode": "summary", "ref": "board.duckx/Header Card" }),
+        );
+        assert_eq!(sub["result"]["isError"], false, "{sub}");
+        let sub_val: Value =
+            serde_json::from_str(sub["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sub_val["objects"], 2);
+        assert_eq!(sub_val["flows"].as_array().unwrap().len(), 1);
+
+        let got = call(
+            &mut srv,
+            3,
+            "inspect",
+            json!({ "mode": "get", "ref": "Header Card", "tree": true }),
+        );
+        assert_eq!(got["result"]["isError"], false, "{got}");
+        let got_arr: Vec<Value> =
+            serde_json::from_str(got["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(got_arr.len(), 2);
+
+        let flows = call(
+            &mut srv,
+            4,
+            "inspect",
+            json!({ "mode": "flows", "ref": "board.duckx/Header Card", "text": true }),
+        );
+        assert_eq!(flows["result"]["isError"], false, "{flows}");
+        let flows_val: Value =
+            serde_json::from_str(flows["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(flows_val["text"].as_str().unwrap().contains("\"next\""));
+
+        // Default inspect omits sockets on plain objects; `sockets: true` restores them.
+        let sub_items = sub_val["items"].as_array().unwrap();
+        assert!(sub_items.iter().all(|i| i.get("sockets").is_none()));
+        let sub_with_sockets = call(
+            &mut srv,
+            5,
+            "inspect",
+            json!({ "mode": "summary", "ref": "board.duckx/Header Card", "sockets": true }),
+        );
+        assert_eq!(sub_with_sockets["result"]["isError"], false, "{sub_with_sockets}");
+        let sub_sock_val: Value = serde_json::from_str(
+            sub_with_sockets["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            sub_sock_val["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["kind"].as_str() != Some("frame"))
+                .all(|i| i.get("sockets").is_some())
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn mcp_export_supports_ref_and_includes_internal_flows() {
+        let mut srv = McpServer::new();
+        let add = call(
+            &mut srv,
+            1,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "add_frame", "name": "Group 1", "x": 0.0, "y": 0.0, "width": 220.0, "height": 100.0, "as": "g" },
+                    { "cmd": "add_rect", "name": "A", "parent_key": "$g", "x": 10.0, "y": 30.0, "width": 40.0, "height": 40.0, "fill": { "r": 0.2, "g": 0.2, "b": 0.2, "a": 1.0 }, "as": "a" },
+                    { "cmd": "add_rect", "name": "B", "parent_key": "$g", "x": 160.0, "y": 30.0, "width": 40.0, "height": 40.0, "fill": { "r": 0.2, "g": 0.2, "b": 0.2, "a": 1.0 }, "as": "b" },
+                    { "cmd": "add_flow", "from": { "key": "$a", "anchor": "e" }, "to": { "key": "$b", "anchor": "w" }, "style": { "stroke": { "r": 1.0, "g": 0.1, "b": 0.1, "a": 1.0 }, "stroke_width": 6.0 } }
+                ]
+            }),
+        );
+        assert_eq!(add["result"]["isError"], false, "{add}");
+
+        // Reject combining ref with frame.
+        let bad = call(
+            &mut srv,
+            2,
+            "export",
+            json!({ "ref": "board.duckx/Group 1", "frame": "Group 1" }),
+        );
+        assert_eq!(bad["result"]["isError"], true, "{bad}");
+
+        // Export by ref returns an inline PNG containing the internal red flow.
+        let exported = call(
+            &mut srv,
+            3,
+            "export",
+            json!({ "ref": "board.duckx/Group 1", "scale": 1.0, "padding": 8.0, "bg": "#ffffff", "inline_image": true }),
+        );
+        assert_eq!(exported["result"]["isError"], false, "{exported}");
+        let img_block = &exported["result"]["content"][1];
+        assert_eq!(img_block["type"], "image");
+        let b64 = img_block["data"].as_str().unwrap();
+        let bytes = {
+            let mut out = Vec::new();
+            let mut buf = 0u32;
+            let mut bits = 0u8;
+            for b in b64.bytes() {
+                let val = match b {
+                    b'A'..=b'Z' => (b - b'A') as u32,
+                    b'a'..=b'z' => (b - b'a' + 26) as u32,
+                    b'0'..=b'9' => (b - b'0' + 52) as u32,
+                    b'+' => 62,
+                    b'/' => 63,
+                    b'=' | b'\n' | b'\r' | b' ' => continue,
+                    other => panic!("invalid base64 byte: {other}"),
+                };
+                buf = (buf << 6) | val;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((buf >> bits) as u8);
+                }
+            }
+            out
+        };
+        let decoded = duckx_render::decode_image_bytes(&bytes).unwrap();
+        let has_red_flow = decoded
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 200 && p[1] < 80 && p[2] < 80);
+        assert!(has_red_flow, "MCP export by ref should include internal red flow");
+
+        let svg_out = std::env::temp_dir().join(format!(
+            "duckx-mcp-svg-export-{}.svg",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&svg_out);
+        let svg_res = call(
+            &mut srv,
+            4,
+            "export",
+            json!({
+                "ref": "board.duckx/Group 1",
+                "out": svg_out.display().to_string(),
+                "inline_image": true
+            }),
+        );
+        assert_eq!(svg_res["result"]["isError"], false, "{svg_res}");
+        let svg_text = std::fs::read_to_string(&svg_out).unwrap();
+        assert!(svg_text.contains("<svg"), "{svg_text}");
+        assert_eq!(svg_res["result"]["content"][1]["type"], "image");
+        let _ = std::fs::remove_file(&svg_out);
+    }
+
+    #[test]
     fn mcp_share_encode_decode_and_import_round_trip() {
         let mut srv = McpServer::new();
         let add = call(
@@ -1552,5 +2197,91 @@ mod tests {
         assert_eq!(imp["result"]["isError"], false, "{imp}");
         assert_eq!(srv.session.document().object_count(), 4);
         assert_eq!(srv.session.document().connection_count(), 2);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn mcp_plugins_and_presets_tools_round_trip() {
+        let dir = std::env::temp_dir().join(format!("duckx-mcp-plugins-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins_dir = dir.join("plugins");
+        let presets_dir = dir.join("presets");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&presets_dir).unwrap();
+
+        let mut srv = McpServer::with_config(McpConfig {
+            fs_policy: FsPolicy::AllowDir(dir.clone()),
+            ..Default::default()
+        });
+
+        let list_tools_resp: Value = serde_json::from_str(
+            &srv.handle_line(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = list_tools_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"plugins"), "{names:?}");
+        assert!(names.contains(&"presets"), "{names:?}");
+
+        let plist = call(
+            &mut srv,
+            2,
+            "plugins",
+            json!({ "action": "list", "plugins_dir": plugins_dir.display().to_string() }),
+        );
+        assert_eq!(plist["result"]["isError"], false, "{plist}");
+
+        let _ = call(
+            &mut srv,
+            3,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "add_node", "name": "V", "kind": "value", "params": { "value": 42.0 }, "x": 0.0, "y": 0.0 }
+                ]
+            }),
+        );
+        let saved = call(
+            &mut srv,
+            4,
+            "presets",
+            json!({ "action": "save", "name": "Answer", "dir": presets_dir.display().to_string() }),
+        );
+        assert_eq!(saved["result"]["isError"], false, "{saved}");
+        let saved_body: Value =
+            serde_json::from_str(saved["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let preset_id = saved_body["preset"]["id"].as_str().unwrap().to_string();
+
+        let applied = call(
+            &mut srv,
+            5,
+            "presets",
+            json!({
+                "action": "apply",
+                "id": preset_id,
+                "dir": presets_dir.display().to_string(),
+                "x": 200.0,
+                "y": 100.0
+            }),
+        );
+        assert_eq!(applied["result"]["isError"], false, "{applied}");
+        assert_eq!(srv.session.document().object_count(), 2);
+
+        let removed = call(
+            &mut srv,
+            6,
+            "presets",
+            json!({ "action": "remove", "id": preset_id, "dir": presets_dir.display().to_string() }),
+        );
+        assert_eq!(removed["result"]["isError"], false, "{removed}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,11 +39,13 @@ struct CropDrag {
     source_size: (u32, u32),
 }
 
+type CropContentBounds = (AssetId, Option<(u32, u32, u32, u32)>);
+
 pub(super) struct CropUiState {
     object: Option<ObjectId>,
     rect: CropRect,
     fit_offset_px: u32,
-    content_bounds: Option<(AssetId, Option<(u32, u32, u32, u32)>)>,
+    content_bounds: Option<CropContentBounds>,
     drag: Option<CropDrag>,
     geometry: Option<ModalGeometry>,
 }

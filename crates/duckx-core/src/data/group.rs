@@ -217,6 +217,31 @@ pub fn is_in_group_subtree(document: &Document, id: ObjectId, group_id: ObjectId
     id == group_id || is_descendant_of_group(document, id, group_id)
 }
 
+/// Longest common prefix of [`group_ancestors`] across every attached target of `flow`.
+///
+/// Returns empty when `flow` has no attached targets or its targets do not share an
+/// enclosing [`Payload::Group`].
+pub(crate) fn flow_group_ancestors(document: &Document, flow: &crate::data::Flow) -> Vec<ObjectId> {
+    let mut targets = flow.targets();
+    let Some(first) = targets.next() else {
+        return Vec::new();
+    };
+    let mut prefix = group_ancestors(document, first);
+    for target in targets {
+        let next = group_ancestors(document, target);
+        let common = prefix
+            .iter()
+            .zip(next.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix.truncate(common);
+        if prefix.is_empty() {
+            break;
+        }
+    }
+    prefix
+}
+
 /// Resolves a hit object `id` to the selectable object at the active group `scope`.
 ///
 /// - When `scope` is `None`: promotes to the outermost enclosing group (or `id` itself).
@@ -228,6 +253,22 @@ pub fn resolve_in_scope(
     id: ObjectId,
     scope: Option<ObjectId>,
 ) -> Option<ObjectId> {
+    if let Some(Payload::Flow(flow)) = document.object_payload_ref(id) {
+        if let Some(active_group) = scope
+            && crate::data::is_node_group(document, active_group)
+        {
+            return crate::data::node_group::flow_in_edit_scope(document, id, active_group)
+                .then_some(id);
+        }
+        let chain = flow_group_ancestors(document, flow);
+        return match scope {
+            None => Some(chain.first().copied().unwrap_or(id)),
+            Some(active_group) => {
+                let pos = chain.iter().position(|&g| g == active_group)?;
+                Some(chain.get(pos + 1).copied().unwrap_or(id))
+            }
+        };
+    }
     if let Some(active_group) = scope {
         if crate::data::is_node_group(document, active_group) {
             return (crate::data::nearest_node_group_parent(document, id) == Some(active_group))

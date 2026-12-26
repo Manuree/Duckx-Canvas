@@ -27,6 +27,7 @@ pub struct CurveHistogram {
 #[derive(Clone)]
 struct CurveDrag {
     id: ElementId,
+    point_idx: Rc<Cell<Option<usize>>>,
 }
 
 struct EmptyCurveDragPreview;
@@ -37,87 +38,113 @@ impl Render for EmptyCurveDragPreview {
     }
 }
 
-/// Evaluates a Fritsch-Carlson monotone cubic Hermite spline through sorted `points`.
-fn eval_monotone(points: &[[f32; 2]], x: f32) -> f32 {
-    let n = points.len();
-    if n == 0 {
-        return x.clamp(0.0, 1.0);
-    }
-    if n == 1 {
-        return points[0][1].clamp(0.0, 1.0);
-    }
-    if x <= points[0][0] {
-        return points[0][1].clamp(0.0, 1.0);
-    }
-    if x >= points[n - 1][0] {
-        return points[n - 1][1].clamp(0.0, 1.0);
-    }
-    if n == 2 {
-        let dx = (points[1][0] - points[0][0]).max(1e-6);
-        let t = ((x - points[0][0]) / dx).clamp(0.0, 1.0);
-        return (points[0][1] + t * (points[1][1] - points[0][1])).clamp(0.0, 1.0);
-    }
+/// Precomputed Fritsch-Carlson monotone cubic Hermite spline for zero-allocation evaluation.
+struct MonotoneSpline<'a> {
+    points: &'a [[f32; 2]],
+    dxs: Vec<f32>,
+    tangents: Vec<f32>,
+}
 
-    let mut dxs = vec![0.0f32; n - 1];
-    let mut slopes = vec![0.0f32; n - 1];
-    for i in 0..(n - 1) {
-        let dx = (points[i + 1][0] - points[i][0]).max(1e-6);
-        dxs[i] = dx;
-        slopes[i] = (points[i + 1][1] - points[i][1]) / dx;
-    }
-
-    let mut tangents = vec![0.0f32; n];
-    tangents[0] = slopes[0];
-    tangents[n - 1] = slopes[n - 2];
-    for i in 1..(n - 1) {
-        let s0 = slopes[i - 1];
-        let s1 = slopes[i];
-        if s0 * s1 <= 0.0 {
-            tangents[i] = 0.0;
-        } else {
-            let w1 = 2.0 * dxs[i] + dxs[i - 1];
-            let w2 = dxs[i] + 2.0 * dxs[i - 1];
-            tangents[i] = (w1 + w2) / (w1 / s0 + w2 / s1);
+impl<'a> MonotoneSpline<'a> {
+    fn new(points: &'a [[f32; 2]]) -> Self {
+        let n = points.len();
+        if n <= 2 {
+            return Self {
+                points,
+                dxs: Vec::new(),
+                tangents: Vec::new(),
+            };
         }
-    }
 
-    for i in 0..(n - 1) {
-        let s = slopes[i];
-        if s.abs() < 1e-6 {
-            tangents[i] = 0.0;
-            tangents[i + 1] = 0.0;
-        } else {
-            let a = tangents[i] / s;
-            let b = tangents[i + 1] / s;
-            let mag = a * a + b * b;
-            if mag > 9.0 {
-                let tau = 3.0 / mag.sqrt();
-                tangents[i] = tau * a * s;
-                tangents[i + 1] = tau * b * s;
+        let mut dxs = vec![0.0f32; n - 1];
+        let mut slopes = vec![0.0f32; n - 1];
+        for i in 0..(n - 1) {
+            let dx = (points[i + 1][0] - points[i][0]).max(1e-6);
+            dxs[i] = dx;
+            slopes[i] = (points[i + 1][1] - points[i][1]) / dx;
+        }
+
+        let mut tangents = vec![0.0f32; n];
+        tangents[0] = slopes[0];
+        tangents[n - 1] = slopes[n - 2];
+        for i in 1..(n - 1) {
+            let s0 = slopes[i - 1];
+            let s1 = slopes[i];
+            if s0 * s1 <= 0.0 {
+                tangents[i] = 0.0;
+            } else {
+                let w1 = 2.0 * dxs[i] + dxs[i - 1];
+                let w2 = dxs[i] + 2.0 * dxs[i - 1];
+                tangents[i] = (w1 + w2) / (w1 / s0 + w2 / s1);
             }
         }
-    }
 
-    let mut seg = n - 2;
-    for i in 0..(n - 1) {
-        if x < points[i + 1][0] {
-            seg = i;
-            break;
+        for i in 0..(n - 1) {
+            let s = slopes[i];
+            if s.abs() < 1e-6 {
+                tangents[i] = 0.0;
+                tangents[i + 1] = 0.0;
+            } else {
+                let a = tangents[i] / s;
+                let b = tangents[i + 1] / s;
+                let mag = a * a + b * b;
+                if mag > 9.0 {
+                    let tau = 3.0 / mag.sqrt();
+                    tangents[i] = tau * a * s;
+                    tangents[i + 1] = tau * b * s;
+                }
+            }
+        }
+
+        Self {
+            points,
+            dxs,
+            tangents,
         }
     }
-    let h = dxs[seg];
-    let t = ((x - points[seg][0]) / h).clamp(0.0, 1.0);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-    let h10 = t3 - 2.0 * t2 + t;
-    let h01 = -2.0 * t3 + 3.0 * t2;
-    let h11 = t3 - t2;
-    (h00 * points[seg][1]
-        + h10 * h * tangents[seg]
-        + h01 * points[seg + 1][1]
-        + h11 * h * tangents[seg + 1])
-        .clamp(0.0, 1.0)
+
+    fn eval(&self, x: f32) -> f32 {
+        let points = self.points;
+        let n = points.len();
+        if n == 0 {
+            return x.clamp(0.0, 1.0);
+        }
+        if n == 1 {
+            return points[0][1].clamp(0.0, 1.0);
+        }
+        if x <= points[0][0] {
+            return points[0][1].clamp(0.0, 1.0);
+        }
+        if x >= points[n - 1][0] {
+            return points[n - 1][1].clamp(0.0, 1.0);
+        }
+        if n == 2 {
+            let dx = (points[1][0] - points[0][0]).max(1e-6);
+            let t = ((x - points[0][0]) / dx).clamp(0.0, 1.0);
+            return (points[0][1] + t * (points[1][1] - points[0][1])).clamp(0.0, 1.0);
+        }
+
+        let mut seg = n - 2;
+        for i in 0..(n - 1) {
+            if x < points[i + 1][0] {
+                seg = i;
+                break;
+            }
+        }
+        let h = self.dxs[seg];
+        let t = ((x - points[seg][0]) / h).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        (h00 * points[seg][1]
+            + h10 * h * self.tangents[seg]
+            + h01 * points[seg + 1][1]
+            + h11 * h * self.tangents[seg + 1])
+            .clamp(0.0, 1.0)
+    }
 }
 
 fn sanitize_local(mut pts: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
@@ -243,7 +270,7 @@ impl RenderOnce for CurveEditor {
         let pts_drag = self.points.clone();
         let histogram = self.histogram;
         let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-        let active_drag_idx: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        let active_drag_idx: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
         let bounds_writer = bounds_cell.clone();
         let scale = (self.height.as_f32() / 148.0).clamp(0.3, 3.0);
         let pad = (6.0 * scale).clamp(2.0, 14.0);
@@ -306,12 +333,13 @@ impl RenderOnce for CurveEditor {
                     }
                 }
 
-                // Spline curve stroke.
+                // Spline curve stroke (tangents precomputed once per frame).
                 const SAMPLES: usize = 64;
+                let spline = MonotoneSpline::new(&pts_paint);
                 let mut cb = PathBuilder::stroke(px(curve_stroke));
                 for i in 0..=SAMPLES {
                     let fx = i as f32 / SAMPLES as f32;
-                    let fy = eval_monotone(&pts_paint, fx);
+                    let fy = spline.eval(fx);
                     let p = point(px(x0 + fx * w), px(y0 + (1.0 - fy) * h));
                     if i == 0 {
                         cb.move_to(p);
@@ -404,7 +432,7 @@ impl RenderOnce for CurveEditor {
                     } else {
                         return;
                     };
-                    drag_idx_down.set(idx);
+                    drag_idx_down.set(Some(idx));
                 });
 
                 let cb_right = cb.clone();
@@ -438,17 +466,15 @@ impl RenderOnce for CurveEditor {
                 el = el.on_drag(
                     CurveDrag {
                         id: drag_id_start,
+                        point_idx: drag_idx_start,
                     },
-                    move |drag, _, _, cx| {
-                        let _ = drag;
-                        let _ = drag_idx_start.get();
-                        cx.new(|_| EmptyCurveDragPreview)
-                    },
+                    move |_, _, _, cx| cx.new(|_| EmptyCurveDragPreview),
                 );
                 let cb_move = cb;
                 el = el.on_drag_move::<CurveDrag>(
                     move |ev: &DragMoveEvent<CurveDrag>, window, cx| {
-                        if ev.drag(cx).id != drag_id {
+                        let drag = ev.drag(cx);
+                        if drag.id != drag_id {
                             return;
                         }
                         let npt = Self::norm_from_pos(
@@ -458,19 +484,27 @@ impl RenderOnce for CurveEditor {
                             pad,
                         );
                         let mut next = pts_drag.clone();
-                        // Pick nearest point to current drag cursor while respecting neighbor X order.
-                        let Some((idx, _)) = next
-                            .iter()
-                            .enumerate()
-                            .map(|(i, p)| {
-                                (
-                                    i,
-                                    ((p[0] - npt[0]).powi(2) + (p[1] - npt[1]).powi(2)).sqrt(),
-                                )
-                            })
-                            .min_by(|a, b| a.1.total_cmp(&b.1))
-                        else {
-                            return;
+                        // Keep dragging the point grabbed at mouse-down so it never jumps to a neighbor.
+                        let idx = match drag.point_idx.get() {
+                            Some(i) if i < next.len() => i,
+                            _ => {
+                                let Some((i, _)) = next
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, p)| {
+                                        (
+                                            i,
+                                            ((p[0] - npt[0]).powi(2) + (p[1] - npt[1]).powi(2))
+                                                .sqrt(),
+                                        )
+                                    })
+                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                else {
+                                    return;
+                                };
+                                drag.point_idx.set(Some(i));
+                                i
+                            }
                         };
                         let min_x = if idx == 0 { 0.0 } else { next[idx - 1][0] + 0.01 };
                         let max_x = if idx + 1 == next.len() {
@@ -486,5 +520,32 @@ impl RenderOnce for CurveEditor {
         }
 
         el
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MonotoneSpline;
+
+    #[test]
+    fn monotone_spline_handles_degenerate_and_multi_point_curves() {
+        let empty = MonotoneSpline::new(&[]);
+        assert!((empty.eval(0.25) - 0.25).abs() < 1e-6);
+
+        let single = MonotoneSpline::new(&[[0.5, 0.7]]);
+        assert!((single.eval(0.0) - 0.7).abs() < 1e-6);
+        assert!((single.eval(1.0) - 0.7).abs() < 1e-6);
+
+        let line = MonotoneSpline::new(&[[0.0, 0.0], [1.0, 1.0]]);
+        assert!((line.eval(0.0) - 0.0).abs() < 1e-6);
+        assert!((line.eval(0.5) - 0.5).abs() < 1e-6);
+        assert!((line.eval(1.0) - 1.0).abs() < 1e-6);
+
+        let s_curve = MonotoneSpline::new(&[[0.0, 0.0], [0.25, 0.15], [0.75, 0.85], [1.0, 1.0]]);
+        assert!((s_curve.eval(0.0) - 0.0).abs() < 1e-6);
+        assert!((s_curve.eval(0.25) - 0.15).abs() < 1e-6);
+        assert!((s_curve.eval(0.75) - 0.85).abs() < 1e-6);
+        assert!((s_curve.eval(1.0) - 1.0).abs() < 1e-6);
+        assert!(s_curve.eval(0.5) > 0.4 && s_curve.eval(0.5) < 0.6);
     }
 }

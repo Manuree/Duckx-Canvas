@@ -28,7 +28,7 @@ use gpui_duckx::{
 use super::{DEFAULT_STROKE, Editor, centered_placement_bounds};
 use crate::custom_svg::{
     CustomSvgItem, CustomSvgLibrary, MAX_RECENT_CUSTOM_SVGS, SvgCanvasCache, SvgThumbCache,
-    SvgThumbKey, open_folder_in_file_manager, rgba_to_u8,
+    SvgThumbKey, group_name_from_rel_path, open_folder_in_file_manager, rgba_to_u8,
 };
 use crate::images::{gpu_image_edge_pad, upload_bgra};
 
@@ -94,6 +94,41 @@ pub(crate) struct PendingSvgPlace {
     pub(crate) preview: Option<Arc<RenderImage>>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum SvgLibraryMenuTarget {
+    Item {
+        rel_path: String,
+        group_name: String,
+        display_name: String,
+    },
+    Collection {
+        group_name: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SvgLibraryContextMenu {
+    pub(crate) position: gpui::Point<gpui::Pixels>,
+    pub(crate) target: SvgLibraryMenuTarget,
+    pub(crate) submenu: Option<SharedString>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SvgNameModalKind {
+    CreateCollection,
+    SaveSelectionToCollection { group_name: String },
+    RenameItem { rel_path: String },
+    RenameCollection { group_name: String },
+}
+
+#[derive(Clone)]
+pub(crate) struct SvgNameModalState {
+    pub(crate) kind: SvgNameModalKind,
+    pub(crate) value: String,
+    pub(crate) focus: FocusHandle,
+    pub(crate) needs_focus: bool,
+}
+
 pub(crate) struct CustomSvgUiState {
     pub(crate) library: CustomSvgLibrary,
     pub(crate) thumbs: SvgThumbCache,
@@ -103,6 +138,8 @@ pub(crate) struct CustomSvgUiState {
     pub(crate) grid_scroll: ScrollHandle,
     pub(crate) placing: Option<PendingSvgPlace>,
     pub(crate) menu_open: bool,
+    pub(crate) context_menu: Option<SvgLibraryContextMenu>,
+    pub(crate) name_modal: Option<SvgNameModalState>,
 }
 
 impl CustomSvgUiState {
@@ -116,20 +153,34 @@ impl CustomSvgUiState {
             grid_scroll: ScrollHandle::new(),
             placing: None,
             menu_open: false,
+            context_menu: None,
+            name_modal: None,
         }
     }
 
     pub(crate) fn close_popovers(&mut self) {
         self.menu_open = false;
+        self.context_menu = None;
     }
 
     pub(crate) fn reset_transient(&mut self) {
         self.placing = None;
+        self.name_modal = None;
         self.close_popovers();
     }
 
     pub(crate) fn is_placing(&self) -> bool {
         self.placing.is_some()
+    }
+
+    pub(crate) fn is_modal_open(&self) -> bool {
+        self.name_modal.is_some()
+    }
+
+    pub(crate) fn is_name_input_focused(&self, window: &Window) -> bool {
+        self.name_modal
+            .as_ref()
+            .is_some_and(|m| m.focus.is_focused(window))
     }
 }
 
@@ -225,6 +276,21 @@ impl Editor {
             cx,
         );
 
+        let new_collection_btn = Button::icon_square("folder-plus")
+            .id("svg-library-new-collection-btn")
+            .medium()
+            .tooltip("New Collection")
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_svg_collection_modal(cx);
+                    });
+                }
+            })
+            .theme(theme.clone())
+            .density(density);
+
         let top_row = div()
             .w_full()
             .flex()
@@ -232,6 +298,7 @@ impl Editor {
             .items_center()
             .gap(px(gap))
             .child(div().flex_1().min_w_0().child(search_input))
+            .child(new_collection_btn)
             .child(more_menu);
 
         let preserve_row = div()
@@ -345,6 +412,7 @@ impl Editor {
         let mut cursor_y = 0.0_f32;
         let mut requested_thumbs = HashSet::new();
 
+        let has_exportable_selection = !self.svg_exportable_selection_ids().is_empty();
         let mut sections: Vec<AnyElement> = Vec::new();
         for (group_idx, group) in groups.iter().enumerate() {
             let group_matches = search_active && group.name.to_ascii_lowercase().contains(&query);
@@ -357,7 +425,7 @@ impl Editor {
             } else {
                 group.items.iter().collect()
             };
-            if filtered.is_empty() {
+            if search_active && !group_matches && filtered.is_empty() {
                 continue;
             }
 
@@ -370,16 +438,18 @@ impl Editor {
             let group_name_toggle = group.name.clone();
             let header_y = cursor_y;
             let header_op = edge_opacity.content_span_opacity(header_y, header_y + header_h);
-            let raw_header = library_group_header(
+            let raw_header = svg_collection_header(
                 ("svg-group-header", group_idx),
                 &group.name,
                 filtered.len(),
                 is_collapsed,
+                has_exportable_selection,
                 header_h,
                 gap,
                 small_r,
                 sizes.icon_small,
                 theme,
+                density,
                 move |this, _| {
                     this.custom_svg
                         .library
@@ -397,6 +467,23 @@ impl Editor {
 
             let body: AnyElement = if is_collapsed {
                 div().w_full().h(px(0.0)).into_any_element()
+            } else if filtered.is_empty() {
+                let empty_h = header_h;
+                cursor_y += empty_h + gap;
+                div()
+                    .w_full()
+                    .h(px(empty_h))
+                    .px(px(gap))
+                    .flex()
+                    .items_center()
+                    .child(
+                        UiText::new("Empty — select shapes & click +")
+                            .xs()
+                            .muted()
+                            .truncate()
+                            .theme(theme.clone()),
+                    )
+                    .into_any_element()
             } else {
                 let total_rows = filtered.len().div_ceil(cols);
                 let total_height = total_rows as f32 * row_stride;
@@ -484,7 +571,7 @@ impl Editor {
             let (title, subtitle) = if groups.is_empty() {
                 (
                     "No custom SVGs yet",
-                    "Open ⋮ menu → Open Folder to add .svg files",
+                    "Click + to create a collection or open ⋮ → Open Folder",
                 )
             } else {
                 ("No matching SVGs", "Try a different search term")
@@ -572,12 +659,33 @@ impl Editor {
                 }
             })
             .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
+            .on_mouse_down(MouseButton::Left, {
+                let view = view.clone();
                 let rel = rel_path.clone();
-                view.update(cx, |this, cx| {
-                    this.arm_svg_placement(&rel, preserve_colors, window, cx);
-                });
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    let rel = rel.clone();
+                    view.update(cx, |this, cx| {
+                        this.arm_svg_placement(&rel, preserve_colors, window, cx);
+                    });
+                }
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let rel = rel_path.clone();
+                let display = display_name.clone();
+                let group = group_name_from_rel_path(&rel_path);
+                move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let pos = ev.position;
+                    let target = SvgLibraryMenuTarget::Item {
+                        rel_path: rel.clone(),
+                        group_name: group.clone(),
+                        display_name: display.clone(),
+                    };
+                    view.update(cx, |this, cx| {
+                        this.open_svg_library_context_menu(pos, target, cx);
+                    });
+                }
             })
             .when_some(tex, |el, texture| {
                 let edge_pad = gpu_image_edge_pad(&texture);
@@ -1042,6 +1150,123 @@ pub(super) fn library_recent_section(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn svg_collection_header(
+    id: (&'static str, usize),
+    title: &str,
+    count: usize,
+    is_collapsed: bool,
+    has_exportable_selection: bool,
+    header_h: f32,
+    gap: f32,
+    small_r: gpui::Pixels,
+    icon_size: f32,
+    theme: &Theme,
+    density: Density,
+    on_toggle: impl Fn(&mut Editor, &mut Context<Editor>) + 'static,
+    cx: &mut Context<Editor>,
+) -> AnyElement {
+    let chevron = if is_collapsed {
+        "chevron-right"
+    } else {
+        "chevron-down"
+    };
+    let hover_bg = to_hsla(theme.button_hover_bg());
+    let view = cx.entity();
+    let group_name_add = title.to_string();
+    let group_name_menu = title.to_string();
+    let add_tip = if has_exportable_selection {
+        format!("Save selected shapes as SVG into {title}")
+    } else {
+        format!("Import .svg into {title}")
+    };
+    let add_btn = div()
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            Button::icon_square("plus")
+                .id(SharedString::from(format!("svg-col-add-{}", id.1)))
+                .ghost()
+                .small()
+                .tooltip(add_tip)
+                .on_click({
+                    let view = view.clone();
+                    move |window, cx| {
+                        let group = group_name_add.clone();
+                        view.update(cx, |this, cx| {
+                            this.on_svg_collection_add_click(&group, window, cx);
+                        });
+                    }
+                })
+                .theme(theme.clone())
+                .density(density),
+        );
+
+    div()
+        .id(id)
+        .w_full()
+        .h(px(header_h))
+        .pl(px(gap))
+        .pr(px(2.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(gap))
+        .rounded(small_r)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, {
+            let view = view.clone();
+            move |_, _, cx| {
+                cx.stop_propagation();
+                view.update(cx, |this, cx| {
+                    on_toggle(this, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let view = view.clone();
+            move |ev, _, cx| {
+                cx.stop_propagation();
+                let pos = ev.position;
+                let group = group_name_menu.clone();
+                view.update(cx, |this, cx| {
+                    this.open_svg_library_context_menu(
+                        pos,
+                        SvgLibraryMenuTarget::Collection { group_name: group },
+                        cx,
+                    );
+                });
+            }
+        })
+        .child(
+            Icon::new(chevron)
+                .size(px(icon_size))
+                .color(theme.text.muted)
+                .theme(theme.clone()),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                UiText::new(title.to_string())
+                    .xs()
+                    .primary()
+                    .truncate()
+                    .theme(theme.clone()),
+            ),
+        )
+        .child(
+            UiText::new(count.to_string())
+                .xs()
+                .muted()
+                .theme(theme.clone()),
+        )
+        .child(add_btn)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn library_group_header(
     id: (&'static str, usize),
     title: &str,
@@ -1196,8 +1421,8 @@ pub(super) fn library_more_menu_popover(
 ) -> AnyElement {
     let view = cx.entity();
     let sizes = theme.control_sizes(density);
-    let close_cb: std::rc::Rc<dyn Fn(&mut Editor, &mut Context<Editor>)> =
-        std::rc::Rc::new(on_close);
+    type EditorCallback = std::rc::Rc<dyn Fn(&mut Editor, &mut Context<Editor>)>;
+    let close_cb: EditorCallback = std::rc::Rc::new(on_close);
 
     let trigger = Button::icon_square("dots-vertical")
         .id(SharedString::from(format!("{id_prefix}-more-btn")))

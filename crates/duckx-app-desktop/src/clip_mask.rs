@@ -209,7 +209,7 @@ pub(crate) fn clip_mask_outlines(
                     path.size(),
                 )
             } else {
-                resolved_path_outline(viewport, transform, &path, path.size())
+                resolved_path_outline(viewport, transform, path, path.size())
             };
             masks.push(outline);
         }

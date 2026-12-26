@@ -273,6 +273,66 @@ pub enum FlowSide {
     End,
 }
 
+/// Direction of a [`Flow`], derived from its arrowheads.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowDirection {
+    #[default]
+    Forward,
+    Backward,
+    Both,
+    None,
+}
+
+impl FlowDirection {
+    pub fn from_arrows(arrow_start: bool, arrow_end: bool) -> Self {
+        match (arrow_start, arrow_end) {
+            (false, true) => Self::Forward,
+            (true, false) => Self::Backward,
+            (true, true) => Self::Both,
+            (false, false) => Self::None,
+        }
+    }
+
+    pub fn to_arrows(self) -> (bool, bool) {
+        match self {
+            Self::Forward => (false, true),
+            Self::Backward => (true, false),
+            Self::Both => (true, true),
+            Self::None => (false, false),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Backward => "backward",
+            Self::Both => "both",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "forward" => Some(Self::Forward),
+            "backward" => Some(Self::Backward),
+            "both" => Some(Self::Both),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 impl FlowSide {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -353,6 +413,16 @@ impl Flow {
             FlowSide::End => self.arrow_end,
         };
         wanted && self.end(side).pointer().is_none()
+    }
+
+    pub fn direction(&self) -> FlowDirection {
+        FlowDirection::from_arrows(self.arrow_start, self.arrow_end)
+    }
+
+    pub fn set_direction(&mut self, direction: FlowDirection) {
+        let (start, end) = direction.to_arrows();
+        self.arrow_start = start;
+        self.arrow_end = end;
     }
 
     pub fn targets(&self) -> impl Iterator<Item = ObjectId> + '_ {
@@ -1002,5 +1072,178 @@ mod tests {
             .unwrap();
         assert!(doc.is_flow_target(a));
         assert!(!doc.is_flow_target(f));
+    }
+
+    #[test]
+    fn flow_hit_tests_above_objects_while_target_hit_test_ignores_flows() {
+        let mut doc = Document::new();
+        let bg = doc
+            .add_text(
+                "bg",
+                crate::data::Text::new("background"),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let bg_box = doc.world_aabb(bg).unwrap();
+        let y = (bg_box.min.y + bg_box.max.y) * 0.5;
+        let f = doc
+            .add_flow(
+                "f",
+                Flow::new(
+                    FlowEnd::Canvas(Vec2::new(bg_box.min.x - 40.0, y)),
+                    FlowEnd::Canvas(Vec2::new(bg_box.max.x + 40.0, y)),
+                ),
+            )
+            .unwrap();
+        let mid = doc.resolve_flow(f).unwrap().midpoint();
+        assert_eq!(doc.hit_test(mid), Some(f));
+        assert_eq!(doc.hit_test_flow_target_in_scope(mid, None), Some(bg));
+    }
+
+    #[test]
+    fn flow_between_group_members_is_in_edit_scope_and_selectable_inside_group() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group(
+                "Group 1",
+                crate::data::Group::new(320.0, 140.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let bg = doc
+            .add_text("bg", crate::data::Text::new("background"), Transform2D::IDENTITY, Some(group))
+            .unwrap();
+        let bg_box = doc.world_aabb(bg).unwrap();
+        let y = (bg_box.min.y + bg_box.max.y) * 0.5;
+        let a = doc
+            .add_text(
+                "a",
+                crate::data::Text::new("A"),
+                Transform2D {
+                    translation: Vec2::new(bg_box.min.x - 40.0, y),
+                    ..Transform2D::IDENTITY
+                },
+                Some(group),
+            )
+            .unwrap();
+        let b = doc
+            .add_text(
+                "b",
+                crate::data::Text::new("B"),
+                Transform2D {
+                    translation: Vec2::new(bg_box.max.x + 40.0, y),
+                    ..Transform2D::IDENTITY
+                },
+                Some(group),
+            )
+            .unwrap();
+        let outside = doc
+            .add_text(
+                "outside",
+                crate::data::Text::new("Out"),
+                Transform2D {
+                    translation: Vec2::new(-500.0, 300.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+
+        let internal_flow = doc
+            .add_flow(
+                "internal",
+                Flow::new(
+                    FlowEnd::attached(a, FlowAnchor::Four(Some(Compass4::E))),
+                    FlowEnd::attached(b, FlowAnchor::Four(Some(Compass4::W))),
+                ),
+            )
+            .unwrap();
+        let cross_flow = doc
+            .add_flow(
+                "cross",
+                Flow::new(
+                    FlowEnd::attached(a, FlowAnchor::default()),
+                    FlowEnd::attached(outside, FlowAnchor::default()),
+                ),
+            )
+            .unwrap();
+        let group_outer_flow = doc
+            .add_flow(
+                "outer",
+                Flow::new(
+                    FlowEnd::attached(group, FlowAnchor::default()),
+                    FlowEnd::attached(outside, FlowAnchor::default()),
+                ),
+            )
+            .unwrap();
+
+        let internal_mid = doc.resolve_flow(internal_flow).unwrap().midpoint();
+        assert!(crate::data::in_edit_scope(&doc, internal_flow, group));
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, internal_flow, Some(group)),
+            Some(internal_flow)
+        );
+        assert_eq!(
+            doc.hit_test_in_scope(internal_mid, Some(group)),
+            Some(internal_flow)
+        );
+        // Outside the group, clicking the internal flow selects the group instead.
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, internal_flow, None),
+            Some(group)
+        );
+        assert_eq!(doc.hit_test(internal_mid), Some(group));
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, cross_flow, None),
+            Some(cross_flow)
+        );
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, group_outer_flow, None),
+            Some(group_outer_flow)
+        );
+        assert!(!crate::data::in_edit_scope(&doc, cross_flow, group));
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, cross_flow, Some(group)),
+            None
+        );
+        assert!(!crate::data::in_edit_scope(&doc, group_outer_flow, group));
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, group_outer_flow, Some(group)),
+            None
+        );
+
+        // Nested group promotion: outer -> inner -> flow.
+        let inner = doc
+            .add_group("Inner", crate::data::Group::new(160.0, 80.0), Transform2D::IDENTITY, Some(group))
+            .unwrap();
+        let ia = doc
+            .add_text("ia", crate::data::Text::new("IA"), Transform2D::IDENTITY, Some(inner))
+            .unwrap();
+        let ib = doc
+            .add_text("ib", crate::data::Text::new("IB"), Transform2D::IDENTITY, Some(inner))
+            .unwrap();
+        let nested_flow = doc
+            .add_flow(
+                "nested",
+                Flow::new(
+                    FlowEnd::attached(ia, FlowAnchor::default()),
+                    FlowEnd::attached(ib, FlowAnchor::default()),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, nested_flow, None),
+            Some(group)
+        );
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, nested_flow, Some(group)),
+            Some(inner)
+        );
+        assert_eq!(
+            crate::data::resolve_in_scope(&doc, nested_flow, Some(inner)),
+            Some(nested_flow)
+        );
     }
 }

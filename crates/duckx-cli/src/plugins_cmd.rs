@@ -52,6 +52,7 @@ struct CommonOpts {
     inputs_json: Option<String>,
     params_json: Option<String>,
     as_tool: bool,
+    as_object: bool,
     check_updates: bool,
     upgrade: bool,
     install_all: bool,
@@ -74,6 +75,7 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
     let mut inputs_json = None;
     let mut params_json = None;
     let mut as_tool = false;
+    let mut as_object = false;
     let mut check_updates = false;
     let mut upgrade = false;
     let mut install_all = false;
@@ -148,6 +150,7 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
                 params_json = Some(v.clone());
             }
             "--tool" => as_tool = true,
+            "--object" => as_object = true,
             "--check-updates" => check_updates = true,
             "--upgrade" => upgrade = true,
             "--all" => install_all = true,
@@ -194,6 +197,7 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
         inputs_json,
         params_json,
         as_tool,
+        as_object,
         check_updates,
         upgrade,
         install_all,
@@ -542,7 +546,9 @@ fn cmd_plugins_run(args: &[String]) -> Result<String, CliError> {
         )
         .map_err(|e| CliError::exec(e.to_string()))?;
 
-    let res = if opts.as_tool {
+    let res = if opts.as_object {
+        worker.execute_object(target_id, inputs, params, None, |_| {})
+    } else if opts.as_tool {
         worker.execute_tool(target_id, inputs, params, None, |_| {})
     } else {
         worker.execute_node(target_id, inputs, params, None, |_| {})
@@ -551,10 +557,17 @@ fn cmd_plugins_run(args: &[String]) -> Result<String, CliError> {
 
     let outputs = res.map_err(|e| CliError::exec(e.to_string()))?;
     if opts.as_json {
+        let kind = if opts.as_object {
+            "object"
+        } else if opts.as_tool {
+            "tool"
+        } else {
+            "node"
+        };
         let payload = serde_json::json!({
             "ok": true,
             "target_id": target_id,
-            "kind": if opts.as_tool { "tool" } else { "node" },
+            "kind": kind,
             "outputs": outputs,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))

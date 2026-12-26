@@ -4,7 +4,27 @@
 use super::*;
 use duckx_core::AppPaths;
 use duckx_services::models::{MODEL_EXTENSIONS, ModelCategory, ModelRegistry};
-use gpui_duckx::{Badge, Divider, to_hsla};
+use gpui_duckx::{Badge, Divider, FrameTier, to_hsla};
+
+/// Allows only `http://` and `https://` URLs with no embedded whitespace or control characters.
+pub(crate) fn is_safe_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+        && !trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
 
 impl Editor {
     #[allow(clippy::too_many_arguments)]
@@ -60,6 +80,7 @@ impl Editor {
                 Popover::new(SharedString::from(format!("{node_id_str}-model-info-pop")))
                     .trigger(trigger)
                     .open(info_open)
+                    .frame_tier(FrameTier::Large)
                     .placement(PopoverPlacement::BottomRight)
                     .width(px(340.0))
                     .col()
@@ -91,18 +112,22 @@ impl Editor {
     ) -> Vec<AnyElement> {
         let mut children: Vec<AnyElement> = Vec::new();
 
+        let gap_sm = px(theme.frame.gap(FrameTier::Small));
+        let gap_md = px(theme.frame.gap(FrameTier::Medium));
+        let pad_md = px(theme.frame.padding(FrameTier::Medium));
+
         // Header
         children.push(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(gap_md)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(gap_md)
                         .child(
                             Icon::new("info-circle")
                                 .size(px(14.0))
@@ -160,8 +185,10 @@ impl Editor {
             let mut slot_card = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .p(px(8.0))
+                .min_w_0()
+                .overflow_hidden()
+                .gap(gap_md)
+                .p(pad_md)
                 .bg(to_hsla(theme.field.bg))
                 .border_1()
                 .border_color(to_hsla(theme.border))
@@ -172,7 +199,7 @@ impl Editor {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(gap_md)
                         .child(
                             UiText::new(def.label.clone())
                                 .xs()
@@ -190,7 +217,7 @@ impl Editor {
                         .flex()
                         .flex_row()
                         .flex_wrap()
-                        .gap(px(4.0))
+                        .gap(gap_md)
                         .child(UiText::new("Extensions:").xs().muted().theme(theme.clone()))
                         .child(UiText::new(ext_text).xs().theme(theme.clone())),
                 );
@@ -199,48 +226,62 @@ impl Editor {
                 let mut ex_col = div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(gap_sm)
                     .child(UiText::new("Example file:").xs().muted().theme(theme.clone()));
                 for file in example_files {
                     ex_col = ex_col.child(
                         div()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(gap_md)
+                            .py(gap_sm)
                             .bg(to_hsla(theme.panel.bg))
                             .rounded(px(theme.frame.small.radius))
-                            .child(UiText::new(file.clone()).xs().theme(theme.clone())),
+                            .child(UiText::new(file.clone()).xs().truncate().theme(theme.clone())),
                     );
                 }
                 slot_card = slot_card.child(ex_col);
             }
 
-            if let Some(url) = source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(url) = source_url.as_deref().map(str::trim).filter(|s| is_safe_http_url(s)) {
                 let open_url = url.to_string();
                 let short_url = open_url
                     .trim_start_matches("https://")
                     .trim_start_matches("http://")
+                    .trim_start_matches("HTTPS://")
+                    .trim_start_matches("HTTP://")
                     .to_string();
+                let display_url = if short_url.chars().count() > 38 {
+                    let prefix: String = short_url.chars().take(37).collect();
+                    format!("{prefix}…")
+                } else {
+                    short_url
+                };
                 slot_card = slot_card.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap(gap_md)
                         .child(UiText::new("Source:").xs().muted().theme(theme.clone()))
                         .child(
-                            Button::new(short_url)
-                                .id(SharedString::from(format!(
-                                    "{node_id_str}-model-src-{idx}"
-                                )))
-                                .icon("external-link")
-                                .small()
-                                .ghost()
-                                .tooltip("Open model page in browser")
-                                .on_click(move |_, cx| {
-                                    cx.open_url(&open_url);
-                                })
-                                .theme(theme.clone())
-                                .density(density),
+                            div().flex_1().min_w_0().overflow_hidden().child(
+                                Button::new(display_url)
+                                    .id(SharedString::from(format!(
+                                        "{node_id_str}-model-src-{idx}"
+                                    )))
+                                    .icon("external-link")
+                                    .small()
+                                    .ghost()
+                                    .tooltip(open_url.clone())
+                                    .on_click(move |_, cx| {
+                                        if is_safe_http_url(&open_url) {
+                                            cx.open_url(&open_url);
+                                        }
+                                    })
+                                    .theme(theme.clone())
+                                    .density(density),
+                            ),
                         ),
                 );
             }
@@ -266,7 +307,7 @@ impl Editor {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(gap_md)
                 .child(
                     Button::new("Open Models Folder")
                         .id(SharedString::from(format!("{node_id_str}-open-models")))
@@ -302,5 +343,26 @@ impl Editor {
         );
 
         children
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_http_url;
+
+    #[test]
+    fn is_safe_http_url_allows_only_clean_http_and_https() {
+        assert!(is_safe_http_url("https://huggingface.co/example/model"));
+        assert!(is_safe_http_url("http://example.com/weights"));
+        assert!(is_safe_http_url("  HTTPS://example.org/path  "));
+
+        assert!(!is_safe_http_url(""));
+        assert!(!is_safe_http_url("   "));
+        assert!(!is_safe_http_url("https://"));
+        assert!(!is_safe_http_url("http://"));
+        assert!(!is_safe_http_url("file:///C:/Windows/cmd.exe"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_safe_http_url("https://example.com/a b"));
     }
 }

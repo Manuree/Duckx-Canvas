@@ -379,6 +379,16 @@ pub fn apply_update(
         log::warn!("update: could not sync assets: {err}");
     }
 
+    let staged_builtin_plugins = payload_root.join("built-in-plugins");
+    if staged_builtin_plugins.is_dir()
+        && let Err(err) = sync_dir_atomic(
+            &install_dir.join("built-in-plugins"),
+            &staged_builtin_plugins,
+        )
+    {
+        log::warn!("update: could not sync built-in-plugins: {err}");
+    }
+
     let cli_name = executable_file_name(CLI_BINARY_NAME);
     let staged_cli = payload_root.join(&cli_name);
     if staged_cli.is_file()
@@ -534,16 +544,25 @@ fn sync_companion_binary(dest: &Path, src: &Path) -> io::Result<()> {
 
 /// Replaces `dest` with a copy of `src`, keeping the old folder until the swap succeeds.
 fn sync_assets_dir(dest: &Path, src: &Path) -> io::Result<()> {
+    sync_dir_atomic(dest, src)
+}
+
+/// Replaces directory `dest` with a copy of `src` via `<name>.new` / `<name>.old` atomic swap.
+fn sync_dir_atomic(dest: &Path, src: &Path) -> io::Result<()> {
     let parent = dest
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "assets parent missing"))?;
-    let staging = parent.join("assets.new");
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "directory parent missing"))?;
+    let leaf = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid directory name"))?;
+    let staging = parent.join(format!("{leaf}.new"));
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
     copy_dir_recursive(src, &staging)?;
     if dest.exists() {
-        let backup = parent.join("assets.old");
+        let backup = parent.join(format!("{leaf}.old"));
         if backup.exists() {
             fs::remove_dir_all(&backup)?;
         }
@@ -672,6 +691,24 @@ mod tests {
         assert!(!dest.join("old").exists());
         assert_eq!(fs::read_to_string(dest.join("icons/b.txt")).unwrap(), "new");
         assert!(!root.path().join("assets.old").exists());
+    }
+
+    #[test]
+    fn sync_builtin_plugins_replaces_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("built-in-plugins");
+        fs::create_dir_all(dest.join("hello_plugin")).unwrap();
+        fs::write(dest.join("hello_plugin/__init__.py"), "v1").unwrap();
+        let src = root.path().join("staged-plugins");
+        fs::create_dir_all(src.join("hello_plugin")).unwrap();
+        fs::write(src.join("hello_plugin/__init__.py"), "v2").unwrap();
+        sync_dir_atomic(&dest, &src).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("hello_plugin/__init__.py")).unwrap(),
+            "v2"
+        );
+        assert!(!root.path().join("built-in-plugins.old").exists());
+        assert!(!root.path().join("built-in-plugins.new").exists());
     }
 
     #[test]

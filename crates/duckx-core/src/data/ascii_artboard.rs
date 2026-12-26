@@ -98,9 +98,10 @@ impl AsciiArtboard {
     pub const DEFAULT_FONT_SIZE: f32 = 17.0;
     pub const MIN_FONT_SIZE: f32 = 8.0;
     pub const MAX_FONT_SIZE: f32 = 128.0;
-    pub const DEFAULT_HEADER_HEIGHT: f32 = 32.0;
+    pub const DEFAULT_HEADER_HEIGHT: f32 = 28.0;
+    pub const DEFAULT_FRAME_PADDING: f32 = 4.0;
     pub const DEFAULT_BORDER_WIDTH: f32 = 1.0;
-    pub const DEFAULT_CORNER_RADIUS: f32 = 8.0;
+    pub const DEFAULT_CORNER_RADIUS: f32 = 10.0;
 
     /// Creates a new blank 40×24 Ascii Artboard with Light theme (matching legacy defaults).
     pub fn new() -> Self {
@@ -136,14 +137,21 @@ impl AsciiArtboard {
         Self::new().size()
     }
 
+    /// Frame padding around the title pill and inner grid well (`FrameTier::Medium`).
+    pub fn frame_padding(&self) -> f32 {
+        (Self::DEFAULT_FRAME_PADDING * (self.header_height / Self::DEFAULT_HEADER_HEIGHT))
+            .clamp(1.0, 64.0)
+    }
+
     /// Outer frame size in world units derived from grid dimensions, cell metrics, header, and border.
     pub fn size(&self) -> Vec2 {
         let border = self.border_width.max(0.5);
+        let pad = self.frame_padding();
+        let chrome_w = (border + pad + border) * 2.0;
+        let chrome_h = self.header_height.max(1.0) + (border + pad) * 2.0 + pad + border * 2.0;
         Vec2::new(
-            self.cell_width.max(1.0) * self.grid_width.max(1) as f32 + border * 2.0,
-            self.header_height.max(1.0)
-                + self.cell_height.max(1.0) * self.grid_height.max(1) as f32
-                + border * 2.0,
+            self.cell_width.max(1.0) * self.grid_width.max(1) as f32 + chrome_w,
+            self.cell_height.max(1.0) * self.grid_height.max(1) as f32 + chrome_h,
         )
     }
 
@@ -227,10 +235,13 @@ impl AsciiArtboard {
     /// Updates grid dimensions to best fit outer world bounds `(width, height)`.
     pub fn set_frame_size(&mut self, width: f32, height: f32) {
         let border = self.border_width.max(0.5);
+        let pad = self.frame_padding();
+        let chrome_w = (border + pad + border) * 2.0;
+        let chrome_h = self.header_height.max(1.0) + (border + pad) * 2.0 + pad + border * 2.0;
         let cw = self.cell_width.max(1.0);
         let ch = self.cell_height.max(1.0);
-        let avail_w = (width - border * 2.0).max(cw);
-        let avail_h = (height - self.header_height - border * 2.0).max(ch);
+        let avail_w = (width - chrome_w).max(cw);
+        let avail_h = (height - chrome_h).max(ch);
         let new_w = (avail_w / cw).round().clamp(1.0, Self::MAX_GRID_DIM as f32) as usize;
         let new_h = (avail_h / ch).round().clamp(1.0, Self::MAX_GRID_DIM as f32) as usize;
         self.resize_grid(new_w, new_h);

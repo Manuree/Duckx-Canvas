@@ -42,9 +42,9 @@ fn project_flow(
     viewport: Viewport,
     id: ObjectId,
     flow: &Flow,
-    mut path_cache: Option<&mut duckx_render::PathGeometryCache>,
+    path_cache: Option<&mut duckx_render::PathGeometryCache>,
 ) -> Option<CanvasShape> {
-    let geometry = match path_cache.as_deref_mut() {
+    let geometry = match path_cache {
         Some(cache) => cache.flow_geometry(session.document(), id)?,
         None => session.document().resolve_flow(id)?,
     };
@@ -267,8 +267,8 @@ pub fn project_with_documents(
     visible.sort_by_key(|id| {
         let tier = match session.document().object_payload_ref(*id) {
             Some(Payload::Frame(_)) => 0u8,
-            Some(Payload::Flow(_)) => 1,
-            _ => 2,
+            Some(Payload::Flow(_)) => 2,
+            _ => 1,
         };
         let in_scope = isolated_group
             .is_none_or(|group_id| duckx_core::in_edit_scope(session.document(), *id, group_id));
@@ -814,6 +814,82 @@ pub fn project_with_documents(
                 None,
                 None,
             ),
+            Payload::PluginObject(obj) => {
+                let zoom = viewport.zoom();
+                let screen_w = (obj.width * object.transform().scale.x).abs() * zoom;
+                let screen_h = (obj.height * object.transform().scale.y).abs() * zoom;
+                let tex = obj.cached_asset.and_then(|asset_id| {
+                    if obj.cached_format.eq_ignore_ascii_case("svg") {
+                        svg_frame(
+                            asset_id,
+                            screen_w,
+                            screen_h,
+                            object.transform().rotation.to_degrees(),
+                            true,
+                            Rgba::BLACK,
+                        )
+                        .map(|(t, _)| t)
+                    } else {
+                        image_frame(asset_id, screen_w.max(screen_h))
+                    }
+                });
+                if tex.is_some() {
+                    (
+                        Color::TRANSPARENT,
+                        obj.corner_radius * zoom,
+                        Color::TRANSPARENT,
+                        0.0,
+                        false,
+                        0.0,
+                        0.0,
+                        tex,
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                } else {
+                    let label = Some(CanvasLabel {
+                        content: obj.display_title().to_string().into(),
+                        font_family: SharedString::from(UI_FONT_FAMILY),
+                        font_size: px((13.0 * zoom).max(1.0)),
+                        line_height: px((18.0 * zoom).max(1.0)),
+                        color: core_color(duckx_core::Bookmark::DEFAULT_TEXT_COLOR),
+                        padding_x: px(12.0 * zoom),
+                        padding_y: px(8.0 * zoom),
+                        weight: BOOKMARK_FONT_WEIGHT,
+                        italic: false,
+                        strikethrough: false,
+                        align: CanvasTextAlign::Center,
+                        spans: Vec::new(),
+                        vector_runs: None,
+                    });
+                    (
+                        image_fill,
+                        obj.corner_radius.max(8.0) * zoom,
+                        docs.image_loading_border,
+                        1.0 * zoom,
+                        true,
+                        6.0,
+                        4.0,
+                        None,
+                        label,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+            }
             Payload::Bookmark(bm) => {
                 let label = (editing != Some(id)).then(|| CanvasLabel {
                     content: bm.label.to_string().into(),
@@ -1161,6 +1237,7 @@ pub fn project_with_documents(
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::PluginObject(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
             | Payload::AsciiArtboard(_)
@@ -2091,6 +2168,7 @@ fn build_canvas_comic_grid(
             Some(CanvasComicPanel {
                 vertices,
                 corner_radius: px((grid.corner_radius * zoom).max(0.0)),
+                fill: Some(core_color(leaf.fill)),
                 image: image.clone(),
                 broken: leaf
                     .image_asset
@@ -2701,7 +2779,7 @@ pub(crate) fn copy_files_label_paint(cf: &CopyFiles, zoom: f32, color: Color) ->
         font_size: px(font_size),
         line_height: px((font_size * 1.28).max(1.0)),
         color: gpui_duckx::to_hsla(color),
-        weight: 500.0,
+        weight: 600.0,
         italic: false,
         strikethrough: false,
         align: gpui::TextAlign::Left,
@@ -2788,16 +2866,16 @@ pub fn ascii_artboard_layout_for(
 }
 
 /// Screen-space typography for inline editing an [`AsciiArtboard`] header title.
-pub fn ascii_title_paint(ascii: &AsciiArtboard, zoom: f32) -> TextPaint {
+pub fn ascii_title_paint(ascii: &AsciiArtboard, zoom: f32, color: Color) -> TextPaint {
     let zoom = zoom.max(0.05);
-    let (_, _, _, text_color, _, _) = ascii_palette(ascii.theme);
-    let font_size = ((ascii.header_height * 0.42).clamp(9.0, 14.0) * zoom).max(1.0);
+    let scale = (ascii.header_height / AsciiArtboard::DEFAULT_HEADER_HEIGHT).clamp(0.25, 8.0);
+    let font_size = (12.0 * scale * zoom).max(1.0);
     TextPaint {
         font_family: SharedString::from(UI_FONT_FAMILY),
         font_size: px(font_size),
         line_height: px((font_size * 1.25).max(1.0)),
-        color: gpui_duckx::to_hsla(text_color),
-        weight: 500.0,
+        color: gpui_duckx::to_hsla(color),
+        weight: 600.0,
         italic: false,
         strikethrough: false,
         align: gpui::TextAlign::Left,
@@ -3861,6 +3939,44 @@ mod tests {
             .expect("first panel image");
         assert_eq!(first_img.bounds.size.width, px(180.0));
         assert_eq!(first_img.bounds.size.height, px(260.0));
+
+        // Verify distinct per-panel fills project to CanvasComicPanel::fill.
+        let second_leaf = grid.evaluate().leaves[1].node_id;
+        let red = duckx_core::Rgba::new(0.9, 0.2, 0.1, 1.0);
+        let blue = duckx_core::Rgba::new(0.1, 0.3, 0.9, 1.0);
+        let mut colored_grid = grid.clone();
+        assert!(colored_grid.set_leaf_fill(first_leaf, Some(red)));
+        assert!(colored_grid.set_leaf_fill(second_leaf, Some(blue)));
+        assert!(
+            session
+                .exec(duckx_core::SetComicGrid {
+                    id,
+                    grid: colored_grid,
+                    coalesce: false,
+                })
+                .is_done()
+        );
+        let (colored_shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0xff0000), Color::hex(0x00ff00)),
+            DocumentViewState::default(),
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            None,
+        );
+        let colored_projected = colored_shapes[0]
+            .comic_grid
+            .as_ref()
+            .expect("colored projected comic grid");
+        assert_eq!(colored_projected.panels[0].fill, Some(core_color(red)));
+        assert_eq!(colored_projected.panels[1].fill, Some(core_color(blue)));
+        assert_eq!(
+            colored_projected.panels[2].fill,
+            Some(core_color(grid.fill))
+        );
 
         // When geometry_stale is true, projection uses the current panel's AABB instead of stale aabb.
         let (stale_shapes, _, _) = project_with_documents(

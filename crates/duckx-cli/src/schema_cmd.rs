@@ -99,9 +99,9 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_flow",
-            summary: "Create a smooth connector drawn behind objects. Ends are {key, anchor?, pointer?} (anchor: auto4|auto8|n|ne|...|free:u,v; pointer: {u, v, note}) or {point: [x, y]}.",
+            summary: "Create a smooth connector drawn above objects. Ends are {key, anchor?, pointer?} (anchor: auto4|auto8|n|ne|...|free:u,v; pointer: {u, v, note}) or {point: [x, y]}. direction: forward|backward|both|none.",
             required: &["from", "to"],
-            optional: &["name", "label", "style", "as"],
+            optional: &["name", "direction", "label", "style", "as"],
         },
         CommandDoc {
             cmd: "set_flow_end",
@@ -510,6 +510,12 @@ fn command_catalog() -> Vec<CommandDoc> {
             summary: "Move a layer from `from_index` to `to_index` on a Layers (`blending_effect`) node and remap connected wires.",
             required: &["key", "from_index", "to_index"],
             optional: &[],
+        },
+        CommandDoc {
+            cmd: "set_comic_panel_fill",
+            summary: "Set or clear (`null`/omitted) the per-panel fill color override on a `comic_grid` leaf.",
+            required: &["key", "leaf_id"],
+            optional: &["fill"],
         },
     ]
 }

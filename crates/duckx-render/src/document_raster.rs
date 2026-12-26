@@ -55,6 +55,7 @@ pub fn is_exportable(payload: &Payload, include_cards_and_frames: bool) -> bool 
                 | Payload::Markdown(_)
                 | Payload::TodoList(_)
                 | Payload::AsciiArtboard(_)
+                | Payload::PluginObject(_)
         )
 }
 
@@ -317,6 +318,7 @@ fn resolve_decoded_image(
 }
 
 fn card_or_frame_raster_item(
+    document: &Document,
     payload: &Payload,
     default_font_family: &str,
     has_text: &mut bool,
@@ -349,6 +351,46 @@ fn card_or_frame_raster_item(
             text.corner_radius = bm.corner_radius;
             text.color = bm.text_color;
             text.weight = 600.0;
+            text.align = TextAlign::Center;
+            Some(RasterItemKind::Text {
+                text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        Payload::PluginObject(obj) => {
+            if let Some(asset_id) = obj.cached_asset
+                && let Some(bytes) = document.asset_bytes(asset_id)
+            {
+                if obj.cached_format.eq_ignore_ascii_case("svg") {
+                    return Some(RasterItemKind::Svg {
+                        width: obj.width,
+                        height: obj.height,
+                        bytes,
+                        color: Rgba::BLACK,
+                        preserve_colors: true,
+                    });
+                }
+                let decoded = decode_image_bytes(&bytes).ok();
+                return Some(RasterItemKind::Image {
+                    width: obj.width,
+                    height: obj.height,
+                    bytes,
+                    decoded,
+                    opacity: 1.0,
+                });
+            }
+            *has_text = true;
+            let mut text = Text::new(obj.display_title());
+            text.width = obj.width;
+            text.height = obj.height;
+            text.font_size = 13.0;
+            text.line_height = 18.0;
+            text.padding = 12.0;
+            text.fill = Rgba::new(0.96, 0.96, 0.98, 1.0);
+            text.stroke = Rgba::new(0.75, 0.77, 0.82, 1.0);
+            text.stroke_width = 1.0;
+            text.corner_radius = obj.corner_radius.max(8.0);
+            text.color = Rgba::new(0.25, 0.27, 0.32, 1.0);
             text.align = TextAlign::Center;
             Some(RasterItemKind::Text {
                 text,
@@ -554,6 +596,7 @@ fn raster_item_kind_for_payload(
         _ => {
             if include_cards_and_frames {
                 return Ok(card_or_frame_raster_item(
+                    document,
                     payload,
                     default_font_family,
                     has_text,
@@ -715,7 +758,6 @@ fn push_clip_group_raster_items(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn push_group_raster_items(
     document: &Document,
@@ -954,6 +996,29 @@ impl Default for DocumentRasterOptions<'static> {
     }
 }
 
+/// Appends root-level `Payload::Flow` connectors whose endpoints both target objects
+/// inside `resolved` or any of their descendants.
+fn append_internal_flow_ids(document: &Document, resolved: &mut Vec<ObjectId>) {
+    let resolved_set: HashSet<ObjectId> = resolved.iter().copied().collect();
+    let subtree_set: HashSet<ObjectId> = duckx_core::collect_subtree_ids(document, resolved)
+        .into_iter()
+        .collect();
+    for id in document.stack_order() {
+        if resolved_set.contains(&id) {
+            continue;
+        }
+        let Some(Payload::Flow(flow)) = document.object_payload_ref(id) else {
+            continue;
+        };
+        if matches!(
+            (flow.start.target(), flow.end.target()),
+            (Some(a), Some(b)) if subtree_set.contains(&a) && subtree_set.contains(&b)
+        ) {
+            resolved.push(id);
+        }
+    }
+}
+
 /// Resolves `ids` (or all top-level exportable objects when `ids` is empty) and
 /// composites them synchronously into encoded image bytes.
 pub fn rasterize_document_objects(
@@ -967,10 +1032,13 @@ pub fn rasterize_document_objects(
         target_ids.to_vec()
     };
     let mut resolved = resolve_export_ids(document, raw_ids, options.include_cards_and_frames);
+    if !target_ids.is_empty() {
+        append_internal_flow_ids(document, &mut resolved);
+    }
     resolved.sort_by_key(|id| match document.object_payload_ref(*id) {
         Some(Payload::Frame(_)) => 0u8,
-        Some(Payload::Flow(_)) => 1,
-        _ => 2,
+        Some(Payload::Flow(_)) => 2,
+        _ => 1,
     });
     if resolved.is_empty() {
         return Err("No rasterizable objects found".to_string());
@@ -1027,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn flow_curve_hides_behind_a_shape_and_the_pin_sits_on_the_image() {
+    fn flow_curve_paints_above_a_shape_and_the_pin_sits_on_the_image() {
         use std::io::Cursor;
         let mut session = Session::new(Vec2::new(800.0, 600.0));
         let mut rgba = image::RgbaImage::new(4, 4);
@@ -1107,10 +1175,10 @@ mod tests {
             png.get_pixel(x.min(png.width() - 1), y.min(png.height() - 1))
                 .0
         };
-        let covered = sample(Vec2::new(40.0, 100.0));
+        let visible = sample(Vec2::new(40.0, 100.0));
         assert!(
-            covered[0] > covered[2] + 40,
-            "shape should cover the curve, got {covered:?}"
+            visible[2] > visible[0] + 40,
+            "flow curve should paint above the shape, got {visible:?}"
         );
         let corner = sample(Vec2::new(128.0, 68.0));
         assert!(
@@ -1382,5 +1450,114 @@ mod tests {
         )
         .unwrap();
         assert!(all_out.encoded_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn rasterize_group_includes_internal_flow_and_excludes_external_flow() {
+        use duckx_core::{AddFlow, Flow, FlowAnchor, FlowEnd, Group, Rgba, Transform2D, Vec2};
+
+        let mut session = Session::new(Vec2::new(1000.0, 600.0));
+        let OpResult::Done(group) = session.exec(AddObject {
+            name: "Group 1".into(),
+            object: NewObject::Group(Group::new(220.0, 100.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("group");
+        };
+        let mut rect_a = VectorPath::rectangle(40.0, 40.0, 0.0);
+        rect_a.fill = Some(Rgba::new(0.2, 0.2, 0.2, 1.0));
+        let OpResult::Done(a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Path(rect_a),
+            transform: Transform2D {
+                translation: Vec2::new(10.0, 30.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: Some(group),
+        }) else {
+            panic!("a");
+        };
+        let mut rect_b = VectorPath::rectangle(40.0, 40.0, 0.0);
+        rect_b.fill = Some(Rgba::new(0.2, 0.2, 0.2, 1.0));
+        let OpResult::Done(b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Path(rect_b),
+            transform: Transform2D {
+                translation: Vec2::new(170.0, 30.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: Some(group),
+        }) else {
+            panic!("b");
+        };
+        let mut ext_rect = VectorPath::rectangle(40.0, 40.0, 0.0);
+        ext_rect.fill = Some(Rgba::new(0.0, 0.9, 0.0, 1.0));
+        let OpResult::Done(external) = session.exec(AddObject {
+            name: "Ext".into(),
+            object: NewObject::Path(ext_rect),
+            transform: Transform2D {
+                translation: Vec2::new(600.0, 30.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("external");
+        };
+
+        let mut internal_flow = Flow::new(
+            FlowEnd::attached(a, FlowAnchor::Four(None)),
+            FlowEnd::attached(b, FlowAnchor::Four(None)),
+        );
+        internal_flow.stroke = Rgba::new(1.0, 0.1, 0.1, 1.0);
+        internal_flow.stroke_width = 6.0;
+        let OpResult::Done(_) = session.exec(AddFlow {
+            name: "Internal".into(),
+            flow: internal_flow,
+        }) else {
+            panic!("internal flow");
+        };
+
+        let mut external_flow = Flow::new(
+            FlowEnd::attached(b, FlowAnchor::Four(None)),
+            FlowEnd::attached(external, FlowAnchor::Four(None)),
+        );
+        external_flow.stroke = Rgba::new(0.0, 0.0, 1.0, 1.0);
+        external_flow.stroke_width = 6.0;
+        let OpResult::Done(_) = session.exec(AddFlow {
+            name: "External".into(),
+            flow: external_flow,
+        }) else {
+            panic!("external flow");
+        };
+
+        let out = rasterize_document_objects(
+            session.document(),
+            &[group],
+            &DocumentRasterOptions {
+                scale: Some(1.0),
+                padding: 8.0,
+                background: Some(Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                ..DocumentRasterOptions::default()
+            },
+        )
+        .unwrap();
+        // Width must stay scoped to Group 1 (220 + padding), NOT stretch to External at x=600.
+        assert!(
+            out.pixel_width < 320,
+            "export should not expand to external flow, got width={}",
+            out.pixel_width
+        );
+        let decoded = decode_image_bytes(&out.encoded_bytes).unwrap();
+        let has_red_flow = decoded
+            .rgba
+            .chunks_exact(4)
+            .any(|p| p[0] > 200 && p[1] < 80 && p[2] < 80);
+        let has_blue_flow = decoded
+            .rgba
+            .chunks_exact(4)
+            .any(|p| p[2] > 200 && p[0] < 80 && p[1] < 80);
+        assert!(has_red_flow, "internal red flow should be rendered in group export");
+        assert!(!has_blue_flow, "external blue flow should not be rendered in group export");
     }
 }

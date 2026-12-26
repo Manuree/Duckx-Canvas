@@ -43,6 +43,7 @@ struct Pending {
     preview_cache: Option<AssetId>,
     meta: BTreeMap<String, serde_json::Value>,
     missing_asset: Option<String>,
+    doc_asset: Option<AssetId>,
     asset_aliases: Vec<(AssetId, String)>,
     flow_ends: Option<(crate::io_flow::FileFlowEnd, crate::io_flow::FileFlowEnd)>,
     place_beside: bool,
@@ -811,6 +812,7 @@ fn ingest_object_record(
                         preview_cache: None,
                         meta,
                         missing_asset: missing,
+                        doc_asset: None,
                         asset_aliases: Vec::new(),
                         place_beside: false,
                         flow_ends: None,
@@ -837,6 +839,7 @@ fn ingest_object_record(
                     preview_cache: None,
                     meta,
                     missing_asset: None,
+                    doc_asset: None,
                     asset_aliases: Vec::new(),
                     place_beside: false,
                     flow_ends: Some(flow_payload.1),
@@ -874,6 +877,7 @@ fn ingest_object_record(
                     preview_cache: None,
                     meta,
                     missing_asset: missing,
+                    doc_asset: doc_asset_id_for_data(&kind_name, &data, blobs_by_filename),
                     asset_aliases,
                     place_beside: false,
                     flow_ends: None,
@@ -898,6 +902,7 @@ fn ingest_object_record(
                         preview_cache: None,
                         meta,
                         missing_asset: missing,
+                        doc_asset: doc_asset_id_for_data(&kind_name, &data, blobs_by_filename),
                         asset_aliases: Vec::new(),
                         place_beside: false,
                         flow_ends: None,
@@ -939,6 +944,7 @@ fn ingest_object_record(
                     preview_cache: None,
                     meta,
                     missing_asset: None,
+                    doc_asset: None,
                     asset_aliases: Vec::new(),
                     place_beside: false,
                     flow_ends: None,
@@ -961,12 +967,21 @@ fn flow_placeholder_payload(
         serde_json::Value::String("flow".to_string()),
     );
     let fp: FilePayload = serde_json::from_value(serde_json::Value::Object(map))?;
-    let FilePayload::Flow { start, end, style } = fp else {
+    let FilePayload::Flow {
+        start,
+        end,
+        direction,
+        label,
+        style,
+    } = fp
+    else {
         return Err(IoError::Invalid("not a flow"));
     };
     let payload = Payload::Flow(crate::io_flow::flow_from_parts(
         crate::data::FlowEnd::Canvas(Vec2::ZERO),
         crate::data::FlowEnd::Canvas(Vec2::new(1.0, 0.0)),
+        direction,
+        label,
         style,
     ));
     Ok((payload, (start, end)))
@@ -992,6 +1007,30 @@ fn payload_from_kind_data(
         | FilePayload::Svg { asset, .. } => {
             missing = remap_asset_ref(asset, blobs_by_filename);
         }
+        FilePayload::CodeBlock { code, asset, .. } => {
+            if let Some(asset_name) = asset.as_deref() {
+                if let Some(&id) = blobs_by_filename.get(asset_name) {
+                    if let Some(bytes) = blobs_by_id.get(&id) {
+                        *code = String::from_utf8_lossy(bytes).into_owned();
+                    }
+                } else {
+                    missing = Some(asset_name.to_string());
+                }
+            }
+        }
+        FilePayload::Markdown {
+            markdown, asset, ..
+        } => {
+            if let Some(asset_name) = asset.as_deref() {
+                if let Some(&id) = blobs_by_filename.get(asset_name) {
+                    if let Some(bytes) = blobs_by_id.get(&id) {
+                        *markdown = String::from_utf8_lossy(bytes).into_owned();
+                    }
+                } else {
+                    missing = Some(asset_name.to_string());
+                }
+            }
+        }
         FilePayload::ComicGrid { root, .. } => {
             remap_comic_assets(root, blobs_by_filename, &mut missing);
         }
@@ -1001,6 +1040,18 @@ fn payload_from_kind_data(
     let mut used = HashSet::new();
     let payload = file_payload_into_payload(fp, blobs_by_id, &mut used)?;
     Ok((payload, missing))
+}
+
+fn doc_asset_id_for_data(
+    kind: &str,
+    data: &serde_json::Value,
+    blobs_by_filename: &HashMap<String, AssetId>,
+) -> Option<AssetId> {
+    if !matches!(kind, "code_block" | "markdown") {
+        return None;
+    }
+    let asset_name = data.get("asset").and_then(|v| v.as_str())?;
+    blobs_by_filename.get(asset_name).copied()
 }
 
 fn repair_payload(
@@ -1413,6 +1464,7 @@ fn ingest_nodes<N>(
                             preview_cache: None,
                             meta: parts.meta,
                             missing_asset: None,
+                            doc_asset: None,
                             asset_aliases: Vec::new(),
                             place_beside: false,
                             flow_ends: None,
@@ -1487,6 +1539,7 @@ fn ingest_nodes<N>(
                 preview_cache,
                 meta: parts.meta,
                 missing_asset: None,
+                doc_asset: None,
                 asset_aliases: Vec::new(),
                 place_beside: false,
                 flow_ends: None,
@@ -1726,6 +1779,7 @@ fn insert_placeholder(
         preview_cache: None,
         meta: BTreeMap::new(),
         missing_asset: None,
+        doc_asset: None,
         asset_aliases: Vec::new(),
         flow_ends: None,
         place_beside: true,
@@ -1937,12 +1991,16 @@ fn finish_load(
             crate::io_flow::FileFlowEnd,
         ),
     )> = Vec::new();
+    let mut used_doc_assets: HashSet<AssetId> = HashSet::new();
     for (z, key) in order.into_iter().enumerate() {
         let Some(rec) = records.remove(&key) else {
             continue;
         };
         if !document.retain_payload_checked(&rec.payload) {
             continue;
+        }
+        if let Some(doc_asset) = rec.doc_asset {
+            used_doc_assets.insert(doc_asset);
         }
         let payload_id = document.insert_loaded_payload_record(rec.payload);
         let obj_id = document.insert_loaded_object_record(
@@ -1988,7 +2046,7 @@ fn finish_load(
     connect_wires(&mut document, wires, &key_to_obj, report);
     report_persisted_placeholders(&document, report);
 
-    let mut used: HashSet<AssetId> = HashSet::new();
+    let mut used: HashSet<AssetId> = used_doc_assets;
     for (_, object) in document.iter_objects() {
         if let Some(payload) = document.payload(object.payload()) {
             payload.for_each_asset(&mut |id| {

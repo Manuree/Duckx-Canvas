@@ -9,8 +9,8 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, FontWeight, Pixels, Point, SharedString, Styled, div, point, px, size,
 };
-use gpui_duckx_primitives::{Icon, to_hsla};
-use gpui_duckx_theme::{Color, Theme, UI_FONT_FAMILY};
+use gpui_duckx_primitives::{Icon, elevation_shadows, to_hsla};
+use gpui_duckx_theme::{Color, Elevation, FrameTier, Theme, UI_FONT_FAMILY};
 
 use crate::canvas::CanvasShape;
 
@@ -195,31 +195,36 @@ impl CopyFilesLayout {
         let inner_w = (card_bounds.size.width - border * 2.0).max(px(0.0));
         let inner_h = (card_bounds.size.height - border * 2.0).max(px(0.0));
 
+        let scale = (view.header_height / 36.0).clamp(0.25, 8.0);
+        let shell_pad = px(4.0 * z * scale);
         let header_h = px(view.header_height * z).min(inner_h);
-        let pl = px(10.0 * z);
-        let pr = px(6.0 * z);
+        let pill_h = (header_h - shell_pad * 2.0).max(px(16.0 * z));
+        let pill_x = inner_x + shell_pad;
+        let pill_y = inner_y + shell_pad;
+        let pill_w = (inner_w - shell_pad * 2.0).max(px(0.0));
+        let pl = px(8.0 * z * scale);
+        let pr = px(4.0 * z * scale);
+        let icon_w = px(12.0 * z * scale);
+        let small_gap = px(4.0 * z * scale);
         let gap = px(6.0 * z);
-        let btn_size = px(view.open_button_size * z).min(header_h);
+        let btn_size = px(view.open_button_size * z).min(pill_h);
 
         let header_bounds = Bounds {
-            origin: point(inner_x, inner_y),
-            size: size(inner_w, header_h),
+            origin: point(pill_x, pill_y),
+            size: size(pill_w, pill_h),
         };
         let open_modal_button_bounds = Bounds {
             origin: point(
-                (inner_x + inner_w - pr - btn_size).max(inner_x),
-                inner_y + (header_h - btn_size) * 0.5,
+                (pill_x + pill_w - pr - btn_size).max(pill_x),
+                pill_y + (pill_h - btn_size) * 0.5,
             ),
             size: size(btn_size, btn_size),
         };
-        let label_left = inner_x + pl;
+        let label_left = pill_x + pl + icon_w + small_gap;
         let label_right = (open_modal_button_bounds.origin.x - gap).max(label_left);
         let label_bounds = Bounds {
-            origin: point(label_left, inner_y),
-            size: size(
-                (label_right - label_left).max(px(0.0)),
-                (header_h - border).max(px(0.0)),
-            ),
+            origin: point(label_left, pill_y),
+            size: size((label_right - label_left).max(px(0.0)), pill_h),
         };
 
         if view.zoom < COPY_FILES_COLLAPSED_ZOOM_THRESHOLD && !view.editing_label {
@@ -242,11 +247,13 @@ impl CopyFilesLayout {
             };
         }
 
-        let body_pad = px(view.body_padding * z);
-        let body_x = inner_x + body_pad;
-        let body_y = inner_y + header_h + body_pad;
-        let body_w = (inner_w - body_pad * 2.0).max(px(0.0));
-        let body_h = (inner_h - header_h - body_pad * 2.0).max(px(0.0));
+        let raw_body_pad = px(view.body_padding * z);
+        let side_pad = raw_body_pad.max(shell_pad);
+        let extra_top = (raw_body_pad - shell_pad).max(px(0.0));
+        let body_x = inner_x + side_pad;
+        let body_y = inner_y + header_h + extra_top;
+        let body_w = (inner_w - side_pad * 2.0).max(px(0.0));
+        let body_h = (inner_h - header_h - extra_top - side_pad).max(px(0.0));
 
         let mut filter_chips = Vec::new();
         let filter_row_h = px(view.filter_row_height * z);
@@ -444,29 +451,36 @@ pub fn render_canvas_copy_files(
     };
     let layout = CopyFilesLayout::from_view(bounds, view);
     let z = view.zoom.max(0.05);
+    let content_scale = (view.header_height / 36.0).clamp(0.25, 8.0);
+    let scaled_theme = theme.scaled(z * content_scale);
+    let med_radius = px(scaled_theme.frame.radius(FrameTier::Medium));
+    let small_radius = px(scaled_theme.frame.radius(FrameTier::Small));
+    let shell_pad = px(4.0 * z * content_scale);
+    let pill_px = px(8.0 * z * content_scale);
+    let pill_pr = px(4.0 * z * content_scale);
+    let pill_icon = px(12.0 * z * content_scale);
+    let small_gap = px(4.0 * z * content_scale);
 
-    let bg = to_hsla(theme.panel.bg.with_alpha(theme.panel.opacity));
-    let border = to_hsla(theme.panel.border.with_alpha(theme.panel.border_opacity));
-    let panel_bg = to_hsla(theme.field.bg);
-    let btn_bg = to_hsla(theme.button.bg);
-    let btn_border = to_hsla(theme.button.border_idle);
+    let bg = to_hsla(theme.panel.bg);
+    let border = to_hsla(theme.border);
+    let field_bg = to_hsla(theme.field.bg);
+    let field_border = to_hsla(theme.field.border);
     let btn_hover = to_hsla(theme.button_hover_bg());
     let text_primary = to_hsla(theme.text.primary);
     let text_muted = to_hsla(theme.text.secondary);
     let scroll_track = to_hsla(theme.scrollbar.track);
     let scroll_thumb = to_hsla(theme.scrollbar.thumb);
 
-    let radius = px(view.corner_radius * z);
-    let inner_radius = px((theme.frame.radius_min.max(4.0)) * z);
     let header_h = px(view.header_height * z);
-    let pl = px(10.0 * z);
-    let pr = px(6.0 * z);
+    let pill_h = layout.header_bounds.size.height;
     let gap = px(6.0 * z);
-    let btn_size = px(view.open_button_size * z);
+    let btn_size = layout.open_modal_button_bounds.size.width;
     let label_font = px(view.label_font_size * z);
     let section_font = px(view.section_font_size * z);
     let icon_size = px(view.icon_size * z);
-    let body_pad = px(view.body_padding * z);
+    let raw_body_pad = px(view.body_padding * z);
+    let side_pad = raw_body_pad.max(shell_pad);
+    let extra_top = (raw_body_pad - shell_pad).max(px(0.0));
     let row_h = px(view.row_height * z);
     let row_gap = px(view.row_gap * z);
     let filter_h = px(view.filter_row_height * z);
@@ -485,10 +499,7 @@ pub fn render_canvas_copy_files(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(inner_radius)
-        .border_1()
-        .border_color(btn_border)
-        .bg(btn_bg)
+        .rounded(small_radius)
         .cursor_pointer()
         .hover(move |s| s.bg(btn_hover))
         .when(icon_size >= px(4.0), |el| {
@@ -499,37 +510,54 @@ pub fn render_canvas_copy_files(
             )
         });
 
-    let mut header = div()
-        .flex_none()
-        .h(header_h)
+    let mut title_pill = div()
         .w_full()
+        .h(pill_h)
         .flex()
         .items_center()
         .gap(gap)
-        .pl(pl)
-        .pr(pr)
-        .border_b_1()
-        .border_color(border)
-        .child(if view.editing_label {
-            div().flex_1().min_w(px(0.0)).into_any_element()
-        } else {
+        .pl(pill_px)
+        .pr(pill_pr)
+        .rounded(small_radius)
+        .bg(field_bg)
+        .overflow_hidden()
+        .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_size(label_font)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(text_primary)
-                .overflow_x_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(label_display)
-                .into_any_element()
-        });
+                .flex()
+                .items_center()
+                .gap(small_gap)
+                .when(pill_icon >= px(4.0), |el| {
+                    el.child(
+                        div().flex_shrink_0().child(
+                            Icon::new("files")
+                                .size(crate::canvas::quantize_canvas_icon_px(pill_icon))
+                                .color(theme.accent),
+                        ),
+                    )
+                })
+                .child(if view.editing_label {
+                    div().flex_1().min_w(px(0.0)).into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(label_font)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_primary)
+                        .overflow_x_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(label_display)
+                        .into_any_element()
+                }),
+        );
 
     if !view.editing_label
         && let Some(summary) = view.from_summary_status
     {
-        header = header.child(
+        title_pill = title_pill.child(
             div().flex_none().flex().items_center().child(
                 div()
                     .w(px(8.0 * z))
@@ -540,7 +568,16 @@ pub fn render_canvas_copy_files(
         );
     }
 
-    header = header.child(open_button);
+    title_pill = title_pill.child(open_button);
+
+    let header = div()
+        .flex_none()
+        .h(header_h)
+        .w_full()
+        .p(shell_pad)
+        .flex()
+        .items_center()
+        .child(title_pill);
 
     let (modified_count, new_count, older_count) = view.status_counts;
 
@@ -581,8 +618,8 @@ pub fn render_canvas_copy_files(
             .bg(bg)
             .border_1()
             .border_color(border)
-            .rounded(radius)
-            .overflow_hidden()
+            .rounded(med_radius)
+            .shadow(elevation_shadows(&scaled_theme, Elevation::Dock))
             .flex()
             .flex_col()
             .child(header)
@@ -597,6 +634,7 @@ pub fn render_canvas_copy_files(
                         .justify_center()
                         .gap(dot_gap)
                         .px(row_pad)
+                        .overflow_hidden()
                         .child(summary_item(Color::hex(0x22c55e), modified_count))
                         .child(summary_item(Color::hex(0x06b6d4), new_count))
                         .child(summary_item(Color::hex(0xf59e0b), older_count)),
@@ -608,15 +646,11 @@ pub fn render_canvas_copy_files(
     let status_filter_chip =
         |filter_status: CanvasCopyFilesStatus, color: Color, count: usize| -> AnyElement {
             let active = view.status_filter == Some(filter_status);
-            let chip_border = to_hsla(if active {
-                color
-            } else {
-                theme.button.border_idle
-            });
+            let chip_border = to_hsla(if active { color } else { theme.field.border });
             let chip_bg = to_hsla(if active {
-                color.opacity(0.20)
+                color.opacity(0.18)
             } else {
-                theme.button.bg
+                theme.field.bg
             });
             let count_color = to_hsla(if active { color } else { theme.text.secondary });
             let mut chip = div()
@@ -625,7 +659,7 @@ pub fn render_canvas_copy_files(
                 .flex()
                 .items_center()
                 .gap(px(4.0 * z))
-                .rounded(inner_radius)
+                .rounded(small_radius)
                 .border_1()
                 .border_color(chip_border)
                 .bg(chip_bg)
@@ -875,7 +909,9 @@ pub fn render_canvas_copy_files(
         .w_full()
         .flex()
         .flex_col()
-        .p(body_pad);
+        .pt(extra_top)
+        .px(side_pad)
+        .pb(side_pad);
     if view.has_any_selected {
         body_col = body_col.gap(filter_gap).child(filter_row);
     }
@@ -887,10 +923,10 @@ pub fn render_canvas_copy_files(
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(inner_radius)
+            .rounded(small_radius)
             .border_1()
-            .border_color(border)
-            .bg(panel_bg)
+            .border_color(field_border)
+            .bg(field_bg)
             .child(body_content),
     );
 
@@ -904,8 +940,8 @@ pub fn render_canvas_copy_files(
         .bg(bg)
         .border_1()
         .border_color(border)
-        .rounded(radius)
-        .overflow_hidden()
+        .rounded(med_radius)
+        .shadow(elevation_shadows(&scaled_theme, Elevation::Dock))
         .flex()
         .flex_col()
         .child(header)

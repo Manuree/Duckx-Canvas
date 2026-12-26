@@ -1100,6 +1100,7 @@ impl Editor {
         let hover_leaf = self.comic.hover_leaf;
         let selected_cut = self.comic.selected_cut;
         let hover_cut = self.comic.hover_cut;
+        let picking_fill = self.picker == Some(crate::editor::TextChrome::ComicFill);
         let accent = theme.accent;
 
         let leaf_overlays: Vec<(Vec<Point<Pixels>>, bool, bool)> = eval
@@ -1165,23 +1166,25 @@ impl Editor {
                 move |bounds, (), window, _cx| {
                     let origin = bounds.origin;
                     for (pts, is_sel, is_hov) in &leaf_overlays {
-                        let mut fill_path = PathBuilder::fill();
-                        fill_path.move_to(point(origin.x + pts[0].x, origin.y + pts[0].y));
-                        for p in &pts[1..] {
-                            fill_path.line_to(point(origin.x + p.x, origin.y + p.y));
-                        }
-                        fill_path.close();
-                        if let Ok(built) = fill_path.build() {
-                            let alpha = if *is_sel { 0.12 } else { 0.06 };
-                            window.paint_path(
-                                built,
-                                to_hsla(Color {
-                                    r: accent.r,
-                                    g: accent.g,
-                                    b: accent.b,
-                                    a: alpha,
-                                }),
-                            );
+                        if !(*is_sel && picking_fill) {
+                            let mut fill_path = PathBuilder::fill();
+                            fill_path.move_to(point(origin.x + pts[0].x, origin.y + pts[0].y));
+                            for p in &pts[1..] {
+                                fill_path.line_to(point(origin.x + p.x, origin.y + p.y));
+                            }
+                            fill_path.close();
+                            if let Ok(built) = fill_path.build() {
+                                let alpha = if *is_sel { 0.12 } else { 0.06 };
+                                window.paint_path(
+                                    built,
+                                    to_hsla(Color {
+                                        r: accent.r,
+                                        g: accent.g,
+                                        b: accent.b,
+                                        a: alpha,
+                                    }),
+                                );
+                            }
                         }
                         if *is_sel || *is_hov {
                             let width = if *is_sel { px(2.0) } else { px(1.0) };

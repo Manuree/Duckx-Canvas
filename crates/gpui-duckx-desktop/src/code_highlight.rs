@@ -341,10 +341,9 @@ fn supports_at_tag(lang: Lang) -> bool {
 fn scan_markup_tag_start(rest: &str) -> Option<usize> {
     let (prefix, after) = if let Some(stripped) = rest.strip_prefix("</") {
         (2, stripped)
-    } else if let Some(stripped) = rest.strip_prefix('<') {
-        (1, stripped)
     } else {
-        return None;
+        let stripped = rest.strip_prefix('<')?;
+        (1, stripped)
     };
     let mut len = 0usize;
     for ch in after.chars() {

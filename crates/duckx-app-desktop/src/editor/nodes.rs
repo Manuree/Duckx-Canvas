@@ -596,10 +596,12 @@ pub(crate) fn upstream_eval_signature(doc: &Document, sink_id: ObjectId) -> u64 
     upstream_eval_signature_with_fs(doc, sink_id, &mut |path| read_fs_meta_stamp(path))
 }
 
+type FsMetaCache = HashMap<PathBuf, (Instant, Option<(u64, u128)>)>;
+
 fn cached_upstream_eval_signature(
     doc: &Document,
     sink_id: ObjectId,
-    cache: &mut HashMap<PathBuf, (Instant, Option<(u64, u128)>)>,
+    cache: &mut FsMetaCache,
     now: Instant,
     skip_disk_probe: bool,
 ) -> u64 {
@@ -636,8 +638,8 @@ fn object_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
         if !visited.insert(curr) {
             continue;
         }
-        match doc.object_payload(curr) {
-            Some(Payload::Node(node)) => match &node.params {
+        if let Some(Payload::Node(node)) = doc.object_payload(curr) {
+            match &node.params {
                 NodeParams::Rasterize { .. } => return true,
                 NodeParams::CreateOutline { .. }
                 | NodeParams::FillStroke { .. }
@@ -651,8 +653,7 @@ fn object_feeds_rasterize(doc: &Document, id: ObjectId) -> bool {
                     }
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
     }
     false
@@ -1068,6 +1069,54 @@ impl Editor {
                         }
                         if let Some(tid) = task_id {
                             self.tasks.update_progress(tid, Some(progress), Some(stage));
+                        }
+                    }
+                }
+                NodeEvalEvent::Preview {
+                    sink_id,
+                    job_id,
+                    lane,
+                    image,
+                } => {
+                    if lane == NodeJobLane::Preview
+                        && let Some(sink) = self.nodes.sinks.get_mut(&sink_id)
+                        && sink
+                            .active_preview
+                            .as_ref()
+                            .is_some_and(|j| j.job_id == job_id)
+                        && let Some(uploaded) =
+                            crate::images::upload_rgba(image.width, image.height, &image.rgba)
+                    {
+                        sink.preview_image = Some(uploaded);
+                        sink.preview_dims = Some((image.width, image.height));
+                        cx.notify();
+                    }
+                }
+                NodeEvalEvent::Log {
+                    sink_id,
+                    job_id,
+                    lane,
+                    node_title,
+                    message,
+                } => {
+                    let line = format!("{node_title}: {message}");
+                    log::info!("[plugin] {line}");
+                    if let Some(sink) = self.nodes.sinks.get(&sink_id) {
+                        let task_id = match lane {
+                            NodeJobLane::Preview => sink
+                                .active_preview
+                                .as_ref()
+                                .filter(|j| j.job_id == job_id)
+                                .and_then(|j| j.task_id),
+                            NodeJobLane::FullSave => sink
+                                .active_save
+                                .as_ref()
+                                .filter(|j| j.job_id == job_id)
+                                .and_then(|j| j.task_id),
+                            NodeJobLane::Place => None,
+                        };
+                        if let Some(tid) = task_id {
+                            self.tasks.update_progress(tid, None, Some(line));
                         }
                     }
                 }
@@ -3113,6 +3162,7 @@ impl Editor {
             || self.chrome.settings_open
             || self.chrome.new_doc_modal_open
             || self.chrome.open_doc_modal_open
+            || self.custom_svg.is_modal_open()
             || doc.connection_count() == 0
             || screen.x < 0.0
             || screen.y < 0.0;

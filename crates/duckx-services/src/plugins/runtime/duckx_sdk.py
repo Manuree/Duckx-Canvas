@@ -133,6 +133,38 @@ def HandleOut(key: str, *, tag: Optional[str] = None) -> Dict[str, Any]:
     return Socket(key, "handle", "out", handle_tag=tag)
 
 
+def Vec2In(key: str = "vector", *, mask: bool = False) -> Dict[str, Any]:
+    return Socket(key, "vec2", "in", mask=mask)
+
+
+def Vec2Out(key: str = "vector") -> Dict[str, Any]:
+    return Socket(key, "vec2", "out")
+
+
+def PathIn(key: str = "path") -> Dict[str, Any]:
+    return Socket(key, "path", "in")
+
+
+def PathOut(key: str = "path") -> Dict[str, Any]:
+    return Socket(key, "path", "out")
+
+
+def ObjectIn(key: str = "object") -> Dict[str, Any]:
+    return Socket(key, "object", "in")
+
+
+def ObjectOut(key: str = "object") -> Dict[str, Any]:
+    return Socket(key, "object", "out")
+
+
+def StyleIn(key: str = "style") -> Dict[str, Any]:
+    return Socket(key, "style", "in")
+
+
+def StyleOut(key: str = "style") -> Dict[str, Any]:
+    return Socket(key, "style", "out")
+
+
 def Float(
     key: str,
     *,
@@ -755,10 +787,14 @@ class Object:
             "param_defs": param_list,
             "default_params": defaults,
             "plugin_id": plugin_id,
-            "experimental": True,
+            "experimental": False,
         }
 
     def render(self, ctx: Context, **kwargs: Any) -> Any:
+        """Return an inline SVG string (`{"svg": "<svg ...>"}`), an SVG file path
+        (`{"svg_path": "..."}`), or a raster image path (`{"image": "..."}` / `str`).
+        Receives `width`, `height`, `content_scale`, and all declared `params` as kwargs.
+        """
         return None
 
 
@@ -1060,6 +1096,14 @@ __all__ = [
     "ColorOut",
     "HandleIn",
     "HandleOut",
+    "Vec2In",
+    "Vec2Out",
+    "PathIn",
+    "PathOut",
+    "ObjectIn",
+    "ObjectOut",
+    "StyleIn",
+    "StyleOut",
     "Float",
     "Int",
     "Bool",

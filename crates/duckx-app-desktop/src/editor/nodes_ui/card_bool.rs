@@ -66,6 +66,7 @@ fn effective_text_input(
     fallback.to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn port_value_field(
     key: &'static str,
     label: &'static str,

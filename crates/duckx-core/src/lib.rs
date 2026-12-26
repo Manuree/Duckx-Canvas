@@ -72,7 +72,8 @@ pub use data::{
     CustomNodeData, CustomNodeParamDef, CustomParamKind, DEFAULT_COLOR_RAMP_FACTOR,
     DEFAULT_COMPARE_EPSILON, DimensionAxes,
     Document, DocumentError, DocumentTheme, Draw, DrawStroke, EvaluatedComicLeaf,
-    EvaluatedComicSeam, FLOW_HIT_TOLERANCE, FilterMode, Flow, FlowAnchor, FlowAnchorMode, FlowEnd,
+    EvaluatedComicSeam, FLOW_HIT_TOLERANCE, FilterMode, Flow, FlowAnchor, FlowAnchorMode,
+    FlowDirection, FlowEnd,
     FlowEndpoint, FlowGeometry, FlowPointer, FlowSide, Frame, FrameSource, Group, GroupPort,
     GroupPortNumberConfig, GroupPortValue, HandleTag, Image, ImageInputSource, LensEffects, Line, LogicOp,
     MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS, MAX_COLOR_RAMP_STOPS, MAX_COMPARE_EPSILON,
@@ -91,6 +92,7 @@ pub use data::{
     PhotoMaskParams, PresenceParams, ScopeMode, ScopesParams, SharpenParams, ToneCurveParams,
     VignetteParams, WhiteBalanceParams, build_curve_lut, default_curve_points,
     evaluate_monotone_spline, is_identity_curve, sanitize_curve_points,
+    PluginObject,
     ResizeFilter, ResizeFit, ResizeMode, Rgba, ScalarValue, ScheduledBar, ScheduledTask,
     ScheduledTasks, SocketDef, SocketDir, SocketKey, SocketType, Svg, TILE_COUNT_MAX,
     TILE_COUNT_MIN, TILE_MAX_EDGE, Text, TextAlign, TextRunStyle, TextSpan, TileSizeMode,
@@ -177,11 +179,14 @@ pub use ops::{
 };
 pub use paths::AppPaths;
 pub use schema::{
-    DocumentInspect, FlowEndInspect, FlowInspect, FlowPointerInspect, NodeCatalogEntry,
-    ObjectInspect, SocketInfo, TransformInspect, WireInspect, canonical_kind_name,
-    default_payload_for_kind, flows_text, inspect_document, inspect_flows, inspect_object,
-    json_merge_patch, node_catalog, node_from_json, patch_existing_payload,
-    payload_from_kind_and_json, payload_kind, payload_to_json, supported_payload_kinds,
+    DocumentInspect, FlowEndInspect, FlowInspect, FlowPointerInspect, InspectOptions,
+    NodeCatalogEntry, ObjectInspect, SocketInfo, TransformInspect, WireInspect,
+    canonical_kind_name, collect_subtree_ids, default_payload_for_kind, flows_text,
+    format_object_reference, inspect_document, inspect_document_with_options, inspect_flows,
+    inspect_object, inspect_object_with_options, inspect_subtree, inspect_subtree_with_options,
+    json_merge_patch, node_catalog, node_from_json, object_hierarchy_path, patch_existing_payload,
+    payload_from_kind_and_json, payload_kind, payload_to_json, resolve_object_reference,
+    split_duckx_reference, supported_payload_kinds,
 };
 pub use session::Session;
 pub use share::{

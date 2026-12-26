@@ -350,7 +350,7 @@ fn render_setup_card(
                     .primary()
                     .theme(theme.clone()),
             )
-            .child(div().w(px(210.0)).child(backend_dd)),
+            .child(div().w(super::density_width(210.0, density)).child(backend_dd)),
     );
 
     let mut path_row = Row::new()

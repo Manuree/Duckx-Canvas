@@ -239,11 +239,28 @@ pub fn run_ocr_blocking(bytes: &[u8]) -> Result<String, String> {
 
 /// Options for [`run_ocr_with_options`].
 #[cfg(feature = "ai")]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct OcrOptions<'a> {
     pub output_mode: OcrOutputMode,
     pub custom_prompt: Option<&'a str>,
     pub cancel: Option<&'a AtomicBool>,
+    /// Optional warm [`crate::plugins::SharedPythonWorker`] to reuse for `ModelTarget::LocalFile`
+    /// Python OCR add-ons so loaded OCR models stay cached across calls.
+    #[cfg(feature = "plugins")]
+    pub python_worker: Option<&'a crate::plugins::SharedPythonWorker>,
+}
+
+#[cfg(feature = "ai")]
+impl std::fmt::Debug for OcrOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("OcrOptions");
+        d.field("output_mode", &self.output_mode)
+            .field("custom_prompt", &self.custom_prompt)
+            .field("has_cancel", &self.cancel.is_some());
+        #[cfg(feature = "plugins")]
+        d.field("has_python_worker", &self.python_worker.is_some());
+        d.finish()
+    }
 }
 
 /// Result returned by [`run_ocr_with_options`], including which backend/model ran.
@@ -388,7 +405,7 @@ fn run_ocr_via_python_plugin(
     ai_config: &AiConfig,
     entry: &crate::models::LocalModelEntry,
 ) -> Result<OcrOutcome, String> {
-    use crate::plugins::{PluginConfig, PythonWorker, discover_default_plugins};
+    use crate::plugins::{PluginConfig, SharedPythonWorker, discover_default_plugins};
 
     let paths = AppPaths::resolve();
     let plugin_cfg = PluginConfig::load();
@@ -401,16 +418,30 @@ fn run_ocr_via_python_plugin(
         ));
     }
 
-    let mut worker = PythonWorker::start(&plugin_cfg, &paths).map_err(|e| e.to_string())?;
-    let sync = worker
-        .sync_plugins(
-            &installed,
-            &paths.models_dir(),
-            &ai_config.extra_model_paths,
-            plugin_cfg.max_loaded_models,
-        )
-        .map_err(|e| e.to_string())?;
+    let owned_worker;
+    let (worker, is_shared) = match opts.python_worker {
+        Some(shared) => (shared, true),
+        None => {
+            owned_worker = SharedPythonWorker::from_default_paths(ai_config.extra_model_paths.clone());
+            (&owned_worker, false)
+        }
+    };
 
+    let outcome = execute_ocr_on_shared_worker(worker, bytes, opts, entry);
+    if !is_shared {
+        worker.shutdown();
+    }
+    outcome
+}
+
+#[cfg(feature = "plugins")]
+fn execute_ocr_on_shared_worker(
+    worker: &crate::plugins::SharedPythonWorker,
+    bytes: &[u8],
+    opts: &OcrOptions<'_>,
+    entry: &crate::models::LocalModelEntry,
+) -> Result<OcrOutcome, String> {
+    let sync = worker.ensure_synced().map_err(|e| e.to_string())?;
     let ocr_tool = sync
         .tools
         .iter()
@@ -484,7 +515,6 @@ fn run_ocr_via_python_plugin(
         worker.execute_tool(&ocr_tool.id, tool_inputs, tool_params, None, |_| {})
     };
     let _ = std::fs::remove_file(&tmp_img);
-    worker.shutdown();
 
     let outputs = res.map_err(|e| e.to_string())?;
     let raw_text = outputs
@@ -619,6 +649,7 @@ mod tests {
                 output_mode: OcrOutputMode::PlainText,
                 custom_prompt: None,
                 cancel: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -630,5 +661,88 @@ mod tests {
         assert_eq!(outcome.model.as_deref(), Some("qwen2.5-vl-3b"));
         assert!(req.contains("qwen2.5-vl-3b"), "{req}");
         assert!(req.contains("data:image/png;base64,"), "{req}");
+    }
+
+    #[cfg(all(feature = "ai", feature = "plugins"))]
+    #[test]
+    fn execute_ocr_on_shared_worker_reuses_warm_worker_pid() {
+        use crate::plugins::{SharedPythonWorker, detect_python};
+
+        if detect_python(None).is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "duckx-ocr-shared-worker-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let plugins_dir = base.join("plugins");
+        let runtime_dir = base.join("runtime");
+        let models_dir = base.join("models");
+        let config_path = base.join("plugins_config.json");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(models_dir.join("ocr")).unwrap();
+        let model_path = models_dir.join("ocr").join("demo.onnx");
+        fs::write(&model_path, b"stub").unwrap();
+        fs::write(
+            plugins_dir.join("ocr_pid.py"),
+            r#"import os, duckx
+duckx_info = {"id": "test.ocr_pid", "name": "OCR PID", "version": (1, 0, 0)}
+
+class PidOcr(duckx.Tool):
+    id = "test.ocr_pid.ocr"
+    capability = "ocr"
+    title = "PID OCR"
+
+    def run(self, ctx, image_path="", mode="plain", model=""):
+        return {"text": f"pid={os.getpid()} mode={mode} model={model}"}
+
+def main(addon):
+    addon.add(PidOcr)
+"#,
+        )
+        .unwrap();
+
+        let shared = SharedPythonWorker::new(
+            plugins_dir,
+            config_path,
+            runtime_dir,
+            models_dir,
+            std::collections::BTreeMap::new(),
+        );
+        let entry = crate::models::LocalModelEntry {
+            id: "ocr/demo.onnx".into(),
+            category: ModelCategory::Ocr,
+            name: "demo".into(),
+            filename: "demo.onnx".into(),
+            relative_path: "demo.onnx".into(),
+            absolute_path: model_path,
+            extension: "onnx".into(),
+            size_bytes: 4,
+            from_extra_path: false,
+        };
+        let opts = OcrOptions {
+            output_mode: OcrOutputMode::PlainText,
+            custom_prompt: None,
+            cancel: None,
+            python_worker: Some(&shared),
+        };
+
+        let first =
+            execute_ocr_on_shared_worker(&shared, b"\x89PNG\r\n\x1a\nstub", &opts, &entry).unwrap();
+        assert!(shared.is_running(), "shared worker should stay warm");
+        let pid1 = shared.health_if_running().unwrap().pid;
+
+        let second =
+            execute_ocr_on_shared_worker(&shared, b"\x89PNG\r\n\x1a\nstub", &opts, &entry).unwrap();
+        let pid2 = shared.health_if_running().unwrap().pid;
+
+        assert_eq!(pid1, pid2, "second OCR call must reuse the same worker PID");
+        assert!(first.text.contains(&format!("pid={pid1}")));
+        assert!(second.text.contains(&format!("pid={pid1}")));
+        assert_eq!(first.engine, "plugin:test.ocr_pid.ocr");
+
+        shared.shutdown();
+        let _ = fs::remove_dir_all(&base);
     }
 }

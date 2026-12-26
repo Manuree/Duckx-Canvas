@@ -12,7 +12,7 @@ pub mod scopes;
 pub(crate) mod tone;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use duckx_core::{NodeParams, ScopeMode, SocketKey};
@@ -32,6 +32,8 @@ pub struct LinearRgbaBuffer {
 /// Live telemetry captured for [`NodeKind::Scopes`] and [`NodeKind::ToneCurve`] nodes.
 #[derive(Clone, Debug)]
 pub struct NodeScopeTelemetry {
+    /// Monotonic generation ID assigned when this telemetry snapshot is computed.
+    pub generation: u64,
     pub hist_r: [u32; 256],
     pub hist_g: [u32; 256],
     pub hist_b: [u32; 256],
@@ -43,6 +45,11 @@ pub struct NodeScopeTelemetry {
     pub scope_h: u32,
     /// Compact RGB raster (`scope_w * scope_h * 3`) for Waveform, Parade, or Vectorscope.
     pub scope_rgb: Option<Arc<[u8]>>,
+}
+
+pub(crate) fn next_telemetry_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) struct PhotoEvalOutput {

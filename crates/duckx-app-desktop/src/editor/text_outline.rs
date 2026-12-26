@@ -123,7 +123,7 @@ impl Editor {
         }
         let placed_count = items.len();
         if let OpResult::Done(ids) = self.session.exec(AddObjectsBatch { items }) {
-            let _ = self.session.select_set(ids);
+            self.session.select_set(ids);
             self.show_toast(
                 SnackbarKind::Info,
                 format!("Placed {placed_count} outline path(s)"),

@@ -367,6 +367,10 @@ def _make_handler(state: _WorkerState, server_ref: List[Optional[ThreadingHTTPSe
                             break
                 if rec is not None:
                     fn = rec.fn
+            elif kind == "object":
+                rec = duckx._REGISTRY.objects.get(target_id)
+                if rec is not None:
+                    fn = rec.fn
 
             if fn is None:
                 self._send_json(404, {"error": f"Unknown plugin {kind} `{target_id}`"})

@@ -182,12 +182,12 @@ impl CopyFiles {
     pub const DEFAULT_HEADER_HEIGHT: f32 = 36.0;
     pub const DEFAULT_ROW_HEIGHT: f32 = 22.0;
     pub const DEFAULT_ROW_GAP: f32 = 4.0;
-    pub const DEFAULT_BODY_PADDING: f32 = 8.0;
+    pub const DEFAULT_BODY_PADDING: f32 = 4.0;
     pub const DEFAULT_FILTER_ROW_HEIGHT: f32 = 24.0;
-    pub const DEFAULT_FILTER_ROW_GAP: f32 = 6.0;
+    pub const DEFAULT_FILTER_ROW_GAP: f32 = 4.0;
     pub const DEFAULT_SCROLLBAR_WIDTH: f32 = 6.0;
     pub const DEFAULT_SCROLLBAR_GAP: f32 = 4.0;
-    pub const DEFAULT_OPEN_BUTTON_SIZE: f32 = 24.0;
+    pub const DEFAULT_OPEN_BUTTON_SIZE: f32 = 22.0;
     pub const DEFAULT_LABEL_FONT_SIZE: f32 = 13.0;
     pub const DEFAULT_SECTION_FONT_SIZE: f32 = 11.0;
     pub const DEFAULT_ICON_SIZE: f32 = 14.0;
@@ -322,7 +322,14 @@ impl CopyFiles {
     /// Unscaled height of the scrollable file-list viewport inside the card body.
     pub fn list_viewport_height(&self, has_filter_row: bool) -> f32 {
         const INNER_BORDER_V: f32 = 2.0;
-        let mut h = self.height - self.header_height - self.body_padding * 2.0 - INNER_BORDER_V;
+        let shell_pad = (self.header_height / Self::DEFAULT_HEADER_HEIGHT).clamp(0.25, 8.0) * 4.0;
+        let extra_pad = (self.body_padding - shell_pad).max(0.0);
+        let mut h = self.height
+            - 2.0
+            - self.header_height
+            - extra_pad
+            - self.body_padding.max(shell_pad)
+            - INNER_BORDER_V;
         if has_filter_row {
             h -= self.filter_row_height + self.filter_row_gap;
         }

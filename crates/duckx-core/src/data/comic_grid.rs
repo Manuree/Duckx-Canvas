@@ -17,6 +17,7 @@ pub type ComicPoly = Vec<(f32, f32)>;
 pub struct EvaluatedComicLeaf {
     pub node_id: u32,
     pub polygon: ComicPoly,
+    pub fill: Rgba,
     pub image_asset: Option<AssetId>,
     pub content_offset: (f32, f32),
     pub content_scale: f32,
@@ -479,6 +480,7 @@ impl ComicLayoutPreset {
 pub enum ComicNode {
     Leaf {
         id: u32,
+        fill: Option<Rgba>,
         image_asset: Option<AssetId>,
         content_offset: (f32, f32),
         content_scale: f32,
@@ -497,6 +499,7 @@ impl ComicNode {
     pub fn empty_leaf(id: u32) -> Self {
         Self::Leaf {
             id,
+            fill: None,
             image_asset: None,
             content_offset: (0.0, 0.0),
             content_scale: 1.0,
@@ -543,10 +546,12 @@ impl ComicNode {
         match self {
             Self::Leaf {
                 id,
+                fill,
                 image_asset,
                 content_offset,
                 content_scale,
             } if *id == leaf_id => {
+                let kept_fill = *fill;
                 let kept_image = *image_asset;
                 let kept_offset = *content_offset;
                 let kept_scale = *content_scale;
@@ -563,11 +568,18 @@ impl ComicNode {
                     t: t.clamp(0.05, 0.95),
                     left: Box::new(Self::Leaf {
                         id: left_id,
+                        fill: kept_fill,
                         image_asset: kept_image,
                         content_offset: kept_offset,
                         content_scale: kept_scale,
                     }),
-                    right: Box::new(Self::empty_leaf(right_id)),
+                    right: Box::new(Self::Leaf {
+                        id: right_id,
+                        fill: kept_fill,
+                        image_asset: None,
+                        content_offset: (0.0, 0.0),
+                        content_scale: 1.0,
+                    }),
                 };
                 Some(cut_id)
             }
@@ -585,7 +597,14 @@ impl ComicNode {
         }
     }
 
-    /// Collapses a cut into one child (preferring the side that carries an image).
+    pub fn subtree_has_fill(&self) -> bool {
+        match self {
+            Self::Leaf { fill, .. } => fill.is_some(),
+            Self::Cut { left, right, .. } => left.subtree_has_fill() || right.subtree_has_fill(),
+        }
+    }
+
+    /// Collapses a cut into one child (preferring the side that carries an image, then custom fill).
     pub fn collapse_cut(&mut self, cut_id: u32) -> bool {
         match self {
             Self::Cut {
@@ -593,8 +612,12 @@ impl ComicNode {
             } if *id == cut_id => {
                 let prefer_left = if left.subtree_has_image() {
                     true
+                } else if right.subtree_has_image() {
+                    false
+                } else if left.subtree_has_fill() {
+                    true
                 } else {
-                    !right.subtree_has_image()
+                    !right.subtree_has_fill()
                 };
                 *self = if prefer_left {
                     (**left).clone()
@@ -608,6 +631,41 @@ impl ComicNode {
             }
             Self::Leaf { .. } => false,
         }
+    }
+
+    pub fn has_leaf(&self, leaf_id: u32) -> bool {
+        matches!(self.find(leaf_id), Some(Self::Leaf { .. }))
+    }
+
+    pub fn leaf_fill(&self, leaf_id: u32) -> Option<Rgba> {
+        match self.find(leaf_id) {
+            Some(Self::Leaf { fill, .. }) => *fill,
+            _ => None,
+        }
+    }
+
+    pub fn set_leaf_fill(&mut self, leaf_id: u32, next_fill: Option<Rgba>) -> bool {
+        match self.find_mut(leaf_id) {
+            Some(Self::Leaf { fill, .. }) => {
+                *fill = next_fill;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn clear_all_leaf_fills(&mut self) {
+        match self {
+            Self::Leaf { fill, .. } => *fill = None,
+            Self::Cut { left, right, .. } => {
+                left.clear_all_leaf_fills();
+                right.clear_all_leaf_fills();
+            }
+        }
+    }
+
+    pub fn has_any_leaf_fill(&self) -> bool {
+        self.subtree_has_fill()
     }
 
     pub fn set_leaf_image(&mut self, leaf_id: u32, asset: Option<AssetId>) -> bool {
@@ -732,29 +790,66 @@ impl ComicNode {
         }
     }
 
-    fn assign_contents_in_order(
-        &mut self,
-        contents: &mut std::vec::IntoIter<(Option<AssetId>, (f32, f32), f32)>,
-    ) {
+    fn collect_leaf_states(&self) -> Vec<PreservedLeafState> {
+        let mut out = Vec::new();
+        self.push_leaf_states(&mut out);
+        out
+    }
+
+    fn push_leaf_states(&self, out: &mut Vec<PreservedLeafState>) {
         match self {
             Self::Leaf {
+                fill,
                 image_asset,
                 content_offset,
                 content_scale,
                 ..
             } => {
-                if let Some((asset, offset, scale)) = contents.next() {
-                    *image_asset = asset;
-                    *content_offset = offset;
-                    *content_scale = scale.max(1.0);
+                if image_asset.is_some() || fill.is_some() {
+                    out.push(PreservedLeafState {
+                        image_asset: *image_asset,
+                        content_offset: *content_offset,
+                        content_scale: *content_scale,
+                        fill: *fill,
+                    });
                 }
             }
             Self::Cut { left, right, .. } => {
-                left.assign_contents_in_order(contents);
-                right.assign_contents_in_order(contents);
+                left.push_leaf_states(out);
+                right.push_leaf_states(out);
             }
         }
     }
+
+    fn assign_states_in_order(&mut self, states: &mut std::vec::IntoIter<PreservedLeafState>) {
+        match self {
+            Self::Leaf {
+                fill,
+                image_asset,
+                content_offset,
+                content_scale,
+                ..
+            } => {
+                if let Some(state) = states.next() {
+                    *image_asset = state.image_asset;
+                    *content_offset = state.content_offset;
+                    *content_scale = state.content_scale.max(1.0);
+                    *fill = state.fill;
+                }
+            }
+            Self::Cut { left, right, .. } => {
+                left.assign_states_in_order(states);
+                right.assign_states_in_order(states);
+            }
+        }
+    }
+}
+
+struct PreservedLeafState {
+    image_asset: Option<AssetId>,
+    content_offset: (f32, f32),
+    content_scale: f32,
+    fill: Option<Rgba>,
 }
 
 /// Persistent comic / manga panel grid: outer size + hierarchical cut tree.
@@ -858,6 +953,30 @@ impl ComicGrid {
         }
     }
 
+    pub fn has_leaf(&self, leaf_id: u32) -> bool {
+        self.root.has_leaf(leaf_id)
+    }
+
+    pub fn leaf_fill(&self, leaf_id: u32) -> Option<Rgba> {
+        self.root.leaf_fill(leaf_id)
+    }
+
+    pub fn effective_leaf_fill(&self, leaf_id: u32) -> Rgba {
+        self.root.leaf_fill(leaf_id).unwrap_or(self.fill)
+    }
+
+    pub fn set_leaf_fill(&mut self, leaf_id: u32, fill: Option<Rgba>) -> bool {
+        self.root.set_leaf_fill(leaf_id, fill)
+    }
+
+    pub fn clear_leaf_fills(&mut self) {
+        self.root.clear_all_leaf_fills();
+    }
+
+    pub fn has_leaf_fill_overrides(&self) -> bool {
+        self.root.has_any_leaf_fill()
+    }
+
     pub fn set_leaf_image(&mut self, leaf_id: u32, asset: Option<AssetId>) -> bool {
         self.root.set_leaf_image(leaf_id, asset)
     }
@@ -898,9 +1017,9 @@ impl ComicGrid {
         out
     }
 
-    /// Rebuilds the cut tree to match `preset`, preserving any assigned panel images in order.
+    /// Rebuilds the cut tree to match `preset`, preserving any assigned panel images and fills in order.
     pub fn apply_layout_preset(&mut self, preset: ComicLayoutPreset) {
-        let preserved = self.root.collect_leaf_contents();
+        let preserved = self.root.collect_leaf_states();
         let mut next_id = 1u32;
         let mut root = ComicNode::empty_leaf(0);
 
@@ -944,7 +1063,7 @@ impl ComicGrid {
         }
 
         let mut iter = preserved.into_iter();
-        root.assign_contents_in_order(&mut iter);
+        root.assign_states_in_order(&mut iter);
         self.root = root;
         self.next_node_id = next_id.max(self.root.max_node_id() + 1);
     }
@@ -954,6 +1073,7 @@ impl ComicGrid {
         let w = self.width.max(1.0);
         let h = self.height.max(1.0);
         let half_gap = self.gap.max(0.0) * 0.5;
+        let default_fill = self.fill;
         let mut leaves = Vec::new();
         let mut seams = Vec::new();
 
@@ -961,6 +1081,7 @@ impl ComicGrid {
             node: &ComicNode,
             poly: ComicPoly,
             half_gap: f32,
+            default_fill: Rgba,
             leaves: &mut Vec<EvaluatedComicLeaf>,
             seams: &mut Vec<EvaluatedComicSeam>,
         ) {
@@ -970,6 +1091,7 @@ impl ComicGrid {
             match node {
                 ComicNode::Leaf {
                     id,
+                    fill,
                     image_asset,
                     content_offset,
                     content_scale,
@@ -977,6 +1099,7 @@ impl ComicGrid {
                     leaves.push(EvaluatedComicLeaf {
                         node_id: *id,
                         polygon: poly,
+                        fill: fill.unwrap_or(default_fill),
                         image_asset: *image_asset,
                         content_offset: *content_offset,
                         content_scale: *content_scale,
@@ -1008,11 +1131,11 @@ impl ComicGrid {
                     let rc = poly_centroid(&geom_right);
                     let swap = if *vertical { lc.0 > rc.0 } else { lc.1 > rc.1 };
                     if swap {
-                        walk(left, geom_right, half_gap, leaves, seams);
-                        walk(right, geom_left, half_gap, leaves, seams);
+                        walk(left, geom_right, half_gap, default_fill, leaves, seams);
+                        walk(right, geom_left, half_gap, default_fill, leaves, seams);
                     } else {
-                        walk(left, geom_left, half_gap, leaves, seams);
-                        walk(right, geom_right, half_gap, leaves, seams);
+                        walk(left, geom_left, half_gap, default_fill, leaves, seams);
+                        walk(right, geom_right, half_gap, default_fill, leaves, seams);
                     }
                 }
             }
@@ -1022,6 +1145,7 @@ impl ComicGrid {
             &self.root,
             rect_poly(0.0, 0.0, w, h),
             half_gap,
+            default_fill,
             &mut leaves,
             &mut seams,
         );
@@ -1195,5 +1319,61 @@ mod tests {
         assert_eq!(grid.border_width, 8.0);
         assert_eq!(grid.corner_radius, 16.0);
         assert_eq!(grid.leaf_content_transform(0), Some(((24.0, -12.0), 1.5)));
+    }
+
+    #[test]
+    fn per_panel_fill_split_collapse_and_presets() {
+        let base = Rgba::new(0.2, 0.8, 0.3, 1.0);
+        let red = Rgba::new(0.9, 0.1, 0.1, 1.0);
+        let blue = Rgba::new(0.1, 0.2, 0.9, 1.0);
+
+        let mut grid = ComicGrid::new();
+        grid.fill = base;
+        assert!(!grid.has_leaf_fill_overrides());
+        assert_eq!(grid.leaf_fill(0), None);
+        assert_eq!(grid.effective_leaf_fill(0), base);
+        assert!(grid.has_leaf(0));
+        assert!(!grid.has_leaf(99));
+
+        assert!(grid.set_leaf_fill(0, Some(red)));
+        assert!(grid.has_leaf_fill_overrides());
+        assert_eq!(grid.leaf_fill(0), Some(red));
+        assert_eq!(grid.effective_leaf_fill(0), red);
+
+        // Splitting a colored panel inherits its fill on both halves.
+        let cut = grid
+            .root
+            .split_leaf(0, true, 0.0, 0.5, &mut grid.next_node_id)
+            .unwrap();
+        let eval = grid.evaluate();
+        assert_eq!(eval.leaves.len(), 2);
+        assert_eq!(eval.leaves[0].fill, red);
+        assert_eq!(eval.leaves[1].fill, red);
+        let left_id = eval.leaves[0].node_id;
+        let right_id = eval.leaves[1].node_id;
+
+        // Independent color override and clearing back to grid.fill.
+        assert!(grid.set_leaf_fill(right_id, Some(blue)));
+        assert!(grid.set_leaf_fill(left_id, None));
+        let eval2 = grid.evaluate();
+        assert_eq!(eval2.leaves[0].fill, base);
+        assert_eq!(eval2.leaves[1].fill, blue);
+
+        // Collapsing prefers the child with a custom fill when neither has an image.
+        let mut collapse_grid = grid.clone();
+        assert!(collapse_grid.root.collapse_cut(cut));
+        assert_eq!(collapse_grid.evaluate().leaves[0].fill, blue);
+
+        // Presets preserve per-panel fill overrides in order.
+        grid.apply_layout_preset(ComicLayoutPreset::Grid2x2);
+        let preset_eval = grid.evaluate();
+        assert_eq!(preset_eval.leaves.len(), 4);
+        assert_eq!(preset_eval.leaves[0].fill, blue);
+        assert_eq!(preset_eval.leaves[1].fill, base);
+
+        // Clearing all overrides resets every panel to grid.fill.
+        grid.clear_leaf_fills();
+        assert!(!grid.has_leaf_fill_overrides());
+        assert!(grid.evaluate().leaves.iter().all(|l| l.fill == base));
     }
 }

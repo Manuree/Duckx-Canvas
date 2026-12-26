@@ -17,7 +17,7 @@ use gpui_duckx::{
     Button, Color, Column, Combobox, Density, Divider, Dropdown, DropdownItem, DropdownOption,
     Frame, FrameTier, Icon, MONO_FONT_FAMILY, NumberInput, ObjectBar, ObjectBarColor,
     ObjectBarFollow, ObjectBarItem, ObjectBarPopover, PopoverPlacement, Row, Text as UiText,
-    TextInput, TextSize, Theme, UI_FONT_FAMILY, chrome_layout, to_hsla,
+    TextInput, TextSize, Theme, Tooltip, UI_FONT_FAMILY, chrome_layout, to_hsla,
 };
 
 use crate::comic::ComicEditTool;
@@ -290,6 +290,7 @@ impl Editor {
             Payload::CodeBlock(code) => self.code_bar(&code, theme, density, cx),
             Payload::Markdown(md) => self.markdown_bar(id, &md, theme, density, cx),
             Payload::Bookmark(bm) => self.bookmark_bar(&bm, theme, density, cx),
+            Payload::PluginObject(obj) => self.plugin_object_bar(id, &obj, theme, density, cx),
             Payload::Frame(frame) => self.frame_bar(id, &frame, theme, density, cx),
             Payload::AsciiArtboard(ascii) => self.ascii_bar(&ascii, theme, density, cx),
             Payload::ComicGrid(grid) => self.comic_grid_bar(&grid, theme, density, cx),
@@ -1098,6 +1099,157 @@ impl Editor {
             .density(density)
     }
 
+    fn with_object_bar_copy_ref_section(
+        &self,
+        bar: ObjectBar,
+        id: ObjectId,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let copy_ref_preview = self.object_reference_for(id).unwrap_or_default();
+        bar.section_with(|g| {
+            g.item(
+                ObjectBarItem::icon_button(
+                    SharedString::from(format!("object-bar-copy-ref-{}", id.index())),
+                    "at",
+                )
+                .tooltip("Copy reference")
+                .tooltip_description(copy_ref_preview)
+                .on_click(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.copy_object_references(&[id], cx);
+                    });
+                }),
+            )
+        })
+    }
+
+    fn with_object_bar_name_section(
+        &self,
+        bar: ObjectBar,
+        id: ObjectId,
+        placeholder: &'static str,
+        rename_tooltip: &'static str,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let editing = self.group_layers.rename_target == Some(id);
+        let display_name =
+            crate::editor::group_layers::layer_display_label(self.session.document(), id);
+        let rename_draft = self.group_layers.rename_draft.clone();
+        let rename_focus = self.group_layers.rename_focus.clone();
+        let copy_ref_preview = self.object_reference_for(id).unwrap_or_default();
+        let view_name = view.clone();
+        let view_copy = view;
+        bar.section_with(|g| {
+            g.item(ObjectBarItem::custom_with(move |bar_theme, bar_density| {
+                let field_w = match bar_density {
+                    Density::Desktop => px(140.0),
+                    Density::Touch => px(180.0),
+                };
+                if editing {
+                    TextInput::new(
+                        SharedString::from(format!("object-bar-name-input-{}", id.index())),
+                        rename_draft,
+                    )
+                    .placeholder(placeholder)
+                    .compact()
+                    .width(field_w)
+                    .focus_handle(rename_focus)
+                    .select_all_on_focus(true)
+                    .on_change({
+                        let view = view_name.clone();
+                        move |next, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.group_layers.rename_draft = next;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_submit({
+                        let view = view_name.clone();
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.commit_object_bar_rename(window, cx, true);
+                            });
+                        }
+                    })
+                    .on_blur({
+                        let view = view_name.clone();
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.commit_object_bar_rename(window, cx, false);
+                            });
+                        }
+                    })
+                    .on_escape({
+                        let view = view_name.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.cancel_object_bar_rename(window, cx);
+                            });
+                        }
+                    })
+                    .theme(bar_theme.clone())
+                    .density(bar_density)
+                    .into_any_element()
+                } else {
+                    let sizes = bar_theme.control_sizes(bar_density);
+                    let hover_bg = to_hsla(bar_theme.button_hover_bg());
+                    let tip_theme = bar_theme.clone();
+                    div()
+                        .id(SharedString::from(format!("object-bar-name-{}", id.index())))
+                        .h(px(sizes.button_sm))
+                        .px(px(sizes.inset_x_compact))
+                        .min_w(px(44.0))
+                        .max_w(field_w)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .rounded(px(bar_theme.frame.radius(FrameTier::Small)))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            view_name.update(cx, |this, cx| {
+                                this.begin_object_bar_name_edit(id, window, cx);
+                            });
+                        })
+                        .tooltip(move |_, cx| {
+                            Tooltip::new(rename_tooltip)
+                                .description("F2")
+                                .theme(tip_theme.clone())
+                                .density(bar_density)
+                                .into_view(cx)
+                        })
+                        .child(
+                            UiText::new(display_name)
+                                .sm()
+                                .medium()
+                                .color(bar_theme.text.primary)
+                                .truncate()
+                                .theme(bar_theme.clone()),
+                        )
+                        .into_any_element()
+                }
+            }))
+            .item(
+                ObjectBarItem::icon_button(
+                    SharedString::from(format!("object-bar-copy-ref-{}", id.index())),
+                    "at",
+                )
+                .tooltip("Copy reference")
+                .tooltip_description(copy_ref_preview)
+                .on_click(move |_, cx| {
+                    view_copy.update(cx, |this, cx| {
+                        this.copy_object_references(&[id], cx);
+                    });
+                }),
+            )
+        })
+    }
+
     fn group_bar(
         &self,
         id: ObjectId,
@@ -1107,6 +1259,11 @@ impl Editor {
     ) -> ObjectBar {
         let view = cx.entity();
         let is_clip = is_clip_group(self.session.document(), id);
+        let mut bar = ObjectBar::empty().id("canvas-group-bar");
+        if self.session.selection().len() == 1 {
+            let placeholder = if is_clip { "Clip Group" } else { "Group" };
+            bar = self.with_object_bar_name_section(bar, id, placeholder, "Rename group", cx);
+        }
         let mut primary_section = vec![
             ObjectBarItem::icon_button("group-layers", "stack-2")
                 .selected(self.group_layers.open)
@@ -1147,9 +1304,7 @@ impl Editor {
                     }),
             );
         }
-        ObjectBar::empty()
-            .id("canvas-group-bar")
-            .section(primary_section)
+        bar.section(primary_section)
             .section(
                 [ObjectBarItem::icon_button("group-ungroup", "layers-linked")
                     .tooltip("Ungroup")
@@ -3538,6 +3693,10 @@ impl Editor {
     ) -> ObjectBar {
         let view = cx.entity();
         let editing = self.is_comic_edit_mode();
+        let selected_leaf = editing
+            .then_some(self.comic.selected_leaf)
+            .flatten()
+            .filter(|&leaf_id| grid.has_leaf(leaf_id));
         let layouts_open = self.comic.layout_popover_open;
 
         let mut layout_trigger = ObjectBarItem::icon_button("comic-layout-btn", "layout-grid")
@@ -3674,7 +3833,7 @@ impl Editor {
                 )
             });
 
-        if editing && (self.comic.selected_cut.is_some() || self.comic.selected_leaf.is_some()) {
+        if editing && (self.comic.selected_cut.is_some() || selected_leaf.is_some()) {
             bar = bar.section_with(|mut g| {
                 if self.comic.selected_cut.is_some() {
                     g = g.item(
@@ -3690,7 +3849,23 @@ impl Editor {
                             }),
                     );
                 }
-                if let Some(leaf_id) = self.comic.selected_leaf {
+                if let Some(leaf_id) = selected_leaf {
+                    if grid.leaf_fill(leaf_id).is_some() {
+                        g = g.item(
+                            ObjectBarItem::icon_button("comic-reset-panel-fill", "paint-off")
+                                .tooltip("Reset panel fill")
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.edit_active_comic_grid(false, cx, |g| {
+                                                g.set_leaf_fill(leaf_id, None);
+                                            });
+                                        });
+                                    }
+                                }),
+                        );
+                    }
                     g = g.item(
                         ObjectBarItem::icon_button("comic-pick-image", "photo")
                             .selected(self.comic.pending_image_pick)
@@ -3754,12 +3929,20 @@ impl Editor {
             });
         }
 
+        let (fill_color, fill_tooltip) = if let Some(leaf_id) = selected_leaf {
+            (grid.effective_leaf_fill(leaf_id), "Selected panel fill")
+        } else if grid.has_leaf_fill_overrides() {
+            (grid.fill, "All panels fill")
+        } else {
+            (grid.fill, "Panel fill")
+        };
+
         bar.section([
             self.toolbar_color(
                 "comic-fill",
-                "Panel fill",
+                fill_tooltip,
                 TextChrome::ComicFill,
-                grid.fill,
+                fill_color,
                 cx,
             ),
             self.toolbar_color(
@@ -4015,12 +4198,12 @@ impl Editor {
             self.embed_link_item(id, cx).into(),
         ];
 
-        Some(
-            ObjectBar::empty()
-                .id("canvas-animated-image-bar")
-                .section(playback_sec)
-                .section(actions_sec),
-        )
+        let bar = self.with_object_bar_copy_ref_section(
+            ObjectBar::empty().id("canvas-animated-image-bar"),
+            id,
+            cx,
+        );
+        Some(bar.section(playback_sec).section(actions_sec))
     }
 
     fn image_bar(
@@ -4038,6 +4221,7 @@ impl Editor {
         let view = cx.entity();
         let mut bar = ObjectBar::empty().id("canvas-image-bar");
         if single {
+            bar = self.with_object_bar_copy_ref_section(bar, id, cx);
             let opacity = match self.session.document().object_payload(id) {
                 Some(Payload::Image(image)) => duckx_core::Image::clamp_opacity(image.opacity),
                 _ => 1.0,
@@ -4805,8 +4989,26 @@ impl Editor {
                     TextChrome::BookmarkStroke => {
                         this.edit_active_bookmark(cx, |bm| bm.stroke = core_rgba(color))
                     }
-                    TextChrome::ComicFill => this
-                        .edit_selected_comic_grids(false, cx, |grid| grid.fill = core_rgba(color)),
+                    TextChrome::ComicFill => {
+                        let rgba = core_rgba(color);
+                        if this.is_comic_edit_mode()
+                            && let Some(leaf_id) = this.comic.selected_leaf
+                        {
+                            this.edit_active_comic_grid(false, cx, |grid| {
+                                if grid.has_leaf(leaf_id) {
+                                    grid.set_leaf_fill(leaf_id, Some(rgba));
+                                } else {
+                                    grid.fill = rgba;
+                                    grid.clear_leaf_fills();
+                                }
+                            });
+                        } else {
+                            this.edit_selected_comic_grids(false, cx, |grid| {
+                                grid.fill = rgba;
+                                grid.clear_leaf_fills();
+                            });
+                        }
+                    }
                     TextChrome::ComicStroke => this.edit_selected_comic_grids(false, cx, |grid| {
                         grid.stroke = core_rgba(color);
                         if grid.stroke.a > 0.001 && grid.border_width <= 0.001 {

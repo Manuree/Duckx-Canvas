@@ -571,11 +571,12 @@ impl Document {
                     && self.flow_hits_point(id, point)
             })
         };
-        let leaf = hits
-            .iter()
-            .copied()
-            .find(|id| !crate::data::is_frame(self, *id) && !crate::data::is_group(self, *id))
-            .or_else(flow_hit)
+        let leaf = flow_hit()
+            .or_else(|| {
+                hits.iter()
+                    .copied()
+                    .find(|id| !crate::data::is_frame(self, *id) && !crate::data::is_group(self, *id))
+            })
             .or_else(|| {
                 hits.iter()
                     .copied()
@@ -583,6 +584,36 @@ impl Document {
             })
             .or_else(|| hits.first().copied())?;
         crate::data::resolve_in_scope(self, leaf, scope)
+    }
+
+    /// Hit-tests only non-Flow targets inside `scope` so dragging a Flow end onto
+    /// an object is never blocked by an existing Flow curve painted on top.
+    pub fn hit_test_flow_target_in_scope(
+        &self,
+        point: Vec2,
+        scope: Option<ObjectId>,
+    ) -> Option<ObjectId> {
+        let hits: Vec<ObjectId> = self
+            .index
+            .hits_at(point)
+            .into_iter()
+            .filter(|id| {
+                crate::data::shown_on_canvas(self, *id, scope)
+                    && crate::data::resolve_in_scope(self, *id, scope).is_some()
+                    && self.object_hits_point(*id, point)
+            })
+            .collect();
+        let leaf = hits
+            .iter()
+            .copied()
+            .find(|id| !crate::data::is_frame(self, *id) && !crate::data::is_group(self, *id))
+            .or_else(|| {
+                hits.iter()
+                    .copied()
+                    .find(|id| !crate::data::is_frame(self, *id))
+            })
+            .or_else(|| hits.first().copied())?;
+        crate::data::resolve_in_scope(self, leaf, scope).filter(|id| self.is_flow_target(*id))
     }
 
     fn object_hits_point(&self, id: ObjectId, point: Vec2) -> bool {
@@ -873,6 +904,45 @@ impl Document {
         parent: Option<ObjectId>,
     ) -> Result<ObjectId, DocumentError> {
         self.insert_object(name.into(), Payload::Bookmark(bookmark), transform, parent)
+    }
+
+    /// Inserts a Python add-on `duckx.Object` canvas object.
+    pub fn add_plugin_object(
+        &mut self,
+        name: impl Into<String>,
+        plugin_object: crate::data::PluginObject,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        self.insert_object(
+            name.into(),
+            Payload::PluginObject(plugin_object),
+            transform,
+            parent,
+        )
+    }
+
+    /// Replaces the cached rendered asset on a [`PluginObject`] without creating an undo entry.
+    pub(crate) fn replace_plugin_object_cache(
+        &mut self,
+        id: ObjectId,
+        bytes: &[u8],
+        format: String,
+    ) -> Option<AssetId> {
+        let Some(Payload::PluginObject(mut obj)) = self.object_payload(id) else {
+            return None;
+        };
+        let old = obj.cached_asset.take();
+        let next = self.assets.insert(bytes);
+        obj.cached_asset = Some(next);
+        obj.cached_format = format;
+        if let Some(old_id) = old
+            && old_id != next
+        {
+            self.assets.release(old_id);
+        }
+        self.replace_payload(id, Payload::PluginObject(obj));
+        Some(next)
     }
 
     /// Inserts a grouping frame. Membership stays empty until an explicit parent edit.

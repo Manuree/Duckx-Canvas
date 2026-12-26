@@ -10,6 +10,7 @@ pub mod builtin;
 pub mod env;
 pub mod manager;
 pub mod manifest;
+pub mod tool_run;
 pub mod worker;
 
 pub use builtin::{
@@ -33,6 +34,10 @@ pub use manifest::{
     PluginToolSchema, builtin_plugins_dir, compute_plugin_fingerprint, discover_default_plugins,
     discover_plugins, ensure_plugin_dirs, external_plugins_dir, install_plugin_from_path,
     parse_python_duckx_info, remove_plugin, sanitize_plugin_id,
+};
+pub use tool_run::{
+    ToolRunOutput, normalize_capability, parse_object_render_output, parse_tool_outputs,
+    run_image_tool,
 };
 pub use worker::{
     LoadedModelInfo, LoadedModelsResponse, PythonInterpreter, PythonWorker, SyncPluginsResponse,

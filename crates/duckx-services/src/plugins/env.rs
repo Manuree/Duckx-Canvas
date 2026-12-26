@@ -206,7 +206,7 @@ pub fn parse_requirement(line: &str) -> Option<ParsedRequirement> {
     }
 
     let name_end = no_marker
-        .find(|c: char| matches!(c, '[' | '>' | '<' | '=' | '!' | '~' | ' ' | '\t'))
+        .find(['[', '>', '<', '=', '!', '~', ' ', '\t'])
         .unwrap_or(no_marker.len());
     let display_name = no_marker[..name_end].trim();
     if display_name.is_empty() {

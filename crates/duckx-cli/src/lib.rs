@@ -16,10 +16,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use duckx_core::{
-    Aabb, Command, Document, FsPolicy, ImportSharedNodes, LintOptions, LoadedPackage, ObjectId,
-    ObjectInspect, Payload, SaveOptions, Session, ShareEncodeOptions, Vec2, canonical_kind_name,
-    decode_node_share_code, encode_nodes_share_code, flows_text, inspect_document, inspect_flows,
-    inspect_object, lint_document, load_duckx_package, save_duckx_to_path,
+    Aabb, Command, Document, FlowEndInspect, FlowInspect, FsPolicy, ImportSharedNodes,
+    InspectOptions, LintOptions, LoadedPackage, ObjectId, ObjectInspect, Payload, SaveOptions,
+    Session, ShareEncodeOptions, Vec2, canonical_kind_name, collect_subtree_ids,
+    decode_node_share_code, encode_nodes_share_code, flows_text, inspect_document_with_options,
+    inspect_flows, inspect_object_with_options, inspect_subtree_with_options, lint_document,
+    load_duckx_package, resolve_object_reference, save_duckx_to_path, split_duckx_reference,
 };
 #[cfg(feature = "render")]
 use duckx_core::{NodeKind, NodeParams, OutputImageFormat, Rgba, is_frame};
@@ -156,16 +158,16 @@ pub fn usage() -> &'static str {
 
 USAGE:
   duckx-cli init <file.duckx> [--force] [--json]
-  duckx-cli inspect <file.duckx> [--json] [--full]
-  duckx-cli flows <file.duckx> [--text]
+  duckx-cli inspect <file.duckx>[/<object>] [--json] [--full] [--sockets]
+  duckx-cli flows <file.duckx>[/<object>] [--text]
   duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--json]
-  duckx-cli get <file.duckx> (--keys k1,k2 | --names n1,n2 | <key>...) [--json]
-  duckx-cli query <file.duckx> [--kind <k>] [--name <substr>] [--parent <key|root>] [--in-rect x,y,w,h] [--full] [--json]
+  duckx-cli get <file.duckx>[/<object>] [--keys k1,k2 | --names n1,n2 | <key|name|path>...] [--tree] [--sockets] [--json]
+  duckx-cli query <file.duckx> [--kind <k>] [--name <substr>] [--parent <key|root>] [--in-rect x,y,w,h] [--full] [--sockets] [--json]
   duckx-cli sockets [<file.duckx> (--key <key> | --name <name>) | --kind <kind>] [--json]
   duckx-cli schema [--kind <kind>] [--json]
   duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--render <path.png>] [--no-fs | --allow-dir <dir>] [--json]
   duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
-  duckx-cli export <file.duckx> --out <path.png|jpg|webp|bmp|tga|qoi|tif> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
+  duckx-cli export <file.duckx>[/<object>] --out <path.png|jpg|webp|bmp|tga|qoi|tif|svg> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
   duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp|tga|qoi|hdr|pnm> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--plugins-dir <dir>] [--models-dir <dir>] [--json]
     A Noise node is add_node kind \"noise\". render-node evaluates it through an ImageOutput sink.
   duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
@@ -252,6 +254,39 @@ pub(crate) fn load_package_from_path(path: &Path) -> Result<LoadedPackage, CliEr
         .map_err(|e| CliError::parse(format!("Failed to parse `{}`: {e}", path.display())))
 }
 
+fn parse_file_or_ref(raw: &str) -> (PathBuf, Option<String>) {
+    match split_duckx_reference(raw) {
+        Some((file, selector)) => (PathBuf::from(file), Some(selector.to_string())),
+        None => (PathBuf::from(raw), None),
+    }
+}
+
+fn resolve_ref_or_err(doc: &Document, selector: &str) -> Result<Vec<ObjectId>, CliError> {
+    let ids = resolve_object_reference(doc, selector);
+    if ids.is_empty() {
+        Err(CliError::not_found(format!(
+            "No object matching reference `{selector}`"
+        )))
+    } else {
+        Ok(ids)
+    }
+}
+
+fn filter_flows_for_subtree(doc: &Document, roots: &[ObjectId]) -> Vec<FlowInspect> {
+    let keys: HashSet<String> = collect_subtree_ids(doc, roots)
+        .into_iter()
+        .filter_map(|id| doc.object(id).map(|o| o.key().to_string()))
+        .collect();
+    inspect_flows(doc)
+        .into_iter()
+        .filter(|flow| {
+            keys.contains(&flow.key)
+                || matches!(&flow.from, FlowEndInspect::Object { key, .. } if keys.contains(key))
+                || matches!(&flow.to, FlowEndInspect::Object { key, .. } if keys.contains(key))
+        })
+        .collect()
+}
+
 #[cfg(feature = "render")]
 pub(crate) fn output_format_from_path(path: &Path) -> Result<OutputImageFormat, CliError> {
     if let Some(fmt) = OutputImageFormat::from_path(path) {
@@ -261,6 +296,26 @@ pub(crate) fn output_format_from_path(path: &Path) -> Result<OutputImageFormat, 
         "Unsupported output image format `{}` (expected png, jpg, tif/tiff, exr, webp, bmp, tga, qoi, hdr, or pnm)",
         path.display()
     )))
+}
+
+#[cfg(feature = "render")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Raster(RasterFormat),
+    Svg,
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn export_format_from_path(path: &Path) -> Result<ExportFormat, CliError> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext == "svg" {
+        return Ok(ExportFormat::Svg);
+    }
+    format_from_path(path).map(ExportFormat::Raster)
 }
 
 #[cfg(feature = "render")]
@@ -279,7 +334,7 @@ pub(crate) fn format_from_path(path: &Path) -> Result<RasterFormat, CliError> {
         "qoi" => Ok(RasterFormat::Qoi),
         "tif" | "tiff" => Ok(RasterFormat::Tiff),
         _ => Err(CliError::usage(format!(
-            "Unsupported output image format `{}` (expected png, jpg, webp, bmp, tga, qoi, or tif/tiff)",
+            "Unsupported output format `{}` (expected png, jpg, webp, bmp, tga, qoi, tif/tiff, or svg)",
             path.display()
         ))),
     }
@@ -377,10 +432,12 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
     let mut path: Option<PathBuf> = None;
     let mut as_json = false;
     let mut full = false;
+    let mut show_sockets = false;
     for arg in args {
         match arg.as_str() {
             "--json" => as_json = true,
             "--full" => full = true,
+            "--sockets" => show_sockets = true,
             a if a.starts_with('-') => {
                 return Err(CliError::usage(format!(
                     "Unknown flag `{a}` for `inspect`"
@@ -397,9 +454,20 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
             }
         }
     }
-    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `inspect`"))?;
-    let loaded = load_package_from_path(&path)?;
-    let report = inspect_document(&loaded.document, full);
+    let raw_path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `inspect`"))?;
+    let (file_path, inline_selector) = parse_file_or_ref(&raw_path.to_string_lossy());
+    let loaded = load_package_from_path(&file_path)?;
+    let opts = InspectOptions {
+        include_data: full,
+        include_sockets: show_sockets,
+    };
+    let report = match inline_selector {
+        Some(sel) => {
+            let roots = resolve_ref_or_err(&loaded.document, &sel)?;
+            inspect_subtree_with_options(&loaded.document, &roots, opts)
+        }
+        None => inspect_document_with_options(&loaded.document, opts),
+    };
     if as_json {
         let mut value = serde_json::to_value(&report).map_err(|e| CliError::parse(e.to_string()))?;
         if let Some(map) = value.as_object_mut() {
@@ -423,6 +491,12 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
                 "  [{}] {} ({}) @ ({:.0}, {:.0}){dims}\n",
                 item.key, item.name, item.kind, item.transform.position[0], item.transform.position[1]
             ));
+        }
+        if !report.flows.is_empty() {
+            out.push_str(&format!("flows: {}\n", report.flows.len()));
+            for line in flows_text(&report.flows).lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
         }
         if let Some(summary) = loaded.recovery.summary() {
             out.push_str(&format!("recovery: {summary}\n"));
@@ -452,9 +526,16 @@ fn cmd_flows(args: &[String]) -> Result<String, CliError> {
             }
         }
     }
-    let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `flows`"))?;
-    let loaded = load_package_from_path(&path)?;
-    let flows = inspect_flows(&loaded.document);
+    let raw_path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `flows`"))?;
+    let (file_path, inline_selector) = parse_file_or_ref(&raw_path.to_string_lossy());
+    let loaded = load_package_from_path(&file_path)?;
+    let flows = match inline_selector {
+        Some(sel) => {
+            let roots = resolve_ref_or_err(&loaded.document, &sel)?;
+            filter_flows_for_subtree(&loaded.document, &roots)
+        }
+        None => inspect_flows(&loaded.document),
+    };
     if as_text {
         Ok(flows_text(&flows))
     } else {
@@ -509,6 +590,8 @@ fn cmd_get(args: &[String]) -> Result<String, CliError> {
     let mut keys: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut positional_selectors: Vec<String> = Vec::new();
+    let mut include_tree = false;
+    let mut show_sockets = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -538,13 +621,19 @@ fn cmd_get(args: &[String]) -> Result<String, CliError> {
                         .map(str::to_string),
                 );
             }
+            "--tree" => include_tree = true,
+            "--sockets" => show_sockets = true,
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!("Unknown flag `{arg}` for `get`")));
             }
             arg => {
                 if path.is_none() {
-                    path = Some(PathBuf::from(arg));
+                    let (file_path, inline_sel) = parse_file_or_ref(arg);
+                    path = Some(file_path);
+                    if let Some(sel) = inline_sel {
+                        positional_selectors.push(sel);
+                    }
                 } else {
                     positional_selectors.push(arg.to_string());
                 }
@@ -556,7 +645,7 @@ fn cmd_get(args: &[String]) -> Result<String, CliError> {
     let path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `get`"))?;
     if keys.is_empty() && names.is_empty() && positional_selectors.is_empty() {
         return Err(CliError::usage(
-            "Provide `--keys`, `--names`, or positional object keys for `get`",
+            "Provide `<file.duckx>/<object>`, `--keys`, `--names`, or positional selectors for `get`",
         ));
     }
     let loaded = load_package_from_path(&path)?;
@@ -586,24 +675,22 @@ fn cmd_get(args: &[String]) -> Result<String, CliError> {
         }
     }
     for sel in &positional_selectors {
-        if let Some(id) = doc.object_by_key(sel) {
+        for id in resolve_ref_or_err(doc, sel)? {
             push_id(id);
-        } else {
-            let matched = doc.objects_by_name(sel);
-            if matched.is_empty() {
-                return Err(CliError::not_found(format!(
-                    "No object matching key or name `{sel}`"
-                )));
-            }
-            for id in matched {
-                push_id(id);
-            }
         }
     }
 
+    if include_tree {
+        target_ids = collect_subtree_ids(doc, &target_ids);
+    }
+
+    let opts = InspectOptions {
+        include_data: true,
+        include_sockets: show_sockets,
+    };
     let items: Vec<ObjectInspect> = target_ids
         .into_iter()
-        .filter_map(|id| inspect_object(doc, id, true))
+        .filter_map(|id| inspect_object_with_options(doc, id, opts))
         .collect();
 
     if as_json {
@@ -686,6 +773,7 @@ fn cmd_query(args: &[String]) -> Result<String, CliError> {
     let mut parent_filter: Option<String> = None;
     let mut in_rect: Option<Aabb> = None;
     let mut full = false;
+    let mut show_sockets = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -720,6 +808,7 @@ fn cmd_query(args: &[String]) -> Result<String, CliError> {
                 in_rect = Some(parse_world_rect(v)?);
             }
             "--full" => full = true,
+            "--sockets" => show_sockets = true,
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!("Unknown flag `{arg}` for `query`")));
@@ -746,9 +835,13 @@ fn cmd_query(args: &[String]) -> Result<String, CliError> {
         None => doc.stack_order(),
     };
 
+    let opts = InspectOptions {
+        include_data: full,
+        include_sockets: show_sockets,
+    };
     let mut matched = Vec::new();
     for id in candidates {
-        let Some(item) = inspect_object(doc, id, full) else {
+        let Some(item) = inspect_object_with_options(doc, id, opts) else {
             continue;
         };
         if let Some(kf) = &kind_filter
@@ -968,12 +1061,18 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
         i += 1;
     }
 
-    let input = input.ok_or_else(|| CliError::usage("Missing <file.duckx> for `export`"))?;
+    let raw_input = input.ok_or_else(|| CliError::usage("Missing <file.duckx> for `export`"))?;
+    let (input, inline_selector) = parse_file_or_ref(&raw_input.to_string_lossy());
     if out_paths.is_empty() {
         return Err(CliError::usage("Missing `--out <path>` for `export`"));
     }
     if frame_selector.is_some() && !keys.is_empty() {
         return Err(CliError::usage("`--frame` and `--keys` are mutually exclusive"));
+    }
+    if inline_selector.is_some() && (frame_selector.is_some() || !keys.is_empty()) {
+        return Err(CliError::usage(
+            "Inline `<file.duckx>/<object>` selector cannot be combined with `--frame` or `--keys`",
+        ));
     }
 
     let fs_policy = match allow_dir {
@@ -986,7 +1085,7 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
 
     let mut validated = Vec::with_capacity(out_paths.len());
     for out_path in &out_paths {
-        let format = format_from_path(out_path)?;
+        let format = export_format_from_path(out_path)?;
         if matches!(fs_policy, FsPolicy::AllowDir(_)) {
             fs_policy.check_write(out_path).map_err(CliError::sandbox)?;
         }
@@ -996,7 +1095,9 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
     let loaded = load_package_from_path(&input)?;
 
     let mut target_ids: Vec<ObjectId> = Vec::with_capacity(keys.len());
-    if let Some(sel) = &frame_selector {
+    if let Some(sel) = &inline_selector {
+        target_ids.extend(resolve_ref_or_err(&loaded.document, sel)?);
+    } else if let Some(sel) = &frame_selector {
         target_ids.push(resolve_frame_selector(&loaded.document, sel)?);
     } else {
         for key in &keys {
@@ -1009,19 +1110,8 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
     }
 
     let extra_fonts = discover_fonts_near_cwd();
-    let mut written = Vec::with_capacity(validated.len());
+    let mut written: Vec<(PathBuf, u32, u32, usize)> = Vec::with_capacity(validated.len());
     for (out_path, format) in validated {
-        let opts = DocumentRasterOptions {
-            format,
-            extra_fonts: &extra_fonts,
-            scale,
-            padding,
-            background,
-            include_cards_and_frames: true,
-            ..DocumentRasterOptions::default()
-        };
-        let output = rasterize_document_objects(&loaded.document, &target_ids, &opts)
-            .map_err(CliError::render)?;
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1029,40 +1119,75 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
                 CliError::io(format!("Failed to create `{}`: {e}", parent.display()))
             })?;
         }
-        std::fs::write(&out_path, &output.encoded_bytes).map_err(|e| {
-            CliError::io(format!("Failed to write `{}`: {e}", out_path.display()))
-        })?;
-        written.push((out_path, output));
+        match format {
+            ExportFormat::Svg => {
+                let output = duckx_render::export_document_objects_to_svg(
+                    &loaded.document,
+                    &target_ids,
+                    padding,
+                    background,
+                )
+                .map_err(CliError::render)?;
+                let byte_len = output.svg.len();
+                std::fs::write(&out_path, output.svg.as_bytes()).map_err(|e| {
+                    CliError::io(format!("Failed to write `{}`: {e}", out_path.display()))
+                })?;
+                written.push((
+                    out_path,
+                    output.width.round().max(1.0) as u32,
+                    output.height.round().max(1.0) as u32,
+                    byte_len,
+                ));
+            }
+            ExportFormat::Raster(raster_fmt) => {
+                let opts = DocumentRasterOptions {
+                    format: raster_fmt,
+                    extra_fonts: &extra_fonts,
+                    scale,
+                    padding,
+                    background,
+                    include_cards_and_frames: true,
+                    ..DocumentRasterOptions::default()
+                };
+                let output = rasterize_document_objects(&loaded.document, &target_ids, &opts)
+                    .map_err(CliError::render)?;
+                let byte_len = output.encoded_bytes.len();
+                std::fs::write(&out_path, &output.encoded_bytes).map_err(|e| {
+                    CliError::io(format!("Failed to write `{}`: {e}", out_path.display()))
+                })?;
+                written.push((out_path, output.pixel_width, output.pixel_height, byte_len));
+            }
+        }
     }
 
     if written.len() == 1 {
-        let (out_path, output) = written.into_iter().next().expect("one output");
+        let (out_path, width, height, bytes) = written.into_iter().next().expect("one output");
         if as_json {
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
-                "width": output.pixel_width,
-                "height": output.pixel_height,
-                "bytes": output.encoded_bytes.len(),
+                "width": width,
+                "height": height,
+                "bytes": bytes,
                 "out": out_path.display().to_string(),
             }))
             .map_err(|e| CliError::parse(e.to_string()))
         } else {
             Ok(format!(
                 "Exported {}x{} ({} bytes) to {}",
-                output.pixel_width,
-                output.pixel_height,
-                output.encoded_bytes.len(),
+                width,
+                height,
+                bytes,
                 out_path.display()
             ))
         }
     } else if as_json {
         let outputs: Vec<serde_json::Value> = written
             .iter()
-            .map(|(p, out)| {
+            .map(|(p, width, height, bytes)| {
                 serde_json::json!({
-                    "width": out.pixel_width,
-                    "height": out.pixel_height,
-                    "bytes": out.encoded_bytes.len(),
+                    "width": width,
+                    "height": height,
+                    "bytes": bytes,
                     "out": p.display().to_string(),
                 })
             })
@@ -1075,12 +1200,12 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
     } else {
         let lines: Vec<String> = written
             .iter()
-            .map(|(p, out)| {
+            .map(|(p, width, height, bytes)| {
                 format!(
                     "Exported {}x{} ({} bytes) to {}",
-                    out.pixel_width,
-                    out.pixel_height,
-                    out.encoded_bytes.len(),
+                    width,
+                    height,
+                    bytes,
                     p.display()
                 )
             })
@@ -1992,6 +2117,7 @@ fn cmd_ocr(args: &[String]) -> Result<String, CliError> {
             output_mode,
             custom_prompt,
             cancel: None,
+            ..Default::default()
         },
     )
     .map_err(CliError::ocr)?;
@@ -2142,6 +2268,75 @@ mod tests {
         assert!(text.contains("\"Login\" (text)"), "{text}");
         assert!(text.contains("-->"), "{text}");
         assert!(text.contains("@(0.25,0.50) \"Submit\""), "{text}");
+    }
+
+    #[test]
+    fn cli_object_reference_reads_target_without_full_scan() {
+        let dir = temp_dir("obj_ref");
+        let doc_path = dir.join("board.duckx");
+        let cmd_path = dir.join("cmds.json");
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+        std::fs::write(
+            &cmd_path,
+            serde_json::json!([
+                {"cmd":"add_frame","name":"Header Card","x":0,"y":0,"width":300,"height":100,"as":"hdr"},
+                {"cmd":"add_text","name":"Title","text":"Hello","parent_key":"$hdr","x":20,"y":20,"as":"title"},
+                {"cmd":"add_rect","name":"Other","x":600,"y":0,"width":100,"height":100,"as":"other"},
+                {"cmd":"add_rect","name":"Extra","x":900,"y":0,"width":100,"height":100,"as":"extra"},
+                {"cmd":"add_flow","from":{"key":"$hdr"},"to":{"key":"$other"},"label":"leads_to"},
+                {"cmd":"add_flow","from":{"key":"$other"},"to":{"key":"$extra"},"label":"unrelated"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+        ])
+        .expect("exec obj_ref");
+
+        let ref_hdr = format!("{}/Header Card", doc_path.display());
+        let ref_title = format!("{}/Header Card/Title", doc_path.display());
+
+        let got = run_args(&["get".into(), ref_hdr.clone(), "--json".into()]).unwrap();
+        let got_arr: Vec<serde_json::Value> = serde_json::from_str(&got).unwrap();
+        assert_eq!(got_arr.len(), 1);
+        assert_eq!(got_arr[0]["name"], "Header Card");
+
+        let tree = run_args(&[
+            "get".into(),
+            ref_hdr.clone(),
+            "--tree".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let tree_arr: Vec<serde_json::Value> = serde_json::from_str(&tree).unwrap();
+        assert_eq!(tree_arr.len(), 2);
+
+        let nested = run_args(&["get".into(), ref_title, "--json".into()]).unwrap();
+        let nested_arr: Vec<serde_json::Value> = serde_json::from_str(&nested).unwrap();
+        assert_eq!(nested_arr.len(), 1);
+        assert_eq!(nested_arr[0]["name"], "Title");
+
+        let inspected = run_args(&[
+            "inspect".into(),
+            ref_hdr.clone(),
+            "--full".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let insp: serde_json::Value = serde_json::from_str(&inspected).unwrap();
+        assert_eq!(insp["objects"], 2);
+        assert_eq!(insp["flows"].as_array().unwrap().len(), 1);
+        assert_eq!(insp["flows"][0]["label"], "leads_to");
+
+        let flows = run_args(&["flows".into(), ref_hdr, "--text".into()]).unwrap();
+        assert!(flows.contains("\"leads_to\""), "{flows}");
+        assert!(!flows.contains("\"unrelated\""), "{flows}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "render")]
@@ -2731,7 +2926,7 @@ mod tests {
 
         let full_schema = run_args(&["schema".into()]).unwrap();
         let schema_val: serde_json::Value = serde_json::from_str(&full_schema).unwrap();
-        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 20);
+        assert_eq!(schema_val["payload_kinds"].as_array().unwrap().len(), 21);
         assert!(schema_val["commands"].as_array().unwrap().len() >= 45);
 
         let kind_schema = run_args(&["schema".into(), "--kind".into(), "node:levels".into()]).unwrap();
@@ -3197,6 +3392,75 @@ mod tests {
         .unwrap();
         let px_after = duckx_render::decode_image_bytes(&std::fs::read(&out_after).unwrap()).unwrap();
         assert_eq!(&px_after.rgba[..4], &[200, 0, 0, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_set_comic_panel_fill_persists_and_inspects() {
+        let dir = temp_dir("comic_panel_fill");
+        let doc_path = dir.join("comic.duckx");
+        let cmd_path = dir.join("cmds.json");
+
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+        std::fs::write(
+            &cmd_path,
+            serde_json::json!([
+                {
+                    "cmd": "add_object",
+                    "name": "Comic",
+                    "kind": "comic_grid",
+                    "data": {
+                        "fill": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 },
+                        "root": {
+                            "type": "cut",
+                            "id": 1,
+                            "vertical": true,
+                            "angle_deg": 0.0,
+                            "t": 0.5,
+                            "left": { "type": "leaf", "id": 2 },
+                            "right": { "type": "leaf", "id": 3 }
+                        },
+                        "next_node_id": 4
+                    },
+                    "as": "comic"
+                },
+                {
+                    "cmd": "set_comic_panel_fill",
+                    "key": "$comic",
+                    "leaf_id": 2,
+                    "fill": { "r": 0.8, "g": 0.2, "b": 0.1, "a": 1.0 }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmd_path.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let out = run_args(&[
+            "inspect".into(),
+            doc_path.display().to_string(),
+            "--full".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let comic = parsed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "comic_grid")
+            .expect("comic_grid item");
+        assert!(comic["data"]["root"]["left"]["fill"].is_object());
+        assert!(comic["data"]["root"]["right"]["fill"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3704,6 +3968,20 @@ mod tests {
         ])
         .unwrap();
 
+        let out_svg = dir.join("export.svg");
+        let svg_json = run_args(&[
+            "export".into(),
+            format!("{}/Card", doc_path.display()),
+            "--out".into(),
+            out_svg.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let svg_val: serde_json::Value = serde_json::from_str(&svg_json).unwrap();
+        assert_eq!(svg_val["ok"], true);
+        let svg_text = std::fs::read_to_string(&out_svg).unwrap();
+        assert!(svg_text.contains("<svg"), "{svg_text}");
+
         for ext in ["tga", "qoi", "tif"] {
             let out_file = dir.join(format!("export.{ext}"));
             run_args(&[
@@ -3822,20 +4100,36 @@ mod tests {
 
     #[cfg(feature = "ocr")]
     #[test]
-    fn cli_plugins_runtime_reports_lotus_depth_requirements() {
+    fn cli_plugins_runtime_reports_plugin_requirements() {
         let dir = temp_dir("plugins_runtime_cli");
         let plugins_dir = dir.join("plugins");
         let cfg_path = dir.join("plugins_config.json");
-        let lotus_target = plugins_dir.join("built-in-plugins").join("lotus_depth");
-        std::fs::create_dir_all(&lotus_target).unwrap();
+        let sample_target = plugins_dir.join("built-in-plugins").join("sample_ai");
+        std::fs::create_dir_all(&sample_target).unwrap();
 
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..");
-        let lotus_src = repo_root.join("built-in-plugins").join("lotus_depth");
-        for f in ["__init__.py", "conditioning.py", "requirements.txt"] {
-            std::fs::copy(lotus_src.join(f), lotus_target.join(f)).unwrap();
-        }
+        std::fs::write(
+            sample_target.join("__init__.py"),
+            r#"import duckx
+
+duckx_info = {
+    "id": "duckx.sample_ai",
+    "name": "Sample AI",
+    "version": (1, 0, 0),
+    "author": "Test",
+    "category": "AI",
+    "description": "Synthetic runtime test add-on.",
+}
+
+def main(addon: duckx.Addon):
+    pass
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sample_target.join("requirements.txt"),
+            "torch>=2.1.0\ndiffusers>=0.28.0\nsafetensors>=0.4.0\n",
+        )
+        .unwrap();
 
         let out = run_args(&[
             "plugins".into(),
@@ -3854,7 +4148,7 @@ mod tests {
         assert!(pkgs.iter().any(|p| p["name"] == "diffusers"));
         assert!(pkgs.iter().any(|p| p["name"] == "safetensors"));
         let addons = val["runtime"]["addons"].as_array().unwrap();
-        assert!(addons.iter().any(|a| a["plugin_id"] == "duckx.lotus_depth"));
+        assert!(addons.iter().any(|a| a["plugin_id"] == "duckx.sample_ai"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4851,6 +5145,129 @@ def main(addon: duckx.Addon):
         let meta: serde_json::Value = serde_json::from_str(&rendered_json).unwrap();
         assert!(out_png.exists());
         assert!(meta["width"].as_u64().unwrap() > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_inspect_text_shows_flows_and_sockets_flag_controls_json() {
+        let dir = temp_dir("inspect_flows_sockets");
+        let doc_path = dir.join("board.duckx");
+        let cmds_path = dir.join("cmds.json");
+        run_args(&["init".into(), doc_path.display().to_string()]).unwrap();
+
+        let batch = serde_json::json!([
+            { "cmd": "add_frame", "name": "Card", "x": 0.0, "y": 0.0, "width": 220.0, "height": 100.0, "as": "card" },
+            { "cmd": "add_rect", "name": "A", "parent_key": "$card", "x": 10.0, "y": 30.0, "width": 40.0, "height": 40.0, "fill": { "r": 0.2, "g": 0.2, "b": 0.2, "a": 1.0 }, "as": "a" },
+            { "cmd": "add_rect", "name": "B", "parent_key": "$card", "x": 160.0, "y": 30.0, "width": 40.0, "height": 40.0, "fill": { "r": 0.2, "g": 0.2, "b": 0.2, "a": 1.0 }, "as": "b" },
+            { "cmd": "add_flow", "from": { "key": "$a", "anchor": "e" }, "to": { "key": "$b", "anchor": "w" }, "label": "link", "style": { "stroke": { "r": 1.0, "g": 0.1, "b": 0.1, "a": 1.0 }, "stroke_width": 6.0 } },
+            { "cmd": "add_node", "name": "Val", "kind": "value", "x": 400.0, "y": 0.0 }
+        ]);
+        std::fs::write(&cmds_path, batch.to_string()).unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let card_ref = format!("{}/Card", doc_path.display());
+
+        // Text inspect includes flows summary.
+        let text = run_args(&["inspect".into(), card_ref.clone()]).unwrap();
+        assert!(text.contains("flows: 1"), "expected flows line in:\n{text}");
+        assert!(text.contains("\"link\""), "expected flow label in:\n{text}");
+
+        // Default JSON omits sockets on unwired non-node objects, but keeps them on nodes.
+        let compact_json = run_args(&[
+            "inspect".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let compact: serde_json::Value = serde_json::from_str(&compact_json).unwrap();
+        let items = compact["items"].as_array().unwrap();
+        let find_item = |name: &str| {
+            items
+                .iter()
+                .find(|v| v["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        assert!(find_item("Card").get("sockets").is_none());
+        assert!(find_item("A").get("sockets").is_none());
+        assert!(find_item("Val").get("sockets").is_some());
+
+        // --sockets brings sockets back on objects that define sockets (Frames have none).
+        let with_sockets_json = run_args(&[
+            "inspect".into(),
+            card_ref.clone(),
+            "--sockets".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let with_sockets: serde_json::Value = serde_json::from_str(&with_sockets_json).unwrap();
+        let ws_items = with_sockets["items"].as_array().unwrap();
+        assert!(
+            ws_items
+                .iter()
+                .filter(|v| v["kind"].as_str() != Some("frame"))
+                .all(|v| v.get("sockets").is_some())
+        );
+
+        // `get` honors default omission and --sockets.
+        let get_default_json = run_args(&[
+            "get".into(),
+            card_ref.clone(),
+            "--tree".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let get_default: Vec<serde_json::Value> = serde_json::from_str(&get_default_json).unwrap();
+        assert!(get_default.iter().all(|v| v.get("sockets").is_none()));
+
+        let get_sock_json = run_args(&[
+            "get".into(),
+            card_ref.clone(),
+            "--tree".into(),
+            "--sockets".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let get_sock: Vec<serde_json::Value> = serde_json::from_str(&get_sock_json).unwrap();
+        assert!(
+            get_sock
+                .iter()
+                .filter(|v| v["kind"].as_str() != Some("frame"))
+                .all(|v| v.get("sockets").is_some())
+        );
+
+        #[cfg(feature = "render")]
+        {
+            let out_png = dir.join("card.png");
+            run_args(&[
+                "export".into(),
+                card_ref,
+                "--scale".into(),
+                "1".into(),
+                "--padding".into(),
+                "8".into(),
+                "--bg".into(),
+                "#ffffff".into(),
+                "--out".into(),
+                out_png.display().to_string(),
+            ])
+            .unwrap();
+            let bytes = std::fs::read(&out_png).unwrap();
+            let decoded = duckx_render::decode_image_bytes(&bytes).unwrap();
+            let has_red_flow = decoded
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 200 && p[1] < 80 && p[2] < 80);
+            assert!(has_red_flow, "exported Card should include internal red flow");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

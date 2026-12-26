@@ -13,7 +13,8 @@ use duckx_geom::{AnchorRef, FillRule, StrokeAlign};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{
-    CustomNodeData, Document, Flow, FlowAnchor, FlowEnd, FlowPointer, FlowSide, Frame, Line,
+    CustomNodeData, Document, Flow, FlowAnchor, FlowDirection, FlowEnd, FlowPointer, FlowSide,
+    Frame, Line,
     NodeParams, NodePayload, Payload, Rgba, SocketKey, Text, TextAlign, VectorPath,
     expand_frame_members, group_tight_aabb, is_frame,
 };
@@ -363,13 +364,17 @@ pub enum Command {
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
     },
-    /// Smooth connector drawn behind objects. `style` uses the flow `style` JSON fields
-    /// (`stroke`, `stroke_width`, `stroke_dashed`, `arrow_start`, `arrow_end`, ...).
+    /// Smooth connector drawn above objects. `direction` is `"forward"` (default),
+    /// `"backward"`, `"both"`, or `"none"`. `style` uses the flow `style` JSON fields
+    /// (`stroke`, `stroke_width`, `stroke_dashed`, `stroke_dash_length`, `stroke_dash_gap`,
+    /// `arrow_size_ratio`).
     AddFlow {
         #[serde(default = "default_flow_name")]
         name: String,
         from: FlowEndSpec,
         to: FlowEndSpec,
+        #[serde(default)]
+        direction: Option<FlowDirection>,
         #[serde(default)]
         label: Option<String>,
         #[serde(default)]
@@ -816,6 +821,12 @@ pub enum Command {
         key: String,
         from_index: usize,
         to_index: usize,
+    },
+    SetComicPanelFill {
+        key: String,
+        leaf_id: u32,
+        #[serde(default)]
+        fill: Option<Rgba>,
     },
 }
 
@@ -1295,6 +1306,7 @@ fn insert_payload_object(
         Payload::Line(v) => NewObject::Line(v),
         Payload::Node(v) => NewObject::Node(v),
         Payload::Flow(v) => NewObject::Flow(v),
+        Payload::PluginObject(v) => NewObject::PluginObject(v),
         Payload::Placeholder(_) => {
             return Err("placeholder objects cannot be created from commands".into());
         }
@@ -1626,6 +1638,7 @@ impl Session {
                 name,
                 from,
                 to,
+                direction,
                 label,
                 style,
                 as_ref,
@@ -1635,6 +1648,9 @@ impl Session {
                 let mut flow = Flow::new(start, end);
                 if let Some(style) = style {
                     crate::io_flow::apply_style_json(&mut flow, style)?;
+                }
+                if let Some(direction) = direction {
+                    flow.set_direction(direction);
                 }
                 if label.is_some() {
                     flow.set_label(label.as_deref());
@@ -2956,6 +2972,23 @@ impl Session {
                     OpResult::Rejected(r) => Err(format!("reorder_blend_layer rejected: {r:?}")),
                 }
             }
+            Command::SetComicPanelFill { key, leaf_id, fill } => {
+                let id = require_object(self, &key, aliases)?;
+                let Some(Payload::ComicGrid(mut grid)) = self.document().object_payload(id) else {
+                    return Err(format!("object `{key}` is not a comic_grid"));
+                };
+                if !grid.set_leaf_fill(leaf_id, fill) {
+                    return Err(format!("comic_grid `{key}` has no panel leaf `{leaf_id}`"));
+                }
+                match self.exec(crate::ops::SetComicGrid {
+                    id,
+                    grid,
+                    coalesce: false,
+                }) {
+                    OpResult::Done(()) => Ok(CommandResult::Ok),
+                    OpResult::Rejected(r) => Err(format!("set_comic_panel_fill rejected: {r:?}")),
+                }
+            }
         }
     }
 }
@@ -3183,6 +3216,83 @@ mod tests {
         assert!(report.items.iter().any(|i| i.kind == "comic_grid"));
         assert!(report.items.iter().any(|i| i.kind == "image"));
         assert!(report.items.iter().any(|i| i.kind == "svg"));
+    }
+
+    #[test]
+    fn set_comic_panel_fill_and_add_object_with_leaf_fill() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let red = Rgba::new(0.9, 0.1, 0.2, 1.0);
+        let blue = Rgba::new(0.1, 0.3, 0.95, 1.0);
+        let base = Rgba::new(1.0, 1.0, 1.0, 1.0);
+
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_object",
+                "name": "Comic",
+                "kind": "comic_grid",
+                "data": {
+                    "fill": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 },
+                    "root": {
+                        "type": "cut",
+                        "id": 1,
+                        "vertical": true,
+                        "angle_deg": 0.0,
+                        "t": 0.5,
+                        "left": { "type": "leaf", "id": 2, "fill": { "r": 0.9, "g": 0.1, "b": 0.2, "a": 1.0 } },
+                        "right": { "type": "leaf", "id": 3 }
+                    },
+                    "next_node_id": 4
+                },
+                "as": "comic"
+            },
+            {
+                "cmd": "set_comic_panel_fill",
+                "key": "$comic",
+                "leaf_id": 3,
+                "fill": { "r": 0.1, "g": 0.3, "b": 0.95, "a": 1.0 }
+            }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).unwrap();
+        assert_eq!(results.len(), 2);
+
+        let comic_id = session.document().objects_by_name("Comic")[0];
+        let Payload::ComicGrid(grid) = session.document().object_payload(comic_id).unwrap() else {
+            panic!("expected comic grid");
+        };
+        assert_eq!(grid.leaf_fill(2), Some(red));
+        assert_eq!(grid.leaf_fill(3), Some(blue));
+
+        // Undo restores leaf 3 back to None (inheriting grid.fill).
+        assert!(session.undo());
+        let Payload::ComicGrid(undone) = session.document().object_payload(comic_id).unwrap()
+        else {
+            panic!("expected comic grid");
+        };
+        assert_eq!(undone.leaf_fill(2), Some(red));
+        assert_eq!(undone.leaf_fill(3), None);
+        assert_eq!(undone.effective_leaf_fill(3), base);
+
+        // Redo reapplies leaf 3 blue, then clear with null/omitted fill.
+        assert!(session.redo());
+        let real_key = key_for_id(&session, comic_id);
+        let clear_cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "set_comic_panel_fill", "key": real_key, "leaf_id": 3, "fill": null }
+        ]))
+        .unwrap();
+        session.dispatch_batch(clear_cmds).unwrap();
+        let Payload::ComicGrid(cleared) = session.document().object_payload(comic_id).unwrap()
+        else {
+            panic!("expected comic grid");
+        };
+        assert_eq!(cleared.leaf_fill(3), None);
+
+        // Invalid leaf_id returns an error.
+        let bad_cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "set_comic_panel_fill", "key": real_key, "leaf_id": 999, "fill": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+        ]))
+        .unwrap();
+        assert!(session.dispatch_batch(bad_cmds).is_err());
     }
 
     #[test]
@@ -3702,7 +3812,7 @@ mod tests {
                 "style": { "stroke_width": 3, "stroke_dashed": true },
                 "as": "f"
             },
-            { "cmd": "add_flow", "from": { "key": "$login" }, "to": { "point": [100, 400] }, "as": "loose" }
+            { "cmd": "add_flow", "from": { "key": "$login" }, "to": { "point": [100, 400] }, "direction": "both", "as": "loose" }
         ]))
         .unwrap();
         let results = session.dispatch_batch(batch).unwrap();
@@ -3713,9 +3823,12 @@ mod tests {
         let flows = crate::schema::inspect_flows(session.document());
         assert_eq!(flows.len(), 2);
         assert_eq!(flows[0].label.as_deref(), Some("calls"));
+        assert_eq!(flows[0].direction, "forward");
+        assert_eq!(flows[1].direction, "both");
         let text = crate::schema::flows_text(&flows);
         assert!(text.contains("\"calls\""), "{text}");
         assert!(text.contains(".E -->"), "{text}");
+        assert!(text.contains("<->"), "{text}");
         assert!(text.contains("@(0.32,0.61) \"Submit button\""), "{text}");
         assert!(text.contains("(100,400)"), "{text}");
 

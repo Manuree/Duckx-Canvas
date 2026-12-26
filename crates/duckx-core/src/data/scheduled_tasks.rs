@@ -189,7 +189,7 @@ impl ScheduledTasks {
     pub const DEFAULT_ROW_HEIGHT: f32 = 36.0;
     pub const DEFAULT_LABEL_COL_WIDTH: f32 = 140.0;
     pub const DEFAULT_SCROLLBAR_HEIGHT: f32 = 8.0;
-    pub const DEFAULT_CORNER_RADIUS: f32 = 12.0;
+    pub const DEFAULT_CORNER_RADIUS: f32 = 10.0;
     pub const DEFAULT_TITLE_FONT_SIZE: f32 = 14.0;
     pub const DEFAULT_SMALL_FONT_SIZE: f32 = 11.0;
     pub const COLLAPSED_ZOOM_THRESHOLD: f32 = 0.3;

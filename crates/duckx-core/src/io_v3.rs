@@ -159,7 +159,7 @@ pub(crate) fn sanitize_slug(name: &str) -> String {
         .filter(|(stem, ext)| {
             !stem.is_empty()
                 && !ext.is_empty()
-                && ext.len() <= 8
+                && ext.len() <= 12
                 && ext.chars().all(|c| c.is_ascii_alphanumeric())
         })
         .map(|(stem, _)| stem)
@@ -257,7 +257,7 @@ fn parse_stored_blob_filename(filename: &str) -> Result<(String, String), IoErro
     let Some((stem, ext)) = filename.rsplit_once('.') else {
         return Err(IoError::Invalid("bad asset name"));
     };
-    if ext.is_empty() || ext.len() > 8 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if ext.is_empty() || ext.len() > 12 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(IoError::Invalid("bad asset name"));
     }
     let short = if let Some((_, suffix)) = stem.rsplit_once('_') {
@@ -533,10 +533,34 @@ struct AssetCatalog {
     cache: Vec<(String, Arc<[u8]>)>,
 }
 
+fn doc_asset_extension(filename: &str, fallback: &str) -> String {
+    if let Some((_, ext)) = filename.trim().rsplit_once('.') {
+        let lower = ext.to_ascii_lowercase();
+        if !lower.is_empty() && lower.len() <= 12 && lower.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return lower;
+        }
+    }
+    fallback.to_string()
+}
+
+fn object_slug_source<'a>(kind: &str, name: &'a str, data: &'a serde_json::Value) -> &'a str {
+    if matches!(kind, "code_block" | "markdown")
+        && let Some(filename) = data
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+    {
+        return filename;
+    }
+    name
+}
+
 fn catalog_assets(document: &Document) -> AssetCatalog {
     let mut live_assets: HashSet<AssetId> = HashSet::new();
     let mut cache_only: HashSet<AssetId> = HashSet::new();
     let mut slug_for: HashMap<AssetId, String> = HashMap::new();
+    let mut doc_blobs: HashMap<AssetId, (String, Arc<[u8]>)> = HashMap::new();
 
     for (obj_id, object) in document.iter_objects() {
         let Some(payload) = document.payload(object.payload()) else {
@@ -548,6 +572,42 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
                 .entry(id)
                 .or_insert_with(|| sanitize_slug(&slug_source_for_asset(document, obj_id)));
         });
+        match &payload {
+            Payload::CodeBlock(code) => {
+                let bytes: Arc<[u8]> = Arc::from(code.code.as_bytes());
+                let id = content_digest(&bytes);
+                let slug_src = if !code.filename.trim().is_empty() {
+                    code.filename.as_ref()
+                } else {
+                    object.name()
+                };
+                let ext = doc_asset_extension(
+                    code.filename.as_ref(),
+                    crate::data::code_extension_for_language(code.language.as_ref()),
+                );
+                live_assets.insert(id);
+                slug_for
+                    .entry(id)
+                    .or_insert_with(|| sanitize_slug(slug_src));
+                doc_blobs.entry(id).or_insert_with(|| (ext, bytes));
+            }
+            Payload::Markdown(md) => {
+                let bytes: Arc<[u8]> = Arc::from(md.markdown.as_bytes());
+                let id = content_digest(&bytes);
+                let slug_src = if !md.filename.trim().is_empty() {
+                    md.filename.as_ref()
+                } else {
+                    object.name()
+                };
+                let ext = doc_asset_extension(md.filename.as_ref(), "md");
+                live_assets.insert(id);
+                slug_for
+                    .entry(id)
+                    .or_insert_with(|| sanitize_slug(slug_src));
+                doc_blobs.entry(id).or_insert_with(|| (ext, bytes));
+            }
+            _ => {}
+        }
         if matches!(payload, Payload::Node(node) if node.kind() == NodeKind::ImageOutput)
             && let Some(preview_asset) = document.output_preview(obj_id)
         {
@@ -580,17 +640,24 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
 
     let mut used_asset_names = HashSet::new();
     let mut assets_vec: Vec<(AssetId, String, Arc<[u8]>)> = Vec::new();
-    let mut live_sorted: Vec<_> = document
-        .assets()
-        .iter()
-        .filter(|(id, _)| live_assets.contains(id))
-        .collect();
-    live_sorted.sort_by_key(|(id, _)| id.as_bytes());
-    for (id, bytes) in live_sorted {
+    let mut live_list: Vec<(AssetId, String, Arc<[u8]>)> = Vec::new();
+    let mut seen_live: HashSet<AssetId> = HashSet::new();
+    for (id, bytes) in document.assets().iter() {
+        if live_assets.contains(&id) && seen_live.insert(id) {
+            live_list.push((id, asset_extension(bytes).to_string(), Arc::clone(bytes)));
+        }
+    }
+    for (id, (ext, bytes)) in doc_blobs {
+        if live_assets.contains(&id) && seen_live.insert(id) {
+            live_list.push((id, ext, bytes));
+        }
+    }
+    live_list.sort_by_key(|(id, _, _)| id.as_bytes());
+    for (id, ext, bytes) in live_list {
         let slug = slug_for.get(&id).cloned().unwrap_or_default();
-        let name = unique_blob_filename(&slug, id, asset_extension(bytes), &mut used_asset_names)
+        let name = unique_blob_filename(&slug, id, &ext, &mut used_asset_names)
             .expect("asset digest is unique");
-        assets_vec.push((id, name, Arc::clone(bytes)));
+        assets_vec.push((id, name, bytes));
     }
 
     let mut used_cache_names = HashSet::new();
@@ -658,6 +725,11 @@ fn serialize_object(
         payload,
         Payload::Image(_) | Payload::AnimatedImage(_) | Payload::Svg(_)
     );
+    let doc_filename: Option<String> = match &payload {
+        Payload::CodeBlock(code) => Some(code.filename.to_string()),
+        Payload::Markdown(md) => Some(md.filename.to_string()),
+        _ => None,
+    };
     let mut fp = FilePayload::from(payload);
     match &mut fp {
         FilePayload::Image { asset, .. }
@@ -673,6 +745,22 @@ fn serialize_object(
                 && let Some(missing) = document.missing_asset_alias(aid)
             {
                 *asset = missing.to_string();
+            }
+        }
+        FilePayload::CodeBlock { code, asset, .. } => {
+            let aid = content_digest(code.as_bytes());
+            if let Some(filename) = asset_filenames.get(&aid) {
+                *asset = Some(filename.clone());
+                code.clear();
+            }
+        }
+        FilePayload::Markdown {
+            markdown, asset, ..
+        } => {
+            let aid = content_digest(markdown.as_bytes());
+            if let Some(filename) = asset_filenames.get(&aid) {
+                *asset = Some(filename.clone());
+                markdown.clear();
             }
         }
         FilePayload::ComicGrid { root, .. } => {
@@ -713,8 +801,12 @@ fn serialize_object(
     };
     let original_name = {
         let stored = object.original_name();
-        if stored.is_empty() && is_image_or_svg {
-            object.name().to_string()
+        if stored.is_empty() && (is_image_or_svg || doc_filename.is_some()) {
+            if let Some(fname) = doc_filename.filter(|s| !s.trim().is_empty()) {
+                fname
+            } else {
+                object.name().to_string()
+            }
         } else {
             stored.to_string()
         }
@@ -796,7 +888,9 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
                     continue;
                 }
                 if let Some(serialized) = serialize_object(document, id, &catalog.filenames, true) {
-                    let slug = sanitize_slug(&serialized.name);
+                    let slug_src =
+                        object_slug_source(&serialized.kind, &serialized.name, &serialized.data);
+                    let slug = sanitize_slug(slug_src);
                     let path = object_filename(&serialized.kind, &slug, &serialized.key);
                     objects.push((path, serialized));
                     top_level_order.push(object.key().to_string());
@@ -1200,6 +1294,34 @@ fn read_v3_archive_strict(
                     .copied()
                     .ok_or(IoError::Invalid("missing asset"))?;
                 *asset = id.to_string();
+            }
+            FilePayload::CodeBlock { code, asset, .. } => {
+                if let Some(asset_name) = asset.as_deref() {
+                    let id = blobs_by_filename
+                        .get(asset_name)
+                        .copied()
+                        .ok_or(IoError::Invalid("missing asset"))?;
+                    let bytes = blobs_by_id
+                        .get(&id)
+                        .ok_or(IoError::Invalid("missing asset"))?;
+                    *code = String::from_utf8_lossy(bytes).into_owned();
+                    used_assets.insert(id);
+                }
+            }
+            FilePayload::Markdown {
+                markdown, asset, ..
+            } => {
+                if let Some(asset_name) = asset.as_deref() {
+                    let id = blobs_by_filename
+                        .get(asset_name)
+                        .copied()
+                        .ok_or(IoError::Invalid("missing asset"))?;
+                    let bytes = blobs_by_id
+                        .get(&id)
+                        .ok_or(IoError::Invalid("missing asset"))?;
+                    *markdown = String::from_utf8_lossy(bytes).into_owned();
+                    used_assets.insert(id);
+                }
             }
             FilePayload::ComicGrid { root, .. } => {
                 rewrite_comic_node_assets_from_v2(root, &blobs_by_filename)?;

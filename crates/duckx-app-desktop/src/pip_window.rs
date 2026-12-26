@@ -1009,7 +1009,7 @@ impl Render for PipWindow {
                             .on_click({
                                 let view = view.clone();
                                 move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
+                                    view.update(cx, |this, cx| {
                                         this.toggle_mirror(window, cx);
                                         cx.notify();
                                     });
@@ -1026,7 +1026,7 @@ impl Render for PipWindow {
                             .on_click({
                                 let view = view.clone();
                                 move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
+                                    view.update(cx, |this, cx| {
                                         this.set_locked(true, window, cx);
                                         this.sync_state_to_editor(window, Some(true), cx);
                                     });
@@ -1042,7 +1042,7 @@ impl Render for PipWindow {
                             .on_click({
                                 let view = view.clone();
                                 move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
+                                    view.update(cx, |this, cx| {
                                         this.reset(window, cx);
                                         this.sync_state_to_editor(window, None, cx);
                                     });
@@ -1058,7 +1058,7 @@ impl Render for PipWindow {
                     .tooltip("Close PIP")
                     .tooltip_shortcut("Esc")
                     .on_click(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
+                        view.update(cx, |this, cx| {
                             this.request_close(window, cx);
                         });
                     }),

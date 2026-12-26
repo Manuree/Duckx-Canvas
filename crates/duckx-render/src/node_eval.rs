@@ -286,6 +286,42 @@ impl NodeEvalSnapshot {
                                     && let Some(v2) = val.as_vec2()
                                 {
                                     vec2_inputs.insert(to_socket, v2);
+                                    if is_custom {
+                                        custom_inputs.insert(
+                                            to_socket,
+                                            CustomSocketValue::Json(serde_json::json!([v2.0, v2.1])),
+                                        );
+                                    }
+                                }
+                            }
+                            SocketType::Color if is_custom => {
+                                if from_is_custom {
+                                    value_wires.push(ImageWire {
+                                        to_socket,
+                                        from_object,
+                                        from_socket,
+                                    });
+                                } else if let Some(val) =
+                                    extract_color_socket_json(doc, from_object)
+                                {
+                                    custom_inputs
+                                        .insert(to_socket, CustomSocketValue::Json(val));
+                                }
+                            }
+                            SocketType::Path | SocketType::Object | SocketType::Style
+                                if is_custom =>
+                            {
+                                if from_is_custom {
+                                    value_wires.push(ImageWire {
+                                        to_socket,
+                                        from_object,
+                                        from_socket,
+                                    });
+                                } else if let Some(val) =
+                                    extract_canvas_socket_json(doc, from_object, def.ty)
+                                {
+                                    custom_inputs
+                                        .insert(to_socket, CustomSocketValue::Json(val));
                                 }
                             }
                             SocketType::Text if is_custom => {
@@ -696,6 +732,19 @@ pub enum NodeEvalEvent {
         progress: f32,
         stage: String,
     },
+    Preview {
+        sink_id: ObjectId,
+        job_id: u64,
+        lane: NodeJobLane,
+        image: DecodedImage,
+    },
+    Log {
+        sink_id: ObjectId,
+        job_id: u64,
+        lane: NodeJobLane,
+        node_title: String,
+        message: String,
+    },
     Finished {
         sink_id: ObjectId,
         job_id: u64,
@@ -981,6 +1030,231 @@ pub struct CustomNodeEvalInput<'a> {
     pub cancel: &'a AtomicBool,
     /// Optional live progress reporter (`fraction: 0.0..=1.0`, `stage`).
     pub progress: Option<&'a (dyn Fn(f32, &str) + Send + Sync)>,
+    /// Optional live intermediate preview frame reporter (for `ctx.preview()`).
+    pub preview: Option<&'a (dyn Fn(&DecodedImage) + Send + Sync)>,
+    /// Optional live log message reporter (for `ctx.log()`).
+    pub log: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+}
+
+/// Evaluates a single [`NodeKind::Custom`] node (and any upstream custom/handle/lightweight
+/// inputs) directly without requiring an [`NodeKind::ImageOutput`] sink in the document.
+///
+/// Useful for Python add-on nodes whose outputs are `Text`, `Number`, `Bool`, `Handle`, `Vec2`,
+/// `Path`, `Object`, `Style`, or `Json`.
+pub fn eval_custom_node_blocking(
+    doc: &Document,
+    node_id: ObjectId,
+    executor: &dyn CustomNodeExecutor,
+) -> Result<Vec<(SocketKey, CustomSocketValue)>, String> {
+    let mut memo: HashMap<ObjectId, Vec<(SocketKey, CustomSocketValue)>> = HashMap::new();
+    let mut visiting: HashSet<ObjectId> = HashSet::new();
+    let cancel = AtomicBool::new(false);
+    eval_custom_node_recursive(doc, node_id, executor, &cancel, &mut memo, &mut visiting)
+}
+
+fn eval_custom_node_recursive(
+    doc: &Document,
+    node_id: ObjectId,
+    executor: &dyn CustomNodeExecutor,
+    cancel: &AtomicBool,
+    memo: &mut HashMap<ObjectId, Vec<(SocketKey, CustomSocketValue)>>,
+    visiting: &mut HashSet<ObjectId>,
+) -> Result<Vec<(SocketKey, CustomSocketValue)>, String> {
+    if let Some(cached) = memo.get(&node_id) {
+        return Ok(cached.clone());
+    }
+    if !visiting.insert(node_id) {
+        return Err("Cycle detected while evaluating custom node graph".to_string());
+    }
+    let Some(Payload::Node(node)) = doc.object_payload(node_id) else {
+        visiting.remove(&node_id);
+        return Err("Target object is not a node".to_string());
+    };
+    let duckx_core::NodeParams::Custom(custom) = &node.params else {
+        visiting.remove(&node_id);
+        return Err("Target node is not a custom plugin node".to_string());
+    };
+
+    let sockets = doc.object_sockets(node_id);
+    let mut values: HashMap<SocketKey, CustomSocketValue> = HashMap::new();
+    let mut images: HashMap<SocketKey, Arc<DecodedImage>> = HashMap::new();
+    let mut scalars: HashMap<SocketKey, f32> = HashMap::new();
+
+    for (to_socket, from_object, from_socket) in doc.input_feeds(node_id) {
+        let Some(def) = sockets
+            .iter()
+            .find(|d| d.key == to_socket && d.dir == SocketDir::In)
+        else {
+            continue;
+        };
+        let from_is_custom = matches!(
+            doc.object_payload(from_object),
+            Some(Payload::Node(n)) if n.kind() == NodeKind::Custom
+        );
+        if from_is_custom {
+            let upstream = eval_custom_node_recursive(doc, from_object, executor, cancel, memo, visiting)?;
+            if let Some((_, val)) = upstream.into_iter().find(|(k, _)| *k == from_socket) {
+                if let CustomSocketValue::Image(img) = &val {
+                    images.insert(to_socket, Arc::clone(img));
+                } else if let CustomSocketValue::Number(n) = &val {
+                    scalars.insert(to_socket, *n);
+                }
+                values.insert(to_socket, val);
+            }
+            continue;
+        }
+        match def.ty {
+            SocketType::Number => {
+                if let Some(n) = doc
+                    .eval_lightweight_output(from_object, from_socket)
+                    .and_then(|v| v.as_number())
+                {
+                    scalars.insert(to_socket, n);
+                    values.insert(to_socket, CustomSocketValue::Number(n));
+                }
+            }
+            SocketType::Bool => {
+                if let Some(duckx_core::ScalarValue::Bool(b)) =
+                    doc.eval_lightweight_output(from_object, from_socket)
+                {
+                    scalars.insert(to_socket, if b { 1.0 } else { 0.0 });
+                    values.insert(to_socket, CustomSocketValue::Bool(b));
+                }
+            }
+            SocketType::Text => {
+                if let Some(duckx_core::ScalarValue::Text(s)) =
+                    doc.eval_lightweight_output(from_object, from_socket)
+                {
+                    values.insert(to_socket, CustomSocketValue::Text(s));
+                }
+            }
+            SocketType::Vec2 => {
+                if let Some(v2) = doc
+                    .eval_lightweight_output(from_object, from_socket)
+                    .and_then(|v| v.as_vec2())
+                {
+                    values.insert(
+                        to_socket,
+                        CustomSocketValue::Json(serde_json::json!([v2.0, v2.1])),
+                    );
+                }
+            }
+            SocketType::Color => {
+                if let Some(val) = extract_color_socket_json(doc, from_object) {
+                    values.insert(to_socket, CustomSocketValue::Json(val));
+                }
+            }
+            SocketType::Path | SocketType::Object | SocketType::Style => {
+                if let Some(val) = extract_canvas_socket_json(doc, from_object, def.ty) {
+                    values.insert(to_socket, CustomSocketValue::Json(val));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let produced = executor.evaluate_hybrid(CustomNodeEvalInput {
+        node_id,
+        data: custom,
+        images: &images,
+        scalars: &scalars,
+        values: &values,
+        resolution: EvalResolution::Full,
+        cancel,
+        progress: None,
+        preview: None,
+        log: None,
+    });
+    visiting.remove(&node_id);
+    let out = produced?;
+    memo.insert(node_id, out.clone());
+    Ok(out)
+}
+
+fn extract_color_socket_json(doc: &Document, object_id: ObjectId) -> Option<serde_json::Value> {
+    let payload = doc.object_payload(object_id)?;
+    match payload {
+        Payload::Node(n) => match &n.params {
+            duckx_core::NodeParams::Color { r, g, b, a, .. } => {
+                Some(serde_json::json!([r, g, b, a]))
+            }
+            _ => None,
+        },
+        Payload::Path(p) => p.fill.map(|c| serde_json::json!([c.r, c.g, c.b, c.a])),
+        Payload::Frame(f) => Some(serde_json::json!([f.fill.r, f.fill.g, f.fill.b, f.fill.a])),
+        Payload::Text(t) => Some(serde_json::json!([t.color.r, t.color.g, t.color.b, t.color.a])),
+        _ => None,
+    }
+}
+
+fn extract_canvas_socket_json(
+    doc: &Document,
+    object_id: ObjectId,
+    ty: SocketType,
+) -> Option<serde_json::Value> {
+    let obj = doc.object(object_id)?;
+    let payload = doc.object_payload(object_id)?;
+    let size = payload.size();
+    match ty {
+        SocketType::Object => Some(serde_json::json!({
+            "key": obj.key(),
+            "name": obj.name(),
+            "kind": duckx_core::schema::payload_kind(&payload),
+            "size": [size.x, size.y],
+        })),
+        SocketType::Path => {
+            if let Payload::Path(p) = &payload {
+                let point_count: usize = p
+                    .geometry
+                    .subpaths
+                    .iter()
+                    .map(|sp| sp.points.len())
+                    .sum();
+                let closed = p.geometry.subpaths.iter().all(|sp| sp.closed);
+                Some(serde_json::json!({
+                    "key": obj.key(),
+                    "name": obj.name(),
+                    "width": size.x,
+                    "height": size.y,
+                    "closed": closed,
+                    "subpath_count": p.geometry.subpaths.len(),
+                    "point_count": point_count,
+                    "fill": p.fill.map(|c| [c.r, c.g, c.b, c.a]),
+                    "stroke": [p.stroke.r, p.stroke.g, p.stroke.b, p.stroke.a],
+                    "stroke_width": p.stroke_width,
+                }))
+            } else {
+                Some(serde_json::json!({
+                    "key": obj.key(),
+                    "name": obj.name(),
+                    "width": size.x,
+                    "height": size.y,
+                }))
+            }
+        }
+        SocketType::Style => match &payload {
+            Payload::Path(p) => Some(serde_json::json!({
+                "fill": p.fill.map(|c| [c.r, c.g, c.b, c.a]),
+                "stroke": [p.stroke.r, p.stroke.g, p.stroke.b, p.stroke.a],
+                "stroke_width": p.stroke_width,
+                "corner_radius": p.corner_radius,
+            })),
+            Payload::Frame(f) => Some(serde_json::json!({
+                "fill": [f.fill.r, f.fill.g, f.fill.b, f.fill.a],
+                "stroke": [f.stroke.r, f.stroke.g, f.stroke.b, f.stroke.a],
+                "stroke_width": f.stroke_width,
+                "corner_radius": f.corner_radius,
+            })),
+            Payload::Text(t) => Some(serde_json::json!({
+                "color": [t.color.r, t.color.g, t.color.b, t.color.a],
+                "fill": [t.fill.r, t.fill.g, t.fill.b, t.fill.a],
+                "font_size": t.font_size,
+                "line_height": t.line_height,
+            })),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Pluggable evaluator for [`NodeParams::Custom`] nodes.
@@ -1074,6 +1348,7 @@ impl NodeEvalEngine {
             let tx = self.tx.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("duckx-node-eval-{idx}"))
+                .stack_size(4 * 1024 * 1024)
                 .spawn(move || worker_loop(&shared, &cache, &custom_executor, &tx))
                 .expect("spawn node eval worker");
             self.workers.push(handle);
@@ -1223,7 +1498,9 @@ impl NodeEvalEngine {
                         self.active_cancels.remove(&(*sink_id, *lane));
                     }
                 }
-                NodeEvalEvent::Progress { .. } => {}
+                NodeEvalEvent::Progress { .. }
+                | NodeEvalEvent::Preview { .. }
+                | NodeEvalEvent::Log { .. } => {}
             }
             out.push(ev);
         }
@@ -1281,12 +1558,8 @@ fn worker_loop(
         }
 
         let started = Instant::now();
-        // Load the flag after the job returns. A parameter edit can set it while
-        // this worker is already on an error path (`No image connected`, and similar).
-        let cancel = job.cancel.load(Ordering::Relaxed);
         let executor = custom_executor.lock().ok().and_then(|g| g.clone());
-        match classify_terminal(
-            cancel,
+        let eval_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute_snapshot_with_epoch_retry(
                 &job.snapshot,
                 job.lane,
@@ -1294,8 +1567,18 @@ fn worker_loop(
                 cache,
                 executor.as_deref(),
                 Some((tx, job.job_id)),
-            ),
-        ) {
+            )
+        }))
+        .unwrap_or_else(|_| {
+            Err(EvalFailure {
+                node_id: Some(job.snapshot.sink_id),
+                message: "Node evaluation panicked".to_string(),
+            })
+        });
+        // Load the flag after the job returns. A parameter edit can set it while
+        // this worker is already on an error path (`No image connected`, and similar).
+        let cancel = job.cancel.load(Ordering::Relaxed);
+        match classify_terminal(cancel, eval_result) {
             Ok(Some((image, full_dims, bgra, encoded_asset, preview_cache, saved_path, node_telemetry))) => {
                 let _ = tx.send(NodeEvalEvent::Finished {
                     sink_id: job.snapshot.sink_id,
@@ -1933,6 +2216,35 @@ fn execute_snapshot_inner(
                     let progress_ref: Option<&(dyn Fn(f32, &str) + Send + Sync)> = progress_cb
                         .as_ref()
                         .map(|f| f as &(dyn Fn(f32, &str) + Send + Sync));
+                    let preview_cb = progress.map(|(tx, job_id)| {
+                        let tx = tx.clone();
+                        move |img: &DecodedImage| {
+                            let _ = tx.send(NodeEvalEvent::Preview {
+                                sink_id,
+                                job_id,
+                                lane,
+                                image: img.clone(),
+                            });
+                        }
+                    });
+                    let preview_ref: Option<&(dyn Fn(&DecodedImage) + Send + Sync)> = preview_cb
+                        .as_ref()
+                        .map(|f| f as &(dyn Fn(&DecodedImage) + Send + Sync));
+                    let log_cb = progress.map(|(tx, job_id)| {
+                        let tx = tx.clone();
+                        let title = node_title.clone();
+                        move |msg: &str| {
+                            let _ = tx.send(NodeEvalEvent::Log {
+                                sink_id,
+                                job_id,
+                                lane,
+                                node_title: title.clone(),
+                                message: msg.to_string(),
+                            });
+                        }
+                    });
+                    let log_ref: Option<&(dyn Fn(&str) + Send + Sync)> =
+                        log_cb.as_ref().map(|f| f as &(dyn Fn(&str) + Send + Sync));
 
                     let produced = executor
                         .evaluate_hybrid(CustomNodeEvalInput {
@@ -1944,6 +2256,8 @@ fn execute_snapshot_inner(
                             resolution: snap.resolution,
                             cancel,
                             progress: progress_ref,
+                            preview: preview_ref,
+                            log: log_ref,
                         })
                         .map_err(|msg| EvalFailure::at(node.id, msg))?;
                     if cancel.load(Ordering::Relaxed) {
@@ -4416,6 +4730,7 @@ mod tests {
                         NodeEvalEvent::Finished { image, .. } => return (image, stages),
                         NodeEvalEvent::Failed { error, .. } => panic!("eval failed: {error}"),
                         NodeEvalEvent::Cancelled { .. } => panic!("unexpected cancel"),
+                        NodeEvalEvent::Preview { .. } | NodeEvalEvent::Log { .. } => {}
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4601,7 +4916,9 @@ mod tests {
                         NodeEvalEvent::Finished { image, .. } => return image,
                         NodeEvalEvent::Failed { error, .. } => panic!("eval failed: {error}"),
                         NodeEvalEvent::Cancelled { .. } => panic!("unexpected cancel"),
-                        NodeEvalEvent::Progress { .. } => {}
+                        NodeEvalEvent::Progress { .. }
+                        | NodeEvalEvent::Preview { .. }
+                        | NodeEvalEvent::Log { .. } => {}
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -5995,5 +6312,106 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn eval_custom_node_blocking_supports_non_image_sink_and_extended_sockets() {
+        struct EchoExec;
+        impl CustomNodeExecutor for EchoExec {
+            fn evaluate(
+                &self,
+                _input: CustomNodeEvalInput<'_>,
+            ) -> Result<Vec<(SocketKey, Arc<DecodedImage>)>, String> {
+                Ok(Vec::new())
+            }
+            fn evaluate_hybrid(
+                &self,
+                input: CustomNodeEvalInput<'_>,
+            ) -> Result<Vec<(SocketKey, CustomSocketValue)>, String> {
+                let path_ok = matches!(input.values.get(&SocketKey::PATH), Some(CustomSocketValue::Json(v)) if v["point_count"].as_u64() == Some(4));
+                let obj_ok = matches!(input.values.get(&SocketKey::OBJECT), Some(CustomSocketValue::Json(v)) if v["kind"] == "path");
+                let num = input.scalars.get(&SocketKey::VALUE).copied().unwrap_or(0.0);
+                Ok(vec![
+                    (
+                        SocketKey::TEXT,
+                        CustomSocketValue::Text(format!("path={path_ok},obj={obj_ok},num={num}")),
+                    ),
+                    (SocketKey::RESULT, CustomSocketValue::Number(num * 2.0)),
+                ])
+            }
+        }
+
+        let mut doc = Document::new();
+        let rect = doc
+            .add_path(
+                "Box",
+                duckx_core::VectorPath::rectangle(100.0, 50.0, 0.0),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let val_node = doc
+            .add_node(
+                "Val",
+                NodePayload::from_params(NodeParams::Value { value: 7.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let sock = |key, ty, dir| duckx_core::SocketDef {
+            key,
+            ty,
+            dir,
+            multi: false,
+            mask: false,
+            handle_tag: None,
+        };
+        let custom = NodePayload::from_params(
+            NodeParams::Custom(CustomNodeData {
+                type_id: "test.inspector".into(),
+                plugin_id: "test".into(),
+                plugin_name: "Test".into(),
+                title: "Inspector".into(),
+                schema_version: 1,
+                sockets: vec![
+                    sock(SocketKey::PATH, SocketType::Path, SocketDir::In),
+                    sock(SocketKey::OBJECT, SocketType::Object, SocketDir::In),
+                    sock(SocketKey::VALUE, SocketType::Number, SocketDir::In),
+                    sock(SocketKey::TEXT, SocketType::Text, SocketDir::Out),
+                    sock(SocketKey::RESULT, SocketType::Number, SocketDir::Out),
+                ],
+                param_defs: Vec::new(),
+                params: serde_json::json!({}),
+            }),
+            false,
+        );
+        let custom_id = doc
+            .add_node("Inspector", custom, Transform2D::IDENTITY, None)
+            .unwrap();
+
+        doc.connect(rect, SocketKey::PATH, custom_id, SocketKey::PATH)
+            .unwrap();
+        doc.connect(rect, SocketKey::OBJECT, custom_id, SocketKey::OBJECT)
+            .unwrap();
+        doc.connect(val_node, SocketKey::VALUE, custom_id, SocketKey::VALUE)
+            .unwrap();
+
+        let outputs = eval_custom_node_blocking(&doc, custom_id, &EchoExec).unwrap();
+        let text = outputs
+            .iter()
+            .find(|(k, _)| *k == SocketKey::TEXT)
+            .and_then(|(_, v)| match v {
+                CustomSocketValue::Text(s) => Some(s.as_str()),
+                _ => None,
+            });
+        let num = outputs
+            .iter()
+            .find(|(k, _)| *k == SocketKey::RESULT)
+            .and_then(|(_, v)| match v {
+                CustomSocketValue::Number(n) => Some(*n),
+                _ => None,
+            });
+        assert_eq!(text, Some("path=true,obj=true,num=7"));
+        assert_eq!(num, Some(14.0));
     }
 }

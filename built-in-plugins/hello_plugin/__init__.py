@@ -192,7 +192,7 @@ class HelloOcr(duckx.Tool):
 
 
 class HelloCard(duckx.Object):
-    """Preview example of a custom Canvas Object (not rendered on canvas yet)."""
+    """Custom Canvas Object returning a clean inline SVG card."""
 
     id = "demo.hello.card"
     title = "Hello Card"
@@ -200,11 +200,33 @@ class HelloCard(duckx.Object):
     default_size = (240, 120)
     params = [
         duckx.String("label", label="Label", default="Hello Duckx"),
+        duckx.Color("accent", label="Accent", default=(59, 130, 246)),
     ]
 
-    def render(self, ctx: duckx.Context, label: str = "Hello Duckx"):
-        # Future API: return custom draw primitives / SVG / bitmap for the canvas.
-        pass
+    def render(
+        self,
+        ctx: duckx.Context,
+        label: str = "Hello Duckx",
+        accent=(59, 130, 246),
+        width: float = 240,
+        height: float = 120,
+    ):
+        from html import escape
+
+        w = max(24, int(round(float(width))))
+        h = max(24, int(round(float(height))))
+        r, g, b = (int(accent[0]), int(accent[1]), int(accent[2])) if isinstance(accent, (list, tuple)) and len(accent) >= 3 else (59, 130, 246)
+        hex_accent = f"#{r:02x}{g:02x}{b:02x}"
+        safe_label = escape(str(label or "Hello Duckx"))
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+            f'<rect x="1" y="1" width="{w - 2}" height="{h - 2}" rx="12" fill="#ffffff" stroke="{hex_accent}" stroke-width="2"/>'
+            f'<rect x="1" y="1" width="{w - 2}" height="8" rx="4" fill="{hex_accent}"/>'
+            f'<text x="{w / 2:.1f}" y="{h / 2 + 6:.1f}" font-family="sans-serif" font-size="16" font-weight="600" '
+            f'fill="#111827" text-anchor="middle">{safe_label}</text>'
+            f'</svg>'
+        )
+        return {"svg": svg}
 
 
 # ---------------------------------------------------------------------------

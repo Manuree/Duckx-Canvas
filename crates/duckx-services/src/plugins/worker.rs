@@ -486,6 +486,21 @@ impl PythonWorker {
         )
     }
 
+    /// Executes a registered `duckx.Object` subclass's `render()` method by `type_id`.
+    pub fn execute_object<F>(
+        &self,
+        type_id: &str,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<serde_json::Value, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        self.execute_inner("object", type_id, inputs, params, cancel_flag, on_event)
+    }
+
     fn execute_inner<F>(
         &self,
         kind: &str,

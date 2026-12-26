@@ -7,6 +7,7 @@ mod ascii;
 mod bento_clipboard;
 mod crop;
 mod custom_png_ui;
+mod custom_svg_actions;
 mod custom_svg_ui;
 mod dialogs;
 mod dimensions;
@@ -18,7 +19,7 @@ mod flow;
 mod focus;
 mod frame;
 mod frame_sync;
-mod group_layers;
+pub(crate) mod group_layers;
 mod helpers;
 mod image_save;
 mod inline_edit;
@@ -38,6 +39,8 @@ mod path_transform;
 mod package_recovery;
 mod pip;
 mod place_search;
+mod plugin_objects;
+mod plugin_tools;
 mod python_executor;
 pub(crate) mod rasterize;
 mod rect_from_bounds;
@@ -1173,6 +1176,8 @@ pub struct Editor {
     flips: flip::FlipRuntime,
     rasterize: rasterize::RasterizeRuntime,
     text_extract: text_extract::TextExtractRuntime,
+    plugin_tools: plugin_tools::PluginToolRuntime,
+    plugin_objects: plugin_objects::PluginObjectsRuntime,
     image_saves: image_save::ImageSaveRuntime,
     pub(crate) focus: FocusHandle,
     pub(crate) doc_io: DocumentIoState,
@@ -1262,6 +1267,8 @@ impl Editor {
             flips: flip::FlipRuntime::default(),
             rasterize: rasterize::RasterizeRuntime::default(),
             text_extract: text_extract::TextExtractRuntime::default(),
+            plugin_tools: plugin_tools::PluginToolRuntime::default(),
+            plugin_objects: plugin_objects::PluginObjectsRuntime::default(),
             image_saves: image_save::ImageSaveRuntime::default(),
             focus: cx.focus_handle(),
             doc_io: DocumentIoState::new(initial_path),
@@ -1302,7 +1309,7 @@ impl Editor {
             embed_link: embed_link::EmbedLinkUiState::new(cx.focus_handle()),
             dimension_linked: false,
             align: align::AlignUiState::default(),
-            group_layers: group_layers::GroupLayersState::default(),
+            group_layers: group_layers::GroupLayersState::new(cx.focus_handle()),
             package_recovery: package_recovery::PackageRecoveryState::default(),
             node_group_ui: node_group_ui::NodeGroupUiState::default(),
             render_sync: RenderSyncCache::default(),
@@ -1577,6 +1584,8 @@ impl Editor {
         self.cancel_flips();
         self.rasterize.cancel();
         self.cancel_text_extractions();
+        self.cancel_plugin_tools();
+        self.plugin_objects.reset();
         self.text_translate.reset();
         self.snap.reset();
         self.group_layers.reset();
@@ -1920,6 +1929,7 @@ impl Editor {
             TaskKind::AiRequest => {
                 self.cancel_text_translation_task(task_id);
                 self.cancel_text_extraction_task(task_id);
+                self.cancel_plugin_tool_task(task_id);
             }
             TaskKind::ImageImport | TaskKind::DocumentIo => {}
         }

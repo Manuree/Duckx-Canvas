@@ -9,16 +9,108 @@ use super::{NodeScopeTelemetry, STRIP_ROWS};
 use crate::decode::DecodedImage;
 
 #[inline]
-fn log_expose(hit: f32, ref_scale: f32) -> f32 {
-    if hit <= 0.001 {
+fn smooth_expose(hit: f32, ref_scale: f32, gain: f32) -> f32 {
+    if hit <= 1e-4 {
         return 0.0;
     }
-    let norm = (1.0 + (hit / ref_scale.max(0.001)) * 6.0).ln() / (1.0 + 6.0_f32).ln();
-    let v = norm.clamp(0.0, 1.0);
-    if v > 0.01 {
-        (0.10 + v * 0.90).clamp(0.0, 1.0)
+    let x = hit / ref_scale.max(1e-4);
+    let norm = (1.0 + x * gain).ln() / (1.0 + gain).ln();
+    norm.clamp(0.0, 1.0).powf(0.82)
+}
+
+#[inline]
+fn hash_dither(x: u32, y: u32, salt: u32) -> f32 {
+    let mut h = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263))
+        .wrapping_add(salt.wrapping_mul(2_246_822_519));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    ((h as f32) / (u32::MAX as f32)) - 0.5
+}
+
+/// Lightweight 3-tap separable `[0.25, 0.50, 0.25]` phosphor bloom added on top of `rgb`.
+fn apply_phosphor_bloom(rgb: &mut [u8], w: usize, h: usize, strength: f32) {
+    if w == 0 || h == 0 || strength <= 0.0 {
+        return;
+    }
+    let mut tmp = vec![0.0_f32; w * h * 3];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let xl = x.saturating_sub(1);
+            let xr = (x + 1).min(w - 1);
+            let ol = (row + xl) * 3;
+            let oc = (row + x) * 3;
+            let or = (row + xr) * 3;
+            for c in 0..3 {
+                tmp[oc + c] =
+                    rgb[ol + c] as f32 * 0.25 + rgb[oc + c] as f32 * 0.50 + rgb[or + c] as f32 * 0.25;
+            }
+        }
+    }
+    for y in 0..h {
+        let yt = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yb = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            let ot = (yt + x) * 3;
+            let oc = (yc + x) * 3;
+            let ob = (yb + x) * 3;
+            for c in 0..3 {
+                let blur = tmp[ot + c] * 0.25 + tmp[oc + c] * 0.50 + tmp[ob + c] * 0.25;
+                let v = rgb[oc + c] as f32 + blur * strength;
+                rgb[oc + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn splat_pane_sample(
+    acc: &mut [f32],
+    sw: usize,
+    sh: usize,
+    pane_x_off: usize,
+    pane_w: usize,
+    src_w: u32,
+    ix: u32,
+    val: f32,
+) {
+    let sh_m1 = (sh - 1) as f32;
+    let fy = ((1.0 - val.clamp(0.0, 1.0)) * sh_m1).clamp(0.0, sh_m1);
+    let y0 = fy.floor() as usize;
+    let y1 = (y0 + 1).min(sh - 1);
+    let ty = fy - y0 as f32;
+    let wy0 = 1.0 - ty;
+    let wy1 = ty;
+
+    if (src_w as usize) < pane_w {
+        let c0 = ((ix as usize) * pane_w) / (src_w as usize);
+        let c1 = (((ix as usize + 1) * pane_w) / (src_w as usize))
+            .saturating_sub(1)
+            .max(c0)
+            .min(pane_w - 1);
+        let weight = 1.0 / (c1 - c0 + 1) as f32;
+        let r0 = y0 * sw + pane_x_off;
+        let r1 = y1 * sw + pane_x_off;
+        for c in c0..=c1 {
+            acc[r0 + c] += wy0 * weight;
+            acc[r1 + c] += wy1 * weight;
+        }
     } else {
-        v
+        let pw_m1 = (pane_w - 1) as f32;
+        let fx = ((ix as f32 / (src_w.max(1) as f32 - 1.0).max(1.0)) * pw_m1).clamp(0.0, pw_m1);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(pane_w - 1);
+        let tx = fx - x0 as f32;
+        let r0 = y0 * sw + pane_x_off;
+        let r1 = y1 * sw + pane_x_off;
+        acc[r0 + x0] += (1.0 - tx) * wy0;
+        acc[r0 + x1] += tx * wy0;
+        acc[r1 + x0] += (1.0 - tx) * wy1;
+        acc[r1 + x1] += tx * wy1;
     }
 }
 
@@ -73,14 +165,13 @@ pub fn compute_scope_telemetry(
     let (scope_w, scope_h, scope_rgb) = match mode {
         ScopeMode::Histogram => (0, 0, None),
         ScopeMode::Waveform => {
-            let (sw, sh) = (256u32, 128u32);
+            let (sw, sh) = (512u32, 256u32);
             let mut acc = vec![0.0_f32; (sw as usize) * (sh as usize)];
-            let target_samples = 65_536_f32;
-            let step = ((total as f32 / target_samples).max(1.0)).sqrt().floor().max(1.0) as u32;
-            let w_f = w.max(1) as f32;
-            let sw_m1 = (sw - 1) as f32;
-            let sh_m1 = (sh - 1) as f32;
-            let mut samples_per_col = 0.0_f32;
+            let step_x = (w / sw).max(1);
+            let sampled_cols = w.div_ceil(step_x).max(1);
+            let target_rows = (262_144 / sampled_cols).max(64);
+            let step_y = (h / target_rows).max(1);
+            let mut total_samples = 0.0_f32;
             let mut iy = 0u32;
             while iy < h {
                 if cancel.load(Ordering::Relaxed) {
@@ -94,46 +185,38 @@ pub fn compute_scope_telemetry(
                         + 0.7152 * img.rgba[idx + 1] as f32
                         + 0.0722 * img.rgba[idx + 2] as f32)
                         / 255.0;
-                    let sx = ((ix as f32 / w_f) * sw_m1)
-                        .round()
-                        .clamp(0.0, sw_m1) as usize;
-                    let fy = ((1.0 - l.clamp(0.0, 1.0)) * sh_m1).clamp(0.0, sh_m1);
-                    let y0 = fy.floor() as usize;
-                    let y1 = (y0 + 1).min((sh - 1) as usize);
-                    let frac = fy - y0 as f32;
-                    acc[y0 * sw as usize + sx] += 1.0 - frac;
-                    acc[y1 * sw as usize + sx] += frac;
-                    samples_per_col += 1.0;
-                    ix += step;
+                    splat_pane_sample(&mut acc, sw as usize, sh as usize, 0, sw as usize, w, ix, l);
+                    total_samples += 1.0;
+                    ix += step_x;
                 }
-                iy += step;
+                iy += step_y;
             }
-            let avg_col = (samples_per_col / sw as f32).max(1.0);
-            let ref_scale = (avg_col * 0.22).max(1.5);
+            let avg_col = (total_samples / sw as f32).max(1.0);
+            let ref_scale = (avg_col * 0.24).max(1.5);
             let mut rgb = vec![0u8; (sw as usize) * (sh as usize) * 3];
             for (i, &hit) in acc.iter().enumerate() {
-                if hit <= 0.001 {
+                if hit <= 1e-4 {
                     continue;
                 }
-                let v = log_expose(hit, ref_scale);
+                let v = smooth_expose(hit, ref_scale, 14.0);
                 let hot = v * v;
                 let o = i * 3;
-                rgb[o] = ((v * 205.0 + hot * 50.0).round().clamp(0.0, 255.0)) as u8;
-                rgb[o + 1] = ((v * 224.0 + hot * 31.0).round().clamp(0.0, 255.0)) as u8;
-                rgb[o + 2] = ((v * 242.0 + hot * 13.0).round().clamp(0.0, 255.0)) as u8;
+                rgb[o] = ((v * 206.0 + hot * 49.0).round().clamp(0.0, 255.0)) as u8;
+                rgb[o + 1] = ((v * 226.0 + hot * 29.0).round().clamp(0.0, 255.0)) as u8;
+                rgb[o + 2] = ((v * 244.0 + hot * 11.0).round().clamp(0.0, 255.0)) as u8;
             }
+            apply_phosphor_bloom(&mut rgb, sw as usize, sh as usize, 0.24);
             (sw, sh, Some(Arc::from(rgb)))
         }
         ScopeMode::Parade => {
-            let third = 86u32;
-            let (sw, sh) = (third * 3, 128u32);
+            let third = 172u32;
+            let (sw, sh) = (third * 3, 256u32);
             let mut acc = vec![0.0_f32; (sw as usize) * (sh as usize)];
-            let target_samples = 65_536_f32;
-            let step = ((total as f32 / target_samples).max(1.0)).sqrt().floor().max(1.0) as u32;
-            let w_f = w.max(1) as f32;
-            let t_m1 = (third - 1) as f32;
-            let sh_m1 = (sh - 1) as f32;
-            let mut samples_per_col = 0.0_f32;
+            let step_x = (w / third).max(1);
+            let sampled_cols = w.div_ceil(step_x).max(1);
+            let target_rows = (262_144 / sampled_cols).max(64);
+            let step_y = (h / target_rows).max(1);
+            let mut total_samples = 0.0_f32;
             let mut iy = 0u32;
             while iy < h {
                 if cancel.load(Ordering::Relaxed) {
@@ -143,35 +226,35 @@ pub fn compute_scope_telemetry(
                 let mut ix = 0u32;
                 while ix < w {
                     let idx = (row_off + ix as usize) * 4;
-                    let lx = ((ix as f32 / w_f) * t_m1)
-                        .round()
-                        .clamp(0.0, t_m1) as usize;
                     for c in 0..3usize {
                         let val = img.rgba[idx + c] as f32 / 255.0;
-                        let sx = c * third as usize + lx;
-                        let fy = ((1.0 - val.clamp(0.0, 1.0)) * sh_m1).clamp(0.0, sh_m1);
-                        let y0 = fy.floor() as usize;
-                        let y1 = (y0 + 1).min((sh - 1) as usize);
-                        let frac = fy - y0 as f32;
-                        acc[y0 * sw as usize + sx] += 1.0 - frac;
-                        acc[y1 * sw as usize + sx] += frac;
+                        splat_pane_sample(
+                            &mut acc,
+                            sw as usize,
+                            sh as usize,
+                            c * third as usize,
+                            third as usize,
+                            w,
+                            ix,
+                            val,
+                        );
                     }
-                    samples_per_col += 1.0;
-                    ix += step;
+                    total_samples += 1.0;
+                    ix += step_x;
                 }
-                iy += step;
+                iy += step_y;
             }
-            let avg_col = (samples_per_col / third as f32).max(1.0);
-            let ref_scale = (avg_col * 0.22).max(1.5);
+            let avg_col = (total_samples / third as f32).max(1.0);
+            let ref_scale = (avg_col * 0.24).max(1.5);
             let mut rgb = vec![0u8; (sw as usize) * (sh as usize) * 3];
             for sy in 0..sh as usize {
                 for sx in 0..sw as usize {
                     let i = sy * sw as usize + sx;
                     let hit = acc[i];
-                    if hit <= 0.001 {
+                    if hit <= 1e-4 {
                         continue;
                     }
-                    let v = log_expose(hit, ref_scale);
+                    let v = smooth_expose(hit, ref_scale, 14.0);
                     let vv = v * v;
                     let pane = sx / third as usize;
                     let (r, g, b) = match pane {
@@ -185,20 +268,22 @@ pub fn compute_scope_telemetry(
                     rgb[o + 2] = b.round().clamp(0.0, 255.0) as u8;
                 }
             }
+            apply_phosphor_bloom(&mut rgb, sw as usize, sh as usize, 0.24);
             (sw, sh, Some(Arc::from(rgb)))
         }
         ScopeMode::Vectorscope => {
-            let (sw, sh) = (160u32, 160u32);
+            let (sw, sh) = (384u32, 384u32);
             let n = (sw as usize) * (sh as usize);
             let mut acc_w = vec![0.0_f32; n];
             let mut acc_r = vec![0.0_f32; n];
             let mut acc_g = vec![0.0_f32; n];
             let mut acc_b = vec![0.0_f32; n];
-            let target_samples = 90_000_f32;
+            let target_samples = 262_144_f32;
             let step = ((total as f32 / target_samples).max(1.0)).sqrt().floor().max(1.0) as u32;
             let sw_m1 = (sw - 1) as f32;
             let sh_m1 = (sh - 1) as f32;
             let scale = 0.88_f32;
+            let dither_amp = 1.0 / 255.0;
             let mut total_samples = 0.0_f32;
             let mut iy = 0u32;
             while iy < h {
@@ -209,23 +294,27 @@ pub fn compute_scope_telemetry(
                 let mut ix = 0u32;
                 while ix < w {
                     let idx = (row_off + ix as usize) * 4;
-                    let r = img.rgba[idx] as f32 / 255.0;
-                    let g = img.rgba[idx + 1] as f32 / 255.0;
-                    let b = img.rgba[idx + 2] as f32 / 255.0;
+                    let r_raw = img.rgba[idx] as f32 / 255.0;
+                    let g_raw = img.rgba[idx + 1] as f32 / 255.0;
+                    let b_raw = img.rgba[idx + 2] as f32 / 255.0;
+                    let r = (r_raw + hash_dither(ix, iy, 1) * dither_amp).clamp(0.0, 1.0);
+                    let g = (g_raw + hash_dither(ix, iy, 2) * dither_amp).clamp(0.0, 1.0);
+                    let b = (b_raw + hash_dither(ix, iy, 3) * dither_amp).clamp(0.0, 1.0);
                     let cb = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
                     let cr = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
                     let fx = ((0.5 + cb * scale) * sw_m1).clamp(0.0, sw_m1);
                     let fy = ((0.5 - cr * scale) * sh_m1).clamp(0.0, sh_m1);
 
-                    // Lift dark saturated hues so they remain legible on the scope screen.
-                    let max_c = r.max(g).max(b);
+                    // Smooth chroma-preserving color lift (no hard threshold).
                     let chroma = (cb * cb + cr * cr).sqrt();
-                    let (lr, lg, lb) = if chroma > 0.02 && max_c > 0.001 && max_c < 0.65 {
-                        let boost = 0.65 / max_c;
-                        (r * boost, g * boost, b * boost)
-                    } else {
-                        (r.max(0.18), g.max(0.18), b.max(0.18))
-                    };
+                    let chroma_t = (chroma / 0.08).clamp(0.0, 1.0);
+                    let max_c = r_raw.max(g_raw).max(b_raw).max(1e-4);
+                    let br = r_raw / max_c * 0.88;
+                    let bg = g_raw / max_c * 0.88;
+                    let bb = b_raw / max_c * 0.88;
+                    let lr = 0.76 + (br - 0.76) * chroma_t;
+                    let lg = 0.78 + (bg - 0.78) * chroma_t;
+                    let lb = 0.82 + (bb - 0.82) * chroma_t;
 
                     let x0 = fx.floor() as usize;
                     let y0 = fy.floor() as usize;
@@ -251,28 +340,30 @@ pub fn compute_scope_telemetry(
                 iy += step;
             }
             let max_hit = acc_w.iter().copied().fold(0.0_f32, f32::max);
-            let ref_scale = (total_samples * 0.0045).max(max_hit * 0.08).max(1.5);
+            let ref_scale = (total_samples * 0.0022).max(max_hit * 0.07).max(1.5);
             let mut rgb = vec![0u8; n * 3];
             for i in 0..n {
                 let wt = acc_w[i];
-                if wt <= 0.001 {
+                if wt <= 1e-4 {
                     continue;
                 }
-                let v = log_expose(wt, ref_scale);
+                let v = smooth_expose(wt, ref_scale, 16.0);
                 let ar = acc_r[i] / wt;
                 let ag = acc_g[i] / wt;
                 let ab = acc_b[i] / wt;
-                let hot = v * v * 0.30;
+                let hot = v * v * v * 0.28;
                 let o = i * 3;
                 rgb[o] = (((ar * v + hot) * 255.0).round().clamp(0.0, 255.0)) as u8;
                 rgb[o + 1] = (((ag * v + hot) * 255.0).round().clamp(0.0, 255.0)) as u8;
                 rgb[o + 2] = (((ab * v + hot) * 255.0).round().clamp(0.0, 255.0)) as u8;
             }
+            apply_phosphor_bloom(&mut rgb, sw as usize, sh as usize, 0.26);
             (sw, sh, Some(Arc::from(rgb)))
         }
     };
 
     Some(NodeScopeTelemetry {
+        generation: super::next_telemetry_generation(),
         hist_r,
         hist_g,
         hist_b,
@@ -311,6 +402,19 @@ mod tests {
     }
 
     #[test]
+    fn smooth_expose_is_monotonic_and_continuous_at_zero() {
+        assert_eq!(smooth_expose(0.0, 10.0, 14.0), 0.0);
+        let tiny = smooth_expose(0.01, 10.0, 14.0);
+        assert!(tiny > 0.0 && tiny < 0.05, "unexpected tiny response: {tiny}");
+        let mut prev = 0.0;
+        for step in 1..=20 {
+            let v = smooth_expose(step as f32 * 1.5, 10.0, 14.0);
+            assert!(v >= prev, "smooth_expose not monotonic at step {step}");
+            prev = v;
+        }
+    }
+
+    #[test]
     fn compute_scope_telemetry_produces_expected_dimensions_and_traces() {
         let img = test_gradient_image();
         let cancel = AtomicBool::new(false);
@@ -321,15 +425,32 @@ mod tests {
         assert!(hist.hist_luma.iter().sum::<u32>() > 0);
 
         let wave = compute_scope_telemetry(&img, ScopeMode::Waveform, &cancel).unwrap();
-        assert_eq!((wave.scope_w, wave.scope_h), (256, 128));
-        assert!(wave.scope_rgb.as_ref().unwrap().iter().any(|&v| v > 0));
+        assert_eq!((wave.scope_w, wave.scope_h), (512, 256));
+        let wave_rgb = wave.scope_rgb.as_ref().unwrap();
+        assert!(wave_rgb.iter().any(|&v| v > 0));
+        // Every column must contain trace energy even when src_w (64) < scope_w (512).
+        for x in 0..wave.scope_w as usize {
+            let col_has_energy = (0..wave.scope_h as usize).any(|y| {
+                let o = (y * wave.scope_w as usize + x) * 3;
+                wave_rgb[o] > 0 || wave_rgb[o + 1] > 0 || wave_rgb[o + 2] > 0
+            });
+            assert!(col_has_energy, "waveform column {x} is empty");
+        }
 
         let parade = compute_scope_telemetry(&img, ScopeMode::Parade, &cancel).unwrap();
-        assert_eq!((parade.scope_w, parade.scope_h), (258, 128));
-        assert!(parade.scope_rgb.as_ref().unwrap().iter().any(|&v| v > 0));
+        assert_eq!((parade.scope_w, parade.scope_h), (516, 256));
+        let parade_rgb = parade.scope_rgb.as_ref().unwrap();
+        assert!(parade_rgb.iter().any(|&v| v > 0));
+        for x in 0..parade.scope_w as usize {
+            let col_has_energy = (0..parade.scope_h as usize).any(|y| {
+                let o = (y * parade.scope_w as usize + x) * 3;
+                parade_rgb[o] > 0 || parade_rgb[o + 1] > 0 || parade_rgb[o + 2] > 0
+            });
+            assert!(col_has_energy, "parade column {x} is empty");
+        }
 
         let vec_scope = compute_scope_telemetry(&img, ScopeMode::Vectorscope, &cancel).unwrap();
-        assert_eq!((vec_scope.scope_w, vec_scope.scope_h), (160, 160));
+        assert_eq!((vec_scope.scope_w, vec_scope.scope_h), (384, 384));
         assert!(vec_scope.scope_rgb.as_ref().unwrap().iter().any(|&v| v > 0));
     }
 }

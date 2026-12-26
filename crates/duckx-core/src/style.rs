@@ -324,6 +324,7 @@ impl RecentStyles {
             | Payload::Frame(_)
             | Payload::Group(_)
             | Payload::Node(_)
+            | Payload::PluginObject(_)
             | Payload::Placeholder(_) => {}
         }
     }
@@ -642,6 +643,7 @@ pub fn capture_preset_from_payload(
         | Payload::Frame(_)
         | Payload::Group(_)
         | Payload::Node(_)
+        | Payload::PluginObject(_)
         | Payload::Placeholder(_) => None,
     }
 }
@@ -666,6 +668,7 @@ pub fn preset_family_for_payload(payload: &Payload) -> Option<StylePresetFamily>
         | Payload::Frame(_)
         | Payload::Group(_)
         | Payload::Node(_)
+        | Payload::PluginObject(_)
         | Payload::Placeholder(_) => None,
     }
 }
@@ -931,6 +934,7 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         | Payload::AsciiArtboard(_)
         | Payload::Group(_)
         | Payload::Node(_)
+        | Payload::PluginObject(_)
         | Payload::Placeholder(_) => None,
     }
 }
@@ -1212,6 +1216,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
         }
         (Payload::ComicGrid(src), Payload::ComicGrid(dst)) => {
             dst.fill = src.fill;
+            dst.clear_leaf_fills();
             dst.stroke = src.stroke;
             dst.set_border_width(src.border_width);
             dst.set_corner_radius(src.corner_radius);
@@ -1230,6 +1235,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
         (Payload::Path(src), Payload::ComicGrid(dst)) => {
             if let Some(fill) = src.fill {
                 dst.fill = fill;
+                dst.clear_leaf_fills();
             }
             dst.stroke = src.stroke;
             dst.set_border_width(src.stroke_width);
@@ -1247,6 +1253,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
         }
         (Payload::Text(src), Payload::ComicGrid(dst)) => {
             dst.fill = src.fill;
+            dst.clear_leaf_fills();
             dst.stroke = src.stroke;
             dst.set_border_width(src.stroke_width);
             dst.set_corner_radius(src.corner_radius);
@@ -1505,6 +1512,7 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         | Payload::Group(_)
         | Payload::Node(_)
         | Payload::Flow(_)
+        | Payload::PluginObject(_)
         | Payload::Placeholder(_) => None,
     }
 }
@@ -1597,6 +1605,7 @@ pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
         | Payload::AsciiArtboard(_)
         | Payload::Group(_)
         | Payload::Node(_)
+        | Payload::PluginObject(_)
         | Payload::Placeholder(_) => Rgba::new(0.5, 0.5, 0.5, 1.0),
     }
 }

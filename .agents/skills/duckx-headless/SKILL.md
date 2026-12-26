@@ -26,14 +26,16 @@ Start the stdio JSON-RPC 2.0 server bounded to your workspace with optional sess
 
 Use `--no-fs` instead of `--allow-dir` to run strictly in-memory without host filesystem reads or writes.
 
-Exposed tools (6 tools total):
+Exposed tools (8 tools total):
 
 - `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v3 package.
 - `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
-- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", keys?, kind?, name?, parent?, in_rect?, full?, text?, code?, keep_local_paths? }`: inspect document state, run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
+- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", ref?, tree?, keys?, kind?, name?, parent?, in_rect?, full?, sockets?, text?, code?, keep_local_paths? }`: inspect document state (optionally scoped by `ref`: `"file.duckx/Parent/Object"` or `"Name#key"`, with `tree: true` to include descendants in `get`; `sockets` defaults to `false` so only nodes and wired objects emit socket lists), run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
-- `export` (`render` feature) — `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects or a `Frame` to PNG/JPG/WebP/BMP/TGA/QOI/TIFF files and/or an inline MCP image block.
-- `render_node` (`render` feature) — `{ sink?, out?, format?, inline_image? }`: evaluate an `ImageOutput` node graph, including a `noise` node, and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`, `tga`, `qoi`, `hdr`, `pnm`).
+- `export` (`render` feature) — `{ out?, paths?, ref?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects, an object `ref` (automatically including internal flows whose endpoints both lie inside the subtree), or a `Frame` to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG files and/or an inline MCP image block.
+- `render_node` (`render` feature) — `{ sink?, out?, format?, plugins_dir?, models_dir?, inline_image? }`: evaluate an `ImageOutput` node graph (including Python plugin nodes and `noise` nodes), and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`, `tga`, `qoi`, `hdr`, `pnm`).
+- `plugins` (`plugins` feature) — `{ action: "list" | "enable" | "disable" | "remove" | "check" | "run", id?, target_kind?: "node" | "tool" | "object", inputs?, params?, plugins_dir?, models_dir? }`: manage and run Python add-on nodes, tools, and `duckx.Object` renderers.
+- `presets` (`plugins` feature) — `{ action: "list" | "save" | "apply" | "remove", id?, name?, tool_id?, keys?, dir?, x?, y? }`: manage and stamp reusable Workflow Tool Presets into the live MCP session.
 
 ### Option B — CLI
 
@@ -42,9 +44,14 @@ duckx-cli init board.duckx --json
 duckx-cli exec board.duckx --commands batch.json --atomic --strict --render preview.png --allow-dir .
 duckx-cli lint board.duckx --strict --json
 duckx-cli inspect board.duckx --full --json
+duckx-cli inspect "board.duckx/Header Card" --full --json
+duckx-cli inspect "board.duckx/Header Card" --sockets --json
+duckx-cli get "board.duckx/Header Card" --tree [--sockets] --json
 duckx-cli flows board.duckx --text
+duckx-cli flows "board.duckx/Header Card" --text
 duckx-cli query board.duckx --kind frame --json
-duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp --out card.tga
+duckx-cli export "board.duckx/Header Card" --out header.png
+duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp --out card.tga --out card.svg
 duckx-cli image extract-frame board.duckx --key <anim-key> [--frame 0] [--out updated.duckx] [--json]
 duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--plugins-dir <dir>] [--models-dir <dir>] [--json]
 duckx-cli share encode board.duckx [--keys k1,k2 | --all] [--keep-local-paths] [--json]
@@ -55,6 +62,7 @@ duckx-cli sockets --kind image --json
 duckx-cli ocr image.png [--engine auto|openthaiv2|ppocrv6|ocrs|ai] [--provider <id>] [--model <id>] [--mode plain|markdown] [--json]
 duckx-cli models [--category ocr|checkpoints|diffusion_models|vae|loras|upscale|vlm|embeddings|custom] [--root <dir>] [--json]
 duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
+duckx-cli plugins run <type_id> [--tool|--object] [--inputs <json>] [--params <json>] [--json]
 duckx-cli presets <list|save|apply|remove> [...] [--json]
 ```
 
@@ -73,6 +81,7 @@ duckx-cli presets <list|save|apply|remove> [...] [--json]
 2. **Bind aliases with `"as"` and reference `"$alias"`.** You never need to pre-allocate object keys when wiring objects, parents, or node graphs.
 3. **Avoid manual coordinate math.** Create frames and elements first, then run `stack_layout` (`direction: "row" | "column"`, `gap`, `padding`, `fit_frame: true`) and `place_relative` (`right_of`, `left_of`, `below`, `above`, `inside_center`, `inside_top_left`, etc.) so siblings never overlap or overflow their parent frame.
 4. **Gate risky changes with `tx` checkpoints.** Before large layout refactors, call `tx({ action: "checkpoint", tag: "before_hero" })`; roll back with `tx({ action: "rollback", tag: "before_hero" })` if the rendered preview looks off.
+5. **Inspect `<file.duckx>/<object>` references in one pass.** Start with `inspect "<file.duckx>/<object>" --full --json` (returns subtree items, payloads, and touching flows in one call without socket noise; add `--sockets` / `sockets: true` only when needed). Pair with `export "<file.duckx>/<object>"` (or MCP `export { ref, inline_image: true }`) whenever the subtree contains images, paths, or annotated visual layouts — `export` automatically includes flows whose endpoints both lie inside the exported subtree.
 
 ---
 
@@ -239,7 +248,7 @@ duckx-cli render-node board.duckx --sink Out --out tiled.png
 
 ### Diagram Flows (`add_flow` + `flows`)
 
-Flows are smooth connectors drawn behind every object. Each end attaches to an object with an `anchor` (`"auto4"` default, `"auto8"`, a side `n|ne|e|se|s|sw|w|nw`, or `"free:u,v"` / `{ "free": [u, v] }` on the edge) and an optional `pointer` `{ u, v, note }` that targets a spot inside the object (for example one button in a screenshot). `{ "point": [x, y] }` leaves an end loose on the canvas.
+Flows are smooth connectors drawn above every object. Each end attaches to an object with an `anchor` (`"auto4"` default, `"auto8"`, a side `n|ne|e|se|s|sw|w|nw`, or `"free:u,v"` / `{ "free": [u, v] }` on the edge) and an optional `pointer` `{ u, v, note }` that targets a spot inside the object (for example one button in a screenshot). `{ "point": [x, y] }` leaves an end loose on the canvas.
 
 ```json
 [
@@ -251,5 +260,10 @@ Flows are smooth connectors drawn behind every object. Each end attaches to an o
 ```
 
 - Read relationships without payload data: `duckx-cli flows board.duckx --text` (or MCP `inspect { mode: "flows", text: true }`) prints `flow k_f1 "calls": k_login "Login" (text) .E --> k_shot "Screenshot" (image) .W @(0.32,0.61) "Submit button"`. JSON mode returns `{ key, label, direction, from, to }` where each end is `{ key, name, kind, anchor, side, pointer? }` or `{ point }`. `inspect` summaries also include a `flows` array.
-- Style with `add_flow.style` or `patch_object` on the flow's `style` object (`stroke`, `stroke_width`, `stroke_dashed`, `stroke_dash_length`, `stroke_dash_gap`, `arrow_start`, `arrow_end`, `arrow_size_ratio`, `label`). `patch_object` replaces `start` / `end` wholesale.
+- Style with `add_flow.style` or `patch_object` on the flow's `style` object (`stroke`, `stroke_width`, `stroke_dashed`, `stroke_dash_length`, `stroke_dash_gap`, `arrow_size_ratio`). `direction` (`"forward" | "backward" | "both" | "none"`) and `label` live at top-level of flow `data` (and as top-level options on `add_flow`). `patch_object` replaces `start` / `end` wholesale.
 - Deleting a target leaves that end loose at its last position; `lint` reports `FLOW_DETACHED`. Add a `note` to every pointer to avoid `FLOW_POINTER_UNLABELED`.
+
+### Comic Grid Per-Panel Fill (`set_comic_panel_fill`)
+
+- `set_comic_panel_fill` (`{ key, leaf_id, fill? }`) sets an independent RGBA fill color (`{ r, g, b, a }`) on a single `comic_grid` panel leaf, or clears the override back to `comic_grid.fill` when `fill` is `null` or omitted.
+- `comic_grid` JSON payloads also accept an optional `fill` object on each `root` leaf node (`{ "type": "leaf", "id": ..., "fill": { "r", "g", "b", "a" } }`).

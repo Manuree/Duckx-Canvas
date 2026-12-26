@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::ObjectId;
-use crate::data::{Flow, FlowAnchor, FlowEnd, FlowPointer, Rgba};
+use crate::data::{Flow, FlowAnchor, FlowDirection, FlowEnd, FlowPointer, Rgba};
 use crate::math::Vec2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -121,8 +121,6 @@ pub(crate) fn take_for_placeholder(end: &mut FileFlowEnd) -> FileFlowEnd {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileFlowStyle {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) label: Option<String>,
     pub(crate) stroke: Rgba,
     pub(crate) stroke_width: f32,
     #[serde(default)]
@@ -131,20 +129,12 @@ pub(crate) struct FileFlowStyle {
     pub(crate) stroke_dash_length: f32,
     #[serde(default = "default_dash")]
     pub(crate) stroke_dash_gap: f32,
-    #[serde(default)]
-    pub(crate) arrow_start: bool,
-    #[serde(default = "default_true")]
-    pub(crate) arrow_end: bool,
     #[serde(default = "default_arrow_ratio")]
     pub(crate) arrow_size_ratio: f32,
 }
 
 fn default_dash() -> f32 {
     6.0
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_arrow_ratio() -> f32 {
@@ -162,28 +152,30 @@ impl Default for FileFlowStyle {
 
 pub(crate) fn style_to_file(flow: &Flow) -> FileFlowStyle {
     FileFlowStyle {
-        label: flow.label.as_deref().map(str::to_owned),
         stroke: flow.stroke,
         stroke_width: flow.stroke_width,
         stroke_dashed: flow.stroke_dashed,
         stroke_dash_length: flow.stroke_dash_length,
         stroke_dash_gap: flow.stroke_dash_gap,
-        arrow_start: flow.arrow_start,
-        arrow_end: flow.arrow_end,
         arrow_size_ratio: flow.arrow_size_ratio,
     }
 }
 
-pub(crate) fn flow_from_parts(start: FlowEnd, end: FlowEnd, style: FileFlowStyle) -> Flow {
+pub(crate) fn flow_from_parts(
+    start: FlowEnd,
+    end: FlowEnd,
+    direction: FlowDirection,
+    label: Option<String>,
+    style: FileFlowStyle,
+) -> Flow {
     let mut flow = Flow::new(start, end);
-    flow.set_label(style.label.as_deref());
+    flow.set_direction(direction);
+    flow.set_label(label.as_deref());
     flow.stroke = style.stroke;
     flow.set_stroke_width(style.stroke_width);
     flow.stroke_dashed = style.stroke_dashed;
     flow.stroke_dash_length = style.stroke_dash_length.clamp(1.0, 256.0);
     flow.stroke_dash_gap = style.stroke_dash_gap.clamp(1.0, 256.0);
-    flow.arrow_start = style.arrow_start;
-    flow.arrow_end = style.arrow_end;
     flow.arrow_size_ratio = if style.arrow_size_ratio.is_finite() {
         style.arrow_size_ratio.clamp(0.1, 64.0)
     } else {
@@ -192,13 +184,19 @@ pub(crate) fn flow_from_parts(start: FlowEnd, end: FlowEnd, style: FileFlowStyle
     flow
 }
 
-/// Merges flow `style` JSON fields into `flow`, keeping its ends.
+/// Merges flow `style` JSON fields into `flow`, keeping its ends, direction, and label.
 pub(crate) fn apply_style_json(flow: &mut Flow, patch: serde_json::Value) -> Result<(), String> {
     let mut base = serde_json::to_value(style_to_file(flow)).expect("serialize flow style");
     crate::json_merge_patch(&mut base, patch);
     let style: FileFlowStyle =
         serde_json::from_value(base).map_err(|e| format!("invalid flow style: {e}"))?;
-    *flow = flow_from_parts(flow.start.clone(), flow.end.clone(), style);
+    *flow = flow_from_parts(
+        flow.start.clone(),
+        flow.end.clone(),
+        flow.direction(),
+        flow.label.as_deref().map(str::to_owned),
+        style,
+    );
     Ok(())
 }
 
@@ -208,16 +206,22 @@ struct FlowJson {
     start: FileFlowEnd,
     end: FileFlowEnd,
     #[serde(default)]
+    direction: FlowDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default)]
     style: FileFlowStyle,
 }
 
-/// Headless JSON (`kind: "flow"`): `{start, end, style}` with targets named by
+/// Headless JSON (`kind: "flow"`): `{start, end, direction, label?, style}` with targets named by
 /// persistent key. Canvas `point`s are relative to the flow object's translation.
 pub fn flow_to_json(document: &crate::Document, flow: &Flow) -> serde_json::Value {
     let mut name = |id: ObjectId| document.object(id).map(|o| o.key().to_string());
     serde_json::to_value(FlowJson {
         start: end_to_file(&flow.start, Vec2::ZERO, &mut name),
         end: end_to_file(&flow.end, Vec2::ZERO, &mut name),
+        direction: flow.direction(),
+        label: flow.label.as_deref().map(str::to_owned),
         style: style_to_file(flow),
     })
     .expect("serialize flow")
@@ -239,7 +243,7 @@ pub fn flow_from_json(
     };
     let start = end_from_file(json.start, &mut resolve)?;
     let end = end_from_file(json.end, &mut resolve)?;
-    Ok(flow_from_parts(start, end, json.style))
+    Ok(flow_from_parts(start, end, json.direction, json.label, json.style))
 }
 
 /// Merges `patch` into flow JSON `base`. `start` and `end` replace wholesale so
@@ -278,5 +282,53 @@ mod tests {
             serde_json::from_str(r#"{"target":"k1","anchor":"ne","pointer":{"u":0.5,"v":0.25}}"#)
                 .unwrap();
         assert!(matches!(obj, FileFlowEnd::Object { ref target, .. } if target == "k1"));
+    }
+
+    #[test]
+    fn direction_round_trips_arrows_and_json() {
+        for (dir, arrows, expected_json) in [
+            (FlowDirection::Forward, (false, true), r#""forward""#),
+            (FlowDirection::Backward, (true, false), r#""backward""#),
+            (FlowDirection::Both, (true, true), r#""both""#),
+            (FlowDirection::None, (false, false), r#""none""#),
+        ] {
+            assert_eq!(FlowDirection::from_arrows(arrows.0, arrows.1), dir);
+            assert_eq!(dir.to_arrows(), arrows);
+            let encoded = serde_json::to_string(&dir).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: FlowDirection = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, dir);
+            assert_eq!(FlowDirection::parse(dir.as_str()), Some(dir));
+        }
+    }
+
+    #[test]
+    fn json_keeps_direction_and_label_at_top_level_and_rejects_legacy_style_fields() {
+        let doc = crate::Document::new();
+        let mut flow = Flow::new(
+            FlowEnd::Canvas(Vec2::new(0.0, 0.0)),
+            FlowEnd::Canvas(Vec2::new(100.0, 0.0)),
+        );
+        flow.set_direction(FlowDirection::Both);
+        flow.set_label(Some("syncs"));
+
+        let json = flow_to_json(&doc, &flow);
+        assert_eq!(json["direction"], "both");
+        assert_eq!(json["label"], "syncs");
+        assert!(json["style"].get("arrow_start").is_none());
+        assert!(json["style"].get("arrow_end").is_none());
+        assert!(json["style"].get("label").is_none());
+
+        let legacy_style = serde_json::json!({
+            "start": { "point": [0.0, 0.0] },
+            "end": { "point": [10.0, 0.0] },
+            "style": { "arrow_start": true, "arrow_end": false }
+        });
+        assert!(flow_from_json(&doc, legacy_style).is_err());
+
+        apply_style_json(&mut flow, serde_json::json!({ "stroke_width": 4.0 })).unwrap();
+        assert_eq!(flow.direction(), FlowDirection::Both);
+        assert_eq!(flow.label.as_deref(), Some("syncs"));
+        assert!((flow.stroke_width - 4.0).abs() < 1e-6);
     }
 }
