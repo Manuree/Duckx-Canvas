@@ -104,7 +104,7 @@ impl NodeCategory {
     pub const fn label(self) -> &'static str {
         match self {
             Self::InputOutput => "Input / Output",
-            Self::ImageProcessing => "Image Processing",
+            Self::ImageProcessing => "Image",
             Self::Path => "Path",
             Self::Math => "Math & Logic",
             Self::Utilities => "Utilities",
