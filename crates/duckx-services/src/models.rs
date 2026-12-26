@@ -162,9 +162,8 @@ impl ModelRegistry {
     pub fn ensure_standard_dirs(root: &Path) -> Result<(), String> {
         for category in ModelCategory::ALL {
             let dir = Self::category_dir(root, category);
-            fs::create_dir_all(&dir).map_err(|err| {
-                format!("Could not create model dir `{}`: {err}", dir.display())
-            })?;
+            fs::create_dir_all(&dir)
+                .map_err(|err| format!("Could not create model dir `{}`: {err}", dir.display()))?;
         }
         Ok(())
     }
@@ -181,15 +180,7 @@ impl ModelRegistry {
 
         for category in ModelCategory::ALL {
             let dir = Self::category_dir(&root_dir, category);
-            scan_dir_recursive(
-                &dir,
-                &dir,
-                category,
-                false,
-                0,
-                &mut seen_ids,
-                &mut entries,
-            );
+            scan_dir_recursive(&dir, &dir, category, false, 0, &mut seen_ids, &mut entries);
         }
 
         // Backward-compatible discovery for legacy OCR `.rten` files placed directly in `models/`.
@@ -218,7 +209,8 @@ impl ModelRegistry {
 
         for (raw_category, dirs) in extra_paths {
             let is_root_key = is_root_extra_path_key(raw_category);
-            let fallback_category = ModelCategory::parse(raw_category).unwrap_or(ModelCategory::Custom);
+            let fallback_category =
+                ModelCategory::parse(raw_category).unwrap_or(ModelCategory::Custom);
             for raw_dir in dirs {
                 let trimmed = raw_dir.trim();
                 if trimmed.is_empty() {
@@ -510,8 +502,16 @@ mod tests {
 
         let ocr = registry.by_category(ModelCategory::Ocr);
         assert_eq!(ocr.len(), 2);
-        assert!(registry.find(ModelCategory::Ocr, "ocrs/text-detection.rten").is_some());
-        assert!(registry.find(ModelCategory::Ocr, "legacy-model.rten").is_some());
+        assert!(
+            registry
+                .find(ModelCategory::Ocr, "ocrs/text-detection.rten")
+                .is_some()
+        );
+        assert!(
+            registry
+                .find(ModelCategory::Ocr, "legacy-model.rten")
+                .is_some()
+        );
 
         let ckpts = registry.by_category(ModelCategory::Checkpoints);
         assert_eq!(ckpts.len(), 1);
@@ -519,7 +519,9 @@ mod tests {
         assert_eq!(ckpts[0].extension, "safetensors");
         assert_eq!(ckpts[0].id, "checkpoints/flux1-schnell.safetensors");
 
-        let upscale = registry.find(ModelCategory::Upscale, "4x-UltraSharp.onnx").unwrap();
+        let upscale = registry
+            .find(ModelCategory::Upscale, "4x-UltraSharp.onnx")
+            .unwrap();
         assert_eq!(upscale.size_bytes, 4);
 
         let _ = fs::remove_dir_all(&base);
@@ -528,7 +530,10 @@ mod tests {
     #[test]
     fn category_parse_handles_aliases() {
         assert_eq!(ModelCategory::parse("ocr"), Some(ModelCategory::Ocr));
-        assert_eq!(ModelCategory::parse("checkpoint"), Some(ModelCategory::Checkpoints));
+        assert_eq!(
+            ModelCategory::parse("checkpoint"),
+            Some(ModelCategory::Checkpoints)
+        );
         assert_eq!(
             ModelCategory::parse("diffusion_models"),
             Some(ModelCategory::DiffusionModels)
@@ -541,8 +546,14 @@ mod tests {
             ModelCategory::parse("diffusion"),
             Some(ModelCategory::DiffusionModels)
         );
-        assert_eq!(ModelCategory::parse("unet"), Some(ModelCategory::DiffusionModels));
-        assert_eq!(ModelCategory::parse("unets"), Some(ModelCategory::DiffusionModels));
+        assert_eq!(
+            ModelCategory::parse("unet"),
+            Some(ModelCategory::DiffusionModels)
+        );
+        assert_eq!(
+            ModelCategory::parse("unets"),
+            Some(ModelCategory::DiffusionModels)
+        );
         assert_eq!(ModelCategory::parse("vae"), Some(ModelCategory::Vae));
         assert_eq!(ModelCategory::parse("vaes"), Some(ModelCategory::Vae));
         assert_eq!(ModelCategory::parse("LoRAs"), Some(ModelCategory::Loras));
@@ -569,17 +580,19 @@ mod tests {
             ModelCategory::Vae
         );
 
-        let base = std::env::temp_dir().join(format!(
-            "duckx-models-diff-vae-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("duckx-models-diff-vae-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("models");
         let extra_unet = base.join("comfy-diffusion");
         fs::create_dir_all(root.join("vae")).unwrap();
         fs::create_dir_all(&extra_unet).unwrap();
 
-        fs::write(root.join("vae/vae-ft-mse-840000-ema-pruned.safetensors"), b"vae").unwrap();
+        fs::write(
+            root.join("vae/vae-ft-mse-840000-ema-pruned.safetensors"),
+            b"vae",
+        )
+        .unwrap();
         fs::write(extra_unet.join("lotus-depth-d-v1-1.safetensors"), b"unet").unwrap();
 
         let mut extra_paths = BTreeMap::new();
@@ -596,17 +609,19 @@ mod tests {
             unets[0].id,
             "diffusion_models/lotus-depth-d-v1-1.safetensors"
         );
-        assert!(registry
-            .find(ModelCategory::DiffusionModels, "lotus-depth-d-v1-1.safetensors")
-            .is_some());
+        assert!(
+            registry
+                .find(
+                    ModelCategory::DiffusionModels,
+                    "lotus-depth-d-v1-1.safetensors"
+                )
+                .is_some()
+        );
 
         let vaes = registry.by_category(ModelCategory::Vae);
         assert_eq!(vaes.len(), 1);
         assert!(!vaes[0].from_extra_path);
-        assert_eq!(
-            vaes[0].id,
-            "vae/vae-ft-mse-840000-ema-pruned.safetensors"
-        );
+        assert_eq!(vaes[0].id, "vae/vae-ft-mse-840000-ema-pruned.safetensors");
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -628,11 +643,7 @@ mod tests {
             b"unet",
         )
         .unwrap();
-        fs::write(
-            shared.join("vae/vae-ft-mse-840000-ema-pruned.ckpt"),
-            b"vae",
-        )
-        .unwrap();
+        fs::write(shared.join("vae/vae-ft-mse-840000-ema-pruned.ckpt"), b"vae").unwrap();
 
         // Works both under explicit `"all"` key and even if user selected `"checkpoints"`.
         for key in ["all", "checkpoints"] {
@@ -670,11 +681,7 @@ mod tests {
         fs::create_dir_all(shared.join("vae")).unwrap();
         fs::create_dir_all(shared.join("Apple DepthPro2")).unwrap();
         fs::write(shared.join("vae/sd.safetensors"), b"vae").unwrap();
-        fs::write(
-            shared.join("Apple DepthPro2/DepthPro2.safetensors"),
-            b"dp2",
-        )
-        .unwrap();
+        fs::write(shared.join("Apple DepthPro2/DepthPro2.safetensors"), b"dp2").unwrap();
         fs::write(
             shared.join("Apple DepthPro2/DepthPro2-focal.safetensors"),
             b"fov",
@@ -683,7 +690,10 @@ mod tests {
         fs::write(shared.join("loose.safetensors"), b"loose").unwrap();
 
         let mut extra_paths = BTreeMap::new();
-        extra_paths.insert("all".to_string(), vec![shared.to_string_lossy().to_string()]);
+        extra_paths.insert(
+            "all".to_string(),
+            vec![shared.to_string_lossy().to_string()],
+        );
         let registry = ModelRegistry::scan(empty_root, &extra_paths);
 
         let vaes = registry.by_category(ModelCategory::Vae);

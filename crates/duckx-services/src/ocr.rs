@@ -18,8 +18,8 @@ use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 
 #[cfg(feature = "ai")]
 use crate::ai::{
-    AiConfig, CompleteOptions, ImageInput, ModelTarget, NATIVE_ENGINE_OCRS,
-    NATIVE_ENGINE_OPENTHAI, NATIVE_ENGINE_PPOCRV6, OcrOutputMode, complete_vision_with_options,
+    AiConfig, CompleteOptions, ImageInput, ModelTarget, NATIVE_ENGINE_OCRS, NATIVE_ENGINE_OPENTHAI,
+    NATIVE_ENGINE_PPOCRV6, OcrOutputMode, complete_vision_with_options,
 };
 #[cfg(feature = "ai")]
 use crate::models::{ModelCategory, ModelRegistry};
@@ -537,7 +537,10 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let (det, rec) = resolve_ocrs_model_paths(&base);
-        assert_eq!(det, base.join("ocr").join("ocrs").join(DETECTION_MODEL_FILE));
+        assert_eq!(
+            det,
+            base.join("ocr").join("ocrs").join(DETECTION_MODEL_FILE)
+        );
         assert_eq!(
             rec,
             base.join("ocr").join("ocrs").join(RECOGNITION_MODEL_FILE)

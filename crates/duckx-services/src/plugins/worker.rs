@@ -56,7 +56,10 @@ pub fn detect_python(configured_path: Option<&str>) -> Result<PythonInterpreter,
     if let Some(custom) = configured_path.map(str::trim).filter(|s| !s.is_empty()) {
         candidates.push((custom.to_string(), Vec::new()));
     } else {
-        let venv_root = AppPaths::resolve().config_dir().join("runtime").join("venv");
+        let venv_root = AppPaths::resolve()
+            .config_dir()
+            .join("runtime")
+            .join("venv");
         #[cfg(target_os = "windows")]
         let venv_py = venv_root.join("Scripts").join("python.exe");
         #[cfg(not(target_os = "windows"))]
@@ -91,10 +94,7 @@ pub fn detect_python(configured_path: Option<&str>) -> Result<PythonInterpreter,
     )))
 }
 
-fn probe_python_candidate(
-    exe: &str,
-    prefix: &[String],
-) -> Result<PythonInterpreter, String> {
+fn probe_python_candidate(exe: &str, prefix: &[String]) -> Result<PythonInterpreter, String> {
     let mut cmd = Command::new(exe);
     for arg in prefix {
         cmd.arg(arg);
@@ -344,10 +344,7 @@ impl PythonWorker {
 
         let handshake: ReadyHandshake = serde_json::from_str(line.trim()).map_err(|e| {
             let _ = child.kill();
-            PluginError::Worker(format!(
-                "Invalid worker handshake `{}`: {e}",
-                line.trim()
-            ))
+            PluginError::Worker(format!("Invalid worker handshake `{}`: {e}", line.trim()))
         })?;
         if handshake.status != "ready" || handshake.port == 0 {
             let _ = child.kill();
@@ -597,10 +594,8 @@ impl PythonWorker {
             };
             match ev.get("event").and_then(|v| v.as_str()).unwrap_or("") {
                 "progress" => {
-                    let progress = ev
-                        .get("progress")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0) as f32;
+                    let progress =
+                        ev.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                     let stage = ev
                         .get("stage")
                         .and_then(|v| v.as_str())
@@ -727,9 +722,7 @@ fn parse_json_response<T: serde::de::DeserializeOwned>(
         .text()
         .map_err(|e| PluginError::Worker(format!("Failed reading worker response: {e}")))?;
     if !status.is_success() {
-        return Err(PluginError::Worker(format!(
-            "Worker HTTP {status}: {text}"
-        )));
+        return Err(PluginError::Worker(format!("Worker HTTP {status}: {text}")));
     }
     serde_json::from_str(&text)
         .map_err(|e| PluginError::Worker(format!("Invalid worker JSON: {e} ({text})")))
@@ -907,7 +900,11 @@ def main(addon: duckx.Addon):
                 |ev| events.push(ev),
             )
             .unwrap();
-        assert!(events.iter().any(|e| matches!(e, WorkerEvent::Progress { .. })));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::Progress { .. }))
+        );
         let handle_id = load_out["model"].as_str().unwrap().to_string();
         assert!(handle_id.starts_with("handle:MODEL:"));
 

@@ -156,17 +156,20 @@ impl SharedPythonWorker {
                 .worker
                 .as_ref()
                 .ok_or_else(|| PluginError::Worker("Worker unavailable".to_string()))?;
-            worker.execute_node(type_id, inputs.clone(), params.clone(), cancel_flag.clone(), &mut on_event)
+            worker.execute_node(
+                type_id,
+                inputs.clone(),
+                params.clone(),
+                cancel_flag.clone(),
+                &mut on_event,
+            )
         };
         match res {
             Ok(out) => Ok(out),
             Err(PluginError::Cancelled) => Err(PluginError::Cancelled),
             Err(err) => {
                 // If the worker died mid-flight, restart cleanly once and bump runtime epoch.
-                let alive = guard
-                    .worker
-                    .as_ref()
-                    .is_some_and(|w| w.health().is_ok());
+                let alive = guard.worker.as_ref().is_some_and(|w| w.health().is_ok());
                 if alive {
                     return Err(err);
                 }
@@ -313,9 +316,15 @@ mod tests {
 
     #[test]
     fn json_contains_handle_detects_nested_handles() {
-        assert!(!json_contains_handle(&serde_json::json!({ "text": "hello" })));
-        assert!(json_contains_handle(&serde_json::json!({ "model": "handle:MODEL:abc123" })));
-        assert!(json_contains_handle(&serde_json::json!({ "items": ["ok", "handle:VAE:ff00"] })));
+        assert!(!json_contains_handle(
+            &serde_json::json!({ "text": "hello" })
+        ));
+        assert!(json_contains_handle(
+            &serde_json::json!({ "model": "handle:MODEL:abc123" })
+        ));
+        assert!(json_contains_handle(
+            &serde_json::json!({ "items": ["ok", "handle:VAE:ff00"] })
+        ));
     }
 
     #[test]
@@ -324,10 +333,8 @@ mod tests {
             Ok(i) => i,
             Err(_) => return,
         };
-        let base = std::env::temp_dir().join(format!(
-            "duckx-resolve-model-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("duckx-resolve-model-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let runtime_dir = base.join("runtime");
         let plugins_dir = base.join("plugins");
@@ -374,10 +381,15 @@ def main(addon):
         let root_shared = base.join("shared-ai-models");
         fs::create_dir_all(root_shared.join("diffusion_models")).unwrap();
         fs::create_dir_all(root_shared.join("vae")).unwrap();
-        fs::write(root_shared.join("diffusion_models/root-unet.safetensors"), b"ru").unwrap();
+        fs::write(
+            root_shared.join("diffusion_models/root-unet.safetensors"),
+            b"ru",
+        )
+        .unwrap();
         fs::write(root_shared.join("vae/root-vae.ckpt"), b"rv").unwrap();
         extra.insert("all".to_string(), vec![root_shared.display().to_string()]);
-        let shared = SharedPythonWorker::new(plugins_dir, config_path, runtime_dir, models_dir, extra);
+        let shared =
+            SharedPythonWorker::new(plugins_dir, config_path, runtime_dir, models_dir, extra);
         assert_eq!(shared.runtime_epoch(), 0);
 
         let r_vae = shared
@@ -404,10 +416,12 @@ def main(addon):
                 |_| {},
             )
             .unwrap();
-        assert!(r_unet["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("lotus-depth-d-v1-1.safetensors"));
+        assert!(
+            r_unet["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("lotus-depth-d-v1-1.safetensors")
+        );
 
         // Unknown category falls back to `models/custom/` matching the UI dropdown.
         let r_custom = shared
@@ -431,10 +445,12 @@ def main(addon):
                 |_| {},
             )
             .unwrap();
-        assert!(r_root_unet["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("root-unet.safetensors"));
+        assert!(
+            r_root_unet["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("root-unet.safetensors")
+        );
         let r_root_vae = shared
             .execute_node(
                 "test.resolve",
@@ -444,12 +460,22 @@ def main(addon):
                 |_| {},
             )
             .unwrap();
-        assert!(r_root_vae["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("root-vae.ckpt"));
-        assert!(shared.model_file_fingerprint("diffusion_models", "root-unet.safetensors").is_some());
-        assert!(shared.model_file_fingerprint("vae", "root-vae.ckpt").is_some());
+        assert!(
+            r_root_vae["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("root-vae.ckpt")
+        );
+        assert!(
+            shared
+                .model_file_fingerprint("diffusion_models", "root-unet.safetensors")
+                .is_some()
+        );
+        assert!(
+            shared
+                .model_file_fingerprint("vae", "root-vae.ckpt")
+                .is_some()
+        );
 
         // `unload_all_models` bumps epoch.
         let _ = shared.unload_all_models().unwrap();
@@ -477,10 +503,8 @@ def main(addon):
         assert!(lotus_src.join("__init__.py").is_file());
         assert!(lotus_src.join("conditioning.py").is_file());
 
-        let base = std::env::temp_dir().join(format!(
-            "duckx-lotus-sync-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("duckx-lotus-sync-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let plugins_dir = base.join("plugins");
         let builtin_target = plugins_dir.join("built-in-plugins").join("lotus_depth");
@@ -518,8 +542,16 @@ def main(addon):
             .iter()
             .find(|n| n.type_id == "duckx.lotus.depth")
             .expect("duckx.lotus.depth node exported");
-        assert!(sync.nodes.iter().any(|n| n.type_id == "duckx.lotus.load_unet"));
-        assert!(sync.nodes.iter().any(|n| n.type_id == "duckx.lotus.load_vae"));
+        assert!(
+            sync.nodes
+                .iter()
+                .any(|n| n.type_id == "duckx.lotus.load_unet")
+        );
+        assert!(
+            sync.nodes
+                .iter()
+                .any(|n| n.type_id == "duckx.lotus.load_vae")
+        );
 
         // Verify `unet` ModelFile guide metadata round-trips through worker JSON schema.
         let unet_def = depth
@@ -567,10 +599,7 @@ def main(addon):
                     source_url.as_deref(),
                     Some("https://huggingface.co/stabilityai/sd-vae-ft-mse-original")
                 );
-                assert_eq!(
-                    example_files,
-                    &["vae-ft-mse-840000-ema-pruned.safetensors"]
-                );
+                assert_eq!(example_files, &["vae-ft-mse-840000-ema-pruned.safetensors"]);
             }
             other => panic!("expected ModelFile, got {other:?}"),
         }

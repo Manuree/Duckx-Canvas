@@ -430,7 +430,13 @@ pub fn update_builtin_plugins(
 
     let fetch_outcome = match fetch_latest_commit(&api_client, repo, None) {
         Ok(CommitFetchResult::Commit(commit)) => {
-            match stage_via_github_tree_and_raw(&api_client, &download_client, repo, &commit.sha, &stage) {
+            match stage_via_github_tree_and_raw(
+                &api_client,
+                &download_client,
+                repo,
+                &commit.sha,
+                &stage,
+            ) {
                 Ok(()) => Ok((Some(commit), BuiltinSyncSource::GitHubApi)),
                 Err(TreeFetchError::FallbackToZip(_reason)) => {
                     let _ = fs::remove_dir_all(&stage);
@@ -771,7 +777,10 @@ fn is_allowed_builtin_rel_path(rel: &Path) -> bool {
     }
     for part in &parts {
         if part.starts_with('.')
-            || matches!(*part, "__pycache__" | ".git" | ".venv" | "venv" | ".DS_Store")
+            || matches!(
+                *part,
+                "__pycache__" | ".git" | ".venv" | "venv" | ".DS_Store"
+            )
         {
             return false;
         }
@@ -842,8 +851,7 @@ fn commit_staged_builtin_plugins(
 ) -> Result<BuiltinSyncReport, PluginError> {
     prune_non_plugin_stage_entries(stage)?;
 
-    let staged_plugins =
-        discover_plugins_in_dir(stage, config, PluginOrigin::BuiltIn, false);
+    let staged_plugins = discover_plugins_in_dir(stage, config, PluginOrigin::BuiltIn, false);
     if staged_plugins.is_empty() {
         return Err(PluginError::InvalidAddon(
             "No valid built-in plugins were found in the downloaded package (existing built-in plugins were kept untouched).".to_string(),
@@ -851,12 +859,8 @@ fn commit_staged_builtin_plugins(
     }
 
     let builtin_dir = builtin_plugins_dir(plugins_dir);
-    let prev_plugins =
-        discover_plugins_in_dir(&builtin_dir, config, PluginOrigin::BuiltIn, false);
-    let prev_ids: BTreeSet<String> = prev_plugins
-        .iter()
-        .map(|p| p.manifest.id.clone())
-        .collect();
+    let prev_plugins = discover_plugins_in_dir(&builtin_dir, config, PluginOrigin::BuiltIn, false);
+    let prev_ids: BTreeSet<String> = prev_plugins.iter().map(|p| p.manifest.id.clone()).collect();
     let new_ids: BTreeSet<String> = staged_plugins
         .iter()
         .map(|p| p.manifest.id.clone())
@@ -1038,7 +1042,11 @@ mod tests {
         let (base, _srv) = spawn_mock_server(move |path, inm| {
             let sha = sha_for_srv.lock().unwrap().clone();
             let with_second = *second_for_srv.lock().unwrap();
-            let etag = if with_second { "\"etag-v2\"" } else { "\"etag-v1\"" };
+            let etag = if with_second {
+                "\"etag-v2\""
+            } else {
+                "\"etag-v1\""
+            };
 
             if path.starts_with("/repos/Manuree/Duckx-Canvas/commits") {
                 if inm == Some(etag) {
@@ -1095,8 +1103,9 @@ mod tests {
                     status: "200 OK",
                     content_type: "text/plain",
                     etag: None,
-                    body: b"duckx_info = {'id': 'demo.extra', 'name': 'Extra', 'version': '0.1.0'}\n"
-                        .to_vec(),
+                    body:
+                        b"duckx_info = {'id': 'demo.extra', 'name': 'Extra', 'version': '0.1.0'}\n"
+                            .to_vec(),
                 }
             } else {
                 MockResponse {

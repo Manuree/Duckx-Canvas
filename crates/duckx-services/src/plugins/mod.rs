@@ -21,8 +21,8 @@ pub use builtin::{
 };
 pub use env::{
     AddonHealthKind, AddonHealthReport, ComputeBackend, GpuProbeInfo, PackageHealthEntry,
-    PackageStatus, ParsedRequirement, RuntimeHealthReport, canonicalize_pkg_name,
-    compare_versions, detect_gpu_hardware, evaluate_health_from_snapshot, inspect_runtime_health,
+    PackageStatus, ParsedRequirement, RuntimeHealthReport, canonicalize_pkg_name, compare_versions,
+    detect_gpu_hardware, evaluate_health_from_snapshot, inspect_runtime_health,
     install_requirements, managed_venv_dir, managed_venv_python, parse_requirement,
     reinstall_torch_backend, setup_managed_venv, version_satisfies,
 };

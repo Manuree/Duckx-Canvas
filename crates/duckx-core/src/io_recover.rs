@@ -1350,7 +1350,9 @@ fn ingest_nodes<N>(
         );
         let mut node_payload = match parsed {
             Ok(payload) => {
-                if NodeKind::parse(&parts.kind).is_none() {
+                // Plugin nodes are saved as `plugin:<type_id>` and always load as custom
+                // nodes; that is normal, not damage.
+                if NodeKind::parse(&parts.kind).is_none() && !parts.kind.starts_with("plugin:") {
                     report.push(
                         RecoveryIssue::new(
                             "unknown_node_kind",

@@ -121,7 +121,10 @@ fn bundled_asset_path(rel_path: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let cwd_path = Path::new("assets").join("models").join("ocr").join(rel_path);
+    let cwd_path = Path::new("assets")
+        .join("models")
+        .join("ocr")
+        .join(rel_path);
     if cwd_path.is_file() {
         return Some(cwd_path);
     }
@@ -298,7 +301,8 @@ fn parse_paddle_character_dict_yml(text: &str) -> Result<Vec<String>, String> {
         }
         if in_dict {
             if let Some(item) = raw.strip_prefix("  - ") {
-                let unquoted = if item.len() >= 2 && item.starts_with('\'') && item.ends_with('\'') {
+                let unquoted = if item.len() >= 2 && item.starts_with('\'') && item.ends_with('\'')
+                {
                     item[1..item.len() - 1].replace("''", "'")
                 } else if item.len() >= 2 && item.starts_with('"') && item.ends_with('"') {
                     item[1..item.len() - 1]
@@ -623,9 +627,7 @@ fn flatten_crop_gray(crop: &RgbImage) -> Vec<u8> {
     let mut hist = [0usize; 256];
     for y in 0..h {
         for x in 0..w {
-            let d = (g[y * w + x] as f32 - bg_smooth[x])
-                .abs()
-                .clamp(0.0, 255.0) as u8;
+            let d = (g[y * w + x] as f32 - bg_smooth[x]).abs().clamp(0.0, 255.0) as u8;
             diff[y * w + x] = d;
             hist[d as usize] += 1;
         }
@@ -693,7 +695,11 @@ fn build_rec_tensor(crop: &RgbImage, flatten: bool) -> (NdTensor<f32, 4>, u32) {
     (NdTensor::from_data([1, 3, rhu, wu], data), w_pad)
 }
 
-fn ctc_greedy_decode(model: &Model, input: &NdTensor<f32, 4>, dict: &[String]) -> Result<(String, f32), String> {
+fn ctc_greedy_decode(
+    model: &Model,
+    input: &NdTensor<f32, 4>,
+    dict: &[String],
+) -> Result<(String, f32), String> {
     let output = model
         .run_one(input.view().into(), None)
         .map_err(|err| format!("Text recognition inference failed: {err}"))?;
@@ -795,9 +801,7 @@ pub fn run_onnx_ocr_blocking(pack: OnnxOcrPack, bytes: &[u8]) -> Result<String, 
             let (input, _) = build_rec_tensor(&crop, is_thai);
             let (mut line_text, _conf) = ctc_greedy_decode(&rec_model, &input, &dict)?;
 
-            if is_thai
-                && let Some(ref rec2) = rec2_model
-            {
+            if is_thai && let Some(ref rec2) = rec2_model {
                 let mixed1 = mixed_thai_latin_count(&line_text);
                 if mixed1 >= 1 {
                     let (alt_text, _alt_conf) = ctc_greedy_decode(rec2, &input, &dict)?;
@@ -871,10 +875,30 @@ NextSection:
     #[test]
     fn reading_order_groups_rows_and_sorts_left_to_right() {
         let boxes = vec![
-            TextBox { x0: 200, y0: 100, x1: 300, y1: 130 },
-            TextBox { x0: 10, y0: 102, x1: 100, y1: 128 },
-            TextBox { x0: 10, y0: 10, x1: 120, y1: 40 },
-            TextBox { x0: 150, y0: 12, x1: 260, y1: 38 },
+            TextBox {
+                x0: 200,
+                y0: 100,
+                x1: 300,
+                y1: 130,
+            },
+            TextBox {
+                x0: 10,
+                y0: 102,
+                x1: 100,
+                y1: 128,
+            },
+            TextBox {
+                x0: 10,
+                y0: 10,
+                x1: 120,
+                y1: 40,
+            },
+            TextBox {
+                x0: 150,
+                y0: 12,
+                x1: 260,
+                y1: 38,
+            },
         ];
         let rows = sort_reading_order(boxes);
         assert_eq!(rows.len(), 2);
@@ -908,8 +932,8 @@ NextSection:
             let dict = load_rec_dict_txt(&dict_txt).unwrap();
             assert_eq!(dict.len(), 530);
         }
-        let dict_yml = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/models/ocr/ppocrv6/rec.yml");
+        let dict_yml =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/ocr/ppocrv6/rec.yml");
         if dict_yml.is_file() {
             let dict = load_rec_dict_yml(&dict_yml).unwrap();
             assert_eq!(dict.len(), 6906);

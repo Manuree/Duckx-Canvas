@@ -98,7 +98,10 @@ pub struct GpuProbeInfo {
 
 /// Returns the default managed virtual environment root (`<config_dir>/runtime/venv`).
 pub fn managed_venv_dir() -> PathBuf {
-    AppPaths::resolve().config_dir().join("runtime").join("venv")
+    AppPaths::resolve()
+        .config_dir()
+        .join("runtime")
+        .join("venv")
 }
 
 /// Returns the Python executable path inside a virtual environment directory.
@@ -561,10 +564,17 @@ fn probe_outdated_packages(interp: &PythonInterpreter) -> BTreeMap<String, Strin
     for arg in &interp.prefix_args {
         cmd.arg(arg);
     }
-    cmd.args(["-m", "pip", "list", "--outdated", "--format=json", "--disable-pip-version-check"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "-m",
+        "pip",
+        "list",
+        "--outdated",
+        "--format=json",
+        "--disable-pip-version-check",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     hide_window(&mut cmd);
     let Ok(output) = cmd.output() else {
         return BTreeMap::new();
@@ -578,7 +588,16 @@ fn probe_outdated_packages(interp: &PythonInterpreter) -> BTreeMap<String, Strin
     entries
         .into_iter()
         .filter(|e| !e.latest_version.trim().is_empty())
-        .map(|e| (canonicalize_pkg_name(&e.name), e.latest_version.trim().to_string()))
+        // `pip list --outdated` queries PyPI, whose torch/torchvision/torchaudio releases differ
+        // from the CUDA/CPU wheel index and must move together. Never offer them individually;
+        // PyTorch is managed as a set via the compute-backend reinstall action.
+        .filter(|e| !is_torch_family(&canonicalize_pkg_name(&e.name)))
+        .map(|e| {
+            (
+                canonicalize_pkg_name(&e.name),
+                e.latest_version.trim().to_string(),
+            )
+        })
         .collect()
 }
 
@@ -607,12 +626,14 @@ pub fn evaluate_health_from_snapshot(
             let Some(parsed) = parse_requirement(raw_req) else {
                 continue;
             };
-            let entry = agg.entry(parsed.canonical_name.clone()).or_insert_with(|| AggPkg {
-                display_name: parsed.display_name.clone(),
-                spec: parsed.raw.clone(),
-                constraints: Vec::new(),
-                required_by: BTreeSet::new(),
-            });
+            let entry = agg
+                .entry(parsed.canonical_name.clone())
+                .or_insert_with(|| AggPkg {
+                    display_name: parsed.display_name.clone(),
+                    spec: parsed.raw.clone(),
+                    constraints: Vec::new(),
+                    required_by: BTreeSet::new(),
+                });
             if let Some(c) = &parsed.constraint
                 && !entry.constraints.contains(c)
             {
@@ -695,11 +716,7 @@ pub fn evaluate_health_from_snapshot(
         }
 
         let (kind, label, detail) = if let Some(err) = load_error.as_deref() {
-            (
-                AddonHealthKind::Error,
-                "Error".to_string(),
-                err.to_string(),
-            )
+            (AddonHealthKind::Error, "Error".to_string(), err.to_string())
         } else if !missing_specs.is_empty() {
             let n = missing_specs.len();
             (
@@ -721,11 +738,7 @@ pub fn evaluate_health_from_snapshot(
                 format!("Updates available: {}", outdated_specs.join(", ")),
             )
         } else {
-            (
-                AddonHealthKind::Ready,
-                "Ready".to_string(),
-                String::new(),
-            )
+            (AddonHealthKind::Ready, "Ready".to_string(), String::new())
         };
 
         addon_reports.push(AddonHealthReport {
@@ -809,8 +822,8 @@ pub fn inspect_runtime_health(
         }
     };
 
-    let is_managed_venv = managed_venv_exists
-        && same_path_best_effort(Path::new(&probe.executable), &venv_py);
+    let is_managed_venv =
+        managed_venv_exists && same_path_best_effort(Path::new(&probe.executable), &venv_py);
 
     let outdated = if check_updates && probe.pip_available {
         probe_outdated_packages(&interp)
@@ -864,7 +877,9 @@ fn run_streaming_command<F: FnMut(&str)>(
         .stderr(Stdio::piped());
     hide_window(cmd);
 
-    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning process: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning process: {e}"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -932,10 +947,7 @@ pub fn setup_managed_venv<F: FnMut(&str)>(
         if let Some(parent) = venv_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        on_status(&format!(
-            "Creating managed Python {} venv…",
-            base.version
-        ));
+        on_status(&format!("Creating managed Python {} venv…", base.version));
         let mut cmd = Command::new(&base.executable);
         for arg in &base.prefix_args {
             cmd.arg(arg);
@@ -975,6 +987,120 @@ pub fn setup_managed_venv<F: FnMut(&str)>(
 
 fn is_torch_family(canonical_name: &str) -> bool {
     matches!(canonical_name, "torch" | "torchvision" | "torchaudio")
+}
+
+/// Probe script: prints `torch=<ver>` plus one `broken=<pkg>` line per installed companion
+/// (`torchvision`, `torchaudio`) that fails to import or whose compiled ops are not registered
+/// (the `operator torchvision::nms does not exist` family of errors).
+const TORCH_FAMILY_PROBE: &str = r#"
+import importlib.metadata as m
+def v(n):
+    try:
+        return m.version(n)
+    except Exception:
+        return None
+t = v('torch')
+if t:
+    print('torch=' + t)
+    if v('torchvision'):
+        try:
+            import torch, torchvision
+            from torchvision.ops import nms  # noqa: F401
+            torch.ops.torchvision.nms
+        except Exception:
+            print('broken=torchvision')
+    if v('torchaudio'):
+        try:
+            import torchaudio  # noqa: F401
+        except Exception:
+            print('broken=torchaudio')
+"#;
+
+/// Keeps `torchvision` / `torchaudio` binary-compatible with the installed `torch`.
+///
+/// Any add-on dependency (e.g. `timm`, `depth-pro`) may pull an unpinned `torchvision` from
+/// PyPI that does not match the installed (often CUDA) `torch`. Detect that and reinstall the
+/// companions together with the exact installed torch release from the selected backend index
+/// so pip resolves a matching set. Best-effort: returns `Ok(false)` when nothing was needed.
+pub fn sync_torch_family<F: FnMut(&str)>(
+    interp: &PythonInterpreter,
+    backend: ComputeBackend,
+    mut on_status: F,
+) -> Result<bool, PluginError> {
+    let mut probe = Command::new(&interp.executable);
+    for arg in &interp.prefix_args {
+        probe.arg(arg);
+    }
+    probe.args(["-c", TORCH_FAMILY_PROBE]);
+    hide_window(&mut probe);
+    let Ok(out) = probe.output() else {
+        return Ok(false);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut torch_ver = None;
+    let mut broken = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("torch=") {
+            torch_ver = Some(v.trim().to_string());
+        } else if let Some(p) = line.strip_prefix("broken=") {
+            broken.push(p.trim().to_string());
+        }
+    }
+    let Some(torch_ver) = torch_ver else {
+        return Ok(false);
+    };
+    if broken.is_empty() {
+        return Ok(false);
+    }
+
+    let base_ver = torch_ver
+        .split('+')
+        .next()
+        .unwrap_or(&torch_ver)
+        .to_string();
+    let resolved = match backend {
+        ComputeBackend::Auto => {
+            // Prefer the backend the installed torch was built for.
+            if let Some((_, local)) = torch_ver.split_once('+') {
+                ComputeBackend::ALL
+                    .into_iter()
+                    .find(|b| b.pytorch_index_url().is_some_and(|u| u.ends_with(local)))
+                    .unwrap_or_else(|| detect_gpu_hardware().recommended_backend)
+            } else {
+                detect_gpu_hardware().recommended_backend
+            }
+        }
+        explicit => explicit,
+    };
+
+    on_status(&format!(
+        "Repairing {} to match torch {torch_ver}…",
+        broken.join(", ")
+    ));
+    let mut cmd = Command::new(&interp.executable);
+    for arg in &interp.prefix_args {
+        cmd.arg(arg);
+    }
+    cmd.args([
+        "-m",
+        "pip",
+        "install",
+        "--prefer-binary",
+        "--disable-pip-version-check",
+        "--force-reinstall",
+    ]);
+    if let Some(index_url) = resolved.pytorch_index_url() {
+        cmd.args(["--index-url", index_url]);
+    }
+    cmd.arg(format!("torch=={base_ver}"));
+    for pkg in &broken {
+        cmd.arg(pkg);
+    }
+    // Do not re-resolve unrelated packages (numpy, pillow, ...).
+    cmd.arg("--no-deps");
+    run_streaming_command(&mut cmd, &mut on_status)
+        .map_err(|e| PluginError::Worker(format!("torch family repair failed: {e}")))?;
+    Ok(true)
 }
 
 /// Installs (or upgrades) Python package requirements into `interp` via `pip`.
@@ -1074,6 +1200,9 @@ pub fn install_requirements<F: FnMut(&str)>(
             .map_err(|e| PluginError::Worker(format!("pip install failed: {e}")))?;
     }
 
+    // A dependency may have dragged in a torchvision/torchaudio that does not match torch.
+    sync_torch_family(interp, resolved_backend, &mut on_status)?;
+
     Ok(format!(
         "{} {total} package(s) ({}).",
         if upgrade { "Updated" } else { "Installed" },
@@ -1130,6 +1259,8 @@ pub fn reinstall_torch_backend<F: FnMut(&str)>(
     run_streaming_command(&mut inst_cmd, &mut on_status)
         .map_err(|e| PluginError::Worker(format!("PyTorch reinstall failed: {e}")))?;
 
+    sync_torch_family(interp, resolved_backend, &mut on_status)?;
+
     Ok(format!(
         "Reinstalled PyTorch ({}).",
         resolved_backend.label()
@@ -1166,7 +1297,8 @@ mod tests {
 
     #[test]
     fn parse_requirement_and_pep503_normalize() {
-        let p = parse_requirement("  Pillow[webp]>=10.0.0 ; python_version >= '3.9' # img").unwrap();
+        let p =
+            parse_requirement("  Pillow[webp]>=10.0.0 ; python_version >= '3.9' # img").unwrap();
         assert_eq!(p.canonical_name, "pillow");
         assert_eq!(p.display_name, "Pillow");
         assert_eq!(p.constraint.as_deref(), Some(">=10.0.0"));
@@ -1194,7 +1326,11 @@ mod tests {
     fn evaluate_health_classifies_ready_missing_upgrade_update_and_error() {
         let plugins = vec![
             fake_plugin("a.ready", "Ready Plugin", &["numpy>=1.24.0"]),
-            fake_plugin("b.missing", "Missing Plugin", &["torch>=2.1.0", "diffusers>=0.28.0"]),
+            fake_plugin(
+                "b.missing",
+                "Missing Plugin",
+                &["torch>=2.1.0", "diffusers>=0.28.0"],
+            ),
             fake_plugin("c.update", "Update Plugin", &["pillow>=10.0.0"]),
             fake_plugin("d.broken", "Broken Plugin", &[]),
         ];

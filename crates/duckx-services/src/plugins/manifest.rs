@@ -14,9 +14,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use duckx_core::{
-    AppPaths, CustomNodeData, CustomNodeParamDef, SocketDef,
-};
+use duckx_core::{AppPaths, CustomNodeData, CustomNodeParamDef, SocketDef};
 use serde::{Deserialize, Serialize};
 
 /// Errors returned by plugin discovery, installation, or runtime execution.
@@ -295,8 +293,9 @@ impl PluginSchemaCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(self)
-            .map_err(|e| PluginError::Io(format!("Failed to serialize plugin schema cache: {e}")))?;
+        let body = serde_json::to_string_pretty(self).map_err(|e| {
+            PluginError::Io(format!("Failed to serialize plugin schema cache: {e}"))
+        })?;
         fs::write(path, body)?;
         Ok(())
     }
@@ -322,8 +321,11 @@ impl PluginSchemaCache {
         objects: &[PluginObjectSchema],
         errors: &BTreeMap<String, String>,
     ) {
-        self.entries
-            .retain(|id, _| plugins.iter().any(|p| p.manifest.id.eq_ignore_ascii_case(id)));
+        self.entries.retain(|id, _| {
+            plugins
+                .iter()
+                .any(|p| p.manifest.id.eq_ignore_ascii_case(id))
+        });
 
         for plugin in plugins {
             if !plugin.enabled {
@@ -722,10 +724,7 @@ fn inspect_directory_plugin(
     config: &PluginConfig,
     origin: PluginOrigin,
 ) -> Result<InstalledPlugin, PluginError> {
-    let folder_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("addon");
+    let folder_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("addon");
     let init_path = dir.join("__init__.py");
     if !init_path.is_file() {
         return Err(PluginError::InvalidAddon(format!(
@@ -1044,7 +1043,10 @@ pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), PluginErro
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if matches!(name, "__pycache__" | ".git" | ".venv" | "venv" | ".DS_Store") {
+        if matches!(
+            name,
+            "__pycache__" | ".git" | ".venv" | "venv" | ".DS_Store"
+        ) {
             continue;
         }
         let target = dst.join(name);
@@ -1273,9 +1275,7 @@ fn parse_simple_py_dict(body: &str) -> BTreeMap<String, PyLit> {
                     }
                 } else {
                     let start = i;
-                    while i < chars.len()
-                        && !matches!(chars[i], ',' | ']' | ')' | '\n' | '#')
-                    {
+                    while i < chars.len() && !matches!(chars[i], ',' | ']' | ')' | '\n' | '#') {
                         i += 1;
                     }
                     let token: String = chars[start..i].iter().collect();
@@ -1430,11 +1430,16 @@ duckx_info = {
         let installed_py = install_plugin_from_path(&py_src, &plugins_dir, &mut cfg).unwrap();
         assert_eq!(installed_py.manifest.id, "demo.hello_ocr");
         assert_eq!(installed_py.origin, PluginOrigin::External);
-        assert!(installed_py
-            .source
-            .install_path()
-            .starts_with(external_plugins_dir(&plugins_dir)));
-        assert!(matches!(installed_py.source, PluginSource::SingleFile { .. }));
+        assert!(
+            installed_py
+                .source
+                .install_path()
+                .starts_with(external_plugins_dir(&plugins_dir))
+        );
+        assert!(matches!(
+            installed_py.source,
+            PluginSource::SingleFile { .. }
+        ));
         assert!(installed_py.enabled);
 
         // 2. Zip archive with single top-level wrapper directory (GitHub release style)
@@ -1460,7 +1465,10 @@ duckx_info = {
         }
         let installed_zip = install_plugin_from_path(&zip_src, &plugins_dir, &mut cfg).unwrap();
         assert_eq!(installed_zip.manifest.id, "comfy.demo_loader");
-        assert!(matches!(installed_zip.source, PluginSource::Directory { .. }));
+        assert!(matches!(
+            installed_zip.source,
+            PluginSource::Directory { .. }
+        ));
 
         // Discover & disable/remove
         let all = discover_plugins(&plugins_dir, &cfg);
@@ -1468,7 +1476,11 @@ duckx_info = {
 
         cfg.set_enabled("comfy.demo_loader", false);
         let after_disable = discover_plugins(&plugins_dir, &cfg);
-        assert!(after_disable.iter().any(|p| p.manifest.id == "comfy.demo_loader" && !p.enabled));
+        assert!(
+            after_disable
+                .iter()
+                .any(|p| p.manifest.id == "comfy.demo_loader" && !p.enabled)
+        );
 
         remove_plugin("demo.hello_ocr", &plugins_dir, &mut cfg).unwrap();
         let remaining = discover_plugins(&plugins_dir, &cfg);
@@ -1504,7 +1516,11 @@ duckx_info = {
         fs::create_dir_all(&plugins_dir).unwrap();
 
         let py_path = plugins_dir.join("demo_class_addon.py");
-        fs::write(&py_path, "duckx_info = {'id': 'demo.class_addon', 'name': 'Demo'}\n").unwrap();
+        fs::write(
+            &py_path,
+            "duckx_info = {'id': 'demo.class_addon', 'name': 'Demo'}\n",
+        )
+        .unwrap();
 
         let cfg = PluginConfig::default();
         let plugins = discover_plugins(&plugins_dir, &cfg);
@@ -1638,7 +1654,10 @@ duckx_info = {
         remove_plugin("demo.shared", &plugins_dir, &mut cfg).unwrap();
         assert!(!cfg.is_enabled("demo.shared"));
         let after = discover_plugins(&plugins_dir, &cfg);
-        let restored = after.iter().find(|p| p.manifest.id == "demo.shared").unwrap();
+        let restored = after
+            .iter()
+            .find(|p| p.manifest.id == "demo.shared")
+            .unwrap();
         assert_eq!(restored.origin, PluginOrigin::BuiltIn);
         assert_eq!(restored.manifest.version, "1.0.0");
 

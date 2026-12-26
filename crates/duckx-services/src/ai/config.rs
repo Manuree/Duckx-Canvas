@@ -815,7 +815,9 @@ impl AiConfig {
         let old_key = format!("named:{}", self.named[index].name);
         let new_key = format!("named:{name}");
         if let Some(model) = self.translate.model_by_provider.remove(&old_key) {
-            self.translate.model_by_provider.insert(new_key.clone(), model);
+            self.translate
+                .model_by_provider
+                .insert(new_key.clone(), model);
         }
         for target in self.tool_models.values_mut() {
             if let ModelTarget::Provider {
@@ -855,10 +857,7 @@ impl AiConfig {
         let removed_key = format!("named:{}", removed.name);
         self.translate.model_by_provider.remove(&removed_key);
         for target in self.tool_models.values_mut() {
-            if let ModelTarget::Provider {
-                provider_id,
-                model,
-            } = target
+            if let ModelTarget::Provider { provider_id, model } = target
                 && provider_id.as_deref() == Some(removed_key.as_str())
             {
                 *provider_id = None;
@@ -1013,7 +1012,10 @@ impl AiConfig {
             return false;
         }
         let list = self.extra_model_paths.entry(cat).or_default();
-        if list.iter().any(|existing| existing.eq_ignore_ascii_case(&path)) {
+        if list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&path))
+        {
             return false;
         }
         list.push(path);
@@ -1365,8 +1367,10 @@ mod tests {
         assert_eq!(resolved.model, "qwen2.5vl:7b");
 
         // Round-trip serialization preserves tool_models and extra_model_paths.
-        cfg.extra_model_paths
-            .insert("checkpoints".into(), vec!["D:/ComfyUI/models/checkpoints".into()]);
+        cfg.extra_model_paths.insert(
+            "checkpoints".into(),
+            vec!["D:/ComfyUI/models/checkpoints".into()],
+        );
         let json = serde_json::to_string(&cfg).unwrap();
         let mut back: AiConfig = serde_json::from_str(&json).unwrap();
         back.sanitize();

@@ -4422,6 +4422,15 @@ mod tests {
         let resaved = save_duckx(&loaded).expect("resave");
         let reloaded = load_duckx(&resaved).expect("reload");
         assert!(reloaded.objects_by_name("Future Upscale").len() == 1);
+        let package = load_duckx_package(&edited).expect("package load");
+        assert!(
+            !package
+                .recovery
+                .issues
+                .iter()
+                .any(|issue| issue.code == "unknown_node_kind"),
+            "plugin nodes must not be reported as recovered damage"
+        );
     }
 
     #[test]
